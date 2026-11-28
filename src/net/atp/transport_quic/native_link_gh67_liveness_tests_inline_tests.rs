@@ -1165,3 +1165,84 @@ fn a_sender_held_by_its_unacked_cap_hears_a_refusal() {
         assert!(early.is_none());
     });
 }
+
+#[test]
+fn traffic_on_another_stream_does_not_extend_the_source_read_deadline() {
+    use crate::time::{TimerDriverHandle, VirtualClock};
+    use crate::types::{Budget, RegionId, TaskId};
+
+    block_on(async {
+        let io = Cx::for_testing();
+        let (mut client, mut server) =
+            established_loopback_links(&io, &QuicConfig::default()).await;
+        let (mut control, _) = opened_control_streams(&io, &mut client, &mut server).await;
+        let source = client.conn.open_local_bidi(&io).unwrap();
+        let clock = Arc::new(VirtualClock::new());
+        let cx = Cx::new_with_drivers(
+            RegionId::new_for_test(0, 1),
+            TaskId::new_for_test(0, 0),
+            Budget::INFINITE,
+            None,
+            None,
+            None,
+            Some(TimerDriverHandle::with_virtual_clock(Arc::clone(&clock))),
+            None,
+        );
+        let idle = Duration::from_secs(30);
+        let mut waiting = Box::pin(read_native_source_stream_chunk(
+            &cx,
+            &mut server,
+            source,
+            16,
+            idle,
+        ));
+        assert!(
+            futures_lite::future::poll_once(&mut waiting)
+                .await
+                .is_none()
+        );
+
+        // Only the read's explicit clock expires. A real, authenticated
+        // KeepAlive then wakes the pending UDP pump while the source stays empty.
+        clock.advance(30_000_000_000);
+        control
+            .send(
+                &io,
+                &mut client.conn,
+                &Frame::empty(FrameType::KeepAlive).unwrap(),
+            )
+            .unwrap();
+        assert!(client.flush(&io).await.unwrap() > 0);
+        let result = crate::time::timeout(crate::time::wall_now(), Duration::from_secs(3), waiting)
+            .await
+            .expect("unrelated traffic must not buy another 30-second read window");
+        assert!(
+            matches!(result, Err(QuicTransportError::Quic(message)) if message.contains("receive QUIC source stream"))
+        );
+
+        // New reads get new budgets, including a final short read and EOF.
+        for part in [b"first".as_slice(), b"tail"] {
+            clock.advance(30_000_000_000);
+            client
+                .conn
+                .write_stream_bytes(&io, source, Bytes::copy_from_slice(part), part == b"tail")
+                .unwrap();
+            client.flush(&io).await.unwrap();
+            let read = read_native_source_stream_chunk(&cx, &mut server, source, 16, idle)
+                .await
+                .unwrap();
+            assert_eq!(&read[..], part);
+        }
+        assert!(
+            read_native_source_stream_chunk(&cx, &mut server, source, 16, idle)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        cx.cancel_with_reason(crate::types::CancelReason::user("stop source read"));
+        assert!(matches!(
+            read_native_source_stream_chunk(&cx, &mut server, source, 16, idle).await,
+            Err(QuicTransportError::Cancelled)
+        ));
+    });
+}

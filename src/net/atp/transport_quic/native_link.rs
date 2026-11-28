@@ -11073,7 +11073,11 @@ async fn read_native_source_stream_chunk(
     max_len: usize,
     idle_timeout: Duration,
 ) -> Result<Bytes, QuicTransportError> {
+    // Control traffic and out-of-order stream fragments can make a packet
+    // pump succeed without making the next source byte readable.
+    let waiting_since = cx.now();
     loop {
+        cx.checkpoint().map_err(|_| QuicTransportError::Cancelled)?;
         match link.conn.read_stream_bytes(cx, stream, max_len) {
             Ok(chunk) => {
                 if !chunk.is_empty() || link.conn.is_stream_read_eof(stream)? {
@@ -11089,15 +11093,19 @@ async fn read_native_source_stream_chunk(
         // between pumps, so bounding each pump turn bounds receiver backlog
         // RSS instead of letting the pump ingest an entire drain-until-empty
         // budget ahead of the staging writer.
-        if link
-            .pump_inbound_for_with_drain_budget(
-                cx,
-                idle_timeout,
-                QUIC_SOURCE_STREAM_READ_DRAIN_BATCHES,
-            )
-            .await?
-            == 0
+        let elapsed = Duration::from_nanos(cx.now().duration_since(waiting_since));
+        let remaining = idle_timeout.saturating_sub(elapsed);
+        if remaining.is_zero()
+            || link
+                .pump_inbound_for_with_drain_budget(
+                    cx,
+                    remaining,
+                    QUIC_SOURCE_STREAM_READ_DRAIN_BATCHES,
+                )
+                .await?
+                == 0
         {
+            cx.checkpoint().map_err(|_| QuicTransportError::Cancelled)?;
             return Err(QuicTransportError::Quic(format!(
                 "transport timeout during receive QUIC source stream after {idle_timeout:?}; \
                  udp_packets_received={} one_rtt_packets_ingested={} \
