@@ -32,7 +32,7 @@
 use crate::lab::config::LabConfig;
 use crate::lab::runtime::{CrashpackLink, LabRuntime, SporkHarnessReport};
 use crate::lab::spork_harness::{ScenarioRunnerError, SporkScenarioConfig, SporkScenarioRunner};
-use crate::trace::{TraceBuffer, TraceBufferHandle, TraceEvent};
+use crate::trace::{TraceBuffer, TraceEvent};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1356,7 +1356,7 @@ pub struct ReplayValidation {
     pub original_certificate: u64,
     /// Certificate from the replay.
     pub replay_certificate: u64,
-    /// First trace divergence (if any).
+    /// Earliest witnessed event difference. An evicted prefix may hide an earlier one.
     pub divergence: Option<TraceDivergence>,
     /// Steps in original.
     pub original_steps: u64,
@@ -1365,7 +1365,8 @@ pub struct ReplayValidation {
 }
 
 impl ReplayValidation {
-    /// True if both certificate and trace matched.
+    /// True if both runs retained their entire traces and the events, step counts,
+    /// and schedule certificates agreed.
     #[must_use]
     pub fn is_valid(&self) -> bool {
         self.matched && self.divergence.is_none()
@@ -1379,6 +1380,15 @@ impl std::fmt::Display for ReplayValidation {
                 f,
                 "Replay OK: {} steps, certificate {:#018x}",
                 self.replay_steps, self.replay_certificate
+            )
+        } else if !self.matched
+            && self.divergence.is_none()
+            && self.original_certificate == self.replay_certificate
+            && self.original_steps == self.replay_steps
+        {
+            write!(
+                f,
+                "Replay not validated: the full event traces were not retained"
             )
         } else {
             write!(f, "Replay DIVERGED:")?;
@@ -1404,42 +1414,164 @@ impl std::fmt::Display for ReplayValidation {
     }
 }
 
-/// Replay a test with the same seed and validate determinism.
-///
-/// Runs the test twice with the same seed and checks:
-/// 1. Schedule certificates match
-/// 2. Traces match (no divergence)
-/// 3. Step counts match
+/// Coverage of one run's bounded diagnostic trace at the comparison boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplayTraceCoverage {
+    /// Number of events inserted, including evicted events.
+    pub recorded: u64,
+    /// Number of events available for ordered comparison.
+    pub retained: usize,
+}
+
+impl ReplayTraceCoverage {
+    /// Whether every recorded event is present. Sequence numbers may have gaps.
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        u64::try_from(self.retained) == Ok(self.recorded)
+    }
+}
+
+/// Replay verdict with the evidence available from each run.
+#[derive(Debug)]
+pub struct ReplayValidationReport {
+    /// Valid only when the complete event traces and scheduler evidence match.
+    pub validation: ReplayValidation,
+    /// Coverage of the first execution.
+    pub original_trace: ReplayTraceCoverage,
+    /// Coverage of the second execution.
+    pub replay_trace: ReplayTraceCoverage,
+    /// Absolute position of a witnessed event difference, including positions
+    /// beyond the legacy `TraceDivergence::position` range on 32-bit targets.
+    pub observed_difference_position: Option<u64>,
+}
+
+/// Strength of the comparison supported by the two captures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplayVerdict {
+    /// Complete traces, schedule certificates, and step counts agree.
+    Matched,
+    /// A difference in events, lengths, step counts, or schedules was observed.
+    Diverged,
+    /// Missing events preclude a match and the available evidence agrees.
+    Inconclusive,
+}
+
+impl ReplayValidationReport {
+    /// Distinguish a demonstrated mismatch from insufficient evidence.
+    #[must_use]
+    pub fn verdict(&self) -> ReplayVerdict {
+        if self.validation.is_valid() {
+            ReplayVerdict::Matched
+        } else if self.original_trace.recorded != self.replay_trace.recorded
+            || self.validation.original_certificate != self.validation.replay_certificate
+            || self.validation.original_steps != self.validation.replay_steps
+            || self.observed_difference_position.is_some()
+        {
+            ReplayVerdict::Diverged
+        } else {
+            ReplayVerdict::Inconclusive
+        }
+    }
+}
+
+struct ReplayRunTrace {
+    events: Vec<TraceEvent>,
+    coverage: ReplayTraceCoverage,
+    /// Start of the proven suffix in the sorted, retained events vector.
+    suffix_index: usize,
+}
+
+impl ReplayRunTrace {
+    fn suffix_position(&self) -> u64 {
+        self.coverage.recorded - (self.events.len() - self.suffix_index) as u64
+    }
+
+    fn suffix_from(&self, position: u64) -> &[TraceEvent] {
+        let suffix = &self.events[self.suffix_index..];
+        let skip = usize::try_from(position - self.suffix_position()).unwrap_or(usize::MAX);
+        &suffix[skip.min(suffix.len())..]
+    }
+}
+
+/// Run the workload twice and compare its complete ordered traces, step counts,
+/// and schedule certificates. If the default trace capacity is exceeded, the
+/// result cannot be valid. Use [`validate_replay_with_config`] to set the
+/// retention budget and inspect the coverage of each run.
 pub fn validate_replay<F>(seed: u64, worker_count: usize, test: F) -> ReplayValidation
 where
     F: Fn(&mut LabRuntime),
 {
-    let run = |s: u64| -> (u64, u64, TraceBufferHandle) {
-        let mut config = LabConfig::new(s);
-        config = config.worker_count(worker_count);
-        let mut runtime = LabRuntime::new(config);
+    validate_replay_with_config(&LabConfig::new(seed).worker_count(worker_count), test).validation
+}
+
+/// Run two independent lab executions with the same complete configuration.
+///
+/// The caller controls the event budget with [`LabConfig::trace_capacity`].
+/// When either run evicts events, matching retained suffixes cannot establish
+/// determinism. Differences in total event count still prove divergence. Where
+/// retained events have known absolute positions in both traces, the report
+/// includes the earliest *observed* difference. An evicted prefix may hide
+/// an earlier one. Each run's evidence is frozen before starting the next.
+pub fn validate_replay_with_config<F>(config: &LabConfig, test: F) -> ReplayValidationReport
+where
+    F: Fn(&mut LabRuntime),
+{
+    let run = || {
+        let mut runtime = LabRuntime::new(config.clone());
         test(&mut runtime);
         let steps = runtime.steps();
-        let cert = runtime.certificate().hash();
+        let certificate = runtime.certificate().hash();
         let trace = runtime.trace().clone();
-        (steps, cert, trace)
+        drop(runtime);
+        let (events, recorded, watermark) = trace.snapshot_with_eviction_watermark();
+        let coverage = ReplayTraceCoverage {
+            recorded,
+            retained: events.len(),
+        };
+        let suffix_index = events.partition_point(|event| event.seq < watermark);
+        (
+            steps,
+            certificate,
+            ReplayRunTrace {
+                events,
+                coverage,
+                suffix_index,
+            },
+        )
     };
 
-    let (steps_a, cert_a, trace_a) = run(seed);
-    let (steps_b, cert_b, trace_b) = run(seed);
-
-    let events_a = trace_a.snapshot();
-    let events_b = trace_b.snapshot();
-    let divergence = find_divergence(&events_a, &events_b);
-    let matched = cert_a == cert_b && steps_a == steps_b;
-
-    ReplayValidation {
-        matched,
-        original_certificate: cert_a,
-        replay_certificate: cert_b,
-        divergence,
-        original_steps: steps_a,
-        replay_steps: steps_b,
+    let (original_steps, original_certificate, original) = run();
+    let (replay_steps, replay_certificate, replay) = run();
+    let original_trace = original.coverage;
+    let replay_trace = replay.coverage;
+    let complete = original_trace.is_complete() && replay_trace.is_complete();
+    let start = original.suffix_position().max(replay.suffix_position());
+    let observed = find_divergence(original.suffix_from(start), replay.suffix_from(start));
+    let observed_difference_position = observed
+        .as_ref()
+        .map(|witness| start + witness.position as u64);
+    let divergence =
+        observed
+            .zip(observed_difference_position)
+            .and_then(|(mut witness, position)| {
+                witness.position = usize::try_from(position).ok()?;
+                Some(witness)
+            });
+    ReplayValidationReport {
+        validation: ReplayValidation {
+            matched: complete
+                && original_certificate == replay_certificate
+                && original_steps == replay_steps
+                && divergence.is_none(),
+            original_certificate,
+            replay_certificate,
+            divergence,
+            original_steps,
+            replay_steps,
+        },
+        original_trace,
+        replay_trace,
+        observed_difference_position,
     }
 }
 

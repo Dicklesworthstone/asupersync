@@ -5,8 +5,8 @@
 
 use super::event::TraceEvent;
 use crate::sync::atomic::{AtomicU64, Ordering};
-use crate::types::{Budget, CancelReason, Severity, TaskId};
 use crate::sync::pl::Mutex;
+use crate::types::{Budget, CancelReason, Severity, TaskId};
 use std::collections::VecDeque;
 use std::sync::{Arc, OnceLock};
 
@@ -30,6 +30,8 @@ pub struct TraceBuffer {
     capacity: usize,
     head: usize,
     len: usize,
+    /// Largest sequence among overwritten events. Pre-built events may arrive late.
+    max_evicted_seq: u64,
 }
 
 impl TraceBuffer {
@@ -42,6 +44,7 @@ impl TraceBuffer {
             capacity,
             head: 0,
             len: 0,
+            max_evicted_seq: 0,
         }
     }
 
@@ -86,7 +89,9 @@ impl TraceBuffer {
         }
 
         let idx = (self.head + self.len) % self.capacity;
-        self.events[idx] = Some(event);
+        if let Some(evicted) = self.events[idx].replace(event) {
+            self.max_evicted_seq = self.max_evicted_seq.max(evicted.seq);
+        }
 
         if self.len < self.capacity {
             self.len += 1;
@@ -109,6 +114,7 @@ impl TraceBuffer {
         self.events.clear();
         self.head = 0;
         self.len = 0;
+        self.max_evicted_seq = 0;
     }
 
     /// Returns the most recent event.
@@ -455,12 +461,21 @@ impl TraceBufferHandle {
     /// The insertion count must advance under the same lock as the ring write:
     /// otherwise a concurrent snapshot could mistake an eviction for a full trace.
     pub(crate) fn snapshot_with_stats(&self) -> (Vec<TraceEvent>, u64) {
+        let (events, total_pushed, _) = self.snapshot_with_eviction_watermark();
+        (events, total_pushed)
+    }
+
+    /// A snapshot with the maximum sequence of any overwritten event. In its
+    /// stable sequence order, retained events at or above this watermark form
+    /// a true suffix: even equal-sequence evictions were inserted earlier.
+    pub(crate) fn snapshot_with_eviction_watermark(&self) -> (Vec<TraceEvent>, u64, u64) {
         let buffer = self.inner.buffer.lock();
         let mut events: Vec<TraceEvent> = buffer.iter().cloned().collect();
         let total_pushed = self.inner.total_pushed.load(Ordering::Relaxed);
+        let watermark = buffer.max_evicted_seq;
         drop(buffer);
         events.sort_by_key(|event| event.seq);
-        (events, total_pushed)
+        (events, total_pushed, watermark)
     }
 
     /// Returns the current number of buffered events.

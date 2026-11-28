@@ -726,6 +726,147 @@ fn replay_multi_region_cancel_cascade_deterministic_across_seeds() {
 }
 
 #[test]
+fn replay_validation_refuses_evicted_evidence_and_can_retain_the_whole_run() {
+    let invocation = std::cell::Cell::new(0u64);
+    let workload = |runtime: &mut LabRuntime| {
+        let run = invocation.replace(invocation.get() + 1);
+        runtime.trace().record_event(|seq| {
+            TraceEvent::user_trace(seq, Time::ZERO, format!("different first event {run}"))
+        });
+        for _ in 0..4_096 {
+            runtime
+                .trace()
+                .record_event(|seq| TraceEvent::user_trace(seq, Time::ZERO, "same"));
+        }
+    };
+
+    // Exercise the original entry point at its actual default ring size.
+    let legacy = validate_replay(17, 1, workload);
+    assert!(!legacy.matched);
+    assert!(!legacy.is_valid());
+    assert!(legacy.to_string().contains("not validated"));
+
+    let config = LabConfig::new(17).trace_capacity(2);
+    let partial = validate_replay_with_config(&config, workload);
+    assert_eq!(partial.original_trace.retained, 2);
+    assert!(partial.original_trace.recorded >= 4_097);
+    assert_eq!(partial.original_trace, partial.replay_trace);
+    assert!(!partial.original_trace.is_complete());
+    assert_eq!(partial.verdict(), ReplayVerdict::Inconclusive);
+    assert!(!partial.validation.is_valid());
+    assert!(partial.validation.divergence.is_none());
+
+    let complete = validate_replay_with_config(&config.trace_capacity(8_192), workload);
+    assert!(complete.original_trace.is_complete() && complete.replay_trace.is_complete());
+    assert!(!complete.validation.matched);
+    let difference = complete
+        .validation
+        .divergence
+        .expect("first event was retained");
+    assert!(trace_message_contains(
+        &difference.event_a,
+        "different first event 4"
+    ));
+    assert!(trace_message_contains(
+        &difference.event_b,
+        "different first event 5"
+    ));
+}
+
+#[test]
+fn replay_validation_detects_asymmetric_eviction_and_freezes_the_first_run() {
+    let first_trace = std::cell::RefCell::new(None::<crate::trace::TraceBufferHandle>);
+    let config = LabConfig::new(21).trace_capacity(2);
+    let result = validate_replay_with_config(&config, |runtime| {
+        if let Some(previous) = first_trace.borrow_mut().replace(runtime.trace().clone()) {
+            // A leaked handle from the original run cannot change its receipt
+            // after the second execution has started.
+            for _ in 0..5 {
+                previous.record_event(|seq| TraceEvent::user_trace(seq, Time::ZERO, "too late"));
+            }
+            for _ in 0..5 {
+                runtime
+                    .trace()
+                    .record_event(|seq| TraceEvent::user_trace(seq, Time::ZERO, "extra"));
+            }
+        }
+    });
+    assert!(result.original_trace.is_complete());
+    assert!(!result.replay_trace.is_complete());
+    assert_eq!(result.verdict(), ReplayVerdict::Diverged);
+    assert!(!result.validation.is_valid());
+
+    let identical = validate_replay_with_config(&config.trace_capacity(64), |runtime| {
+        runtime
+            .trace()
+            .record_event(|seq| TraceEvent::user_trace(seq, Time::ZERO, "same"));
+    });
+    assert!(identical.original_trace.is_complete() && identical.replay_trace.is_complete());
+    assert_eq!(identical.verdict(), ReplayVerdict::Matched);
+    assert!(identical.validation.is_valid());
+}
+
+#[test]
+fn replay_validation_aligns_partial_traces_by_proven_absolute_position() {
+    let run = std::cell::Cell::new(false);
+    let result = validate_replay_with_config(&LabConfig::new(31).trace_capacity(2), |runtime| {
+        let second = run.replace(true);
+        for position in 0..5 {
+            let message = if second && position == 3 {
+                "changed"
+            } else {
+                "ordinary"
+            };
+            runtime
+                .trace()
+                .record_event(|seq| TraceEvent::user_trace(seq, Time::ZERO, message));
+        }
+    });
+    assert_eq!(result.verdict(), ReplayVerdict::Diverged);
+    let witness = result.validation.divergence.unwrap();
+    assert_eq!(witness.position as u64, result.original_trace.recorded - 2);
+    assert!(trace_message_contains(&witness.event_b, "changed"));
+
+    // These are the same sequence-ordered events. On the first execution a
+    // pre-allocated high sequence is evicted before a late low sequence arrives.
+    // Offsetting the retained *insertion* windows would incorrectly flag "a"/"b".
+    run.set(false);
+    let reordered = validate_replay_with_config(&LabConfig::new(31).trace_capacity(2), |runtime| {
+        let entries = if run.replace(true) {
+            [(0, "a"), (1, "b"), (2, "c")]
+        } else {
+            [(2, "c"), (0, "a"), (1, "b")]
+        };
+        for (seq, message) in entries {
+            runtime
+                .trace()
+                .push_event(TraceEvent::user_trace(seq, Time::ZERO, message));
+        }
+    });
+    assert_eq!(reordered.verdict(), ReplayVerdict::Inconclusive);
+    assert!(reordered.validation.divergence.is_none());
+
+    // Even when all retained positions are ambiguous, unequal lifetime event
+    // counts independently prove that the complete histories differ.
+    run.set(false);
+    let different_lengths =
+        validate_replay_with_config(&LabConfig::new(31).trace_capacity(1), |runtime| {
+            if run.replace(true) {
+                runtime
+                    .trace()
+                    .push_event(TraceEvent::user_trace(20, Time::ZERO, "extra"));
+            }
+            for seq in [10, 0] {
+                runtime
+                    .trace()
+                    .push_event(TraceEvent::user_trace(seq, Time::ZERO, "same"));
+            }
+        });
+    assert_eq!(different_lengths.verdict(), ReplayVerdict::Diverged);
+    assert!(different_lengths.observed_difference_position.is_none());
+}
+
+#[test]
 fn replay_validation_display_ok() {
     let v = ReplayValidation {
         matched: true,
