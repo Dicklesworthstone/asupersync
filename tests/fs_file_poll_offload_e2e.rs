@@ -674,6 +674,52 @@ fn failed_relative_seek_retry_keeps_its_error_after_an_interleaved_read() {
     assert!(runtime.shutdown_timeout(Duration::from_secs(10)));
 }
 
+/// A queued write must preserve its failure even if another direction first
+/// observes it and removes the condition that made it fail.
+#[cfg(unix)]
+#[test]
+fn failed_write_settled_by_flush_is_reported_to_the_writer() {
+    use std::io::{Read, Write};
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    let (socket, mut peer) = UnixStream::pair().expect("connected pair");
+    peer.write_all(b"ab").expect("seed two read-ahead bytes");
+    peer.shutdown(std::net::Shutdown::Write).unwrap();
+    let fd: OwnedFd = socket.into();
+    let mut file = File::from_std(std::fs::File::from(fd));
+    let runtime = RuntimeBuilder::current_thread()
+        .blocking_threads(1, 1)
+        .build()
+        .expect("runtime with one blocking worker");
+    runtime.block_on(async move {
+        let mut two = [0; 2];
+        abandon_queued_io(file.read(&mut two)).await;
+        let mut one = [0; 1];
+        file.read_exact(&mut one).await.unwrap();
+        assert_eq!(&one, b"a");
+
+        // The write must first seek back over the unread 'b'. A socket
+        // cannot seek, so flush observes the original failed write.
+        abandon_queued_io(file.write(b"X")).await;
+        let observed = file.flush().await.expect_err("rewind on a socket fails");
+        file.read_exact(&mut one).await.unwrap();
+        assert_eq!(&one, b"b");
+
+        // Now an actual write would succeed. Only a fresh operation may
+        // send the byte after the writer receives its original failure.
+        let retry = file.write(b"X").await.expect_err("original write failed");
+        assert_eq!(retry.kind(), observed.kind());
+        assert_eq!(retry.raw_os_error(), observed.raw_os_error());
+        assert_eq!(file.write(b"X").await.unwrap(), 1);
+        drop(file);
+        let mut received = Vec::new();
+        peer.read_to_end(&mut received).unwrap();
+        assert_eq!(received, b"X");
+    });
+    assert!(runtime.shutdown_timeout(Duration::from_secs(10)));
+}
+
 #[test]
 fn acknowledging_a_collected_seek_preserves_a_later_write_completion() {
     let path = scratch_path("seek-retry-with-write-credit");

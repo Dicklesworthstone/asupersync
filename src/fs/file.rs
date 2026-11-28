@@ -271,7 +271,18 @@ impl RewindRestore {
 /// it from submitting the same bytes a second time.
 struct SettledWrite {
     chunk: Arc<Vec<u8>>,
-    written: usize,
+    result: io::Result<usize>,
+}
+
+/// Returns the observer's view while preserving the original error for
+/// the caller that submitted the syscall.
+fn observed_completion<T>(result: &io::Result<T>) -> io::Result<()> {
+    result.as_ref().map(|_| ()).map_err(|error| {
+        error.raw_os_error().map_or_else(
+            || io::Error::new(error.kind(), error.to_string()),
+            io::Error::from_raw_os_error,
+        )
+    })
 }
 
 /// A seek collected by another operation before its caller retried. Retaining
@@ -970,18 +981,16 @@ impl File {
                     // Explicit cursor changes and different writes end that
                     // retry even when their borrowing future is dropped.
                     Poll::Ready(result) => {
-                        if retryable
-                            && let (Ok(written), Some(slot)) = (&result, retain_write)
-                        {
-                            *slot = Some(SettledWrite {
-                                chunk,
-                                written: *written,
-                            });
-                        }
                         if let (Err(_), Some(restore)) = (&result, restore) {
                             restore.restore_unless_rewound(pending);
                         }
-                        Poll::Ready(result.map(|_| ()))
+                        if retryable && let Some(slot) = retain_write {
+                            let observed = observed_completion(&result);
+                            *slot = Some(SettledWrite { chunk, result });
+                            Poll::Ready(observed)
+                        } else {
+                            Poll::Ready(result.map(|_| ()))
+                        }
                     }
                 }
             }
@@ -1020,12 +1029,7 @@ impl File {
                         {
                             // The observer reports failure too, but the seek's
                             // caller must still receive the original result.
-                            let observed = result.as_ref().map(|_| ()).map_err(|error| {
-                                error.raw_os_error().map_or_else(
-                                    || io::Error::new(error.kind(), error.to_string()),
-                                    io::Error::from_raw_os_error,
-                                )
-                            });
+                            let observed = observed_completion(&result);
                             *slot = Some(SettledSeek { pos, result });
                             Poll::Ready(observed)
                         } else {
@@ -1181,13 +1185,12 @@ impl File {
             return Poll::Ready(Ok(0));
         }
         let mut pending = this.pending.lock();
-        // A write another operation settled before this retry already
-        // committed its bytes: report it instead of writing them again. Any
-        // other write means it was abandoned.
+        // Report the original outcome even if a new syscall would now
+        // succeed. A different write abandons the saved result.
         if let Some(settled) = this.settled_write.lock().take()
             && buf.starts_with(&settled.chunk)
         {
-            return Poll::Ready(Ok(settled.written));
+            return Poll::Ready(settled.result);
         }
         loop {
             match pending.take() {
