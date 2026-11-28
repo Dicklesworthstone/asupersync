@@ -63,7 +63,7 @@ impl<Caps> Cx<Caps> {
         std::future::poll_fn(|task| {
             // Subscribe before checking to cover concurrent cancellation. Keep
             // the subscription while masked so mask exit can redeliver the wake.
-            registration.refresh(task.waker());
+            registration.subscribe(task.waker());
             if self.checkpoint().is_err() {
                 Poll::Ready(
                     self.cancel_reason()
@@ -132,7 +132,10 @@ impl<Caps> Cx<Caps> {
 }
 
 impl<Caps> Cancelled<'_, Caps> {
-    fn refresh(&mut self, waker: &Waker) {
+    /// Keep this waker subscribed until the wait completes or is dropped.
+    /// Checkpoint-driven selectors keep it even after a masked request, so
+    /// exiting the outer mask can schedule another poll.
+    pub(super) fn subscribe(&mut self, waker: &Waker) {
         let unchanged = self
             .registration
             .as_ref()
@@ -177,7 +180,7 @@ impl<Caps> Future for Cancelled<'_, Caps> {
         if this.observed || this.cx.is_cancel_requested() {
             return this.finish();
         }
-        this.refresh(task.waker());
+        this.subscribe(task.waker());
         if this.cx.is_cancel_requested() {
             this.finish()
         } else {

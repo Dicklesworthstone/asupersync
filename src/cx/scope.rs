@@ -1079,12 +1079,13 @@ impl<'scope, P: Policy> Scope<'scope, P> {
             let mut f2 = std::pin::pin!(f2);
             let decision = {
                 let mut selection = std::pin::pin!(Select::new(f1.as_mut(), f2.as_mut()));
-                let mut cancelled = std::pin::pin!(cx.cancelled());
+                let mut cancelled = cx.cancelled();
                 std::future::poll_fn(|poll_cx| {
                     if let Poll::Ready(result) = selection.as_mut().poll(poll_cx) {
                         return Poll::Ready(Ok(result));
                     }
-                    if cancelled.as_mut().poll(poll_cx).is_ready() && cx.checkpoint().is_err() {
+                    cancelled.subscribe(poll_cx.waker());
+                    if cx.is_cancel_requested() && cx.checkpoint().is_err() {
                         return Poll::Ready(Err(cx
                             .cancel_reason()
                             .unwrap_or_else(|| CancelReason::user("race owner cancelled"))));
@@ -1219,7 +1220,7 @@ impl<'scope, P: Policy> Scope<'scope, P> {
             let mut sleep_pinned = std::pin::pin!(sleep_fut);
 
             let res = {
-                let mut cancelled = std::pin::pin!(cx.cancelled());
+                let mut cancelled = cx.cancelled();
                 std::future::poll_fn(|poll_cx| {
                     // A ready primary wins even when cancellation also wakes
                     // Sleep. Poll it explicitly before either decision so an
@@ -1227,7 +1228,8 @@ impl<'scope, P: Policy> Scope<'scope, P> {
                     if let Poll::Ready(result) = f1_primary.as_mut().poll(poll_cx) {
                         return Poll::Ready(Ok(Either::Left(result)));
                     }
-                    if cancelled.as_mut().poll(poll_cx).is_ready() && cx.checkpoint().is_err() {
+                    cancelled.subscribe(poll_cx.waker());
+                    if cx.is_cancel_requested() && cx.checkpoint().is_err() {
                         return Poll::Ready(Err(cx
                             .cancel_reason()
                             .unwrap_or_else(|| CancelReason::user("hedge owner cancelled"))));
@@ -1382,7 +1384,7 @@ impl<'scope, P: Policy> Scope<'scope, P> {
         // outcomes. This prevents losing loser panic outcomes when multiple
         // tasks become ready in the same poll.
         let selection = {
-            let mut cancelled = std::pin::pin!(cx.cancelled());
+            let mut cancelled = cx.cancelled();
             std::future::poll_fn(|poll_cx| {
                 let mut newly_ready = Vec::new();
 
@@ -1402,7 +1404,8 @@ impl<'scope, P: Policy> Scope<'scope, P> {
                     let chosen = newly_ready[cx.random_usize(newly_ready.len())];
                     return Poll::Ready(Ok(chosen));
                 }
-                if cancelled.as_mut().poll(poll_cx).is_ready() && cx.checkpoint().is_err() {
+                cancelled.subscribe(poll_cx.waker());
+                if cx.is_cancel_requested() && cx.checkpoint().is_err() {
                     return Poll::Ready(Err(cx
                         .cancel_reason()
                         .unwrap_or_else(|| CancelReason::user("race_all owner cancelled"))));
@@ -1926,7 +1929,7 @@ impl<P: Policy> Scope<'_, P> {
         {
             // The explicit owner need not be the task polling this future.
             // Join handles wake on branch completion, not owner cancellation.
-            let mut cancelled = std::pin::pin!(cx.cancelled());
+            let mut cancelled = cx.cancelled();
             std::future::poll_fn(|poll_cx| {
                 for (index, handle) in handles.iter_mut().enumerate() {
                     if outcomes[index].is_some() {
@@ -1948,7 +1951,7 @@ impl<P: Policy> Scope<'_, P> {
                 {
                     return Poll::Ready(());
                 }
-                let _ = cancelled.as_mut().poll(poll_cx);
+                cancelled.subscribe(poll_cx.waker());
                 if cx.checkpoint().is_err() {
                     caller_cancelled = true;
                     return Poll::Ready(());
@@ -2149,12 +2152,12 @@ impl<P: Policy> Scope<'_, P> {
             let handle = &mut attempt[0];
             let mut abort_requested = false;
             let joined = {
-                let mut cancelled = std::pin::pin!(cx.cancelled());
+                let mut cancelled = cx.cancelled();
                 std::future::poll_fn(|poll_cx| {
                     if !abort_requested {
                         // Register before the checkpoint so cancellation of a
                         // different owner task wakes this parked fallback chain.
-                        let _ = cancelled.as_mut().poll(poll_cx);
+                        cancelled.subscribe(poll_cx.waker());
                         if cx.checkpoint().is_err() {
                             let reason = cx
                                 .cancel_reason()
@@ -2254,7 +2257,7 @@ impl<P: Policy> Scope<'_, P> {
         // Phase 1: wait for the operation, the deadline, or caller cancellation.
         let mut caller_cancelled = false;
         let early = {
-            let mut cancelled = std::pin::pin!(cx.cancelled());
+            let mut cancelled = cx.cancelled();
             std::future::poll_fn(|poll_cx| {
                 if let Poll::Ready(joined) = handle.poll_join(poll_cx) {
                     return Poll::Ready(Some(branch_join_to_outcome(joined)));
@@ -2262,7 +2265,7 @@ impl<P: Policy> Scope<'_, P> {
                 // Observe the explicit owner before checking cancellation:
                 // poll_deadline only registers a timer, which might otherwise
                 // be the next wake even when the owner was cancelled earlier.
-                let _ = cancelled.as_mut().poll(poll_cx);
+                cancelled.subscribe(poll_cx.waker());
                 // A driverless owner must retain its wall-clock fallback for
                 // both budget checks and timer registration on every poll.
                 // The child's join above keeps the actual polling context.

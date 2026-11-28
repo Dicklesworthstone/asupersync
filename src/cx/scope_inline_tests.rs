@@ -1022,6 +1022,64 @@ fn race_all_aborted_task_is_drained() {
 }
 
 #[test]
+fn masked_owner_reschedules_parked_races_and_drains_both_children() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Wake, Waker};
+
+    #[derive(Default)]
+    struct WakeCount(AtomicUsize);
+
+    impl Wake for WakeCount {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    for all_handles in [false, true] {
+        for precancelled in [false, true] {
+            let mut state = RuntimeState::new();
+            let cx = test_cx();
+            let region = state.create_root_region(Budget::INFINITE);
+            let scope = test_scope(region, Budget::INFINITE);
+            let (h1, mut t1) = scope
+                .create_stored_task(&mut state, &cx, |_| async { 1_u8 })
+                .unwrap();
+            let (h2, mut t2) = scope
+                .create_stored_task(&mut state, &cx, |_| async { 2_u8 })
+                .unwrap();
+            let mut race = std::pin::pin!(async {
+                if all_handles {
+                    scope.race_all(&cx, vec![h1, h2]).await.map(|(v, _)| v)
+                } else {
+                    scope.race(&cx, h1, h2).await
+                }
+            });
+            let count = Arc::new(WakeCount::default());
+            let waker = Waker::from(Arc::clone(&count));
+            let mut task = Context::from_waker(&waker);
+            let masked_wakes = cx.masked(|| {
+                if !precancelled {
+                    assert!(race.as_mut().poll(&mut task).is_pending());
+                }
+                cx.cancel_with_reason(CancelReason::shutdown());
+                assert!(race.as_mut().poll(&mut task).is_pending());
+                count.0.load(Ordering::SeqCst)
+            });
+            // No participant has run or published a result. Only the owner
+            // leaving its mask can make this otherwise parked race runnable.
+            assert!(count.0.load(Ordering::SeqCst) > masked_wakes);
+            assert!(race.as_mut().poll(&mut task).is_pending());
+            assert!(t1.poll(&mut task).is_ready());
+            assert!(t2.poll(&mut task).is_ready());
+            assert!(matches!(
+                race.as_mut().poll(&mut task),
+                Poll::Ready(Err(JoinError::Cancelled(reason))) if reason.kind == CancelKind::Shutdown
+            ));
+        }
+    }
+}
+
+#[test]
 fn ready_race_result_precedes_same_poll_owner_cancellation() {
     for all_handles in [false, true] {
         let mut state = RuntimeState::new();
