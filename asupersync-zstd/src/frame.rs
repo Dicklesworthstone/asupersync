@@ -18,7 +18,7 @@ pub enum DecodeError {
     Truncated,
     /// The input does not start with a Zstandard (or allowed skippable) frame.
     BadMagic,
-    /// The frame needs a dictionary; dictionaries are not supported.
+    /// The frame names a dictionary but none was provided.
     DictionaryUnsupported,
     /// The frame's window exceeds [`DecodeLimits::max_window`].
     WindowTooLarge,
@@ -40,7 +40,7 @@ impl core::fmt::Display for DecodeError {
         match self {
             Self::Truncated => f.write_str("zstd: input truncated"),
             Self::BadMagic => f.write_str("zstd: not a Zstandard frame"),
-            Self::DictionaryUnsupported => f.write_str("zstd: dictionaries are not supported"),
+            Self::DictionaryUnsupported => f.write_str("zstd: frame requires a dictionary"),
             Self::WindowTooLarge => f.write_str("zstd: window exceeds the decode limit"),
             Self::OutputTooLarge => f.write_str("zstd: output exceeds the decode limit"),
             Self::ContentSizeMissing => {
@@ -145,7 +145,18 @@ fn read_le(input: &[u8], pos: usize, width: usize) -> Result<u64, DecodeError> {
 /// `limits`.
 pub fn decode_all(input: &[u8], limits: &DecodeLimits) -> Result<Vec<u8>, DecodeError> {
     let mut out = Vec::new();
-    decode_frames(input, limits, &mut out)?;
+    decode_frames(input, limits, &mut out, None)?;
+    Ok(out)
+}
+
+/// Decode concatenated frames using the supplied out-of-band dictionary.
+pub fn decode_all_with_dictionary(
+    input: &[u8],
+    limits: &DecodeLimits,
+    dictionary: &crate::Dictionary,
+) -> Result<Vec<u8>, DecodeError> {
+    let mut out = Vec::new();
+    decode_frames(input, limits, &mut out, Some(dictionary))?;
     Ok(out)
 }
 
@@ -166,7 +177,7 @@ pub fn decode_append(
         max_output: start.saturating_add(limits.max_output),
         ..*limits
     };
-    let decoded = decode_frames(input, &absolute, out);
+    let decoded = decode_frames(input, &absolute, out, None);
     if decoded.is_err() {
         out.truncate(start);
     }
@@ -179,13 +190,14 @@ fn decode_frames(
     input: &[u8],
     limits: &DecodeLimits,
     out: &mut Vec<u8>,
+    dictionary: Option<&crate::Dictionary>,
 ) -> Result<(), DecodeError> {
     if input.is_empty() {
         return Err(DecodeError::Truncated);
     }
     let mut pos = 0;
     while pos < input.len() {
-        pos += decode_frame(&input[pos..], limits, out)?;
+        pos += decode_frame(&input[pos..], limits, out, dictionary)?;
     }
     Ok(())
 }
@@ -216,6 +228,7 @@ fn decode_frame(
     input: &[u8],
     limits: &DecodeLimits,
     out: &mut Vec<u8>,
+    dictionary: Option<&crate::Dictionary>,
 ) -> Result<usize, DecodeError> {
     let magic = u32::try_from(read_le(input, 0, 4)?).map_err(|_| DecodeError::BadMagic)?;
     if magic & SKIPPABLE_MAGIC_MASK == SKIPPABLE_MAGIC {
@@ -262,9 +275,7 @@ fn decode_frame(
         let size = base + (base / 8) * u64::from(window_descriptor & 7);
         Some(usize::try_from(size).unwrap_or(usize::MAX))
     };
-    if dictionary_id_size > 0 && read_le(input, pos, dictionary_id_size)? != 0 {
-        return Err(DecodeError::DictionaryUnsupported);
-    }
+    crate::Dictionary::check_id(dictionary, read_le(input, pos, dictionary_id_size)?)?;
     pos += dictionary_id_size;
     let content_size = if content_size_width == 0 {
         None
@@ -317,8 +328,7 @@ fn decode_frame(
         block_maximum: window.min(MAX_BLOCK_OUTPUT),
         limit,
     };
-    let mut huffman: Option<HuffmanTable> = None;
-    let mut sequences = SequenceState::new()?;
+    let (mut sequences, mut huffman) = SequenceState::start_frame(dictionary)?;
     let mut literals = Vec::new();
     loop {
         let header = u32::try_from(read_le(input, pos, 3)?).map_err(|_| DecodeError::Truncated)?;

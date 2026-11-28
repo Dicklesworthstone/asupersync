@@ -5,7 +5,7 @@
 //! build them with `new` and the `with_*` methods.
 //!
 //! Work in progress, tracked by `br-asupersync-t1fblr`. The decoder is
-//! complete for frames without dictionaries. The encoder stores
+//! supports plain frames and frames using explicitly supplied dictionaries. The encoder stores
 //! ([`Level::Store`]) or compresses with greedy matching ([`Level::Fast`])
 //! or double-hash matching with one-byte lookahead ([`Level::DoubleFast`]).
 //! For backup or image data, [`Level::LongDistance`] also finds unaligned
@@ -31,6 +31,7 @@
 #![forbid(unsafe_code)]
 
 mod bitio;
+mod dictionary;
 mod encode;
 mod frame;
 mod fse;
@@ -44,10 +45,13 @@ mod stream_decode;
 mod transfer;
 pub mod xxhash64;
 
+pub use dictionary::Dictionary;
 pub use encode::{
     EncodeParams, Level, LongDistanceWindow, encode_all, encode_all_with_window, encode_into,
 };
-pub use frame::{DecodeError, DecodeLimits, decode_all, decode_append, decode_into};
+pub use frame::{
+    DecodeError, DecodeLimits, decode_all, decode_all_with_dictionary, decode_append, decode_into,
+};
 pub use stream::{StreamEncodeError, StreamEncoder, StreamProgress, StreamStatus};
 pub use stream_decode::StreamDecoder;
 pub use transfer::{DecodeTransfer, EncodeTransfer, TransferProgress};

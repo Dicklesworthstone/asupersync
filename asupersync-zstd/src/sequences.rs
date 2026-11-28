@@ -118,6 +118,7 @@ const MAX_OFFSET_CODE: u8 = 31;
 /// Per-frame sequence decoding state: the previous block's tables (for
 /// Repeat mode), the predefined tables, and the repeat-offset history.
 pub struct SequenceState {
+    pub(crate) dictionary: Option<crate::Dictionary>,
     previous: [Option<DecodeTable>; 3],
     predefined: [DecodeTable; 3],
     repeat_offsets: [usize; 3],
@@ -134,6 +135,7 @@ impl SequenceState {
             DecodeTable::new(counts, log).map_err(|_| DecodeError::Malformed("predefined table"))
         };
         Ok(Self {
+            dictionary: None,
             previous: [None, None, None],
             predefined: [
                 predefined(&LITERALS_LENGTH_DEFAULT, LITERALS_LENGTH_DEFAULT_LOG)?,
@@ -142,6 +144,33 @@ impl SequenceState {
             ],
             repeat_offsets: [1, 4, 8],
         })
+    }
+
+    pub(crate) fn dictionary_tables(
+        input: &[u8],
+        pos: &mut usize,
+    ) -> Result<[DecodeTable; 3], DecodeError> {
+        let mut state = Self::new()?;
+        let offset = state.table(OFFSET, 2, input, pos)?;
+        let ml = state.table(MATCH_LENGTH, 2, input, pos)?;
+        let ll = state.table(LITERALS_LENGTH, 2, input, pos)?;
+        Ok([ll, offset, ml])
+    }
+
+    pub(crate) fn start_frame(
+        dictionary: Option<&crate::Dictionary>,
+    ) -> Result<(Self, Option<crate::huffman::HuffmanTable>), DecodeError> {
+        let mut state = Self::new()?;
+        state.dictionary = dictionary.cloned();
+        let huffman =
+            dictionary
+                .and_then(crate::Dictionary::initial)
+                .map(|(h, tables, offsets)| {
+                    state.previous = tables.clone().map(Some);
+                    state.repeat_offsets = *offsets;
+                    h.clone()
+                });
+        Ok((state, huffman))
     }
 
     /// Selects the table of one symbol type from its compression mode,
@@ -379,7 +408,18 @@ pub fn decode_sequences(
         let match_length =
             usize::try_from(match_length).map_err(|_| DecodeError::Malformed("match length"))?;
         let history = out.len() - frame_start;
-        if offset == 0 || offset > history || offset > window {
+        let dict_back = offset.saturating_sub(history);
+        let dictionary_part = if dict_back > 0 && history <= window {
+            state.dictionary.as_ref().and_then(|d| {
+                d.content()
+                    .len()
+                    .checked_sub(dict_back)
+                    .map(|start| &d.content()[start..start + dict_back.min(match_length)])
+            })
+        } else {
+            None
+        };
+        if offset == 0 || ((offset > history || offset > window) && dictionary_part.is_none()) {
             return Err(DecodeError::Malformed(
                 "offset beyond the available history",
             ));
@@ -390,7 +430,11 @@ pub fn decode_sequences(
             ));
         }
         room(out, match_length, limit)?;
-        copy_match(out, offset, match_length);
+        let from_dict = dictionary_part.unwrap_or_default();
+        out.extend_from_slice(from_dict);
+        if match_length > from_dict.len() {
+            copy_match(out, offset, match_length - from_dict.len());
+        }
 
         if index + 1 < count {
             // States update literals length, match length, then offset.

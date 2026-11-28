@@ -32,7 +32,12 @@ struct FrameState {
 }
 
 impl FrameState {
-    fn parse(header: &[u8], limits: DecodeLimits, total: usize) -> Result<Self, DecodeError> {
+    fn parse(
+        header: &[u8],
+        limits: DecodeLimits,
+        total: usize,
+        dictionary: Option<&crate::Dictionary>,
+    ) -> Result<Self, DecodeError> {
         let descriptor = header[0];
         let single = descriptor & 0x20 != 0;
         let dictionary_width = [0, 1, 2, 4][usize::from(descriptor & 3)];
@@ -45,9 +50,10 @@ impl FrameState {
             let base = 1_u64 << (10 + u32::from(value >> 3));
             base + (base / 8) * u64::from(value & 7)
         };
-        if little_endian(&header[pos..pos + dictionary_width]) != 0 {
-            return Err(DecodeError::DictionaryUnsupported);
-        }
+        crate::Dictionary::check_id(
+            dictionary,
+            little_endian(&header[pos..pos + dictionary_width]),
+        )?;
         pos += dictionary_width;
         let width = header.len() - pos;
         let content_size = if width == 0 {
@@ -71,14 +77,15 @@ impl FrameState {
         if content_size.is_some_and(|size| size > limits.max_output.saturating_sub(total)) {
             return Err(DecodeError::OutputTooLarge);
         }
+        let (sequences, huffman) = SequenceState::start_frame(dictionary)?;
         Ok(Self {
             window,
             content_size,
             produced: 0,
             checksum: descriptor & 4 != 0,
             hasher: Xxh64::new(0),
-            huffman: None,
-            sequences: SequenceState::new()?,
+            huffman,
+            sequences,
             literals: Vec::new(),
             history: Vec::new(),
             emitted: 0,
@@ -95,6 +102,11 @@ impl FrameState {
         // Compact only once per window, not once per block. Offsets are still
         // limited to one window by decode_sequences. The extra retained window
         // amortizes the copy cost without retaining the entire frame.
+        // Once the frame has passed the window, compaction must never make
+        // a shorter retained history look like the beginning of the frame.
+        if self.produced > self.window {
+            self.sequences.dictionary = None;
+        }
         if self.history.len().saturating_sub(self.window) >= self.window {
             let keep = self.history.len().min(self.window);
             let start = self.history.len() - keep;
@@ -157,7 +169,7 @@ impl FrameState {
 }
 
 /// Incrementally decodes concatenated Zstandard frames without retaining an
-/// entire encoded or decoded frame. Dictionaries are not supported.
+/// entire encoded or decoded frame. Use [`Self::with_dictionary`] for dictionary frames.
 ///
 /// Input and output are caller-owned slices. `decode` accepts a prefix, emits
 /// a prefix, and reports both lengths. Preserve unconsumed input. Output
@@ -210,6 +222,7 @@ impl FrameState {
 /// ```
 pub struct StreamDecoder {
     limits: DecodeLimits,
+    dictionary: Option<crate::Dictionary>,
     stage: Stage,
     input: Vec<u8>,
     frame: Option<FrameState>,
@@ -237,6 +250,7 @@ impl StreamDecoder {
     pub fn new(limits: DecodeLimits) -> Self {
         Self {
             limits,
+            dictionary: None,
             stage: Stage::Magic,
             input: Vec::new(),
             frame: None,
@@ -244,6 +258,15 @@ impl StreamDecoder {
             saw_frame: false,
             finishing: false,
             error: None,
+        }
+    }
+
+    /// Create a streaming decoder using this dictionary at the start of each frame.
+    #[must_use]
+    pub fn with_dictionary(limits: DecodeLimits, dictionary: crate::Dictionary) -> Self {
+        Self {
+            dictionary: Some(dictionary),
+            ..Self::new(limits)
         }
     }
 
@@ -370,7 +393,12 @@ impl StreamDecoder {
                         Stage::Header(1 + usize::from(!single) + dictionary_width + content_width);
                 }
                 Stage::Header(_) => {
-                    self.frame = Some(FrameState::parse(&self.input, self.limits, self.total)?);
+                    self.frame = Some(FrameState::parse(
+                        &self.input,
+                        self.limits,
+                        self.total,
+                        self.dictionary.as_ref(),
+                    )?);
                     self.input.clear();
                     self.stage = Stage::BlockHeader;
                 }
