@@ -69,7 +69,9 @@ never read (`src/net/atp/transport_common/codec.rs`, br-asupersync-t1fblr.16).
 - With no offer, no accept, or an older peer on either side, the wire stays
   exactly as described above.
 
-For full TCP transfers the receiver advertises four decode slots. When consecutive
+For full TCP transfers the receiver advertises four decode slots. Native QUIC
+source-stream receivers advertise four slots when a blocking pool is available
+and one otherwise. When consecutive
 compressed chunks of an entry are already buffered, up to four can decode on the
 runtime's blocking pool. The receiver stages and hashes their raw bytes in wire
 order. A partial next frame can wait while the preceding chunk is written.

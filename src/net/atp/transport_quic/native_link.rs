@@ -9057,6 +9057,40 @@ fn source_stream_data_frame(
         .map_err(|error| QuicTransportError::Frame(error.to_string()))
 }
 
+#[path = "native_link_source_decode.rs"]
+mod source_decode;
+
+fn refuse_source_chunk(reason: String) -> QuicTransportError {
+    QuicTransportError::Integrity(format!("compressed source stream frame: {reason}"))
+}
+
+fn source_stream_frame_payload(
+    frame: &Frame,
+    index: u32,
+    offset: u64,
+) -> Result<&[u8], QuicTransportError> {
+    if frame.frame_type() != FrameType::ObjectData {
+        return Err(refuse_source_chunk(format!(
+            "{:?} where ObjectData was due",
+            frame.frame_type()
+        )));
+    }
+    let payload = frame.payload();
+    let (head, chunk) = payload
+        .split_at_checked(12)
+        .ok_or_else(|| refuse_source_chunk("shorter than its 12-byte header".to_string()))?;
+    let frame_index = u32::from_be_bytes([head[0], head[1], head[2], head[3]]);
+    let frame_offset = u64::from_be_bytes([
+        head[4], head[5], head[6], head[7], head[8], head[9], head[10], head[11],
+    ]);
+    if (frame_index, frame_offset) != (index, offset) {
+        return Err(refuse_source_chunk(format!(
+            "entry {frame_index} at {frame_offset}, expected entry {index} at {offset}"
+        )));
+    }
+    Ok(chunk)
+}
+
 /// The raw bytes a compressed-mode source-stream frame carries for the entry
 /// `index` at `offset`, with `remaining` bytes still to come. The frame must
 /// be the next `ObjectData` frame of that entry, carry at least one byte,
@@ -9070,41 +9104,20 @@ fn source_stream_frame_chunk<'a>(
     remaining: u64,
     scratch: &'a mut Vec<u8>,
 ) -> Result<&'a [u8], QuicTransportError> {
-    let refuse = |reason: String| {
-        QuicTransportError::Integrity(format!("compressed source stream frame: {reason}"))
-    };
-    if frame.frame_type() != FrameType::ObjectData {
-        return Err(refuse(format!(
-            "{:?} where ObjectData was due",
-            frame.frame_type()
-        )));
-    }
-    let payload = frame.payload();
-    let (head, chunk) = payload
-        .split_at_checked(12)
-        .ok_or_else(|| refuse("shorter than its 12-byte header".to_string()))?;
-    let frame_index = u32::from_be_bytes([head[0], head[1], head[2], head[3]]);
-    let frame_offset = u64::from_be_bytes([
-        head[4], head[5], head[6], head[7], head[8], head[9], head[10], head[11],
-    ]);
-    if (frame_index, frame_offset) != (index, offset) {
-        return Err(refuse(format!(
-            "entry {frame_index} at {frame_offset}, expected entry {index} at {offset}"
-        )));
-    }
+    let chunk = source_stream_frame_payload(frame, index, offset)?;
     let raw = match frame.header.extensions.get(&codec::CHUNK_CODEC_EXTENSION) {
         Some(record) => {
             codec::decompress_chunk(record, Some(accept), remaining, chunk, scratch)
-                .map_err(|error| refuse(error.to_string()))?;
+                .map_err(|error| refuse_source_chunk(error.to_string()))?;
             scratch.as_slice()
         }
         None => chunk,
     };
     if raw.is_empty() {
-        return Err(refuse("an empty chunk".to_string()));
+        return Err(refuse_source_chunk("an empty chunk".to_string()));
     }
     if u64::try_from(raw.len()).unwrap_or(u64::MAX) > remaining {
-        return Err(refuse(format!(
+        return Err(refuse_source_chunk(format!(
             "{} bytes where the entry lacks {remaining}",
             raw.len()
         )));
@@ -11629,6 +11642,7 @@ async fn receive_compressed_source_stream_entries(
     let mut frames = AtpFrameCodec::with_max_frame_size(max_frame);
     let mut pending = BytesMut::new();
     let mut scratch = Vec::new();
+    let mut batch = source_decode::Batch::default();
     let mut received = 0u64;
     let mut wire = 0u64;
     for (entry_index, entry) in manifest.entries.iter().enumerate() {
@@ -11642,39 +11656,54 @@ async fn receive_compressed_source_stream_entries(
         let mut entry_offset = 0u64;
         while entry_offset < entry.size {
             cx.checkpoint().map_err(|_| QuicTransportError::Cancelled)?;
-            let frame = loop {
-                if let Some(frame) = frames
-                    .decode(&mut pending)
-                    .map_err(|error| QuicTransportError::Frame(error.to_string()))?
-                {
-                    break frame;
-                }
-                let bytes = read_native_source_stream_chunk(
+            let remaining = entry.size - entry_offset;
+            if batch.is_empty() {
+                let frame = loop {
+                    if let Some(frame) = frames
+                        .decode(&mut pending)
+                        .map_err(|error| QuicTransportError::Frame(error.to_string()))?
+                    {
+                        break frame;
+                    }
+                    let bytes = read_native_source_stream_chunk(
+                        cx,
+                        link,
+                        stream,
+                        super::QUIC_SOURCE_STREAM_READ_CHUNK,
+                        config.idle_timeout,
+                    )
+                    .await?;
+                    if bytes.is_empty() {
+                        return Err(QuicTransportError::Integrity(format!(
+                            "source stream ended before entry {} completed ({} of {} bytes)",
+                            entry.index, entry_offset, entry.size
+                        )));
+                    }
+                    wire = wire.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+                    pending.extend_from_slice(&bytes);
+                };
+                batch.fill(
                     cx,
-                    link,
-                    stream,
-                    super::QUIC_SOURCE_STREAM_READ_CHUNK,
-                    config.idle_timeout,
+                    frame,
+                    &mut frames,
+                    &mut pending,
+                    accept,
+                    entry.index,
+                    entry_offset,
+                    remaining,
+                );
+            }
+            let mut slot = batch.pop()?;
+            let chunk = slot
+                .bytes(
+                    cx,
+                    accept,
+                    entry.index,
+                    entry_offset,
+                    remaining,
+                    &mut scratch,
                 )
                 .await?;
-                if bytes.is_empty() {
-                    return Err(QuicTransportError::Integrity(format!(
-                        "source stream ended before entry {} completed ({} of {} bytes)",
-                        entry.index, entry_offset, entry.size
-                    )));
-                }
-                wire = wire.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
-                pending.extend_from_slice(&bytes);
-            };
-            let remaining = entry.size.saturating_sub(entry_offset);
-            let chunk = source_stream_frame_chunk(
-                &frame,
-                accept,
-                entry.index,
-                entry_offset,
-                remaining,
-                &mut scratch,
-            )?;
             staged_entry.write_range(entry, entry_offset, chunk).await?;
             let n = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
             entry_offset = entry_offset.saturating_add(n);
@@ -11948,10 +11977,11 @@ async fn run_receiver_session(
             .get(&codec::CODEC_OFFER_EXTENSION)
             .and_then(|bytes| CodecOffer::from_bytes(bytes))
             .and_then(|offer| {
-                codec::negotiate(
-                    &codec::local_decode_capability(QUIC_SOURCE_STREAM_CODEC_MAX_CHUNK),
-                    &offer,
-                )
+                let mut local = codec::local_decode_capability(QUIC_SOURCE_STREAM_CODEC_MAX_CHUNK);
+                if cx.blocking_pool_handle().is_some() {
+                    local.decode_slots = source_decode::MAX_SLOTS;
+                }
+                codec::negotiate(&local, &offer)
             })
     } else {
         None
