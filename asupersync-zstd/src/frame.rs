@@ -206,9 +206,48 @@ fn decode_frames(
     }
     let mut pos = 0;
     while pos < input.len() {
-        pos += decode_frame(&input[pos..], limits, out, dictionary)?;
+        pos += decode_frame(&input[pos..], limits, out, dictionary, None)?;
     }
     Ok(())
+}
+
+/// Append exactly one ordinary Zstandard frame of a known uncompressed size.
+///
+/// For length-delimited records such as ATP chunks. The frame must declare
+/// `expected_size` and occupy the entire input. Skippable frames and trailing
+/// bytes are refused. Limits apply to this frame independently of any prefix
+/// in `out`. On error, `out` retains its original contents.
+pub fn decode_exact_frame_append(
+    input: &[u8],
+    out: &mut Vec<u8>,
+    expected_size: usize,
+    limits: &DecodeLimits,
+) -> Result<(), DecodeError> {
+    let start = out.len();
+    if expected_size > limits.max_output {
+        return Err(DecodeError::OutputTooLarge);
+    }
+    let bounded = DecodeLimits {
+        max_output: start
+            .checked_add(expected_size)
+            .ok_or(DecodeError::OutputTooLarge)?,
+        require_content_size: true,
+        allow_skippable_frames: false,
+        ..*limits
+    };
+    let result = decode_frame(input, &bounded, out, None, Some(expected_size)).and_then(|used| {
+        if used == input.len() {
+            Ok(())
+        } else {
+            Err(DecodeError::Malformed(
+                "trailing bytes after a single frame",
+            ))
+        }
+    });
+    if result.is_err() {
+        out.truncate(start);
+    }
+    result
 }
 
 /// Decodes every frame in `input` into `out`, which also bounds the output:
@@ -238,6 +277,7 @@ fn decode_frame(
     limits: &DecodeLimits,
     out: &mut Vec<u8>,
     dictionary: Option<&crate::Dictionary>,
+    expected_size: Option<usize>,
 ) -> Result<usize, DecodeError> {
     let magic = u32::try_from(read_le(input, 0, 4)?).map_err(|_| DecodeError::BadMagic)?;
     if magic & SKIPPABLE_MAGIC_MASK == SKIPPABLE_MAGIC {
@@ -282,7 +322,7 @@ fn decode_frame(
         let log = 10 + u32::from(window_descriptor >> 3);
         let base = 1_u64 << log;
         let size = base + (base / 8) * u64::from(window_descriptor & 7);
-        Some(usize::try_from(size).unwrap_or(usize::MAX))
+        Some(usize::try_from(size).map_err(|_| DecodeError::WindowTooLarge)?)
     };
     crate::Dictionary::check_id(dictionary, read_le(input, pos, dictionary_id_size)?)?;
     pos += dictionary_id_size;
@@ -296,7 +336,7 @@ fn decode_frame(
         } else {
             value
         };
-        Some(usize::try_from(value).unwrap_or(usize::MAX))
+        Some(usize::try_from(value).map_err(|_| DecodeError::OutputTooLarge)?)
     };
     let window = if single_segment {
         content_size
@@ -310,8 +350,11 @@ fn decode_frame(
     if limits.require_content_size && content_size.is_none() {
         return Err(DecodeError::ContentSizeMissing);
     }
+    if expected_size.is_some() && content_size != expected_size {
+        return Err(DecodeError::ContentSizeMismatch);
+    }
     if let Some(declared) = content_size
-        && out.len().saturating_add(declared) > limits.max_output
+        && declared > limits.max_output.saturating_sub(out.len())
     {
         return Err(DecodeError::OutputTooLarge);
     }
@@ -484,6 +527,36 @@ mod tests {
             );
             assert_eq!(exact, out, "{label}");
         }
+    }
+
+    #[test]
+    fn exact_frame_append_is_atomic_and_preserves_concatenated_stream_support() {
+        use crate::{EncodeParams, Level, decode_exact_frame_append, encode_all};
+
+        let limits = DecodeLimits::new(32);
+        let params = EncodeParams::new(Level::Store).with_checksum(true);
+        let frame = encode_all(b"record", &params);
+        let empty = encode_all(b"", &params);
+        let concat = [frame.as_slice(), &empty].concat();
+        assert_eq!(decode_all(&concat, &limits).unwrap(), b"record");
+
+        let mut out = b"prefix".to_vec();
+        let mut broken = frame.clone();
+        *broken.last_mut().unwrap() ^= 1;
+        for (payload, size) in [
+            (concat.as_slice(), 6),
+            (&frame, 7),
+            (&frame, 5),
+            (&broken, 6),
+            (&frame[..frame.len() - 1], 6),
+            (&[0x50, 0x2a, 0x4d, 0x18, 0, 0, 0, 0], 0),
+        ] {
+            assert!(decode_exact_frame_append(payload, &mut out, size, &limits).is_err());
+            assert_eq!(out, b"prefix");
+        }
+        decode_exact_frame_append(&empty, &mut out, 0, &limits).unwrap();
+        decode_exact_frame_append(&frame, &mut out, 6, &limits).unwrap();
+        assert_eq!(out, b"prefixrecord");
     }
 
     #[test]

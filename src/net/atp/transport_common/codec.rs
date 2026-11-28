@@ -624,14 +624,8 @@ pub fn decompress_chunk(
     // Decoding appends to the cleared scratch buffer, so a receiver reuses
     // one allocation for every chunk, with no zero fill and no copy.
     out.clear();
-    let written = asupersync_zstd::decode_append(payload, out, &limits)
-        .map_err(|error| ChunkCodecError::Corrupt(error.to_string()))?;
-    if written != raw_len {
-        return Err(ChunkCodecError::Corrupt(format!(
-            "decoded {written} bytes, declared {raw_len}"
-        )));
-    }
-    Ok(())
+    asupersync_zstd::decode_exact_frame_append(payload, out, raw_len, &limits)
+        .map_err(|error| ChunkCodecError::Corrupt(error.to_string()))
 }
 
 /// Decoding without the `zstd` feature: this build never accepts a codec,

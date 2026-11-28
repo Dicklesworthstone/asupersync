@@ -524,6 +524,24 @@ mod zstd {
     }
 
     #[test]
+    fn negotiated_chunk_requires_one_frame_even_if_combined_raw_length_matches() {
+        let accept = session();
+        let (_, first) = compress_chunk(&accept, &[1; 512]).unwrap();
+        let (_, second) = compress_chunk(&accept, &[2; 512]).unwrap();
+        let joined = [first.as_slice(), second.as_slice()].concat();
+        let record = ChunkCodec::new(WireCodec::Zstd, 1024).to_bytes();
+        let mut out = Vec::new();
+        assert!(matches!(
+            decompress_chunk(&record, Some(&accept), 1024, &joined, &mut out),
+            Err(ChunkCodecError::Corrupt(_))
+        ));
+        assert!(out.is_empty());
+        let record = ChunkCodec::new(WireCodec::Zstd, 512).to_bytes();
+        decompress_chunk(&record, Some(&accept), 512, &second, &mut out).unwrap();
+        assert_eq!(out, [2; 512]);
+    }
+
+    #[test]
     fn hostile_chunks_are_refused_before_allocation() {
         let accept = session();
         let (chunk, payload) = compress_chunk(&accept, &[0; 1000]).unwrap();

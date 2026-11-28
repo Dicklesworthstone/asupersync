@@ -56,7 +56,8 @@ pub use encode::{
     EncodeParams, Level, LongDistanceWindow, encode_all, encode_all_with_window, encode_into,
 };
 pub use frame::{
-    DecodeError, DecodeLimits, decode_all, decode_all_with_dictionary, decode_append, decode_into,
+    DecodeError, DecodeLimits, decode_all, decode_all_with_dictionary, decode_append,
+    decode_exact_frame_append, decode_into,
 };
 pub use stream::{StreamEncodeError, StreamEncoder, StreamProgress, StreamStatus};
 pub use stream_decode::StreamDecoder;
