@@ -124,11 +124,20 @@ pub fn encode_all_with_window(
     params: &EncodeParams,
     max_window_log: u8,
 ) -> Option<Vec<u8>> {
+    encode_with_window(input, params, max_window_log, None)
+}
+
+pub(crate) fn encode_with_window(
+    input: &[u8],
+    params: &EncodeParams,
+    max_window_log: u8,
+    dictionary: Option<&DictionaryEncoder>,
+) -> Option<Vec<u8>> {
     if max_window_log < 10 && input.len() > 1_usize << max_window_log {
         return None;
     }
     let mut out = Vec::new();
-    encode_with_limit(input, params, max_window_log, None, &mut out);
+    encode_with_limit(input, params, max_window_log, dictionary, &mut out);
     Some(out)
 }
 

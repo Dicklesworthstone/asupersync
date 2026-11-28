@@ -38,6 +38,18 @@ impl DictionaryEncoder {
         out
     }
 
+    /// Encode one dictionary frame within the decoder's negotiated window.
+    /// Returns `None` when a window below 1 KiB cannot represent the input.
+    #[must_use]
+    pub fn encode_all_with_window(
+        &self,
+        input: &[u8],
+        params: &EncodeParams,
+        max_window_log: u8,
+    ) -> Option<Vec<u8>> {
+        crate::encode::encode_with_window(input, params, max_window_log, Some(self))
+    }
+
     /// Append one complete dictionary frame to the destination.
     pub fn encode_into(&self, input: &[u8], params: &EncodeParams, out: &mut Vec<u8>) {
         encode_with_limit(input, params, u8::MAX, Some(self), out);

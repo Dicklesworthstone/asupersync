@@ -95,6 +95,19 @@ impl Dictionary {
     pub fn id(&self) -> u32 {
         self.0.id
     }
+
+    /// Append decoded frames using this dictionary as each frame's initial
+    /// history. Limits apply to the appended bytes. On error, earlier contents
+    /// of `out` are preserved.
+    pub fn decode_append(
+        &self,
+        input: &[u8],
+        out: &mut Vec<u8>,
+        limits: &crate::DecodeLimits,
+    ) -> Result<usize, DecodeError> {
+        crate::frame::decode_append_with_history(input, out, limits, Some(self))
+    }
+
     pub(crate) fn content(&self) -> &[u8] {
         &self.0.content
     }

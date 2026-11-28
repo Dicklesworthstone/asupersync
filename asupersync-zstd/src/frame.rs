@@ -172,12 +172,21 @@ pub fn decode_append(
     out: &mut Vec<u8>,
     limits: &DecodeLimits,
 ) -> Result<usize, DecodeError> {
+    decode_append_with_history(input, out, limits, None)
+}
+
+pub(crate) fn decode_append_with_history(
+    input: &[u8],
+    out: &mut Vec<u8>,
+    limits: &DecodeLimits,
+    dictionary: Option<&crate::Dictionary>,
+) -> Result<usize, DecodeError> {
     let start = out.len();
     let absolute = DecodeLimits {
         max_output: start.saturating_add(limits.max_output),
         ..*limits
     };
-    let decoded = decode_frames(input, &absolute, out, None);
+    let decoded = decode_frames(input, &absolute, out, dictionary);
     if decoded.is_err() {
         out.truncate(start);
     }
