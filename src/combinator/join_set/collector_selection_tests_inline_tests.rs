@@ -145,6 +145,45 @@ fn dropped_bounded_wait_preserves_members_and_retires_only_its_subscription() {
 }
 
 #[test]
+fn public_spawn_order_drains_yield_only_between_ready_batches() {
+    let cx = Cx::for_testing();
+    let scope = Scope::<FailFast>::new(RegionId::new_for_test(6, 0), Budget::INFINITE);
+    for count in [0_u16, 64, 65, 128, 130] {
+        for cancel in [false, true] {
+            let mut set = JoinSet::new(&scope);
+            for index in 0..count {
+                let (send, handle) = member(u32::from(index) + 1);
+                set.insert_member(handle);
+                send.send(&cx, Ok(Ok(index))).unwrap();
+            }
+            let wakes = Arc::new(WakeCount::default());
+            let waker = Waker::from(Arc::clone(&wakes));
+            let mut task = Context::from_waker(&waker);
+            let mut draining = Box::pin(async {
+                if cancel {
+                    set.cancel_all(&cx).await
+                } else {
+                    set.join_all(&cx).await
+                }
+            });
+            let expected_yields = usize::from(count.saturating_sub(1)) / 64;
+            for notifications in 1..=expected_yields {
+                assert!(draining.as_mut().poll(&mut task).is_pending());
+                assert_eq!(wakes.0.load(Ordering::SeqCst), notifications);
+            }
+            let Poll::Ready(outcomes) = draining.as_mut().poll(&mut task) else {
+                panic!("a completed final batch must return without another wake");
+            };
+            assert_eq!(wakes.0.load(Ordering::SeqCst), expected_yields);
+            let values = outcomes
+                .into_iter()
+                .map(|outcome| outcome.expect("published value"));
+            assert!(values.eq(0..count));
+        }
+    }
+}
+
+#[test]
 fn selection_drain_yields_between_ready_spawn_order_batches() {
     let cx = Cx::for_testing();
     let scope = Scope::<FailFast>::new(RegionId::new_for_test(4, 0), Budget::INFINITE);

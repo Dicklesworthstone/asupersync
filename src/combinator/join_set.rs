@@ -389,9 +389,30 @@ where
     /// [`Outcome::Panicked`]. Completed members are no longer abort-on-drop
     /// targets after the drain finishes. Dropping this future before completion
     /// requests cancellation of every remaining member, including members whose
-    /// join has not yet been polled; region close remains the drain backstop.
-    pub async fn join_all(mut self, cx: &Cx) -> Vec<Outcome<T, E>> {
-        self.drain_all(cx).await
+    /// join has not yet been polled, before dropping collected outcomes. Large
+    /// runs of ready members yield cooperatively between batches. Region close
+    /// remains the drain backstop.
+    pub async fn join_all(self, cx: &Cx) -> Vec<Outcome<T, E>> {
+        let count = self.members.len();
+        let mut outcomes = Vec::with_capacity(count);
+        // Locals drop in reverse declaration order. The set must cancel the
+        // unfinished suffix before arbitrary value or error destructors run.
+        let mut members = self;
+        for member in members.members.values_mut() {
+            let outcome = join_to_outcome(member.handle.join(cx).await);
+            members.summary.record(&outcome);
+            outcomes.push(outcome);
+            if outcomes.len() < count
+                && outcomes
+                    .len()
+                    .is_multiple_of(Self::SELECTION_CANDIDATES_PER_POLL)
+            {
+                crate::runtime::yield_now().await;
+            }
+        }
+        members.members.clear();
+        members.ready.candidates.lock().clear();
+        outcomes
     }
 
     /// Waits for the next member to complete and returns its terminal outcome.
@@ -483,15 +504,11 @@ where
     /// This is the explicit-reason form used by higher-level combinators that
     /// need cancellation attribution stronger than ordinary user aborts, such
     /// as `RaceLost` loser-drain verification.
-    pub async fn cancel_all_with_reason(
-        mut self,
-        cx: &Cx,
-        reason: CancelReason,
-    ) -> Vec<Outcome<T, E>> {
+    pub async fn cancel_all_with_reason(self, cx: &Cx, reason: CancelReason) -> Vec<Outcome<T, E>> {
         for member in self.members.values() {
             member.handle.abort_with_reason(reason.clone());
         }
-        self.drain_all(cx).await
+        self.join_all(cx).await
     }
 
     /// Returns the terminal-outcome summary observed so far by collection
@@ -504,22 +521,6 @@ where
     #[must_use]
     pub fn summary(&self) -> JoinSummary {
         self.summary
-    }
-
-    async fn drain_all(&mut self, cx: &Cx) -> Vec<Outcome<T, E>> {
-        // TaskHandle drop does not cancel its task. Retain every handle in
-        // the cancellation-owning set across each await, so dropping this
-        // drain cannot abandon the not-yet-joined suffix. Iterating in place
-        // also preserves linear work for large spawn-order collections.
-        let mut outcomes = Vec::with_capacity(self.members.len());
-        for member in self.members.values_mut() {
-            let outcome = join_to_outcome(member.handle.join(cx).await);
-            self.summary.record(&outcome);
-            outcomes.push(outcome);
-        }
-        self.members.clear();
-        self.ready.candidates.lock().clear();
-        outcomes
     }
 
     fn trace_member_spawn(
@@ -580,7 +581,7 @@ where
         // finished; region close remains the quiescence backstop. Explicit
         // TaskHandle::abort can strengthen a completed task's reason, so do
         // not use it on terminal members during implicit ownership cleanup.
-        // This also protects completed prefixes retained by drain_all. A
+        // This also protects completed prefixes retained by join_all. A
         // member that published its result is terminal even before the
         // scheduler retires its record, which is when is_finished() turns true.
         for member in self.members.values() {

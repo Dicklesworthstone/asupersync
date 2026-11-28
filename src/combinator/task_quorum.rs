@@ -520,6 +520,8 @@ mod drop_order_tests {
         OwnerValue,
         OwnerError,
         FailFastValue,
+        JoinAllValue,
+        JoinAllError,
     }
 
     // A watchdog bounds a broken cancellation path; it is not the state
@@ -621,8 +623,14 @@ mod drop_order_tests {
                 panic_on_drop,
             }));
             let outcome = match prefix {
-                Prefix::Value | Prefix::OwnerValue | Prefix::FailFastValue => Ok(probe),
-                Prefix::Error | Prefix::FirstOkError | Prefix::OwnerError => Err(probe),
+                Prefix::Value
+                | Prefix::OwnerValue
+                | Prefix::FailFastValue
+                | Prefix::JoinAllValue => Ok(probe),
+                Prefix::Error
+                | Prefix::FirstOkError
+                | Prefix::OwnerError
+                | Prefix::JoinAllError => Err(probe),
             };
             assert!(prefix_send.send_blocking(outcome).is_ok());
             let prefix_id = prefix_id.recv(&cx).await.unwrap();
@@ -655,6 +663,9 @@ mod drop_order_tests {
                     }),
                     Prefix::FailFastValue => Box::pin(async {
                         let _ = set.try_join_all(&cx).await;
+                    }),
+                    Prefix::JoinAllValue | Prefix::JoinAllError => Box::pin(async {
+                        let _ = set.join_all(&cx).await;
                     }),
                 };
             poll_fn(|task| {
@@ -710,6 +721,19 @@ mod drop_order_tests {
         assert_eq!(report.live_tasks, 0);
         assert_eq!(report.pending_spawns, 0);
         assert_eq!(report.pending_obligations, 0);
+    }
+
+    #[test]
+    fn native_join_all_drop_cancels_before_collected_outcome_destructors() {
+        bounded(|| {
+            for workers in [1, 2] {
+                for prefix in [Prefix::JoinAllValue, Prefix::JoinAllError] {
+                    for panic_on_drop in [false, true] {
+                        run_drop_order(workers, prefix, panic_on_drop);
+                    }
+                }
+            }
+        });
     }
 
     #[test]
