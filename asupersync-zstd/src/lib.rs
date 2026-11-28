@@ -32,6 +32,7 @@
 
 mod bitio;
 mod dictionary;
+mod dictionary_encoder;
 mod encode;
 mod frame;
 mod fse;
@@ -46,6 +47,7 @@ mod transfer;
 pub mod xxhash64;
 
 pub use dictionary::Dictionary;
+pub use dictionary_encoder::DictionaryEncoder;
 pub use encode::{
     EncodeParams, Level, LongDistanceWindow, encode_all, encode_all_with_window, encode_into,
 };

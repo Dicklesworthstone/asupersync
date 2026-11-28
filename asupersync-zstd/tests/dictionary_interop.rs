@@ -85,3 +85,41 @@ fn refuses_dictionary_id_mismatch_in_both_decoders_and_bounds_preparation() {
         let _ = Dictionary::parse(&TRAINED[..n], TRAINED.len());
     }
 }
+
+#[test]
+fn upstream_decodes_independent_frames_written_with_one_prepared_encoder() {
+    use asupersync_zstd::{DictionaryEncoder, EncodeParams, Level, encode_all};
+    let raw = [sample(124), sample(22)].concat();
+    for bytes in [raw.as_slice(), TRAINED] {
+        let dict = Dictionary::parse(bytes, bytes.len()).unwrap();
+        let encoder = DictionaryEncoder::new(dict.clone());
+        let mut oracle = zstd::bulk::Decompressor::with_dictionary(bytes).unwrap();
+        for level in [Level::Fast, Level::DoubleFast, Level::Store] {
+            let params = EncodeParams::new(level);
+            for plain in [Vec::new(), sample(124), sample(901), sample(2).repeat(260)] {
+                let frame = encoder.encode_all(&plain, &params);
+                assert_eq!(
+                    oracle.decompress(&frame, plain.len().max(1)).unwrap(),
+                    plain
+                );
+                assert_eq!(
+                    decode_all_with_dictionary(&frame, &DecodeLimits::new(plain.len()), &dict)
+                        .unwrap(),
+                    plain
+                );
+            }
+        }
+        let plain = sample(124);
+        let params = EncodeParams::new(Level::DoubleFast);
+        let encoded = encoder.encode_all(&plain, &params);
+        let baseline = encode_all(&plain, &params);
+        assert!(
+            encoded.len() < baseline.len(),
+            "dictionary={} plain={} dict_frame={} plain_frame={}",
+            dict.id(),
+            plain.len(),
+            encoded.len(),
+            baseline.len()
+        );
+    }
+}

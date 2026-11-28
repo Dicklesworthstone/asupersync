@@ -2,6 +2,7 @@
 //! br-asupersync-t1fblr.15) and compressed ones ([`Level::Fast`], stage E1,
 //! br-asupersync-t1fblr.19-.21).
 
+use crate::dictionary_encoder::DictionaryEncoder;
 use crate::huffman::HuffmanCode;
 use crate::literals::encode_literals;
 use crate::long_distance::LongDistanceFinder;
@@ -111,7 +112,7 @@ pub fn encode_all(input: &[u8], params: &EncodeParams) -> Vec<u8> {
 
 /// Appends one Zstandard frame encoding `input` to `out`.
 pub fn encode_into(input: &[u8], params: &EncodeParams, out: &mut Vec<u8>) {
-    encode_with_limit(input, params, u8::MAX, out);
+    encode_with_limit(input, params, u8::MAX, None, out);
 }
 
 /// Encodes a single frame that a receiver with a `2^max_window_log` window
@@ -127,11 +128,17 @@ pub fn encode_all_with_window(
         return None;
     }
     let mut out = Vec::new();
-    encode_with_limit(input, params, max_window_log, &mut out);
+    encode_with_limit(input, params, max_window_log, None, &mut out);
     Some(out)
 }
 
-fn encode_with_limit(input: &[u8], params: &EncodeParams, max_window_log: u8, out: &mut Vec<u8>) {
+pub(crate) fn encode_with_limit(
+    input: &[u8],
+    params: &EncodeParams,
+    max_window_log: u8,
+    dictionary: Option<&DictionaryEncoder>,
+    out: &mut Vec<u8>,
+) {
     let strategy_log = match params.level {
         Level::Store => 17,
         Level::Fast | Level::DoubleFast => 20,
@@ -150,27 +157,49 @@ fn encode_with_limit(input: &[u8], params: &EncodeParams, max_window_log: u8, ou
         params.checksum,
         (log - 10) << 3,
         max_single,
+        dictionary.map_or(0, |d| d.dictionary().id()),
         out,
     );
     match params.level {
         Level::Store => store_blocks(input, window.min(MAX_BLOCK), out),
         Level::Fast => {
             let mut finder = MatchFinder::new(input.len());
-            compressed_blocks(input, out, params, window, |start, end, floor, matches| {
-                finder.find(input, start, end, floor, matches);
-            });
+            compressed_blocks(
+                input,
+                out,
+                params,
+                window,
+                dictionary,
+                |start, end, floor, matches| {
+                    finder.find(input, start, end, floor, matches);
+                },
+            );
         }
         Level::LongDistance(_) if log > 20 => {
             let mut finder = LongDistanceFinder::new(input.len());
-            compressed_blocks(input, out, params, window, |start, end, _, matches| {
-                finder.find(input, start, end, window, matches);
-            });
+            compressed_blocks(
+                input,
+                out,
+                params,
+                window,
+                dictionary,
+                |start, end, _, matches| {
+                    finder.find(input, start, end, window, matches);
+                },
+            );
         }
         Level::DoubleFast | Level::LongDistance(_) => {
             let mut finder = DoubleFastFinder::new();
-            compressed_blocks(input, out, params, window, |start, end, floor, matches| {
-                finder.find(input, start, end, floor, matches);
-            });
+            compressed_blocks(
+                input,
+                out,
+                params,
+                window,
+                dictionary,
+                |start, end, floor, matches| {
+                    finder.find(input, start, end, floor, matches);
+                },
+            );
         }
     }
     if params.checksum {
@@ -187,6 +216,7 @@ fn write_frame_header(
     checksum: bool,
     window_descriptor: u8,
     single_segment_max: usize,
+    dictionary_id: u32,
     out: &mut Vec<u8>,
 ) {
     let single_segment = len <= single_segment_max;
@@ -201,12 +231,21 @@ fn write_frame_header(
     } else {
         (3, len64.to_le_bytes().to_vec())
     };
-    let descriptor =
-        (size_flag << 6) | if single_segment { 0x20 } else { 0 } | if checksum { 0x04 } else { 0 };
+    let (dict_flag, width) = match dictionary_id {
+        0 => (0, 0),
+        1..=255 => (1, 1),
+        256..=65535 => (2, 2),
+        _ => (3, 4),
+    };
+    let descriptor = dict_flag
+        | (size_flag << 6)
+        | if single_segment { 0x20 } else { 0 }
+        | if checksum { 0x04 } else { 0 };
     out.extend_from_slice(&[0x28, 0xB5, 0x2F, 0xFD, descriptor]);
     if !single_segment {
         out.push(window_descriptor);
     }
+    out.extend_from_slice(&dictionary_id.to_le_bytes()[..width]);
     out.extend_from_slice(&size_bytes);
 }
 
@@ -263,14 +302,18 @@ fn compressed_blocks(
     out: &mut Vec<u8>,
     params: &EncodeParams,
     window: usize,
+    dictionary: Option<&DictionaryEncoder>,
     mut find: impl FnMut(usize, usize, usize, &mut Vec<Match>),
 ) {
     let mut history = BlockHistory {
-        offsets: [1, 4, 8],
+        offsets: dictionary
+            .and_then(|d| d.dictionary().initial())
+            .map_or([1, 4, 8], |(_, _, offsets)| *offsets),
         literals: None,
         sequences: EncoderTables::default(),
     };
     let mut matches = Vec::new();
+    let mut merged = Vec::new();
     let mut body = Vec::new();
     let mut pos = 0_usize;
     loop {
@@ -278,6 +321,10 @@ fn compressed_blocks(
         let last = end >= input.len();
         let compressed = if end > pos {
             find(pos, end, end.saturating_sub(window), &mut matches);
+            if let Some(dictionary) = dictionary.filter(|_| pos <= window) {
+                dictionary.add_matches(input, pos, end, window, &matches, &mut merged);
+                std::mem::swap(&mut matches, &mut merged);
+            }
             compress_block(&input[pos..end], &history, &matches, &mut body)
         } else {
             None
