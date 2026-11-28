@@ -71,9 +71,9 @@ const HANDSHAKE_MAX_FLIGHTS: usize = 64;
 const HANDSHAKE_MAX_PTO: Duration = Duration::from_millis(12_000);
 /// Maximum datagrams accepted from one endpoint receive operation.
 const HANDSHAKE_RECEIVE_BATCH_SIZE: usize = 16;
-/// Bound exact packet-number history by the maximum number of datagrams the
-/// handshake drive loop can accept. Unlike a largest-seen watermark, exact
-/// membership permits legitimate packet reordering.
+/// Bound exact packet-number history independently of handshake progress,
+/// including distinct packets that produce no TLS output. Unlike a
+/// largest-seen watermark, exact membership permits legitimate reordering.
 const MAX_SEEN_HANDSHAKE_PACKETS: usize = HANDSHAKE_MAX_FLIGHTS * HANDSHAKE_RECEIVE_BATCH_SIZE;
 /// Bound authenticated-peer application packets retained while the server is
 /// still consuming the client's final handshake flight.
@@ -2112,8 +2112,10 @@ pub async fn client_handshake_over_udp_with_early_data(
     let mut flights = 0usize;
     let mut receive_deadline = cx.now() + HANDSHAKE_PTO;
     // A packet for a key space without keys cannot be authenticated. It may
-    // mean our flight was lost, or it may be spoofed, so it earns at most one
-    // extra flight per PTO instead of amplifying every datagram.
+    // mean our flight was lost, or it may be spoofed. Authenticated packets
+    // carrying no new TLS output can also be replays of an earlier flight.
+    // Both paths share at most one extra flight per PTO instead of amplifying
+    // every datagram.
     let mut stale_resend_at = None;
 
     while flights < HANDSHAKE_MAX_FLIGHTS {
@@ -2147,7 +2149,7 @@ pub async fn client_handshake_over_udp_with_early_data(
                 return Err(handshake_failure("client_handshake_recv_timeout"));
             }
         };
-        let mut accepted_batch = false;
+        let mut progress_batch = false;
         // Pump after EACH packet: e.g. after the server's Initial (ServerHello)
         // the client must pump to install Handshake keys BEFORE it can unprotect
         // the server's Handshake-level flight that may arrive in the same batch.
@@ -2206,7 +2208,7 @@ pub async fn client_handshake_over_udp_with_early_data(
                     .await?;
                 flight_sent_at = Instant::now();
                 receive_deadline = cx.now() + HANDSHAKE_PTO;
-                accepted_batch = true;
+                progress_batch = true;
                 continue;
             }
             if !matches!(prefix, ProtectedHeaderPrefix::Long(ref header)
@@ -2259,7 +2261,6 @@ pub async fn client_handshake_over_udp_with_early_data(
                     return Err(err);
                 }
             };
-            accepted_batch = true;
             // Only a coalesced 1-RTT packet addressed to this client is handed
             // to the data plane: padding, a malformed long-header trailer or
             // a packet for another connection is not.
@@ -2288,16 +2289,23 @@ pub async fn client_handshake_over_udp_with_early_data(
             if !sent.packets.is_empty() {
                 last_flight = sent;
                 receive_deadline = cx.now() + HANDSHAKE_PTO;
+                progress_batch = true;
             } else if !driver.is_complete() {
-                let _ = driver
-                    .retransmit_flight(cx, endpoint, &mut last_flight, &mut packet_number)
-                    .await?;
+                let now = cx.now();
+                if stale_resend_at.is_none_or(|at| now >= at) {
+                    stale_resend_at = Some(now + HANDSHAKE_PTO);
+                    let _ = driver
+                        .retransmit_flight(cx, endpoint, &mut last_flight, &mut packet_number)
+                        .await?;
+                }
             }
         }
-        // Stray datagrams neither spend the flight budget nor extend the PTO.
-        // Otherwise a burst of malformed packets can end a healthy handshake,
-        // or an endless trickle can keep it alive indefinitely.
-        if accepted_batch {
+        // Only a new TLS flight or the single accepted Retry spends this
+        // budget. Authenticated replays, ACK-only packets, and partial CRYPTO
+        // input must not exhaust it before the missing peer flight arrives.
+        // They never extend receive_deadline: PTO expirations still spend the
+        // budget and bound a handshake whose peer makes no progress.
+        if progress_batch {
             flights += 1;
         }
     }

@@ -110,6 +110,233 @@ fn client_pto_resends_its_initial_under_a_new_packet_number() {
 }
 
 #[test]
+fn authenticated_server_replays_do_not_amplify_client_flights() {
+    // Withhold the server's Handshake-level flight after its real ServerHello.
+    // The first response witnesses that the client authenticated the Initial
+    // and entered recovery; replaying that same accepted packet must not buy
+    // another ClientHello for every copy (br-asupersync-18hhdp).
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
+    let server_addr = socket.local_addr().unwrap();
+    let original_cid = ConnectionId::new(&[0x51; 8]).unwrap();
+    let client_cid = ConnectionId::new(&[0x52; 8]).unwrap();
+    let server_cid = ConnectionId::new(&[0x53; 8]).unwrap();
+    let (metrics_tx, metrics_rx) = std::sync::mpsc::sync_channel(1);
+    let peer = std::thread::spawn(move || {
+        let metrics: std::sync::Arc<crate::net::quic_native::endpoint::EndpointMetrics> =
+            metrics_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("client endpoint metrics");
+        let mut server = QuicHandshakeDriver::server(
+            server_config(vec![leaf_cert()], leaf_key(), vec![ATP_QUIC_ALPN.to_vec()]).unwrap(),
+            Vec::new(),
+        )
+        .unwrap();
+        server
+            .install_initial_keys(original_cid.as_bytes())
+            .unwrap();
+        let mut buffer = vec![0_u8; 65_535];
+        let started = Instant::now();
+        let mut packet_number = 0;
+        let (client_addr, flight) = loop {
+            match socket.recv_from(&mut buffer) {
+                Ok((length, addr)) => {
+                    assert_eq!(
+                        server.recv_handshake_packet(&buffer[..length]).unwrap(),
+                        client_cid
+                    );
+                    let flight = server
+                        .assemble_pending_flight(
+                            16_384,
+                            addr,
+                            client_cid,
+                            server_cid,
+                            &mut packet_number,
+                        )
+                        .unwrap();
+                    if !flight.packets.is_empty() {
+                        break (addr, flight);
+                    }
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    assert!(started.elapsed() < Duration::from_secs(5), "no ClientHello");
+                }
+                Err(error) => panic!("server receive failed: {error}"),
+            }
+        };
+        assert_eq!(flight.crypto[0].0.level, HandshakeLevel::Initial);
+        assert!(flight.crypto.len() > 1);
+        assert!(
+            flight.crypto[1..]
+                .iter()
+                .all(|(segment, _)| segment.level == HandshakeLevel::Handshake)
+        );
+        let initial_packets = server.handshake_recv_packet_numbers[0].len();
+        let initial_sent = Instant::now();
+        socket
+            .send_to(&flight.packets[0].data, client_addr)
+            .unwrap();
+        loop {
+            match socket.recv_from(&mut buffer) {
+                Ok((length, addr)) => {
+                    assert_eq!(addr, client_addr);
+                    server.recv_handshake_packet(&buffer[..length]).unwrap();
+                    assert_eq!(
+                        server.handshake_recv_packet_numbers[0].len(),
+                        initial_packets + 1,
+                        "client recovery sent new authenticated Initial packet numbers"
+                    );
+                    assert!(
+                        initial_sent.elapsed() < HANDSHAKE_PTO,
+                        "witness the immediate recovery flight, not the timer PTO"
+                    );
+                    break;
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    assert!(
+                        initial_sent.elapsed() < Duration::from_secs(1),
+                        "client never entered the authenticated no-output recovery path"
+                    );
+                }
+                Err(error) => panic!("recovery receive failed: {error}"),
+            }
+        }
+
+        // Wait for an observed receive batch after each replay, so this is
+        // more than the entire flight budget of *processed batches*, not a
+        // large UDP burst that the kernel might drop or combine into a few.
+        for _ in 0..HANDSHAKE_MAX_FLIGHTS + 8 {
+            let batches = metrics
+                .receive_batches
+                .load(std::sync::atomic::Ordering::Relaxed);
+            socket
+                .send_to(&flight.packets[0].data, client_addr)
+                .unwrap();
+            while metrics
+                .receive_batches
+                .load(std::sync::atomic::Ordering::Relaxed)
+                == batches
+            {
+                assert!(
+                    initial_sent.elapsed() < Duration::from_secs(1),
+                    "client stopped receiving authenticated replays before one PTO"
+                );
+                std::thread::yield_now();
+            }
+        }
+        let mut extra_flights = 0;
+        while initial_sent.elapsed() < Duration::from_secs(1) {
+            match socket.recv_from(&mut buffer) {
+                Ok((length, addr)) => {
+                    assert_eq!(addr, client_addr);
+                    server.recv_handshake_packet(&buffer[..length]).unwrap();
+                    extra_flights += 1;
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(error) => panic!("replay response receive failed: {error}"),
+            }
+        }
+
+        // Genuine progress must still pass immediately: release the remaining
+        // certificate/Finished flight and complete the same TLS session.
+        for packet in &flight.packets[1..] {
+            socket.send_to(&packet.data, client_addr).unwrap();
+        }
+        let released = Instant::now();
+        while !server.is_complete() {
+            match socket.recv_from(&mut buffer) {
+                Ok((length, addr)) => {
+                    assert_eq!(addr, client_addr);
+                    server.recv_handshake_packet(&buffer[..length]).unwrap();
+                    server.pump_outbound().unwrap();
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    assert!(
+                        released.elapsed() < Duration::from_secs(5),
+                        "no client Finished"
+                    );
+                }
+                Err(error) => panic!("client Finished receive failed: {error}"),
+            }
+        }
+        assert!(server.one_rtt_keys_installed());
+        extra_flights
+    });
+    let runtime = crate::runtime::RuntimeBuilder::current_thread()
+        .with_reactor(crate::runtime::reactor::create_reactor().unwrap())
+        .build()
+        .unwrap();
+    let (result, complete, one_rtt) = runtime.block_on(async {
+        let cx = Cx::current().expect("native client context");
+        let mut endpoint = QuicUdpEndpoint::bind(
+            &cx,
+            "127.0.0.1:0".parse().unwrap(),
+            crate::net::quic_native::QuicUdpEndpointConfig {
+                max_packet_size: 16_384,
+                ..crate::net::quic_native::QuicUdpEndpointConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        metrics_tx.send(endpoint.metrics()).unwrap();
+        let mut driver = QuicHandshakeDriver::client(
+            client_config(vec![ca_cert()], vec![ATP_QUIC_ALPN.to_vec()]).unwrap(),
+            ServerName::try_from("localhost").unwrap(),
+            Vec::new(),
+        )
+        .unwrap();
+        let result = crate::time::timeout(
+            cx.now(),
+            Duration::from_secs(8),
+            client_handshake_over_udp(
+                &cx,
+                &mut endpoint,
+                server_addr,
+                &mut driver,
+                original_cid,
+                client_cid,
+            ),
+        )
+        .await;
+        (
+            result,
+            driver.is_complete(),
+            driver.one_rtt_keys_installed(),
+        )
+    });
+    let extra_flights = peer.join().expect("raw TLS server completed");
+    result
+        .expect("client handshake did not time out")
+        .expect("client handshake completed after real progress resumed");
+    assert!(complete && one_rtt);
+    assert_eq!(
+        extra_flights, 0,
+        "authenticated replays spent the PTO resend budget"
+    );
+}
+
+#[test]
 fn retry_integrity_tag_matches_rfc_9001_appendix_a4() {
     // RFC 9001 Appendix A.4: a Retry answering an Initial whose DCID was
     // 0x8394c8f03e515708, with source CID 0xf067a5502a4262b5 and token "token".
