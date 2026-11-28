@@ -1361,19 +1361,9 @@ impl<'scope, P: Policy> Scope<'scope, P> {
     ) -> Result<(T, usize), JoinError> {
         let mut handles = handles;
         if handles.is_empty() {
-            let mut cancelled = std::pin::pin!(cx.cancelled());
-            return std::future::poll_fn(|poll_cx| {
-                let _ = cancelled.as_mut().poll(poll_cx);
-                if cx.checkpoint().is_err() {
-                    let reason = cx
-                        .cancel_reason()
-                        .unwrap_or_else(|| CancelReason::user("race_all cancelled"));
-                    std::task::Poll::Ready(Err(JoinError::Cancelled(reason)))
-                } else {
-                    std::task::Poll::Pending
-                }
-            })
-            .await;
+            return Err(JoinError::Cancelled(
+                cx.empty_race_cancellation("race_all cancelled").await,
+            ));
         }
         // Keep the start IDs even when mailbox admission replaces a handle's
         // provisional identity while its join future is pending.

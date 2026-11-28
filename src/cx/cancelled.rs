@@ -54,6 +54,28 @@ impl<Caps> fmt::Debug for Cancelled<'_, Caps> {
 }
 
 impl<Caps> Cx<Caps> {
+    /// Park an empty race until its checkpoint can acknowledge cancellation.
+    pub(super) async fn empty_race_cancellation(
+        &self,
+        fallback: &'static str,
+    ) -> crate::types::CancelReason {
+        let mut registration = self.cancelled();
+        std::future::poll_fn(|task| {
+            // Subscribe before checking to cover concurrent cancellation. Keep
+            // the subscription while masked so mask exit can redeliver the wake.
+            registration.refresh(task.waker());
+            if self.checkpoint().is_err() {
+                Poll::Ready(
+                    self.cancel_reason()
+                        .unwrap_or_else(|| crate::types::CancelReason::user(fallback)),
+                )
+            } else {
+                Poll::Pending
+            }
+        })
+        .await
+    }
+
     /// Wait until cancellation is requested, without busy-polling or a timer.
     ///
     /// The first poll installs an owned cancellation-waker registration and

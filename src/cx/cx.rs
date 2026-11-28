@@ -4851,17 +4851,9 @@ impl<Caps> Cx<Caps> {
         futures: Vec<Pin<Box<dyn Future<Output = T> + Send>>>,
     ) -> Result<T, JoinError> {
         if futures.is_empty() {
-            return std::future::poll_fn(|_poll_cx| {
-                if self.checkpoint().is_err() {
-                    let reason = self
-                        .cancel_reason()
-                        .unwrap_or_else(|| CancelReason::user("race cancelled"));
-                    std::task::Poll::Ready(Err(JoinError::Cancelled(reason)))
-                } else {
-                    std::task::Poll::Pending
-                }
-            })
-            .await;
+            return Err(JoinError::Cancelled(
+                self.empty_race_cancellation("race cancelled").await,
+            ));
         }
         let (res, _) = SelectAll::new(futures)
             .await
@@ -5240,17 +5232,9 @@ impl Cx<cap::All> {
         T: Send + 'static,
     {
         if futures.is_empty() {
-            return std::future::poll_fn(|_poll_cx| {
-                if self.checkpoint().is_err() {
-                    let reason = self
-                        .cancel_reason()
-                        .unwrap_or_else(|| CancelReason::user("race cancelled"));
-                    std::task::Poll::Ready(Err(JoinError::Cancelled(reason)))
-                } else {
-                    std::task::Poll::Pending
-                }
-            })
-            .await;
+            return Err(JoinError::Cancelled(
+                self.empty_race_cancellation("race cancelled").await,
+            ));
         }
 
         let scope = self.scope();

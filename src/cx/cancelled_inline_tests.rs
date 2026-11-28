@@ -334,3 +334,53 @@ fn completion_delivers_a_cancellation_its_observers_were_still_owed() {
     assert!(wait.as_mut().poll(&mut task).is_ready());
     assert_eq!(registrations(&cx), 0);
 }
+
+#[test]
+fn empty_races_subscribe_to_foreign_wakes_through_mask_exit() {
+    use crate::runtime::JoinError;
+    use crate::types::CancelReason;
+
+    for kind in 0..3 {
+        let cx = Cx::for_testing();
+        let scope = cx.scope();
+        let mut race: Pin<Box<dyn Future<Output = Result<(), JoinError>> + '_>> = match kind {
+            0 => Box::pin(cx.race(Vec::new())),
+            1 => Box::pin(cx.race_drained(Vec::new())),
+            _ => Box::pin(async { scope.race_all::<()>(&cx, Vec::new()).await.map(|_| ()) }),
+        };
+        let (first, original_waker) = counter();
+        let (second, replacement_waker) = counter();
+        assert!(
+            race.as_mut()
+                .poll(&mut Context::from_waker(&original_waker))
+                .is_pending()
+        );
+        assert!(
+            race.as_mut()
+                .poll(&mut Context::from_waker(&replacement_waker))
+                .is_pending()
+        );
+        assert_eq!(registrations(&cx), 1);
+        let masked_wakes = cx.masked(|| {
+            cx.cancel_with_reason(CancelReason::shutdown());
+            let wakes = second.0.load(Ordering::SeqCst);
+            assert!(wakes > 0, "cancellation must schedule the race");
+            assert!(
+                race.as_mut()
+                    .poll(&mut Context::from_waker(&replacement_waker))
+                    .is_pending()
+            );
+            assert_eq!(registrations(&cx), 1);
+            wakes
+        });
+        assert_eq!(first.0.load(Ordering::SeqCst), 0);
+        assert!(
+            second.0.load(Ordering::SeqCst) > masked_wakes,
+            "unmask must reschedule the race"
+        );
+        assert!(
+            matches!(race.as_mut().poll(&mut Context::from_waker(&replacement_waker)), Poll::Ready(Err(JoinError::Cancelled(reason))) if reason.kind == CancelKind::Shutdown)
+        );
+        assert_eq!(registrations(&cx), 0);
+    }
+}
