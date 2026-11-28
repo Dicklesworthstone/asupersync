@@ -5,7 +5,8 @@
 //! retain any bytes it has already accepted. Discarding the adapter discards
 //! its buffered bytes and does not finalize a stream.
 
-use crate::{EncodeParams, encode_into};
+use crate::{DictionaryEncoder, EncodeParams, encode_into};
+use std::sync::Arc;
 
 /// Why a streaming operation stopped. Inspect the byte counts even when the
 /// status indicates a boundary: a call can consume input and produce output.
@@ -64,7 +65,9 @@ impl std::error::Error for StreamEncodeError {}
 /// the supplied checksum policy. Matching does not cross frame boundaries;
 /// this trades compression ratio for bounded buffering and independently
 /// verifiable frames. The wire format needs no private envelope and is
-/// accepted by [`crate::decode_all`].
+/// accepted by [`crate::decode_all`]. With [`Self::with_dictionary`], every
+/// frame starts from the same prepared dictionary and can be read with
+/// [`crate::decode_all_with_dictionary`].
 ///
 /// At most one plain frame and one encoded frame are retained, in addition
 /// to the existing encoder's bounded per-frame workspace. Output pressure
@@ -78,6 +81,7 @@ impl std::error::Error for StreamEncodeError {}
 /// encoder nor an empty input slice implicitly flushes or finishes it.
 pub struct StreamEncoder {
     params: EncodeParams,
+    dictionary: Option<Arc<DictionaryEncoder>>,
     frame_size: usize,
     plain: Vec<u8>,
     encoded: Vec<u8>,
@@ -116,6 +120,7 @@ impl StreamEncoder {
         }
         Ok(Self {
             params,
+            dictionary: None,
             frame_size,
             plain: Vec::new(),
             encoded: Vec::new(),
@@ -123,6 +128,22 @@ impl StreamEncoder {
             emitted_frame: false,
             finishing: false,
         })
+    }
+
+    /// Encodes each frame using the supplied dictionary's prepared match index.
+    /// Pass an [`Arc`] to reuse the index across streams. Flush and finish use
+    /// the same dictionary as frames sealed at the size limit.
+    ///
+    /// # Errors
+    /// Returns [`StreamEncodeError::FrameSizeOutOfRange`] for an invalid frame size.
+    pub fn with_dictionary(
+        params: EncodeParams,
+        frame_size: usize,
+        dictionary: impl Into<Arc<DictionaryEncoder>>,
+    ) -> Result<Self, StreamEncodeError> {
+        let mut encoder = Self::new(params, frame_size)?;
+        encoder.dictionary = Some(dictionary.into());
+        Ok(encoder)
     }
 
     /// Accepts an input prefix and emits an output prefix. Repeat with the
@@ -195,7 +216,11 @@ impl StreamEncoder {
 
     fn seal(&mut self) {
         self.encoded.clear();
-        encode_into(&self.plain, &self.params, &mut self.encoded);
+        if let Some(dictionary) = &self.dictionary {
+            dictionary.encode_into(&self.plain, &self.params, &mut self.encoded);
+        } else {
+            encode_into(&self.plain, &self.params, &mut self.encoded);
+        }
         self.plain.clear();
         self.position = 0;
         self.emitted_frame = true;
@@ -340,6 +365,70 @@ mod tests {
             &output[..finished.output_written],
             encode_all(b"second", &params)
         );
+    }
+
+    #[test]
+    fn dictionary_survives_fragmentation_flush_and_frame_boundaries() {
+        use crate::{Dictionary, DictionaryEncoder, decode_all_with_dictionary};
+        use std::sync::Arc;
+
+        let trained = include_bytes!("../tests/vectors/dictionary_v1.zdict");
+        let raw = b"region=west stream=object/12 action=commit stage=finalizing sequence=123456";
+        let params = EncodeParams::new(Level::DoubleFast);
+        for bytes in [raw.as_slice(), trained.as_slice()] {
+            let dictionary = Dictionary::parse(bytes, bytes.len()).unwrap();
+            let prepared = Arc::new(DictionaryEncoder::new(dictionary.clone()));
+            let frame_size = 31;
+            let mut stream =
+                StreamEncoder::with_dictionary(params, frame_size, Arc::clone(&prepared)).unwrap();
+            let mut wire = Vec::new();
+            let mut expected = Vec::new();
+            let mut byte = [0];
+            for (index, part) in [raw.as_slice(), &raw[9..]].into_iter().enumerate() {
+                for chunk in part.chunks(3) {
+                    let mut rest = chunk;
+                    while !rest.is_empty() {
+                        let step = stream.encode(rest, &mut byte).unwrap();
+                        assert!(step.input_read > 0 || step.output_written > 0);
+                        wire.extend_from_slice(&byte[..step.output_written]);
+                        rest = &rest[step.input_read..];
+                    }
+                }
+                loop {
+                    let step = if index == 0 {
+                        stream.flush(&mut byte).unwrap()
+                    } else {
+                        stream.finish(&mut byte)
+                    };
+                    wire.extend_from_slice(&byte[..step.output_written]);
+                    if step.status != StreamStatus::NeedOutput {
+                        break;
+                    }
+                }
+                for frame in part.chunks(frame_size) {
+                    prepared.encode_into(frame, &params, &mut expected);
+                }
+                assert_eq!(wire, expected, "each sealed frame uses the prepared index");
+            }
+            let plain = [raw.as_slice(), &raw[9..]].concat();
+            assert_eq!(
+                decode_all_with_dictionary(&wire, &DecodeLimits::new(plain.len()), &dictionary)
+                    .unwrap(),
+                plain
+            );
+            let mut empty = StreamEncoder::with_dictionary(params, 1, prepared.clone()).unwrap();
+            let mut buf = [0; 32];
+            let step = empty.finish(&mut buf);
+            assert_eq!(step.status, StreamStatus::Finished);
+            assert_eq!(
+                &buf[..step.output_written],
+                prepared.encode_all(&[], &params)
+            );
+            assert_eq!(
+                StreamEncoder::with_dictionary(params, 0, prepared).unwrap_err(),
+                StreamEncodeError::FrameSizeOutOfRange
+            );
+        }
     }
 
     #[test]

@@ -20,7 +20,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
 
 use asupersync::compression::zstd::{
-    DecodeError, DecodeLimits, EncodeParams, Level, MAX_FRAME_SIZE, ZstdDecoder, ZstdEncoder,
+    DecodeError, DecodeLimits, Dictionary, DictionaryEncoder, EncodeParams, Level, MAX_FRAME_SIZE,
+    ZstdDecoder, ZstdEncoder,
 };
 use asupersync::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, duplex};
 use asupersync::runtime::{RuntimeBuilder, yield_now};
@@ -506,6 +507,96 @@ fn flush_delivers_a_decodable_prefix_and_shutdown_ends_input() {
         let mut rest = Vec::new();
         decoder.read_to_end(&mut rest).await.expect("read the rest");
         assert_eq!(rest, b"second");
+    });
+}
+
+#[test]
+fn dictionary_frames_cross_a_fragmented_pipe_and_flush_before_shutdown() {
+    let trained = include_bytes!("../asupersync-zstd/tests/vectors/dictionary_v1.zdict");
+    let dictionary = Dictionary::parse(trained, trained.len()).unwrap();
+    let prepared = Arc::new(DictionaryEncoder::new(dictionary.clone()));
+    let first =
+        b"job=013 region=02 stream=object/17 action=commit stage=finalizing sequence=000027";
+    let second = first.repeat(3);
+    block_on(async {
+        let (wire_in, wire_out) = duplex(13);
+        let mut encoder = ZstdEncoder::with_dictionary(
+            wire_in,
+            EncodeParams::new(Level::DoubleFast),
+            61,
+            Arc::clone(&prepared),
+        )
+        .unwrap();
+        let limits = DecodeLimits::new(first.len() + second.len());
+        let mut decoder = ZstdDecoder::with_dictionary(wire_out, limits, dictionary);
+        let mut prefix = vec![0; first.len()];
+        let (write, read) = zip(
+            async {
+                for piece in first.chunks(7) {
+                    encoder.write_all(piece).await?;
+                }
+                encoder.flush().await
+            },
+            decoder.read_exact(&mut prefix),
+        )
+        .await;
+        write.unwrap();
+        read.unwrap();
+        assert_eq!(prefix.as_slice(), first);
+
+        let mut suffix = Vec::new();
+        let (write, read) = zip(
+            async {
+                for piece in second.chunks(5) {
+                    encoder.write_all(piece).await?;
+                }
+                encoder.shutdown().await
+            },
+            decoder.read_to_end(&mut suffix),
+        )
+        .await;
+        write.unwrap();
+        read.unwrap();
+        assert_eq!(suffix, second);
+    });
+}
+
+#[test]
+fn dictionary_adapters_enforce_frame_bounds_ids_and_cumulative_output() {
+    let trained = include_bytes!("../asupersync-zstd/tests/vectors/dictionary_v1.zdict");
+    let dictionary = Dictionary::parse(trained, trained.len()).unwrap();
+    let prepared = Arc::new(DictionaryEncoder::new(dictionary.clone()));
+    let params = EncodeParams::new(Level::Fast);
+    assert_eq!(
+        ZstdEncoder::with_dictionary(Vec::<u8>::new(), params, 0, Arc::clone(&prepared))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput,
+    );
+    let record = b"job=013 region=02 stream=object/17 action=commit";
+    let wire = prepared.encode_all(record, &params).repeat(2);
+    let mut mismatched = trained.to_vec();
+    mismatched[4] ^= 1;
+    let other = Dictionary::parse(&mismatched, mismatched.len()).unwrap();
+    block_on(async {
+        for (dict, limit, expected) in [
+            (
+                other,
+                record.len() * 2,
+                DecodeError::Malformed("frame dictionary ID mismatch"),
+            ),
+            (
+                dictionary,
+                record.len() * 2 - 1,
+                DecodeError::OutputTooLarge,
+            ),
+        ] {
+            let mut decoder =
+                ZstdDecoder::with_dictionary(wire.as_slice(), DecodeLimits::new(limit), dict);
+            let error = decoder.read_to_end(&mut Vec::new()).await.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(decode_error(&error), Some(expected));
+        }
     });
 }
 

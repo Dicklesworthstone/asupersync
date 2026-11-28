@@ -11,9 +11,10 @@
 //! The encoder writes standard RFC 8878 frames. It cuts its input into
 //! independent frames of at most `frame_size` bytes (1 MiB by default). Each
 //! frame declares its content size and, by default, an XXH64 checksum, so
-//! any Zstandard decoder (`zstd -d`, libzstd) reads the result. The decoder
-//! reads any frame without a dictionary, including concatenated and
-//! skippable frames.
+//! any Zstandard decoder (`zstd -d`, libzstd) reads the result. To compress
+//! with shared history, use [`ZstdEncoder::with_dictionary`] and supply the
+//! same dictionary to [`ZstdDecoder::with_dictionary`]. The decoder handles
+//! concatenated and skippable frames with the same cumulative output limit.
 //!
 //! # Limits
 //!
@@ -84,13 +85,16 @@
 use std::fmt;
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
 use asupersync_zstd::{StreamDecoder, StreamEncodeError, StreamEncoder, StreamStatus};
 
 use crate::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-pub use asupersync_zstd::{DecodeError, DecodeLimits, EncodeParams, Level};
+pub use asupersync_zstd::{
+    DecodeError, DecodeLimits, Dictionary, DictionaryEncoder, EncodeParams, Level,
+};
 
 /// The frame size [`ZstdEncoder::new`] uses: 1 MiB.
 pub const DEFAULT_FRAME_SIZE: usize = StreamEncoder::DEFAULT_FRAME_SIZE;
@@ -150,6 +154,23 @@ impl<W> ZstdEncoder<W> {
     /// than [`MAX_FRAME_SIZE`].
     pub fn with_params(inner: W, params: EncodeParams, frame_size: usize) -> io::Result<Self> {
         let encoder = StreamEncoder::new(params, frame_size).map_err(encode_error)?;
+        Ok(Self::with_encoder(inner, encoder))
+    }
+
+    /// Compresses with a prepared dictionary for every frame, including a
+    /// partial frame sealed by flush or shutdown. Pass an [`Arc`] to share
+    /// the prepared index across writers.
+    ///
+    /// # Errors
+    /// Returns [`io::ErrorKind::InvalidInput`] for a zero or oversized frame.
+    pub fn with_dictionary(
+        inner: W,
+        params: EncodeParams,
+        frame_size: usize,
+        dictionary: impl Into<Arc<DictionaryEncoder>>,
+    ) -> io::Result<Self> {
+        let encoder =
+            StreamEncoder::with_dictionary(params, frame_size, dictionary).map_err(encode_error)?;
         Ok(Self::with_encoder(inner, encoder))
     }
 
@@ -351,9 +372,21 @@ impl<R> ZstdDecoder<R> {
     /// Decompresses what `inner` yields, within `limits`.
     #[must_use]
     pub fn new(inner: R, limits: DecodeLimits) -> Self {
+        Self::with_decoder(inner, StreamDecoder::new(limits))
+    }
+
+    /// Decompresses frames using `dictionary` as their initial history.
+    /// The output limit applies across the entire stream. A nonzero frame
+    /// dictionary ID that differs from the supplied ID is an invalid-data error.
+    #[must_use]
+    pub fn with_dictionary(inner: R, limits: DecodeLimits, dictionary: Dictionary) -> Self {
+        Self::with_decoder(inner, StreamDecoder::with_dictionary(limits, dictionary))
+    }
+
+    fn with_decoder(inner: R, decoder: StreamDecoder) -> Self {
         Self {
             inner,
-            decoder: StreamDecoder::new(limits),
+            decoder,
             input: vec![0; STAGING].into_boxed_slice(),
             consumed: 0,
             filled: 0,
