@@ -4,8 +4,8 @@
 //! [`DecodeLimits`] are `#[non_exhaustive]`, so later settings can be added;
 //! build them with `new` and the `with_*` methods.
 //!
-//! Work in progress, tracked by `br-asupersync-t1fblr`. The decoder is
-//! supports plain frames and frames using explicitly supplied dictionaries. The encoder stores
+//! Work in progress, tracked by `br-asupersync-t1fblr`. The decoder supports
+//! plain frames and frames using explicitly supplied dictionaries. The encoder stores
 //! ([`Level::Store`]) or compresses with greedy matching ([`Level::Fast`])
 //! or double-hash matching with one-byte lookahead ([`Level::DoubleFast`]).
 //! For backup or image data, [`Level::LongDistance`] also finds unaligned
@@ -33,6 +33,7 @@
 mod bitio;
 mod dictionary;
 mod dictionary_encoder;
+mod dictionary_train;
 mod encode;
 mod frame;
 mod fse;
@@ -48,6 +49,9 @@ pub mod xxhash64;
 
 pub use dictionary::Dictionary;
 pub use dictionary_encoder::DictionaryEncoder;
+pub use dictionary_train::{
+    DictionaryTrainingError, DictionaryTrainingLimits, train_raw_dictionary,
+};
 pub use encode::{
     EncodeParams, Level, LongDistanceWindow, encode_all, encode_all_with_window, encode_into,
 };
