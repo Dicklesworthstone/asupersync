@@ -2278,7 +2278,7 @@ async fn receive_bonded_inner(
                 source_streaming,
             )
         })
-        .collect();
+        .collect::<Result<Vec<_>, RqError>>()?;
 
     let round0_repair_budget = bonded_initial_repair_symbols_per_block(&config)?;
     let mut blocks = bonded_block_states(descriptor, &decoders, round0_repair_budget)?;
@@ -2763,7 +2763,7 @@ fn new_bonded_entry_decoder(
     config: &RqConfig,
     symbol_auth: Option<&SecurityContext>,
     source_streaming: bool,
-) -> EntryDecoder {
+) -> Result<EntryDecoder, RqError> {
     let object_id = entry_object_id(&manifest.transfer_id, e.index);
     let (staging_path, staging_write_offset, staging_file_len, staging_shared) =
         receive_staging_layout_for_entry(e, staging_dir, single_file_fragment_staging);
@@ -2776,8 +2776,8 @@ fn new_bonded_entry_decoder(
         config,
         symbol_auth,
         source_streaming,
-    );
-    EntryDecoder {
+    )?;
+    Ok(EntryDecoder {
         index: e.index,
         object_id,
         size: e.size,
@@ -2805,7 +2805,7 @@ fn new_bonded_entry_decoder(
         inc_digest: None,
         source_write_buffer: Vec::with_capacity(RQ_SOURCE_STAGE_BUFFER_BYTES),
         source_write_buffer_offset: None,
-    }
+    })
 }
 
 fn select_bonded_receiver_udp_path(

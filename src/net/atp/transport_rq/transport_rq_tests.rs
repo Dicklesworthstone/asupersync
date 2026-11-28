@@ -11515,6 +11515,149 @@ fn source_block_progress_refuses_a_block_beyond_k_max_before_allocating() {
     );
 }
 
+fn udp_decoder_admission_entry(size: u64) -> ManifestEntry {
+    ManifestEntry {
+        index: 7,
+        rel_path: "payload.bin".to_string(),
+        size,
+        sha256_hex: "ab".repeat(32),
+        members: Vec::new(),
+        fragment: None,
+    }
+}
+
+/// br-asupersync-w9yojl: a rejected plan must never become a live pipeline
+/// that accepts symbols without an object layout.
+#[test]
+fn udp_decoder_admission_propagates_object_parameter_failure() {
+    let config = RqConfig::default();
+    let error = new_udp_entry_decode_state(
+        &udp_decoder_admission_entry(9),
+        ObjectId::new(0, 7),
+        2,
+        4,
+        8,
+        &config,
+        None,
+        true,
+    )
+    .err()
+    .expect("wire and receiver block layouts differ");
+    assert!(
+        matches!(&error, RqError::Coding(reason)
+            if reason.contains("entry 7 invalid RaptorQ object parameters")
+                && reason.contains("block count mismatch")),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn udp_decoder_admission_bounds_geometry_before_planning() {
+    let config = RqConfig::default();
+    for (size, symbol_size, receiver_block, wire_block, expected) in [
+        (1, 0, 4, 4, "invalid symbol geometry"),
+        (1, 2, 4, 0, "invalid symbol geometry"),
+        (1, 2, 0, 4, "receiver max_block_size must be positive"),
+        (u64::MAX, 1, 1, 1, "source blocks"),
+        (
+            RQ_MAX_SOURCE_SYMBOLS_PER_BLOCK + 1,
+            1,
+            usize::MAX,
+            u64::MAX,
+            "source symbols in a block",
+        ),
+    ] {
+        let error = new_udp_entry_decode_state(
+            &udp_decoder_admission_entry(size),
+            ObjectId::new(0, 7),
+            symbol_size,
+            receiver_block,
+            wire_block,
+            &config,
+            None,
+            true,
+        )
+        .err()
+        .expect("invalid geometry must be refused before allocating decoder state");
+        assert!(
+            matches!(&error, RqError::Coding(reason) if reason.contains(expected)),
+            "size={size} symbol_size={symbol_size}: {error:?}"
+        );
+    }
+}
+
+#[test]
+fn udp_decoder_admission_preserves_authenticated_multiblock_and_empty_objects() {
+    let config = RqConfig {
+        repair_overhead: 1.0,
+        ..RqConfig::default()
+    };
+    let context = SecurityContext::for_testing(0xA7_D0);
+    let object_id = ObjectId::new(0, 7);
+    let bytes = b"elevenbytes";
+    for auth in [None, Some(&context)] {
+        for source_streaming in [false, true] {
+            let (pipeline, streaming, progress) = new_udp_entry_decode_state(
+                &udp_decoder_admission_entry(bytes.len() as u64),
+                object_id,
+                2,
+                4,
+                4,
+                &config,
+                auth,
+                source_streaming,
+            )
+            .expect("valid three-block object");
+            assert_eq!(streaming, source_streaming);
+            assert_eq!(
+                progress.iter().map(|block| block.len).collect::<Vec<_>>(),
+                vec![4, 4, 3]
+            );
+            let mut pipeline = pipeline.expect("UDP decoder");
+            assert_eq!(pipeline.progress().blocks_total, Some(3));
+            for (sbn, block) in bytes.chunks(4).enumerate() {
+                for (esi, chunk) in block.chunks(2).enumerate() {
+                    let mut payload = vec![0; 2];
+                    payload[..chunk.len()].copy_from_slice(chunk);
+                    let symbol = Symbol::new(
+                        SymbolId::new(object_id, sbn as u8, esi as u32),
+                        payload,
+                        SymbolKind::Source,
+                    );
+                    let symbol = match auth {
+                        Some(context) => context.sign_symbol(&symbol),
+                        None => AuthenticatedSymbol::new_unauthenticated(symbol),
+                    };
+                    let result = pipeline.feed(symbol).expect("valid source symbol");
+                    assert!(
+                        !matches!(result, SymbolAcceptResult::Rejected(_)),
+                        "{result:?}"
+                    );
+                }
+            }
+            assert!(pipeline.is_complete());
+            assert_eq!(pipeline.into_data().expect("decoded object"), bytes);
+
+            let (empty, streaming, progress) = new_udp_entry_decode_state(
+                &udp_decoder_admission_entry(0),
+                object_id,
+                2,
+                4,
+                4,
+                &config,
+                auth,
+                source_streaming,
+            )
+            .expect("empty object retains a validated empty plan");
+            assert_eq!(streaming, source_streaming);
+            assert!(progress.is_empty());
+            let empty = empty.expect("empty UDP decoder");
+            assert!(empty.is_complete());
+            assert!(empty.into_data().expect("empty decoded object").is_empty());
+        }
+    }
+}
+
 /// Runs one RQ receiver over loopback and feeds it raw control frames, as a
 /// peer that is not an asupersync sender can. Returns the receiver's error.
 fn receive_raw_control_frames(frames: Vec<Frame>) -> RqError {

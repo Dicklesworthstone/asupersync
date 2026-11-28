@@ -8073,7 +8073,33 @@ fn new_udp_entry_decode_state(
     config: &RqConfig,
     symbol_auth: Option<&SecurityContext>,
     source_streaming: bool,
-) -> (Option<DecodingPipeline>, bool, Vec<SourceBlockProgress>) {
+) -> Result<(Option<DecodingPipeline>, bool, Vec<SourceBlockProgress>), RqError> {
+    // This constructor is shared by ordinary and bonded receives. Keep its
+    // own admission boundary: no caller may get a pipeline without block
+    // plans, or make object_params_for iterate an unbounded peer geometry.
+    if let Some(reason) = rq_peer_geometry_error(symbol_size, wire_max_block_size)
+        .or_else(|| rq_entry_geometry_error(e.size, symbol_size, wire_max_block_size))
+    {
+        return Err(RqError::Coding(format!(
+            "entry {} invalid RaptorQ geometry: {reason}",
+            e.index
+        )));
+    }
+    if receiver_max_block_size == 0 {
+        return Err(RqError::Coding(format!(
+            "entry {} receiver max_block_size must be positive",
+            e.index
+        )));
+    }
+    usize::try_from(e.size).map_err(|_| {
+        RqError::Coding(format!("entry {} object size does not fit usize", e.index))
+    })?;
+    usize::try_from(wire_max_block_size).map_err(|_| {
+        RqError::Coding(format!(
+            "entry {} wire max_block_size does not fit usize",
+            e.index
+        ))
+    })?;
     let dconfig = DecodingConfig {
         symbol_size,
         max_block_size: receiver_max_block_size,
@@ -8093,23 +8119,20 @@ fn new_udp_entry_decode_state(
         DecodingPipeline::new(dconfig)
     };
     let params = object_params_for(object_id, e.size, symbol_size, wire_max_block_size);
-    // set_object_params failure is a metadata bug, surfaced on first feed.
-    if let Err(err) = pipeline.set_object_params(params) {
-        rqtrace!(
-            "receiver: entry {} set_object_params FAILED: {err:?} (size={}, blocks={}, k={})",
-            e.index,
-            e.size,
-            params.source_blocks,
-            params.symbols_per_block
-        );
-    }
-    let source_blocks = source_block_progress_for(e.size, receiver_max_block_size, symbol_size);
-    let entry_source_streaming = source_streaming && source_blocks.is_some();
-    (
-        Some(pipeline),
-        entry_source_streaming,
-        source_blocks.unwrap_or_default(),
-    )
+    pipeline.set_object_params(params).map_err(|err| {
+        RqError::Coding(format!(
+            "entry {} invalid RaptorQ object parameters: {err}",
+            e.index
+        ))
+    })?;
+    let source_blocks = source_block_progress_for(e.size, receiver_max_block_size, symbol_size)
+        .ok_or_else(|| {
+            RqError::Coding(format!(
+                "entry {} has no valid RaptorQ source-block progress layout",
+                e.index
+            ))
+        })?;
+    Ok((Some(pipeline), source_streaming, source_blocks))
 }
 
 #[cfg(test)]
@@ -12042,9 +12065,9 @@ pub async fn receive_connection_with_options(
                     &config,
                     symbol_auth.as_ref(),
                     source_streaming,
-                )
+                )?
             };
-            EntryDecoder {
+            Ok(EntryDecoder {
                 index: e.index,
                 object_id,
                 size: e.size,
@@ -12078,9 +12101,9 @@ pub async fn receive_connection_with_options(
                     Vec::with_capacity(RQ_SOURCE_STAGE_BUFFER_BYTES)
                 },
                 source_write_buffer_offset: None,
-            }
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>, RqError>>()?;
 
     let receive_result: Result<ReceiveReport, RqError> = async {
         if control_source_stream {

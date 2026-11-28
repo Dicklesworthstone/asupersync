@@ -47,6 +47,70 @@ fn bonded_auth_config() -> RqConfig {
     .with_symbol_auth(SecurityContext::for_testing(214))
 }
 
+/// br-asupersync-w9yojl: the bonded wrapper must preserve the common
+/// constructor's failure instead of enrolling a decoder with no block plan.
+#[test]
+fn bonded_decoder_admission_propagates_invalid_object_parameters() {
+    let entry = ManifestEntry {
+        index: 0,
+        rel_path: "payload.bin".to_string(),
+        size: 9,
+        sha256_hex: "ab".repeat(32),
+        members: Vec::new(),
+        fragment: None,
+    };
+    let manifest = TransferManifest {
+        transfer_id: "bondedAdmission".to_string(),
+        root_name: "payload.bin".to_string(),
+        is_directory: false,
+        total_bytes: entry.size,
+        merkle_root_hex: "cd".repeat(32),
+        metadata: None,
+        delta_manifest: None,
+        entries: vec![entry],
+    };
+    let staging = tempfile::tempdir().expect("private staging fixture");
+    let config = bonded_lab_config();
+    let result = new_bonded_entry_decoder(
+        &manifest.entries[0],
+        &manifest,
+        staging.path(),
+        None,
+        2,
+        4,
+        8,
+        &config,
+        None,
+        true,
+    );
+    assert!(matches!(&result, Err(RqError::Coding(reason))
+            if reason.contains("entry 0 invalid RaptorQ object parameters")
+                && reason.contains("block count mismatch")));
+    assert_eq!(std::fs::read_dir(staging.path()).unwrap().count(), 0);
+
+    let decoder = new_bonded_entry_decoder(
+        &manifest.entries[0],
+        &manifest,
+        staging.path(),
+        None,
+        2,
+        4,
+        4,
+        &config,
+        None,
+        true,
+    )
+    .expect("matching bonded geometry is admitted");
+    assert!(decoder.source_streaming);
+    assert_eq!(decoder.source_blocks.len(), 3);
+    assert_eq!(
+        decoder.pipeline.as_ref().unwrap().progress().blocks_total,
+        Some(3)
+    );
+    assert!(!decoder.staging_created);
+    assert_eq!(std::fs::read_dir(staging.path()).unwrap().count(), 0);
+}
+
 fn bonded_probe_fixture(
     auth: Option<&SecurityContext>,
 ) -> (BondedProbeHello, BondedProbeChallenge) {
@@ -998,18 +1062,21 @@ async fn run_lab_bonded_datagram_scenario(
         return Err("lab bonded matrix must exercise source-streaming decode".to_string());
     }
     let staging_dir = bonded_e2e_tmp(&format!("lab_n{}_source_streaming", scenario.donor_count));
-    let mut decoders = vec![new_bonded_entry_decoder(
-        &manifest.entries[0],
-        &manifest,
-        &staging_dir,
-        None,
-        config.symbol_size,
-        config.max_block_size,
-        descriptor.max_block_size,
-        &config,
-        None,
-        source_streaming,
-    )];
+    let mut decoders = vec![
+        new_bonded_entry_decoder(
+            &manifest.entries[0],
+            &manifest,
+            &staging_dir,
+            None,
+            config.symbol_size,
+            config.max_block_size,
+            descriptor.max_block_size,
+            &config,
+            None,
+            source_streaming,
+        )
+        .map_err(|error| error.to_string())?,
+    ];
     let blocks =
         bonded_block_states(&descriptor, &decoders, 32).map_err(|error| error.to_string())?;
     let mut symbol_set = BondedReceiverSymbolSet::new();
