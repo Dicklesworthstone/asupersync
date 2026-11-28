@@ -667,7 +667,7 @@ impl Notify {
         // Wake outside the lock to avoid executing user waker code while holding
         // waiter state.
         if let Some(waker) = waker_to_wake {
-            waker.wake();
+            wake_detached([waker], true);
             true
         } else {
             false
@@ -730,22 +730,8 @@ impl Notify {
         // their generation advanced under the lock, so they can only re-poll to
         // Ready if they are actually woken (br-asupersync-cnl0jn). Retain the
         // first panic, finish the fanout, then resume it once so exactly one
-        // payload propagates.
-        let mut first_panic: Option<Box<dyn std::any::Any + Send>> = None;
-        for waker in wakers {
-            if let Err(payload) =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                    waker.wake();
-                }))
-            {
-                if first_panic.is_none() {
-                    first_panic = Some(payload);
-                }
-            }
-        }
-        if let Some(payload) = first_panic {
-            std::panic::resume_unwind(payload);
-        }
+        // payload propagates, unless an existing unwind must be preserved.
+        wake_detached(wakers, true);
     }
 
     /// Returns the number of tasks currently waiting.
@@ -844,13 +830,36 @@ impl Drop for Notify {
         // notify_waiters, the payload is SUPPRESSED, never resumed: Drop can
         // run during an existing unwind, where a second panic aborts the
         // process — fail closed on teardown.
-        for waker in wakers {
-            drop(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                move || {
-                    waker.wake();
-                },
-            )));
+        wake_detached(wakers, false);
+    }
+}
+
+/// Wakes and then retires registrations detached from the waiter slab.
+///
+/// Borrowing the wake keeps its owner alive if the callback panics, so final
+/// owner destruction can be isolated separately. Opaque panic payloads may
+/// themselves panic on drop; retain only the first propagating failure and
+/// forget every suppressed one. Finish all callbacks and retirements before
+/// resuming, and preserve an existing unwind (br-asupersync-b3td9n,
+/// br-asupersync-9siwk7).
+fn wake_detached(wakers: impl IntoIterator<Item = Waker>, propagate_panic: bool) {
+    let propagate_panic = propagate_panic && !std::thread::panicking();
+    let mut first_panic = None;
+    for waker in wakers {
+        let woken = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker.wake_by_ref()));
+        let retired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(waker)));
+        for payload in [woken.err(), retired.err()].into_iter().flatten() {
+            if propagate_panic && first_panic.is_none() {
+                first_panic = Some(payload);
+            } else {
+                // Dropping even a caught payload can interrupt the remaining
+                // fanout or abort a destructor running during an outer unwind.
+                std::mem::forget(payload);
+            }
         }
+    }
+    if let Some(payload) = first_panic {
+        std::panic::resume_unwind(payload);
     }
 }
 
@@ -862,16 +871,7 @@ impl Drop for Notify {
 /// payload is then suppressed, as in `Notify::drop`. Outside an unwind the
 /// panic propagates as before (br-asupersync-9siwk7).
 fn wake_baton(waker: Waker) {
-    if std::thread::panicking() {
-        if let Err(payload) =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || waker.wake()))
-        {
-            // A payload may itself panic on drop; never risk a double unwind.
-            std::mem::forget(payload);
-        }
-    } else {
-        waker.wake();
-    }
+    wake_detached([waker], true);
 }
 
 /// State of the `Notified` future.

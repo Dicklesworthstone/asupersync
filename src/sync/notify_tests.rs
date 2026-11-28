@@ -64,6 +64,92 @@ mod tests {
         }
     }
 
+    struct NotifyPanicPayload {
+        source: &'static str,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Drop for NotifyPanicPayload {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+            panic!("hostile notify panic payload panics on drop");
+        }
+    }
+
+    struct HostileNotifyWaker {
+        panic_on_wake: bool,
+        panic_on_drop: bool,
+        payload_drops: Arc<AtomicUsize>,
+        retirements: Arc<AtomicUsize>,
+    }
+
+    impl std::task::Wake for HostileNotifyWaker {
+        // Use the default wake_by_ref, which clones the Arc before calling
+        // wake. Notify must retain its own reference until this call returns.
+        fn wake(self: Arc<Self>) {
+            if self.panic_on_wake {
+                std::panic::panic_any(NotifyPanicPayload {
+                    source: "wake",
+                    drops: Arc::clone(&self.payload_drops),
+                });
+            }
+        }
+    }
+
+    impl Drop for HostileNotifyWaker {
+        fn drop(&mut self) {
+            self.retirements.fetch_add(1, Ordering::SeqCst);
+            if self.panic_on_drop {
+                std::panic::panic_any(NotifyPanicPayload {
+                    source: "retirement",
+                    drops: Arc::clone(&self.payload_drops),
+                });
+            }
+        }
+    }
+
+    fn hostile_notify_waker(
+        panic_on_wake: bool,
+        panic_on_drop: bool,
+    ) -> (Waker, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let payload_drops = Arc::new(AtomicUsize::new(0));
+        let retirements = Arc::new(AtomicUsize::new(0));
+        let waker = Waker::from(Arc::new(HostileNotifyWaker {
+            panic_on_wake,
+            panic_on_drop,
+            payload_drops: Arc::clone(&payload_drops),
+            retirements: Arc::clone(&retirements),
+        }));
+        (waker, payload_drops, retirements)
+    }
+
+    // A broken containment boundary can abort on a double panic. Keep that
+    // regression failure in a child rather than terminating the full suite.
+    fn notify_panic_test_child(test_name: &str) -> bool {
+        const CHILD_ENV: &str = "ASUPERSYNC_NOTIFY_PANIC_TEST_CHILD";
+        if std::env::var_os(CHILD_ENV).as_deref() == Some(std::ffi::OsStr::new(test_name)) {
+            return true;
+        }
+        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                &format!("sync::notify::tests::{test_name}"),
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD_ENV, test_name)
+            .output()
+            .expect("run isolated Notify regression");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed; 0 failed"),
+            "Notify regression child failed: {}\n{stdout}\n{stderr}",
+            output.status
+        );
+        false
+    }
+
     fn poll_with_waker<F>(fut: &mut F, waker: &Waker) -> Poll<F::Output>
     where
         F: Future + Unpin,
@@ -369,6 +455,91 @@ mod tests {
         crate::test_complete!("notify_waiters_wake_panic_still_notifies_peers_then_resumes");
     }
 
+    #[test]
+    fn notify_waiters_secondary_payloads_cannot_interrupt_fanout() {
+        let name = "notify_waiters_secondary_payloads_cannot_interrupt_fanout";
+        if !notify_panic_test_child(name) {
+            return;
+        }
+        init_test(name);
+        for (panic_on_wake, panic_on_drop) in [(true, false), (false, true), (true, true)] {
+            let notify = Notify::new();
+            let mut first = notify.notified();
+            let mut hostile = notify.notified();
+            let mut last = notify.notified();
+            let first_waker = Waker::from(Arc::new(PanickingWaker));
+            let (hostile_waker, payload_drops, retirements) =
+                hostile_notify_waker(panic_on_wake, panic_on_drop);
+            let counter = Arc::new(AtomicUsize::new(0));
+            let count_waker = CountingWaker::from_counter(Arc::clone(&counter));
+            assert!(poll_with_waker(&mut first, &first_waker).is_pending());
+            assert!(poll_with_waker(&mut hostile, &hostile_waker).is_pending());
+            assert!(poll_with_waker(&mut last, &count_waker).is_pending());
+            // The slab owns the last reference, so retirement itself can panic.
+            drop(hostile_waker);
+
+            let result =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| notify.notify_waiters()));
+            let payload = result.expect_err("broadcast preserves the first callback failure");
+            assert_eq!(
+                payload.downcast_ref::<&str>(),
+                Some(&"hostile notify waker panics on wake")
+            );
+            assert_eq!(counter.load(Ordering::SeqCst), 1, "suffix waiter is woken");
+            assert_eq!(retirements.load(Ordering::SeqCst), 1);
+            assert_eq!(payload_drops.load(Ordering::SeqCst), 0);
+            assert!(poll_once(&mut first).is_ready());
+            assert!(poll_once(&mut hostile).is_ready());
+            assert!(poll_once(&mut last).is_ready());
+            assert_eq!(notify.waiter_count(), 0);
+        }
+        crate::test_complete!("notify_waiters_secondary_payloads_cannot_interrupt_fanout");
+    }
+
+    #[test]
+    fn notify_one_isolates_wake_and_final_owner_retirement() {
+        let name = "notify_one_isolates_wake_and_final_owner_retirement";
+        if !notify_panic_test_child(name) {
+            return;
+        }
+        init_test(name);
+        for (panic_on_wake, panic_on_drop) in [(true, false), (false, true), (true, true)] {
+            let notify = Notify::new();
+            let mut selected = notify.notified();
+            let mut next = notify.notified();
+            let (hostile_waker, payload_drops, retirements) =
+                hostile_notify_waker(panic_on_wake, panic_on_drop);
+            let counter = Arc::new(AtomicUsize::new(0));
+            let count_waker = CountingWaker::from_counter(Arc::clone(&counter));
+            assert!(poll_with_waker(&mut selected, &hostile_waker).is_pending());
+            assert!(poll_with_waker(&mut next, &count_waker).is_pending());
+            drop(hostile_waker);
+
+            let result =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| notify.notify_one()));
+            let payload = result.expect_err("the selected waiter's first failure propagates");
+            let source = payload
+                .downcast_ref::<NotifyPanicPayload>()
+                .map(|p| p.source);
+            // The caller owns the first payload. Do not invoke its hostile Drop
+            // while checking that secondary payloads were safely suppressed.
+            std::mem::forget(payload);
+            assert_eq!(
+                source,
+                Some(if panic_on_wake { "wake" } else { "retirement" })
+            );
+            assert_eq!(retirements.load(Ordering::SeqCst), 1);
+            assert_eq!(payload_drops.load(Ordering::SeqCst), 0);
+            assert!(poll_once(&mut selected).is_ready());
+            assert!(poll_with_waker(&mut next, &count_waker).is_pending());
+            assert_eq!(counter.load(Ordering::SeqCst), 0);
+            assert!(notify.notify_one());
+            assert_eq!(counter.load(Ordering::SeqCst), 1);
+            assert!(poll_once(&mut next).is_ready());
+        }
+        crate::test_complete!("notify_one_isolates_wake_and_final_owner_retirement");
+    }
+
     /// br-asupersync-b3td9n: `Drop for Notify` detaches every pending waiter
     /// under the mutex, then wakes them in a fanout. A first panicking safe
     /// Waker must not strand the later detached waiters, and the panic must be
@@ -411,6 +582,54 @@ mod tests {
         crate::test_complete!("drop_wake_panic_still_wakes_peers_and_is_suppressed");
     }
 
+    #[test]
+    fn drop_contains_hostile_payloads_and_preserves_outer_unwind() {
+        let name = "drop_contains_hostile_payloads_and_preserves_outer_unwind";
+        if !notify_panic_test_child(name) {
+            return;
+        }
+        init_test(name);
+        for outer_unwind in [false, true] {
+            for (panic_on_wake, panic_on_drop) in [(true, false), (false, true), (true, true)] {
+                let notify = Notify::new();
+                let mut hostile = notify.notified();
+                let mut last = notify.notified();
+                let (hostile_waker, payload_drops, retirements) =
+                    hostile_notify_waker(panic_on_wake, panic_on_drop);
+                let counter = Arc::new(AtomicUsize::new(0));
+                let count_waker = CountingWaker::from_counter(Arc::clone(&counter));
+                assert!(poll_with_waker(&mut hostile, &hostile_waker).is_pending());
+                assert!(poll_with_waker(&mut last, &count_waker).is_pending());
+                drop(hostile_waker);
+                // Safe code can leave registered slots alive through teardown.
+                std::mem::forget(hostile);
+                std::mem::forget(last);
+
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    let dropping_notify = notify;
+                    if outer_unwind {
+                        std::hint::black_box(&dropping_notify);
+                        panic!("outer notify teardown panic");
+                    }
+                    drop(dropping_notify);
+                }));
+                if outer_unwind {
+                    let payload = result.expect_err("the original unwind propagates");
+                    assert_eq!(
+                        payload.downcast_ref::<&str>(),
+                        Some(&"outer notify teardown panic")
+                    );
+                } else {
+                    assert!(result.is_ok(), "no panic escapes Notify::drop");
+                }
+                assert_eq!(counter.load(Ordering::SeqCst), 1, "suffix waiter is woken");
+                assert_eq!(retirements.load(Ordering::SeqCst), 1);
+                assert_eq!(payload_drops.load(Ordering::SeqCst), 0);
+            }
+        }
+        crate::test_complete!("drop_contains_hostile_payloads_and_preserves_outer_unwind");
+    }
+
     /// br-asupersync-9siwk7: a `Notified` that `notify_one` woke but that is
     /// dropped before it completes hands the baton to the next waiter. When
     /// that drop runs during an unwind and the next waiter's safe Waker
@@ -442,6 +661,61 @@ mod tests {
         assert_eq!(payload.downcast_ref::<&str>(), Some(&"unwind in progress"));
         assert!(poll_once(&mut fut_b).is_ready(), "waiter B holds the baton");
         crate::test_complete!("baton_wake_panic_during_an_unwind_is_suppressed");
+    }
+
+    #[test]
+    fn baton_isolates_hostile_retirement_and_preserves_outer_unwind() {
+        let name = "baton_isolates_hostile_retirement_and_preserves_outer_unwind";
+        if !notify_panic_test_child(name) {
+            return;
+        }
+        init_test(name);
+        for outer_unwind in [false, true] {
+            for (panic_on_wake, panic_on_drop) in [(true, false), (false, true), (true, true)] {
+                let notify = Notify::new();
+                let mut selected = notify.notified();
+                let mut next = notify.notified();
+                let (hostile_waker, payload_drops, retirements) =
+                    hostile_notify_waker(panic_on_wake, panic_on_drop);
+                assert!(poll_once(&mut selected).is_pending());
+                assert!(poll_with_waker(&mut next, &hostile_waker).is_pending());
+                drop(hostile_waker);
+                assert!(notify.notify_one());
+
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    let selected_baton = selected;
+                    if outer_unwind {
+                        std::hint::black_box(&selected_baton);
+                        panic!("outer notify baton panic");
+                    }
+                    drop(selected_baton);
+                }));
+                let payload = result.expect_err("the primary failure propagates");
+                if outer_unwind {
+                    assert_eq!(
+                        payload.downcast_ref::<&str>(),
+                        Some(&"outer notify baton panic")
+                    );
+                } else {
+                    let source = payload
+                        .downcast_ref::<NotifyPanicPayload>()
+                        .map(|p| p.source);
+                    std::mem::forget(payload);
+                    assert_eq!(
+                        source,
+                        Some(if panic_on_wake { "wake" } else { "retirement" })
+                    );
+                }
+                assert_eq!(retirements.load(Ordering::SeqCst), 1);
+                assert_eq!(payload_drops.load(Ordering::SeqCst), 0);
+                assert!(
+                    poll_once(&mut next).is_ready(),
+                    "next waiter owns the baton"
+                );
+                assert_eq!(notify.waiter_count(), 0);
+            }
+        }
+        crate::test_complete!("baton_isolates_hostile_retirement_and_preserves_outer_unwind");
     }
 
     fn broadcast_with_middle_hole_signature(
