@@ -233,8 +233,8 @@ fn jq82r4_prune_recovers_when_gap_cap_first_exceeded() {
         assert_eq!(id, expected_id);
         store.get_mut(id).unwrap().reset(ErrorCode::Cancel);
     }
-    // Sanity: base_id is still 1 (no automatic prune on close).
-    assert_eq!(store.base_id, 1);
+    // Neither parity base moves automatically on close.
+    assert_eq!(store.base_id, [2, 1]);
 
     // Now force the next opened id to be exactly at the cap from
     // CURRENT base_id. After prune the cap will measure from the
@@ -254,7 +254,7 @@ fn jq82r4_prune_recovers_when_gap_cap_first_exceeded() {
     // Manually run a prune (simulating the connection's idle-time
     // housekeeping) and then retry — should now succeed.
     store.prune_closed();
-    assert!(store.base_id > 1, "prune must advance base_id");
+    assert!(store.base_id[1] > 1, "prune must advance the client base");
     let s = store
         .get_or_create(target_id)
         .expect("after prune, the same id fits within the gap cap");
@@ -1005,19 +1005,41 @@ fn stream_store_server_advances_client_stream_ids() {
 
 #[test]
 fn stream_store_allocate_stream_id_exhausts_at_max() {
-    let mut store = StreamStore::new(true, 65535, DEFAULT_MAX_HEADER_LIST_SIZE);
-    // br-asupersync-jq82r4: simulate a long-running connection where
-    // base_id has advanced near MAX through repeated stream
-    // close+prune. The flat-Vec gap-from-base ceiling rejects fresh
-    // connections that try to jump from base_id=1 to id=MAX
-    // directly (memory-DoS prevention); to test the MAX exhaustion
-    // boundary, advance base_id to MAX-1 first so the gap is small.
-    store.next_client_stream_id = MAX_STREAM_ID;
-    store.base_id = MAX_STREAM_ID - 1;
+    for is_client in [false, true] {
+        let mut store = StreamStore::new(is_client, 65535, DEFAULT_MAX_HEADER_LIST_SIZE);
+        let first = store.allocate_stream_id().unwrap();
+        store.get_mut(first).unwrap().send_headers(false).unwrap();
+        // Simulate the last allocation of a long-lived connection while its
+        // first stream remains open, without allocating billions of requests.
+        let last = if is_client {
+            MAX_STREAM_ID
+        } else {
+            MAX_STREAM_ID - 1
+        };
+        if is_client {
+            store.next_client_stream_id = last;
+        } else {
+            store.next_server_stream_id = last;
+        }
 
-    let id = store.allocate_stream_id().unwrap();
-    assert_eq!(id, MAX_STREAM_ID);
-    assert!(store.allocate_stream_id().is_err());
+        assert_eq!(store.allocate_stream_id().unwrap(), last);
+        assert_eq!(store.get(first).unwrap().state(), StreamState::Open);
+        assert!(store.retained_streams.contains_key(&first));
+        assert_eq!(store.len(), 2);
+        let counters = (store.next_client_stream_id, store.next_server_stream_id);
+        let err = store.allocate_stream_id().unwrap_err();
+        assert_eq!(err.code, ErrorCode::ProtocolError);
+        assert!(err.message.contains("exhausted"));
+        assert_eq!(
+            (store.next_client_stream_id, store.next_server_stream_id),
+            counters
+        );
+        store.get_mut(last).unwrap().reset(ErrorCode::NoError);
+        store.prune_closed();
+        assert_eq!(store.len(), 1);
+        assert!(store.get(last).is_none());
+        assert!(store.get(first).is_some());
+    }
 }
 
 #[test]
@@ -1631,9 +1653,8 @@ fn tlv3gp_high_stream_id_lookup_is_correct() {
     }
     for &id in &allocated {
         assert!(store.get(id).is_some(), "missing id {id}");
-        // Even ids (gaps in odd-allocation client store) must not
-        // appear: this is the fingerprint of the flat-Vec layout
-        // — every other slot is a None gap by design.
+        // The unopened even parity must stay independent of client
+        // stream allocations.
         if id > 0 {
             assert!(store.get(id - 1).is_none(), "even id {} leaked", id - 1);
         }
@@ -1715,10 +1736,7 @@ fn tlv3gp_prune_preserves_unopened_opposite_parity_ids() {
 
 #[test]
 fn tlv3gp_active_stream_ids_returns_in_id_order() {
-    // The flat Vec naturally preserves id order — assert this so
-    // any future callers that rely on the prior HashMap's
-    // iteration-order (which was DetHashMap = deterministic but
-    // unspecified) get the stronger guarantee.
+    // Merging the two parity banks must preserve ascending id order.
     let mut store = StreamStore::new(true, 65535, DEFAULT_MAX_HEADER_LIST_SIZE);
     let mut ids = Vec::new();
     for _ in 0..8 {
@@ -1726,8 +1744,169 @@ fn tlv3gp_active_stream_ids_returns_in_id_order() {
         store.get_mut(id).unwrap().send_headers(false).unwrap();
         ids.push(id);
     }
+    for id in [2, 4, 8, 14] {
+        store
+            .reserve_remote_stream(id)
+            .unwrap()
+            .recv_headers(false, true, true)
+            .unwrap();
+        ids.push(id);
+    }
+    ids.sort_unstable();
     let active = store.active_stream_ids();
     assert_eq!(active, ids);
+    assert_eq!(active.len(), store.active_count());
+}
+
+#[test]
+fn tlv3gp_one_direction_churn_preserves_late_opposite_streams() {
+    for is_client in [false, true] {
+        let mut store = StreamStore::new(is_client, 65535, DEFAULT_MAX_HEADER_LIST_SIZE);
+        let first = if is_client { 1 } else { 2 };
+        let parity = (first % 2) as usize;
+        // Cross the original lifetime ceiling with only one stored request
+        // at a time. Neither parity should accumulate historical empty slots.
+        for offset in 0..(StreamStore::MAX_STREAM_GAP_FROM_BASE / 2 + 2) {
+            let id = store.allocate_stream_id().unwrap();
+            assert_eq!(id, first + 2 * offset);
+            store.get_mut(id).unwrap().reset(ErrorCode::NoError);
+            store.prune_closed();
+            assert!(store.is_empty());
+            assert!(store.streams[parity].is_empty());
+            assert_eq!(store.base_id[parity], id + 2);
+        }
+        let remote_id = if is_client { 2 } else { 1 };
+        if is_client {
+            store.reserve_remote_stream(remote_id).unwrap();
+        } else {
+            store.get_or_create(remote_id).unwrap();
+        }
+        assert!(store.get(remote_id).is_some());
+        assert_eq!(store.len(), 1);
+        assert!(store.retained_streams.is_empty());
+    }
+}
+
+#[test]
+fn tlv3gp_rollover_preserves_live_idle_and_kept_closed_streams() {
+    let mut store = StreamStore::new(false, 65535, DEFAULT_MAX_HEADER_LIST_SIZE);
+    let first = store.get_or_create(1).unwrap();
+    first.recv_headers(false, true, false).unwrap();
+    first.consume_send_window(100);
+    first.queue_data(Bytes::from_static(b"retained body"), false);
+    store.get_or_create(3).unwrap().reset(ErrorCode::Cancel);
+    store.get_or_create(5).unwrap(); // Idle streams must survive as well.
+    let local = store.reserve_local_stream().unwrap();
+    assert_eq!(local, 2);
+
+    // A legal skipped id reaches the edge of the existing dense window.
+    // Pruning it leaves stream 1 holding that window's base.
+    let edge = 1 + (StreamStore::MAX_STREAM_GAP_FROM_BASE / 2) * 2;
+    store.get_or_create(edge).unwrap().reset(ErrorCode::NoError);
+    store.prune_closed_except(|id| id == 3);
+    assert_eq!(store.len(), 4);
+    let next = edge + 2;
+    store
+        .get_or_create(next)
+        .expect("the next sequential request must roll over a pinned window")
+        .recv_headers(false, true, false)
+        .unwrap();
+    assert_eq!(store.base_id[1], next);
+    assert_eq!(store.streams[1].len(), 1);
+    assert_eq!(store.retained_streams.len(), 3);
+    assert_eq!(store.len(), 5);
+    assert_eq!(store.get(3).unwrap().state(), StreamState::Closed);
+    assert_eq!(store.get(5).unwrap().state(), StreamState::Idle);
+    assert_eq!(store.get(2).unwrap().state(), StreamState::ReservedLocal);
+    assert_eq!(store.active_stream_ids(), vec![1, 2, next]);
+    assert_eq!(store.active_count(), 3);
+
+    // SETTINGS and buffered data still operate on the same retained object.
+    store.set_initial_window_size(70_000).unwrap();
+    assert_eq!(store.get(1).unwrap().send_window(), 69_900);
+    assert_eq!(store.get(2).unwrap().send_window(), 70_000);
+    assert_eq!(store.get(3).unwrap().send_window(), 65_535);
+    assert_eq!(store.get(5).unwrap().send_window(), 70_000);
+    let (data, end_stream) = store.get_mut(1).unwrap().take_pending_data(100).unwrap();
+    assert_eq!(&data[..], b"retained body");
+    assert!(!end_stream);
+
+    // Moving a window cannot make a hostile later jump legal or burn its id.
+    let before = (store.base_id, store.next_client_stream_id, store.len());
+    let attack = next + (StreamStore::MAX_STREAM_GAP_FROM_BASE / 2 + 2) * 2;
+    assert_eq!(
+        store.get_or_create(attack).unwrap_err().code,
+        ErrorCode::RefusedStream
+    );
+    assert_eq!(
+        (store.base_id, store.next_client_stream_id, store.len()),
+        before
+    );
+    assert!(store.get(attack).is_none());
+
+    store.prune_closed_except(|id| id == 3);
+    assert_eq!(store.len(), 5);
+    store.prune_closed();
+    assert_eq!(store.len(), 4);
+    assert!(store.get(3).is_none());
+    assert!(store.get_or_create(3).is_err(), "pruned ids stay used");
+    for id in [1, 2, 5, next] {
+        store.get_mut(id).unwrap().reset(ErrorCode::NoError);
+    }
+    store.prune_closed();
+    assert!(store.is_empty());
+    assert!(store.retained_streams.is_empty());
+}
+
+#[test]
+fn tlv3gp_sparse_capacity_refusal_keeps_ids_and_stored_streams() {
+    for is_client in [false, true] {
+        let mut store = StreamStore::new(is_client, 65535, DEFAULT_MAX_HEADER_LIST_SIZE);
+        let first = store.allocate_stream_id().unwrap();
+        let rollover = first + (StreamStore::MAX_STREAM_GAP_FROM_BASE / 2 + 1) * 2;
+        // Stage a long-lived first stream and the exact next id at rollover.
+        // Test the accounting boundary without allocating the entire budget.
+        if is_client {
+            store.next_client_stream_id = rollover;
+        } else {
+            store.next_server_stream_id = rollover;
+        }
+        store.occupied = StreamStore::MAX_STORED_STREAMS - 1;
+        assert_eq!(store.allocate_stream_id().unwrap(), rollover);
+        assert_eq!(store.len(), StreamStore::MAX_STORED_STREAMS);
+        assert!(store.retained_streams.contains_key(&first));
+        let counters = (store.next_client_stream_id, store.next_server_stream_id);
+        let bases = store.base_id;
+        assert_eq!(
+            store.allocate_stream_id().unwrap_err().code,
+            ErrorCode::RefusedStream
+        );
+        let remote = if is_client { 2 } else { 1 };
+        assert_eq!(
+            store.get_or_create(remote).unwrap_err().code,
+            ErrorCode::RefusedStream
+        );
+        assert_eq!(
+            store.reserve_remote_stream(remote).unwrap_err().code,
+            ErrorCode::RefusedStream
+        );
+        assert_eq!(
+            (store.next_client_stream_id, store.next_server_stream_id),
+            counters
+        );
+        assert_eq!(store.base_id, bases);
+        assert_eq!(store.get_or_create(first).unwrap().id(), first);
+        assert_eq!(store.get_or_create(rollover).unwrap().id(), rollover);
+        assert_eq!(store.retained_streams.len(), 1);
+        assert_eq!(store.streams.iter().map(Vec::len).sum::<usize>(), 1);
+
+        store.occupied = 2; // Restore the real count after the boundary fixture.
+        store.get_mut(first).unwrap().reset(ErrorCode::NoError);
+        store.prune_closed();
+        assert_eq!(store.len(), 1);
+        assert_eq!(store.allocate_stream_id().unwrap(), rollover + 2);
+        assert_eq!(store.len(), 2);
+    }
 }
 
 #[test]

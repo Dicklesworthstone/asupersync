@@ -2,13 +2,9 @@
 //!
 //! Implements stream state machine as defined in RFC 7540 Section 5.1.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 use crate::bytes::Bytes;
-// br-asupersync-tlv3gp: StreamStore now uses a flat Vec<Option<Stream>>
-// indexed by stream id offset from a sliding base, replacing the prior
-// DetHashMap<u32, Stream>. The hot-path lookup is one bounds check and
-// one pointer indirection rather than a hash + bucket scan.
 
 use super::error::{ErrorCode, H2Error};
 use super::frame::PrioritySpec;
@@ -1034,14 +1030,21 @@ impl Stream {
 
 /// Stream store for managing multiple streams.
 ///
-/// br-asupersync-tlv3gp: backed by a flat `Vec<Option<Stream>>` indexed
-/// by the offset `(stream_id - base_id)` rather than a `DetHashMap<u32,
-/// Stream>`. The H2 frame-dispatch hot path (`get` / `get_mut` per
-/// incoming frame) becomes a single bounds check and one pointer
-/// indirection — no hash computation, no bucket scan, no tombstone
-/// fix-up. Memory is bounded by `(highest_id - base_id) / 1`
-/// `Option<Stream>` slots; `prune_closed` advances `base_id` past any
-/// contiguous `None` prefix so completed-stream slots are reclaimed.
+/// br-asupersync-tlv3gp: backed by flat `Vec<Option<Stream>>` storage
+/// rather than a `DetHashMap<u32, Stream>`. The two stream-id parities
+/// have independent storage and bases: a slot is indexed by
+/// `(stream_id - parity_base_id) / 2`. The H2 frame-dispatch hot path
+/// (`get` / `get_mut` per incoming frame) uses direct lookup for recent
+/// ids. Pruning advances each base independently, so an unused
+/// or long-lived server-push stream cannot pin the storage of completed
+/// client requests (or vice versa).
+///
+/// A long-lived stream in the same parity also must not exhaust the
+/// dense window. When sequential ids reach its ceiling, retained streams
+/// move to a sparse ordered map and a new window starts. Older streams
+/// then use logarithmic lookup; their state and queued work are preserved.
+/// Both dense windows and the total number of stored streams are bounded,
+/// independently of the connection's lifetime.
 ///
 /// Correctness invariants preserved from the prior `DetHashMap` impl:
 ///
@@ -1063,17 +1066,22 @@ impl Stream {
 /// mutex) provide the synchronisation, same as before.
 #[derive(Debug)]
 pub struct StreamStore {
-    /// Sparse storage indexed by `(id - base_id) as usize`.
+    /// Sparse storage indexed by `(id - base_id[id % 2]) / 2`.
+    /// Even (server) ids use bank 0; odd (client) ids use bank 1.
     /// `None` slots represent (a) ids that fall in a gap between
     /// strictly-monotonic allocations of the same parity, or (b)
     /// streams that were closed and pruned but whose slot has not yet
     /// been compacted away from the front.
-    streams: Vec<Option<Stream>>,
-    /// Lowest stream id that `streams[0]` represents. Advances during
-    /// `prune_closed` when the leading run of `None` slots can be
-    /// dropped.
-    base_id: u32,
-    /// Cached count of `Some(_)` slots so `len()` stays O(1).
+    streams: [Vec<Option<Stream>>; 2],
+    /// Lowest id represented by the first slot in each parity bank.
+    /// An unopened id in one direction never blocks the other bank's
+    /// reclamation or consumes its stream-id gap budget.
+    base_id: [u32; 2],
+    /// Streams below their parity's current dense window. Moving them
+    /// here preserves long-lived streams without keeping every intervening
+    /// completed stream's empty slot allocated.
+    retained_streams: BTreeMap<u32, Stream>,
+    /// Cached total of dense and retained entries so `len()` stays O(1).
     occupied: usize,
     /// Next client-initiated stream ID (odd).
     next_client_stream_id: u32,
@@ -1115,8 +1123,9 @@ impl StreamStore {
         max_header_list_size: u32,
     ) -> Self {
         Self {
-            streams: Vec::new(),
-            base_id: 1,
+            streams: [Vec::new(), Vec::new()],
+            base_id: [2, 1],
+            retained_streams: BTreeMap::new(),
             occupied: 0,
             next_client_stream_id: 1,
             next_server_stream_id: 2,
@@ -1131,22 +1140,24 @@ impl StreamStore {
 
     // ----- internal flat-Vec primitives (br-asupersync-tlv3gp) ---------
 
-    /// Compute the slot index for `id` if the slot is in range.
-    /// Returns `None` if `id < base_id` (already pruned) or
-    /// `id - base_id` exceeds the current Vec length.
+    /// Compute the parity bank and slot index for `id` if in range.
+    /// Returns `None` if this parity has already pruned past the id or
+    /// has not allocated its slot.
     #[inline]
-    fn slot_index(&self, id: u32) -> Option<usize> {
-        if id < self.base_id {
+    fn slot_index(&self, id: u32) -> Option<(usize, usize)> {
+        let parity = (id % 2) as usize;
+        let base = self.base_id[parity];
+        if id < base {
             return None;
         }
-        let off = (id - self.base_id) as usize;
-        if off >= self.streams.len() {
+        let off = ((id - base) / 2) as usize;
+        if off >= self.streams[parity].len() {
             return None;
         }
-        Some(off)
+        Some((parity, off))
     }
 
-    /// Hard ceiling on the `(id - base_id)` gap that
+    /// Hard ceiling on the `(id - parity_base_id)` gap that
     /// [`ensure_slot`] is willing to materialise. RFC 9113 stream
     /// ids range up to `0x7FFF_FFFF` (~2.1B), and a peer that opens
     /// `id=1` followed by `id=0x7FFF_FFFD` would otherwise force
@@ -1155,16 +1166,16 @@ impl StreamStore {
     /// gate counts only OCCUPIED slots, not Vec capacity, so it does
     /// not bound the gap.
     ///
-    /// Chosen so the worst-case *eager* allocation stays ~16 MiB
-    /// regardless of `Stream`'s in-memory width. A single peer HEADERS
+    /// Derived from the original 16 MiB target and minimum supported span,
+    /// accounting for `Stream`'s in-memory width. A single peer HEADERS
     /// frame on a high stream id makes [`ensure_slot`] call
-    /// `resize_with(gap + 1, …)`, so the ceiling has to be measured in
+    /// `resize_with(gap / 2 + 1, …)`, so the ceiling has to be measured in
     /// bytes, not slots. `Stream` is ~100+ bytes (it embeds a
     /// `VecDeque`, a `Vec`, four window `i32`s, a `PrioritySpec`, …), so
     /// the old hand-estimate of "16 B/slot" made a literal `1 << 20`
     /// really a ~100 MB single-frame amplifier. Deriving the cap from
-    /// `size_of::<Option<Stream>>()` keeps the 16 MiB bound honest if the
-    /// struct grows, while staying far above any realistic
+    /// `size_of::<Option<Stream>>()` avoids that hand-estimate, while
+    /// staying far above any realistic
     /// `max_concurrent_streams` (typically ≤1024) and still rejecting the
     /// pathological ~2.1B-id-gap attack (RFC 9113 ids reach
     /// `0x7FFF_FFFF`).
@@ -1173,7 +1184,7 @@ impl StreamStore {
     // is 16 Mi, and `size_of::<Option<Stream>>() >= 1`, so `gap <= 16 Mi`
     // — three orders of magnitude below `u32::MAX`.
     #[allow(clippy::cast_possible_truncation)]
-    const MAX_STREAM_GAP_FROM_BASE: u32 = {
+    pub(super) const MAX_STREAM_GAP_FROM_BASE: u32 = {
         const TARGET_ALLOC_BYTES: usize = 16 * 1024 * 1024;
         // Never drop the ceiling below a working set that comfortably
         // exceeds any realistic `max_concurrent_streams`.
@@ -1186,60 +1197,95 @@ impl StreamStore {
         }
     };
 
-    /// Ensure the Vec has a slot for `id`, growing if needed.
-    /// `id` MUST be `>= base_id`; callers ensure this because
+    /// Rollover must not turn the old implicit stream-count ceiling into
+    /// unbounded sparse storage. Each dense bank holds at most half the
+    /// id span plus one slot; the sparse map contains at most this many
+    /// retained entries. Together these give a fixed O(MAX_STREAM_GAP_FROM_BASE)
+    /// metadata bound, including holes, rather than growth with lifetime.
+    /// Vec capacity and BTree node overhead mean this is not an exact byte cap.
+    const MAX_STORED_STREAMS: usize = Self::MAX_STREAM_GAP_FROM_BASE as usize + 1;
+
+    fn check_stored_stream_limit(&self, id: u32) -> Result<(), H2Error> {
+        if self.occupied >= Self::MAX_STORED_STREAMS {
+            return Err(H2Error::stream(
+                id,
+                ErrorCode::RefusedStream,
+                "stored stream count exceeds implementation ceiling",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Ensure the parity bank has a slot for `id`, growing if needed.
+    /// `id` MUST be `>= base_id[id % 2]`; callers ensure this because
     /// stream-id allocation is strictly monotonic per parity and ids
     /// below `base_id` have already been validated as "already-used"
     /// by the caller before reaching this method.
     ///
-    /// br-asupersync-jq82r4: returns Err on stream-id gaps that
-    /// would grow the flat Vec beyond [`MAX_STREAM_GAP_FROM_BASE`].
-    /// As a last-chance, attempts [`prune_closed`] first so a long
-    /// run of finished streams can advance `base_id` and reclaim
-    /// the cap.
+    /// br-asupersync-jq82r4: nonsequential jumps beyond the dense window
+    /// remain refused. The exact next id may instead start a new window,
+    /// moving all stored entries intact. In particular, do not prune here:
+    /// a connection may still need a closed stream for queued frames or a
+    /// partially received field block.
     #[inline]
-    fn ensure_slot(&mut self, id: u32) -> Result<usize, H2Error> {
+    fn ensure_slot(&mut self, id: u32) -> Result<(usize, usize), H2Error> {
+        let parity = (id % 2) as usize;
         debug_assert!(
-            id >= self.base_id,
+            id >= self.base_id[parity],
             "id < base_id should be rejected upstream"
         );
-        if id.saturating_sub(self.base_id) > Self::MAX_STREAM_GAP_FROM_BASE {
-            // Last-chance compaction: prune the leading closed run so
-            // base_id advances and the gap may fit. After this
-            // base_id may have moved; recheck.
-            self.prune_closed();
-            if id < self.base_id || id.saturating_sub(self.base_id) > Self::MAX_STREAM_GAP_FROM_BASE
-            {
+        self.check_stored_stream_limit(id)?;
+        if id.saturating_sub(self.base_id[parity]) > Self::MAX_STREAM_GAP_FROM_BASE {
+            let next = if parity == 1 {
+                self.next_client_stream_id
+            } else {
+                self.next_server_stream_id
+            };
+            // Every insertion caller prechecks before advancing its counter.
+            // Thus an oversized id reaches here only after exact-next admission;
+            // the corresponding counter now equals id + 2. The checks above
+            // cannot newly fail: intervening pruning only reduces occupied.
+            if id.saturating_add(2) != next {
                 return Err(H2Error::stream(
                     id,
                     ErrorCode::RefusedStream,
                     "stream id gap exceeds implementation ceiling \
-                     (br-asupersync-jq82r4): would grow flat Vec by \
-                     >1M slots; reject to prevent memory DoS",
+                     (br-asupersync-jq82r4)",
                 ));
             }
+            // Release the exhausted Vec allocation after the move, rather
+            // than retaining its capacity alongside the sparse entries.
+            for stream in core::mem::take(&mut self.streams[parity])
+                .into_iter()
+                .flatten()
+            {
+                let previous = self.retained_streams.insert(stream.id(), stream);
+                debug_assert!(previous.is_none(), "retained stream id must be unique");
+            }
+            self.base_id[parity] = id;
         }
-        let off = (id - self.base_id) as usize;
-        if off >= self.streams.len() {
-            self.streams.resize_with(off + 1, || None);
+        let off = ((id - self.base_id[parity]) / 2) as usize;
+        if off >= self.streams[parity].len() {
+            self.streams[parity].resize_with(off + 1, || None);
         }
-        Ok(off)
+        Ok((parity, off))
     }
 
     /// Non-mutating gap pre-check for callers that update
-    /// `next_*_stream_id` BEFORE calling `insert_stream`. Returns
-    /// the same `RefusedStream` error that `ensure_slot` would, but
-    /// without mutating any field — so the caller can reject without
-    /// rolling back the monotonic-id counter.
-    ///
-    /// Intentionally STRICTER than `ensure_slot` (no prune-and-retry):
-    /// if the gap is genuinely recoverable via `prune_closed`, the
-    /// caller's eventual path through `insert_stream → ensure_slot`
-    /// will retry there. The pre-check just short-circuits the
-    /// obvious DoS pattern before any state mutation.
+    /// `next_*_stream_id` BEFORE calling `insert_stream`. Rejection cannot
+    /// burn an id or prune connection-owned state. Only an exact-next id
+    /// can roll over the dense window; a peer cannot use an arbitrary huge
+    /// jump to trigger allocation or relocation.
     #[inline]
     fn precheck_stream_gap(&self, id: u32) -> Result<(), H2Error> {
-        if id >= self.base_id && id - self.base_id > Self::MAX_STREAM_GAP_FROM_BASE {
+        self.check_stored_stream_limit(id)?;
+        let base = self.base_id[(id % 2) as usize];
+        let next = if id % 2 == 1 {
+            self.next_client_stream_id
+        } else {
+            self.next_server_stream_id
+        };
+        if id >= base && id - base > Self::MAX_STREAM_GAP_FROM_BASE && id != next {
             return Err(H2Error::stream(
                 id,
                 ErrorCode::RefusedStream,
@@ -1252,89 +1298,83 @@ impl StreamStore {
 
     /// Insert a new stream at `id`. Returns `Err` only if `id <
     /// base_id` (already pruned past) or if `ensure_slot` rejects the
-    /// id-gap (br-asupersync-jq82r4). Updates `occupied`. The caller
+    /// storage limit (br-asupersync-jq82r4). Updates `occupied`. The caller
     /// is responsible for stream-id-uniqueness — this method asserts
     /// that the slot was previously empty (defence in depth against
     /// the RFC 9113 §5.1.1 reuse prohibition).
     fn insert_stream(&mut self, id: u32, stream: Stream) -> Result<(), H2Error> {
-        if id < self.base_id {
+        if id < self.base_id[(id % 2) as usize] {
             return Err(H2Error::protocol("stream id below pruned base"));
         }
-        let idx = self.ensure_slot(id)?;
+        let (parity, idx) = self.ensure_slot(id)?;
         debug_assert!(
-            self.streams[idx].is_none(),
+            self.streams[parity][idx].is_none(),
             "stream id reuse violates RFC 9113 §5.1.1 — caller should reject before insert"
         );
-        if self.streams[idx].is_none() {
+        if self.streams[parity][idx].is_none() {
             self.occupied += 1;
         }
-        self.streams[idx] = Some(stream);
+        self.streams[parity][idx] = Some(stream);
         Ok(())
     }
 
     /// Iterate over `Some` streams (ignores gaps).
     #[inline]
     fn iter_streams(&self) -> impl Iterator<Item = &Stream> + '_ {
-        self.streams.iter().filter_map(|s| s.as_ref())
+        self.streams
+            .iter()
+            .flatten()
+            .filter_map(|s| s.as_ref())
+            .chain(self.retained_streams.values())
     }
 
     /// Iterate over `Some` streams mutably (ignores gaps).
     #[inline]
     fn iter_streams_mut(&mut self) -> impl Iterator<Item = &mut Stream> + '_ {
-        self.streams.iter_mut().filter_map(|s| s.as_mut())
+        self.streams
+            .iter_mut()
+            .flatten()
+            .filter_map(|s| s.as_mut())
+            .chain(self.retained_streams.values_mut())
     }
 
     /// Drop slots that fail the predicate; mirrors `HashMap::retain`.
-    /// Snapshots `base_id` first so the closure can see the id even
-    /// while we hold a mutable borrow on `self.streams`.
     fn retain_streams<F>(&mut self, mut pred: F)
     where
         F: FnMut(u32, &mut Stream) -> bool,
     {
-        let base = self.base_id;
         let mut removed = 0;
-        for (i, slot) in self.streams.iter_mut().enumerate() {
+        for slot in self.streams.iter_mut().flatten() {
             if let Some(stream) = slot.as_mut() {
-                let id = base.saturating_add(i as u32);
-                if !pred(id, stream) {
+                if !pred(stream.id(), stream) {
                     *slot = None;
                     removed += 1;
                 }
             }
         }
+        let retained_before = self.retained_streams.len();
+        self.retained_streams.retain(|id, stream| pred(*id, stream));
+        removed += retained_before - self.retained_streams.len();
         self.occupied = self.occupied.saturating_sub(removed);
         self.compact_base();
     }
 
-    /// Trim leading `None` entries by advancing `base_id`.
+    /// Trim leading `None` entries independently for each parity.
     ///
     /// HTTP/2 client-initiated and server-initiated stream-id spaces advance
-    /// independently. A gap at the front can only be compacted when that id is
-    /// already below the next legal id for its parity; otherwise the empty slot
-    /// may still represent a future remote stream.
+    /// independently. Every allocated slot is below that parity's next legal
+    /// id, so removing empty prefixes cannot consume future ids in either
+    /// direction. Keeping both parities in one Vec instead pins its base at
+    /// the first unopened opposite-parity id and eventually rejects legitimate
+    /// sequential requests at the stream-id gap ceiling.
     fn compact_base(&mut self) {
-        let base = self.base_id;
-        let next_client = self.next_client_stream_id;
-        let next_server = self.next_server_stream_id;
-        let leading_none = self
-            .streams
-            .iter()
-            .enumerate()
-            .take_while(|(index, slot)| {
-                if slot.is_some() {
-                    return false;
-                }
-                let id = base.saturating_add(*index as u32);
-                if id % 2 == 1 {
-                    id < next_client
-                } else {
-                    id < next_server
-                }
-            })
-            .count();
-        if leading_none > 0 {
-            self.streams.drain(..leading_none);
-            self.base_id = self.base_id.saturating_add(leading_none as u32);
+        for (parity, streams) in self.streams.iter_mut().enumerate() {
+            let leading_none = streams.iter().take_while(|slot| slot.is_none()).count();
+            if leading_none > 0 {
+                streams.drain(..leading_none);
+                self.base_id[parity] =
+                    self.base_id[parity].saturating_add((leading_none as u32).saturating_mul(2));
+            }
         }
     }
 
@@ -1397,18 +1437,21 @@ impl StreamStore {
         self.initial_recv_window_size
     }
 
-    /// Get a stream by ID. O(1) — single bounds check + indirection.
+    /// Get a stream by ID. Recent ids use O(1) dense lookup; streams retained
+    /// across window rollover use O(log N) lookup.
     #[must_use]
     pub fn get(&self, id: u32) -> Option<&Stream> {
-        self.slot_index(id).and_then(|i| self.streams[i].as_ref())
+        self.slot_index(id)
+            .and_then(|(parity, i)| self.streams[parity][i].as_ref())
+            .or_else(|| self.retained_streams.get(&id))
     }
 
-    /// Get a mutable stream by ID. O(1).
+    /// Get a mutable stream by ID, using the same lookup paths as [`Self::get`].
     #[must_use]
     pub fn get_mut(&mut self, id: u32) -> Option<&mut Stream> {
         match self.slot_index(id) {
-            Some(i) => self.streams[i].as_mut(),
-            None => None,
+            Some((parity, i)) => self.streams[parity][i].as_mut(),
+            None => self.retained_streams.get_mut(&id),
         }
     }
 
@@ -1696,20 +1739,13 @@ impl StreamStore {
     /// `active_stream_ids().len() == active_count()` always holds.
     #[must_use]
     pub fn active_stream_ids(&self) -> Vec<u32> {
-        let base = self.base_id;
-        self.streams
-            .iter()
-            .enumerate()
-            .filter_map(|(i, slot)| {
-                slot.as_ref().and_then(|s| {
-                    if s.wire_active() {
-                        Some(base.saturating_add(i as u32))
-                    } else {
-                        None
-                    }
-                })
-            })
-            .collect()
+        let mut ids: Vec<u32> = self
+            .iter_streams()
+            .filter(|stream| stream.wire_active())
+            .map(Stream::id)
+            .collect();
+        ids.sort_unstable();
+        ids
     }
 
     /// Get count of active streams.

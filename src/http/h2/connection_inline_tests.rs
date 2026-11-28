@@ -4709,10 +4709,37 @@ fn prune_closed_streams_preserves_blocked_final_data() {
         "closed stream with blocked final DATA must survive pruning"
     );
 
-    conn.streams
-        .get_mut(1)
-        .unwrap()
-        .update_send_window(5)
+    // Reach and cross the dense stream-id window through real peer frames
+    // while stream 1's final bytes remain blocked. A permitted skipped id
+    // avoids creating tens of thousands of unrelated requests in this test.
+    let edge = 1 + (StreamStore::MAX_STREAM_GAP_FROM_BASE / 2) * 2;
+    for id in [edge, edge + 2] {
+        assert!(matches!(
+            conn.process_frame(Frame::Headers(HeadersFrame::new(
+                id,
+                test_request_headers("/connection-reuse"),
+                true,
+                true,
+            )))
+            .expect("sequential requests must continue beside a blocked stream"),
+            Some(ReceivedFrame::Headers { stream_id, end_stream: true, .. })
+                if stream_id == id
+        ));
+        conn.send_headers(id, vec![Header::new(":status", "200")], true)
+            .unwrap();
+        assert!(matches!(
+            conn.next_frame(),
+            Some(Frame::Headers(frame)) if frame.stream_id == id && frame.end_stream
+        ));
+        assert!(conn.next_frame().is_none(), "stream 1 is still blocked");
+        conn.prune_closed_streams();
+        assert!(conn.stream(id).is_none());
+        assert!(conn.stream(1).is_some());
+        assert!(conn.has_pending_frames_for_stream(1));
+        assert_eq!(conn.active_stream_count(), 1);
+    }
+
+    conn.process_frame(Frame::WindowUpdate(WindowUpdateFrame::new(1, 5)))
         .unwrap();
     match conn.next_frame().expect("blocked final DATA should flush") {
         Frame::Data(frame) => {
