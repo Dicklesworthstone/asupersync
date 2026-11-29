@@ -1356,7 +1356,7 @@ mod imp {
             expected_identity: FdIdentity,
         ) -> io::Result<()> {
             self.ensure_poll_mode_supported(interest)?;
-            let mut ring = self.ring.lock();
+            let mut ring = self.lock_ring_for_mutation();
             ring.flush_pending_poll_removes()?;
             ring.finish_staged_poll_submission()?;
             let descriptor = duplicate_poll_fd(raw_fd, expected_identity)?;
@@ -1390,7 +1390,7 @@ mod imp {
         /// a PollRemove that races one of its events fails with EALREADY and leaves it
         /// armed, which only a single-shot poll, completing anyway, can afford.
         fn submit_poll_remove(&self, target_user_data: u64, multishot: bool) -> io::Result<()> {
-            let mut ring = self.ring.lock();
+            let mut ring = self.lock_ring_for_mutation();
             ring.queue_poll_remove(target_user_data, multishot);
             ring.flush_pending_poll_removes()
         }
@@ -1491,7 +1491,7 @@ mod imp {
                 })
                 .collect();
 
-            let ring = self.ring.lock();
+            let ring = self.lock_ring_for_mutation();
             // SAFETY: `io_vecs` points at the owned `buffers` backing storage for
             // the full registration lifetime because `pool` stores each buffer.
             match unsafe { ring.submitter().register_buffers(&io_vecs) } {
@@ -1518,7 +1518,7 @@ mod imp {
                 ));
             }
 
-            let ring = self.ring.lock();
+            let ring = self.lock_ring_for_mutation();
             match ring.submitter().unregister_buffers() {
                 Ok(()) => {
                     *pool_guard = None;
@@ -2050,7 +2050,7 @@ mod imp {
             }
         }
 
-        fn new_or_skip() -> Option<IoUringReactor> {
+        pub(super) fn new_or_skip() -> Option<IoUringReactor> {
             match IoUringReactor::new() {
                 Ok(reactor) => Some(reactor),
                 Err(err) => {
@@ -5071,6 +5071,180 @@ mod imp {
                 "io_uring without IORING_FEAT_EXT_ARG (Linux before 5.11) cannot bound a wait; \
                  use the epoll reactor",
             ))
+        }
+    }
+
+    impl IoUringReactor {
+        /// Interrupts a blocking poll before waiting for its ring lock.
+        ///
+        /// Direct backend callers need the same progress guarantee as callers
+        /// through `IoDriver`: `poll(None)` retains this mutex while waiting in
+        /// the kernel. One wake is insufficient if a competing poller consumes
+        /// it and starts another wait before the mutator acquires the mutex.
+        /// Repeat the wake until the ring is acquired, leaving the uncontended
+        /// path free of eventfd writes.
+        ///
+        /// `wake` only writes our eventfd; it invokes no user callback while a
+        /// caller holds registration or buffer-pool state. The poller releases
+        /// the ring before acquiring registration state, preserving lock order.
+        fn lock_ring_for_mutation(&self) -> crate::sync::pl::MutexGuard<'_, RingState> {
+            if let Some(guard) = self.ring.try_lock() {
+                return guard;
+            }
+            loop {
+                let _ = self.wake();
+                if let Some(guard) = self.ring.try_lock_for(Duration::from_millis(1)) {
+                    return guard;
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod mutation_tests {
+        use super::*;
+        use std::sync::mpsc;
+        use std::time::Instant;
+
+        const WATCHDOG: Duration = Duration::from_secs(10);
+
+        /// Starts the mutation only after the otherwise idle poller owns the
+        /// ring. An external wake is reserved for failure cleanup, so it cannot
+        /// make the pre-fix implementation pass by releasing the blocked poll.
+        fn mutate_while_poll_is_blocked(
+            reactor: &IoUringReactor,
+            mutate: impl FnOnce() -> io::Result<()>,
+        ) -> Events {
+            std::thread::scope(|scope| {
+                let (polled_tx, polled_rx) = mpsc::channel();
+                let polling = scope.spawn(move || {
+                    let mut events = Events::with_capacity(4);
+                    let result = reactor.poll(&mut events, None);
+                    let _ = polled_tx.send(());
+                    (result, events)
+                });
+                let start = Instant::now();
+                let entered = loop {
+                    if reactor.ring.try_lock().is_none() {
+                        break true;
+                    }
+                    if start.elapsed() >= WATCHDOG {
+                        break false;
+                    }
+                    std::thread::yield_now();
+                };
+                if !entered {
+                    let _ = reactor.wake();
+                    let _ = polling.join();
+                    panic!("poll(None) never acquired the ring");
+                }
+
+                let (mutated_tx, mutated_rx) = mpsc::channel();
+                let watchdog = scope.spawn(move || {
+                    let completed = mutated_rx.recv_timeout(WATCHDOG);
+                    if completed.is_err() {
+                        let _ = reactor.wake();
+                    }
+                    completed
+                });
+                // Keep the submitting thread alive for the subsequent
+                // readiness assertions: thread exit can cancel its PollAdds.
+                let result = mutate();
+                let _ = mutated_tx.send(());
+                let mutated = watchdog.join().expect("watchdog panicked");
+                let polled = polled_rx.recv_timeout(WATCHDOG);
+                if polled.is_err() {
+                    let _ = reactor.wake();
+                }
+                let (poll_result, events) = polling.join().expect("poller panicked");
+                mutated.expect("mutation required an external wake to interrupt poll(None)");
+                result.expect("mutation failed");
+                polled.expect("interrupted poll did not finish after the mutation");
+                assert_eq!(poll_result.expect("poll failed"), events.len());
+                events
+            })
+        }
+
+        fn expect_readiness(
+            reactor: &IoUringReactor,
+            mut events: Events,
+            token: Token,
+            interest: Interest,
+        ) {
+            let start = Instant::now();
+            loop {
+                if events
+                    .iter()
+                    .any(|event| event.token == token && event.ready.contains(interest))
+                {
+                    return;
+                }
+                let remaining = WATCHDOG
+                    .checked_sub(start.elapsed())
+                    .expect("mutation lost the requested readiness");
+                reactor
+                    .poll(&mut events, Some(remaining))
+                    .expect("readiness poll failed");
+            }
+        }
+
+        #[test]
+        fn register_interrupts_blocking_poll_and_preserves_readiness() {
+            let Some(reactor) = tests::new_or_skip() else {
+                return;
+            };
+            let (left, mut right) = UnixStream::pair().expect("unix stream pair");
+            let token = Token::new(801);
+            let events = mutate_while_poll_is_blocked(&reactor, || {
+                reactor.register(&left, token, Interest::READABLE)
+            });
+            assert!(events.is_empty(), "internal wake became user readiness");
+            assert_eq!(reactor.registration_count(), 1);
+
+            right.write_all(b"ready").expect("publish readable data");
+            expect_readiness(&reactor, events, token, Interest::READABLE);
+            reactor.deregister(token).expect("deregister source");
+        }
+
+        #[test]
+        fn modify_interrupts_blocking_poll_and_delivers_new_interest() {
+            let Some(reactor) = tests::new_or_skip() else {
+                return;
+            };
+            let (left, _right) = UnixStream::pair().expect("unix stream pair");
+            let token = Token::new(802);
+            reactor
+                .register(&left, token, Interest::READABLE)
+                .expect("register idle reader");
+            let events = mutate_while_poll_is_blocked(&reactor, || {
+                reactor.modify(token, Interest::WRITABLE)
+            });
+            assert_eq!(reactor.registration_count(), 1);
+            assert!(events.iter().all(|event| event.token == token));
+            expect_readiness(&reactor, events, token, Interest::WRITABLE);
+            reactor.deregister(token).expect("deregister source");
+        }
+
+        #[test]
+        fn deregister_interrupts_blocking_poll_and_removes_readiness() {
+            let Some(reactor) = tests::new_or_skip() else {
+                return;
+            };
+            let (left, mut right) = UnixStream::pair().expect("unix stream pair");
+            let token = Token::new(803);
+            reactor
+                .register(&left, token, Interest::READABLE)
+                .expect("register idle reader");
+            let mut events =
+                mutate_while_poll_is_blocked(&reactor, || reactor.deregister(token));
+            assert!(events.is_empty(), "internal wake became user readiness");
+            assert_eq!(reactor.registration_count(), 0);
+
+            right.write_all(b"stale").expect("publish unregistered data");
+            reactor
+                .poll(&mut events, Some(Duration::ZERO))
+                .expect("poll after deregistration");
+            assert!(events.is_empty(), "deregistered token became ready");
         }
     }
 }
