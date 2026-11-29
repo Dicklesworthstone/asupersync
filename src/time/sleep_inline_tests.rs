@@ -2233,3 +2233,343 @@ fn a_dropped_custom_clock_sleep_parks_its_running_fallback_thread() {
     );
     crate::test_complete!("a_dropped_custom_clock_sleep_parks_its_running_fallback_thread");
 }
+
+#[cfg(feature = "full-runtime")]
+mod timer_causality {
+    use super::*;
+    use crate::lab::{LabConfig, LabRuntime};
+    use crate::remote::NodeId;
+    use crate::trace::distributed::{CausalOrder, LogicalClockMode, LogicalTime, VectorClock};
+    use crate::trace::{TraceData, TraceEventKind};
+
+    fn message_time(events: &[TraceEvent], message: &str) -> LogicalTime {
+        events
+            .iter()
+            .find(|event| matches!(&event.data, TraceData::Message(text) if text == message))
+            .and_then(|event| event.logical_time.clone())
+            .unwrap_or_else(|| panic!("missing logical timestamp for {message}"))
+    }
+
+    fn timers(events: &[TraceEvent]) -> Vec<&TraceEvent> {
+        events
+            .iter()
+            .filter(|event| matches!(event.data, TraceData::Timer { .. }))
+            .collect()
+    }
+
+    fn timestamp(event: &TraceEvent) -> &LogicalTime {
+        event
+            .logical_time
+            .as_ref()
+            .expect("an opt-in timer event carries its actual caller's clock")
+    }
+
+    fn lifecycle_trace(causal: bool) -> Vec<TraceEvent> {
+        let _host = Cx::set_current(None);
+        let config = LabConfig::new(97).max_steps(128);
+        let mut lab = if causal {
+            LabRuntime::new_with_task_causality(config)
+        } else {
+            LabRuntime::new(config)
+        };
+        let root = lab.state.create_root_region(Budget::INFINITE);
+        let (task, _join) = lab
+            .state
+            .create_task(root, Budget::INFINITE, async move {
+                let cx = Cx::current().unwrap();
+                let driver = cx.timer_driver().unwrap();
+                cx.trace("timer-lifecycle-before");
+                let before = cx.logical_now();
+                let mut delay = Sleep::new(Time::from_secs(1));
+                std::future::poll_fn(|task| {
+                    assert!(Pin::new(&mut delay).poll(task).is_pending());
+                    delay.reset(Time::from_secs(2));
+                    assert!(Pin::new(&mut delay).poll(task).is_pending());
+                    let replacement = waker_that_sets(Arc::new(AtomicBool::new(false)));
+                    assert!(
+                        Pin::new(&mut delay)
+                            .poll(&mut Context::from_waker(&replacement))
+                            .is_pending()
+                    );
+                    delay.disarm();
+                    assert!(Pin::new(&mut delay).poll(task).is_pending());
+                    assert_eq!(driver.pending_count(), 1);
+                    assert!(delay.state.lock().fallback.is_none());
+                    Poll::Ready(())
+                })
+                .await;
+                if !causal {
+                    assert_eq!(cx.logical_now(), before, "legacy timers do not tick clocks");
+                }
+                delay.await;
+                assert_eq!(driver.pending_count(), 0);
+                cx.trace("timer-lifecycle-after");
+            })
+            .unwrap();
+        lab.scheduler.lock().schedule(task, 0);
+        lab.run_until_quiescent();
+        assert!(lab.is_quiescent());
+        lab.trace().snapshot()
+    }
+
+    #[test]
+    fn lifecycle_events_are_strictly_ordered_by_the_actual_task() {
+        let events = lifecycle_trace(true);
+        let observed = timers(&events);
+        assert_eq!(
+            observed.iter().map(|event| event.kind).collect::<Vec<_>>(),
+            vec![
+                TraceEventKind::TimerScheduled,
+                TraceEventKind::TimerCancelled,
+                TraceEventKind::TimerScheduled,
+                TraceEventKind::TimerCancelled,
+                TraceEventKind::TimerScheduled,
+                TraceEventKind::TimerCancelled,
+                TraceEventKind::TimerScheduled,
+                TraceEventKind::TimerFired,
+            ]
+        );
+        let before = message_time(&events, "timer-lifecycle-before");
+        let after = message_time(&events, "timer-lifecycle-after");
+        for event in &observed {
+            assert_eq!(before.causal_order(timestamp(event)), CausalOrder::Before);
+            assert_eq!(timestamp(event).causal_order(&after), CausalOrder::Before);
+        }
+        for adjacent in observed.windows(2) {
+            assert_eq!(
+                timestamp(adjacent[0]).causal_order(timestamp(adjacent[1])),
+                CausalOrder::Before
+            );
+        }
+        let repeated = lifecycle_trace(true);
+        assert_eq!(
+            observed.iter().map(|event| timestamp(event)).collect::<Vec<_>>(),
+            timers(&repeated)
+                .iter()
+                .map(|event| timestamp(event))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn legacy_timer_events_keep_their_unclocked_wire_shape_and_count() {
+        let events = lifecycle_trace(false);
+        let observed = timers(&events);
+        assert_eq!(observed.len(), 8);
+        for event in observed {
+            assert!(event.logical_time.is_none());
+            let TraceData::Timer { timer_id, deadline } = &event.data else {
+                unreachable!()
+            };
+            let expected = match event.kind {
+                TraceEventKind::TimerScheduled => {
+                    TraceEvent::timer_scheduled(event.seq, event.time, *timer_id, deadline.unwrap())
+                }
+                TraceEventKind::TimerCancelled => {
+                    TraceEvent::timer_cancelled(event.seq, event.time, *timer_id)
+                }
+                TraceEventKind::TimerFired => {
+                    TraceEvent::timer_fired(event.seq, event.time, *timer_id)
+                }
+                _ => panic!("unexpected timer event"),
+            };
+            assert_eq!(
+                serde_json::to_vec(event).unwrap(),
+                serde_json::to_vec(&expected).unwrap()
+            );
+        }
+    }
+
+    fn transferred_trace(receiver_parked: bool) -> Vec<TraceEvent> {
+        let _host = Cx::set_current(None);
+        let mut lab = LabRuntime::new_with_task_causality(LabConfig::new(97).max_steps(128));
+        let root = lab.state.create_root_region(Budget::INFINITE);
+        let (tx, mut rx) = crate::channel::oneshot::channel::<Sleep>();
+        let (receiver, _join) = lab
+            .state
+            .create_task(root, Budget::INFINITE, async move {
+                let cx = Cx::current().unwrap();
+                let mut delay = rx.recv(&cx).await.unwrap();
+                cx.trace("timer-receiver-before");
+                delay.reset(Time::from_secs(2));
+                delay.await;
+                cx.trace("timer-receiver-after");
+            })
+            .unwrap();
+        let (source, _join) = lab
+            .state
+            .create_task(root, Budget::INFINITE, async move {
+                let cx = Cx::current().unwrap();
+                cx.trace("timer-source-before");
+                let mut delay = Sleep::new(Time::from_secs(1));
+                std::future::poll_fn(|task| {
+                    assert!(Pin::new(&mut delay).poll(task).is_pending());
+                    assert!(delay.state.lock().fallback.is_none());
+                    Poll::Ready(())
+                })
+                .await;
+                tx.send(&cx, delay).unwrap();
+                cx.trace("timer-source-late");
+            })
+            .unwrap();
+        if receiver_parked {
+            lab.scheduler.lock().schedule(receiver, 0);
+            lab.step_for_test();
+            assert!(lab.state.task(receiver).is_some(), "receiver actually parked");
+        }
+        lab.scheduler.lock().schedule(source, 0);
+        lab.step_for_test();
+        if !receiver_parked {
+            lab.scheduler.lock().schedule(receiver, 0);
+        }
+        lab.run_until_idle();
+        assert!(lab.state.task(receiver).is_some(), "transferred timer actually parked");
+        let (peer, _join) = lab
+            .state
+            .create_task(root, Budget::INFINITE, async {
+                Cx::current().unwrap().trace("timer-independent-peer");
+            })
+            .unwrap();
+        lab.scheduler.lock().schedule(peer, 0);
+        lab.run_until_idle();
+        lab.run_until_quiescent();
+        assert!(lab.is_quiescent());
+        lab.trace().snapshot()
+    }
+
+    #[test]
+    fn transferred_timers_use_receiver_history_without_ordering_independent_tasks() {
+        for receiver_parked in [false, true] {
+            let events = transferred_trace(receiver_parked);
+            let observed = timers(&events);
+            assert_eq!(
+                observed.iter().map(|event| event.kind).collect::<Vec<_>>(),
+                vec![
+                    TraceEventKind::TimerScheduled,
+                    TraceEventKind::TimerCancelled,
+                    TraceEventKind::TimerScheduled,
+                    TraceEventKind::TimerFired,
+                ]
+            );
+            let source = message_time(&events, "timer-source-before");
+            let late = message_time(&events, "timer-source-late");
+            let before = message_time(&events, "timer-receiver-before");
+            let after = message_time(&events, "timer-receiver-after");
+            let peer = message_time(&events, "timer-independent-peer");
+            assert_eq!(source.causal_order(timestamp(observed[0])), CausalOrder::Before);
+            assert_eq!(timestamp(observed[0]).causal_order(&before), CausalOrder::Before);
+            for event in &observed[1..] {
+                assert_eq!(before.causal_order(timestamp(event)), CausalOrder::Before);
+                assert_eq!(timestamp(event).causal_order(&after), CausalOrder::Before);
+                assert_eq!(late.causal_order(timestamp(event)), CausalOrder::Concurrent);
+            }
+            for event in observed {
+                assert_eq!(peer.causal_order(timestamp(event)), CausalOrder::Concurrent);
+            }
+        }
+    }
+
+    #[test]
+    fn off_task_reset_and_drop_do_not_reuse_a_former_poller() {
+        for reset in [false, true] {
+            let _host = Cx::set_current(None);
+            let mut lab = LabRuntime::new_with_task_causality(LabConfig::new(97).max_steps(128));
+            let root = lab.state.create_root_region(Budget::INFINITE);
+            let slot = Arc::new(Mutex::new(None));
+            let published = Arc::clone(&slot);
+            let (source, _join) = lab
+                .state
+                .create_task(root, Budget::INFINITE, async move {
+                    let mut delay = Sleep::new(Time::from_secs(1));
+                    std::future::poll_fn(|task| {
+                        assert!(Pin::new(&mut delay).poll(task).is_pending());
+                        Poll::Ready(())
+                    })
+                    .await;
+                    *published.lock() = Some(delay);
+                })
+                .unwrap();
+            let source_cx = lab.state.task(source).unwrap().cx.as_ref().unwrap().clone();
+            let driver = source_cx.timer_driver().unwrap();
+            lab.scheduler.lock().schedule(source, 0);
+            lab.run_until_idle();
+            assert_eq!(driver.pending_count(), 1);
+            let clock = source_cx.logical_now();
+            let event_count = lab.trace().total_pushed();
+            let mut delay = slot.lock().take().unwrap();
+            if reset {
+                delay.reset(Time::from_secs(2));
+            }
+            drop(delay);
+            assert_eq!(driver.pending_count(), 0);
+            assert_eq!(source_cx.logical_now(), clock, "no retained creator clock");
+            assert_eq!(lab.trace().total_pushed(), event_count, "no fabricated actor event");
+            assert!(lab.is_quiescent());
+        }
+    }
+
+    #[test]
+    fn drop_retires_the_timer_when_the_clock_overflows_or_is_already_unwinding() {
+        for already_unwinding in [false, true] {
+            let _host = Cx::set_current(None);
+            let mut lab = LabRuntime::new_with_task_causality(LabConfig::new(97).max_steps(128));
+            let root = lab.state.create_root_region(Budget::INFINITE);
+            let (task, _join) = lab
+                .state
+                .create_task(root, Budget::INFINITE, async move {
+                    let cx = Cx::current().unwrap();
+                    let driver = cx.timer_driver().unwrap();
+                    let mut delay = Sleep::new(Time::from_secs(1));
+                    std::future::poll_fn(|task| {
+                        assert!(Pin::new(&mut delay).poll(task).is_pending());
+                        Poll::Ready(())
+                    })
+                    .await;
+                    assert_eq!(driver.pending_count(), 1);
+
+                    // Inject clock exhaustion into this admitted task's context
+                    // while preserving its actual lab driver and trace buffer.
+                    // Its normal clock remains usable for runtime completion.
+                    let node = NodeId::new("exhausted-timer-drop");
+                    let exhausted = cx.clone().with_logical_clock(
+                        LogicalClockMode::Vector { node: node.clone() }.build_handle(None),
+                    );
+                    let mut time = VectorClock::new();
+                    time.set(&node, u64::MAX - 1);
+                    let _ = exhausted.logical_receive(&LogicalTime::Vector(time));
+                    let result = {
+                        let _current = Cx::set_current(Some(exhausted));
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let delay = delay;
+                            if already_unwinding {
+                                panic!("unrelated panic while a timer is registered");
+                            }
+                            drop(delay);
+                        }))
+                    };
+                    let payload = result.expect_err("the original panic must propagate");
+                    if already_unwinding {
+                        assert_eq!(
+                            payload.downcast_ref::<&str>(),
+                            Some(&"unrelated panic while a timer is registered")
+                        );
+                    }
+                    assert_eq!(driver.pending_count(), 0, "unwinding must retire the timer");
+                })
+                .unwrap();
+            lab.scheduler.lock().schedule(task, 0);
+            lab.run_until_quiescent();
+            assert!(lab.is_quiescent());
+            let events = lab.trace().snapshot();
+            let observed = timers(&events);
+            assert_eq!(observed.len(), 2);
+            assert_eq!(observed[0].kind, TraceEventKind::TimerScheduled);
+            assert!(observed[0].logical_time.is_some());
+            assert_eq!(observed[1].kind, TraceEventKind::TimerCancelled);
+            assert!(
+                observed[1].logical_time.is_none(),
+                "failed clock capture must not fabricate causal evidence"
+            );
+        }
+    }
+}

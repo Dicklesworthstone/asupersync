@@ -12,7 +12,8 @@
 use crate::cx::Cx;
 use crate::sync::atomic::{AtomicBool, Ordering};
 use crate::time::{TimerDriverHandle, TimerHandle};
-use crate::trace::TraceEvent;
+use crate::trace::distributed::LogicalTime;
+use crate::trace::{TraceBufferHandle, TraceEvent};
 use crate::types::{CancelKind, Time};
 use crate::sync::pl::Mutex;
 use std::future::Future;
@@ -290,6 +291,42 @@ pub fn raw_wall_now() -> Time {
     {
         Time::from_nanos(wasm_monotonic_nanos())
     }
+}
+
+/// Optional causal evidence is captured before timer ownership changes and
+/// before taking the trace lock. No clock or task context is retained by Sleep.
+type TimerTrace = (TraceBufferHandle, Option<LogicalTime>);
+
+fn capture_timer_trace() -> Option<TimerTrace> {
+    capture_timer_trace_with_clock(true)
+}
+
+fn capture_timer_trace_with_clock(advance_clock: bool) -> Option<TimerTrace> {
+    let current = Cx::current()?;
+    let trace = current.trace_buffer()?;
+    // A logical-clock failure can itself start unwinding. Cleanup must still
+    // retire the timer without ticking that exhausted clock a second time.
+    // Unclocked unwind events remain conservative evidence for trace readers.
+    let logical_time = if advance_clock
+        && current.task_causality_runtime().is_some()
+        && !std::thread::panicking()
+    {
+        current.task_causality_snapshot().map(|(_, time)| time)
+    } else {
+        None
+    };
+    Some((trace, logical_time))
+}
+
+fn record_timer_event(trace: TimerTrace, build: impl FnOnce(u64) -> TraceEvent) {
+    let (trace, logical_time) = trace;
+    trace.record_event(|seq| {
+        let event = build(seq);
+        match logical_time {
+            Some(time) => event.with_logical_time(time),
+            None => event,
+        }
+    });
 }
 
 #[derive(Debug)]
@@ -574,15 +611,20 @@ impl Sleep {
     /// Any registered timer is cancelled and will be re-registered on next poll.
     #[inline]
     pub fn reset(&mut self, deadline: Time) {
-        self.deadline = deadline;
-        self.polled
-            .store(false, crate::sync::atomic::Ordering::Relaxed);
-        self.completed
-            .store(false, crate::sync::atomic::Ordering::Relaxed);
-        self.ready = Arc::new(AtomicBool::new(false));
-        self.partial_ready = None;
-        let (handle, driver, fallback_handles) = {
+        let (handle, driver, fallback_handles, trace) = {
             let mut state = self.state.lock();
+            let trace = if state.timer_handle.is_some() && state.timer_driver.is_some() {
+                capture_timer_trace()
+            } else {
+                None
+            };
+            self.deadline = deadline;
+            self.polled
+                .store(false, crate::sync::atomic::Ordering::Relaxed);
+            self.completed
+                .store(false, crate::sync::atomic::Ordering::Relaxed);
+            self.ready = Arc::new(AtomicBool::new(false));
+            self.partial_ready = None;
             state.waker = None;
             let mut handles = std::mem::take(&mut state.zombie_fallbacks);
             if let Some(fallback) = state.fallback.take() {
@@ -593,6 +635,7 @@ impl Sleep {
                 state.timer_handle.take(),
                 state.timer_driver.take(),
                 handles,
+                trace,
             )
         };
 
@@ -601,10 +644,11 @@ impl Sleep {
 
         // Cancel any existing timer - will be re-registered on next poll
         if let (Some(handle), Some(driver)) = (handle, driver) {
-            let trace = Cx::current().and_then(|current| current.trace_buffer());
-            if let Some(trace) = trace.as_ref() {
+            if let Some(trace) = trace {
                 let now = driver.now();
-                trace.record_event(|seq| TraceEvent::timer_cancelled(seq, now, handle.id()));
+                record_timer_event(trace, |seq| {
+                    TraceEvent::timer_cancelled(seq, now, handle.id())
+                });
             }
             let _ = driver.cancel(&handle);
         }
@@ -649,12 +693,19 @@ impl Sleep {
     /// so terminal cleanup cannot be deferred to `Drop`.
     fn take_active_registration(
         &self,
+        advance_clock: bool,
     ) -> (
         Option<TimerHandle>,
         Option<TimerDriverHandle>,
         Vec<std::thread::JoinHandle<()>>,
+        Option<TimerTrace>,
     ) {
         let mut state = self.state.lock();
+        let trace = if state.timer_handle.is_some() {
+            capture_timer_trace_with_clock(advance_clock)
+        } else {
+            None
+        };
         state.waker = None;
 
         let mut fallback_handles = std::mem::take(&mut state.zombie_fallbacks);
@@ -667,6 +718,7 @@ impl Sleep {
             state.timer_handle.take(),
             state.timer_driver.take(),
             fallback_handles,
+            trace,
         )
     }
 
@@ -679,17 +731,22 @@ impl Sleep {
     }
 
     fn cancel_active_registration(&self) {
-        let (handle, driver, fallback_handles) = self.take_active_registration();
+        self.cancel_active_registration_with_clock(true);
+    }
+
+    fn cancel_active_registration_with_clock(&self, advance_clock: bool) {
+        let (handle, driver, fallback_handles, trace) = self.take_active_registration(advance_clock);
 
         // Joining a running fallback thread would block the executor, and dropping
         // its handle would detach a thread that is exiting (GitHub #80): reap it.
         crate::runtime::spawn_blocking::reap_threads(fallback_handles);
 
         if let (Some(handle), Some(driver)) = (handle, driver) {
-            let trace = Cx::current().and_then(|current| current.trace_buffer());
-            if let Some(trace) = trace.as_ref() {
+            if let Some(trace) = trace {
                 let now = driver.now();
-                trace.record_event(|seq| TraceEvent::timer_cancelled(seq, now, handle.id()));
+                record_timer_event(trace, |seq| {
+                    TraceEvent::timer_cancelled(seq, now, handle.id())
+                });
             }
             let _ = driver.cancel(&handle);
         }
@@ -701,7 +758,7 @@ impl Sleep {
         timer_driver: Option<TimerDriverHandle>,
         explicit_clock: bool,
     ) {
-        let (handle, driver, fallback_handles) = self.take_active_registration();
+        let (handle, driver, fallback_handles, trace) = self.take_active_registration(true);
 
         // See `cancel_active_registration`: terminal completion must release
         // task references promptly without synchronously joining OS threads.
@@ -709,14 +766,15 @@ impl Sleep {
 
         if let Some(handle) = handle {
             let driver = driver.or(timer_driver);
-            let trace = Cx::current().and_then(|current| current.trace_buffer());
-            if let Some(trace) = trace.as_ref() {
+            if let Some(trace) = trace {
                 let fired_at = if explicit_clock || self.time_getter.is_some() {
                     driver.as_ref().map_or(now, TimerDriverHandle::now)
                 } else {
                     now.max(self.deadline)
                 };
-                trace.record_event(|seq| TraceEvent::timer_fired(seq, fired_at, handle.id()));
+                record_timer_event(trace, |seq| {
+                    TraceEvent::timer_fired(seq, fired_at, handle.id())
+                });
             }
             if let Some(driver) = driver {
                 let _ = driver.cancel(&handle);
@@ -898,10 +956,7 @@ impl Sleep {
 
         // Prefer an explicitly bound timer driver; otherwise use the ambient
         // runtime driver when one exists.
-        let (ambient_timer_driver, trace) = Cx::current().map_or_else(
-            || (None, None),
-            |current| (current.timer_driver(), current.trace_buffer()),
-        );
+        let ambient_timer_driver = Cx::current().and_then(|current| current.timer_driver());
         let timer_driver = self
             .bound_timer_driver
             .clone()
@@ -968,11 +1023,16 @@ impl Sleep {
                         // Take both the old driver and handle to avoid borrow conflicts.
                         // The old handle is consumed by cancel(); a new one will be
                         // registered below.
+                        let trace = if state.timer_handle.is_some() {
+                            capture_timer_trace()
+                        } else {
+                            None
+                        };
                         let old_driver = state.timer_driver.take();
                         let old_handle = state.timer_handle.take();
                         if let (Some(prev_driver), Some(handle)) = (old_driver, old_handle) {
-                            if let Some(trace) = trace.as_ref() {
-                                trace.record_event(|seq| {
+                            if let Some(trace) = trace {
+                                record_timer_event(trace, |seq| {
                                     TraceEvent::timer_cancelled(seq, prev_driver.now(), handle.id())
                                 });
                             }
@@ -1021,10 +1081,13 @@ impl Sleep {
 
                     let mut armed = false;
                     if state.timer_handle.is_none() {
-                        // Register new timer
+                        // Sample before registering: a failed causal clock must
+                        // not leave a timer whose handle was never installed.
+                        let trace = capture_timer_trace();
                         let handle = timer.register(timer_deadline, registration_waker());
-                        if let Some(trace) = trace.as_ref() {
-                            trace.record_event(|seq| {
+                        state.timer_handle = Some(handle);
+                        if let Some(trace) = trace {
+                            record_timer_event(trace, |seq| {
                                 TraceEvent::timer_scheduled(
                                     seq,
                                     timer_now,
@@ -1033,9 +1096,12 @@ impl Sleep {
                                 )
                             });
                         }
-                        state.timer_handle = Some(handle);
                         armed = true;
                     } else if waker_changed {
+                        // Both event timestamps must be captured while the old
+                        // registration still has an owner.
+                        let cancelled_trace = capture_timer_trace();
+                        let scheduled_trace = capture_timer_trace();
                         // Update existing timer with new waker
                         if let Some(handle) = state.timer_handle.take() {
                             let old_id = handle.id();
@@ -1058,11 +1124,14 @@ impl Sleep {
                                         timer.register(timer_deadline, registration_waker());
                                 }
                             }
-                            if let Some(trace) = trace.as_ref() {
-                                trace.record_event(|seq| {
+                            state.timer_handle = Some(new_handle);
+                            if let Some(trace) = cancelled_trace {
+                                record_timer_event(trace, |seq| {
                                     TraceEvent::timer_cancelled(seq, timer_now, old_id)
                                 });
-                                trace.record_event(|seq| {
+                            }
+                            if let Some(trace) = scheduled_trace {
+                                record_timer_event(trace, |seq| {
                                     TraceEvent::timer_scheduled(
                                         seq,
                                         timer_now,
@@ -1071,7 +1140,6 @@ impl Sleep {
                                     )
                                 });
                             }
-                            state.timer_handle = Some(new_handle);
                             armed = true;
                         }
                     }
@@ -1085,11 +1153,16 @@ impl Sleep {
                     }
                 } else {
                     // No timer driver; cancel any existing registration.
+                    let trace = if state.timer_driver.is_some() && state.timer_handle.is_some() {
+                        capture_timer_trace()
+                    } else {
+                        None
+                    };
                     self.partial_ready = None;
                     if let Some(prev_driver) = state.timer_driver.take() {
                         if let Some(old_handle) = state.timer_handle.take() {
-                            if let Some(trace) = trace.as_ref() {
-                                trace.record_event(|seq| {
+                            if let Some(trace) = trace {
+                                record_timer_event(trace, |seq| {
                                     TraceEvent::timer_cancelled(
                                         seq,
                                         prev_driver.now(),
@@ -1191,7 +1264,22 @@ impl Sleep {
 
 impl Drop for Sleep {
     fn drop(&mut self) {
-        self.cancel_active_registration();
+        if !std::thread::panicking()
+            && Cx::current().is_some_and(|current| current.task_causality_runtime().is_some())
+        {
+            // Capture can panic on logical-clock exhaustion before detaching the
+            // registration. Retire it without another tick, then preserve the
+            // original panic. Native contexts never enter this unwind boundary.
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.cancel_active_registration();
+            }));
+            if let Err(payload) = result {
+                self.cancel_active_registration_with_clock(false);
+                std::panic::resume_unwind(payload);
+            }
+        } else {
+            self.cancel_active_registration();
+        }
     }
 }
 
