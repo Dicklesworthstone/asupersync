@@ -10,11 +10,13 @@ use crate::distributed::{ComputationRegistryFingerprint, ComputationSchemaRegist
 use crate::remote::{
     RemoteComputationInvocation, RemoteComputationRegistry, RemoteError, RemoteOutcome,
 };
+use crate::sync::{OwnedSemaphorePermit, Semaphore};
 use parking_lot::Mutex;
 use std::fmt;
 use std::fs::File;
 use std::future::Future;
 use std::io;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 /// Opt-in restart-durable execution for one named computation and application version.
@@ -26,10 +28,12 @@ use std::sync::Arc;
 /// forward can expire completed results, so the clock's trust and continuity
 /// are part of the application's retention policy.
 ///
-/// Exactly one invocation owns this journal at a time, across all registrations
-/// and clones. Additional calls refuse `Busy` without a hidden waiter queue.
-/// The owner retains the journal through the reservation write, application
-/// future, terminal write, and any queued/running blocking job retirement.
+/// By default, exactly one invocation owns this journal at a time, across all
+/// registrations and clones. Additional calls refuse `Busy` without a hidden
+/// waiter queue. [`Self::with_concurrency_limit`] explicitly permits independent
+/// handlers to overlap while serializing journal mutations on blocking workers.
+/// In the default mode, the owner retains the journal through the reservation
+/// write, application future, terminal write, and queued/running job retirement.
 /// All disk work uses the context's drained blocking pool, outside the slot
 /// mutex. A non-preemptible filesystem operation can delay region drain.
 ///
@@ -51,6 +55,13 @@ pub struct DurableRemoteComputation {
     schema: ComputationRegistryFingerprint,
     limits: DurableRemoteLimits,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+    concurrency: Option<ConcurrentCalls>,
+}
+
+struct ConcurrentCalls {
+    capacity: Arc<Semaphore>,
+    mutation: Arc<Semaphore>,
+    limit: usize,
 }
 
 impl fmt::Debug for DurableRemoteComputation {
@@ -79,19 +90,58 @@ impl DurableRemoteComputation {
             limits: journal.limits(),
             journal: Mutex::new(Some(journal)),
             clock: Arc::new(clock),
+            concurrency: None,
         }
+    }
+
+    /// Permit a bounded number of concurrent invocations before sharing this owner.
+    ///
+    /// The default constructed by [`Self::new`] remains serialized. This opt-in
+    /// limit counts handlers, replays, journal waiters and queued/running disk
+    /// jobs together. Excess calls refuse `Busy` before reserving or running a
+    /// handler. Admitted calls await the journal's single mutation permit without
+    /// occupying a blocking worker, so a one-thread blocking pool remains usable.
+    ///
+    /// Only application futures overlap: reservation, completion and clock
+    /// sampling remain serialized, with the same sync-before-execute and
+    /// sync-before-return boundaries. A duplicate pending key remains `InDoubt`;
+    /// it never starts a second handler. Cancellation while waiting to persist a
+    /// completed handler can leave its reservation in doubt.
+    ///
+    /// Reconciliation, compaction and tail recovery still require exclusive
+    /// ownership of every invocation slot and refuse `Busy` while any call or
+    /// disk job remains live. This allocates two semaphores but performs no I/O.
+    #[must_use]
+    pub fn with_concurrency_limit(mut self, max_in_flight: NonZeroUsize) -> Self {
+        let limit = max_in_flight.get();
+        self.concurrency = Some(ConcurrentCalls {
+            capacity: Arc::new(Semaphore::new(limit)),
+            mutation: Arc::new(Semaphore::new(1)),
+            limit,
+        });
+        self
     }
 
     /// Whether an invocation or a queued/running disk job owns the journal.
     #[must_use]
     pub fn in_flight(&self) -> bool {
-        self.journal.try_lock().is_none_or(|slot| slot.is_none())
+        self.concurrent_calls_in_flight()
+            || self.journal.try_lock().is_none_or(|slot| slot.is_none())
+    }
+
+    fn concurrent_calls_in_flight(&self) -> bool {
+        self.concurrency
+            .as_ref()
+            .is_some_and(|calls| calls.capacity.available_permits() != calls.limit)
     }
 
     /// Append posture without waiting behind an invocation or doing disk I/O.
     /// `None` means the journal currently has an invocation owner.
     #[must_use]
     pub fn journal_status(&self) -> Option<DurableRemoteJournalStatus> {
+        if self.concurrent_calls_in_flight() {
+            return None;
+        }
         self.journal
             .try_lock()
             .and_then(|slot| slot.as_ref().map(DurableRemoteJournal::status))
@@ -172,6 +222,9 @@ impl DurableRemoteComputation {
         if invocation.request().input.len() > self.limits.max_input_bytes {
             return Err(DurableRemoteError::Limit);
         }
+        if self.concurrency.is_some() {
+            return self.call_concurrent(cx, invocation, handler).await;
+        }
         let mut job = self.take_journal()?;
         // Move the existing invocation into the worker: admission creates no
         // second input buffer, and the job already owns the single service slot.
@@ -229,6 +282,112 @@ impl DurableRemoteComputation {
             let _ = cx.checkpoint();
         }
         result
+    }
+
+    async fn call_concurrent<F, Fut>(
+        self: &Arc<Self>,
+        cx: &Cx,
+        invocation: RemoteComputationInvocation,
+        handler: F,
+    ) -> Result<RemoteOutcome, DurableRemoteError>
+    where
+        F: FnOnce(Cx, RemoteComputationInvocation) -> Fut + Send + 'static,
+        Fut: Future<Output = RemoteOutcome> + Send + 'static,
+    {
+        let calls = self.concurrency.as_ref().expect("concurrent execution mode");
+        let permit = OwnedSemaphorePermit::try_acquire_arc(&calls.capacity, 1)
+            .map_err(|_| DurableRemoteError::Busy)?;
+        let mut job = self.take_concurrent_journal(cx, permit).await?;
+        let mut admission = cx
+            .spawn_blocking_drained(move |worker| {
+                let result = (|| {
+                    if worker.checkpoint().is_err() {
+                        return Err(DurableRemoteError::Unavailable);
+                    }
+                    let now = (job.owner.clock)();
+                    let decision = job.journal_mut().admit(
+                        invocation.peer_node(),
+                        invocation.request().idempotency_key,
+                        invocation.request().input.data(),
+                        now,
+                    )?;
+                    Ok((invocation, decision))
+                })();
+                ConcurrentJournalResult { result, owner: job }
+            })
+            .map_err(|_| DurableRemoteError::Unavailable)?;
+        let ConcurrentJournalResult { result, mut owner } = admission
+            .join()
+            .await
+            .map_err(|_| DurableRemoteError::Unavailable)?;
+        let (invocation, decision) = result?;
+        let reservation = match decision {
+            DurableRemoteAdmission::Replay(outcome) => {
+                if cx.is_cancel_requested() {
+                    let _ = cx.checkpoint();
+                }
+                return Ok(outcome);
+            }
+            DurableRemoteAdmission::Execute(reservation) => reservation,
+        };
+        let permit = owner
+            .invocation_permit
+            .take()
+            .expect("one retained concurrent invocation slot");
+        // Return the journal before releasing its mutation permit. The capacity
+        // permit stays with this call, excluding maintenance through the handler.
+        drop(owner);
+        if cx.checkpoint().is_err() {
+            return Err(DurableRemoteError::Unavailable);
+        }
+        let outcome = handler(cx.clone(), invocation).await;
+        // Contention waits asynchronously. It must never turn an otherwise
+        // valid completed effect into an InDoubt fence merely because another
+        // key currently owns the journal. Cancellation can still refuse before
+        // a terminal job is claimed, as on the serialized path.
+        let mut job = self.take_concurrent_journal(cx, permit).await?;
+        let mut completion = cx
+            .spawn_blocking_drained(move |_worker| {
+                let now = (job.owner.clock)();
+                let result = job.journal_mut().complete(reservation, outcome, now);
+                ConcurrentJournalResult { result, owner: job }
+            })
+            .map_err(|_| DurableRemoteError::Unavailable)?;
+        let completed = completion
+            .join()
+            .await
+            .map_err(|_| DurableRemoteError::Unavailable)?;
+        if cx.is_cancel_requested() {
+            let _ = cx.checkpoint();
+        }
+        completed.result
+    }
+
+    async fn take_concurrent_journal(
+        self: &Arc<Self>,
+        cx: &Cx,
+        invocation_permit: OwnedSemaphorePermit,
+    ) -> Result<InvocationOwner, DurableRemoteError> {
+        let calls = self.concurrency.as_ref().expect("concurrent execution mode");
+        let mutation_permit =
+            OwnedSemaphorePermit::acquire(Arc::clone(&calls.mutation), cx, 1)
+                .await
+                .map_err(|_| DurableRemoteError::Unavailable)?;
+        // The mutation permit excludes all other journal operations. The slot
+        // mutex protects only this short transfer, never disk or clock callbacks.
+        // Unlike an admission refusal, a simultaneous status read must not make
+        // a completed handler lose its chance to persist.
+        let journal = self
+            .journal
+            .lock()
+            .take()
+            .ok_or(DurableRemoteError::Busy)?;
+        Ok(InvocationOwner {
+            owner: Arc::clone(self),
+            journal: Some(journal),
+            mutation_permit: Some(mutation_permit),
+            invocation_permit: Some(invocation_permit),
+        })
     }
 
     /// Resolve an uncertain request from authoritative application state.
@@ -423,6 +582,17 @@ impl DurableRemoteComputation {
     }
 
     fn take_journal(self: &Arc<Self>) -> Result<InvocationOwner, DurableRemoteError> {
+        // Legacy execution still owns the single slot directly. In concurrent
+        // mode, maintenance must reserve every slot before touching the journal,
+        // including slots whose queued admission has not minted a token yet.
+        let invocation_permit = self
+            .concurrency
+            .as_ref()
+            .map(|calls| {
+                OwnedSemaphorePermit::try_acquire_arc(&calls.capacity, calls.limit)
+                    .map_err(|_| DurableRemoteError::Busy)
+            })
+            .transpose()?;
         let journal = self
             .journal
             .try_lock()
@@ -432,6 +602,8 @@ impl DurableRemoteComputation {
         Ok(InvocationOwner {
             owner: Arc::clone(self),
             journal: Some(journal),
+            mutation_permit: None,
+            invocation_permit,
         })
     }
 }
@@ -476,11 +648,22 @@ struct JournalReplacementResult<R> {
     _owner: InvocationOwner,
 }
 
+/// Keep both successful and refused journal operations owned through drained
+/// worker retirement. Payloads retire before the journal and its permits.
+struct ConcurrentJournalResult<T> {
+    result: Result<T, DurableRemoteError>,
+    owner: InvocationOwner,
+}
+
 // Also travels in the drained worker's result. Dropping an unclaimed result
 // returns the journal only after the actual worker has retired its captures.
 struct InvocationOwner {
     owner: Arc<DurableRemoteComputation>,
     journal: Option<DurableRemoteJournal>,
+    // Drop restores the journal and releases the mutation permit before this
+    // final invocation permit can admit another call or exclusive maintenance.
+    mutation_permit: Option<OwnedSemaphorePermit>,
+    invocation_permit: Option<OwnedSemaphorePermit>,
 }
 
 impl InvocationOwner {
@@ -496,6 +679,8 @@ impl Drop for InvocationOwner {
             debug_assert!(slot.is_none(), "one invocation owns the journal");
             *slot = Some(journal);
         }
+        // A woken mutation waiter must always find the restored journal.
+        drop(self.mutation_permit.take());
     }
 }
 

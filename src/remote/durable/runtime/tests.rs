@@ -1280,3 +1280,539 @@ fn abandoned_queued_reconciliation_commit_keeps_file_owner_until_actual_worker_r
         drained(&runtime);
     }
 }
+
+
+async fn park_concurrent_handler(
+    mut release: oneshot::Receiver<()>,
+    parked: oneshot::Sender<()>,
+) {
+    let mut parked = Some(parked);
+    poll_fn(|task| {
+        let result = release.poll_recv_uninterruptible(task);
+        if result.is_pending()
+            && let Some(parked) = parked.take()
+        {
+            parked.send_blocking(()).unwrap();
+        }
+        result
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn concurrent_handlers_are_bounded_and_replay_independently_after_restart() {
+    for workers in [1, 2] {
+        let (file, journal) = JournalFile::create();
+        let replacement = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(file.path.with_file_name("concurrent-compaction"))
+            .unwrap();
+        let recovery = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(file.path.with_file_name("concurrent-recovery"))
+            .unwrap();
+        let owner = Arc::new(
+            DurableRemoteComputation::new(journal, || 1000)
+                .with_concurrency_limit(NonZeroUsize::new(2).unwrap()),
+        );
+        // One blocking worker deliberately serves both overlapping handlers.
+        let runtime = native_runtime(workers, true);
+        run(&runtime, async {
+            let cx = Cx::current().unwrap();
+            let (release_first, first_gate) = oneshot::channel();
+            let (first_parked, mut first_witness) = oneshot::channel();
+            let first_owner = Arc::clone(&owner);
+            let mut first = cx
+                .spawn(move |body| async move {
+                    first_owner
+                        .call(&body, invocation(&body, 101), move |_, _| async move {
+                            park_concurrent_handler(first_gate, first_parked).await;
+                            RemoteOutcome::Success(b"first".to_vec())
+                        })
+                        .await
+                })
+                .unwrap();
+            first_witness.recv(&cx).await.unwrap();
+
+            let (release_second, second_gate) = oneshot::channel();
+            let (second_parked, mut second_witness) = oneshot::channel();
+            let second_owner = Arc::clone(&owner);
+            let mut second = cx
+                .spawn(move |body| async move {
+                    second_owner
+                        .call(&body, invocation(&body, 102), move |_, _| async move {
+                            park_concurrent_handler(second_gate, second_parked).await;
+                            RemoteOutcome::Success(b"second".to_vec())
+                        })
+                        .await
+                })
+                .unwrap();
+            second_witness.recv(&cx).await.unwrap();
+            assert!(owner.in_flight());
+            assert_eq!(owner.journal_status(), None);
+            assert_eq!(records(&owner), 2, "both reservations precede the handlers");
+            assert!(matches!(
+                owner
+                    .call(&cx, invocation(&cx, 103), |_, _| async {
+                        panic!("capacity refusal must precede handler entry")
+                    })
+                    .await,
+                Err(DurableRemoteError::Busy)
+            ));
+            assert!(matches!(
+                owner
+                    .reconcile(&cx, invocation(&cx, 101), |_, _| async {
+                        panic!("a live handler cannot be reconciled")
+                    })
+                    .await,
+                Err(DurableRemoteError::Busy)
+            ));
+            assert!(matches!(
+                owner
+                    .compact(&cx, replacement, || {
+                        panic!("compaction cannot publish across live handlers")
+                    })
+                    .await,
+                Err(DurableRemoteError::Busy)
+            ));
+            assert!(matches!(
+                owner
+                    .recover_tail(&cx, recovery, || {
+                        panic!("tail recovery cannot replace a live journal")
+                    })
+                    .await,
+                Err(DurableRemoteError::Busy)
+            ));
+
+            // Complete in reverse admission order. The first handler must not
+            // own the journal while the independent second key commits.
+            release_second.send_blocking(()).unwrap();
+            success(second.join(&cx).await.unwrap().unwrap(), b"second");
+            assert!(owner.in_flight());
+            assert_eq!(records(&owner), 3);
+            assert!(matches!(
+                owner
+                    .call(&cx, invocation(&cx, 101), |_, _| async {
+                        panic!("a pending key never starts a second handler")
+                    })
+                    .await,
+                Err(DurableRemoteError::InDoubt)
+            ));
+            let mut conflict = invocation(&cx, 101);
+            conflict.request.input = RemoteInput::new(b"changed input".to_vec());
+            assert!(matches!(
+                owner
+                    .call(&cx, conflict, |_, _| async {
+                        panic!("a conflicting key never executes")
+                    })
+                    .await,
+                Err(DurableRemoteError::Conflict)
+            ));
+            success(
+                owner
+                    .call(&cx, invocation(&cx, 102), |_, _| async {
+                        panic!("the independent completed key must replay")
+                    })
+                    .await
+                    .unwrap(),
+                b"second",
+            );
+            assert_eq!(records(&owner), 3, "refusals and replay do not append");
+            release_first.send_blocking(()).unwrap();
+            success(first.join(&cx).await.unwrap().unwrap(), b"first");
+            assert!(!owner.in_flight());
+            assert_eq!(
+                owner.journal_status(),
+                Some(DurableRemoteJournalStatus::Writable)
+            );
+            assert_eq!(records(&owner), 4);
+        });
+        drop(owner);
+        drained(&runtime);
+        let mut restored = file.reopen().unwrap();
+        for (key, expected) in [(101, b"first".as_slice()), (102, b"second".as_slice())] {
+            match restored
+                .admit(
+                    &NodeId::new(PEER),
+                    IdempotencyKey::from_raw(key),
+                    INPUT,
+                    1001,
+                )
+                .unwrap()
+            {
+                DurableRemoteAdmission::Replay(outcome) => success(outcome, expected),
+                DurableRemoteAdmission::Execute(_) => panic!("both terminal records must survive"),
+            }
+        }
+        assert_eq!(restored.records(), 4);
+    }
+}
+
+#[test]
+fn concurrent_terminal_contention_waits_without_stranding_a_blocking_worker() {
+    for workers in [1, 2] {
+        for cancel_waiter in [false, true] {
+            let (file, journal) = JournalFile::create();
+            let terminal_gate = Arc::new(WorkerGate::default());
+            let _release_on_unwind = ReleaseOnDrop(Arc::clone(&terminal_gate));
+            let clock_gate = Arc::clone(&terminal_gate);
+            let clocks = AtomicUsize::new(0);
+            let owner = Arc::new(
+                DurableRemoteComputation::new(journal, move || {
+                    // Two admissions occur before either handler is released.
+                    // Hold the first terminal mutation before its append.
+                    if clocks.fetch_add(1, Ordering::SeqCst) == 2 {
+                        clock_gate.block();
+                    }
+                    1000
+                })
+                .with_concurrency_limit(NonZeroUsize::new(2).unwrap()),
+            );
+            let runtime = native_runtime(workers, true);
+            run(&runtime, async {
+                let cx = Cx::current().unwrap();
+                let (release_first, first_gate) = oneshot::channel();
+                let (first_parked, mut first_witness) = oneshot::channel();
+                let first_owner = Arc::clone(&owner);
+                let first_terminal_gate = Arc::clone(&terminal_gate);
+                let (terminal_owned, mut terminal_owner_witness) = oneshot::channel();
+                let mut first = cx
+                    .spawn(move |body| async move {
+                        let mut call = Box::pin(first_owner.call(
+                            &body,
+                            invocation(&body, 201),
+                            move |_, _| async move {
+                                park_concurrent_handler(first_gate, first_parked).await;
+                                RemoteOutcome::Success(b"first".to_vec())
+                            },
+                        ));
+                        let mut entered = Box::pin(first_terminal_gate.entered());
+                        let mut terminal_owned = Some(terminal_owned);
+                        poll_fn(|task| {
+                            let result = call.as_mut().poll(task);
+                            if result.is_pending()
+                                && terminal_owned.is_some()
+                                && entered.as_mut().poll(task).is_ready()
+                            {
+                                terminal_owned
+                                    .take()
+                                    .unwrap()
+                                    .send_blocking(body.clone())
+                                    .unwrap();
+                            }
+                            result
+                        })
+                        .await
+                    })
+                    .unwrap();
+                first_witness.recv(&cx).await.unwrap();
+
+                let (release_second, second_gate) = oneshot::channel();
+                let (second_parked, mut second_witness) = oneshot::channel();
+                let (terminal_pending, mut terminal_witness) = oneshot::channel();
+                let second_owner = Arc::clone(&owner);
+                let mut second = cx
+                    .spawn(move |body| async move {
+                        let returned = Arc::new(AtomicBool::new(false));
+                        let handler_returned = Arc::clone(&returned);
+                        let mut call = Box::pin(second_owner.call(
+                            &body,
+                            invocation(&body, 202),
+                            move |_, _| async move {
+                                park_concurrent_handler(second_gate, second_parked).await;
+                                handler_returned.store(true, Ordering::Release);
+                                RemoteOutcome::Success(b"second".to_vec())
+                            },
+                        ));
+                        let mut terminal_pending = Some(terminal_pending);
+                        poll_fn(|task| {
+                            let result = call.as_mut().poll(task);
+                            if result.is_pending()
+                                && returned.load(Ordering::Acquire)
+                                && let Some(pending) = terminal_pending.take()
+                            {
+                                pending.send_blocking(()).unwrap();
+                            }
+                            result
+                        })
+                        .await
+                    })
+                    .unwrap();
+                second_witness.recv(&cx).await.unwrap();
+                release_first.send_blocking(()).unwrap();
+                let first_body: Cx = terminal_owner_witness.recv(&cx).await.unwrap();
+                release_second.send_blocking(()).unwrap();
+                // This witness follows a Pending poll of the actual call after
+                // its handler returned, while the first disk job owns the journal.
+                terminal_witness.recv(&cx).await.unwrap();
+                assert_eq!(runtime.blocking_handle().unwrap().pending_count(), 0);
+                assert!(owner.in_flight());
+                if cancel_waiter {
+                    second.abort();
+                    assert!(matches!(
+                        second.join(&cx).await.unwrap(),
+                        Err(DurableRemoteError::Unavailable)
+                    ));
+                    assert!(owner.in_flight(), "the first terminal worker is still held");
+                    first.abort_with_reason(CancelReason::user("late concurrent commit"));
+                    // Observe cancellation without acknowledging it for the
+                    // adapter; the already claimed terminal write must win.
+                    first_body.cancelled().await;
+                    assert!(!first.is_finished(), "the terminal worker has not retired");
+                }
+                terminal_gate.release();
+                success(first.join(&cx).await.unwrap().unwrap(), b"first");
+                if !cancel_waiter {
+                    success(second.join(&cx).await.unwrap().unwrap(), b"second");
+                }
+                assert!(!owner.in_flight());
+                let retried = owner
+                    .call(&cx, invocation(&cx, 202), |_, _| async {
+                        panic!("a committed or uncertain effect cannot execute again")
+                    })
+                    .await;
+                if cancel_waiter {
+                    assert!(matches!(retried, Err(DurableRemoteError::InDoubt)));
+                    assert_eq!(records(&owner), 3);
+                } else {
+                    success(retried.unwrap(), b"second");
+                    assert_eq!(records(&owner), 4);
+                }
+            });
+            drop(owner);
+            drained(&runtime);
+            let mut restored = file.reopen().unwrap();
+            let result = restored.admit(
+                &NodeId::new(PEER),
+                IdempotencyKey::from_raw(202),
+                INPUT,
+                1001,
+            );
+            if cancel_waiter {
+                assert!(matches!(result, Err(DurableRemoteError::InDoubt)));
+            } else {
+                match result.unwrap() {
+                    DurableRemoteAdmission::Replay(outcome) => success(outcome, b"second"),
+                    DurableRemoteAdmission::Execute(_) => panic!("terminal persistence was lost"),
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn concurrent_queued_admission_keeps_maintenance_out_until_actual_worker_retirement() {
+    for workers in [1, 2] {
+        let (file, journal) = JournalFile::create();
+        let initial_bytes = journal.committed_bytes();
+        let clocks = Arc::new(AtomicUsize::new(0));
+        let clock_count = Arc::clone(&clocks);
+        let owner = Arc::new(
+            DurableRemoteComputation::new(journal, move || {
+                clock_count.fetch_add(1, Ordering::SeqCst);
+                1000
+            })
+            .with_concurrency_limit(NonZeroUsize::new(2).unwrap()),
+        );
+        let runtime = native_runtime(workers, true);
+        let pool = runtime.blocking_handle().unwrap();
+        let gate = Arc::new(WorkerGate::default());
+        let _release_on_unwind = ReleaseOnDrop(Arc::clone(&gate));
+        let worker_gate = Arc::clone(&gate);
+        let blocker = pool.spawn(move || worker_gate.block());
+        run(&runtime, async {
+            let cx = Cx::current().unwrap();
+            gate.entered().await;
+            let region = cx
+                .open_child_region(ChildRegionSpec::inherit())
+                .await
+                .unwrap();
+            let mut first = Box::pin(owner.call(
+                region.cx(),
+                invocation(region.cx(), 301),
+                |_, _| async { panic!("an abandoned queued reservation cannot execute") },
+            ));
+            poll_fn(|task| {
+                assert!(first.as_mut().poll(task).is_pending());
+                if pool.pending_count() == 1 {
+                    Poll::Ready(())
+                } else {
+                    task.waker().wake_by_ref();
+                    Poll::Pending
+                }
+            })
+            .await;
+            let mut second = Box::pin(owner.call(
+                region.cx(),
+                invocation(region.cx(), 302),
+                |_, _| async { panic!("a dropped mutation waiter cannot execute") },
+            ));
+            poll_fn(|task| {
+                assert!(second.as_mut().poll(task).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            drop(first);
+            assert!(matches!(
+                owner
+                    .call(&cx, invocation(&cx, 303), |_, _| async {
+                        panic!("both invocation slots are still owned")
+                    })
+                    .await,
+                Err(DurableRemoteError::Busy)
+            ));
+            drop(second);
+            assert!(owner.in_flight(), "the abandoned disk job still owns a slot");
+            assert_eq!(owner.journal_status(), None);
+            assert!(matches!(
+                owner
+                    .reconcile(&cx, invocation(&cx, 301), |_, _| async {
+                        panic!("maintenance cannot race a queued reservation")
+                    })
+                    .await,
+                Err(DurableRemoteError::Busy)
+            ));
+            let mut closing = Box::pin(region.close());
+            poll_fn(|task| {
+                assert!(closing.as_mut().poll(task).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            gate.release();
+            closing.await.unwrap();
+            assert!(!owner.in_flight());
+            assert_eq!(records(&owner), 0);
+            assert_eq!(clocks.load(Ordering::SeqCst), 0);
+            // The abandoned mutation waiter must also have released its baton;
+            // a new invocation can now reserve and commit through the same pool.
+            success(
+                owner
+                    .call(&cx, invocation(&cx, 303), |_, _| async {
+                        RemoteOutcome::Success(INPUT.to_vec())
+                    })
+                    .await
+                    .unwrap(),
+                INPUT,
+            );
+            assert_eq!(records(&owner), 2);
+        });
+        assert!(blocker.wait_timeout(Duration::from_secs(5)));
+        assert!(std::fs::metadata(&file.path).unwrap().len() > initial_bytes);
+        drop(owner);
+        drained(&runtime);
+        let mut restored = file.reopen().unwrap();
+        assert_eq!(restored.records(), 2);
+        match restored
+            .admit(
+                &NodeId::new(PEER),
+                IdempotencyKey::from_raw(303),
+                INPUT,
+                1001,
+            )
+            .unwrap()
+        {
+            DurableRemoteAdmission::Replay(outcome) => success(outcome, INPUT),
+            DurableRemoteAdmission::Execute(_) => panic!("fresh work must have persisted"),
+        }
+    }
+}
+
+
+#[test]
+fn concurrent_abandoned_or_panicking_handlers_leave_only_their_own_keys_in_doubt() {
+    for workers in [1, 2] {
+        let (file, journal) = JournalFile::create();
+        let owner = Arc::new(
+            DurableRemoteComputation::new(journal, || 1000)
+                .with_concurrency_limit(NonZeroUsize::new(2).unwrap()),
+        );
+        let runtime = native_runtime(workers, true);
+        run(&runtime, async {
+            let cx = Cx::current().unwrap();
+            let retired = Arc::new(AtomicUsize::new(0));
+            for (index, panic_after_release) in [false, true].into_iter().enumerate() {
+                let (release, gate) = oneshot::channel();
+                let (parked, mut parked_rx) = oneshot::channel();
+                let handler_retired = Arc::clone(&retired);
+                let mut call = Box::pin(owner.call(
+                    &cx,
+                    invocation(&cx, 401 + index as u128),
+                    move |_, _| async move {
+                        let _retired = Retired(handler_retired);
+                        park_concurrent_handler(gate, parked).await;
+                        assert!(!panic_after_release, "injected application panic");
+                        RemoteOutcome::Success(INPUT.to_vec())
+                    },
+                ));
+                let mut witness = Box::pin(parked_rx.recv(&cx));
+                poll_fn(|task| {
+                    assert!(call.as_mut().poll(task).is_pending());
+                    witness.as_mut().poll(task)
+                })
+                .await
+                .unwrap();
+                drop(witness);
+                assert!(owner.in_flight());
+                assert_eq!(records(&owner), index as u64 + 1);
+                if panic_after_release {
+                    release.send_blocking(()).unwrap();
+                    let panicked = poll_fn(|task| {
+                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            call.as_mut().poll(task)
+                        })) {
+                            Err(_) => Poll::Ready(true),
+                            Ok(Poll::Pending) => Poll::Pending,
+                            Ok(Poll::Ready(_)) => Poll::Ready(false),
+                        }
+                    })
+                    .await;
+                    assert!(panicked, "the real application future must unwind");
+                }
+                drop(call);
+                assert_eq!(retired.load(Ordering::SeqCst), index + 1);
+                assert!(!owner.in_flight());
+            }
+            for key in [401, 402] {
+                assert!(matches!(
+                    owner
+                        .call(&cx, invocation(&cx, key), |_, _| async {
+                            panic!("abandoned effects cannot execute again")
+                        })
+                        .await,
+                    Err(DurableRemoteError::InDoubt)
+                ));
+            }
+            success(
+                owner
+                    .call(&cx, invocation(&cx, 403), |_, _| async {
+                        RemoteOutcome::Success(b"independent".to_vec())
+                    })
+                    .await
+                    .unwrap(),
+                b"independent",
+            );
+            assert_eq!(records(&owner), 4);
+            assert!(!owner.in_flight());
+        });
+        drop(owner);
+        drained(&runtime);
+        let mut restored = file.reopen().unwrap();
+        for key in [401, 402] {
+            assert!(matches!(
+                restored.admit(
+                    &NodeId::new(PEER),
+                    IdempotencyKey::from_raw(key),
+                    INPUT,
+                    100_000,
+                ),
+                Err(DurableRemoteError::InDoubt)
+            ));
+        }
+        assert_eq!(restored.records(), 4);
+    }
+}
