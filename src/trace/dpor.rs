@@ -193,11 +193,18 @@ impl HappensBeforeGraph {
     /// timestamps.
     #[must_use]
     pub fn from_trace(events: &[TraceEvent]) -> Self {
+        Self::from_trace_with_program_order(events, |_, event| program_order_task_id(event))
+    }
+
+    fn from_trace_with_program_order(
+        events: &[TraceEvent],
+        task_for_event: impl Fn(usize, &TraceEvent) -> Option<TaskId>,
+    ) -> Self {
         let mut clocks: Vec<CausalVectorClock> = Vec::with_capacity(events.len());
         let mut task_clocks: BTreeMap<TaskId, CausalVectorClock> = BTreeMap::new();
 
         for (idx, event) in events.iter().enumerate() {
-            let task = program_order_task_id(event);
+            let task = task_for_event(idx, event);
             let mut clock = task
                 .and_then(|task| task_clocks.get(&task).cloned())
                 .unwrap_or_default();
@@ -250,9 +257,61 @@ impl RaceDetector {
     /// Build a race detector from a trace and compute races.
     #[must_use]
     pub fn from_trace(events: &[TraceEvent]) -> Self {
-        let hb = HappensBeforeGraph::from_trace(events);
+        Self::from_trace_with_actor_overrides(events, |_, _| None)
+    }
+
+    /// Use execution witnesses for synchronous timer registration and cancellation.
+    ///
+    /// The exact lab explorer supplies the task whose validated dispatch emitted
+    /// each admitted timer event. A timer id or its deadline alone never identifies
+    /// an actor. Missing actors stay unknown, and external firing/readiness events
+    /// cannot receive an override through this path.
+    ///
+    /// These actors establish only dispatch-local program order. Existing logical
+    /// clocks remain the sole cross-task happens-before evidence: no clock is
+    /// synthesized from trace position, virtual time, or the timer resource.
+    pub(crate) fn from_trace_with_timer_actors(
+        events: &[TraceEvent],
+        actors: &[Option<TaskId>],
+    ) -> Option<Self> {
+        if events.len() != actors.len()
+            || events.iter().zip(actors).any(|(event, actor)| {
+                actor.is_some()
+                    && !matches!(
+                        (&event.kind, &event.data),
+                        (
+                            TraceEventKind::TimerScheduled,
+                            TraceData::Timer {
+                                deadline: Some(_),
+                                ..
+                            }
+                        ) | (
+                            TraceEventKind::TimerCancelled,
+                            TraceData::Timer { deadline: None, .. }
+                        )
+                    )
+            })
+        {
+            return None;
+        }
+        Some(Self::from_trace_with_actor_overrides(events, |index, _| {
+            actors[index]
+        }))
+    }
+
+    fn from_trace_with_actor_overrides(
+        events: &[TraceEvent],
+        actor_for_event: impl Fn(usize, &TraceEvent) -> Option<TaskId>,
+    ) -> Self {
+        let hb = HappensBeforeGraph::from_trace_with_program_order(events, |index, event| {
+            actor_for_event(index, event).or_else(|| program_order_task_id(event))
+        });
         let footprints: Vec<_> = events.iter().map(resource_footprint).collect();
-        let tasks: Vec<_> = events.iter().map(race_task_id).collect();
+        let tasks: Vec<_> = events
+            .iter()
+            .enumerate()
+            .map(|(index, event)| actor_for_event(index, event).or_else(|| race_task_id(event)))
+            .collect();
         let mut races = Vec::new();
 
         for i in 0..events.len() {

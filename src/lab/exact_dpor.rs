@@ -17,12 +17,16 @@
 //!
 //! # Instrumentation boundary
 //!
-//! Guidance uses the existing detector's typed resource footprints and task
-//! attribution. A plain `Cx::trace` message has no resource footprint. Channel
-//! or lock clock propagation alone does not describe the application's shared
-//! state accesses. Timer, I/O, monitor and link events currently lack the task
-//! attribution required by that detector. A cancellation event naming another
-//! task also cannot stand in for an effect performed by the current dispatch.
+//! Guidance uses typed resource footprints and task attribution. For synchronous
+//! timer registration and cancellation, the exact single-worker capture combines
+//! the validated dispatch with the producer's task-vector clock. Neither a timer
+//! id nor its deadline establishes ownership or cross-task happens-before.
+//! A plain `Cx::trace` message has no resource footprint. Channel or lock clock
+//! propagation alone does not describe the application's shared state accesses.
+//! External timer firing, I/O, monitor and link events remain outside this
+//! additional attribution. A cancellation event naming another task also cannot
+//! stand in for an effect performed by the current dispatch. External trace
+//! writers are outside the admitted single-worker workload model.
 //!
 //! Checked obligations supply real built-in effects: reserve and settlement
 //! mutate both the obligation and the owning region's shared quota. This
@@ -498,10 +502,14 @@ impl ExactDporExplorer {
         let Some(dispatches) = attribute_events(&events, ranges, run) else {
             return ExactDporAnalysis::InvalidDispatchTrace;
         };
+        let timer_actors = timer_dispatch_actors(&events, &dispatches, run);
         // This detector compares pairs, rather than the cubic immediate-race
         // search. Both its trace/clock input and possible pair output have been
         // admitted before construction. No partial trace is analyzed.
-        let detector = RaceDetector::from_trace(&events);
+        let Some(detector) = RaceDetector::from_trace_with_timer_actors(&events, &timer_actors)
+        else {
+            return ExactDporAnalysis::InvalidDispatchTrace;
+        };
         for race in detector.races() {
             statistics.races += 1;
             if scheduler_event(race.earlier_kind) && scheduler_event(race.later_kind) {
@@ -614,6 +622,48 @@ fn scheduler_event(kind: TraceEventKind) -> bool {
             | TraceEventKind::TaskSpawnEnqueued
             | TraceEventKind::TaskAdmitted
     )
+}
+
+// Sleep's opt-in task-causal producer stamps these synchronous effects.
+// Combine that stamp with the validated single-worker dispatch and full arena
+// generation. Unstamped events and unrelated clock components provide no actor
+// evidence. Never assign firing/readiness, asynchronous delivery, or arbitrary
+// messages to a nearby dispatched task.
+fn timer_dispatch_actors(
+    events: &[TraceEvent],
+    dispatches: &[Option<usize>],
+    run: &ExactScheduleRun,
+) -> Vec<Option<TaskId>> {
+    events
+        .iter()
+        .zip(dispatches)
+        .map(|(event, dispatch)| match (&event.kind, &event.data) {
+            (
+                TraceEventKind::TimerScheduled,
+                TraceData::Timer {
+                    deadline: Some(_),
+                    ..
+                },
+            )
+            | (
+                TraceEventKind::TimerCancelled,
+                TraceData::Timer { deadline: None, .. },
+            ) => {
+                let decision = (*dispatch)?;
+                let Some(LogicalTime::Vector(clock)) = &event.logical_time else {
+                    return None;
+                };
+                let (index, generation) = run.execution.decisions[decision]
+                    .selected()
+                    .task()
+                    .unpack();
+                let actor = TaskId::from_arena(crate::util::ArenaIndex::new(index, generation));
+                let component = NodeId::new(format!("lab-task:{:016x}", actor.as_u64()));
+                (clock.get(&component) != 0).then_some(actor)
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 fn attribute_events(

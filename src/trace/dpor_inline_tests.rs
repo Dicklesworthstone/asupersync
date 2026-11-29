@@ -363,3 +363,182 @@ fn detected_race_debug_clone_eq() {
     let dbg = format!("{race:?}");
     assert!(dbg.contains("DetectedRace"));
 }
+
+#[test]
+fn witnessed_timer_actors_expose_cross_task_conflicts_without_changing_legacy_analysis() {
+    let events = [
+        TraceEvent::timer_scheduled(1, Time::ZERO, 7, Time::from_nanos(10)),
+        TraceEvent::timer_cancelled(2, Time::from_nanos(1), 7),
+    ];
+    assert!(RaceDetector::from_trace(&events).is_race_free());
+
+    let actors = [Some(tid(1)), Some(tid(2))];
+    let detector = RaceDetector::from_trace_with_timer_actors(&events, &actors).unwrap();
+    assert_eq!(detector.races().len(), 1);
+    let race = &detector.races()[0];
+    assert_eq!(
+        race.race,
+        Race {
+            earlier: 0,
+            later: 1,
+        }
+    );
+    assert_eq!(race.kind, RaceKind::Resource(Resource::Timer(7)));
+    assert_eq!(race.earlier_task, Some(tid(1)));
+    assert_eq!(race.later_task, Some(tid(2)));
+    assert!(!detector.hb_graph().happens_before(0, 1));
+
+    let same_actor = [Some(tid(1)), Some(tid(1))];
+    let sequential =
+        RaceDetector::from_trace_with_timer_actors(&events, &same_actor).unwrap();
+    assert!(sequential.is_race_free());
+    assert!(sequential.hb_graph().happens_before(0, 1));
+}
+
+#[test]
+fn timer_actor_program_order_composes_with_real_cross_task_causality() {
+    use crate::trace::distributed::{LogicalTime, VectorClock, vclock::NodeId};
+
+    let mut sent = VectorClock::new();
+    sent.increment(&NodeId::new("sender"));
+    let mut received = sent.clone();
+    received.increment(&NodeId::new("receiver"));
+    let events = [
+        TraceEvent::timer_scheduled(1, Time::ZERO, 7, Time::from_nanos(10)),
+        TraceEvent::poll(2, Time::ZERO, tid(1), rid(1))
+            .with_logical_time(LogicalTime::Vector(sent)),
+        TraceEvent::timer_cancelled(3, Time::ZERO, 7)
+            .with_logical_time(LogicalTime::Vector(received)),
+    ];
+    let actors = [Some(tid(1)), None, Some(tid(2))];
+    let detector = RaceDetector::from_trace_with_timer_actors(&events, &actors).unwrap();
+    // The timer effect precedes its task's publication; the receiver carries
+    // that publication. Actor attribution must participate in HB as well as
+    // race endpoints, or this genuine handoff would become a false race.
+    assert!(detector.hb_graph().happens_before(0, 1));
+    assert!(detector.hb_graph().happens_before(1, 2));
+    assert!(detector.hb_graph().happens_before(0, 2));
+    assert!(detector.is_race_free());
+}
+
+#[test]
+fn timer_ids_virtual_time_and_scalar_clocks_never_order_distinct_actors() {
+    use crate::trace::distributed::{LamportTime, LogicalTime};
+
+    let earlier_task = TaskId::new_for_test(3, 1);
+    let later_task = TaskId::new_for_test(3, 2);
+    let events = [
+        TraceEvent::timer_scheduled(1, Time::ZERO, 7, Time::from_nanos(100))
+            .with_logical_time(LogicalTime::Lamport(LamportTime::from_raw(1))),
+        TraceEvent::timer_cancelled(2, Time::from_nanos(10), 7)
+            .with_logical_time(LogicalTime::Lamport(LamportTime::from_raw(100))),
+    ];
+    let actors = [Some(earlier_task), Some(later_task)];
+    let detector = RaceDetector::from_trace_with_timer_actors(&events, &actors).unwrap();
+    assert_eq!(detector.races().len(), 1);
+    assert_eq!(detector.races()[0].earlier_task, Some(earlier_task));
+    assert_eq!(detector.races()[0].later_task, Some(later_task));
+    assert!(!detector.hb_graph().happens_before(0, 1));
+
+    let independent = [
+        events[0].clone(),
+        TraceEvent::timer_cancelled(2, Time::from_nanos(10), 8),
+    ];
+    assert!(
+        RaceDetector::from_trace_with_timer_actors(&independent, &actors)
+            .unwrap()
+            .is_race_free()
+    );
+}
+
+#[test]
+fn timer_actor_overrides_refuse_mismatched_and_non_request_evidence() {
+    let scheduled = TraceEvent::timer_scheduled(1, Time::ZERO, 7, Time::from_nanos(10));
+    assert!(
+        RaceDetector::from_trace_with_timer_actors(
+            std::slice::from_ref(&scheduled),
+            &[],
+        )
+        .is_none()
+    );
+    assert!(
+        RaceDetector::from_trace_with_timer_actors(
+            std::slice::from_ref(&scheduled),
+            &[Some(tid(1)), None],
+        )
+        .is_none()
+    );
+    assert!(
+        RaceDetector::from_trace_with_timer_actors(&[], &[])
+            .unwrap()
+            .is_race_free()
+    );
+
+    let refused = [
+        TraceEvent::timer_fired(1, Time::ZERO, 7),
+        TraceEvent::io_requested(1, Time::ZERO, 7, 1),
+        TraceEvent::io_ready(1, Time::ZERO, 7, 1),
+        TraceEvent::poll(1, Time::ZERO, tid(1), rid(1)),
+        TraceEvent::new(
+            1,
+            Time::ZERO,
+            TraceEventKind::TimerScheduled,
+            TraceData::Timer {
+                timer_id: 7,
+                deadline: None,
+            },
+        ),
+        TraceEvent::new(
+            1,
+            Time::ZERO,
+            TraceEventKind::TimerCancelled,
+            TraceData::Timer {
+                timer_id: 7,
+                deadline: Some(Time::from_nanos(10)),
+            },
+        ),
+        TraceEvent::new(
+            1,
+            Time::ZERO,
+            TraceEventKind::TimerScheduled,
+            TraceData::Task {
+                task: tid(1),
+                region: rid(1),
+            },
+        ),
+    ];
+    for event in refused {
+        assert!(
+            RaceDetector::from_trace_with_timer_actors(
+                std::slice::from_ref(&event),
+                &[Some(tid(1))],
+            )
+            .is_none(),
+            "unexpected actor authority for {:?}",
+            event.kind,
+        );
+    }
+}
+
+#[test]
+fn absent_timer_actors_preserve_legacy_races_and_happens_before() {
+    let reason = CancelReason::user("concurrent");
+    let events = [
+        TraceEvent::cancel_request(1, Time::ZERO, tid(1), rid(1), reason.clone()),
+        TraceEvent::timer_scheduled(2, Time::ZERO, 7, Time::from_nanos(10)),
+        TraceEvent::poll(3, Time::ZERO, tid(1), rid(1)),
+        TraceEvent::timer_cancelled(4, Time::ZERO, 7),
+        TraceEvent::cancel_request(5, Time::ZERO, tid(2), rid(1), reason),
+    ];
+    let legacy = RaceDetector::from_trace(&events);
+    let absent = RaceDetector::from_trace_with_timer_actors(&events, &[None; 5]).unwrap();
+    assert_eq!(legacy.races(), absent.races());
+    for earlier in 0..events.len() {
+        for later in 0..events.len() {
+            assert_eq!(
+                legacy.hb_graph().happens_before(earlier, later),
+                absent.hb_graph().happens_before(earlier, later),
+            );
+        }
+    }
+}

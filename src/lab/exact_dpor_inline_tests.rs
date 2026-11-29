@@ -524,3 +524,277 @@ fn admission_rejects_zero_bounds_and_counter_overflow_before_the_factory() {
         ExactDporConfigError::Execution(ExactScheduleConfigError::MultipleWorkers)
     );
 }
+
+
+// Polling the same Sleep from two independently scheduled tasks changes its
+// real timer registration and installed waker. The std-style mutex prevents
+// simultaneous Rust borrows; it deliberately supplies no task-causal handoff.
+// No synthetic trace event is needed to discover the competing effects.
+fn install_timer_pollers(runtime: &mut LabRuntime, output: Arc<Mutex<Vec<u8>>>) {
+    use std::future::Future;
+    use std::pin::Pin;
+
+    let region = runtime.state.create_root_region(Budget::INFINITE);
+    let sleep = Arc::new(Mutex::new(crate::time::Sleep::new(Time::from_secs(1))));
+    for label in 0..2_u8 {
+        let sleep = Arc::clone(&sleep);
+        let output = Arc::clone(&output);
+        let (task, _join) = runtime
+            .state
+            .create_task(
+                region,
+                Budget::INFINITE,
+                std::future::poll_fn(move |task_cx| {
+                    assert!(Pin::new(&mut *sleep.lock()).poll(task_cx).is_pending());
+                    output.lock().push(label);
+                    Poll::Ready(())
+                }),
+            )
+            .unwrap();
+        runtime.scheduler.lock().schedule(task, 0);
+    }
+}
+
+#[test]
+fn timer_guidance_reorders_real_shared_sleep_and_replays() {
+    let config = LabConfig::new(2);
+    let observations = RefCell::new(Vec::new());
+    let captures = RefCell::new(Vec::new());
+    let report = ExactDporExplorer::new(config.clone(), limits())
+        .explore(|runtime| {
+            let output = Arc::new(Mutex::new(Vec::new()));
+            install_timer_pollers(runtime, Arc::clone(&output));
+            observations.borrow_mut().push(output);
+            captures.borrow_mut().push(runtime.trace().clone());
+        })
+        .unwrap();
+
+    assert_eq!(report.termination, ExactDporTermination::GuidanceQueueEmpty);
+    assert_eq!(report.runs.len(), 2);
+    assert_eq!(report.statistics.queued, 1);
+    assert_eq!(*observations.borrow()[0].lock(), vec![0, 1]);
+    assert_eq!(*observations.borrow()[1].lock(), vec![1, 0]);
+    assert!(report.runs.iter().all(|run| {
+        run.analysis == ExactDporAnalysis::Analyzed
+            && run.execution.termination == ExactScheduleTermination::Quiescent
+            && run.execution.lab.lab_test_passed()
+    }));
+
+    let source = captures.borrow()[0].snapshot();
+    // Standalone trace analysis has no sealed dispatch evidence and retains
+    // its existing interpretation of timer events.
+    assert!(RaceDetector::from_trace(&source).is_race_free());
+    let alternative = &report.runs[1];
+    let witness = alternative.backtrack.as_ref().unwrap();
+    assert_eq!(witness.source_run, 0);
+    assert_eq!(witness.earlier_decision, 0);
+    assert_eq!(witness.later_decision, 1);
+    for sequence in [
+        witness.earlier_event_sequence,
+        witness.later_event_sequence,
+    ] {
+        let event = source.iter().find(|event| event.seq == sequence).unwrap();
+        assert!(matches!(
+            event.kind,
+            TraceEventKind::TimerScheduled | TraceEventKind::TimerCancelled
+        ));
+        assert!(matches!(event.logical_time, Some(LogicalTime::Vector(_))));
+    }
+
+    let mut replay = LabRuntime::new_with_task_causality(config);
+    let output = Arc::new(Mutex::new(Vec::new()));
+    install_timer_pollers(&mut replay, Arc::clone(&output));
+    let receipt = alternative.execution.schedule.as_ref().unwrap();
+    let replayed = replay
+        .run_forced_schedule(receipt, ForcedScheduleLimits::new(64, 256))
+        .unwrap();
+    assert_eq!(replayed.schedule_hash, receipt.terminal_schedule_hash());
+    assert_eq!(*output.lock(), vec![1, 0]);
+    assert!(replay.report().lab_test_passed());
+}
+
+#[test]
+fn distinct_live_timer_registrations_do_not_generate_guidance() {
+    use std::future::Future;
+    use std::pin::Pin;
+
+    // Retain both registrations through analysis so timer slab reuse cannot
+    // turn two distinct timers into a conservatively shared trace identity.
+    let retained = RefCell::new(Vec::new());
+    let captures = RefCell::new(Vec::new());
+    let report = ExactDporExplorer::new(LabConfig::new(2), limits())
+        .explore(|runtime| {
+            let region = runtime.state.create_root_region(Budget::INFINITE);
+            for _ in 0..2 {
+                let sleep =
+                    Arc::new(Mutex::new(crate::time::Sleep::new(Time::from_secs(1))));
+                retained.borrow_mut().push(Arc::clone(&sleep));
+                let (task, _join) = runtime
+                    .state
+                    .create_task(
+                        region,
+                        Budget::INFINITE,
+                        std::future::poll_fn(move |task_cx| {
+                            assert!(Pin::new(&mut *sleep.lock()).poll(task_cx).is_pending());
+                            Poll::Ready(())
+                        }),
+                    )
+                    .unwrap();
+                runtime.scheduler.lock().schedule(task, 0);
+            }
+            captures.borrow_mut().push(runtime.trace().clone());
+        })
+        .unwrap();
+    assert_eq!(report.termination, ExactDporTermination::GuidanceQueueEmpty);
+    assert_eq!(report.runs.len(), 1);
+    assert_eq!(report.runs[0].analysis, ExactDporAnalysis::Analyzed);
+    assert_eq!(report.statistics.queued, 0);
+    let events = captures.borrow()[0].snapshot();
+    let timers: Vec<_> = events
+        .iter()
+        .filter_map(|event| match (&event.kind, &event.data) {
+            (TraceEventKind::TimerScheduled, TraceData::Timer { timer_id, .. }) => {
+                Some(*timer_id)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(timers.len(), 2);
+    assert_ne!(timers[0], timers[1]);
+    drop(retained);
+}
+
+#[test]
+fn causal_timer_handoff_does_not_generate_guidance() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    for receiver_first in [false, true] {
+        let parked = Arc::new(AtomicBool::new(false));
+        let captures = RefCell::new(Vec::new());
+        let report = ExactDporExplorer::new(LabConfig::new(2), limits())
+            .explore(|runtime| {
+                let producer_region = runtime.state.create_root_region(Budget::INFINITE);
+                let consumer_region = runtime.state.create_root_region(Budget::INFINITE);
+                let (tx, mut rx) = crate::channel::oneshot::channel();
+                let parked = Arc::clone(&parked);
+                let producer = async move {
+                    let cx = crate::Cx::current().unwrap();
+                    let mut sleep = crate::time::Sleep::new(Time::from_secs(1));
+                    std::future::poll_fn(|task_cx| {
+                        assert!(Pin::new(&mut sleep).poll(task_cx).is_pending());
+                        Poll::Ready(())
+                    })
+                    .await;
+                    tx.send(&cx, sleep).unwrap();
+                };
+                let consumer = async move {
+                    let cx = crate::Cx::current().unwrap();
+                    let mut receive = std::pin::pin!(rx.recv(&cx));
+                    let mut sleep: crate::time::Sleep = std::future::poll_fn(|task_cx| {
+                        let result = receive.as_mut().poll(task_cx);
+                        if result.is_pending() {
+                            parked.store(true, Ordering::SeqCst);
+                        }
+                        result
+                    })
+                    .await
+                    .unwrap();
+                    // The actual receiver cancels a registration created by
+                    // the sender, after consuming the channel's causal stamp.
+                    sleep.reset(Time::from_secs(2));
+                };
+                let (first, second) = if receiver_first {
+                    let (consumer_task, _join) = runtime
+                        .state
+                        .create_task(consumer_region, Budget::INFINITE, consumer)
+                        .unwrap();
+                    let (producer_task, _join) = runtime
+                        .state
+                        .create_task(producer_region, Budget::INFINITE, producer)
+                        .unwrap();
+                    (consumer_task, producer_task)
+                } else {
+                    let (producer_task, _join) = runtime
+                        .state
+                        .create_task(producer_region, Budget::INFINITE, producer)
+                        .unwrap();
+                    let (consumer_task, _join) = runtime
+                        .state
+                        .create_task(consumer_region, Budget::INFINITE, consumer)
+                        .unwrap();
+                    (producer_task, consumer_task)
+                };
+                runtime.scheduler.lock().schedule(first, 0);
+                runtime.scheduler.lock().schedule(second, 0);
+                captures.borrow_mut().push(runtime.trace().clone());
+            })
+            .unwrap();
+        assert_eq!(parked.load(Ordering::SeqCst), receiver_first);
+        assert_eq!(report.termination, ExactDporTermination::GuidanceQueueEmpty);
+        assert_eq!(report.runs.len(), 1);
+        assert_eq!(report.runs[0].analysis, ExactDporAnalysis::Analyzed);
+        assert_eq!(report.statistics.queued, 0);
+        let events = captures.borrow()[0].snapshot();
+        let scheduled = events
+            .iter()
+            .find(|event| event.kind == TraceEventKind::TimerScheduled)
+            .unwrap();
+        let cancelled = events
+            .iter()
+            .find(|event| event.kind == TraceEventKind::TimerCancelled)
+            .unwrap();
+        assert_eq!(
+            scheduled
+                .logical_time
+                .as_ref()
+                .unwrap()
+                .causal_order(cancelled.logical_time.as_ref().unwrap()),
+            crate::trace::distributed::CausalOrder::Before
+        );
+    }
+}
+
+#[test]
+fn unclocked_timers_and_completion_events_do_not_gain_dispatch_authority() {
+    let report = ExactDporExplorer::new(LabConfig::new(2), limits())
+        .explore(|runtime| {
+            let region = runtime.state.create_root_region(Budget::INFINITE);
+            for _ in 0..2 {
+                let (task, _join) = runtime
+                    .state
+                    .create_task(region, Budget::INFINITE, async {
+                        let cx = crate::Cx::current().unwrap();
+                        let trace = cx.trace_buffer().unwrap();
+                        trace.record_event(|seq| {
+                            TraceEvent::timer_scheduled(
+                                seq,
+                                Time::ZERO,
+                                7,
+                                Time::from_secs(1),
+                            )
+                        });
+                        trace.record_event(|seq| {
+                            TraceEvent::timer_cancelled(seq, Time::ZERO, 7)
+                        });
+                        let clock = cx.logical_tick();
+                        trace.record_event(|seq| {
+                            TraceEvent::timer_fired(seq, Time::ZERO, 7)
+                                .with_logical_time(clock.clone())
+                        });
+                        trace.record_event(|seq| {
+                            TraceEvent::io_requested(seq, Time::ZERO, 7, 1)
+                                .with_logical_time(clock)
+                        });
+                    })
+                    .unwrap();
+                runtime.scheduler.lock().schedule(task, 0);
+            }
+        })
+        .unwrap();
+    assert_eq!(report.termination, ExactDporTermination::GuidanceQueueEmpty);
+    assert_eq!(report.runs.len(), 1);
+    assert_eq!(report.runs[0].analysis, ExactDporAnalysis::Analyzed);
+    assert_eq!(report.statistics.queued, 0);
+}
