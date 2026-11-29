@@ -1204,8 +1204,7 @@ fn legacy_state_task_keeps_cancellation_dominant_result_attribution() {
 #[test]
 fn acknowledged_cancellation_can_finish_async_cleanup_before_join_completes() {
     use asupersync::cx::ChildRegionSpec;
-    use asupersync::observability::diagnostics::Reason;
-    use asupersync::record::region::RegionState;
+    use asupersync::observability::task_inspector::{InspectorProfile, TaskStateInfo};
     use std::future::{Future, poll_fn};
     use std::task::{Wake, Waker};
 
@@ -1407,24 +1406,34 @@ fn acknowledged_cancellation_can_finish_async_cleanup_before_join_completes() {
                 // Observe the real close transition before asserting that the
                 // externally parked child prevents quiescence.
                 loop {
-                    let explanation = observer
-                        .diagnostics()
-                        .expect("cleanup runtime is still alive")
-                        .explain_region_open(region_id);
+                    let snapshot = observer
+                        .inspector_snapshot(InspectorProfile::Shareable)
+                        .expect("cleanup runtime is still alive");
+                    let region = snapshot
+                        .records
+                        .regions
+                        .iter()
+                        .find(|region| region.id == region_id)
+                        .expect("cleanup region must remain registered while its task is parked");
                     assert!(
-                        matches!(
-                            explanation.region_state,
-                            Some(RegionState::Open | RegionState::Closing | RegionState::Draining)
-                        ),
-                        "region must not finalize or retire while cleanup is parked: {explanation:?}",
+                        matches!(region.state.as_str(), "Open" | "Closing" | "Draining"),
+                        "region must not finalize or retire while cleanup is parked: {region:?}",
                     );
-                    if explanation.region_state != Some(RegionState::Open) {
+                    if region.state != "Open" {
                         assert!(
-                            explanation.reasons.iter().any(|reason| matches!(
-                                reason,
-                                Reason::TaskRunning { task_id, .. } if *task_id == waiter_id
-                            )),
-                            "the parked child must be an actual close blocker: {explanation:?}",
+                            region.tasks.contains(&waiter_id),
+                            "the parked child must remain registered in the closing region: {region:?}",
+                        );
+                        let child = snapshot
+                            .records
+                            .tasks
+                            .iter()
+                            .find(|task| task.details.id == waiter_id)
+                            .expect("parked cleanup task must remain registered in the runtime");
+                        assert_eq!(child.details.region_id, region_id);
+                        assert!(
+                            !matches!(&child.details.state, TaskStateInfo::Completed { .. }),
+                            "the parked child must remain an actual close blocker: {child:?}",
                         );
                         break;
                     }

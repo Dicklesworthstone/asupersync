@@ -4293,37 +4293,37 @@
         },
         {
           "kind": "unsafe_block",
-          "line": 2720,
+          "line": 2739,
           "pattern": "let pushed = unsafe { ring.submission().push(&entry) };"
         },
         {
           "kind": "unsafe_block",
-          "line": 2815,
+          "line": 2834,
           "pattern": "let stale_fd = unsafe { libc::dup(old_sock.as_raw_fd()) };"
         },
         {
           "kind": "unsafe_block",
-          "line": 2828,
+          "line": 2847,
           "pattern": "unsafe { libc::dup2(new_sock.as_raw_fd(), stale_fd) },"
         },
         {
           "kind": "unsafe_block",
-          "line": 2849,
+          "line": 2868,
           "pattern": "let _ = unsafe { libc::close(stale_fd) };"
         },
         {
           "kind": "unsafe_block",
-          "line": 3475,
+          "line": 3494,
           "pattern": "let n = unsafe {"
         },
         {
           "kind": "unsafe_block",
-          "line": 3502,
+          "line": 3521,
           "pattern": "let n = unsafe {"
         },
         {
           "kind": "unsafe_block",
-          "line": 5037,
+          "line": 5181,
           "pattern": "let descriptor = unsafe {"
         }
       ]

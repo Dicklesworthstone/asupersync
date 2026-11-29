@@ -1895,7 +1895,7 @@ mod imp {
         // mask. User polls name a private duplicate kept until SQ consumption,
         // when the kernel owns the file reference; wake_fd lives with the ring.
         // Descriptors arrive only through `register`, which runs the SQE-injection
-        // validator once, through `modify` or a multishot re-arm, which re-check
+        // validator once, through `modify` or an automatic re-arm, which re-check
         // the registered identity, or as the wake eventfd (asupersync-ttg5bg).
         unsafe {
             ring.submission().push(&entry).map_err(push_error_to_io)?;
@@ -1967,14 +1967,14 @@ mod imp {
     /// registration table. A completion with `IORING_CQE_F_MORE` comes from a
     /// multishot poll that stays armed, and so does its registration; any other
     /// completion disarms it until `modify`, except that a persistent edge
-    /// registration ended with readiness or an external cancellation is pushed
-    /// onto `ended_multishots` to be re-armed (asupersync-46kfli).
+    /// registration ended with readiness, or any active registration cancelled
+    /// externally, is pushed onto `polls_to_rearm` (asupersync-46kfli).
     fn process_completion_batch_locked(
         state: &mut ReactorState,
         completions: impl IntoIterator<Item = (u64, i32, u32)>,
         emitted_events: &mut SmallVec<[Event; 64]>,
         deferred_poll_removes: &mut SmallVec<[u64; 16]>,
-        ended_multishots: &mut SmallVec<[Token; 4]>,
+        polls_to_rearm: &mut SmallVec<[Token; 4]>,
     ) {
         for (user_data, res, flags) in completions {
             let more = cqueue::more(flags);
@@ -2001,14 +2001,14 @@ mod imp {
                         emitted_events.push(Event::new(token, interest));
                     }
                     if multishot && !more {
-                        ended_multishots.push(token);
+                        polls_to_rearm.push(token);
                     }
                 }
                 // Reactor-initiated cancellations have already replaced or removed
-                // their registration. A final cancellation of the active multishot
-                // poll is external (for example, its submitting thread exited).
-                Some(errno) if is_poll_cancellation_errno(errno) && multishot && !more => {
-                    ended_multishots.push(token);
+                // their registration. A final cancellation of any active poll
+                // is external (for example, its submitting thread exited).
+                Some(errno) if is_poll_cancellation_errno(errno) && !more => {
+                    polls_to_rearm.push(token);
                 }
                 Some(errno) if is_poll_cancellation_errno(errno) && !multishot => {}
                 Some(errno) if is_terminal_fd_errno(errno) => {
@@ -2286,6 +2286,17 @@ mod imp {
             reactor.bench_seed_registration(readable_token, Interest::READABLE, 101);
             reactor.bench_seed_registration(cancelled_token, Interest::WRITABLE, 102);
             reactor.bench_seed_registration(terminal_token, Interest::READABLE, 103);
+            // External cancellation now re-arms the live registration. Give
+            // this row the real identity that register() would have captured;
+            // the other synthetic rows never reach automatic re-arm.
+            reactor
+                .state
+                .lock()
+                .registrations
+                .get_mut(&cancelled_token)
+                .expect("cancelled registration")
+                .fd_identity = fd_identity(reactor.wake_fd.as_raw_fd())
+                .expect("live cancellation descriptor identity");
 
             let mut events = Events::with_capacity(4);
             let count = reactor.bench_process_completion_batch(
@@ -2318,8 +2329,8 @@ mod imp {
             let state = reactor.state.lock();
             assert_eq!(
                 state.poll_ops.len(),
-                0,
-                "all completed poll ops should be removed"
+                1,
+                "only the replacement for the externally cancelled poll remains"
             );
             assert_eq!(
                 state.registrations.len(),
@@ -2334,18 +2345,26 @@ mod imp {
                 None,
                 "readable completion should clear the active poll slot",
             );
-            assert_eq!(
-                state
-                    .registrations
-                    .get(&cancelled_token)
-                    .and_then(|info| info.active_poll_user_data),
-                None,
-                "cancellation completion should clear the active poll slot",
-            );
+            let rearmed = state
+                .registrations
+                .get(&cancelled_token)
+                .and_then(|info| info.active_poll_user_data)
+                .expect("external cancellation re-arms the live registration");
+            assert_ne!(rearmed, 102, "the cancelled operation cannot be reused");
+            assert_eq!(state.poll_ops.get(&rearmed), Some(&cancelled_token));
             assert!(
                 !state.registrations.contains_key(&terminal_token),
                 "terminal fd completion should drop the registration",
             );
+            drop(state);
+            reactor
+                .deregister(readable_token)
+                .expect("remove readable registration");
+            reactor
+                .deregister(cancelled_token)
+                .expect("cancel replacement poll");
+            assert_eq!(reactor.registration_count(), 0);
+            assert_eq!(tracked_poll_op_count(&reactor), 0);
         }
 
         // ======================================================================
@@ -3008,7 +3027,7 @@ mod imp {
                 "canceled poll CQE must not surface as ERROR readiness for live token"
             );
 
-            // Re-arm registration after explicit cancellation so cleanup remains valid.
+            // A later modify remains valid after automatic cancellation recovery.
             reactor
                 .modify(key, Interest::READABLE)
                 .expect("re-arm after cancellation should succeed");
@@ -4003,23 +4022,22 @@ mod imp {
             reactor.deregister(key).expect("deregister should succeed");
         }
 
-        #[test]
-        fn test_cancelled_multishot_poll_is_rearmed_without_error_or_spin() {
-            let Some(reactor) = edge_reactor_or_skip() else {
-                return;
-            };
-
+        fn assert_cancelled_poll_is_rearmed_without_error_or_spin(
+            reactor: &IoUringReactor,
+            interest: Interest,
+        ) {
             let (left, mut right) = nonblocking_pair();
             let key = Token::new(8_008);
+            let multishot = is_multishot(interest);
             reactor
-                .register(&left, key, edge_interest())
-                .expect("an edge registration should be accepted");
-            let original = active_poll_user_data_for_token(&reactor, key).expect("multishot");
+                .register(&left, key, interest)
+                .expect("registration should be accepted");
+            let original = active_poll_user_data_for_token(reactor, key).expect("armed poll");
 
             // Cancel the real kernel request without retiring its registration.
             // Its final ECANCELED is equivalent to an external cancellation.
             reactor
-                .submit_poll_remove(original, true)
+                .submit_poll_remove(original, multishot)
                 .expect("the kernel should accept cancellation");
             let deadline = std::time::Instant::now() + EDGE_WAIT;
             let mut events = Events::with_capacity(8);
@@ -4035,50 +4053,101 @@ mod imp {
                     events.is_empty(),
                     "cancellation must not become socket readiness: {events:?}"
                 );
-                if let Some(active) = active_poll_user_data_for_token(&reactor, key)
+                if let Some(active) = active_poll_user_data_for_token(reactor, key)
                     && active != original
                 {
                     break active;
                 }
             };
-            assert_eq!(tracked_poll_op_count(&reactor), 1);
+            assert_eq!(tracked_poll_op_count(reactor), 1);
+            assert_eq!(reactor.registration_count(), 1);
+            assert_eq!(reactor.state.lock().registrations[&key].interest, interest);
 
-            let idle = readiness_for(&reactor, key, EDGE_QUIET, false);
+            let idle = readiness_for(reactor, key, EDGE_QUIET, false);
             assert!(
                 idle.is_empty(),
                 "a re-armed idle socket must stay quiet: {idle:?}"
             );
-            for byte in [b'x', b'y'] {
+            for (delivery, byte) in [b'x', b'y'].into_iter().enumerate() {
                 std::io::Write::write_all(&mut right, &[byte]).expect("write should succeed");
-                let ready = readiness_for(&reactor, key, EDGE_WAIT, true);
+                if delivery > 0 && !multishot {
+                    let quiet = readiness_for(reactor, key, EDGE_QUIET, false);
+                    assert!(
+                        quiet.is_empty(),
+                        "a successful one-shot stays disarmed despite new data: {quiet:?}"
+                    );
+                    assert_eq!(active_poll_user_data_for_token(reactor, key), None);
+                    assert_eq!(tracked_poll_op_count(reactor), 0);
+                    reactor
+                        .modify(key, interest)
+                        .expect("explicitly re-arm one-shot");
+                    let modified = active_poll_user_data_for_token(reactor, key)
+                        .expect("modify arms a fresh poll");
+                    assert_ne!(modified, rearmed);
+                    assert_ne!(modified, original);
+                }
+                let ready = readiness_for(reactor, key, EDGE_WAIT, true);
                 assert!(
-                    readable_seen(&ready) && ready.iter().all(|interest| !interest.is_error()),
-                    "the re-armed poll must deliver the next edge: {ready:?}"
+                    readable_seen(&ready) && ready.iter().all(|ready| !ready.is_error()),
+                    "the re-armed poll must deliver readiness: {ready:?}"
                 );
-                assert_eq!(drain_readable(&left), 1);
-                let quiet = readiness_for(&reactor, key, EDGE_QUIET, false);
+                if !multishot {
+                    assert_eq!(ready.len(), 1, "one-shot delivers once: {ready:?}");
+                }
+                let mut received = [0_u8; 1];
+                std::io::Read::read_exact(&mut &left, &mut received)
+                    .expect("read the peer's byte after readiness");
+                assert_eq!(received, [byte]);
+                assert_eq!(drain_readable(&left), 0);
+                let quiet = readiness_for(reactor, key, EDGE_QUIET, false);
                 assert!(
                     quiet.is_empty(),
                     "a drained socket must not spin: {quiet:?}"
                 );
-                assert_eq!(
-                    active_poll_user_data_for_token(&reactor, key),
-                    Some(rearmed),
-                    "the same multishot poll must deliver both edges without modify"
-                );
+                if multishot {
+                    assert_eq!(
+                        active_poll_user_data_for_token(reactor, key),
+                        Some(rearmed),
+                        "the same multishot poll must deliver both edges without modify"
+                    );
+                    assert_eq!(tracked_poll_op_count(reactor), 1);
+                } else {
+                    assert_eq!(active_poll_user_data_for_token(reactor, key), None);
+                    assert_eq!(tracked_poll_op_count(reactor), 0);
+                    assert!(
+                        reactor.multishot_poll_probe.get().is_none(),
+                        "one-shot recovery must not require multishot support"
+                    );
+                }
             }
 
             reactor.deregister(key).expect("deregister should succeed");
-            let after = readiness_for(&reactor, key, EDGE_QUIET, false);
-            assert!(
-                after.is_empty(),
-                "deregistration must not re-arm: {after:?}"
-            );
-            assert_eq!(tracked_poll_op_count(&reactor), 0);
+            let after = readiness_for(reactor, key, EDGE_QUIET, false);
+            assert!(after.is_empty(), "deregistration must not re-arm: {after:?}");
+            assert_eq!(reactor.registration_count(), 0);
+            assert_eq!(tracked_poll_op_count(reactor), 0);
             eprintln!(
-                "io_uring_cancel_rearm token={key:?} original={original} rearmed={rearmed} \
-                 edges=2 terminal_poll_ops=0"
+                "io_uring_cancel_rearm token={key:?} interest={interest:?} \
+                 original={original} rearmed={rearmed} deliveries=2 terminal_poll_ops=0"
             );
+        }
+
+        #[test]
+        fn test_cancelled_multishot_poll_is_rearmed_without_error_or_spin() {
+            let Some(reactor) = edge_reactor_or_skip() else {
+                return;
+            };
+            assert_cancelled_poll_is_rearmed_without_error_or_spin(&reactor, edge_interest());
+        }
+
+        #[test]
+        fn test_cancelled_oneshot_polls_are_rearmed_without_error_or_spin() {
+            for interest in [Interest::READABLE, edge_interest() | Interest::ONESHOT] {
+                let Some(reactor) = new_or_skip() else {
+                    return;
+                };
+                assert_cancelled_poll_is_rearmed_without_error_or_spin(&reactor, interest);
+            }
         }
 
         #[test]
@@ -4116,6 +4185,35 @@ mod imp {
                 reactor.multishot_poll_probe.get().is_none(),
                 "no poll was submitted for the changed descriptor"
             );
+        }
+
+        #[test]
+        fn test_cancelled_oneshot_poll_on_a_changed_descriptor_is_not_rearmed() {
+            for interest in [Interest::READABLE, edge_interest() | Interest::ONESHOT] {
+                for errno in [libc::ECANCELED, libc::ENOENT] {
+                    let Some(reactor) = new_or_skip() else {
+                        return;
+                    };
+                    // As in the multishot identity guard above, the synthetic
+                    // identity cannot match the live wake descriptor. Recovery
+                    // must not arm a different file under the original token.
+                    let token = Token::new(8_009);
+                    reactor.bench_seed_registration(token, interest, 9_002);
+                    let mut events = Events::with_capacity(4);
+                    let count =
+                        reactor.bench_process_completion_batch(&[(9_002, -errno)], &mut events);
+                    assert_eq!(count, 1, "stale descriptor must wake with ERROR");
+                    let event = events.iter().next().expect("descriptor error event");
+                    assert_eq!(event.token, token);
+                    assert!(event.ready.is_error());
+                    assert_eq!(reactor.registration_count(), 0);
+                    assert_eq!(tracked_poll_op_count(&reactor), 0);
+                    assert!(
+                        reactor.multishot_poll_probe.get().is_none(),
+                        "no poll was submitted for the changed descriptor"
+                    );
+                }
+            }
         }
 
         fn seeded_state(token: Token, interest: Interest, user_data: u64) -> ReactorState {
@@ -4193,7 +4291,7 @@ mod imp {
             assert_eq!(events.len(), 1);
             assert!(
                 ended.is_empty(),
-                "a one-shot poll is never re-armed by the reactor"
+                "a successful one-shot poll stays disarmed until modify"
             );
             assert_eq!(state.registrations[&oneshot].active_poll_user_data, None);
         }
@@ -4233,16 +4331,62 @@ mod imp {
                 assert_eq!(ended, vec![token], "exactly one re-arm for errno={errno}");
                 assert_eq!(state.registrations[&token].active_poll_user_data, None);
                 assert!(state.poll_ops.is_empty());
+            }
+        }
 
-                // Ordinary and explicit edge one-shot registrations retain
-                // their silent cancellation and are never automatically re-armed.
+        #[test]
+        fn test_oneshot_bookkeeping_rearms_only_active_external_cancellations() {
+            for errno in [libc::ECANCELED, libc::ENOENT] {
                 for interest in [Interest::READABLE, edge_interest() | Interest::ONESHOT] {
-                    let oneshot = Token::new(8_104);
-                    let mut state = seeded_state(oneshot, interest, 701);
-                    let (events, ended) = apply_batch(&mut state, &[(701, -errno, 0)]);
-                    assert!(events.is_empty() && ended.is_empty());
-                    assert_eq!(state.registrations[&oneshot].active_poll_user_data, None);
+                    let token = Token::new(8_104);
+                    let mut state = seeded_state(token, interest, 701);
+                    state.poll_ops.insert(700, token); // Replaced operation.
+                    state.poll_ops.insert(699, Token::new(8_105)); // Retired registration.
+                    let (events, rearm) = apply_batch(
+                        &mut state,
+                        &[(700, -errno, 0), (699, -errno, 0), (998, -errno, 0)],
+                    );
+                    assert!(events.is_empty() && rearm.is_empty());
+                    assert_eq!(state.registrations[&token].active_poll_user_data, Some(701));
+                    assert_eq!(state.poll_ops.len(), 1);
+                    assert_eq!(state.poll_ops.get(&701), Some(&token));
+
+                    // F_MORE is not a terminal cancellation and cannot retire
+                    // or replace an operation whose final CQE is still pending.
+                    let (events, rearm) = apply_batch(&mut state, &[(701, -errno, CQE_F_MORE)]);
+                    assert!(events.is_empty() && rearm.is_empty());
+                    assert_eq!(state.registrations[&token].active_poll_user_data, Some(701));
+                    assert_eq!(state.poll_ops.get(&701), Some(&token));
+
+                    let (events, rearm) =
+                        apply_batch(&mut state, &[(701, -errno, 0), (701, -errno, 0)]);
+                    assert!(events.is_empty(), "cancellation is not readiness: {errno}");
+                    assert_eq!(rearm, vec![token], "one replacement for {interest:?}/{errno}");
+                    assert_eq!(state.registrations[&token].interest, interest);
+                    assert_eq!(state.registrations[&token].active_poll_user_data, None);
                     assert!(state.poll_ops.is_empty());
+
+                    // After a fresh arm, an old cancellation must not suppress
+                    // normal readiness or keep the one-shot operation armed.
+                    state.poll_ops.insert(702, token);
+                    state.registrations.get_mut(&token).unwrap().active_poll_user_data = Some(702);
+                    let (events, rearm) = apply_batch(
+                        &mut state,
+                        &[(701, -errno, 0), (702, i32::from(libc::POLLIN), 0)],
+                    );
+                    assert_eq!(events.len(), 1);
+                    assert_eq!(events[0].token, token);
+                    assert_eq!(events[0].ready, Interest::READABLE);
+                    assert!(rearm.is_empty(), "successful one-shot readiness is final");
+                    assert_eq!(state.registrations[&token].active_poll_user_data, None);
+                    assert!(state.poll_ops.is_empty());
+
+                    let mut retired = seeded_state(token, interest, 703);
+                    assert_eq!(remove_registration_poll_ops(&mut retired, token), vec![703]);
+                    assert!(retired.forget_registration(token).is_some());
+                    let (events, rearm) = apply_batch(&mut retired, &[(703, -errno, 0)]);
+                    assert!(events.is_empty() && rearm.is_empty());
+                    assert!(retired.registrations.is_empty() && retired.poll_ops.is_empty());
                 }
             }
         }
@@ -4485,7 +4629,7 @@ mod imp {
             reactor.ring.lock().fail_submissions = true;
             {
                 let mut state = reactor.state.lock();
-                reactor.rearm_multishot_locked(&mut state, token, &mut emitted, &mut removes);
+                reactor.rearm_poll_locked(&mut state, token, &mut emitted, &mut removes);
             }
             assert_eq!(emitted.len(), 1);
             assert_eq!(emitted[0].token, token);
@@ -4811,8 +4955,8 @@ mod imp {
         }
 
         /// Applies one batch of poll completions under the state lock, then
-        /// re-arms every persistent edge registration whose multishot poll the
-        /// kernel ended with readiness or external cancellation. The re-arm holds
+        /// re-arms persistent edge polls ended with readiness and any active
+        /// poll ended by external cancellation. The re-arm holds
         /// the same state lock, as `register` and `modify` do, so a concurrent
         /// `deregister` either runs first and leaves nothing to re-arm, or runs
         /// after and cancels the new poll.
@@ -4823,29 +4967,29 @@ mod imp {
             emitted_events: &mut SmallVec<[Event; 64]>,
             deferred_poll_removes: &mut SmallVec<[u64; 16]>,
         ) {
-            let mut ended_multishots = SmallVec::<[Token; 4]>::new();
+            let mut polls_to_rearm = SmallVec::<[Token; 4]>::new();
             process_completion_batch_locked(
                 state,
                 completions,
                 emitted_events,
                 deferred_poll_removes,
-                &mut ended_multishots,
+                &mut polls_to_rearm,
             );
-            for token in ended_multishots {
-                self.rearm_multishot_locked(state, token, emitted_events, deferred_poll_removes);
+            for token in polls_to_rearm {
+                self.rearm_poll_locked(state, token, emitted_events, deferred_poll_removes);
             }
         }
 
-        /// Arms a fresh multishot poll for a persistent edge registration whose
-        /// previous one the kernel ended, for example because it could not post
-        /// a completion with `IORING_CQE_F_MORE` (asupersync-ubwvb0).
+        /// Arms a fresh poll with the registration's original interest after
+        /// external cancellation, or a persistent edge poll that ended without
+        /// `IORING_CQE_F_MORE` (asupersync-46kfli, asupersync-ubwvb0).
         ///
         /// Like `modify`, it first compares the descriptor with the identity
         /// captured at registration: a closed or reused descriptor number drops
         /// the registration with an ERROR event instead of arming a poll on
         /// another file. A failed submission reports ERROR and leaves the
         /// registration disarmed until `modify` re-arms it.
-        fn rearm_multishot_locked(
+        fn rearm_poll_locked(
             &self,
             state: &mut ReactorState,
             token: Token,
