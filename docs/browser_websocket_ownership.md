@@ -1,10 +1,93 @@
 # Owned asynchronous browser WebSockets
 
-`RegionHandle.adoptWebSocket(socket, options)` transfers a connecting or open
-native WebSocket into an existing SDK region. It adds awaitable opening, sending
-and receiving, a bounded inbox, native stream pipelines, and a complete asynchronous
-cleanup barrier. It does not create a connection or grant network authority.
-The existing `openWebSocket` and low-level WebSocket ABI remain unchanged.
+`RegionHandle.connectWebSocket(options)` creates a native connection using an
+explicit grant retained by its runtime. `RegionHandle.adoptWebSocket(socket,
+options)` transfers an existing connecting or open native socket into a region.
+Both return the same handle with awaitable opening, sending and receiving,
+a bounded inbox, native stream pipelines, and a complete asynchronous cleanup
+barrier. The existing `openWebSocket` and low-level WebSocket ABI remain unchanged.
+
+## Creating an authorized connection
+
+New connections are denied by default. Grant the exact WebSocket origins and
+offered subprotocols when creating the runtime:
+
+```ts
+import { createBrowserRuntime, unwrapOutcome } from "@asupersync/browser";
+
+const runtime = unwrapOutcome(await createBrowserRuntime({
+  webSocketAuthority: {
+    allowedOrigins: ["wss://api.example.test"],
+    allowedProtocols: ["updates.v1"],
+    maxConcurrentConnections: 8,
+  },
+}));
+const viewController = new AbortController();
+try {
+  const scope = unwrapOutcome(runtime.enterScope("updates"));
+  const socket = unwrapOutcome(scope.connectWebSocket({
+    url: "wss://api.example.test/updates?channel=prices",
+    protocols: ["updates.v1"],
+    signal: viewController.signal,
+    maxQueuedMessages: 64,
+  }));
+  const ready = unwrapOutcome(await socket.opened);
+  console.log("Negotiated subprotocol:", ready.protocol);
+  unwrapOutcome(socket.send(JSON.stringify({ subscribe: "updates" })));
+  const message = unwrapOutcome(await socket.receive());
+  if (!message.done) await applyUpdate(message.value);
+} finally {
+  // Cancels connecting/open sockets and joins native cleanup before owner release.
+  // A refused cleanup receipt must be resolved and retried before reporting success.
+  unwrapOutcome(await runtime.closeAsync());
+}
+```
+
+The runtime snapshots and privately retains the grant. Descendant scopes inherit
+that same grant and share its connection capacity; changing the caller's arrays
+or objects after runtime creation cannot broaden it. `fetchAuthority` does not
+authorize WebSocket connections. Each request snapshots its URL, protocol offer,
+limits and borrowed signal before admitting a task or invoking the native
+constructor. Unsupported host methods, invalid options, denied authority and an
+already-aborted signal cannot create a connection.
+
+Origins are canonicalized exact `ws:` or `wss:` origins. Wildcards, credentials,
+paths beyond the origin's root, queries and fragments are refused in a grant.
+Connection URLs may include paths and queries but not credentials or fragments,
+including an empty `#`. Plain `ws:` additionally requires `allowInsecure: true`;
+secure origins do not implicitly grant their insecure counterparts. There can be
+at most 64 granted origins and 64 granted subprotocols. A connection may offer
+at most 16 distinct protocol tokens, each at most 128 characters, and every token
+must be granted. An empty offer needs no protocol grant. URLs are limited to
+8,192 characters. Only absolute `ws:`/`wss:` URLs are accepted.
+
+The grant also authorizes the native browser's credential behavior for the
+permitted endpoint: cookies and browser-managed authentication can accompany
+the handshake. This API cannot omit those credentials or install custom
+handshake headers. The native WebSocket handshake fails on redirects, so a grant
+does not authorize following a redirect to a different origin. These are the
+[native WebSocket opening-handshake semantics](https://websockets.spec.whatwg.org/#opening-handshake).
+
+The region admits its real ABI task before calling the captured host WebSocket
+constructor. Closing the region during construction still owns the resulting
+socket and waits for its native close. A constructor exception produces a
+sanitized failure and attempts task retirement; a refused publication remains
+owned and is retried by `closeAsync()`, even though no connection handle was
+returned. Browser/host exceptions never expose handshake details through this
+failure message.
+
+`maxConcurrentConnections` defaults to 64 and accepts integers from 1 through 64.
+A slot stays reserved while construction, connection, native closing or refused
+task publication remains outstanding. Successful retirement releases it. The
+limit covers connections created by `connectWebSocket` across this runtime's
+scopes; adopting caller-created sockets and legacy low-level operations retain
+their existing admission rules and are outside this new connection cap.
+
+## Adopting a caller-owned socket
+
+Adoption does not create a connection or grant network authority. The caller
+creates the socket using its existing authority and retains it if adoption is
+refused:
 
 ```ts
 // Create the connection using the application's existing network authority.
@@ -223,9 +306,13 @@ node --unhandled-rejections=strict --experimental-vm-modules --test scripts/test
 
 The ownership suite executes the actual TypeScript manager with native
 EventTarget/Streams, controlled host failures and explicit task-receipt doubles.
-It also exchanges exact text/binary messages with Node's native WebSocket and
-an independent local HTTP-upgrade peer that withholds its close response. The
-SDK region suite uses the checked-in generated JavaScript/WASM ABI. These lanes
-do not rebuild Rust, run a browser engine, or prove Rust executor dispatch.
+Its connection cases also execute the public SDK against the checked-in
+JavaScript/WASM ABI ledger, including default-deny grants, real task admission,
+shared connection capacity, constructor reentry during scope closure, and
+refused cancellation/publication. It exchanges negotiated-protocol text/binary
+messages with Node's native WebSocket and an independent local HTTP-upgrade peer
+that withholds its close response. The SDK region suite also uses the checked-in
+generated JavaScript/WASM ABI. These lanes do not rebuild Rust, run a browser
+engine, or prove Rust executor dispatch.
 This implements the capsule/close-finalization behavior in the browser plan's
 sections 9.1 and 9.3 without changing the stable ledger ABI.

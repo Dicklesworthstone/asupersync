@@ -80,7 +80,9 @@ import {
   type BrowserFetchOptions,
   type FetchStreamHandle,
 } from "./fetch.js";
-import { createBrowserWebSocketManager, type BrowserWebSocketHandle, type BrowserWebSocketOptions } from "./websocket.js";
+import { createBrowserWebSocketManager, prepareBrowserWebSocketAuthority, type BrowserWebSocketAuthority,
+  type BrowserWebSocketGrant, type BrowserWebSocketConnectOptions,
+  type BrowserWebSocketHandle, type BrowserWebSocketOptions } from "./websocket.js";
 import { createBrowserStreamPipeManager, type BrowserStreamPipeHandle, type BrowserStreamPipeOptions } from "./stream-pipe.js";
 import { createBrowserBytePipeManager, type BrowserBytePipeHandle, type BrowserBytePipeOptions } from "./byte-pipe.js";
 export { BROWSER_FETCH_LIMITS } from "./fetch.js";
@@ -89,6 +91,7 @@ export { BROWSER_WEBSOCKET_LIMITS } from "./websocket.js";
 export type {
   BrowserWebSocketHandle, BrowserWebSocketOptions, BrowserWebSocketMessage,
   BrowserWebSocketRead, BrowserWebSocketReady, BrowserWebSocketCloseOptions,
+  BrowserWebSocketAuthority, BrowserWebSocketConnectOptions,
 } from "./websocket.js";
 export type { BrowserStreamPipeHandle, BrowserStreamPipeOptions } from "./stream-pipe.js";
 export { BROWSER_BYTE_PIPE_LIMITS } from "./byte-pipe.js";
@@ -174,6 +177,8 @@ export interface BrowserRuntimeOptions {
   consumerVersion?: AbiVersion | null;
   eagerInit?: boolean;
   fetchAuthority?: FetchAuthority;
+  /** Default-deny connection grant for RegionHandle.connectWebSocket. */
+  webSocketAuthority?: BrowserWebSocketAuthority;
   globalObject?: Record<string, unknown>;
   preferredLane?: BrowserExecutionLane | null;
   healthPolicy?: Partial<BrowserLaneHealthPolicy>;
@@ -1511,6 +1516,7 @@ interface BrowserStorageGlobalLike {
 
 const REGION_PARENTS = new Map<string, string>();
 const RUNTIME_FETCH_GRANTS = new Map<string, BrowserFetchGrant>();
+const RUNTIME_WEBSOCKET_GRANTS = new Map<string, BrowserWebSocketGrant>();
 const FETCH_OWNER_CLOSES = new Map<string, Promise<BrowserOutcome<void>>>();
 // Only live callback brackets retain this evidence. A missing/stale handle is
 // not itself proof that an SDK owner successfully completed its cleanup.
@@ -6304,6 +6310,17 @@ const SDK_WEBSOCKETS = createBrowserWebSocketManager({
   globalObject: defaultGlobalObject,
   isClosing: browserOwnerIsClosing,
   isTracked: browserMessageScopeIsTracked,
+  lookup(scopeKey) {
+    const visited = new Set<string>();
+    let current: string | undefined = scopeKey;
+    while (current !== undefined && !visited.has(current)) {
+      visited.add(current);
+      const grant = RUNTIME_WEBSOCKET_GRANTS.get(current);
+      if (grant) return grant;
+      current = REGION_PARENTS.get(current);
+    }
+    return null;
+  },
 });
 
 // Both adapters retain exclusive reservations through failed publication even
@@ -6900,6 +6917,7 @@ function cleanupRuntimeOwnedWebTransports(handle: CoreRuntimeHandle): void {
   const rootKey = browserWebTransportStateKey(handle);
   const ownerKeys = deleteOwnedRegionKeys(rootKey);
   RUNTIME_FETCH_GRANTS.delete(rootKey);
+  RUNTIME_WEBSOCKET_GRANTS.delete(rootKey);
   SDK_FETCHES.closeScopes(ownerKeys, "runtime_close");
   SDK_WEBSOCKETS.closeScopes(ownerKeys, "runtime_close");
   SDK_STREAM_PIPES.closeScopes(ownerKeys, "runtime_close");
@@ -8024,6 +8042,41 @@ export class RegionHandle {
         });
       }, readable, writable, options);
     } catch { return OutcomeFactory.err("compatibility_rejected", "permanent", "Byte piping requires a valid SDK region and native endpoints."); }
+  }
+
+  /**
+   * Create a bounded native WebSocket under this runtime's explicit connection
+   * grant. URL, offered protocols, limits and signal are checked before task
+   * admission; the native constructor runs only after this region owns the task.
+   * The grant covers browser-managed credentials for the endpoint. Native
+   * WebSocket does not offer credential omission or custom handshake headers.
+   *
+   * The runtime's connection capacity stays reserved through native close and
+   * accepted task retirement. closeAsync joins connecting and open sockets,
+   * including a constructor reentering owner closure. Constructor failures
+   * retain refused task publication for a later owner-close retry.
+   */
+  connectWebSocket(
+    options: BrowserWebSocketConnectOptions,
+    consumerVersion: AbiVersion | null = this.consumerVersion,
+  ): BrowserOutcome<BrowserWebSocketHandle> {
+    const lane = this.runtime?.laneAvailabilityOutcome("connect an authorized browser-native WebSocket");
+    if (lane) return lane;
+    try {
+      const scope = snapshotRegionHandle(this.core);
+      const version = snapshotOwnerCloseVersion(consumerVersion);
+      return SDK_WEBSOCKETS.connect(browserWebTransportStateKey(scope), () => {
+        const spawned = taskSpawn({ scope, label: "browser-websocket-connect", cancel_kind: "websocket_cancel" }, version);
+        if (spawned.outcome !== "ok") return spawned;
+        const task = snapshotTaskHandle(spawned.value);
+        return OutcomeFactory.ok({
+          key: browserWebTransportStateKey(task),
+          cancel: (kind: string, message: string) => taskCancel({ task, kind, message }, version),
+          join: (outcome: BrowserOutcome<void>) => taskJoin(task,
+            outcome.outcome === "ok" ? OutcomeFactory.ok(undefined) : outcome, version) as BrowserOutcome<void>,
+        });
+      }, options);
+    } catch { return OutcomeFactory.err("compatibility_rejected", "permanent", "WebSocket connection requires a valid SDK region."); }
   }
 
   /**
@@ -11866,9 +11919,11 @@ export async function createBrowserRuntimeSelection(
   }
 
   let fetchAuthority = prepareBrowserFetchAuthority();
+  let webSocketAuthority = prepareBrowserWebSocketAuthority();
   let created: BrowserOutcome<CoreRuntimeHandle>;
   try {
     fetchAuthority = prepareBrowserFetchAuthority(options.fetchAuthority);
+    webSocketAuthority = prepareBrowserWebSocketAuthority(options.webSocketAuthority);
     created = runtimeCreate({ fetchAuthority }, consumerVersion);
   } catch (error) {
     created = OutcomeFactory.err("compatibility_rejected", "permanent", errorMessage(error));
@@ -11878,6 +11933,7 @@ export async function createBrowserRuntimeSelection(
     (handle) => {
       const rootKey = browserWebTransportStateKey(handle);
       RUNTIME_FETCH_GRANTS.set(rootKey, Object.freeze({ rootKey, authority: fetchAuthority }));
+      RUNTIME_WEBSOCKET_GRANTS.set(rootKey, Object.freeze({ rootKey, authority: webSocketAuthority }));
       const stableLaneHealth = clearBrowserLaneHealth(
         executionLadder.health.laneId,
         options.healthScopeKey,

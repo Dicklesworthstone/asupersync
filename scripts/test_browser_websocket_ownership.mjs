@@ -1,5 +1,8 @@
 /** Actual owned-WebSocket TypeScript, native EventTarget/Streams, and a real
- * Node WebSocket peer. Task receipts in focused cases are explicit doubles.
+ * Node WebSocket peer. Focused manager cases use explicit task doubles; SDK
+ * connection cases use the checked-in WASM ownership ledger, with individual
+ * admission/publication refusals injected at the core facade. This is not
+ * browser-engine execution or a Rust rebuild.
  * node --experimental-vm-modules --test scripts/test_browser_websocket_ownership.mjs
  */
 import assert from "node:assert/strict";
@@ -9,7 +12,8 @@ import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { stripTypeScriptTypes } from "node:module";
 import { test } from "node:test";
-import { createContext, SourceTextModule } from "node:vm";
+import { fileURLToPath } from "node:url";
+import { createContext, SourceTextModule, runInContext } from "node:vm";
 
 const source = readFileSync(process.env.ASUPERSYNC_BROWSER_WEBSOCKET_SOURCE
   ?? new URL("../packages/browser/src/websocket.ts", import.meta.url), "utf8");
@@ -672,16 +676,18 @@ test("native stream cancellation exposes retained task failure through a sanitiz
 
 // Minimal independent server peer: receives client frames and deliberately
 // withholds its close response to witness the real transport cleanup barrier.
-async function peer(t) {
+async function peer(t, options = {}) {
   const connected = deferred(), closing = deferred(), disconnected = deferred();
-  const server = createServer(); let socket, input = Buffer.alloc(0); const received = [];
+  const server = createServer(); let socket, input = Buffer.alloc(0); const received = [], requests = [];
   function frame(opcode, payload = Buffer.alloc(0)) {
     assert.ok(payload.length < 126); return Buffer.concat([Buffer.from([0x80 | opcode, payload.length]), payload]);
   }
   server.on("upgrade", (request, client, head) => {
     socket = client;
+    requests.push({ url: request.url, protocols: request.headers["sec-websocket-protocol"] });
     const accept = createHash("sha1").update(`${request.headers["sec-websocket-key"]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
-    client.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+    const selectedProtocol = options.protocol ? `Sec-WebSocket-Protocol: ${options.protocol}\r\n` : "";
+    client.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n${selectedProtocol}\r\n`);
     client.on("close", () => disconnected.resolve()); client.on("error", () => {});
     const consume = chunk => {
       input = Buffer.concat([input, chunk]);
@@ -700,7 +706,7 @@ async function peer(t) {
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   t.after(async () => { socket?.destroy(); await new Promise(resolve => server.close(resolve)); });
   return { url: `ws://127.0.0.1:${server.address().port}`, connected: connected.promise, closing: closing.promise,
-    disconnected: disconnected.promise, received,
+    disconnected: disconnected.promise, received, requests,
     send: value => socket.write(frame(typeof value === "string" ? 1 : 2, Buffer.from(value))),
     finish: async () => { const payload = await closing.promise; socket.end(frame(8, payload)); },
   };
@@ -794,4 +800,451 @@ test("owned native pipe sends exact messages to a real WebSocket peer and joins 
   assert.equal((await handle.closed).outcome, "ok");
   assert.deepEqual(remote.received.filter(message => message.opcode !== 8), expected);
   assert.equal(calls.length, 1); assert.equal(pipeCalls.length, 1); assert.equal(live.size, 0);
+});
+
+const sdkFiles = [
+  ["sdk", "packages/browser/src/index.ts", true],
+  ["core-live", "packages/browser-core/index.js", false],
+  ["./fetch.js", "packages/browser/src/fetch.ts", true],
+  ["./websocket.js", "packages/browser/src/websocket.ts", true],
+  ["./stream-pipe.js", "packages/browser/src/stream-pipe.ts", true],
+  ["./byte-pipe.js", "packages/browser/src/byte-pipe.ts", true],
+  ["./asupersync.js", "packages/browser-core/asupersync.js", false],
+  ["./webtransport-streams.js", "packages/browser-core/webtransport-streams.js", false],
+];
+const sdkSources = new Map();
+const sdkHashes = {};
+for (const [name, path, typescript] of sdkFiles) {
+  const bytes = name === "./websocket.js" ? source : readFileSync(
+    name === "sdk" && process.env.ASUPERSYNC_BROWSER_SDK_SOURCE
+      ? process.env.ASUPERSYNC_BROWSER_SDK_SOURCE : new URL(`../${path}`, import.meta.url), "utf8");
+  sdkHashes[path] = createHash("sha256").update(bytes).digest("hex");
+  sdkSources.set(name, typescript ? stripTypeScriptTypes(bytes, { mode: "transform" }) : bytes);
+}
+const sdkWasmPath = "packages/browser-core/asupersync_bg.wasm";
+const sdkWasm = readFileSync(new URL(`../${sdkWasmPath}`, import.meta.url));
+sdkHashes[sdkWasmPath] = createHash("sha256").update(sdkWasm).digest("hex");
+console.log(JSON.stringify({
+  scenario: "sdk-connect-websocket-packaged-wasm", source_sha256: sdkHashes,
+  evidence: "actual SDK/core, checked-in WASM ownership ledger, native streams and localhost WebSocket peer",
+  no_claim: ["browser-engine execution", "Rust rebuild", "Rust executor dispatch"],
+}));
+
+async function bounded(promise) {
+  let timer;
+  try {
+    return await Promise.race([promise, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error("WebSocket ownership did not settle")), 2000);
+    })]);
+  } finally { clearTimeout(timer); }
+}
+
+async function sdkFixture(t, options = {}) {
+  const calls = { runtimeCreate: [], spawn: [], cancel: [], join: [], scopeClose: [], construct: [], order: [] };
+  const controls = { spawn: undefined, cancel: undefined, join: undefined, afterSpawn: undefined,
+    refuseConstruct: false };
+  const sockets = [], runtimes = [];
+  let snapshot;
+  class ConnectingSocket extends Socket {
+    constructor(url, protocols = []) {
+      super({ ...options.socketFaults });
+      calls.order.push("construct");
+      calls.construct.push({ url, protocols: [...protocols], tasks: snapshot().tasks.total });
+      if (controls.refuseConstruct) throw new Error("private native constructor failure: secret-token");
+      options.onConstruct?.(this);
+      sockets.push(this);
+    }
+  }
+  // Supply own intrinsic accessors, as a realm's native WebSocket prototype does.
+  for (const name of ["readyState", "bufferedAmount", "protocol", "extensions", "binaryType", "send", "close"]) {
+    Object.defineProperty(ConnectingSocket.prototype, name, Object.getOwnPropertyDescriptor(Socket.prototype, name));
+  }
+  const context = createContext({
+    console, AbortController, AbortSignal, ArrayBuffer, DataView, Uint8Array, URL,
+    EventTarget: options.native ? EventTarget : FaultTarget,
+    MessageEvent, WebSocket: options.native ? WebSocket : ConnectingSocket,
+    TextEncoder, TextDecoder, ReadableStream, WritableStream, WritableStreamDefaultController,
+    WebAssembly, Response, Request, structuredClone, queueMicrotask,
+    setTimeout: options.timers?.setTimeout ?? setTimeout,
+    clearTimeout: options.timers?.clearTimeout ?? clearTimeout,
+    window: {}, document: {}, isSecureContext: true,
+    intercept(operation, args) {
+      calls[operation].push(args);
+      calls.order.push(operation);
+      return controls[operation];
+    },
+    afterSpawn(result) { controls.afterSpawn?.(result); },
+  });
+  const modules = new Map(sdkFiles.map(([name, path]) => [name,
+    new SourceTextModule(sdkSources.get(name), {
+      context, identifier: fileURLToPath(new URL(`../${path}`, import.meta.url)),
+    }),
+  ]));
+  modules.set("@asupersync/browser-core", new SourceTextModule(`
+    export * from "core-live";
+    export { default } from "core-live";
+    import { runtimeCreate as create, taskSpawn as spawn, taskCancel as cancel, taskJoin as join,
+      scopeClose as close } from "core-live";
+    export function runtimeCreate(options, version) {
+      globalThis.intercept("runtimeCreate", [options, version]);
+      return create(options, version);
+    }
+    export function taskSpawn(request, version) {
+      const refusal = globalThis.intercept("spawn", [request, version]);
+      const result = refusal === undefined ? spawn(request, version) : refusal;
+      globalThis.afterSpawn(result);
+      return result;
+    }
+    export function taskCancel(request, version) {
+      const refusal = globalThis.intercept("cancel", [request, version]);
+      return refusal === undefined ? cancel(request, version) : refusal;
+    }
+    export function taskJoin(handle, outcome, version) {
+      const refusal = globalThis.intercept("join", [handle, outcome, version]);
+      return refusal === undefined ? join(handle, outcome, version) : refusal;
+    }
+    export function scopeClose(handle, version) {
+      const refusal = globalThis.intercept("scopeClose", [handle, version]);
+      return refusal === undefined ? close(handle, version) : refusal;
+    }
+  `, { context, identifier: "websocket-task-refusal-boundary" }));
+  modules.set("@asupersync/browser-core/webtransport-streams", modules.get("./webtransport-streams.js"));
+  const entry = modules.get("sdk");
+  await entry.link(specifier => {
+    assert.ok(modules.has(specifier), `unexpected module import ${specifier}`);
+    return modules.get(specifier);
+  });
+  await entry.evaluate();
+  context.sdk = entry.namespace;
+  context.wasmBytes = sdkWasm;
+  await runInContext("sdk.init({ module_or_path: wasmBytes })", context);
+  const raw = modules.get("./asupersync.js").namespace;
+  snapshot = () => JSON.parse(raw.browser_operator_snapshot());
+  const sdk = entry.namespace;
+  const authority = options.authority ?? {
+    allowedOrigins: ["wss://events.example.test"], allowedProtocols: ["test.v1", "test.v2"],
+  };
+  async function createRuntime(runtimeOptions = { webSocketAuthority: authority }) {
+    const runtime = value(await sdk.createBrowserRuntime({ eagerInit: false, ...runtimeOptions }));
+    runtimes.push(runtime);
+    return runtime;
+  }
+  t.after(async () => {
+    for (const name of Object.keys(controls)) controls[name] = undefined;
+    for (const socket of sockets) {
+      socket.fault = { autoClose: true };
+      if (socket.readyState !== 3) socket.finish();
+    }
+    for (const runtime of runtimes) value(await bounded(runtime.closeAsync()));
+    assert.equal(snapshot().tasks.total, 0, "fixture must leave no WASM task owner");
+  });
+  const runtime = await createRuntime(options.defaultAuthority ? {} : undefined);
+  const scope = value(runtime.enterScope("websocket-connection-regression"));
+  function connect(request = {}, owner = scope) {
+    return value(owner.connectWebSocket({ url: "wss://events.example.test/live", ...request }));
+  }
+  return { sdk, runtime, scope, authority, calls, controls, sockets, snapshot, createRuntime, connect };
+}
+
+test("SDK connect denies the default grant before task admission or host construction", async t => {
+  const f = await sdkFixture(t, { defaultAuthority: true });
+  const result = f.scope.connectWebSocket({ url: "wss://events.example.test/live" });
+  assert.equal(result.outcome, "err"); assert.equal(result.failure.code, "capability_denied");
+  assert.equal(f.calls.spawn.length, 0); assert.equal(f.calls.construct.length, 0);
+  assert.equal(f.snapshot().tasks.total, 0);
+});
+
+test("SDK connect validates exact origins, secure transport and offered protocols before effects", async t => {
+  const f = await sdkFixture(t);
+  const denied = [
+    { url: "wss://events.example.test.evil.test/live" },
+    { url: "wss://other.example.test/live" },
+    { url: "wss://events.example.test:8443/live" },
+    { url: "ws://events.example.test/live" },
+    { protocols: ["other.v1"] }, { protocols: ["TEST.v1"] },
+  ];
+  const malformed = [
+    { url: "https://events.example.test/live" }, { url: "//events.example.test/live" },
+    { url: "wss://user:secret@events.example.test/live" }, { url: "wss://events.example.test/live#fragment" },
+    { protocols: ["test.v1", "test.v1"] }, { protocols: ["has space"] },
+    { protocols: "test.v1" }, { maxQueuedMessages: 0 },
+  ];
+  for (const request of [...denied, ...malformed]) {
+    const result = f.scope.connectWebSocket({ url: "wss://events.example.test/live", ...request });
+    assert.equal(result.outcome, "err", JSON.stringify(request));
+    if (denied.includes(request)) assert.equal(result.failure.code, "capability_denied");
+  }
+  assert.equal(f.calls.spawn.length, 0); assert.equal(f.calls.construct.length, 0);
+  assert.equal(f.snapshot().tasks.total, 0);
+  const handle = f.connect({ url: "wss://EVENTS.example.test:443/live?cursor=one", protocols: ["test.v1"] });
+  assert.equal(f.calls.construct[0].url, "wss://events.example.test/live?cursor=one");
+  assert.deepEqual(f.calls.construct[0].protocols, ["test.v1"]);
+  f.sockets[0].open(); value(await handle.opened);
+});
+
+test("SDK rejects malformed connection grants before allocating a runtime", async t => {
+  const f = await sdkFixture(t);
+  const invalid = [
+    { allowedOrigins: ["*"] }, { allowedOrigins: ["https://events.example.test"] },
+    { allowedOrigins: ["wss://events.example.test/path"] },
+    { allowedOrigins: ["wss://events.example.test?query"] },
+    { allowedOrigins: ["wss://user:secret@events.example.test"] },
+    { allowedOrigins: ["wss://events.example.test#fragment"] },
+    { allowedOrigins: ["ws://events.example.test"] },
+    { allowedProtocols: ["has space"] }, { maxConcurrentConnections: 0 },
+    { maxConcurrentConnections: 65 }, { allowInsecure: "true" },
+  ];
+  const before = f.calls.runtimeCreate.length;
+  for (const [index, authority] of invalid.entries()) {
+    // Each malformed input must reach validation, independently of the lane's
+    // existing repeated-failure demotion policy.
+    const result = await f.sdk.createBrowserRuntime({ eagerInit: false, webSocketAuthority: authority,
+      healthScopeKey: `websocket-invalid-grant-${index}` });
+    assert.equal(result.outcome, "err", JSON.stringify(authority));
+  }
+  assert.equal(f.calls.runtimeCreate.length, before, "invalid grants must not allocate a WASM runtime");
+  assert.equal(f.snapshot().tasks.total, 0); assert.equal(f.calls.construct.length, 0);
+});
+
+test("SDK snapshots grant and request arrays before owner admission can reenter", async t => {
+  const authority = { allowedOrigins: ["wss://events.example.test"], allowedProtocols: ["test.v1"] };
+  const f = await sdkFixture(t, { authority });
+  authority.allowedOrigins.push("wss://ungranted.example.test");
+  authority.allowedProtocols.push("ungranted.v1");
+  const request = { url: "wss://events.example.test/live", protocols: ["test.v1"] };
+  f.controls.afterSpawn = () => {
+    request.url = "wss://ungranted.example.test/private";
+    request.protocols[0] = "ungranted.v1";
+  };
+  const handle = value(f.scope.connectWebSocket(request));
+  assert.equal(f.calls.construct[0].url, "wss://events.example.test/live");
+  assert.deepEqual(f.calls.construct[0].protocols, ["test.v1"]);
+  assert.deepEqual(f.calls.order.filter(operation => operation !== "runtimeCreate").slice(0, 2), ["spawn", "construct"]);
+  assert.equal(f.calls.construct[0].tasks, 1, "native constructor sees its real WASM owner already admitted");
+  assert.equal(f.snapshot().tasks.total, 1);
+  f.controls.afterSpawn = undefined;
+  for (const ungranted of [
+    { url: "wss://ungranted.example.test/live", protocols: ["test.v1"] },
+    { url: "wss://events.example.test/live", protocols: ["ungranted.v1"] },
+  ]) {
+    const denied = f.scope.connectWebSocket(ungranted);
+    assert.equal(denied.outcome, "err"); assert.equal(denied.failure.code, "capability_denied");
+  }
+  assert.equal(f.calls.construct.length, 1);
+  f.sockets[0].open(); value(await handle.opened);
+});
+
+test("SDK task admission refusal never constructs a host socket", async t => {
+  const f = await sdkFixture(t);
+  f.controls.spawn = err("injected task admission refusal");
+  assert.equal(f.scope.connectWebSocket({ url: "wss://events.example.test/live" }).outcome, "err");
+  assert.equal(f.calls.spawn.length, 1); assert.equal(f.calls.construct.length, 0);
+  assert.equal(f.snapshot().tasks.total, 0);
+});
+
+test("SDK scope closure reentered during task admission prevents construction and releases capacity", async t => {
+  const f = await sdkFixture(t, { authority: {
+    allowedOrigins: ["wss://events.example.test"], maxConcurrentConnections: 1,
+  } });
+  const sibling = value(f.runtime.enterScope("admission-reentry-sibling"));
+  let closing;
+  f.controls.afterSpawn = () => {
+    f.controls.afterSpawn = undefined;
+    closing = f.scope.closeAsync();
+  };
+  const result = f.scope.connectWebSocket({ url: "wss://events.example.test/live" });
+  assert.notEqual(result.outcome, "ok");
+  assert.equal(f.calls.construct.length, 0);
+  value(await bounded(closing)); assert.equal(f.snapshot().tasks.total, 0);
+  f.connect({}, sibling); assert.equal(f.calls.construct.length, 1);
+});
+
+test("SDK scope closure reentered inside construction waits for the returned native socket", async t => {
+  let f, closing;
+  f = await sdkFixture(t, { onConstruct() { closing = f.scope.closeAsync(); } });
+  const result = f.scope.connectWebSocket({ url: "wss://events.example.test/live" });
+  await pending(closing);
+  const socket = f.sockets[0];
+  assert.equal(socket.closes.length, 1); assert.equal(f.calls.join.length, 0);
+  assert.equal(f.snapshot().tasks.total, 1);
+  socket.finish(); value(await bounded(closing));
+  if (result.outcome === "ok") assert.equal((await result.value.closed).outcome, "cancelled");
+  assert.equal(f.snapshot().tasks.total, 0); assert.equal(f.calls.join.length, 1); noListeners(socket);
+});
+
+test("SDK constructor failure during scope closure preserves cancellation and releases its owner", async t => {
+  let f, closing;
+  let interrupt = true;
+  f = await sdkFixture(t, {
+    authority: { allowedOrigins: ["wss://events.example.test"], maxConcurrentConnections: 1 },
+    onConstruct() {
+      if (!interrupt) return;
+      closing = f.scope.closeAsync();
+      throw new Error("private constructor failure after owner cancellation");
+    },
+  });
+  const sibling = value(f.runtime.enterScope("construction-cancellation-sibling"));
+  const result = f.scope.connectWebSocket({ url: "wss://events.example.test/live" });
+  assert.equal(result.outcome, "cancelled");
+  value(await bounded(closing));
+  assert.equal(f.sockets.length, 0); assert.equal(f.calls.cancel.length, 1);
+  assert.equal(f.calls.join.length, 1); assert.equal(f.snapshot().tasks.total, 0);
+  interrupt = false;
+  f.connect({}, sibling); assert.equal(f.calls.construct.length, 2);
+});
+
+test("SDK connection limits belong to a runtime across nested scopes and retire with the owner", async t => {
+  const f = await sdkFixture(t, { authority: {
+    allowedOrigins: ["wss://events.example.test"], maxConcurrentConnections: 1,
+  } });
+  const child = value(f.scope.enterScope("nested-owner"));
+  const sibling = value(f.runtime.enterScope("sibling-owner"));
+  const handle = f.connect({}, child);
+  assert.equal(f.calls.spawn.length, 1); assert.equal(f.snapshot().tasks.total, 1);
+  assert.equal(f.calls.spawn[0][0].scope.slot, child.toJSON().slot);
+  assert.equal(sibling.connectWebSocket({ url: "wss://events.example.test/live" }).outcome, "err");
+  assert.equal(f.calls.spawn.length, 1); assert.equal(f.calls.construct.length, 1);
+  const closing = child.closeAsync();
+  await pending(closing); assert.equal(f.calls.join.length, 0);
+  assert.equal(sibling.connectWebSocket({ url: "wss://events.example.test/live" }).outcome, "err");
+  f.sockets[0].finish(); value(await bounded(closing));
+  assert.equal((await handle.closed).outcome, "cancelled");
+  assert.equal(f.snapshot().tasks.total, 0); noListeners(f.sockets[0]);
+  f.connect({}, sibling);
+  assert.equal(f.calls.construct.length, 2); assert.equal(f.snapshot().tasks.total, 1);
+});
+
+for (const state of ["connecting", "open"]) {
+  test(`SDK scope cancellation during ${state} fences late events and joins only native closure`, async t => {
+    const f = await sdkFixture(t);
+    const handle = f.connect();
+    const socket = f.sockets[0];
+    if (state === "open") { socket.open(); value(await handle.opened); }
+    const receiving = handle.receive();
+    const closing = f.scope.closeAsync();
+    await pending(closing);
+    assert.equal(socket.closes.length, 1); assert.equal(f.calls.cancel.length, 1);
+    assert.equal(f.calls.join.length, 0); assert.equal(f.snapshot().tasks.total, 1);
+    socket.dispatchEvent(new Event("open")); socket.message("late ingress");
+    assert.notEqual(handle.send("late egress").outcome, "ok");
+    assert.equal(socket.sent.length, 0);
+    socket.finish(); value(await bounded(closing));
+    assert.equal((await receiving).outcome, "cancelled");
+    assert.equal((await handle.closed).outcome, "cancelled");
+    if (state === "connecting") assert.equal((await handle.opened).outcome, "cancelled");
+    assert.equal(f.calls.join.length, 1); assert.equal(f.snapshot().tasks.total, 0); noListeners(socket);
+  });
+}
+
+test("SDK cancellation interrupts send backpressure without a second owner or stale sends", async t => {
+  const timers = sendTimers();
+  const f = await sdkFixture(t, { timers: timers.host });
+  const handle = f.connect({ maxMessageBytes: 4, maxSendBufferedBytes: 4 });
+  const socket = f.sockets[0]; socket.open(); value(await handle.opened);
+  socket.buffered = 4;
+  const sending = handle.sendWhenReady(Uint8Array.of(1, 2, 3));
+  await pending(sending); assert.equal(timers.live.size, 1); assert.equal(f.calls.spawn.length, 1);
+  const staleTimer = timers.live.values().next().value;
+  const closing = f.scope.closeAsync(); await pending(closing);
+  assert.equal(timers.live.size, 0);
+  socket.buffered = 0; staleTimer(); socket.message("late"); await turn();
+  assert.equal(socket.sent.length, 0); assert.equal(f.calls.join.length, 0);
+  socket.finish(); value(await bounded(closing));
+  assert.notEqual((await sending).outcome, "ok");
+  assert.equal(f.snapshot().tasks.total, 0); assert.equal(f.calls.join.length, 1); noListeners(socket);
+});
+
+test("SDK inbound overflow terminates the same owned connection and preserves the bounded failure", async t => {
+  const f = await sdkFixture(t);
+  const handle = f.connect({ maxQueuedMessages: 1, maxQueuedBytes: 4, maxMessageBytes: 4 });
+  const socket = f.sockets[0]; socket.open(); value(await handle.opened);
+  socket.message("one"); socket.message("two");
+  await turn();
+  assert.equal(socket.closes.length, 1); assert.equal(f.calls.spawn.length, 1);
+  assert.equal(f.calls.join.length, 0); assert.equal(f.snapshot().tasks.total, 1);
+  socket.finish();
+  assert.equal((await handle.closed).outcome, "err");
+  assert.equal((await handle.receive()).outcome, "err");
+  assert.equal(f.snapshot().tasks.total, 0); assert.equal(f.calls.join.length, 1); noListeners(socket);
+});
+
+test("SDK constructor failure publishes its admitted task and restores connection capacity", async t => {
+  const f = await sdkFixture(t, { authority: {
+    allowedOrigins: ["wss://events.example.test"], maxConcurrentConnections: 1,
+  } });
+  f.controls.refuseConstruct = true;
+  const result = f.scope.connectWebSocket({ url: "wss://events.example.test/live" });
+  assert.equal(result.outcome, "err"); assert.doesNotMatch(JSON.stringify(result), /secret-token/);
+  assert.equal(f.calls.spawn.length, 1); assert.equal(f.calls.join.length, 1);
+  assert.equal(f.snapshot().tasks.total, 0);
+  f.controls.refuseConstruct = false;
+  f.connect(); assert.equal(f.calls.construct.length, 2); assert.equal(f.snapshot().tasks.total, 1);
+});
+
+test("SDK constructor publication refusal retains capacity until the scope retries retirement", async t => {
+  const f = await sdkFixture(t, { authority: {
+    allowedOrigins: ["wss://events.example.test"], maxConcurrentConnections: 1,
+  } });
+  const sibling = value(f.runtime.enterScope("constructor-retry-sibling"));
+  f.controls.refuseConstruct = true; f.controls.join = err("injected publication refusal");
+  const result = f.scope.connectWebSocket({ url: "wss://events.example.test/live" });
+  assert.equal(result.outcome, "err"); assert.equal(f.snapshot().tasks.total, 1);
+  f.controls.refuseConstruct = false;
+  assert.equal(sibling.connectWebSocket({ url: "wss://events.example.test/live" }).outcome, "err");
+  assert.equal(f.calls.construct.length, 1);
+  assert.equal((await bounded(f.scope.closeAsync())).outcome, "err");
+  assert.equal(f.snapshot().tasks.total, 1, "failed publication must retain the actual ledger task");
+  f.controls.join = undefined;
+  value(await bounded(f.scope.closeAsync())); assert.equal(f.snapshot().tasks.total, 0);
+  f.connect({}, sibling); assert.equal(f.calls.construct.length, 2);
+});
+
+for (const fault of ["close", "cancel", "join"]) {
+  test(`SDK ${fault} refusal retains the connection owner until a successful retry`, async t => {
+    const f = await sdkFixture(t, { authority: {
+      allowedOrigins: ["wss://events.example.test"], maxConcurrentConnections: 1,
+    } });
+    const sibling = value(f.runtime.enterScope("retirement-retry-sibling"));
+    const handle = f.connect(), socket = f.sockets[0]; socket.open(); value(await handle.opened);
+    if (fault === "close") socket.fault.refuseClose = true;
+    else f.controls[fault] = err(`injected ${fault} refusal`);
+    const closing = f.scope.closeAsync();
+    await turn();
+    if (fault !== "close") socket.finish();
+    assert.equal((await bounded(closing)).outcome, "err");
+    assert.equal(f.snapshot().tasks.total, 1);
+    assert.equal(sibling.connectWebSocket({ url: "wss://events.example.test/live" }).outcome, "err");
+    assert.equal(f.calls.construct.length, 1);
+    socket.fault.refuseClose = false; f.controls[fault] = undefined;
+    const retried = f.scope.closeAsync();
+    if (fault === "close") { await pending(retried); socket.finish(); }
+    value(await bounded(retried)); assert.equal(f.snapshot().tasks.total, 0); noListeners(socket);
+    f.connect({}, sibling); assert.equal(f.calls.construct.length, 2);
+  });
+}
+
+test("SDK connects a real granted WebSocket and scope close waits for the peer handshake", { timeout: 5000 }, async t => {
+  const remote = await peer(t, { protocol: "test.v1" });
+  const f = await sdkFixture(t, { native: true, authority: {
+    allowedOrigins: [remote.url], allowInsecure: true, allowedProtocols: ["test.v1"], maxConcurrentConnections: 1,
+  } });
+  const handle = f.connect({ url: `${remote.url}/events?cursor=3`, protocols: ["test.v1"],
+    maxMessageBytes: 4, maxSendBufferedBytes: 4 });
+  assert.equal(value(await handle.opened).protocol, "test.v1"); await remote.connected;
+  assert.deepEqual(remote.requests, [{ url: "/events?cursor=3", protocols: "test.v1" }]);
+  assert.equal(f.calls.spawn.length, 1); assert.equal(f.snapshot().tasks.total, 1);
+  const writer = value(handle.toWritableStream()).getWriter();
+  await writer.write("one"); await writer.write(Uint8Array.of(0, 255, 7));
+  remote.send("hé"); remote.send(Uint8Array.of(4, 5));
+  assert.equal(value(await handle.receive()).value, "hé");
+  assert.deepEqual(Array.from(value(await handle.receive()).value), [4, 5]);
+  writer.releaseLock();
+  const closing = f.scope.closeAsync(); await remote.closing;
+  await pending(closing); assert.equal(f.calls.join.length, 0); assert.equal(f.snapshot().tasks.total, 1);
+  await remote.finish(); value(await bounded(closing)); await remote.disconnected;
+  assert.equal((await handle.closed).outcome, "cancelled");
+  assert.deepEqual(remote.received.filter(message => message.opcode !== 8), [
+    { opcode: 1, payload: Buffer.from("one") }, { opcode: 2, payload: Buffer.from([0, 255, 7]) },
+  ]);
+  assert.equal(f.calls.join.length, 1); assert.equal(f.snapshot().tasks.total, 0);
 });

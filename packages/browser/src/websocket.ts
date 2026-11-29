@@ -1,4 +1,4 @@
-/** Region-owned native WebSocket messages, without a second network connection. */
+/** Region-owned native WebSocket connections and bounded message streams. */
 import type { Outcome } from "@asupersync/browser-core";
 
 export const BROWSER_WEBSOCKET_LIMITS = Object.freeze({
@@ -22,6 +22,26 @@ export interface BrowserWebSocketOptions {
   maxSendBufferedBytes?: number;
   /** Borrowed unmodified same-realm native signal; no close deadline is fabricated. */
   signal?: AbortSignal | null;
+}
+/** Explicit authority for new browser-native connections. Adoption has its own caller-owned authority. */
+export interface BrowserWebSocketAuthority {
+  /** Exact ws:/wss: origins; empty by default. Wildcards and URL paths are refused. */
+  allowedOrigins?: readonly string[];
+  /** Permitted offered subprotocol tokens. An empty offer needs no protocol grant. */
+  allowedProtocols?: readonly string[];
+  /** Explicitly permit ws: URLs. Defaults to false. Native credential behavior still applies. */
+  allowInsecure?: boolean;
+  /** Shared across this runtime's scopes, including closing/unretired connections. Default 64. */
+  maxConcurrentConnections?: number;
+}
+export interface BrowserWebSocketConnectOptions extends BrowserWebSocketOptions {
+  url: string;
+  protocols?: readonly string[];
+}
+/** Private runtime retention supplies this immutable grant to the connection manager. */
+export interface BrowserWebSocketGrant {
+  readonly rootKey: string;
+  readonly authority: Readonly<Required<BrowserWebSocketAuthority>>;
 }
 export interface BrowserWebSocketCloseOptions { code?: number; reason?: string; }
 export interface BrowserWebSocketHandle {
@@ -61,8 +81,9 @@ export interface BrowserWebSocketTask {
 
 type Failure = Exclude<Outcome<never>, { outcome: "ok" }>;
 const ok = <T>(value: T): Outcome<T> => Object.freeze({ outcome: "ok", value });
-const fail = (message: string, code: "compatibility_rejected" | "capability_denied" | "internal_failure" = "internal_failure"): Failure =>
-  Object.freeze({ outcome: "err", failure: Object.freeze({ code, recoverability: "permanent", message }) });
+const fail = (message: string, code: "compatibility_rejected" | "capability_denied" | "internal_failure" = "internal_failure",
+  recoverability: "permanent" | "transient" = "permanent"): Failure =>
+  Object.freeze({ outcome: "err", failure: Object.freeze({ code, recoverability, message }) });
 const severity = (value: Failure): number => value.outcome === "panicked" ? 3 : value.outcome === "cancelled" ? 2 : 1;
 function cancellation(kind: string, reason: string): Failure {
   return Object.freeze({ outcome: "cancelled", cancellation: Object.freeze({
@@ -134,6 +155,68 @@ function limit(value: number, maximum: number): number {
   if (!Number.isSafeInteger(value) || value < 1 || value > maximum) throw new TypeError("invalid WebSocket limit");
   return value;
 }
+const SOCKET_URL = typeof URL === "function" ? URL : undefined;
+function socketUrl(value: string): URL {
+  if (!SOCKET_URL || typeof value !== "string" || value.length === 0 || value.length > 8192) {
+    throw new TypeError("WebSocket URL must be a bounded absolute ws:/wss: URL");
+  }
+  const url = new SOCKET_URL(value);
+  if ((url.protocol !== "wss:" && url.protocol !== "ws:") || url.origin === "null" || url.username || url.password
+      || value.includes("#") || url.hostname.includes("*")) {
+    throw new TypeError("WebSocket URL requires ws:/wss: without credentials or a fragment");
+  }
+  return url;
+}
+function protocolToken(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= 128
+    && /^[-!#$%&'*+.^_\x60|~0-9A-Za-z]+$/.test(value);
+}
+/** Validate and snapshot once, before runtime admission. No host connection is created. */
+export function prepareBrowserWebSocketAuthority(authority: BrowserWebSocketAuthority = {}): Readonly<Required<BrowserWebSocketAuthority>> {
+  if (!authority || typeof authority !== "object" || Array.isArray(authority)) throw new TypeError("invalid webSocketAuthority");
+  const origins = authority.allowedOrigins ?? [], protocols = authority.allowedProtocols ?? [];
+  const allowInsecure = authority.allowInsecure ?? false;
+  const maxConcurrentConnections = limit(authority.maxConcurrentConnections ?? 64, 64);
+  if (!Array.isArray(origins) || !Array.isArray(protocols) || typeof allowInsecure !== "boolean") {
+    throw new TypeError("invalid WebSocket authority limits");
+  }
+  const originCount = origins.length, protocolCount = protocols.length;
+  if (!Number.isSafeInteger(originCount) || originCount < 0 || originCount > 64
+      || !Number.isSafeInteger(protocolCount) || protocolCount < 0 || protocolCount > 64) {
+    throw new TypeError("invalid WebSocket authority limits");
+  }
+  const allowedOrigins: string[] = [], allowedProtocols: string[] = [];
+  for (let index = 0; index < originCount; index += 1) {
+    const url = socketUrl(origins[index]);
+    if (url.pathname !== "/" || url.search || (url.protocol === "ws:" && !allowInsecure)) {
+      throw new TypeError("WebSocket authority requires exact permitted origins");
+    }
+    if (!allowedOrigins.includes(url.origin)) allowedOrigins.push(url.origin);
+  }
+  for (let index = 0; index < protocolCount; index += 1) {
+    const protocol = protocols[index];
+    if (!protocolToken(protocol)) throw new TypeError("invalid WebSocket authority protocol");
+    if (!allowedProtocols.includes(protocol)) allowedProtocols.push(protocol);
+  }
+  return Object.freeze({ allowedOrigins: Object.freeze(allowedOrigins), allowedProtocols: Object.freeze(allowedProtocols),
+    allowInsecure, maxConcurrentConnections });
+}
+function connectRequest(options: BrowserWebSocketConnectOptions, authority: BrowserWebSocketGrant["authority"]) {
+  const url = socketUrl(options.url), suppliedProtocols = options.protocols ?? [];
+  if (!Array.isArray(suppliedProtocols)) throw new TypeError("invalid WebSocket protocols");
+  const count = suppliedProtocols.length, protocols: string[] = [];
+  if (!Number.isSafeInteger(count) || count < 0 || count > 16) throw new TypeError("invalid WebSocket protocols");
+  for (let index = 0; index < count; index += 1) {
+    const protocol = suppliedProtocols[index];
+    if (!protocolToken(protocol) || protocols.includes(protocol)) throw new TypeError("invalid or duplicate WebSocket protocol");
+    protocols.push(protocol);
+  }
+  if (!authority.allowedOrigins.includes(url.origin) || (url.protocol === "ws:" && !authority.allowInsecure)
+      || protocols.some(protocol => !authority.allowedProtocols.includes(protocol))) {
+    return fail("WebSocket request exceeds the runtime connection authority", "capability_denied");
+  }
+  return ok(Object.freeze({ url: url.href, protocols: Object.freeze(protocols) }));
+}
 /** UTF-8 length with early overflow, without allocating an encoded copy. */
 function textBytes(value: string, maximum: number): number {
   let bytes = 0;
@@ -175,6 +258,7 @@ interface WritableSupport {
 }
 
 interface Host {
+  Constructor: typeof WebSocket;
   prototype: object;
   state: (this: WebSocket) => number;
   buffered: (this: WebSocket) => number;
@@ -192,7 +276,8 @@ interface Host {
   signal?: AbortSignal;
   aborted?: (this: AbortSignal) => boolean;
 }
-function prepare(host: Record<string, unknown> | undefined, socket: WebSocket, options: BrowserWebSocketOptions) {
+function prepare(host: Record<string, unknown> | undefined, socket: WebSocket | undefined, options: BrowserWebSocketOptions,
+  constructing = false) {
   const WebSocketClass = host?.WebSocket as typeof WebSocket | undefined;
   const EventTargetClass = host?.EventTarget as typeof EventTarget | undefined;
   const MessageEventClass = host?.MessageEvent as typeof MessageEvent | undefined;
@@ -201,6 +286,7 @@ function prepare(host: Record<string, unknown> | undefined, socket: WebSocket, o
   }
   const prototype = WebSocketClass.prototype;
   const native: Host = {
+    Constructor: WebSocketClass,
     prototype,
     state: Object.getOwnPropertyDescriptor(prototype, "readyState")?.get!,
     buffered: Object.getOwnPropertyDescriptor(prototype, "bufferedAmount")?.get!,
@@ -229,12 +315,13 @@ function prepare(host: Record<string, unknown> | undefined, socket: WebSocket, o
         clear: token => { Reflect.apply(clear, host, [token]); } };
     },
   };
-  if (Object.getPrototypeOf(socket) !== prototype || [native.state, native.buffered, native.protocol, native.extensions,
+  if ((!constructing && Object.getPrototypeOf(socket) !== prototype) || [native.state, native.buffered, native.protocol, native.extensions,
     native.binary, native.send, native.close, native.add, native.remove, native.data].some(fn => typeof fn !== "function")) {
     throw new TypeError("expected a same-realm native WebSocket");
   }
-  const state = Reflect.apply(native.state, socket, []);
-  if (state !== 0 && state !== 1) throw new TypeError("WebSocket must be connecting or open");
+  if (!constructing && ![0, 1].includes(Reflect.apply(native.state, socket, []))) {
+    throw new TypeError("WebSocket must be connecting or open");
+  }
   const maxQueuedMessages = limit(options.maxQueuedMessages ?? BROWSER_WEBSOCKET_LIMITS.maxQueuedMessages, 4096);
   const maxQueuedBytes = limit(options.maxQueuedBytes ?? BROWSER_WEBSOCKET_LIMITS.maxQueuedBytes, 67_108_864);
   const maxMessageBytes = limit(options.maxMessageBytes ?? BROWSER_WEBSOCKET_LIMITS.maxMessageBytes, 16_777_216);
@@ -252,19 +339,69 @@ function prepare(host: Record<string, unknown> | undefined, socket: WebSocket, o
     native.aborted = aborted;
     Reflect.apply(aborted, native.signal, []);
   }
-  if (![0, 1].includes(Reflect.apply(native.state, socket, []))) throw new TypeError("WebSocket closed during preflight");
+  if (!constructing && ![0, 1].includes(Reflect.apply(native.state, socket, []))) throw new TypeError("WebSocket closed during preflight");
   return { native, maxQueuedMessages, maxQueuedBytes, maxMessageBytes, maxSendBufferedBytes };
 }
 
-/** Shared by SDK scopes. Does not construct sockets or acquire network authority. */
+/** Shared by SDK scopes. New connections require a separately retained runtime grant. */
 export function createBrowserWebSocketManager(dependencies: {
   globalObject(): Record<string, unknown> | undefined;
   isTracked(scopeKey: string): boolean;
   isClosing(scopeKey: string): boolean;
+  lookup?(scopeKey: string): BrowserWebSocketGrant | null;
 }) {
   const active = new Map<string, Operation>();
   const adopted = new WeakSet<object>();
+  const connectionCounts = new Map<string, number>();
+  type RefusedConnection = { scopeKey: string; task: BrowserWebSocketTask; terminal: Failure;
+    release(): void; ownerReleased: boolean; cancelAccepted: boolean; retiring: boolean };
+  type PendingConnection = { scopeKey: string; task: BrowserWebSocketTask; ready: ReturnType<typeof deferred<void>>;
+    ownerReleased: boolean; cancelAccepted: boolean; cancellation?: { kind: string; reason: string };
+    operation?: Operation; refused?: RefusedConnection };
+  const refusedConnections = new Map<string, RefusedConnection>();
+  const pendingConnections = new Map<string, PendingConnection>();
   type Prepared = ReturnType<typeof prepare>;
+
+  function retireRefused(connection: RefusedConnection): Outcome<void> {
+    if (!refusedConnections.has(connection.task.key)) return ok(undefined);
+    if (connection.retiring) return fail("WebSocket task retirement is already in progress", "internal_failure", "transient");
+    connection.retiring = true;
+    try {
+      if (!connection.ownerReleased) {
+        if (connection.terminal.outcome === "cancelled" && !connection.cancelAccepted) {
+          const admitted = checked(connection.task.cancel(connection.terminal.cancellation.kind,
+            connection.terminal.cancellation.message ?? "WebSocket connection cancelled"));
+          if (admitted.outcome !== "ok") return admitted;
+          connection.cancelAccepted = true;
+        }
+        const published = checked(connection.task.join(connection.terminal));
+        if (!sameOutcome(connection.terminal, published)) return published.outcome === "ok"
+          ? fail("WebSocket task publication returned inconsistent success") : published;
+      }
+      refusedConnections.delete(connection.task.key);
+      connection.release();
+      return ok(undefined);
+    } catch { return fail("WebSocket connection task retirement failed"); }
+    finally { connection.retiring = false; }
+  }
+  function refuseConnection(scopeKey: string, task: BrowserWebSocketTask, terminal: Failure,
+    release: () => void, ownerReleased = false, cancelAccepted = false): RefusedConnection {
+    const pending = pendingConnections.get(task.key);
+    if (pending?.cancellation && severity(terminal) < 2) {
+      terminal = cancellation(pending.cancellation.kind, pending.cancellation.reason);
+    }
+    ownerReleased ||= pending?.ownerReleased ?? false;
+    cancelAccepted ||= pending?.cancelAccepted ?? false;
+    const connection = { scopeKey, task, terminal, release, ownerReleased, cancelAccepted, retiring: false };
+    refusedConnections.set(task.key, connection);
+    return connection;
+  }
+  async function retirePending(connection: PendingConnection, kind: string): Promise<Outcome<void>> {
+    connection.cancellation ??= { kind, reason: "WebSocket owner is closing" };
+    await connection.ready.promise;
+    if (connection.operation) return connection.operation.retire("WebSocket owner is closing", kind);
+    return connection.refused ? retireRefused(connection.refused) : fail("WebSocket connection admission did not settle");
+  }
 
   class Operation {
     readonly opened = deferred<Outcome<BrowserWebSocketReady>>();
@@ -307,7 +444,7 @@ export function createBrowserWebSocketManager(dependencies: {
     signalListener: EventListener | null = null;
     attempt: Promise<Outcome<void>> | null = null;
     constructor(readonly scopeKey: string, readonly task: BrowserWebSocketTask,
-      readonly socket: WebSocket, readonly prepared: Prepared) {}
+      readonly socket: WebSocket, readonly prepared: Prepared, readonly releaseConnection?: () => void) {}
 
     handle(): BrowserWebSocketHandle {
       return Object.freeze({
@@ -787,6 +924,7 @@ export function createBrowserWebSocketManager(dependencies: {
             this.publicationFailure ??= issue; this.clearQueue(); this.closed.resolve(issue); this.notify(); this.finishStream();
           } else {
             this.released = true; active.delete(this.task.key); adopted.delete(this.socket);
+            this.releaseConnection?.();
             this.closed.resolve(terminal); this.notify(); this.finishStream();
           }
           receipt.resolve(issue ?? ok(undefined));
@@ -801,6 +939,104 @@ export function createBrowserWebSocketManager(dependencies: {
   }
 
   return {
+    connect(scopeKey: string, spawn: () => Outcome<BrowserWebSocketTask>,
+      options: BrowserWebSocketConnectOptions): Outcome<BrowserWebSocketHandle> {
+      let prepared: Prepared, grant: BrowserWebSocketGrant;
+      let request: { readonly url: string; readonly protocols: readonly string[] };
+      try {
+        if (!dependencies.isTracked(scopeKey) || dependencies.isClosing(scopeKey)) {
+          return fail("WebSocket owner is unavailable", "capability_denied");
+        }
+        const found = dependencies.lookup?.(scopeKey);
+        if (!found) return fail("WebSocket connection authority is unavailable", "capability_denied");
+        grant = found;
+        const checkedRequest = connectRequest(options, grant.authority);
+        if (checkedRequest.outcome !== "ok") return checkedRequest;
+        request = checkedRequest.value;
+        prepared = prepare(dependencies.globalObject(), undefined, options, true);
+        if (prepared.native.signal && Reflect.apply(prepared.native.aborted!, prepared.native.signal, [])) {
+          return cancellation("websocket_signal", "WebSocket cancelled before connection admission");
+        }
+        if (!dependencies.isTracked(scopeKey) || dependencies.isClosing(scopeKey)) {
+          return fail("WebSocket owner is closing", "capability_denied");
+        }
+      } catch { return fail("WebSocket connection requires valid native support, URL, protocols and options", "compatibility_rejected"); }
+      const count = connectionCounts.get(grant.rootKey) ?? 0;
+      if (count >= grant.authority.maxConcurrentConnections) {
+        return fail("WebSocket runtime connection capacity is exhausted", "capability_denied", "transient");
+      }
+      // Reserve before ABI admission can reenter a sibling scope's connect.
+      connectionCounts.set(grant.rootKey, count + 1);
+      let reserved = true;
+      const release = () => {
+        if (!reserved) return;
+        reserved = false;
+        const remaining = (connectionCounts.get(grant.rootKey) ?? 1) - 1;
+        if (remaining > 0) connectionCounts.set(grant.rootKey, remaining);
+        else connectionCounts.delete(grant.rootKey);
+      };
+      let spawned: Outcome<BrowserWebSocketTask>;
+      try { spawned = spawn(); }
+      catch { release(); return fail("WebSocket task admission failed"); }
+      if (spawned.outcome !== "ok") { release(); return spawned; }
+      const pending: PendingConnection = { scopeKey, task: spawned.value, ready: deferred<void>(),
+        ownerReleased: false, cancelAccepted: false };
+      pendingConnections.set(spawned.value.key, pending);
+      try {
+        let terminal: Failure | undefined;
+        const ownerReleased = !dependencies.isTracked(scopeKey);
+        if (ownerReleased || dependencies.isClosing(scopeKey)) terminal = cancellation("scope_close", "WebSocket owner closed during admission");
+        else if (prepared.native.signal && Reflect.apply(prepared.native.aborted!, prepared.native.signal, [])) {
+          terminal = cancellation("websocket_signal", "WebSocket cancelled during admission");
+        }
+        if (terminal) {
+          pending.refused = refuseConnection(scopeKey, spawned.value, terminal, release, ownerReleased);
+          const receipt = retireRefused(pending.refused);
+          return receipt.outcome === "ok" ? pending.refused.terminal : receipt;
+        }
+        // Native construction is the first network effect, after the real
+        // owner task and its capacity/cleanup reservation already exist.
+        let socket: WebSocket;
+        try { socket = Reflect.construct(prepared.native.Constructor, [request.url, request.protocols]) as WebSocket; }
+        catch {
+          const failed = fail("WebSocket native construction failed");
+          pending.refused = refuseConnection(scopeKey, spawned.value, failed, release,
+            pending.ownerReleased || !dependencies.isTracked(scopeKey));
+          const receipt = retireRefused(pending.refused);
+          return receipt.outcome === "ok" ? pending.refused.terminal : receipt;
+        }
+        const operation = new Operation(scopeKey, spawned.value, socket, prepared, release);
+        pending.operation = operation;
+        adopted.add(socket);
+        active.set(spawned.value.key, operation);
+        operation.ownerReleased = pending.ownerReleased || !dependencies.isTracked(scopeKey);
+        if (pending.cancellation) {
+          operation.cancelAccepted = pending.cancelAccepted;
+          operation.stop(cancellation(pending.cancellation.kind, pending.cancellation.reason), pending.cancellation.kind);
+        }
+        if (Object.getPrototypeOf(socket) !== prepared.native.prototype) {
+          operation.stop(fail("WebSocket constructor returned a non-native socket"), "websocket_setup");
+        }
+        operation.activate();
+        return ok(operation.handle());
+      } catch {
+        const failed = fail("WebSocket connection setup failed");
+        if (pending.operation) {
+          // A constructed socket must retain its real close obligation even
+          // if a later provider/owner check fails during synchronous setup.
+          pending.operation.stop(failed, "websocket_setup");
+          pending.operation.activate();
+          return ok(pending.operation.handle());
+        }
+        pending.refused = refuseConnection(scopeKey, spawned.value, failed, release,
+          pending.ownerReleased || !dependencies.isTracked(scopeKey));
+        const receipt = retireRefused(pending.refused);
+        return receipt.outcome === "ok" ? pending.refused.terminal : receipt;
+      } finally {
+        pendingConnections.delete(spawned.value.key);
+        pending.ready.resolve();
+      }
+    },
     adopt(scopeKey: string, spawn: () => Outcome<BrowserWebSocketTask>, socket: WebSocket,
       options: BrowserWebSocketOptions = {}): Outcome<BrowserWebSocketHandle> {
       let prepared: Prepared;
@@ -822,17 +1058,40 @@ export function createBrowserWebSocketManager(dependencies: {
       return ok(operation.handle());
     },
     cancelTask(taskKey: string, kind: string, reason = "WebSocket task cancelled"): void {
+      const pending = pendingConnections.get(taskKey);
+      if (pending) { pending.cancellation = { kind, reason }; pending.cancelAccepted = true; }
+      const refused = refusedConnections.get(taskKey);
+      if (refused) {
+        refused.cancelAccepted = true;
+        if (severity(refused.terminal) < 2) refused.terminal = cancellation(kind, reason);
+        retireRefused(refused);
+      }
       const operation = active.get(taskKey);
       if (!operation) return;
       operation.cancelAccepted = true;
       operation.stop(cancellation(kind, reason), kind);
     },
     async drainScopes(scopeKeys: Set<string>, kind: string): Promise<Outcome<void>> {
-      const receipts = await Promise.all([...active.values()].filter(operation => scopeKeys.has(operation.scopeKey))
-        .map(operation => operation.retire("WebSocket owner is closing", kind)));
+      const receipts = await Promise.all([
+        ...[...pendingConnections.values()].filter(connection => scopeKeys.has(connection.scopeKey))
+          .map(connection => retirePending(connection, kind)),
+        ...[...refusedConnections.values()].filter(connection => scopeKeys.has(connection.scopeKey)
+          && !pendingConnections.has(connection.task.key)).map(connection => retireRefused(connection)),
+        ...[...active.values()].filter(operation => scopeKeys.has(operation.scopeKey)
+          && !pendingConnections.has(operation.task.key)).map(operation => operation.retire("WebSocket owner is closing", kind)),
+      ]);
       return receipts.find(receipt => receipt.outcome !== "ok") ?? ok(undefined);
     },
     closeScopes(scopeKeys: Set<string>, kind: string): void {
+      for (const connection of pendingConnections.values()) {
+        if (scopeKeys.has(connection.scopeKey)) {
+          connection.ownerReleased = true;
+          connection.cancellation = { kind, reason: "WebSocket owner was closed" };
+        }
+      }
+      for (const connection of refusedConnections.values()) {
+        if (scopeKeys.has(connection.scopeKey)) { connection.ownerReleased = true; retireRefused(connection); }
+      }
       for (const operation of active.values()) {
         if (!scopeKeys.has(operation.scopeKey)) continue;
         operation.ownerReleased = true;
