@@ -3,7 +3,8 @@
 use super::{
     DurableRemoteAdmission, DurableRemoteCompactionReport, DurableRemoteError,
     DurableRemoteJournal, DurableRemoteJournalStatus, DurableRemoteLimits,
-    DurableRemoteReconciliation, DurableRemoteRecoveryReport,
+    DurableRemotePendingCursor, DurableRemotePendingPage, DurableRemoteReconciliation,
+    DurableRemoteRecoveryReport,
 };
 use crate::cx::Cx;
 use crate::distributed::{ComputationRegistryFingerprint, ComputationSchemaRegistry, HasSchema};
@@ -145,6 +146,28 @@ impl DurableRemoteComputation {
         self.journal
             .try_lock()
             .and_then(|slot| slot.as_ref().map(DurableRemoteJournal::status))
+    }
+
+    /// Discover unresolved requests through a bounded, nonblocking recovery scan.
+    ///
+    /// Uses [`DurableRemoteJournal::pending_page`] and its snapshot cursor and
+    /// scan-limit rules. It reserves the same exclusive ownership as maintenance,
+    /// including every invocation slot in concurrent mode. Active handlers,
+    /// mutation waiters, queued/running disk jobs, and a contended slot return
+    /// `Busy`; this method never waits on them or occupies a blocking worker.
+    ///
+    /// No file I/O, clock callback, handler, expiry or reconciliation occurs.
+    /// Returned metadata is not proof that an external effect stopped. Retrieve
+    /// the original input from trusted application state, fence the effect and
+    /// establish its outcome before [`Self::reconcile`]. After reconciliation,
+    /// restart discovery without a cursor because the snapshot has changed.
+    pub fn pending_page(
+        self: &Arc<Self>,
+        cursor: Option<&DurableRemotePendingCursor>,
+        scan_limit: usize,
+    ) -> Result<DurableRemotePendingPage, DurableRemoteError> {
+        let mut owner = self.take_journal()?;
+        owner.journal_mut().pending_page(cursor, scan_limit)
     }
 
     /// Register this computation through the existing schema and peer-admission APIs.

@@ -34,7 +34,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{File, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::sync::Arc;
+use std::ops::Bound;
+use std::sync::{Arc, Weak};
 use zeroize::Zeroizing;
 
 const MAGIC: &[u8; 8] = b"ASUPRDJ\0";
@@ -51,6 +52,9 @@ const TERMINAL_BYTES: usize = 8 + 8 + 8;
 const RESERVE: u8 = 0;
 const COMPLETE: u8 = 1;
 const CLOCK_FLOOR: u8 = 2;
+
+/// Maximum index entries examined by one pending-recovery page, plus one lookahead.
+pub const DURABLE_REMOTE_PENDING_PAGE_LIMIT: usize = 256;
 
 /// Immutable storage and admission limits, authenticated in the journal header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,6 +118,9 @@ pub enum DurableRemoteError {
     /// A token belongs to another journal instance or no longer names a pending entry.
     #[error("invalid durable remote reservation")]
     InvalidReservation,
+    /// A pending-page cursor names another owner or a changed journal snapshot.
+    #[error("invalid or stale durable remote pending cursor")]
+    InvalidCursor,
     /// Computation, schema, application version or immutable limits do not match.
     #[error("invalid durable remote journal configuration")]
     Configuration,
@@ -214,6 +221,62 @@ impl fmt::Debug for DurableRemoteReconciliationPermit {
     }
 }
 
+/// Metadata for a durable reservation without a saved terminal outcome.
+///
+/// This is a recovery hint, not execution or reconciliation authority. The
+/// application must still fence the original external operation, retrieve its
+/// original input from application state, and establish its actual outcome.
+/// Neither input bytes nor terminal payloads are exposed by discovery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DurableRemotePendingEntry {
+    /// The authenticated peer that owns the request, not claimed origin metadata.
+    pub peer: NodeId,
+    /// Original idempotency identity; changing it would bypass the pending fence.
+    pub key: IdempotencyKey,
+    /// Original raw input length in bytes.
+    pub input_len: u64,
+    /// Existing domain-separated input digest, for matching application records.
+    pub input_digest: [u8; 32],
+    /// Reservation record sequence in this journal snapshot.
+    pub reservation_sequence: u64,
+}
+
+/// Opaque continuation for an unchanged, exclusively owned recovery snapshot.
+///
+/// Cursors are process-local and cannot be used after reopen, replacement,
+/// journal mutation, or a later clock observation. They retain no journal file,
+/// execution permit or reconciliation authority, and do not block recovery.
+#[derive(Clone)]
+pub struct DurableRemotePendingCursor {
+    instance: Weak<()>,
+    sequence: u64,
+    head: AuthenticationTag,
+    observed_time: u64,
+    retained_entries: usize,
+    after: (NodeId, u128),
+}
+
+impl fmt::Debug for DurableRemotePendingCursor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DurableRemotePendingCursor")
+            .finish_non_exhaustive()
+    }
+}
+
+/// One bounded scan of the authenticated journal's in-memory recovery index.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct DurableRemotePendingPage {
+    /// Pending entries in deterministic peer/key order, at most the scan limit.
+    pub entries: Vec<DurableRemotePendingEntry>,
+    /// Continue while this is present, even when `entries` is empty: terminal
+    /// records also consume the scan budget but are never returned.
+    pub next: Option<DurableRemotePendingCursor>,
+    /// Index entries examined, excluding at most one bounded lookahead.
+    pub scanned: usize,
+}
+
 /// Exclusive journal for a single registered computation, schema and application version.
 ///
 /// Pending entries reserve both their full encoded outcome allowance and their
@@ -309,6 +372,33 @@ impl DurableRemoteJournal {
     #[must_use]
     pub fn retained_entries(&self) -> usize {
         self.core.entries.len()
+    }
+
+    /// Discover pending work after restart without replaying uncertain effects.
+    ///
+    /// `scan_limit` must be in `1..=DURABLE_REMOTE_PENDING_PAGE_LIMIT`. Each page
+    /// examines at most that many index entries plus one lookahead and returns
+    /// only pending metadata. Follow `next` until it is `None`, including after
+    /// an empty page. The order is authenticated peer label, then numeric key.
+    /// All pages belong to one unchanged snapshot: any journal mutation, expiry,
+    /// later clock observation, reopen or replacement invalidates the cursor.
+    /// Start again with `None` after reconciling a result.
+    ///
+    /// A live execution or reconciliation permit refuses `Busy`. A read-only
+    /// incomplete tail permits inspection of its authenticated prefix; poisoned
+    /// owners refuse. This method performs no I/O, clock sampling, expiry,
+    /// reservation, handler execution or outcome publication. The caller already
+    /// owns local access to this journal; this is not a peer-visible wire API.
+    /// Metadata never proves that an external effect has stopped. Use the
+    /// original input with [`Self::prepare_reconciliation`] after independently
+    /// establishing the result. Async owners use
+    /// [`DurableRemoteComputation::pending_page`] with the same exclusion rules.
+    pub fn pending_page(
+        &self,
+        cursor: Option<&DurableRemotePendingCursor>,
+        scan_limit: usize,
+    ) -> Result<DurableRemotePendingPage, DurableRemoteError> {
+        self.core.pending_page(cursor, scan_limit)
     }
 
     /// Reserve before executing, or replay an exact retained outcome.
@@ -653,6 +743,71 @@ impl<'a> Cursor<'a> {
 }
 
 impl<F: JournalIo> Journal<F> {
+    fn pending_page(
+        &self,
+        cursor: Option<&DurableRemotePendingCursor>,
+        scan_limit: usize,
+    ) -> Result<DurableRemotePendingPage, DurableRemoteError> {
+        if self.status == DurableRemoteJournalStatus::Poisoned {
+            return Err(DurableRemoteError::NotWritable(self.status));
+        }
+        if scan_limit == 0 || scan_limit > DURABLE_REMOTE_PENDING_PAGE_LIMIT {
+            return Err(DurableRemoteError::Limit);
+        }
+        if Arc::strong_count(&self.instance) != 1 {
+            return Err(DurableRemoteError::Busy);
+        }
+        if let Some(cursor) = cursor
+            && (!Weak::ptr_eq(&cursor.instance, &Arc::downgrade(&self.instance))
+                || cursor.sequence != self.sequence
+                || cursor.head != self.last
+                || cursor.observed_time != self.last_time
+                || cursor.retained_entries != self.entries.len())
+        {
+            return Err(DurableRemoteError::InvalidCursor);
+        }
+        let start = cursor.map_or(Bound::Unbounded, |cursor| {
+            Bound::Excluded(cursor.after.clone())
+        });
+        let mut index = self.entries.range((start, Bound::Unbounded));
+        let mut entries = Vec::new();
+        entries
+            .try_reserve_exact(scan_limit.min(self.entries.len()))
+            .map_err(|_| DurableRemoteError::Allocation)?;
+        let mut scanned = 0;
+        let mut after = None;
+        for (identity, entry) in index.by_ref().take(scan_limit) {
+            scanned += 1;
+            after = Some(identity.clone());
+            if matches!(entry.state, EntryState::Pending) {
+                entries.push(DurableRemotePendingEntry {
+                    peer: identity.0.clone(),
+                    key: IdempotencyKey::from_raw(identity.1),
+                    input_len: entry.input_len,
+                    input_digest: entry.digest,
+                    reservation_sequence: entry.reservation_sequence,
+                });
+            }
+        }
+        let next = if index.next().is_some() {
+            after.map(|after| DurableRemotePendingCursor {
+                instance: Arc::downgrade(&self.instance),
+                sequence: self.sequence,
+                head: self.last,
+                observed_time: self.last_time,
+                retained_entries: self.entries.len(),
+                after,
+            })
+        } else {
+            None
+        };
+        Ok(DurableRemotePendingPage {
+            entries,
+            next,
+            scanned,
+        })
+    }
+
     fn empty(file: F, config: Config, offset: u64, last: AuthenticationTag) -> Self {
         Self {
             file,

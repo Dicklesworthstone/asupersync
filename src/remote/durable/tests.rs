@@ -1018,3 +1018,276 @@ fn refused_reconciliation_completion_preserves_reserved_capacity_and_pending_fen
         .unwrap();
     assert_eq!(journal.reserved_terminal_bytes, 0);
 }
+
+#[test]
+fn pending_discovery_bounds_scanned_entries_without_expiry_or_io() {
+    let mut log = journal(limits());
+    let alice = NodeId::new("alice");
+    let bob = NodeId::new("bob");
+    // Insert out of order. A terminal-only page must still continue to the
+    // pending work behind it, without scanning the whole index in one call.
+    drop(execute(log.admit(&bob, key(1), b"bob input", 1)));
+    let terminal = execute(log.admit(&alice, key(1), b"completed", 2));
+    log.complete(terminal, success(), 3).unwrap();
+    drop(execute(log.admit(&alice, key(20), b"uncertain effect", 4)));
+    drop(execute(log.admit(&alice, key(3), b"earlier key", 5)));
+    let before = log.file.bytes.get_ref().clone();
+    let counts = (
+        log.sequence,
+        log.last_time,
+        log.retained_bytes,
+        log.reserved_terminal_bytes,
+    );
+    let syncs = log.file.syncs;
+    // Discovery reads only the already authenticated index.
+    log.file.fail_read = true;
+    log.file.fail_sync = true;
+
+    let first = log.pending_page(None, 1).unwrap();
+    assert_eq!(first.scanned, 1);
+    assert!(first.entries.is_empty());
+    let cursor = first.next.unwrap();
+    assert_eq!(
+        Arc::strong_count(&log.instance),
+        1,
+        "cursor is not an execution token"
+    );
+    let second = log.pending_page(Some(&cursor), 2).unwrap();
+    assert_eq!(second.scanned, 2);
+    let keys: Vec<_> = second.entries.iter().map(|entry| entry.key.raw()).collect();
+    assert_eq!(keys, [3, 20]);
+    assert!(second.entries.iter().all(|entry| entry.peer == alice));
+    assert_eq!(second.entries[0].input_len, 11);
+    assert_eq!(second.entries[0].reservation_sequence, 5);
+    assert_eq!(second.entries[1].input_len, 16);
+    assert_eq!(second.entries[1].reservation_sequence, 4);
+    let last = log.pending_page(second.next.as_ref(), 1).unwrap();
+    assert_eq!(last.scanned, 1);
+    assert_eq!(last.entries[0].peer, bob);
+    assert_eq!(last.entries[0].key, key(1));
+    assert_eq!(last.entries[0].reservation_sequence, 1);
+    assert!(last.next.is_none());
+    assert_eq!(
+        log.pending_page(Some(&cursor), 2).unwrap().entries,
+        second.entries
+    );
+    assert_eq!(log.file.bytes.get_ref(), &before);
+    assert_eq!(log.file.syncs, syncs);
+    assert_eq!(
+        (
+            log.sequence,
+            log.last_time,
+            log.retained_bytes,
+            log.reserved_terminal_bytes,
+        ),
+        counts
+    );
+}
+
+#[test]
+fn pending_discovery_validates_bounds_and_excludes_live_permits() {
+    let mut log = journal(limits());
+    let peer = NodeId::new("peer");
+    for limit in [0, DURABLE_REMOTE_PENDING_PAGE_LIMIT + 1, usize::MAX] {
+        assert!(matches!(
+            log.pending_page(None, limit),
+            Err(DurableRemoteError::Limit)
+        ));
+    }
+    let empty = log
+        .pending_page(None, DURABLE_REMOTE_PENDING_PAGE_LIMIT)
+        .unwrap();
+    assert!(empty.entries.is_empty());
+    assert_eq!(empty.scanned, 0);
+    assert!(empty.next.is_none());
+
+    let execution = execute(log.admit(&peer, key(1), b"input", 1));
+    assert!(matches!(
+        log.pending_page(None, 1),
+        Err(DurableRemoteError::Busy)
+    ));
+    drop(execution);
+    drop(execute(log.admit(&peer, key(2), b"other", 2)));
+    let cursor = log.pending_page(None, 1).unwrap().next.unwrap();
+    // Keeping a cursor alive must not block the actual recovery operation.
+    let permit = reconciliation(log.prepare_reconciliation(&peer, key(1), b"input", 2));
+    assert!(matches!(
+        log.pending_page(None, 1),
+        Err(DurableRemoteError::Busy)
+    ));
+    drop(permit);
+    assert_eq!(
+        log.pending_page(Some(&cursor), 1).unwrap().entries[0].key,
+        key(2)
+    );
+    let permit = reconciliation(log.prepare_reconciliation(&peer, key(1), b"input", 2));
+    log.complete_reconciliation(permit, success(), 3).unwrap();
+    assert!(matches!(
+        log.pending_page(Some(&cursor), 1),
+        Err(DurableRemoteError::InvalidCursor)
+    ));
+    let pending = log.pending_page(None, 2).unwrap();
+    assert_eq!(pending.entries.len(), 1);
+    assert_eq!(pending.entries[0].key, key(2));
+}
+
+#[test]
+fn pending_cursor_rejects_clock_expiry_mutation_and_reopened_owners() {
+    let mut log = journal(limits());
+    let peer = NodeId::new("peer");
+    let completed = execute(log.admit(&peer, key(1), b"finished", 1));
+    log.complete(completed, success(), 2).unwrap();
+    drop(execute(log.admit(&peer, key(2), b"pending", 3)));
+    let cursor = log.pending_page(None, 1).unwrap().next.unwrap();
+    let restored = reopen(log.file.bytes.get_ref().clone(), limits()).unwrap();
+    assert!(matches!(
+        restored.pending_page(Some(&cursor), 1),
+        Err(DurableRemoteError::InvalidCursor)
+    ));
+
+    // A refused call can advance the in-process clock without an append.
+    let sequence = log.sequence;
+    assert!(matches!(
+        log.admit(&peer, key(2), b"pending", 4),
+        Err(DurableRemoteError::InDoubt)
+    ));
+    assert_eq!(log.sequence, sequence);
+    assert!(matches!(
+        log.pending_page(Some(&cursor), 1),
+        Err(DurableRemoteError::InvalidCursor)
+    ));
+    let cursor = log.pending_page(None, 1).unwrap().next.unwrap();
+    log.observe(102).unwrap();
+    assert_eq!(log.sequence, sequence, "expiry has no persisted record");
+    assert_eq!(log.entries.len(), 1);
+    assert!(matches!(
+        log.pending_page(Some(&cursor), 1),
+        Err(DurableRemoteError::InvalidCursor)
+    ));
+    assert_eq!(log.pending_page(None, 1).unwrap().entries[0].key, key(2));
+
+    drop(execute(log.admit(&peer, key(3), b"new pending", 102)));
+    let cursor = log.pending_page(None, 1).unwrap().next.unwrap();
+    drop(execute(log.admit(&peer, key(4), b"later pending", 102)));
+    assert!(matches!(
+        log.pending_page(Some(&cursor), 1),
+        Err(DurableRemoteError::InvalidCursor)
+    ));
+}
+
+#[test]
+fn pending_cursor_does_not_prevent_compaction_and_cannot_cross_replacement() {
+    let mut log = journal(limits());
+    let peer = NodeId::new("peer");
+    drop(execute(log.admit(&peer, key(1), b"first", 1)));
+    drop(execute(log.admit(&peer, key(2), b"second", 2)));
+    let cursor = log.pending_page(None, 1).unwrap().next.unwrap();
+    log.compact(FaultFile::default(), 2, || Ok(())).unwrap();
+    assert!(matches!(
+        log.pending_page(Some(&cursor), 1),
+        Err(DurableRemoteError::InvalidCursor)
+    ));
+    assert_eq!(log.pending_page(None, 2).unwrap().entries.len(), 2);
+}
+
+#[test]
+fn pending_discovery_requires_reopen_after_uncertain_write_and_reads_only_authenticated_tail() {
+    let mut log = journal(limits());
+    let peer = NodeId::new("peer");
+    let reservation = execute(log.admit(&peer, key(1), b"uncertain", 1));
+    log.file.budget = Some(1);
+    assert!(log.complete(reservation, success(), 2).is_err());
+    assert!(matches!(
+        log.pending_page(None, 1),
+        Err(DurableRemoteError::NotWritable(
+            DurableRemoteJournalStatus::Poisoned
+        ))
+    ));
+    let restored = reopen(log.file.bytes.get_ref().clone(), limits()).unwrap();
+    assert_eq!(restored.status, DurableRemoteJournalStatus::ReadOnlyTail);
+    let page = restored.pending_page(None, 1).unwrap();
+    assert_eq!(page.entries.len(), 1);
+    assert_eq!(page.entries[0].peer, peer);
+    assert_eq!(page.entries[0].key, key(1));
+    assert_eq!(page.entries[0].reservation_sequence, 1);
+    assert!(page.next.is_none());
+    assert_eq!(restored.status, DurableRemoteJournalStatus::ReadOnlyTail);
+}
+
+#[test]
+fn real_reopened_journal_discovers_then_reconciles_without_reexecuting() {
+    let (path, file) = linked_file();
+    let mut log = DurableRemoteJournal::create::<Vec<u8>, Vec<u8>>(
+        file,
+        COMPUTATION,
+        APPLICATION_VERSION,
+        AuthKey::from_seed(99),
+        limits(),
+    )
+    .unwrap();
+    let peer = NodeId::new("authenticated-recovery-peer");
+    let input = b"application-owned-original-input";
+    drop(execute(log.admit(&peer, key(81), input, 10)));
+    drop(execute(log.admit(&peer, key(82), b"other pending", 11)));
+    let old_cursor = log.pending_page(None, 1).unwrap().next.unwrap();
+    let original = std::fs::read(&path).unwrap();
+    drop(log);
+    let mut restored = DurableRemoteJournal::open::<Vec<u8>, Vec<u8>>(
+        open_file(&path),
+        COMPUTATION,
+        APPLICATION_VERSION,
+        AuthKey::from_seed(99),
+        limits(),
+    )
+    .unwrap();
+    assert!(matches!(
+        restored.pending_page(Some(&old_cursor), 1),
+        Err(DurableRemoteError::InvalidCursor)
+    ));
+    let page = restored.pending_page(None, 1).unwrap();
+    let pending = &page.entries[0];
+    assert_eq!(pending.peer, peer);
+    assert_eq!(pending.key, key(81));
+    assert_eq!(pending.input_len, input.len() as u64);
+    assert_eq!(pending.input_digest, input_digest(input).unwrap().1);
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        original,
+        "discovery wrote no record"
+    );
+    // The application retrieves the original input and independently verifies
+    // its effect. Discovery never grants permission to execute it again.
+    let permit = reconciliation(restored.prepare_reconciliation(
+        &pending.peer,
+        pending.key,
+        input,
+        12,
+    ));
+    restored
+        .complete_reconciliation(permit, success(), 13)
+        .unwrap();
+    assert!(matches!(
+        restored.pending_page(page.next.as_ref(), 1),
+        Err(DurableRemoteError::InvalidCursor)
+    ));
+    let pending = restored.pending_page(None, 2).unwrap();
+    assert_eq!(pending.entries.len(), 1);
+    assert_eq!(pending.entries[0].key, key(82));
+    drop(restored);
+    let mut restored = DurableRemoteJournal::open::<Vec<u8>, Vec<u8>>(
+        open_file(&path),
+        COMPUTATION,
+        APPLICATION_VERSION,
+        AuthKey::from_seed(99),
+        limits(),
+    )
+    .unwrap();
+    assert_eq!(
+        replay(restored.admit(&peer, key(81), input, 14)),
+        success().into()
+    );
+    assert!(matches!(
+        restored.admit(&peer, key(82), b"other pending", 14),
+        Err(DurableRemoteError::InDoubt)
+    ));
+}

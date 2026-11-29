@@ -1357,6 +1357,10 @@ fn concurrent_handlers_are_bounded_and_replay_independently_after_restart() {
             assert_eq!(owner.journal_status(), None);
             assert_eq!(records(&owner), 2, "both reservations precede the handlers");
             assert!(matches!(
+                owner.pending_page(None, 1),
+                Err(DurableRemoteError::Busy)
+            ));
+            assert!(matches!(
                 owner
                     .call(&cx, invocation(&cx, 103), |_, _| async {
                         panic!("capacity refusal must precede handler entry")
@@ -1395,6 +1399,10 @@ fn concurrent_handlers_are_bounded_and_replay_independently_after_restart() {
             success(second.join(&cx).await.unwrap().unwrap(), b"second");
             assert!(owner.in_flight());
             assert_eq!(records(&owner), 3);
+            assert!(matches!(
+                owner.pending_page(None, 1),
+                Err(DurableRemoteError::Busy)
+            ));
             assert!(matches!(
                 owner
                     .call(&cx, invocation(&cx, 101), |_, _| async {
@@ -1657,6 +1665,10 @@ fn concurrent_queued_admission_keeps_maintenance_out_until_actual_worker_retirem
                 Poll::Ready(())
             })
             .await;
+            assert!(matches!(
+                owner.pending_page(None, 1),
+                Err(DurableRemoteError::Busy)
+            ));
             drop(first);
             assert!(matches!(
                 owner
@@ -1669,6 +1681,10 @@ fn concurrent_queued_admission_keeps_maintenance_out_until_actual_worker_retirem
             drop(second);
             assert!(owner.in_flight(), "the abandoned disk job still owns a slot");
             assert_eq!(owner.journal_status(), None);
+            assert!(matches!(
+                owner.pending_page(None, 1),
+                Err(DurableRemoteError::Busy)
+            ));
             assert!(matches!(
                 owner
                     .reconcile(&cx, invocation(&cx, 301), |_, _| async {
@@ -1687,6 +1703,11 @@ fn concurrent_queued_admission_keeps_maintenance_out_until_actual_worker_retirem
             closing.await.unwrap();
             assert!(!owner.in_flight());
             assert_eq!(records(&owner), 0);
+            assert_eq!(clocks.load(Ordering::SeqCst), 0);
+            let recovered_page = owner.pending_page(None, 1).unwrap();
+            assert!(recovered_page.entries.is_empty());
+            assert!(recovered_page.next.is_none());
+            assert_eq!(recovered_page.scanned, 0);
             assert_eq!(clocks.load(Ordering::SeqCst), 0);
             // The abandoned mutation waiter must also have released its baton;
             // a new invocation can now reserve and commit through the same pool.
@@ -1814,5 +1835,123 @@ fn concurrent_abandoned_or_panicking_handlers_leave_only_their_own_keys_in_doubt
             ));
         }
         assert_eq!(restored.records(), 4);
+    }
+}
+
+
+#[test]
+fn pending_discovery_composes_with_owned_reconciliation_after_restart() {
+    for workers in [1, 2] {
+        let (file, mut journal) = JournalFile::create();
+        for key in [71, 72, 73] {
+            let DurableRemoteAdmission::Execute(token) = journal
+                .admit(&NodeId::new(PEER), IdempotencyKey::from_raw(key), INPUT, 1000)
+                .unwrap()
+            else {
+                panic!("a fresh key must reserve exactly once");
+            };
+            if key == 73 {
+                journal
+                    .complete(token, RemoteOutcome::Success(INPUT.to_vec()), 1000)
+                    .unwrap();
+            } else {
+                drop(token);
+            }
+        }
+        drop(journal);
+
+        let clocks = Arc::new(AtomicUsize::new(0));
+        let clock_count = Arc::clone(&clocks);
+        let mut computation =
+            DurableRemoteComputation::new(file.reopen().unwrap(), move || {
+                clock_count.fetch_add(1, Ordering::SeqCst);
+                1000
+            });
+        if workers == 2 {
+            computation = computation.with_concurrency_limit(NonZeroUsize::new(2).unwrap());
+        }
+        let owner = Arc::new(computation);
+        // Discovery needs neither a running runtime nor a blocking capability.
+        let first = owner.pending_page(None, 1).unwrap();
+        assert_eq!(first.scanned, 1);
+        assert_eq!(first.entries.len(), 1);
+        let pending = first.entries[0].clone();
+        assert_eq!(pending.peer, NodeId::new(PEER));
+        assert_eq!(pending.key.raw(), 71);
+        assert_eq!(pending.input_len, INPUT.len() as u64);
+        let cursor = first.next.unwrap();
+        assert_eq!(clocks.load(Ordering::SeqCst), 0);
+        {
+            let _contended_slot = owner.journal.lock();
+            assert!(matches!(
+                owner.pending_page(None, 1),
+                Err(DurableRemoteError::Busy)
+            ));
+        }
+        assert!(!owner.in_flight(), "a refused scan must release every permit");
+
+        let runtime = native_runtime(workers, true);
+        run(&runtime, async {
+            let cx = Cx::current().unwrap();
+            // The application supplies its original input and independently
+            // reconciles the effect. A cursor cannot count as a live executor.
+            success(
+                owner
+                    .reconcile(
+                        &cx,
+                        invocation(&cx, pending.key.raw()),
+                        |_, invocation| async move {
+                            assert_eq!(invocation.peer_node(), &NodeId::new(PEER));
+                            Some(RemoteOutcome::Success(INPUT.to_vec()))
+                        },
+                    )
+                    .await
+                    .unwrap(),
+                INPUT,
+            );
+            assert!(matches!(
+                owner.pending_page(Some(&cursor), 1),
+                Err(DurableRemoteError::InvalidCursor)
+            ));
+            let terminal_page = owner.pending_page(None, 1).unwrap();
+            assert!(terminal_page.entries.is_empty());
+            assert_eq!(terminal_page.scanned, 1);
+            let remaining = owner
+                .pending_page(terminal_page.next.as_ref(), 2)
+                .unwrap();
+            assert_eq!(remaining.scanned, 2);
+            assert_eq!(remaining.entries.len(), 1);
+            assert_eq!(remaining.entries[0].key.raw(), 72);
+            assert!(remaining.next.is_none());
+            assert_eq!(
+                clocks.load(Ordering::SeqCst),
+                2,
+                "only reconciliation preparation and completion sample time"
+            );
+            success(
+                owner
+                    .call(&cx, invocation(&cx, 71), |_, _| async {
+                        panic!("a reconciled effect must never execute again")
+                    })
+                    .await
+                    .unwrap(),
+                INPUT,
+            );
+        });
+        drop(owner);
+        drained(&runtime);
+
+        let mut restored = file.reopen().unwrap();
+        match restored
+            .admit(&NodeId::new(PEER), IdempotencyKey::from_raw(71), INPUT, 1001)
+            .unwrap()
+        {
+            DurableRemoteAdmission::Replay(outcome) => success(outcome, INPUT),
+            DurableRemoteAdmission::Execute(_) => panic!("reconciliation must survive restart"),
+        }
+        assert!(matches!(
+            restored.admit(&NodeId::new(PEER), IdempotencyKey::from_raw(72), INPUT, 1001),
+            Err(DurableRemoteError::InDoubt)
+        ));
     }
 }

@@ -310,6 +310,98 @@ boundary. Dropping its async waiter cannot release the slot, files, or region
 obligation before that worker retires. A committed replacement survives late
 cancellation, while publication uncertainty returns a poisoned owner to the slot.
 
+## Discovering pending work after restart
+
+A restarted service can enumerate its unresolved reservations with
+`DurableRemoteJournal::pending_page(cursor, scan_limit)`. When a journal already
+belongs to an adapter, use `owner.pending_page(cursor, scan_limit)` on the
+`Arc<DurableRemoteComputation>`. This closes the discovery step of
+`asupersync-bi2462.125`: the application no longer needs to remember every pending
+key outside the authenticated journal before it can begin reconciliation.
+
+Each `DurableRemotePendingEntry` contains the authenticated peer, idempotency key,
+original input length and digest, and reservation sequence. It contains no input
+payload or terminal outcome. The application uses this metadata to locate its
+own original input and authoritative effect records. Discovery neither grants
+permission to run a handler nor proves that an external operation has stopped.
+
+The scan visits entries in deterministic peer/key order. Its limit is a work
+budget, not a requested number of pending results: every visited entry counts,
+including completed entries. The accepted range is `1..=256`, exposed as
+`DURABLE_REMOTE_PENDING_PAGE_LIMIT`, with at most one additional index lookahead.
+A page can therefore have no pending entries and still have a continuation.
+Follow `next` until it is `None`; `scanned` reports the work charged to the page.
+
+```rust,no_run
+use asupersync::remote::durable::{
+    DurableRemoteComputation, DurableRemoteError, DurableRemotePendingEntry,
+};
+use std::sync::Arc;
+
+fn visit_pending(
+    owner: &Arc<DurableRemoteComputation>,
+    mut visit: impl FnMut(DurableRemotePendingEntry),
+) -> Result<(), DurableRemoteError> {
+    let mut cursor = None;
+    loop {
+        let page = owner.pending_page(cursor.as_ref(), 64)?;
+        for entry in page.entries {
+            visit(entry);
+        }
+        cursor = page.next;
+        if cursor.is_none() {
+            return Ok(());
+        }
+    }
+}
+```
+
+Keep the visitor limited to collecting metadata or application lookup work
+during a scan. Reconciliation or other journal activity can invalidate its next
+page. Store any collected results within application-defined bounds; the API
+bounds each page, not a caller's complete collection.
+
+Both methods inspect the authenticated in-memory index synchronously. They do
+no file I/O, sample no clock, expire no records, and start no handler or resolver.
+The adapter method needs neither a `Cx` nor a blocking pool and does not wait for
+ownership. A live execution or reconciliation permit returns `Busy`. The
+adapter also returns `Busy` when its journal slot is contended or maintenance,
+active handlers, mutation waiters, or queued/running disk jobs own it. This
+applies to the default serialized owner and to owners configured with
+`with_concurrency_limit`: recovery discovery requires all invocation slots to
+be free, even if an active handler has temporarily released the journal itself.
+
+The opaque continuation identifies one journal instance and an unchanged index
+snapshot. An append, reconciliation, compaction or replacement, retention
+expiry, or a later clock observation makes it stale. Even a refused call can
+advance the observed clock without appending a record. Reopening a journal also
+invalidates old cursors. A mismatched continuation returns `InvalidCursor`;
+begin a fresh scan with `None` after the competing operation finishes. Cursors
+cannot be serialized, hold no execution permission, and do not keep the journal
+file locked or prevent reconciliation or replacement.
+
+After identifying an entry, retrieve its original input, independently fence or
+resolve the external effect, and use `prepare_reconciliation` followed by
+`complete_reconciliation`, or the owned adapter's `reconcile`. Reuse the
+authenticated peer and key from the entry. The normal reconciliation path still
+checks the original input digest and persists the authoritative terminal
+outcome before allowing later replay. Restart discovery from `None` after that
+mutation; a page is metadata, not a durable recovery queue or a lease on a key.
+
+A `ReadOnlyTail` journal can expose pending entries from its fully authenticated
+prefix. Its incomplete suffix contributes no entries; restore writable
+ownership with `recover_tail` before recording a reconciliation result. A
+poisoned live owner refuses discovery with `NotWritable(Poisoned)` until the
+application drops and reopens the authoritative journal. Discovery does not
+repair, truncate, or promote uncertain bytes.
+
+Focused regression tests cover bounded terminal-only pages, deterministic order,
+cross-instance and stale cursors, live permits, failed writes and authenticated
+tail recovery, real-file reopen followed by reconciliation, and the owned
+adapter's active and queued concurrency exclusions. The restart journey checks
+both the reconciled result's replay and the remaining entry's in-doubt fence.
+These are authored validation targets; an execution receipt is still required.
+
 ## Validation targets
 
 The journal unit module covers authenticated reopen, exact replay identity,
