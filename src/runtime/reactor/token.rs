@@ -186,7 +186,8 @@ impl Default for SlabToken {
 enum Entry<T> {
     /// Occupied slot with a value.
     Occupied { value: T, generation: u32 },
-    /// Vacant slot pointing to the next free slot.
+    /// Vacant slot pointing to the next free slot. Generation zero marks a
+    /// permanently retired slot and is never linked into the free list.
     Vacant { next_free: u32, generation: u32 },
 }
 
@@ -396,7 +397,7 @@ impl<T> TokenSlab<T> {
         self.entries.capacity()
     }
 
-    /// Clears all entries from the slab.
+    /// Clears all entries from the slab without reviving retired slots.
     pub fn clear(&mut self) {
         if self.len == 0 {
             return;
@@ -404,6 +405,14 @@ impl<T> TokenSlab<T> {
 
         self.free_head = FREE_LIST_END;
         for index in (0..self.entries.len()).rev() {
+            // remove/retain/clear retire an exhausted slot as vacant generation
+            // zero. Its earlier generations have already been issued, so putting
+            // it back on the free list would let a stale token alias a new value
+            // (asupersync-8ynh18 F4). Occupied generation-zero slots are new and
+            // must still be cleared normally.
+            if matches!(self.entries[index], Entry::Vacant { generation: 0, .. }) {
+                continue;
+            }
             let current_generation = self.entries[index].generation();
             let generation = current_generation.wrapping_add(1) & SlabToken::MAX_GENERATION;
             if current_generation == SlabToken::MAX_GENERATION {

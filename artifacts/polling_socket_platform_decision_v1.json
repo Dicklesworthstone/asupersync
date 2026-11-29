@@ -135,8 +135,8 @@
     },
     {
       "path": "src/runtime/reactor/token.rs",
-      "sha256": "77ace1e62fd6cafc782c323003d705f92a8c03f33c48d543e33a0c0cf8dc6351",
-      "line_count": 1103
+      "sha256": "374589ba44572800561f78b8b294fa7d4e08e97432133ee3db19b73ac2726498",
+      "line_count": 498
     },
     {
       "path": "src/runtime/reactor/source.rs",

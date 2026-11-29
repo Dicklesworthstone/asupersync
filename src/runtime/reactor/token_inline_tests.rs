@@ -522,6 +522,91 @@ fn slab_clear_already_empty_keeps_stale_tokens_invalid() {
     crate::test_complete!("slab_clear_already_empty_keeps_stale_tokens_invalid");
 }
 
+fn assert_clear_preserves_retired_slot(retire: impl FnOnce(&mut TokenSlab<u64>, SlabToken)) {
+    let mut slab = TokenSlab::new();
+    let first = slab.insert(10);
+    assert_eq!(slab.remove(first), Some(10));
+    let stale = slab.insert(11);
+    let live = slab.insert(20);
+
+    // Seed the final generation instead of cycling four billion times on a
+    // 64-bit host. `stale` is an actually issued earlier token for this slot.
+    let Entry::Occupied { generation, .. } = &mut slab.entries[stale.index() as usize] else {
+        panic!("seeded slot must be occupied");
+    };
+    *generation = SlabToken::MAX_GENERATION;
+    let exhausted = SlabToken::new(stale.index(), SlabToken::MAX_GENERATION);
+    retire(&mut slab, exhausted);
+    assert_eq!(slab.len(), 1);
+    assert!(slab.contains(live));
+
+    slab.clear();
+    assert!(slab.is_empty());
+    let fresh = slab.insert(30);
+    assert_eq!(fresh.index(), live.index(), "retired slot was resurrected");
+    assert_eq!(fresh.generation(), live.generation() + 1);
+    assert_eq!(slab.get(fresh), Some(&30));
+    for token in [first, stale, exhausted, live] {
+        assert!(slab.get(token).is_none(), "stale token became live: {token:?}");
+        assert!(slab.remove(token).is_none());
+    }
+    assert_eq!(slab.get(fresh), Some(&30));
+    assert_eq!(slab.insert(40).index(), live.index() + 1);
+}
+
+#[test]
+fn slab_clear_preserves_slots_retired_by_remove() {
+    init_test("slab_clear_preserves_slots_retired_by_remove");
+    assert_clear_preserves_retired_slot(|slab, token| {
+        assert_eq!(slab.remove(token), Some(11));
+    });
+    crate::test_complete!("slab_clear_preserves_slots_retired_by_remove");
+}
+
+#[test]
+fn slab_clear_preserves_slots_retired_by_retain() {
+    init_test("slab_clear_preserves_slots_retired_by_retain");
+    assert_clear_preserves_retired_slot(|slab, token| {
+        slab.retain(|candidate, _| candidate != token);
+    });
+    crate::test_complete!("slab_clear_preserves_slots_retired_by_retain");
+}
+
+#[test]
+fn repeated_clear_preserves_retirement_and_free_slot_order() {
+    init_test("repeated_clear_preserves_retirement_and_free_slot_order");
+    let mut slab = TokenSlab::<u64>::new();
+    let tokens: Vec<_> = (0..4).map(|value| slab.insert(value)).collect();
+    assert_eq!(slab.remove(tokens[1]), Some(1));
+    assert_eq!(slab.remove(tokens[3]), Some(3));
+    let Entry::Occupied { generation, .. } = &mut slab.entries[0] else {
+        panic!("seeded slot must be occupied");
+    };
+    *generation = SlabToken::MAX_GENERATION;
+
+    // This first clear itself retires slot zero and rebuilds the ordinary
+    // vacancies in index order, even though their prior free order was 3, 1.
+    slab.clear();
+    let first = slab.insert(10);
+    assert_eq!(first.index(), 1);
+    assert_eq!(first.generation(), 2);
+
+    // A live slot ensures the next clear traverses the retired entry rather
+    // than returning early for an empty slab.
+    slab.clear();
+    let fresh: Vec<_> = (20..23).map(|value| slab.insert(value)).collect();
+    let indices: Vec<_> = fresh.iter().map(SlabToken::index).collect();
+    assert_eq!(indices, [1, 2, 3]);
+    assert_eq!(fresh[0].generation(), 3);
+    assert_eq!(fresh[1].generation(), 2);
+    assert_eq!(fresh[2].generation(), 3);
+    assert_eq!(slab.insert(30).index(), 4);
+    for token in tokens.into_iter().chain([first]) {
+        assert!(!slab.contains(token), "clear revived stale token: {token:?}");
+    }
+    crate::test_complete!("repeated_clear_preserves_retirement_and_free_slot_order");
+}
+
 #[test]
 fn token_default() {
     init_test("token_default");
