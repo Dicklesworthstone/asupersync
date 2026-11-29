@@ -1,7 +1,7 @@
 //! Contract for `scripts/main_watchdog.py` (asupersync-bi2462.147).
 //!
-//! Drives the watchdog's `evaluate` mode (the dry run) with synthetic commits and
-//! raw lane logs. Nothing runs through RCH, git or the tracker here: the point is
+//! Drives the lane planner and `evaluate` mode with synthetic commits and raw
+//! lane logs. Nothing runs through RCH, git or the tracker here: the point is
 //! that the engine files exactly the right P0 payload for a planted red, never
 //! re-files a known red, and never reads a lane as green without evidence.
 
@@ -61,6 +61,68 @@ fn lanes() -> Value {
         {"id": "targeted-tests[default]", "kind": "test", "argv": ["cargo", "test", "--test", "alpha_native"],
          "expected_targets": ["alpha_native"]},
     ])
+}
+
+/// GH #91 / br-asupersync-bi2462.147: test/dev feature unification must not
+/// replace a production library check or a real downstream path-dependency check.
+#[test]
+fn production_build_lanes_precede_feature_and_test_builds() {
+    let probe = r#"
+import importlib.util
+from unittest.mock import patch
+
+spec = importlib.util.spec_from_file_location("main_watchdog", "scripts/main_watchdog.py")
+watchdog = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(watchdog)
+
+for jobs in (1, 3):
+    for with_all_features in (False, True):
+        for src_features in ([], ["tls"]):
+            mapped = {
+                "groups": {}, "lib_filters": [], "unmapped": [],
+                "src_features": src_features, "env_gated": [], "crates": [],
+            }
+            with patch.object(watchdog, "targeted_tests", return_value=mapped), \
+                 patch.object(watchdog, "git", side_effect=AssertionError("unexpected Git access")):
+                lanes, unmapped = watchdog.build_lanes(
+                    "0" * 40, ["src/trace/buffer.rs"], jobs, with_all_features
+                )
+            expected = [
+                ("check-lib-default", ["cargo", "check", "-j", str(jobs), "-p", "asupersync",
+                                       "--lib", "--message-format=short"]),
+                ("check-downstream-default", ["cargo", "check", "-j", str(jobs),
+                                              "--manifest-path", "tests/fixtures/downstream-consumer-proof/Cargo.toml",
+                                              "--bin", "default_consumer", "--message-format=short"]),
+            ]
+            ids = [lane["id"] for lane in lanes]
+            assert ids[:2] == [name for name, _ in expected], ids
+            assert unmapped == []
+            for lane, (name, argv) in zip(lanes[:2], expected):
+                assert ids.count(name) == 1, ids
+                assert lane["kind"] == "build", lane
+                assert lane["argv"] == argv, lane
+                assert lane["display_command"] == " ".join(argv), lane
+            assert ids.index("check-default") >= 2, ids
+            assert ("check-all-features" in ids) == with_all_features, ids
+            assert ("check-features" in ids) == bool(src_features), ids
+
+print("production build lane regression: 8 cases passed")
+"#;
+    let output = Command::new("python3")
+        .arg("-c")
+        .arg(probe)
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .expect("python3 must run the production build planner probe");
+    assert!(
+        output.status.success(),
+        "production build planner probe failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "production build lane regression: 8 cases passed"
+    );
 }
 
 fn evaluate(scenario: &Value) -> Value {

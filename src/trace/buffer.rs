@@ -331,23 +331,6 @@ impl TraceBufferHandle {
         }
     }
 
-    /// [`Self::snapshot_with_stats`] plus the kept completion outcomes, all
-    /// sampled under one lock. The outcomes are empty unless enabled.
-    pub(crate) fn snapshot_with_outcomes(&self) -> (Vec<TraceEvent>, u64, Vec<(u64, Severity)>) {
-        let buffer = self.inner.buffer.lock();
-        let mut events: Vec<TraceEvent> = buffer.iter().cloned().collect();
-        let total_pushed = self.inner.total_pushed.load(Ordering::Relaxed);
-        let outcomes = self
-            .inner
-            .completion_outcomes
-            .get()
-            .map(|outcomes| outcomes.lock().iter().copied().collect())
-            .unwrap_or_default();
-        drop(buffer);
-        events.sort_by_key(|event| event.seq);
-        (events, total_pushed, outcomes)
-    }
-
     /// A coherent capture boundary for events, outcomes, and publication spans.
     /// A publisher cannot finish its witness between the event snapshot and
     /// the metadata snapshot, nor hide an in-flight mutation from this receipt.

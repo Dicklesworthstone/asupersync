@@ -1741,6 +1741,20 @@ def feature_lanes(src_features: list[str], test_features: list[str], jobs: int) 
 
 def build_lanes(head: str, paths: list[str], jobs: int, with_all_features: bool) -> tuple[list[dict[str, Any]], list[str]]:
     lanes: list[dict[str, Any]] = [
+        {
+            # GH #91 / br-asupersync-bi2462.147: compile the production library
+            # before test/dev feature unification can change helper callers.
+            "id": "check-lib-default",
+            "kind": "build",
+            "argv": ["cargo", "check", "-j", str(jobs), "-p", "asupersync", "--lib", "--message-format=short"],
+        },
+        {
+            # The standalone workspace uses a real path dependency, so Cargo
+            # neither unifies root dev features nor caps the library's lints.
+            "id": "check-downstream-default",
+            "kind": "build",
+            "argv": ["cargo", "check", "-j", str(jobs), "--manifest-path", "tests/fixtures/downstream-consumer-proof/Cargo.toml", "--bin", "default_consumer", "--message-format=short"],
+        },
         {"id": "check-default", "kind": "build", "argv": ["cargo", "check", "-j", str(jobs), "--all-targets", "--keep-going", "--message-format=short"]},
         {
             "id": "clippy-default",
@@ -1786,14 +1800,15 @@ def build_lanes(head: str, paths: list[str], jobs: int, with_all_features: bool)
         *zstd_wasm_lanes(paths, jobs),
     ]
     if with_all_features:
-        lanes.insert(1, {"id": "check-all-features", "kind": "build", "argv": ["cargo", "check", "-j", str(jobs), "--all-targets", "--all-features", "--keep-going", "--message-format=short"]})
+        lanes.insert(3, {"id": "check-all-features", "kind": "build", "argv": ["cargo", "check", "-j", str(jobs), "--all-targets", "--all-features", "--keep-going", "--message-format=short"]})
     mapped = targeted_tests(head, paths)
     groups, lib_filters, unmapped, src_features = mapped["groups"], mapped["lib_filters"], mapped["unmapped"], mapped["src_features"]
     feature_args = ["--features", ",".join(src_features)] if src_features else []
     # Touched feature-gated modules are invisible to check-default: check every target
     # with the union of their features (a subset-only break needs --with-all-features),
     # and lint every target that union or a touched test target's features build.
-    lanes[1:1] = feature_lanes(src_features, list(groups), jobs)
+    # Keep the two production-only checks ahead of every feature/test build.
+    lanes[3:3] = feature_lanes(src_features, list(groups), jobs)
     for features, names in sorted(groups.items()):
         argv = [*LEAN_TEST_ENV, "cargo", "test", "-j", str(jobs), "-p", "asupersync", "--no-fail-fast"]
         if features:
