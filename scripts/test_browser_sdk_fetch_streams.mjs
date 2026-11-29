@@ -30,6 +30,9 @@ const fetchPath = process.env.ASUPERSYNC_BROWSER_FETCH_SOURCE
 const websocketPath = fileURLToPath(new URL("../packages/browser/src/websocket.ts", import.meta.url));
 const streamPipePath = fileURLToPath(new URL("../packages/browser/src/stream-pipe.ts", import.meta.url));
 const bytePipePath = fileURLToPath(new URL("../packages/browser/src/byte-pipe.ts", import.meta.url));
+const fetchRecordsPath = fileURLToPath(new URL("../packages/browser/src/fetch-records.ts", import.meta.url));
+const fetchEventsPath = process.env.ASUPERSYNC_FETCH_EVENTS_SOURCE
+  ?? fileURLToPath(new URL("../packages/browser/src/fetch-events.ts", import.meta.url));
 const corePath = process.env.ASUPERSYNC_BROWSER_CORE_SOURCE
   ?? fileURLToPath(new URL("../packages/browser-core/index.js", import.meta.url));
 const managerPath = fileURLToPath(new URL("../packages/browser-core/webtransport-streams.js", import.meta.url));
@@ -38,6 +41,8 @@ const sources = {
   websocket: readFileSync(websocketPath, "utf8"),
   streamPipe: readFileSync(streamPipePath, "utf8"),
   bytePipe: readFileSync(bytePipePath, "utf8"),
+  fetchRecords: readFileSync(fetchRecordsPath, "utf8"),
+  fetchEvents: readFileSync(fetchEventsPath, "utf8"),
   core: readFileSync(corePath, "utf8"), streams: readFileSync(managerPath, "utf8"),
 };
 const javaScript = {
@@ -46,6 +51,8 @@ const javaScript = {
   websocket: stripTypeScriptTypes(sources.websocket, { mode: "transform" }),
   streamPipe: stripTypeScriptTypes(sources.streamPipe, { mode: "transform" }),
   bytePipe: stripTypeScriptTypes(sources.bytePipe, { mode: "transform" }),
+  fetchRecords: stripTypeScriptTypes(sources.fetchRecords, { mode: "transform" }),
+  fetchEvents: stripTypeScriptTypes(sources.fetchEvents, { mode: "transform" }),
 };
 console.log(JSON.stringify({
   scenario_id: "browser-sdk-owned-fetch-streams",
@@ -103,6 +110,20 @@ function responseBody(options = {}) {
     cancel(reason) { events.push(["cancel", reason]); return options.cancel?.(reason); },
   }, { highWaterMark: 0 });
   return { readable, input, events };
+}
+function retryTimerHost() {
+  const pending = new Map(), delays = [], cancelled = [];
+  let sequence = 0;
+  return {
+    pending, delays, cancelled,
+    setTimeout(callback, delay) { const token = ++sequence; delays.push(delay); pending.set(token, callback); return token; },
+    clearTimeout(token) { cancelled.push(token); pending.delete(token); },
+    fireNext() {
+      const next = pending.entries().next().value;
+      assert.ok(next, "a retry timer must actually be pending");
+      pending.delete(next[0]); next[1]();
+    },
+  };
 }
 
 async function fixture(t, options = {}) {
@@ -188,10 +209,12 @@ async function fixture(t, options = {}) {
   }
 
   const context = createContext({
-    AbortController, ArrayBuffer, Uint8Array, URL, TextEncoder, TextDecoder,
-    ReadableStream, WritableStream, Response, Headers, Request, WebAssembly,
+    AbortController, AbortSignal, EventTarget, ArrayBuffer, Uint8Array, URL, TextEncoder, TextDecoder,
+    ReadableStream, ReadableStreamDefaultReader, WritableStream, Response, Headers, Request, WebAssembly,
     Error, TypeError, RangeError, DOMException, structuredClone, queueMicrotask,
-    setTimeout, clearTimeout, window: {}, document: {}, isSecureContext: true,
+    setTimeout: options.setTimeout ?? setTimeout,
+    clearTimeout: options.clearTimeout ?? clearTimeout,
+    window: {}, document: {}, isSecureContext: true,
     fetch: hostFetch, WebTransport: ControlledTransport,
   });
   const names = [
@@ -263,21 +286,28 @@ async function fixture(t, options = {}) {
     websocket: new SourceTextModule(javaScript.websocket, { context, identifier: websocketPath }),
     streamPipe: new SourceTextModule(javaScript.streamPipe, { context, identifier: streamPipePath }),
     bytePipe: new SourceTextModule(javaScript.bytePipe, { context, identifier: bytePipePath }),
+    fetchRecords: new SourceTextModule(javaScript.fetchRecords, { context, identifier: fetchRecordsPath }),
+    fetchEvents: new SourceTextModule(javaScript.fetchEvents, { context, identifier: fetchEventsPath }),
     core: new SourceTextModule(sources.core, { context, identifier: corePath }),
     streams: new SourceTextModule(sources.streams, { context, identifier: managerPath }),
   };
-  await modules.sdk.link((specifier) => {
+  const link = (specifier) => {
     if (specifier === "@asupersync/browser-core") return modules.core;
     if (specifier === "./fetch.js") return modules.fetch;
     if (specifier === "./websocket.js") return modules.websocket;
     if (specifier === "./stream-pipe.js") return modules.streamPipe;
     if (specifier === "./byte-pipe.js") return modules.bytePipe;
+    if (specifier === "./fetch-records.js") return modules.fetchRecords;
+    if (specifier === "./fetch-events.js") return modules.fetchEvents;
     if (specifier === "@asupersync/browser-core/webtransport-streams"
       || specifier === "./webtransport-streams.js") return modules.streams;
     assert.equal(specifier, "./asupersync.js", "only the generated WASM ABI is replaced");
     return bindings;
-  });
+  };
+  await modules.sdk.link(link);
   await modules.sdk.evaluate();
+  await modules.fetchEvents.link(link);
+  await modules.fetchEvents.evaluate();
   const sdk = modules.sdk.namespace;
   const runtime = unwrap(await sdk.createBrowserRuntime({ fetchAuthority: authority }));
   const scope = unwrap(runtime.enterScope("fetch-stream-regression"));
@@ -298,7 +328,7 @@ async function fixture(t, options = {}) {
     handles.push(result);
     return result;
   }
-  return { sdk, runtime, scope, calls, controls, authority, liveTasks, start };
+  return { sdk, events: modules.fetchEvents.namespace, runtime, scope, calls, controls, authority, liveTasks, start };
 }
 
 test("SDK-FETCH-HEADERS: one admitted request returns headers before caller-driven body reads", { timeout: 5000 }, async (t) => {
@@ -1289,4 +1319,287 @@ test("SDK-FETCH-CLOSE-ASYNC-PERMISSIVE: host drain still precedes an ABI that pe
   assert.equal(calls.join.length, 1, "the ABI recursively releases the unrelated generic task");
   assert.equal(liveTasks.size, 0);
   assert.equal(body.readable.locked, false);
+});
+
+test("SDK-SSE-RECONNECT-IDLE: closeAsync retires the supervisor before any fetch or timer exists", { timeout: 5000 }, async (t) => {
+  const timers = retryTimerHost();
+  const { events, scope, calls, liveTasks } = await fixture(t, timers);
+  const stream = unwrap(events.reconnectingServerSentEvents(scope, () => ({ url: requestUrl }), {
+    maxAttempts: 3, retryDelayMs: 10,
+  }));
+  await turn();
+  assert.equal(liveTasks.size, 1, "retry lifetime has an actual SDK operation task even before demand");
+  assert.equal(calls.spawn.length, 1);
+  assert.equal(calls.network.length, 0);
+  assert.equal(timers.pending.size, 0);
+  unwrap(await scope.closeAsync());
+  cancellation(await stream.closed);
+  assert.equal(liveTasks.size, 0);
+  assert.equal(calls.join.length, 1);
+  assert.equal(calls.scopeClose.length, 1);
+  assert.equal(calls.network.length, 0);
+  assert.equal(timers.pending.size, 0);
+  await assert.rejects(stream.readable.getReader().read(), error => error.cause?.outcome === "cancelled");
+});
+
+test("SDK-SSE-RECONNECT-EARLY: closeAsync before the owner callback runs settles without admission", { timeout: 5000 }, async (t) => {
+  const timers = retryTimerHost();
+  const { events, scope, calls, liveTasks } = await fixture(t, timers);
+  let factories = 0;
+  const stream = unwrap(events.reconnectingServerSentEvents(scope, () => {
+    factories += 1;
+    return { url: requestUrl };
+  }, { maxAttempts: 2 }));
+  assert.equal(liveTasks.size, 1);
+  const reading = stream.readable.getReader().read();
+  const rejected = assert.rejects(reading, error => error.cause?.outcome === "cancelled");
+  unwrap(await scope.closeAsync());
+  await rejected;
+  cancellation(await stream.closed);
+  assert.equal(factories, 0);
+  assert.equal(calls.network.length, 0);
+  assert.equal(calls.join.length, 1);
+  assert.equal(liveTasks.size, 0);
+  assert.equal(timers.pending.size, 0);
+});
+
+test("SDK-SSE-RECONNECT-SIGNAL: borrowed cancellation is composed with the supervisor without being owned", { timeout: 5000 }, async (t) => {
+  const timers = retryTimerHost(), caller = new AbortController();
+  const { events, scope, calls, liveTasks } = await fixture(t, timers);
+  let ownerSignal;
+  const stream = unwrap(events.reconnectingServerSentEvents(scope, context => {
+    ownerSignal = context.signal;
+    return { url: requestUrl, signal: caller.signal };
+  }, { maxAttempts: 3 }));
+  const reading = stream.readable.getReader().read();
+  const rejected = assert.rejects(reading, error => error.cause?.outcome === "cancelled");
+  await turn();
+  assert.equal(calls.network.length, 1);
+  assert.equal(calls.network[0].init.signal.aborted, false);
+  assert.equal(ownerSignal.aborted, false);
+  assert.equal(liveTasks.size, 2);
+  caller.abort("caller stopped the request");
+  await rejected;
+  cancellation(await stream.closed);
+  assert.equal(calls.network[0].init.signal.aborted, true);
+  assert.equal(ownerSignal.aborted, false, "a borrowed signal must not abort the owner authority");
+  assert.equal(timers.pending.size, 0);
+  assert.equal(calls.join.length, 2);
+  assert.equal(liveTasks.size, 0);
+  unwrap(await scope.closeAsync());
+});
+
+test("SDK-SSE-RECONNECT-TIMER: closeAsync cancels an observed retry timer and prevents another request", { timeout: 5000 }, async (t) => {
+  const timers = retryTimerHost(), contexts = [];
+  const { events, scope, calls, liveTasks } = await fixture(t, timers);
+  const stream = unwrap(events.reconnectingServerSentEvents(scope, context => {
+    contexts.push(context);
+    // Omitting .signal must not detach the attempt from its operation owner.
+    return { url: requestUrl };
+  }, { maxAttempts: 3, retryDelayMs: 17 }));
+  const reader = stream.readable.getReader(), first = reader.read();
+  await turn();
+  assert.equal(calls.network.length, 1);
+  const body = calls.network[0].respond(responseBody(), { headers: { "content-type": "text/event-stream" } });
+  body.input.enqueue(new TextEncoder().encode("id:resume\ndata:first\n\n"));
+  body.input.close();
+  assert.equal((await first).value.data, "first");
+  const next = reader.read();
+  const rejected = assert.rejects(next, error => error.cause?.outcome === "cancelled");
+  await turn();
+  assert.deepEqual(timers.delays, [17]);
+  assert.equal(timers.pending.size, 1, "the formerly vulnerable gap is reached before closing the scope");
+  assert.equal(body.readable.locked, false);
+  assert.equal(liveTasks.size, 1, "the prior fetch retired; only the reconnect supervisor remains");
+  assert.equal(calls.join.length, 1);
+  const cancelledTimer = [...timers.pending.values()][0];
+  unwrap(await scope.closeAsync());
+  await rejected;
+  cancellation(await stream.closed);
+  assert.equal(contexts[0].signal.aborted, true);
+  assert.equal(timers.pending.size, 0);
+  assert.equal(timers.cancelled.length, 1);
+  assert.equal(liveTasks.size, 0);
+  assert.equal(calls.join.length, 2);
+  assert.equal(calls.scopeClose.length, 1);
+  // A callback already queued by the host still cannot admit another request.
+  cancelledTimer();
+  await turn();
+  assert.equal(calls.network.length, 1);
+  assert.equal(calls.spawn.length, 2);
+});
+
+test("SDK-SSE-RECONNECT-ACTIVE: scope close joins parked body cleanup and both actual SDK tasks", { timeout: 5000 }, async (t) => {
+  const timers = retryTimerHost(), cleanup = deferred();
+  const { events, scope, calls, liveTasks } = await fixture(t, timers);
+  t.after(cleanup.resolve);
+  const stream = unwrap(events.reconnectingServerSentEvents(scope, () => ({ url: requestUrl }), {
+    maxAttempts: 3, retryDelayMs: 10,
+  }));
+  const reading = stream.readable.getReader().read();
+  const rejected = assert.rejects(reading, error => error.cause?.outcome === "cancelled");
+  await turn();
+  const body = calls.network[0].respond(responseBody({ cancel: () => cleanup.promise }), {
+    headers: { "content-type": "text/event-stream" },
+  });
+  body.input.enqueue(new TextEncoder().encode("data:partial"));
+  await turn();
+  assert.equal(body.readable.locked, true);
+  assert.ok(body.events.some(([name]) => name === "pull"), "the parser is actually waiting for the rest of an event");
+  assert.equal(liveTasks.size, 2);
+  const closing = scope.closeAsync();
+  let closed = false;
+  void closing.then(() => { closed = true; });
+  await turn();
+  assert.equal(closed, false);
+  assert.equal(calls.network[0].init.signal.aborted, true);
+  assert.equal(body.events.filter(([name]) => name === "cancel").length, 1);
+  assert.equal(calls.scopeClose.length, 0, "scope publication cannot precede the body cleanup barrier");
+  assert.equal(liveTasks.size, 2);
+  cleanup.resolve();
+  unwrap(await closing);
+  await rejected;
+  cancellation(await stream.closed);
+  assert.equal(body.readable.locked, false);
+  assert.equal(liveTasks.size, 0);
+  assert.equal(calls.join.length, 2);
+  assert.equal(calls.scopeClose.length, 1);
+  assert.equal(calls.network.length, 1);
+  assert.equal(timers.pending.size, 0);
+});
+
+test("SDK-SSE-RECONNECT-204: explicit server stop retires fetch and supervisor without reconnection", { timeout: 5000 }, async (t) => {
+  const timers = retryTimerHost();
+  const { events, scope, calls, liveTasks } = await fixture(t, timers);
+  const stream = unwrap(events.reconnectingServerSentEvents(scope, () => ({ url: requestUrl }), {
+    maxAttempts: 3, retryDelayMs: 10,
+  }));
+  const reading = stream.readable.getReader().read();
+  await turn();
+  calls.network[0].respond(null, { status: 204, statusText: "No Content" });
+  assert.equal((await reading).done, true);
+  unwrap(await stream.closed);
+  assert.equal(liveTasks.size, 0);
+  assert.equal(calls.join.length, 2);
+  assert.equal(calls.network.length, 1);
+  assert.equal(timers.pending.size, 0);
+  unwrap(await scope.closeAsync());
+});
+
+test("SDK-SSE-RECONNECT-REFUSAL: failed supervisor publication is retained for a scope-close retry", { timeout: 5000 }, async (t) => {
+  const timers = retryTimerHost();
+  const { events, scope, calls, controls, liveTasks } = await fixture(t, timers);
+  const stream = unwrap(events.reconnectingServerSentEvents(scope, () => ({ url: requestUrl }), {
+    maxAttempts: 3, retryDelayMs: 10,
+  }));
+  const reading = stream.readable.getReader().read();
+  const rejected = assert.rejects(reading);
+  await turn();
+  const body = calls.network[0].respond(responseBody(), { headers: { "content-type": "text/event-stream" } });
+  body.input.close();
+  await turn();
+  assert.equal(timers.pending.size, 1);
+  assert.equal(liveTasks.size, 1);
+  controls.taskJoin = JSON.stringify({ outcome: "err", failure: {
+    code: "internal_failure", recoverability: "transient", message: "supervisor publication refused",
+  } });
+  failure(await stream.cancel("stop"), "internal_failure");
+  await rejected;
+  failure(await stream.closed, "internal_failure");
+  assert.equal(liveTasks.size, 1, "failed publication must not erase the real SDK task");
+  assert.equal(timers.pending.size, 0);
+  assert.equal(calls.network.length, 1);
+  controls.taskJoin = null;
+  unwrap(await scope.closeAsync());
+  assert.equal(liveTasks.size, 0);
+  assert.equal(calls.network.length, 1);
+});
+
+test("SDK-SSE-RECONNECT-OWNER-GETTER: failed owner inspection releases its admission gate and cancels the actual task", { timeout: 5000 }, async (t) => {
+  const timers = retryTimerHost();
+  const { events, scope, calls, liveTasks } = await fixture(t, timers);
+  let owner, cancellations = 0;
+  const provider = {
+    fetch: request => scope.fetch(request),
+    runTask(work) {
+      const admitted = scope.runTask(work);
+      if (admitted.outcome !== "ok") return admitted;
+      owner = admitted.value;
+      return { outcome: "ok", value: {
+        cancel() { cancellations += 1; return owner.cancel(); },
+        get completed() { throw new Error("provider completion getter failed"); },
+      } };
+    },
+  };
+  failure(events.reconnectingServerSentEvents(provider, () => ({ url: requestUrl }), { maxAttempts: 2 }),
+    "compatibility_rejected");
+  cancellation(await owner.completed);
+  assert.equal(cancellations, 1);
+  assert.equal(calls.spawn.length, 1);
+  assert.equal(calls.join.length, 1);
+  assert.equal(liveTasks.size, 0);
+  assert.equal(calls.network.length, 0);
+  assert.equal(timers.pending.size, 0);
+  unwrap(await scope.closeAsync());
+});
+
+test("SDK-SSE-RECONNECT-RETIRE-GETTER: failed retirement inspection still cancels and joins the admitted fetch", { timeout: 5000 }, async (t) => {
+  const timers = retryTimerHost();
+  const { events, scope, calls, liveTasks } = await fixture(t, timers);
+  let cancellations = 0;
+  const provider = {
+    runTask: work => scope.runTask(work),
+    fetch(request) {
+      const admitted = scope.fetch(request);
+      if (admitted.outcome !== "ok") return admitted;
+      return { outcome: "ok", value: { ...admitted.value,
+        cancel(reason) { cancellations += 1; return admitted.value.cancel(reason); },
+        get retire() { throw new Error("provider retirement getter failed"); },
+      } };
+    },
+  };
+  const stream = unwrap(events.reconnectingServerSentEvents(provider, () => ({ url: requestUrl }), { maxAttempts: 2 }));
+  await assert.rejects(stream.readable.getReader().read(), error => error.cause?.failure?.code === "compatibility_rejected");
+  failure(await stream.closed, "compatibility_rejected");
+  assert.equal(cancellations, 1, "cancel authority survives the independently throwing retire getter");
+  assert.equal(calls.spawn.length, 2);
+  assert.equal(calls.join.length, 2);
+  assert.equal(liveTasks.size, 0);
+  assert.equal(calls.network.length, 1);
+  assert.equal(calls.network[0].init.signal.aborted, true);
+  assert.equal(timers.pending.size, 0);
+  unwrap(await scope.closeAsync());
+});
+
+test("SDK-SSE-RECONNECT-COMPLETION-THENABLE: failed promise assimilation drains the real supervisor before closed", { timeout: 5000 }, async (t) => {
+  const timers = retryTimerHost();
+  const { events, scope, calls, liveTasks } = await fixture(t, timers);
+  let inspections = 0, cancellations = 0;
+  const provider = {
+    fetch: request => scope.fetch(request),
+    runTask(work) {
+      const admitted = scope.runTask(work);
+      if (admitted.outcome !== "ok") return admitted;
+      const owner = admitted.value;
+      return { outcome: "ok", value: {
+        cancel() { cancellations += 1; return owner.cancel(); },
+        completed: { get then() {
+          inspections += 1;
+          if (inspections > 1) throw new Error("completion assimilation failed");
+          return (resolve, reject) => owner.completed.then(resolve, reject);
+        } },
+      } };
+    },
+  };
+  const stream = unwrap(events.reconnectingServerSentEvents(provider, () => ({ url: requestUrl }), { maxAttempts: 2 }));
+  failure(await stream.closed, "compatibility_rejected");
+  assert.equal(inspections, 2, "the failure occurs during assimilation after successful initial inspection");
+  assert.equal(cancellations, 1);
+  assert.equal(calls.spawn.length, 1);
+  assert.equal(calls.join.length, 1);
+  assert.equal(liveTasks.size, 0, "closed must await the actual supervisor without help from scope closure");
+  assert.equal(calls.scopeClose.length, 0);
+  assert.equal(calls.network.length, 0);
+  assert.equal(timers.pending.size, 0);
+  unwrap(await scope.closeAsync());
 });

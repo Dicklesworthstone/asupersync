@@ -1,8 +1,10 @@
 # Owned browser response records
 
-`@asupersync/browser/streams` decodes an **existing scope-owned fetch**. It does
-not create a separate connection, runtime task, timer, or background pump.
-Original fetch authority, request options, upload handling, byte limits,
+`@asupersync/browser/streams` provides pull-driven response records. The
+`serverSentEvents` and `jsonLines` decoders consume an **existing scope-owned
+fetch**. `reconnectingServerSentEvents` can create a bounded sequence of fresh
+fetches through the supplied scope, with one region-owned task supervising its
+lifetime and retry waits. Fetch authority, upload handling, byte limits,
 deadlines, `AbortSignal`, and scope/runtime cancellation remain in force.
 
 ## Server-Sent Events
@@ -71,7 +73,7 @@ comments and unknown fields, and incomplete-event discard at EOF.
 `lastEventId` reflects the last **blank-line dispatch boundary**, including
 ID-only blocks. An ID in an unfinished EOF block is not committed. `retry` is
 `null` or the exact last digit-only field as a string, retaining integers larger
-than JavaScript's numeric range without truncation. This module does **not**
+than JavaScript's numeric range without truncation. This decoder does **not**
 reconnect, follow redirects, synthesize `Last-Event-ID`, interpret `[DONE]`, parse
 event payloads as JSON, or guarantee replay/deduplication. The caller must make
 any next request explicitly through its granted scope. When resuming, use the
@@ -96,6 +98,110 @@ refusals are surfaced rather than converted into successful completion. Parser
 failures are adapter outcomes; the existing task still reports its own fetch
 cancellation or terminal outcome. A host operation that never settles cannot
 be forcibly drained by JavaScript.
+
+## Bounded reconnection and resume
+
+Use `reconnectingServerSentEvents` when an endpoint deliberately ends response
+bodies and clients need to resume from the last committed event ID. It admits
+one `scope.runTask` supervisor immediately; the first fetch starts only when
+the consumer asks for an event. The same task owns idle waits, each active
+connection, and the delay between connections. `scope.closeAsync()` therefore
+aborts and joins the session even while no fetch exists and a retry timer is
+waiting.
+
+```ts
+import { reconnectingServerSentEvents } from "@asupersync/browser/streams";
+
+const started = reconnectingServerSentEvents(scope, ({ attempt, lastEventId, signal }) => ({
+  url: "https://api.example.test/events",
+  method: "GET",
+  // The runtime grant must permit this origin, method and header count.
+  // The application chooses how its endpoint represents a resume cursor.
+  headers: lastEventId ? { "Last-Event-ID": lastEventId } : undefined,
+  signal,
+  timeoutMs: 60_000,
+  maxResponseBytes: 16_777_216,
+}), {
+  maxAttempts: 8,        // Required; includes the initial request.
+  retryDelayMs: 1_000,   // Used until a valid SSE retry field is received.
+  minRetryDelayMs: 100,
+  maxRetryDelayMs: 30_000,
+  maxLineBytes: 65_536,
+  maxEventChars: 1_048_576,
+});
+if (started.outcome !== "ok") throw new Error("event session admission refused");
+
+const events = started.value;
+const reader = events.readable.getReader();
+try {
+  for (;;) {
+    const next = await reader.read();
+    if (next.done) break; // A server HTTP204 response explicitly stops the session.
+    console.log(next.value.type, next.value.data, next.value.lastEventId);
+  }
+} finally {
+  await events.cancel("consumer finished");
+  reader.releaseLock();
+  console.log(await events.closed, events.attempts, events.lastEventId);
+}
+```
+
+The factory is synchronous and runs once per attempt, with a one-based
+`attempt`, the last committed `lastEventId`, and the supervisor's `signal`.
+Return fresh `BrowserFetchOptions` each time. The adapter always attaches its
+owned signal, including when the factory omits `signal`, and combines any
+additional caller signal with it. Request options still pass through the
+scope's normal authority and admission checks. An asynchronous factory is
+refused before fetch admission; no deferred result becomes a later request.
+
+This API does not replay bodies or insert headers automatically. A POST
+endpoint can be used by building a fresh body in each factory invocation;
+the application is responsible for deciding that another POST is appropriate.
+Streaming bodies need a new producer for each attempt. Cursor transmission
+must fit the endpoint's encoding and the granted header authority. Server IDs
+are delivered as decoded strings, including UTF-8 replacement characters.
+The supervisor retains those already bounded parser cursors across attempts
+without imposing a second raw-byte limit on their re-encoding. An externally
+supplied `initialLastEventId` keeps the public parser's strict UTF-8 byte limit.
+
+Reconnection currently requires **clean response EOF**, a successful parser
+receipt, and a successful independent `fetch.retire()` receipt. Both receipts
+settle before a timer is created or another request is admitted. HTTP204 stops
+successfully after cleanup. Non-200 responses other than 204, wrong media
+types, parsing failures, request refusal, cancellation, failed retirement and
+all non-ok transport outcomes end the session. Even a source error marked
+`transient` is terminal: the fetch adapter currently uses that classification
+for some deterministic local failures too, so it is not reliable evidence
+that retrying is appropriate. Earlier or third-party fetch handles without
+independent `retire()` are cancelled and refused.
+
+`maxAttempts` is required and must be an integer from 1 through 64. Reaching
+that limit at EOF produces an `internal_failure` outcome with an explicit
+attempt-budget message; an exhausted session cannot look like uninterrupted
+success. `attempts` counts factory invocations, including an attempt refused
+by fetch admission. `lastEventId` includes ID-only dispatch boundaries, retains
+the previous cursor for events without an ID, and honors an empty ID reset.
+An ID in an incomplete EOF block is never used for the next request. The exact
+last digit-only `retry` string is retained across connections; its effective
+delay is clamped between `minRetryDelayMs` and `maxRetryDelayMs` before numeric
+conversion, so arbitrarily large permitted digit fields cannot overflow a
+host timer. Delay options must be integers from 0 through 300,000 milliseconds,
+with `minRetryDelayMs <= retryDelayMs <= maxRetryDelayMs`. Their defaults are
+0, 1,000 and 30,000 milliseconds respectively. Host timer throttling still
+applies.
+
+There is no background event queue. Each downstream pull emits at most one
+event; without another pull, it does not parse another event or advance to
+another connection. The single-response memory bounds above apply to the
+active attempt. `closed` waits for parser cleanup, independent fetch retirement
+and the supervisor's task publication. A failed publication remains visible
+and leaves the real task available for a subsequent `scope.closeAsync()` or
+`events.cancel()` retirement attempt. `closed` preserves its first terminal
+result even if a later retirement attempt repairs the retained owner.
+Cancelling a locked reader through `events.cancel()` clears a pending retry
+timer and prevents its callback from admitting new work. Previously emitted
+events cannot be rolled back; replay and deduplication remain application
+responsibilities.
 
 ## JSON-lines / NDJSON
 
@@ -168,5 +274,10 @@ successful parsing outcome. Protocol reference: https://github.com/ndjson/ndjson
 Run `node --experimental-vm-modules --test scripts/test_browser_fetch_events.mjs`
 with Node 22.13 or newer. Tests load the actual SDK modules with native Streams
 and include real localhost HTTP. Their task ABI is an explicit double, not a
-Rust/WASM integration receipt. WHATWG parsing reference:
+Rust/WASM integration receipt. Reconnection coverage includes resume cursors,
+bounded server retry fields, request budgets, backpressure, retirement barriers
+and terminal failures. Run
+`node --experimental-vm-modules --test scripts/test_browser_sdk_fetch_streams.mjs`
+for actual SDK region closure while the session is idle, reading a response or
+waiting on a retry timer. WHATWG parsing reference:
 https://html.spec.whatwg.org/multipage/server-sent-events.html#parsing-an-event-stream

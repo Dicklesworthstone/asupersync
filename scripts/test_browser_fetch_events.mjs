@@ -12,7 +12,9 @@ import { createContext, SourceTextModule, SyntheticModule } from "node:vm";
 
 const filenames = ["fetch", "fetch-records", "fetch-events"];
 const sources = Object.fromEntries(filenames.map((name) => [name,
-  readFileSync(new URL(`../packages/browser/src/${name}.ts`, import.meta.url), "utf8")]));
+  readFileSync(name === "fetch-events" && process.env.ASUPERSYNC_FETCH_EVENTS_SOURCE
+    ? process.env.ASUPERSYNC_FETCH_EVENTS_SOURCE
+    : new URL(`../packages/browser/src/${name}.ts`, import.meta.url), "utf8")]));
 const code = Object.fromEntries(Object.entries(sources).map(([name, source]) => [name, stripTypeScriptTypes(source, { mode: "transform" })]));
 console.log(JSON.stringify({ scenario_id: "browser-owned-fetch-records", evidence_scope: "actual SDK modules, native Streams, real HTTP, task ABI double",
   source_sha256: Object.fromEntries(Object.entries(sources).map(([name, source]) => [name, createHash("sha256").update(source).digest("hex")])) }));
@@ -42,8 +44,8 @@ async function fixture(t, options = {}) {
     taskCancel(request) { calls.cancel.push(request); return options.cancelReceipt ?? ok(undefined); },
     taskJoin(task, outcome) { calls.join.push({ task, outcome }); return options.joinReceipt ?? outcome; },
   };
-  const context = createContext({ URL, ArrayBuffer, DataView, Uint8Array, AbortSignal, EventTarget,
-    ReadableStream, ReadableStreamDefaultReader, TextDecoder, Request, Blob, ...options.globals });
+  const context = createContext({ URL, ArrayBuffer, DataView, Uint8Array, AbortController, AbortSignal, EventTarget,
+    ReadableStream, ReadableStreamDefaultReader, TextDecoder, Request, Blob, setTimeout, clearTimeout, ...options.globals });
   const abi = new SyntheticModule(Object.keys(exports), function () {
     for (const [name, value] of Object.entries(exports)) this.setExport(name, value);
   }, { context });
@@ -75,6 +77,51 @@ async function fixture(t, options = {}) {
   return { ...modules["fetch-events"].namespace, calls, start, cleanups, manager, scopeKey };
 }
 async function all(handle) { const records = []; for await (const value of handle.readable) records.push(value); return records; }
+function retryClock() {
+  const pending = new Map(), scheduled = [];
+  let sequence = 0;
+  return {
+    pending, scheduled,
+    setTimeout(callback, delay) { const token = ++sequence; scheduled.push(delay); pending.set(token, callback); return token; },
+    clearTimeout(token) { pending.delete(token); },
+    fireNext() {
+      const next = pending.entries().next().value;
+      assert.ok(next, "a retry timer must actually be pending");
+      pending.delete(next[0]); next[1]();
+    },
+  };
+}
+// The module tests use actual fetch/record owners with this explicit runTask
+// double. The sibling SDK suite exercises the real RegionHandle.runTask path.
+function reconnectScope(f, admit = request => f.start(request)) {
+  const owners = [], live = new Set();
+  const scope = {
+    fetch: admit,
+    runTask(work) {
+      const controller = new AbortController();
+      const token = {};
+      live.add(token);
+      const cancelled = () => ({ outcome: "cancelled", cancellation: {
+        kind: "operation_cancel", phase: "completed", origin_region: "fixture", origin_task: null,
+        timestamp_nanos: 0, message: "fixture owner cancelled", truncated: false,
+      } });
+      const completed = Promise.resolve().then(() => work(controller.signal)).then(
+        value => controller.signal.aborted ? cancelled() : ok(value),
+        () => controller.signal.aborted ? cancelled() : { outcome: "panicked", message: "fixture operation rejected" },
+      ).finally(() => live.delete(token));
+      const owner = { completed, async cancel() { controller.abort(); await completed; return ok(undefined); } };
+      owners.push(owner);
+      f.cleanups.push(() => { void owner.cancel(); });
+      return ok(owner);
+    },
+  };
+  return { scope, owners, live };
+}
+function reconnect(f, scope, factory = () => ({ url: "https://example.test/events" }), options = {}) {
+  const result = f.reconnectingServerSentEvents(scope, factory, { maxAttempts: 3, retryDelayMs: 0, ...options });
+  assert.equal(result.outcome, "ok", JSON.stringify(result));
+  return result.value;
+}
 function sse(f, fetch = f.start().value, options) {
   const result = f.serverSentEvents(fetch, options);
   assert.equal(result.outcome, "ok");
@@ -385,6 +432,274 @@ test("option getter failures cannot forge success or run error presentation hook
   assert.equal(inspected, 0);
   assert.equal((await fetch.read()).outcome, "ok");
   await fetch.cancel();
+});
+
+test("reconnecting SSE validates finite budgets before task or fetch admission", async (t) => {
+  const f = await fixture(t), owner = reconnectScope(f);
+  for (const policy of [{}, { maxAttempts: 0 }, { maxAttempts: 65 }, { maxAttempts: 1.5 },
+    { maxAttempts: Infinity }, { maxAttempts: 2, retryDelayMs: -1 },
+    { maxAttempts: 2, maxRetryDelayMs: 300001 },
+    { maxAttempts: 2, minRetryDelayMs: 5, retryDelayMs: 4 }]) {
+    const result = f.reconnectingServerSentEvents(owner.scope, () => ({ url: "https://example.test/events" }), policy);
+    assert.equal(result.outcome, "err", JSON.stringify(policy));
+    assert.equal(result.failure.code, "compatibility_rejected");
+  }
+  assert.equal(owner.owners.length, 0);
+  assert.equal(f.calls.fetch.length, 0);
+  assert.equal(f.calls.spawn.length, 0);
+});
+
+test("reconnecting SSE owns idle time but admits and parses only on downstream demand", { timeout: 3000 }, async (t) => {
+  const counts = {};
+  const f = await fixture(t, { body: bodyOf(["id:one\ndata:first\n\nid:two\ndata:second\n\n"], counts) });
+  const owner = reconnectScope(f), events = reconnect(f, owner.scope);
+  await turn();
+  assert.equal(owner.live.size, 1);
+  assert.equal(f.calls.fetch.length, 0);
+  assert.equal(events.attempts, 0);
+  const reader = events.readable.getReader();
+  assert.equal((await reader.read()).value.data, "first");
+  await turn();
+  assert.equal(events.attempts, 1);
+  assert.equal(events.lastEventId, "one");
+  assert.equal(counts.pulls, 1);
+  assert.equal(f.calls.fetch.length, 1);
+  assert.equal((await reader.read()).value.data, "second");
+  assert.equal(events.lastEventId, "two");
+  assert.equal(counts.pulls, 1, "coalesced events do not pull a second host chunk");
+  await reader.cancel();
+  assert.equal((await events.closed).outcome, "cancelled");
+  assert.equal(owner.live.size, 0);
+  assert.equal(f.calls.join.length, 1);
+});
+
+test("reconnecting SSE resumes real HTTP with explicit fresh requests and stops at its attempt budget", { timeout: 5000 }, async (t) => {
+  const requests = [], contexts = [];
+  const server = createServer(async (request, response) => {
+    let upload = "";
+    for await (const chunk of request) upload += chunk.toString();
+    requests.push({ id: request.headers["last-event-id"], upload, method: request.method });
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    response.end(`id:cursor-${requests.length}\ndata:event-${requests.length}\n\nid:uncommitted\n`);
+  });
+  await new Promise((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
+  t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); });
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const f = await fixture(t, { origin, fetch: (url, init) => fetch(url, init) });
+  const owner = reconnectScope(f);
+  const events = reconnect(f, owner.scope, context => {
+    contexts.push({ attempt: context.attempt, lastEventId: context.lastEventId });
+    assert.equal(context.signal.aborted, false);
+    return { url: `${origin}/events`, method: "POST", body: bytes(`attempt-${context.attempt}`),
+      headers: context.lastEventId ? { "Last-Event-ID": context.lastEventId } : undefined };
+  });
+  const reader = events.readable.getReader(), values = [];
+  for (let index = 0; index < 3; index += 1) values.push((await reader.read()).value.data);
+  await assert.rejects(reader.read(), error => error.cause?.outcome === "err" && /attempt|budget/i.test(error.message));
+  assert.deepEqual(values, ["event-1", "event-2", "event-3"]);
+  assert.deepEqual(contexts, [
+    { attempt: 1, lastEventId: "" }, { attempt: 2, lastEventId: "cursor-1" }, { attempt: 3, lastEventId: "cursor-2" },
+  ]);
+  assert.deepEqual(requests, [
+    { id: undefined, upload: "attempt-1", method: "POST" },
+    { id: "cursor-1", upload: "attempt-2", method: "POST" },
+    { id: "cursor-2", upload: "attempt-3", method: "POST" },
+  ]);
+  assert.equal(events.lastEventId, "cursor-3", "the unterminated ID must not become a reconnect cursor");
+  assert.equal((await events.closed).outcome, "err");
+  assert.equal(f.calls.join.length, 3);
+  assert.equal(owner.live.size, 0);
+});
+
+test("reconnecting SSE clamps exact server retry values and clears the owned retry timer on cancellation", { timeout: 3000 }, async (t) => {
+  const clock = retryClock();
+  let attempt = 0;
+  const f = await fixture(t, { globals: clock, fetch: () => new Response(bodyOf([
+    `retry:${++attempt === 1 ? "9999999999999999999999999999999999999999" : "0"}\ndata:${attempt}\n\n`,
+  ]), { headers: { "content-type": "text/event-stream" } }) });
+  const owner = reconnectScope(f), events = reconnect(f, owner.scope, undefined,
+    { retryDelayMs: 5, minRetryDelayMs: 2, maxRetryDelayMs: 9 });
+  const reader = events.readable.getReader();
+  assert.equal((await reader.read()).value.data, "1");
+  const second = reader.read();
+  await turn();
+  assert.deepEqual(clock.scheduled, [9]);
+  assert.equal(clock.pending.size, 1);
+  assert.equal(f.calls.join.length, 1, "previous transport is retired before the retry timer");
+  clock.fireNext();
+  assert.equal((await second).value.data, "2");
+  const pending = reader.read();
+  const rejected = assert.rejects(pending, error => error.cause?.outcome === "cancelled");
+  await turn();
+  assert.deepEqual(clock.scheduled, [9, 2]);
+  assert.equal(events.retry, "0");
+  await events.cancel("stop reconnection");
+  await rejected;
+  assert.equal(clock.pending.size, 0);
+  assert.equal(f.calls.fetch.length, 2);
+  assert.equal((await events.closed).outcome, "cancelled");
+  assert.equal(owner.live.size, 0);
+});
+
+test("reconnecting SSE joins independent retirement before scheduling or admitting a replacement", { timeout: 3000 }, async (t) => {
+  const gate = deferred(), clock = retryClock();
+  const f = await fixture(t, { globals: clock });
+  f.cleanups.push(gate.resolve);
+  let retireCalls = 0;
+  const owner = reconnectScope(f, request => {
+    const result = f.start(request);
+    if (result.outcome !== "ok") return result;
+    const actual = result.value;
+    return ok({ ...actual, async retire() { retireCalls += 1; await gate.promise; return actual.retire(); } });
+  });
+  const events = reconnect(f, owner.scope), reader = events.readable.getReader();
+  assert.equal((await reader.read()).value.data, "test");
+  const second = reader.read();
+  await turn();
+  assert.ok(retireCalls > 0, "the test reached the independent retirement barrier");
+  assert.equal(f.calls.fetch.length, 1);
+  assert.equal(clock.pending.size, 0);
+  gate.resolve();
+  await turn();
+  assert.equal(clock.pending.size, 1);
+  clock.fireNext();
+  assert.equal((await second).value.data, "test");
+  await reader.cancel();
+  assert.equal(owner.live.size, 0);
+});
+
+for (const response of [{ status: 503 }, { headers: { "content-type": "application/json" } }]) {
+  test(`reconnecting SSE never retries protocol failure ${JSON.stringify(response)}`, { timeout: 3000 }, async (t) => {
+    const clock = retryClock(), f = await fixture(t, { ...response, globals: clock });
+    const owner = reconnectScope(f), events = reconnect(f, owner.scope);
+    await assert.rejects(events.readable.getReader().read(), error => error.cause?.failure?.code === "decode_failure");
+    assert.equal((await events.closed).outcome, "err");
+    assert.equal(f.calls.fetch.length, 1);
+    assert.equal(clock.scheduled.length, 0);
+    assert.equal(owner.live.size, 0);
+  });
+}
+
+test("reconnecting SSE cannot treat a refused retirement as transient retry permission", { timeout: 3000 }, async (t) => {
+  const clock = retryClock(), f = await fixture(t, { globals: clock });
+  const owner = reconnectScope(f, request => {
+    const admitted = f.start(request);
+    return admitted.outcome !== "ok" ? admitted : ok({ ...admitted.value,
+      retire: async () => refusal("retirement refused"),
+    });
+  });
+  const events = reconnect(f, owner.scope), reader = events.readable.getReader();
+  assert.equal((await reader.read()).value.data, "test");
+  await assert.rejects(reader.read(), error => error.cause?.failure?.message === "retirement refused");
+  assert.equal((await events.closed).outcome, "err");
+  assert.equal(f.calls.fetch.length, 1);
+  assert.equal(clock.scheduled.length, 0);
+  assert.equal(owner.live.size, 0);
+});
+
+test("reconnecting SSE refuses asynchronous request factories without network admission", { timeout: 3000 }, async (t) => {
+  const clock = retryClock(), f = await fixture(t, { globals: clock }), owner = reconnectScope(f);
+  const events = reconnect(f, owner.scope, async () => ({ url: "https://example.test/events" }));
+  await assert.rejects(events.readable.getReader().read(), error => error.cause?.failure?.code === "compatibility_rejected");
+  assert.equal((await events.closed).outcome, "err");
+  assert.equal(f.calls.fetch.length, 0);
+  assert.equal(clock.scheduled.length, 0);
+  assert.equal(owner.live.size, 0);
+});
+
+for (const phase of ["headers", "body"]) {
+  test(`reconnecting SSE treats a transport ${phase} failure as terminal rather than replay permission`, { timeout: 3000 }, async (t) => {
+    const clock = retryClock();
+    let pulls = 0;
+    const f = await fixture(t, { globals: clock, fetch: () => {
+      if (phase === "headers") return Promise.reject(new TypeError("connection interrupted"));
+      return new Response(new ReadableStream({ pull(controller) {
+        if (pulls++ === 0) controller.enqueue(bytes("id:committed\ndata:first\n\n"));
+        else controller.error(new TypeError("connection interrupted"));
+      } }, { highWaterMark: 0 }), { headers: { "content-type": "text/event-stream" } });
+    } });
+    const owner = reconnectScope(f), events = reconnect(f, owner.scope, undefined,
+      { retryDelayMs: 11, initialLastEventId: "initial" });
+    const reader = events.readable.getReader();
+    if (phase === "body") assert.equal((await reader.read()).value.data, "first");
+    await assert.rejects(reader.read(), error => error.cause?.failure?.code === "internal_failure");
+    assert.equal((await events.closed).outcome, "err");
+    assert.equal(events.lastEventId, phase === "body" ? "committed" : "initial");
+    assert.equal(events.attempts, 1);
+    assert.equal(f.calls.fetch.length, 1);
+    assert.equal(f.calls.join.length, 1);
+    assert.equal(clock.scheduled.length, 0);
+    assert.equal(owner.live.size, 0);
+  });
+}
+
+test("reconnecting SSE does not replay a deterministic response byte-cap failure", { timeout: 3000 }, async (t) => {
+  const clock = retryClock(), f = await fixture(t, { globals: clock }), owner = reconnectScope(f);
+  const events = reconnect(f, owner.scope, () => ({ url: "https://example.test/events", maxResponseBytes: 1 }));
+  await assert.rejects(events.readable.getReader().read(), error => error.cause?.failure?.code === "internal_failure");
+  assert.equal((await events.closed).outcome, "err");
+  assert.equal(events.attempts, 1);
+  assert.equal(f.calls.fetch.length, 1);
+  assert.equal(f.calls.join.length, 1);
+  assert.equal(clock.scheduled.length, 0);
+  assert.equal(owner.live.size, 0);
+});
+
+test("reconnecting SSE preserves a committed replacement-decoded ID within its raw line byte budget", { timeout: 3000 }, async (t) => {
+  const contexts = [];
+  let attempt = 0;
+  const rawId = new Uint8Array([...bytes("id:"), ...Array(7).fill(0xff), 10, 10]);
+  const f = await fixture(t, { fetch: () => new Response(bodyOf([
+    ++attempt === 1 ? rawId : bytes("data:x\n\n"),
+  ]), { headers: { "content-type": "text/event-stream" } }) });
+  const owner = reconnectScope(f), events = reconnect(f, owner.scope, context => {
+    contexts.push(context.lastEventId);
+    return { url: "https://example.test/events" };
+  }, { maxAttempts: 2, maxLineBytes: 10 });
+  const reader = events.readable.getReader(), event = (await reader.read()).value;
+  assert.equal(event.data, "x");
+  assert.equal(event.lastEventId, "\ufffd".repeat(7));
+  assert.deepEqual(contexts, ["", "\ufffd".repeat(7)]);
+  assert.equal(events.lastEventId, "\ufffd".repeat(7));
+  await reader.cancel();
+  assert.equal(owner.live.size, 0);
+  assert.equal(f.calls.join.length, 2);
+});
+
+test("reconnecting SSE refuses transient provider failures that disagree with the transport terminal", { timeout: 3000 }, async (t) => {
+  const clock = retryClock(), f = await fixture(t, { globals: clock });
+  const owner = reconnectScope(f, request => {
+    const admitted = f.start(request);
+    return admitted.outcome !== "ok" ? admitted : ok({ ...admitted.value,
+      response: async () => refusal("response claim"), closed: Promise.resolve(refusal("different transport terminal")),
+    });
+  });
+  const events = reconnect(f, owner.scope);
+  await assert.rejects(events.readable.getReader().read(), error => error.cause?.failure?.message === "response claim");
+  assert.equal((await events.closed).outcome, "err");
+  assert.equal(f.calls.fetch.length, 1);
+  assert.equal(f.calls.join.length, 1);
+  assert.equal(clock.scheduled.length, 0);
+  assert.equal(owner.live.size, 0);
+});
+
+test("reconnecting SSE cancels a legacy fetch that cannot prove independent retirement", { timeout: 3000 }, async (t) => {
+  const clock = retryClock(), f = await fixture(t, { globals: clock });
+  let cancelled = 0;
+  const owner = reconnectScope(f, request => {
+    const admitted = f.start(request);
+    if (admitted.outcome !== "ok") return admitted;
+    const { retire, ...legacy } = admitted.value;
+    return ok({ ...legacy, cancel: async reason => { cancelled += 1; return admitted.value.cancel(reason); } });
+  });
+  const events = reconnect(f, owner.scope);
+  await assert.rejects(events.readable.getReader().read(), error => error.cause?.failure?.code === "compatibility_rejected");
+  assert.equal((await events.closed).outcome, "err");
+  assert.equal(cancelled, 1);
+  assert.equal(f.calls.fetch.length, 1);
+  assert.equal(f.calls.join.length, 1);
+  assert.equal(clock.scheduled.length, 0);
+  assert.equal(owner.live.size, 0);
 });
 
 // JSON-lines uses the same owner with a distinct delimiter/UTF-8/EOF policy.
