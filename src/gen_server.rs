@@ -2237,7 +2237,9 @@ async fn run_gen_server_loop<S: GenServer>(
                 call.discard();
                 cx.trace("gen_server::drain_abort_call");
             }
-            message if is_aborted => message.discard(),
+            message @ (Envelope::Cast { .. } | Envelope::Info { .. }) if is_aborted => {
+                message.discard();
+            }
             Envelope::Cast { msg } => server.handle_cast(&cx, msg).await,
             Envelope::Info { msg } => server.handle_info(&cx, msg).await,
         }

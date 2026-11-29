@@ -1493,8 +1493,10 @@ impl ReplayRunTrace {
     }
 }
 
-/// Run the workload twice and compare its complete ordered traces, step counts,
-/// and schedule certificates. If the default trace capacity is exceeded, the
+/// Run the workload twice and compare the two runs.
+///
+/// The comparison covers the complete ordered traces, step counts, and
+/// schedule certificates. If the default trace capacity is exceeded, the
 /// result cannot be valid. Use [`validate_replay_with_config`] to set the
 /// retention budget and inspect the coverage of each run.
 pub fn validate_replay<F>(seed: u64, worker_count: usize, test: F) -> ReplayValidation
