@@ -773,14 +773,16 @@ fn push_controls_distinguish_empty_data_heartbeats_stalls_and_protocol_errors() 
         )),
         Ok(Some(PushControl::Reply(reply))) if reply == "$JS.FC.ORDERS.processor.flow"
     ));
-    assert!(matches!(
-        push_control(&message(
-            "NATS/1.0 100 Idle Heartbeat\r\n\r\n",
-            Some(PUSH_ACK_V1)
-        )),
-        Ok(None),
+    assert!(
+        matches!(
+            push_control(&message(
+                "NATS/1.0 100 Idle Heartbeat\r\n\r\n",
+                Some(PUSH_ACK_V1)
+            )),
+            Ok(None)
+        ),
         "an empty stored user message with Status headers remains data"
-    ));
+    );
     assert!(matches!(
         push_control(&message("NATS/1.0 409 Consumer Deleted\r\n\r\n", None)),
         Err(JsError::Nats(NatsError::Server(_)))

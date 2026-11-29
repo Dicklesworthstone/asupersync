@@ -1204,6 +1204,8 @@ fn legacy_state_task_keeps_cancellation_dominant_result_attribution() {
 #[test]
 fn acknowledged_cancellation_can_finish_async_cleanup_before_join_completes() {
     use asupersync::cx::ChildRegionSpec;
+    use asupersync::observability::diagnostics::Reason;
+    use asupersync::record::region::RegionState;
     use std::future::{Future, poll_fn};
     use std::task::{Wake, Waker};
 
@@ -1223,11 +1225,18 @@ fn acknowledged_cancellation_can_finish_async_cleanup_before_join_completes() {
         }
     }
 
-    struct Finalized(Arc<AtomicUsize>);
+    struct CleanupResource {
+        drops: Arc<AtomicUsize>,
+        cleanup_completed: Arc<AtomicBool>,
+        dropped_before_cleanup: Arc<AtomicBool>,
+    }
 
-    impl Drop for Finalized {
+    impl Drop for CleanupResource {
         fn drop(&mut self) {
-            self.0.fetch_add(1, Ordering::SeqCst);
+            if !self.cleanup_completed.load(Ordering::Acquire) {
+                self.dropped_before_cleanup.store(true, Ordering::Release);
+            }
+            self.drops.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -1256,8 +1265,11 @@ fn acknowledged_cancellation_can_finish_async_cleanup_before_join_completes() {
         }
         .build()
         .expect("build native cleanup runtime");
-        let finalized = Arc::new(AtomicUsize::new(0));
-        let owner_finalized = Arc::clone(&finalized);
+        let resource_drops = Arc::new(AtomicUsize::new(0));
+        let dropped_before_cleanup = Arc::new(AtomicBool::new(false));
+        let owner_resource_drops = Arc::clone(&resource_drops);
+        let owner_dropped_before_cleanup = Arc::clone(&dropped_before_cleanup);
+        let observer = runtime.handle();
 
         runtime.block_on(runtime.handle().spawn(async move {
             let cx = Cx::current().expect("runtime task installs a current Cx");
@@ -1266,10 +1278,7 @@ fn acknowledged_cancellation_can_finish_async_cleanup_before_join_completes() {
                     .open_child_region(ChildRegionSpec::inherit())
                     .await
                     .expect("open owned cleanup region");
-                region
-                    .retain_until_finalized(Finalized(Arc::clone(&owner_finalized)))
-                    .await
-                    .expect("retain the region finalizer until actual cleanup");
+                let region_id = region.region_id();
                 let mutex = Arc::new(Mutex::new(()));
                 let holder = mutex
                     .try_lock_owned()
@@ -1277,10 +1286,20 @@ fn acknowledged_cancellation_can_finish_async_cleanup_before_join_completes() {
                 let cleanup_completed = Arc::new(AtomicBool::new(false));
                 let waiter_mutex = Arc::clone(&mutex);
                 let waiter_cleanup_completed = Arc::clone(&cleanup_completed);
+                // This external-crate test observes task-owned cleanup through
+                // public APIs. Actual registered region finalizers are covered
+                // by native_masked_cleanup_repolls_do_not_republish_cancel_wakes
+                // in the Cx unit tests; their registration helper is private.
+                let resource = CleanupResource {
+                    drops: Arc::clone(&owner_resource_drops),
+                    cleanup_completed: Arc::clone(&cleanup_completed),
+                    dropped_before_cleanup: Arc::clone(&owner_dropped_before_cleanup),
+                };
                 let (entered, mut operation_parked) = oneshot::channel();
                 let (parked, mut cleanup_parked) = oneshot::channel();
                 let (release, mut cleanup) = oneshot::channel::<u32>();
                 let child_body = move |waiter_cx: Cx| async move {
+                    let _resource = resource;
                     let result = witness_pending(
                         OwnedMutexGuard::lock(waiter_mutex, &waiter_cx),
                         entered,
@@ -1361,22 +1380,64 @@ fn acknowledged_cancellation_can_finish_async_cleanup_before_join_completes() {
                     .expect("acknowledged cancellation must reach parked masked cleanup");
                 assert!(!waiter.is_finished(), "parked cleanup must keep the task live");
                 assert!(!cleanup_completed.load(Ordering::Acquire));
-                assert_eq!(owner_finalized.load(Ordering::SeqCst), 0);
+                assert_eq!(owner_resource_drops.load(Ordering::SeqCst), 0);
                 assert_eq!(
                     mutex.waiters(),
                     0,
                     "cleanup must unlink the mutex waiter before the holder unlocks",
                 );
 
+                let waiter_id = waiter.task_id();
                 let mut join = std::pin::pin!(waiter.join(&cx));
+                let mut close = std::pin::pin!(region.close());
                 poll_fn(|task| {
                     assert!(
                         join.as_mut().poll(task).is_pending(),
                         "the typed result must not publish before cleanup finishes",
                     );
+                    assert!(
+                        close.as_mut().poll(task).is_pending(),
+                        "region close must wait for the parked cleanup task",
+                    );
                     Poll::Ready(())
                 })
                 .await;
+
+                // A first Pending can mean only that Close is still queued.
+                // Observe the real close transition before asserting that the
+                // externally parked child prevents quiescence.
+                loop {
+                    let explanation = observer
+                        .diagnostics()
+                        .expect("cleanup runtime is still alive")
+                        .explain_region_open(region_id);
+                    assert!(
+                        matches!(
+                            explanation.region_state,
+                            Some(RegionState::Open | RegionState::Closing | RegionState::Draining)
+                        ),
+                        "region must not finalize or retire while cleanup is parked: {explanation:?}",
+                    );
+                    if explanation.region_state != Some(RegionState::Open) {
+                        assert!(
+                            explanation.reasons.iter().any(|reason| matches!(
+                                reason,
+                                Reason::TaskRunning { task_id, .. } if *task_id == waiter_id
+                            )),
+                            "the parked child must be an actual close blocker: {explanation:?}",
+                        );
+                        break;
+                    }
+                    yield_now().await;
+                }
+                poll_fn(|task| {
+                    assert!(join.as_mut().poll(task).is_pending());
+                    assert!(close.as_mut().poll(task).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                assert!(!cleanup_completed.load(Ordering::Acquire));
+                assert_eq!(owner_resource_drops.load(Ordering::SeqCst), 0);
                 release
                     .send_blocking(37)
                     .expect("release the genuinely parked cleanup receiver");
@@ -1390,17 +1451,20 @@ fn acknowledged_cancellation_can_finish_async_cleanup_before_join_completes() {
                     "a task that acknowledged cancellation must finish asynchronous protocol cleanup",
                 );
                 assert_eq!(mutex.waiters(), 0);
+                assert_eq!(owner_resource_drops.load(Ordering::SeqCst), 1);
+                assert!(!owner_dropped_before_cleanup.load(Ordering::Acquire));
                 drop(holder);
-                region.close().await.expect("cleanup region must retire");
+                close.await.expect("cleanup region must retire");
             })
             .await
             .expect("native masked cleanup and region retirement must complete");
         }));
         assert_eq!(
-            finalized.load(Ordering::SeqCst),
+            resource_drops.load(Ordering::SeqCst),
             1,
-            "cleanup region finalizer must run exactly once; workers={workers} local={local}",
+            "child-owned resource must drop exactly once; workers={workers} local={local}",
         );
+        assert!(!dropped_before_cleanup.load(Ordering::Acquire));
         // The spawned parent can publish its result before its worker retires
         // the task record. Observe actual drain instead of racing that tail.
         let report = runtime.shutdown_drained(Duration::from_secs(5));
