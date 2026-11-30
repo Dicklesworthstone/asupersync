@@ -20,6 +20,7 @@ fn policy() -> FilePolicy {
         data_bytes: 64,
         journal_bytes: 4096,
         snapshots: 16,
+        profile: FileProfile::Legacy,
     }
 }
 
@@ -230,4 +231,143 @@ fn selective_revocation_reopens_as_a_durable_tombstone_without_retiring_a_siblin
     assert_eq!(retired.retired, Some(Retirement::SessionRevoked));
     assert_eq!(Retirement::SessionRevoked.label(), "session_revoked");
     assert_eq!(std::fs::read(&path).unwrap(), history);
+}
+
+#[test]
+fn compact_claims_keep_their_profile_and_charge_intent_storage_across_restart() {
+    let (path, inbox) = fixture();
+    let compact = FilePolicy {
+        profile: FileProfile::Compact,
+        ..policy()
+    };
+    // Exactly one legacy WAL and one compact WAL plus its two intent slots fit.
+    Catalog::initialize(&path, 3, policy().journal_bytes + compact.storage_bytes()).unwrap();
+    let catalog = Catalog::open(&path).unwrap();
+    let (legacy, _) = catalog.admit(key(1), &inbox, policy()).unwrap();
+    let (entry, fresh) = catalog.admit(key(2), &inbox, compact).unwrap();
+    assert!(fresh);
+    assert!(catalog.intent_path(&legacy).is_none());
+    assert_eq!(
+        catalog.intent_path(&entry).unwrap().file_name().unwrap(),
+        "transfer-0000000000000001.intent"
+    );
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(bytes[HEADER as usize + 125], 0);
+    assert_eq!(bytes[(HEADER + RECORD) as usize + 125], 1);
+    assert_eq!(
+        catalog.admit(key(3), &inbox, policy()).unwrap_err().kind(),
+        io::ErrorKind::StorageFull
+    );
+    assert!(!catalog.failed());
+    drop(catalog);
+    let catalog = Catalog::open(&path).unwrap();
+    // A daemon restart with legacy CLI defaults cannot change an existing key.
+    let (again, fresh) = catalog.admit(key(2), &inbox, policy()).unwrap();
+    assert!(!fresh);
+    assert_eq!(again, entry);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    catalog.retire(key(2), Retirement::Idle).unwrap();
+    drop(catalog);
+    let catalog = Catalog::open(&path).unwrap();
+    assert_eq!(catalog.entries()[1].policy.profile, FileProfile::Compact);
+    assert_eq!(
+        catalog.admit(key(3), &inbox, policy()).unwrap_err().kind(),
+        io::ErrorKind::StorageFull
+    );
+}
+
+#[test]
+fn compact_intent_is_reserved_before_claim_or_file_creation() {
+    let (path, inbox) = fixture();
+    let compact = FilePolicy {
+        profile: FileProfile::Compact,
+        ..policy()
+    };
+    Catalog::initialize(&path, 1, compact.storage_bytes() - 1).unwrap();
+    let catalog = Catalog::open(&path).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    assert_eq!(
+        catalog.admit(key(1), &inbox, compact).unwrap_err().kind(),
+        io::ErrorKind::StorageFull
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(catalog.entries().is_empty());
+    assert!(std::fs::read_dir(&inbox).unwrap().next().is_none());
+    assert_eq!(std::fs::read_dir(catalog.parent()).unwrap().count(), 1);
+}
+
+#[test]
+fn compact_census_accepts_only_its_claimed_private_bounded_intent() {
+    use asupersync::net::atp::sdk::native_auth::live::commit::resume::receiver_journal::file::ReceiverJournalFile;
+
+    let (path, inbox) = fixture();
+    let compact = FilePolicy {
+        profile: FileProfile::Compact,
+        ..policy()
+    };
+    Catalog::initialize(&path, 1, compact.storage_bytes()).unwrap();
+    let catalog = Catalog::open(&path).unwrap();
+    let (entry, _) = catalog.admit(key(1), &inbox, compact).unwrap();
+    let intent = catalog.intent_path(&entry).unwrap();
+    let journal = ReceiverJournalFile::create_new_compact(
+        &catalog.wal_path(&entry),
+        &entry.data_path(&inbox),
+        &intent,
+        entry.policy.compact_limits(),
+    )
+    .unwrap();
+    assert_eq!(std::fs::metadata(&intent).unwrap().len(), COMPACT_INTENT_BYTES);
+    drop(journal);
+    drop(catalog);
+    assert!(Catalog::open(&path).is_ok());
+    std::fs::set_permissions(&intent, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(Catalog::open(&path).is_err());
+    std::fs::set_permissions(&intent, std::fs::Permissions::from_mode(0o600)).unwrap();
+    OpenOptions::new()
+        .write(true)
+        .open(&intent)
+        .unwrap()
+        .set_len(COMPACT_INTENT_BYTES + 1)
+        .unwrap();
+    assert!(Catalog::open(&path).is_err());
+
+    let (path, inbox) = fixture();
+    Catalog::initialize(&path, 1, policy().storage_bytes()).unwrap();
+    let catalog = Catalog::open(&path).unwrap();
+    catalog.admit(key(1), &inbox, policy()).unwrap();
+    let unexpected = catalog.parent().join("transfer-0000000000000000.intent");
+    std::fs::write(&unexpected, b"unclaimed").unwrap();
+    drop(catalog);
+    assert!(Catalog::open(&path).is_err());
+    assert_eq!(std::fs::read(unexpected).unwrap(), b"unclaimed");
+}
+
+#[test]
+fn unknown_profiles_and_retirement_profile_changes_are_refused() {
+    for (offset, marker, retire) in [(125, 2, false), (126, 1, false), (125, 1, true)] {
+        let (path, inbox) = fixture();
+        Catalog::initialize(&path, 1, COMPACT_INTENT_BYTES + policy().journal_bytes).unwrap();
+        let catalog = Catalog::open(&path).unwrap();
+        catalog.admit(key(1), &inbox, policy()).unwrap();
+        if retire {
+            catalog.retire(key(1), Retirement::Idle).unwrap();
+        }
+        drop(catalog);
+        let mut bytes = std::fs::read(&path).unwrap();
+        // Recompute the checksum so this exercises semantic validation.
+        let mut previous = bytes[48..HEADER as usize].try_into().unwrap();
+        for (index, record) in bytes[HEADER as usize..]
+            .chunks_mut(RECORD as usize)
+            .enumerate()
+        {
+            if index == usize::from(retire) {
+                record[offset] = marker;
+            }
+            previous = checksum(&previous, &record[..BODY]);
+            record[BODY..].copy_from_slice(&previous);
+        }
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(Catalog::open(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
 }

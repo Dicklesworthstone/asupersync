@@ -3,7 +3,7 @@
 //! This adapter owns persistent claims, all-session disk admission and retirement.
 
 use super::super::journal_catalog::{
-    Catalog, Entry, FilePolicy, Retirement, recorded_directory_matches,
+    Catalog, Entry, FilePolicy, FileProfile, Retirement, recorded_directory_matches,
 };
 use super::super::settings::{self, ServeConfig, invalid};
 use super::super::{INBOX_OWNERSHIP, emit, receipt_json, runtime, storage};
@@ -37,7 +37,7 @@ use signal_hook::iterator::Signals;
 use std::collections::BTreeMap;
 use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -48,6 +48,10 @@ pub(in super::super) struct JournalOptions {
     journal_snapshots: u32,
     #[arg(long)]
     journal_bytes: u64,
+    /// File profile for new sessions; recorded profiles are retained on restart.
+    /// Compact reserves an additional 131328 intent bytes per catalog key.
+    #[arg(long, value_enum, default_value = "legacy")]
+    journal_profile: FileProfile,
 }
 impl JournalOptions {
     fn policy(self, maximum: u64) -> io::Result<FilePolicy> {
@@ -55,6 +59,7 @@ impl JournalOptions {
             data_bytes: maximum,
             journal_bytes: self.journal_bytes,
             snapshots: self.journal_snapshots,
+            profile: self.journal_profile,
         };
         policy.validate()?;
         Ok(policy)
@@ -69,6 +74,28 @@ struct Tracked {
     observer: ReceiverJournalObserver,
 }
 type Observers = Arc<Mutex<BTreeMap<ResumeSessionKey, Tracked>>>;
+
+/// Open only the profile and original paths bound by the durable catalog claim.
+/// A failed reopen never falls back to creation or resets any persisted budget.
+fn open_journal(
+    catalog: &Catalog,
+    entry: &Entry,
+    data: &Path,
+    fresh: bool,
+) -> io::Result<ReceiverJournalFile> {
+    let wal = catalog.wal_path(entry);
+    match (catalog.intent_path(entry), fresh) {
+        (Some(intent), true) => ReceiverJournalFile::create_new_compact(
+            &wal,
+            data,
+            &intent,
+            entry.policy.compact_limits(),
+        ),
+        (Some(intent), false) => ReceiverJournalFile::open_existing_compact(&wal, data, &intent),
+        (None, true) => ReceiverJournalFile::create_new(&wal, data, entry.policy.limits()),
+        (None, false) => ReceiverJournalFile::open_existing(&wal, data),
+    }
+}
 
 /// Reserve growth for every restorable entry, not just currently connected ones.
 /// The ordinary locked inventory already counts existing entries and bytes.
@@ -230,15 +257,13 @@ async fn serve_loop(
                 // Durable catalog admission is BEFORE quota and create-only files.
                 // A prior key cannot fall back from reopen into create_new.
                 let (entry, fresh) = catalog.admit(key, &inbox.directory, policy)?;
-                let wal = catalog.wal_path(&entry);
                 let data = entry.data_path(&inbox.directory);
-                let journal = if fresh {
+                if fresh {
                     inbox.reserve_private_file(entry.policy.data_bytes, None)?;
-                    ReceiverJournalFile::create_new(&wal, &data, entry.policy.limits())?
-                } else {
-                    // All retained growth was charged before listener readiness.
-                    ReceiverJournalFile::open_existing(&wal, &data)?
-                };
+                }
+                // All retained data growth was charged before listener readiness;
+                // the catalog charges the WAL and any compact intent file.
+                let journal = open_journal(&catalog, &entry, &data, fresh)?;
                 Ok((entry, journal))
             })
             .await?;
@@ -269,6 +294,7 @@ async fn serve_loop(
         "profile": String::from_utf8_lossy(RESUMABLE_LIVE_ALPN), "atomic_publication": false,
         "partial_restoration": true, "session_preallocated": false,
         "maximum_catalog_keys": catalog.maximum_keys(), "maximum_total_journal_bytes": catalog.maximum_wal(),
+        "new_session_journal_profile": policy.profile.label(),
         "max_connections": limits.max_connections, "max_sessions": limits.max_sessions,
         "revocation_generation": revocations.as_ref().map(RevocationPolicy::generation)}),
     )?;
@@ -598,6 +624,7 @@ fn observation_json(observed: &Tracked) -> Value {
         Err(_) => ("persistence_unconfirmed", None),
     };
     json!({"catalog_id": observed.entry.id, "status": status, "checkpoint": saved,
+        "journal_profile": observed.entry.policy.profile.label(),
         "atomic_publication": false, "data_visibility": "private_in_place"})
 }
 fn journal_event(completion: &ResumeServiceCompletion, observed: Option<&Tracked>) -> Value {

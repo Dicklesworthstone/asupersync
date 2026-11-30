@@ -7,7 +7,9 @@
 
 use super::settings::invalid;
 use asupersync::net::atp::sdk::NativeClientCertificateId;
-use asupersync::net::atp::sdk::native_auth::live::commit::resume::receiver_journal::file::ReceiverFileLimits;
+use asupersync::net::atp::sdk::native_auth::live::commit::resume::receiver_journal::file::{
+    ReceiverCompactFileLimits, ReceiverFileLimits,
+};
 use asupersync::net::atp::sdk::native_auth::live::commit::resume::service::ResumeSessionKey;
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
@@ -23,17 +25,48 @@ const MAGIC: &[u8; 8] = b"ATPCAT01";
 const HEADER: u64 = 80;
 const RECORD: u64 = 160;
 const BODY: usize = 128;
+// The compact receiver profile's two fixed pending-epoch slots live outside
+// its WAL. Reserve both for every claim, including disconnected/retired keys.
+pub(super) const COMPACT_INTENT_BYTES: u64 = 131_328;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+#[repr(u8)]
+pub(super) enum FileProfile {
+    #[default]
+    Legacy = 0,
+    Compact = 1,
+}
+impl FileProfile {
+    fn decode(value: u8) -> io::Result<Self> {
+        match value {
+            0 => Ok(Self::Legacy),
+            1 => Ok(Self::Compact),
+            _ => Err(invalid("unknown receiver journal profile")),
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Legacy => "legacy",
+            Self::Compact => "compact",
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct FilePolicy {
     pub data_bytes: u64,
     pub journal_bytes: u64,
     pub snapshots: u32,
+    pub profile: FileProfile,
 }
 impl FilePolicy {
     pub fn validate(self) -> io::Result<()> {
-        if !(96..=128 * 1024 * 1024).contains(&self.journal_bytes)
-            || !(1..=65_536).contains(&self.snapshots)
+        let (header, snapshots) = match self.profile {
+            FileProfile::Legacy => (96, 65_536),
+            FileProfile::Compact => (128, 1_048_576),
+        };
+        if !(header..=128 * 1024 * 1024).contains(&self.journal_bytes)
+            || !(1..=snapshots).contains(&self.snapshots)
         {
             return Err(invalid("invalid per-session receiver journal limits"));
         }
@@ -45,6 +78,23 @@ impl FilePolicy {
             max_journal_bytes: self.journal_bytes,
             max_snapshots: self.snapshots,
         }
+    }
+    pub fn compact_limits(self) -> ReceiverCompactFileLimits {
+        ReceiverCompactFileLimits {
+            max_data_bytes: self.data_bytes,
+            max_journal_bytes: self.journal_bytes,
+            max_snapshots: self.snapshots,
+        }
+    }
+    /// Total persistent charge after `validate`; the per-file cap bounds this
+    /// addition. Aggregate admission and replay use checked addition separately.
+    pub fn storage_bytes(self) -> u64 {
+        self.journal_bytes
+            + if self.profile == FileProfile::Compact {
+                COMPACT_INTENT_BYTES
+            } else {
+                0
+            }
     }
 }
 
@@ -101,6 +151,10 @@ impl Entry {
     }
     fn wal_name(&self) -> String {
         format!("transfer-{:016x}.wal", self.id)
+    }
+    fn intent_name(&self) -> Option<String> {
+        (self.policy.profile == FileProfile::Compact)
+            .then(|| format!("transfer-{:016x}.intent", self.id))
     }
 }
 
@@ -259,7 +313,7 @@ impl Catalog {
             state.file.read_exact(&mut record)?;
             if number(&record, 0) != state.records
                 || record[9..16] != [0; 7]
-                || record[125..128] != [0; 3]
+                || record[126..128] != [0; 2]
                 || record[BODY..] != checksum(&state.hash, &record[..BODY])
             {
                 return Err(invalid("invalid receiver catalog record"));
@@ -279,6 +333,7 @@ impl Catalog {
                     snapshots: u32::from_be_bytes(
                         record[120..124].try_into().expect("fixed snapshots"),
                     ),
+                    profile: FileProfile::decode(record[125])?,
                 },
                 retired: Retirement::decode(record[124])?,
             };
@@ -291,7 +346,7 @@ impl Catalog {
                 {
                     state.reserved_wal = state
                         .reserved_wal
-                        .checked_add(entry.policy.journal_bytes)
+                        .checked_add(entry.policy.storage_bytes())
                         .filter(|bytes| *bytes <= maximum_wal)
                         .ok_or_else(|| invalid("receiver catalog WAL budget exceeded"))?;
                     state.entries.insert(entry.key, entry);
@@ -347,23 +402,25 @@ impl Catalog {
         Ok(())
     }
     fn census(&self, state: &State) -> io::Result<()> {
-        let by_name: BTreeMap<_, _> = state
-            .entries
-            .values()
-            .map(|entry| (entry.wal_name(), entry))
-            .collect();
+        let mut by_name = BTreeMap::new();
+        for entry in state.entries.values() {
+            by_name.insert(entry.wal_name(), entry.policy.journal_bytes);
+            if let Some(name) = entry.intent_name() {
+                by_name.insert(name, COMPACT_INTENT_BYTES);
+            }
+        }
         let mut count = 0;
         for item in std::fs::read_dir(self.parent())? {
             let item = item?;
             count += 1;
-            if count > state.entries.len() + 1 {
+            if count > by_name.len() + 1 {
                 return Err(invalid("untracked receiver catalog files"));
             }
             if item.file_name() == self.path.file_name().expect("catalog filename") {
                 continue;
             }
             let name = item.file_name();
-            let entry = name
+            let maximum_bytes = name
                 .to_str()
                 .and_then(|name| by_name.get(name))
                 .ok_or_else(|| invalid("unknown file in dedicated receiver WAL directory"))?;
@@ -371,7 +428,7 @@ impl Catalog {
             if !metadata.is_file()
                 || metadata.nlink() != 1
                 || metadata.permissions().mode() & 0o077 != 0
-                || metadata.len() > entry.policy.journal_bytes
+                || metadata.len() > *maximum_bytes
             {
                 return Err(invalid("receiver catalog contains an invalid WAL file"));
             }
@@ -383,6 +440,9 @@ impl Catalog {
     }
     pub fn wal_path(&self, entry: &Entry) -> PathBuf {
         self.parent().join(entry.wal_name())
+    }
+    pub fn intent_path(&self, entry: &Entry) -> Option<PathBuf> {
+        entry.intent_name().map(|name| self.parent().join(name))
     }
     pub fn maximum_keys(&self) -> u32 {
         self.maximum_keys
@@ -420,7 +480,7 @@ impl Catalog {
         }
         let reserved = state
             .reserved_wal
-            .checked_add(policy.journal_bytes)
+            .checked_add(policy.storage_bytes())
             .filter(|bytes| *bytes <= self.maximum_wal);
         if state.entries.len() >= self.maximum_keys as usize || reserved.is_none() {
             return Err(io::Error::from(io::ErrorKind::StorageFull));
@@ -505,6 +565,10 @@ impl Catalog {
         }
         record[120..124].copy_from_slice(&entry.policy.snapshots.to_be_bytes());
         record[124] = entry.retired.map_or(0, |reason| reason as u8);
+        // Legacy claims keep the original zero reserved byte. An opt-in
+        // compact claim is explicit and old readers refuse it, never reopen it
+        // with the incompatible legacy file profile.
+        record[125] = entry.policy.profile as u8;
         let hash = checksum(&state.hash, &record[..BODY]);
         record[BODY..].copy_from_slice(&hash);
         state.file.seek(SeekFrom::End(0))?;
