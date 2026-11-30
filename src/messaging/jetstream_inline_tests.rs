@@ -2683,6 +2683,441 @@ where
     server.join().expect("server thread join")
 }
 
+mod conditional_publish_tests {
+    use super::*;
+
+    fn read_header_request(stream: &mut std::net::TcpStream) -> (PushWireRequest, Vec<u8>) {
+        use std::io::Read;
+
+        let (inbox, sid) = push_read_subscription(stream);
+        let line = String::from_utf8(read_crlf_line(stream)).expect("conditional HPUB UTF-8");
+        let parts: Vec<_> = line.split_whitespace().collect();
+        assert_eq!(parts.len(), 5, "{line}");
+        assert_eq!(parts[0], "HPUB", "{line}");
+        assert_eq!(parts[2], inbox, "{line}");
+        let header_size: usize = parts[3].parse().expect("HPUB header length");
+        let total_size: usize = parts[4].parse().expect("HPUB total length");
+        assert!(header_size <= total_size);
+        let mut body = vec![0; total_size];
+        stream.read_exact(&mut body).expect("conditional request body");
+        let mut crlf = [0; 2];
+        stream.read_exact(&mut crlf).expect("conditional request terminator");
+        assert_eq!(&crlf, b"\r\n");
+        let payload = body.split_off(header_size);
+        (
+            PushWireRequest {
+                subject: parts[1].to_string(),
+                inbox,
+                sid,
+                payload,
+            },
+            body,
+        )
+    }
+
+    fn assert_no_publish_permit(context: &JetStreamContext) {
+        assert_eq!(
+            context
+                .publish_backpressure
+                .in_flight_publishes
+                .load(Ordering::Acquire),
+            0,
+        );
+    }
+
+    #[test]
+    fn all_conditions_reach_the_wire_and_duplicate_ack_is_preserved() {
+        for supervised in [false, true] {
+            run_push_wire_test(
+                supervised,
+                |stream| {
+                    for duplicate in [false, true] {
+                        let (request, headers) = read_header_request(stream);
+                        assert_eq!(request.subject, "orders.created");
+                        assert_eq!(request.payload, b"\0order\r\n\xff");
+                        if duplicate {
+                            // This replay retains its own prior publication
+                            // identity and has no stale numeric expectation.
+                            assert_eq!(
+                                headers,
+                                concat!(
+                                    "NATS/1.0\r\n",
+                                    "Nats-Msg-Id: archived-order\r\n",
+                                    "Nats-Expected-Stream: ORDERS\r\n",
+                                    "Nats-Expected-Last-Msg-Id: archived-base\r\n",
+                                    "\r\n",
+                                ).as_bytes(),
+                            );
+                        } else {
+                            assert_eq!(
+                                headers,
+                                concat!(
+                                    "NATS/1.0\r\n",
+                                    "Nats-Msg-Id: order 42\r\n",
+                                    "Nats-Expected-Stream: ORDERS\r\n",
+                                    "Nats-Expected-Last-Sequence: 41\r\n",
+                                    "Nats-Expected-Last-Subject-Sequence: 17\r\n",
+                                    "Nats-Expected-Last-Msg-Id: order 41\r\n",
+                                    "\r\n",
+                                ).as_bytes(),
+                            );
+                        }
+                        let sequence = if duplicate { 7 } else { 42 };
+                        let reply = format!(
+                            "{{\"stream\":\"ORDERS\",\"seq\":{sequence},\"duplicate\":{duplicate}}}"
+                        );
+                        push_send_response(stream, &request, reply.as_bytes());
+                        push_expect_unsubscribe(stream, &request.sid);
+                    }
+                },
+                |cx, addr| async move {
+                    let mut context = push_test_context(&cx, addr).await;
+                    let options = PublishOptions::new()
+                        .message_id("order 42")
+                        .expected_stream("ORDERS")
+                        .expected_last_sequence(41)
+                        .expected_last_subject_sequence(17)
+                        .expected_last_message_id("order 41");
+                    for duplicate in [false, true] {
+                        let ack = context
+                            .publish_with_options(
+                                &cx,
+                                "orders.created",
+                                b"\0order\r\n\xff",
+                                if duplicate {
+                                    PublishOptions::new()
+                                        .message_id("archived-order")
+                                        .expected_stream("ORDERS")
+                                        .expected_last_message_id("archived-base")
+                                } else {
+                                    options.clone()
+                                },
+                            )
+                            .await
+                            .expect("conditional publish acknowledgement");
+                        assert_eq!(ack.stream, "ORDERS");
+                        assert_eq!(ack.seq, if duplicate { 7 } else { 42 });
+                        assert_eq!(ack.duplicate, duplicate);
+                        assert_no_publish_permit(&context);
+                    }
+                    context.client().close(&cx).await.expect("close conditional client");
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn zero_and_max_sequences_are_exact_and_broker_refusal_does_not_retry() {
+        for supervised in [false, true] {
+            run_push_wire_test(
+                supervised,
+                |stream| {
+                    for sequence in [0, u64::MAX, 1] {
+                        let (request, headers) = read_header_request(stream);
+                        assert_eq!(request.subject, "orders.created");
+                        assert_eq!(request.payload, b"order");
+                        assert_eq!(
+                            headers,
+                            format!(
+                                "NATS/1.0\r\nNats-Expected-Last-Sequence: {sequence}\r\nNats-Expected-Last-Subject-Sequence: {sequence}\r\n\r\n"
+                            ).as_bytes(),
+                        );
+                        if sequence == u64::MAX {
+                            push_send_response(
+                                stream,
+                                &request,
+                                br#"{"error":{"code":400,"err_code":10071,"description":"wrong last sequence: 1"}}"#,
+                            );
+                        } else {
+                            let reply = format!(
+                                "{{\"stream\":\"ORDERS\",\"seq\":{}}}",
+                                sequence + 1,
+                            );
+                            push_send_response(stream, &request, reply.as_bytes());
+                        }
+                        push_expect_unsubscribe(stream, &request.sid);
+                    }
+                },
+                |cx, addr| async move {
+                    let mut context = push_test_context(&cx, addr).await;
+                    for sequence in [0, u64::MAX, 1] {
+                        let result = context
+                            .publish_with_options(
+                                &cx,
+                                "orders.created",
+                                b"order",
+                                PublishOptions::new()
+                                    .expected_last_sequence(sequence)
+                                    .expected_last_subject_sequence(sequence),
+                            )
+                            .await;
+                        if sequence == u64::MAX {
+                            assert!(matches!(
+                                result,
+                                Err(JsError::Api { code: 400, ref description })
+                                    if description == "wrong last sequence: 1"
+                            ));
+                        } else {
+                            assert_eq!(result.expect("accepted condition").seq, sequence + 1);
+                        }
+                        assert_no_publish_permit(&context);
+                    }
+                    context.client().close(&cx).await.expect("close sequence client");
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn default_options_keep_the_plain_pub_request_path() {
+        for supervised in [false, true] {
+            run_push_wire_test(
+                supervised,
+                |stream| {
+                    let request = push_read_request(stream);
+                    assert_eq!(request.subject, "orders.created");
+                    assert_eq!(request.payload, b"plain");
+                    push_send_response(stream, &request, br#"{"stream":"ORDERS","seq":1}"#);
+                    push_expect_unsubscribe(stream, &request.sid);
+                },
+                |cx, addr| async move {
+                    let mut context = push_test_context(&cx, addr).await;
+                    let ack = context
+                        .publish_with_options(
+                            &cx,
+                            "orders.created",
+                            b"plain",
+                            PublishOptions::default(),
+                        )
+                        .await
+                        .expect("plain publish with default options");
+                    assert_eq!(ack.seq, 1);
+                    assert!(!ack.duplicate);
+                    assert_no_publish_permit(&context);
+                    context.client().close(&cx).await.expect("close plain client");
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn unrepresentable_string_conditions_are_refused_before_any_wire_request() {
+        for supervised in [false, true] {
+            run_push_wire_test(
+                supervised,
+                |_| {},
+                |cx, addr| async move {
+                    let mut context = push_test_context(&cx, addr).await;
+                    for invalid in [
+                        "",
+                        " ",
+                        " id",
+                        "id ",
+                        "\tid",
+                        "id\t",
+                        "id\0suffix",
+                        "id\x7fsuffix",
+                        "id\nNats-Expected-Stream: OTHER",
+                        "id\r\nNats-Expected-Stream: OTHER",
+                        "\u{a0}id",
+                        "id\u{2003}",
+                    ] {
+                        for options in [
+                            PublishOptions::new().message_id(invalid),
+                            PublishOptions::new().expected_last_message_id(invalid),
+                        ] {
+                            assert!(matches!(
+                                context
+                                    .publish_with_options(&cx, "orders.created", b"order", options)
+                                    .await,
+                                Err(JsError::InvalidConfig(_))
+                            ), "invalid ID {invalid:?}");
+                            assert_no_publish_permit(&context);
+                        }
+                    }
+                    for invalid in ["", " ", " ORDERS", "ORDERS ", "orders.*", "ORDERS\r\nOther: 1"] {
+                        assert!(matches!(
+                            context
+                                .publish_with_options(
+                                    &cx,
+                                    "orders.created",
+                                    b"order",
+                                    PublishOptions::new().expected_stream(invalid),
+                                )
+                                .await,
+                            Err(JsError::InvalidConfig(_))
+                        ), "invalid stream {invalid:?}");
+                        assert_no_publish_permit(&context);
+                    }
+                    context.client().close(&cx).await.expect("close invalid-options client");
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn cancelled_owner_and_emergency_pressure_refuse_before_wire() {
+        for supervised in [false, true] {
+            run_push_wire_test(
+                supervised,
+                |_| {},
+                |cx, addr| async move {
+                    let mut context = push_test_context(&cx, addr).await;
+                    let owner = Cx::for_testing();
+                    owner.cancel_with(
+                        crate::types::CancelKind::User,
+                        Some("cancel conditional publish before admission"),
+                    );
+                    assert!(matches!(
+                        context
+                            .publish_with_options(
+                                &owner,
+                                "orders.created",
+                                b"order",
+                                PublishOptions::new().expected_last_sequence(0),
+                            )
+                            .await,
+                        Err(JsError::Nats(NatsError::Cancelled))
+                    ));
+                    assert_no_publish_permit(&context);
+
+                    let pressured = cx.clone().with_pressure(Arc::new(
+                        crate::types::SystemPressure::with_headroom(0.0),
+                    ));
+                    assert!(matches!(
+                        context
+                            .publish_with_options(
+                                &pressured,
+                                "orders.created",
+                                b"order",
+                                PublishOptions::new().expected_last_subject_sequence(0),
+                            )
+                            .await,
+                        Err(JsError::Api { code: 429, .. })
+                    ));
+                    assert_no_publish_permit(&context);
+                    context.client().close(&cx).await.expect("close refused client");
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn mismatched_ack_stream_is_not_accepted_as_the_requested_condition() {
+        for supervised in [false, true] {
+            run_push_wire_test(
+                supervised,
+                |stream| {
+                    let (request, headers) = read_header_request(stream);
+                    assert_eq!(
+                        headers,
+                        b"NATS/1.0\r\nNats-Expected-Stream: ORDERS\r\n\r\n",
+                    );
+                    push_send_response(stream, &request, br#"{"stream":"OTHER","seq":1}"#);
+                    push_expect_unsubscribe(stream, &request.sid);
+                },
+                |cx, addr| async move {
+                    let mut context = push_test_context(&cx, addr).await;
+                    assert!(matches!(
+                        context
+                            .publish_with_options(
+                                &cx,
+                                "orders.created",
+                                b"order",
+                                PublishOptions::new().expected_stream("ORDERS"),
+                            )
+                            .await,
+                        Err(JsError::ParseError(ref description))
+                            if description == "PubAck stream does not match the expected stream"
+                    ));
+                    assert_no_publish_permit(&context);
+                    context.client().close(&cx).await.expect("close mismatched-ack client");
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn abandoned_conditional_publish_releases_credit_and_retires_its_inbox() {
+        for cancel in [false, true] {
+            let (seen_tx, mut seen_rx) = crate::channel::oneshot::channel();
+            run_push_wire_test(
+                true,
+                move |stream| {
+                    let (abandoned, headers) = read_header_request(stream);
+                    assert_eq!(
+                        headers,
+                        b"NATS/1.0\r\nNats-Expected-Last-Sequence: 0\r\n\r\n",
+                    );
+                    seen_tx.send_blocking(()).expect("report conditional request");
+                    push_expect_unsubscribe(stream, &abandoned.sid);
+                    push_expect_publish(stream, "publish.cleanup", b"done");
+                    let (next, _) = read_header_request(stream);
+                    assert_ne!(next.inbox, abandoned.inbox);
+                    assert_ne!(next.sid, abandoned.sid);
+                    push_send_response(stream, &next, br#"{"stream":"ORDERS","seq":2}"#);
+                    push_expect_unsubscribe(stream, &next.sid);
+                },
+                move |cx, addr| async move {
+                    let mut context = push_test_context(&cx, addr).await;
+                    context.publish_backpressure.policy.max_in_flight_publishes = 1;
+                    let owner = Cx::for_testing();
+                    let mut publication = Box::pin(context.publish_with_options(
+                        &owner,
+                        "orders.created",
+                        b"ambiguous",
+                        PublishOptions::new().expected_last_sequence(0),
+                    ));
+                    {
+                        let mut seen = std::pin::pin!(seen_rx.recv(&cx));
+                        std::future::poll_fn(|task| {
+                            assert!(publication.as_mut().poll(task).is_pending());
+                            seen.as_mut().poll(task)
+                        })
+                        .await
+                        .expect("broker observed the conditional publish");
+                    }
+                    if cancel {
+                        owner.cancel_with(
+                            crate::types::CancelKind::User,
+                            Some("abandon conditional publish wait"),
+                        );
+                        assert!(matches!(
+                            publication.await,
+                            Err(JsError::Nats(NatsError::Cancelled))
+                        ));
+                    } else {
+                        drop(publication);
+                    }
+                    assert_no_publish_permit(&context);
+                    // A healthy caller lets the supervisor finish remote
+                    // inbox retirement before admitting the next request.
+                    context
+                        .client()
+                        .publish(&cx, "publish.cleanup", b"done")
+                        .await
+                        .expect("flush abandoned publish inbox");
+                    assert_eq!(
+                        context
+                            .publish_with_options(
+                                &cx,
+                                "orders.created",
+                                b"next",
+                                PublishOptions::new().expected_last_sequence(1),
+                            )
+                            .await
+                            .expect("reuse conditional publish admission")
+                            .seq,
+                        2,
+                    );
+                    assert_no_publish_permit(&context);
+                    context.client().close(&cx).await.expect("close abandoned-publish client");
+                },
+            );
+        }
+    }
+}
+
 #[test]
 fn jetstream_publish_backpressure_releases_slot_after_response() {
     let gate = JetStreamPublishBackpressureGate::new(Default::default());
