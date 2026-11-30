@@ -24,8 +24,8 @@ use super::replay::{
     CompactRegionId, CompactTaskId, ProductionCancellationEvent, ProductionCancellationPhase,
     ProductionSchedule, ProjectionError,
 };
-use crate::types::{Budget, CancelReason, Severity, TaskId};
 use crate::sync::pl::Mutex;
+use crate::types::{Budget, CancelReason, Severity, TaskId};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 mod archive;
@@ -242,9 +242,12 @@ impl ScheduleCaptureSnapshot {
     /// cancellation requests and checks checkpoint acknowledgements on replay.
     ///
     /// The native runtime witnesses region and sibling cancellation publication,
-    /// plus the first direct [`crate::Cx::cancel_with`] or
-    /// [`crate::Cx::cancel_with_reason`] request on a worker-polled task's primary
-    /// context. A request is admitted only when its entire publication span
+    /// plus the first direct [`crate::Cx::cancel_with`],
+    /// [`crate::Cx::cancel_with_reason`], or [`crate::runtime::TaskHandle::abort`]
+    /// request on a worker-polled task's primary context. Explicit
+    /// [`crate::runtime::TaskHandle::abort_with_reason`] and cancellation from
+    /// dropping an unfinished join future use the same witnessed handle
+    /// boundary. A request is admitted only when its entire publication span
     /// lies between all worker polls; recording a Request after publishing a Cx
     /// flag is insufficient evidence on its own. Acknowledgements retain their
     /// originating task-poll ordinal through their worker context, even if the
@@ -253,16 +256,20 @@ impl ScheduleCaptureSnapshot {
     /// This captures task cancellation, with its full reason and effective
     /// cleanup budget. The harness still reconstructs region lifecycle effects,
     /// external inputs, and user effects. Derived-context cancellation,
-    /// task-handle aborts, deadline publication, and reason/budget strengthening
-    /// are not covered: missing or inconsistent evidence is refused. Every
+    /// handle cancellation without a worker-installed primary-context witness,
+    /// deadline publication, and reason/budget strengthening are not covered:
+    /// missing or inconsistent evidence is refused. Handle abort and join-drop
+    /// never wait on tracing locks: a contended capture attempt preserves
+    /// cancellation and records lost publication evidence instead. That loss
+    /// survives capture archival and refuses strict cancellation replay. Every
     /// completion must also carry an authoritative terminal task-Cx witness, so
     /// a silent cancellation followed by an Ok result cannot attest absence of
     /// cancellation. Caller tasks remain external harness work, as in
     /// [`Self::production_schedule`].
     ///
     /// # Errors
-    /// Includes all [`Self::production_schedule`] refusals, plus incomplete or
-    /// evicted publication witnesses, publication overlapping a native poll,
+    /// Includes all [`Self::production_schedule`] refusals, plus incomplete,
+    /// contended or evicted publication witnesses, publication overlapping a native poll,
     /// unrecorded cancellation, reason drift, and acknowledgement order that a
     /// serial Lab execution cannot reproduce.
     pub fn production_schedule_with_cancellation(
@@ -324,10 +331,12 @@ pub enum ScheduleCaptureError {
         /// Affected task identity.
         task: TaskId,
     },
-    /// Publication witnesses were evicted independently of canonical events.
-    #[error("native cancellation capture evicted {dropped_spans} publication witnesses")]
+    /// Publication witnesses were lost independently of canonical events.
+    /// This includes ring eviction and nonblocking handle-capture contention;
+    /// the archive counter covers both loss sources.
+    #[error("native cancellation capture lost {dropped_spans} publication witnesses")]
     CancellationWitnessesTruncated {
-        /// Number of publication spans whose evidence was lost.
+        /// Number of publication spans or capture attempts whose evidence was lost.
         dropped_spans: u64,
     },
     /// A request lacks a complete, supported publication witness.

@@ -6,6 +6,8 @@
 use super::event::TraceEvent;
 use crate::sync::atomic::{AtomicU64, Ordering};
 use crate::sync::pl::Mutex;
+#[cfg(any(feature = "full-runtime", test))]
+use crate::types::RegionId;
 use crate::types::{Budget, CancelReason, Severity, TaskId};
 use std::collections::VecDeque;
 use std::sync::{Arc, OnceLock};
@@ -158,6 +160,10 @@ struct TraceBufferInner {
     /// flag can become visible before its canonical Request event is pushed,
     /// so the event's sequence alone is not a safe replay boundary.
     cancellation_publications: OnceLock<Mutex<CancellationPublications>>,
+    /// A handle abort must never wait for a trace lock held by its caller.
+    /// Lost nonblocking witnesses permanently prevent cancellation replay from
+    /// treating that capture as complete, including after archive round trips.
+    lost_cancellation_publications: AtomicU64,
 }
 
 #[derive(Debug, Clone)]
@@ -203,6 +209,7 @@ impl TraceBufferHandle {
                 total_pushed: AtomicU64::new(0),
                 completion_outcomes: OnceLock::new(),
                 cancellation_publications: OnceLock::new(),
+                lost_cancellation_publications: AtomicU64::new(0),
             }),
         }
     }
@@ -233,8 +240,17 @@ impl TraceBufferHandle {
         let publications = self.inner.cancellation_publications.get()?;
         let buffer = self.inner.buffer.lock();
         let mut publications = publications.lock();
+        Some(self.begin_cancellation_publication_locked(task, buffer.capacity(), &mut publications))
+    }
+
+    fn begin_cancellation_publication_locked(
+        &self,
+        task: TaskId,
+        capacity: usize,
+        publications: &mut CancellationPublications,
+    ) -> u64 {
         let start_sequence = self.inner.next_seq.fetch_add(1, Ordering::Relaxed);
-        if publications.spans.len() >= buffer.capacity() {
+        if publications.spans.len() >= capacity {
             publications.spans.pop_front();
             publications.dropped_spans = publications.dropped_spans.saturating_add(1);
         }
@@ -246,7 +262,96 @@ impl TraceBufferHandle {
             cleanup_budget: None,
             unsupported_mutation: false,
         });
-        Some(start_sequence)
+        start_sequence
+    }
+
+    /// A capture-only observer for callback-free task-handle cancellation.
+    ///
+    /// The caller may itself be inside a public trace builder. Never wait for
+    /// either trace mutex, and record lost evidence before returning so a later
+    /// terminal witness cannot turn an unobserved request into a valid replay.
+    #[cfg(any(feature = "full-runtime", test))]
+    pub(crate) fn try_begin_cancellation_publication(&self, task: TaskId) -> Option<u64> {
+        let publications = self.inner.cancellation_publications.get()?;
+        let Some(buffer) = self.inner.buffer.try_lock() else {
+            self.lose_cancellation_publication();
+            return None;
+        };
+        let Some(mut publications) = publications.try_lock() else {
+            self.lose_cancellation_publication();
+            return None;
+        };
+        Some(self.begin_cancellation_publication_locked(task, buffer.capacity(), &mut publications))
+    }
+
+    #[cfg(any(feature = "full-runtime", test))]
+    fn lose_cancellation_publication(&self) {
+        let counter = &self.inner.lost_cancellation_publications;
+        let mut lost = counter.load(Ordering::Acquire);
+        while lost != u64::MAX {
+            match counter.compare_exchange_weak(lost, lost + 1, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => break,
+                Err(current) => lost = current,
+            }
+        }
+    }
+
+    /// Records a handle's first canonical request and closes its witness in
+    /// one nonblocking trace transaction, after the Cx/reason locks are released
+    /// and before the runtime is notified. No provider, Waker or trace-builder
+    /// callback runs here. Effective strengthening remains unsupported.
+    #[cfg(any(feature = "full-runtime", test))]
+    pub(crate) fn try_finish_handle_cancellation_publication(
+        &self,
+        start_sequence: u64,
+        task: TaskId,
+        region: RegionId,
+        request: Option<CancelReason>,
+        unsupported_mutation: bool,
+    ) {
+        let Some(publications) = self.inner.cancellation_publications.get() else {
+            return;
+        };
+        let Some(mut buffer) = self.inner.buffer.try_lock() else {
+            self.lose_cancellation_publication();
+            return;
+        };
+        let Some(mut publications) = publications.try_lock() else {
+            self.lose_cancellation_publication();
+            return;
+        };
+        let Some(index) = publications
+            .spans
+            .iter()
+            .position(|span| span.start_sequence == start_sequence)
+        else {
+            // Bounded retention has already counted the lost opening witness.
+            return;
+        };
+        if request.is_none() && !unsupported_mutation {
+            publications.spans.remove(index);
+            return;
+        }
+        let cleanup_budget = request.as_ref().map(CancelReason::cleanup_budget);
+        let request_sequence = request.map(|reason| {
+            let seq = self.inner.next_seq.fetch_add(1, Ordering::Relaxed);
+            buffer.push(TraceEvent::cancel_request(
+                seq,
+                reason.timestamp,
+                task,
+                region,
+                reason,
+            ));
+            self.inner.total_pushed.fetch_add(1, Ordering::Relaxed);
+            seq
+        });
+        let end_sequence = self.inner.next_seq.fetch_add(1, Ordering::Relaxed);
+        let span = &mut publications.spans[index];
+        span.end_sequence = Some(end_sequence);
+        span.request_sequence = request_sequence;
+        span.cleanup_budget = cleanup_budget;
+        span.unsupported_mutation = unsupported_mutation;
     }
 
     /// Finishes after the canonical request has been recorded. A no-op request
@@ -359,7 +464,11 @@ impl TraceBufferHandle {
                 let publications = publications.lock();
                 CancellationPublicationSnapshot {
                     spans: publications.spans.iter().cloned().collect(),
-                    dropped_spans: publications.dropped_spans,
+                    dropped_spans: publications.dropped_spans.saturating_add(
+                        self.inner
+                            .lost_cancellation_publications
+                            .load(Ordering::Acquire),
+                    ),
                     terminals: publications.terminals.iter().cloned().collect(),
                 }
             })

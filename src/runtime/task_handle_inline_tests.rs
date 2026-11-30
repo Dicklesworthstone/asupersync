@@ -1871,3 +1871,152 @@ fn task_handle_snapshot_scrubs_ids() {
     );
     crate::test_complete!("task_handle_snapshot_scrubs_ids");
 }
+
+#[cfg(feature = "full-runtime")]
+struct CapturedHandleFixture {
+    cx: Cx<cap::All>,
+    trace: crate::trace::TraceBufferHandle,
+    handle: TaskHandle<()>,
+    _sender: oneshot::Sender<Result<(), JoinError>>,
+}
+
+#[cfg(feature = "full-runtime")]
+fn captured_handle_fixture() -> CapturedHandleFixture {
+    let cx = test_cx();
+    let trace = crate::trace::TraceBufferHandle::new(32);
+    trace.enable_cancellation_publications();
+    // Install the primary-context marker directly for these publication-unit
+    // checks. Actual worker admission and replay are covered by the native
+    // schedule capture integration target.
+    cx.inner.write().native_cancel_capture = Some(trace.clone());
+    let (sender, receiver) = oneshot::channel();
+    let handle = TaskHandle::new(cx.task_id(), receiver, Arc::downgrade(&cx.inner));
+    CapturedHandleFixture {
+        cx,
+        trace,
+        handle,
+        _sender: sender,
+    }
+}
+
+#[cfg(feature = "full-runtime")]
+#[test]
+fn handle_capture_keeps_first_reason_and_budget_but_refuses_strengthening() {
+    let fixture = captured_handle_fixture();
+    let reason = CancelReason::user("captured abort");
+    fixture.handle.abort_with_reason(reason.clone());
+    assert_eq!(fixture.cx.cancel_reason(), Some(reason.clone()));
+
+    let (events, _, _, publications) = fixture.trace.snapshot_with_cancellation_publications();
+    assert_eq!(events.len(), 1);
+    assert_eq!(publications.dropped_spans, 0);
+    assert_eq!(publications.spans.len(), 1);
+    let span = &publications.spans[0];
+    assert_eq!(span.task, fixture.cx.task_id());
+    assert_eq!(span.request_sequence, Some(events[0].seq));
+    assert_eq!(span.cleanup_budget, Some(reason.cleanup_budget()));
+    assert!(span.start_sequence < events[0].seq);
+    assert!(span.end_sequence.is_some_and(|end| events[0].seq < end));
+    assert!(!span.unsupported_mutation);
+    assert!(matches!(
+        &events[0].data,
+        crate::trace::TraceData::Cancel { task, region, reason: captured }
+            if *task == fixture.cx.task_id()
+                && *region == fixture.cx.region_id()
+                && captured == &reason
+    ));
+
+    fixture.handle.abort_with_reason(reason);
+    let (repeated, _, _, publications) = fixture.trace.snapshot_with_cancellation_publications();
+    assert_eq!(repeated, events, "an equal repeat is not a second request");
+    assert_eq!(publications.spans.len(), 1);
+    assert_eq!(publications.dropped_spans, 0);
+
+    fixture.handle.abort_with_reason(CancelReason::shutdown());
+    assert!(
+        fixture
+            .cx
+            .cancel_reason()
+            .unwrap()
+            .is_kind(CancelKind::Shutdown)
+    );
+    let (strengthened, _, _, publications) =
+        fixture.trace.snapshot_with_cancellation_publications();
+    assert_eq!(
+        strengthened, events,
+        "strengthening must not invent a first request"
+    );
+    assert_eq!(publications.spans.len(), 2);
+    assert!(publications.spans[1].unsupported_mutation);
+    assert!(publications.spans[1].request_sequence.is_none());
+}
+
+#[cfg(feature = "full-runtime")]
+#[test]
+fn handle_capture_does_not_rewrite_a_retired_context_history() {
+    let fixture = captured_handle_fixture();
+    let retired = fixture.cx.inner.write().take_cancel_wakers();
+    drop(retired);
+
+    fixture.handle.abort_with_reason(CancelReason::shutdown());
+    assert!(fixture.cx.is_cancel_requested());
+    let (events, _, _, publications) = fixture.trace.snapshot_with_cancellation_publications();
+    assert!(events.is_empty());
+    assert!(publications.spans.is_empty());
+    assert_eq!(publications.dropped_spans, 0);
+    assert!(fixture.cx.inner.read().cancel_waker_registry_closed);
+}
+
+#[cfg(feature = "full-runtime")]
+#[test]
+fn handle_abort_and_join_drop_inside_a_trace_builder_preserve_cancellation() {
+    for drop_join in [false, true] {
+        let (sent, received) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut fixture = captured_handle_fixture();
+                let trace = fixture.trace.clone();
+                let task = fixture.cx.task_id();
+                let region = fixture.cx.region_id();
+                let observer = test_cx();
+                // record_event deliberately holds the trace mutex while its
+                // public builder runs. Reentering abort must not acquire that
+                // mutex recursively or leave cancellation unpublished.
+                trace.record_event(|seq| {
+                    if drop_join {
+                        let mut joined = Box::pin(fixture.handle.join(&observer));
+                        let mut context = Context::from_waker(Waker::noop());
+                        assert!(joined.as_mut().poll(&mut context).is_pending());
+                        drop(joined);
+                    } else {
+                        fixture.handle.abort();
+                    }
+                    crate::trace::TraceEvent::spawn(seq, Time::ZERO, task, region)
+                });
+                assert!(fixture.cx.is_cancel_requested());
+                assert!(
+                    fixture
+                        .cx
+                        .cancel_reason()
+                        .unwrap()
+                        .is_kind(CancelKind::User)
+                );
+                let (_, _, _, publications) = trace.snapshot_with_cancellation_publications();
+                assert!(
+                    publications.dropped_spans > 0,
+                    "unrecordable publication must prevent strict cancellation replay"
+                );
+            }));
+            let _ = sent.send(result);
+        });
+        // This is a deadlock watchdog; the builder itself is the exact lock
+        // ownership witness, with no scheduling delay used as evidence.
+        let result = received
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("abort and join drop must not wait on an owned trace mutex");
+        worker.join().unwrap();
+        if let Err(payload) = result {
+            std::panic::resume_unwind(payload);
+        }
+    }
+}

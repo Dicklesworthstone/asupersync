@@ -5,9 +5,9 @@
 
 use crate::channel::oneshot;
 use crate::cx::Cx;
+use crate::sync::pl::{Mutex, RwLock};
 use crate::trace::distributed::{LogicalClockHandle, LogicalTime};
 use crate::types::{CancelReason, CxInner, PanicPayload, TaskId};
-use crate::sync::pl::{Mutex, RwLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
@@ -701,19 +701,59 @@ fn apply_or_defer_cancel_reason(
     // must never snapshot or invoke Wakers. The runtime-owned command consumer
     // performs the authoritative TaskRecord transition, publishes the cancel
     // lane, and only then dispatches Wakers.
-    let (gateway, effective_reason, should_enqueue) = {
+    let (gateway, effective_reason, should_enqueue, region, request, unsupported_mutation, capture) = {
         let mut lock = inner.write();
-        strengthen_cancel_reason_locked(&mut lock, &strongest_requested);
+        // Only a worker's authoritative primary context carries this marker. Open
+        // the witness before checkpoint-visible mutation, while retirement
+        // cannot close the registry. Both trace locks are try-locks and no
+        // callback runs: even abort from a public trace builder must return.
+        #[cfg(feature = "full-runtime")]
+        let capture = if lock.cancel_waker_registry_closed {
+            None
+        } else {
+            lock.native_cancel_capture.clone().and_then(|trace| {
+                trace
+                    .try_begin_cancellation_publication(task_id)
+                    .map(|start| (trace, start))
+            })
+        };
+        #[cfg(not(feature = "full-runtime"))]
+        let capture: Option<(crate::trace::TraceBufferHandle, u64)> = None;
+        let capture_active = capture.is_some();
+        let was_requested = capture_active && lock.is_cancel_requested();
+        let first_request = capture_active && !was_requested && lock.cancel_reason.is_none();
+        let effective_changed = strengthen_cancel_reason_locked(&mut lock, &strongest_requested);
         let gateway = slot_gateway.or_else(|| lock.cancel_gateway.clone());
         let effective_reason = lock.cancel_reason.clone().unwrap_or(strongest_requested);
+        let request = first_request.then(|| effective_reason.clone());
         // A structurally invalid delegated route is not self-requeued by the
         // consumer. Once an operator repairs the route, an explicit repeat of
         // the same abort reason is therefore a fresh retry trigger. Published
         // tasks retain the ordinary same-reason coalescing behavior.
         let should_enqueue = changed || lock.runnable_publication.is_delegated_cancel();
-        (gateway, effective_reason, should_enqueue)
+        (
+            gateway,
+            effective_reason,
+            should_enqueue,
+            lock.region,
+            request,
+            capture_active && !first_request && (effective_changed || !was_requested),
+            capture,
+        )
     };
     drop(cached);
+    #[cfg(feature = "full-runtime")]
+    if let Some((trace, start)) = capture {
+        trace.try_finish_handle_cancellation_publication(
+            start,
+            task_id,
+            region,
+            request,
+            unsupported_mutation,
+        );
+    }
+    #[cfg(not(feature = "full-runtime"))]
+    let _ = (region, request, unsupported_mutation, capture);
     if should_enqueue && let Some(gateway) = gateway {
         if let Some(admitted_slot) = admitted_slot {
             let _ = gateway.enqueue_handle_cancel_with_admitted_slot(
@@ -739,7 +779,7 @@ fn strengthen_cancelled_result<T>(
     result
 }
 
-fn strengthen_cancel_reason_locked(lock: &mut CxInner, reason: &CancelReason) {
+fn strengthen_cancel_reason_locked(lock: &mut CxInner, reason: &CancelReason) -> bool {
     let newly_requested = !lock.cancel_requested;
     lock.set_cancel_requested(true);
     let reason_changed = if let Some(existing) = &mut lock.cancel_reason {
@@ -752,6 +792,7 @@ fn strengthen_cancel_reason_locked(lock: &mut CxInner, reason: &CancelReason) {
     if changed && !lock.cancel_waker_registry_closed {
         lock.cancel_wakers_pending = true;
     }
+    changed
 }
 
 /// Applies a cached pre-admission abort, snapshots the task's effective
