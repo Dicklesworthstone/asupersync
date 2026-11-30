@@ -215,6 +215,40 @@ export interface BrowserTaskMapOptions extends BrowserScopeOptions {
 
 export type BrowserTaskMapper<T, R> = (value: T, index: number, signal: AbortSignal) => R | PromiseLike<R>;
 
+export const BROWSER_TASK_CHANNEL_LIMITS = Object.freeze({
+  maxCapacity: 65_536,
+  defaultCapacity: 16,
+  maxPendingSends: 64,
+  maxPendingReceives: 64,
+});
+
+export interface BrowserTaskChannelOptions extends BrowserScopeOptions {
+  /** Buffered values, from 1 through 65,536. Defaults to 16. */
+  capacity?: number;
+  /** Pending send waits, from 0 through 64. Defaults to 64. */
+  maxPendingSends?: number;
+  /** Pending receive waits, from 0 through 64. Defaults to 64. */
+  maxPendingReceives?: number;
+}
+
+export interface BrowserTaskChannelWaitOptions {
+  /** Borrowed, unmodified same-realm native signal. Its reason is not inspected. */
+  signal?: AbortSignal | null;
+}
+
+export type BrowserTaskChannelRead<T> = { readonly done: true }
+  | { readonly done: false; readonly value: T };
+
+/** A JavaScript queue owned by an SDK task; not a Rust-channel or obligation ABI. */
+export interface BrowserTaskChannel<T> extends BrowserOperationHandle<void> {
+  /** Wait for FIFO buffer admission. Success does not imply the value was consumed. */
+  send(value: T, options?: BrowserTaskChannelWaitOptions): Promise<BrowserOutcome<void>>;
+  /** Receive once, or observe EOF after the closed sender's accepted buffer drains. */
+  receive(options?: BrowserTaskChannelWaitOptions): Promise<BrowserOutcome<BrowserTaskChannelRead<T>>>;
+  /** Fence sends and reject unaccepted send waits; accepted buffered values remain readable. */
+  closeSender(): BrowserOutcome<void>;
+}
+
 export interface BrowserTaskRaceWinner<T> {
   /** Input index of the first observed successful completion. */
   readonly index: number;
@@ -7607,6 +7641,376 @@ function startBrowserTaskMap<T, R>(
   return OutcomeFactory.ok(Object.freeze({ completed, cancel: () => owner.stop("task_map_cancel") }));
 }
 
+function startBrowserTaskChannel<T>(
+  scope: CoreRegionHandle, version: AbiVersion | null, label: string | undefined,
+  capacity: number, maxPendingSends: number, maxPendingReceives: number,
+): BrowserOutcome<BrowserTaskChannel<T>> {
+  type Failure = Exclude<BrowserOutcome<never>, { outcome: "ok" }>;
+  type Read = BrowserTaskChannelRead<T>;
+  const invalid = (message: string) => OutcomeFactory.err("compatibility_rejected", "permanent", message) as Failure;
+  const internal = () => OutcomeFactory.err("internal_failure", "unknown", "Task channel completion or cleanup failed.") as Failure;
+  if ((label !== undefined && typeof label !== "string")
+      || !Number.isInteger(capacity) || capacity < 1 || capacity > BROWSER_TASK_CHANNEL_LIMITS.maxCapacity
+      || !Number.isInteger(maxPendingSends) || maxPendingSends < 0 || maxPendingSends > BROWSER_TASK_CHANNEL_LIMITS.maxPendingSends
+      || !Number.isInteger(maxPendingReceives) || maxPendingReceives < 0 || maxPendingReceives > BROWSER_TASK_CHANNEL_LIMITS.maxPendingReceives) {
+    return invalid("Task channels require capacity in 1..65536, pending wait limits in 0..64 and an optional string label.");
+  }
+  const scopeKey = browserWebTransportStateKey(scope);
+  const unavailable = () => !browserMessageScopeIsTracked(scopeKey) || browserOwnerIsClosing(scopeKey);
+  if (unavailable()) return OutcomeFactory.err("capability_denied", "transient", "Task channel owner is closing or unavailable.");
+  const signalClass = typeof AbortSignal === "function" ? AbortSignal : null;
+  const anySignal = signalClass?.any;
+  const aborted = signalClass && Object.getOwnPropertyDescriptor(signalClass.prototype, "aborted")?.get;
+  const targetClass = typeof EventTarget === "function" ? EventTarget : null;
+  const addListener = targetClass?.prototype.addEventListener;
+  const removeListener = targetClass?.prototype.removeEventListener;
+  let scheduleTurn: ((callback: () => void) => unknown) | null = null;
+  let clearTurn: ((handle: unknown) => void) | null = null;
+  try {
+    const host = defaultGlobalObject();
+    const schedule = host?.setTimeout, clear = host?.clearTimeout;
+    if (typeof schedule === "function" && typeof clear === "function") {
+      scheduleTurn = callback => Reflect.apply(schedule, host, [callback, 0]);
+      clearTurn = handle => { Reflect.apply(clear, host, [handle]); };
+    }
+  } catch { return invalid("Task channel host scheduling is unavailable."); }
+  interface Binding {
+    done: boolean; installing: boolean; cleaning: boolean; released: boolean;
+    signal: AbortSignal | null; listener: (() => void) | null; refusal: Failure | null;
+    forget(): void;
+    release(): void;
+  }
+  interface Waiter<R> extends Binding { resolve(outcome: BrowserOutcome<R>): void; }
+  interface Turn {
+    handle: unknown; armed: boolean; disposed: boolean; clearing: boolean; refusal: Failure | null;
+  }
+  const buffer: (T | undefined)[] = new Array(capacity);
+  let head = 0, size = 0;
+  const sends = new Map<Waiter<void>, T>();
+  const receives = new Set<Waiter<Read>>();
+  const bindings = new Set<Binding>();
+  let sendSlots = 0, receiveSlots = 0, readyCommits = 0;
+  let senderClosed = false, aborting = false, ended = false, pumping = false, cancellationRequested = false;
+  let finished = false, published = false, admissionFailed = false;
+  let operation: BrowserOperationHandle<void> | null = null;
+  let failure: Failure | null = null, turn: Turn | null = null;
+  let attempt: Promise<BrowserOutcome<void>> | null = null;
+  let finishBody!: () => void, publish!: (outcome: BrowserOutcome<void>) => void;
+  const body = new Promise<void>(resolve => { finishBody = resolve; });
+  const completed = new Promise<BrowserOutcome<void>>(resolve => { publish = resolve; });
+  const rank = (outcome: Failure) => outcome.outcome === "panicked" ? 3 : outcome.outcome === "cancelled" ? 2 : 1;
+  const observe = (outcome: Failure) => { if (failure === null || rank(outcome) > rank(failure)) failure = outcome; };
+  const cancellation = (kind: string) => OutcomeFactory.cancelled({
+    kind, phase: "completed", origin_region: scopeKey, origin_task: null,
+    timestamp_nanos: 0, message: "Browser task channel operation cancelled.", truncated: false,
+  }) as Failure;
+  const senderClosedFailure = () => OutcomeFactory.err("invalid_handle", "permanent", "Task channel sender is closed.") as Failure;
+  const eof = () => OutcomeFactory.ok(Object.freeze({ done: true }) as Read);
+  const take = (): T => {
+    const value = buffer[head] as T;
+    buffer[head] = undefined;
+    head = (head + 1) % capacity;
+    size -= 1;
+    return value;
+  };
+  const put = (value: T) => { buffer[(head + size) % capacity] = value; size += 1; };
+  function release(binding: Binding): void {
+    if (binding.released) return;
+    binding.released = true;
+    binding.release();
+    bindings.delete(binding);
+  }
+  function cleanup(binding: Binding, retry = false): Failure | null {
+    if (binding.released || binding.installing || binding.cleaning) return binding.refusal;
+    if (binding.refusal && !retry) return binding.refusal;
+    if (!binding.listener) { release(binding); return null; }
+    binding.cleaning = true;
+    try {
+      Reflect.apply(removeListener!, binding.signal, ["abort", binding.listener]);
+      binding.refusal = null;
+      release(binding);
+    } catch {
+      binding.refusal = OutcomeFactory.err("internal_failure", "transient",
+        "Task channel signal cleanup failed; retry cancellation or owner closeAsync.") as Failure;
+    } finally { binding.cleaning = false; }
+    return binding.refusal;
+  }
+  function settle<R>(waiter: Waiter<R>, outcome: BrowserOutcome<R>): void {
+    if (waiter.done) return;
+    // Delivery/admission linearizes before any host cleanup can reenter. A late
+    // abort or refused listener removal cannot retract this exact result.
+    waiter.done = true;
+    waiter.forget();
+    waiter.resolve(outcome);
+    const refused = cleanup(waiter);
+    if (refused) stopWithFailure(refused);
+  }
+  function disposeTurn(retry = false): Failure | null {
+    const current = turn;
+    if (!current) return null;
+    current.disposed = true;
+    if (current.armed && !current.clearing && (current.refusal === null || retry)) {
+      current.clearing = true;
+      try {
+        clearTurn!(current.handle);
+        current.refusal = null;
+        if (turn === current) turn = null;
+      } catch {
+        current.refusal = OutcomeFactory.err("internal_failure", "transient",
+          "Task channel scheduling cleanup failed; retry cancellation or owner closeAsync.") as Failure;
+      } finally { current.clearing = false; }
+    }
+    return current.refusal;
+  }
+  function stopWithFailure(outcome: Failure): void {
+    observe(outcome);
+    if (!aborting) {
+      aborting = true;
+      senderClosed = true;
+      ended = true;
+      buffer.length = 0;
+      head = 0; size = 0;
+      const refused = disposeTurn();
+      if (refused) observe(refused);
+      for (const waiter of [...sends.keys()]) settle(waiter, failure!);
+      for (const waiter of [...receives]) settle(waiter, failure!);
+      finishBody();
+    }
+    void retire();
+  }
+  function retire(retry = false): Promise<BrowserOutcome<void>> {
+    if (finished) return Promise.resolve(OutcomeFactory.ok(undefined));
+    if (attempt) return attempt;
+    // Also covers close reentered synchronously by task admission or listener
+    // registration: their late handles exist before this snapshot runs.
+    const current = Promise.resolve().then(async (): Promise<BrowserOutcome<void>> => {
+      let receipt: BrowserOutcome<void> = OutcomeFactory.ok(undefined);
+      try {
+        if (admissionFailed) return receipt;
+        const timerRefusal = disposeTurn(retry);
+        if (timerRefusal) observe(timerRefusal);
+        for (const binding of bindings) {
+          if (binding.done) {
+            const refused = cleanup(binding, retry);
+            if (refused) observe(refused);
+          }
+        }
+        const live = operation;
+        if (!live) throw new Error();
+        const joinCleanup = aborting || retry;
+        if (joinCleanup) receipt = await live.cancel();
+        const terminal = await live.completed;
+        if (terminal.outcome !== "ok"
+            && !(aborting && terminal.outcome === "cancelled" && terminal.cancellation.kind === "operation_cancel")) observe(terminal);
+        // Owner cancellation may race a graceful drain after its initial
+        // snapshot. Join the actual cleanup receipt; a cancelled terminal
+        // alone says nothing about whether ABI retirement was accepted.
+        if (!joinCleanup && cancellationRequested) receipt = await live.cancel();
+        else if (!joinCleanup && terminal.outcome !== "ok") receipt = terminal;
+        const refusals = [...bindings].map(binding => binding.refusal).filter((value): value is Failure => value !== null);
+        if (turn?.refusal) refusals.push(turn.refusal);
+        if (bindings.size && refusals.length === 0) refusals.push(internal());
+        for (const refused of refusals) {
+          observe(refused);
+          if (receipt.outcome === "ok" || rank(refused) > rank(receipt)) receipt = refused;
+        }
+        if (receipt.outcome !== "ok") observe(receipt);
+        else { finished = true; BROWSER_OPERATIONS.delete(owner); }
+        if (!published) { published = true; publish(failure ?? OutcomeFactory.ok(undefined)); }
+        return receipt;
+      } catch {
+        const refused = internal();
+        observe(refused);
+        if (!published) { published = true; publish(failure!); }
+        return refused;
+      } finally { if (attempt === current) attempt = null; }
+    });
+    attempt = current;
+    return current;
+  }
+  function yieldToHost(): void {
+    const current: Turn = { handle: undefined, armed: false, disposed: false, clearing: false, refusal: null };
+    turn = current;
+    let installing = true, inline = false;
+    try {
+      current.handle = scheduleTurn!(() => {
+        if (installing) { inline = true; return; }
+        if (turn !== current || current.disposed) return;
+        turn = null;
+        readyCommits = 0;
+        pump();
+      });
+      current.armed = true;
+      installing = false;
+      if (inline) stopWithFailure(invalid("Task channel host scheduling must defer callbacks."));
+      if (current.disposed) {
+        const refused = disposeTurn();
+        if (refused) stopWithFailure(refused);
+      }
+    } catch {
+      installing = false;
+      current.disposed = true;
+      if (turn === current) turn = null;
+      stopWithFailure(internal());
+    }
+  }
+  function pump(): void {
+    if (pumping || aborting) return;
+    pumping = true;
+    try {
+      while (!aborting && !turn) {
+        const receiver = receives.values().next().value as Waiter<Read> | undefined;
+        const sender = sends.keys().next().value as Waiter<void> | undefined;
+        const canReceive = receiver && !receiver.installing && size > 0;
+        const canSend = sender && !sender.installing && !senderClosed && size < capacity;
+        if (!canReceive && !canSend) break;
+        if (scheduleTurn && readyCommits >= 64) { yieldToHost(); break; }
+        readyCommits += 1;
+        if (canReceive) settle(receiver!, OutcomeFactory.ok(Object.freeze({ done: false, value: take() }) as Read));
+        else {
+          put(sends.get(sender!) as T);
+          settle(sender!, OutcomeFactory.ok(undefined));
+        }
+      }
+      if (!aborting && senderClosed && size === 0) {
+        for (const receiver of [...receives]) settle(receiver, eof());
+        if (!aborting && !ended) {
+          ended = true;
+          const refused = disposeTurn();
+          if (refused) stopWithFailure(refused);
+          finishBody();
+          void retire();
+        }
+      }
+    } finally { pumping = false; }
+  }
+  function checkedSignal(options: BrowserTaskChannelWaitOptions): BrowserOutcome<AbortSignal | null> {
+    try {
+      const supplied = options.signal;
+      if (supplied == null) return OutcomeFactory.ok(null);
+      if (!signalClass || typeof anySignal !== "function" || !aborted || !addListener || !removeListener
+          || Object.getPrototypeOf(supplied) !== signalClass.prototype
+          || Object.getOwnPropertyDescriptor(supplied, "aborted") || Object.getOwnPropertyDescriptor(supplied, "reason")) {
+        return invalid("Task channel waits require an unmodified same-realm native AbortSignal.");
+      }
+      Reflect.apply(aborted, supplied, []);
+      return OutcomeFactory.ok(Reflect.apply(anySignal, signalClass, [[supplied]]) as AbortSignal);
+    } catch { return invalid("Invalid task channel wait options or signal."); }
+  }
+  function waitFailure(signal: AbortSignal | null, kind: string): Failure | null {
+    if (!finished && unavailable()) void owner.stop("scope_close");
+    if (failure) return failure;
+    if (signal && Reflect.apply(aborted!, signal, [])) return cancellation(kind);
+    return null;
+  }
+  function park<R>(signal: AbortSignal | null, kind: string,
+    enqueue: (waiter: Waiter<R>) => void, forget: (waiter: Waiter<R>) => void, releaseSlot: () => void,
+  ): Promise<BrowserOutcome<R>> {
+    let resolve!: (outcome: BrowserOutcome<R>) => void;
+    const promise = new Promise<BrowserOutcome<R>>(done => { resolve = done; });
+    const waiter: Waiter<R> = {
+      done: false, installing: signal !== null, cleaning: false, released: false,
+      signal, listener: null, refusal: null, resolve,
+      forget: () => forget(waiter), release: releaseSlot,
+    };
+    enqueue(waiter);
+    if (signal) {
+      waiter.listener = () => { settle(waiter, cancellation(kind)); pump(); };
+      bindings.add(waiter);
+      try { Reflect.apply(addListener!, signal, ["abort", waiter.listener, { once: true }]); }
+      catch { settle(waiter, internal()); }
+      finally { waiter.installing = false; }
+      if (waiter.done) {
+        const refused = cleanup(waiter);
+        if (refused) stopWithFailure(refused);
+      } else if (Reflect.apply(aborted!, signal, [])) waiter.listener();
+    }
+    pump();
+    return promise;
+  }
+  const owner: BrowserOperationOwner = {
+    ancestry: browserOwnerAncestry(scopeKey),
+    stop(kind) {
+      cancellationRequested = true;
+      if (!finished && !published) stopWithFailure(cancellation(kind));
+      return retire(true);
+    },
+  };
+  BROWSER_OPERATIONS.add(owner);
+  let admitted: BrowserOutcome<BrowserOperationHandle<void>>;
+  try { admitted = startBrowserOperation(scope, version, () => body, label ?? "browser-task-channel"); }
+  catch { admitted = internal(); }
+  if (admitted.outcome !== "ok") {
+    admissionFailed = true;
+    finished = true;
+    BROWSER_OPERATIONS.delete(owner);
+    finishBody();
+    return admitted;
+  }
+  operation = admitted.value;
+  void operation.completed.then(outcome => {
+    if (outcome.outcome !== "ok" && !aborting) stopWithFailure(outcome);
+    else if (ended) void retire();
+  }, () => stopWithFailure(internal()));
+  if (unavailable()) void owner.stop("scope_close");
+  return OutcomeFactory.ok(Object.freeze({
+    completed,
+    cancel: () => owner.stop("task_channel_cancel"),
+    closeSender(): BrowserOutcome<void> {
+      const refused = waitFailure(null, "task_channel_cancel");
+      if (refused) return refused;
+      senderClosed = true;
+      for (const waiter of [...sends.keys()]) settle(waiter, senderClosedFailure());
+      pump();
+      return failure ?? OutcomeFactory.ok(undefined);
+    },
+    send(value: T, options: BrowserTaskChannelWaitOptions = {}): Promise<BrowserOutcome<void>> {
+      const checked = checkedSignal(options);
+      if (checked.outcome !== "ok") return Promise.resolve(checked);
+      const signal = checked.value;
+      const refused = waitFailure(signal, "task_channel_send_signal");
+      if (refused) return Promise.resolve(refused);
+      if (senderClosed) return Promise.resolve(senderClosedFailure());
+      if (!pumping && !turn && sends.size === 0 && size < capacity && (!scheduleTurn || readyCommits < 64)) {
+        put(value); readyCommits += 1; pump();
+        return Promise.resolve(OutcomeFactory.ok(undefined));
+      }
+      // A zero wait limit must not strand an exhausted fairness budget. Own
+      // the host turn even when this call cannot park and must be retried.
+      if (!pumping && !turn && sends.size === 0 && size < capacity && scheduleTurn && readyCommits >= 64) yieldToHost();
+      const afterYield = waitFailure(signal, "task_channel_send_signal");
+      if (afterYield) return Promise.resolve(afterYield);
+      if (senderClosed) return Promise.resolve(senderClosedFailure());
+      if (sendSlots >= maxPendingSends) return Promise.resolve(OutcomeFactory.err(
+        "capability_denied", "transient", "Task channel pending send limit reached."));
+      sendSlots += 1;
+      return park<void>(signal, "task_channel_send_signal", waiter => sends.set(waiter, value),
+        waiter => { sends.delete(waiter); }, () => { sendSlots -= 1; });
+    },
+    receive(options: BrowserTaskChannelWaitOptions = {}): Promise<BrowserOutcome<Read>> {
+      const checked = checkedSignal(options);
+      if (checked.outcome !== "ok") return Promise.resolve(checked);
+      const signal = checked.value;
+      const refused = waitFailure(signal, "task_channel_receive_signal");
+      if (refused) return Promise.resolve(refused);
+      if (!pumping && !turn && receives.size === 0 && size > 0 && (!scheduleTurn || readyCommits < 64)) {
+        const value = take(); readyCommits += 1; pump();
+        return Promise.resolve(OutcomeFactory.ok(Object.freeze({ done: false, value }) as Read));
+      }
+      if (senderClosed && size === 0) return Promise.resolve(eof());
+      if (!pumping && !turn && receives.size === 0 && size > 0 && scheduleTurn && readyCommits >= 64) yieldToHost();
+      const afterYield = waitFailure(signal, "task_channel_receive_signal");
+      if (afterYield) return Promise.resolve(afterYield);
+      if (senderClosed && size === 0) return Promise.resolve(eof());
+      if (receiveSlots >= maxPendingReceives) return Promise.resolve(OutcomeFactory.err(
+        "capability_denied", "transient", "Task channel pending receive limit reached."));
+      receiveSlots += 1;
+      return park<Read>(signal, "task_channel_receive_signal", waiter => { receives.add(waiter); },
+        waiter => { receives.delete(waiter); }, () => { receiveSlots -= 1; });
+    },
+  }));
+}
+
 async function stopBrowserOperations(
   owners: Set<string>, kind: string, released = false,
 ): Promise<BrowserOutcome<void>> {
@@ -8308,6 +8712,47 @@ export class RegionHandle {
         concurrency === undefined ? BROWSER_TASK_MAP_LIMITS.defaultConcurrency : concurrency);
     } catch {
       return OutcomeFactory.err("compatibility_rejected", "permanent", "Task mapping requires a valid SDK region, input array, mapper and options.");
+    }
+  }
+
+  /**
+   * Create a bounded JavaScript task channel owned by this region. Producers
+   * await FIFO buffer admission; receive() returns either { done: false, value }
+   * or EOF { done: true }, so undefined and Outcome-shaped payloads remain data.
+   * Payloads retain their exact identity and never cross the WASM ABI.
+   *
+   * closeSender() fences new sends and rejects unaccepted pending sends while
+   * preserving the accepted buffer. completed waits for that buffer to drain
+   * and the real lifetime task to retire. cancel() and owner close discard the
+   * unread buffer, settle all waits and join retirement. A committed send or
+   * receive cannot be retracted by a later abort or listener-cleanup failure.
+   * Cleanup refusals retain bounded owners for an explicit cancellation retry.
+   *
+   * Capacity defaults to 16 (maximum 65,536); each pending-wait limit defaults
+   * to 64 (maximum 64). Zero permits immediate operations but refuses parking.
+   * Continuously ready work yields after 64 send/receive commits through one
+   * owned host timer when a complete timer pair exists; timer-free embedders
+   * keep microtask execution. A host yield may require an otherwise-ready wait
+   * to park. Payload byte sizes remain the caller's responsibility.
+   *
+   * This SDK queue is owned through the existing task ledger. It does not
+   * expose native Rust channel semantics or a WASM obligation/reservation ABI.
+   */
+  createTaskChannel<T>(
+    options: BrowserTaskChannelOptions = {},
+  ): BrowserOutcome<BrowserTaskChannel<T>> {
+    const lane = this.runtime?.laneAvailabilityOutcome("create a bounded region-owned task channel");
+    if (lane) return lane;
+    try {
+      const scope = snapshotRegionHandle(this.core);
+      const version = snapshotOwnerCloseVersion(options.consumerVersion ?? this.consumerVersion);
+      const capacity = options.capacity, maxSends = options.maxPendingSends, maxReceives = options.maxPendingReceives;
+      return startBrowserTaskChannel<T>(scope, version, options.label,
+        capacity === undefined ? BROWSER_TASK_CHANNEL_LIMITS.defaultCapacity : capacity,
+        maxSends === undefined ? BROWSER_TASK_CHANNEL_LIMITS.maxPendingSends : maxSends,
+        maxReceives === undefined ? BROWSER_TASK_CHANNEL_LIMITS.maxPendingReceives : maxReceives);
+    } catch {
+      return OutcomeFactory.err("compatibility_rejected", "permanent", "Task channels require a valid SDK region and options.");
     }
   }
 
