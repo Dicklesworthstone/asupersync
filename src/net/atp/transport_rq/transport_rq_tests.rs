@@ -5339,6 +5339,248 @@ fn signed_source_streaming_rejects_bad_tag_before_persist() {
     assert!(!staging_path.exists());
 }
 
+fn source_streaming_repair_retry_pipeline(
+    object_id: ObjectId,
+    data: &[u8],
+    symbol_size: u16,
+) -> DecodingPipeline {
+    let size = u64::try_from(data.len()).expect("fixture size fits u64");
+    let mut pipeline = DecodingPipeline::new(DecodingConfig {
+        symbol_size,
+        max_block_size: data.len(),
+        repair_overhead: 1.0,
+        verify_auth: false,
+        ..DecodingConfig::default()
+    });
+    pipeline
+        .set_object_params(object_params_for(object_id, size, symbol_size, size))
+        .expect("set retry fixture object params");
+    let mut encoder = EncodingPipeline::new(
+        crate::config::EncodingConfig {
+            repair_overhead: 1.0,
+            max_block_size: data.len(),
+            symbol_size,
+            encoding_parallelism: 1,
+            decoding_parallelism: 1,
+        },
+        SymbolPool::new(PoolConfig::default()),
+    );
+    let k = data.len().div_ceil(usize::from(symbol_size));
+    let mut restored_decode = false;
+    for encoded in encoder.encode_single_block_repair_range(object_id, 0, data, 0, k) {
+        let symbol = encoded.expect("encode repair fixture").into_symbol();
+        let result = pipeline
+            .feed_streaming_block_deferred(AuthenticatedSymbol::new_unauthenticated(symbol))
+            .expect("retain repair fixture");
+        if let DeferredSymbolAcceptResult::Decode(job) = result {
+            // This is the production state after decode admission is refused:
+            // equations are retained, but the block is still incomplete.
+            pipeline.restore_decode_job(job);
+            restored_decode = true;
+        }
+    }
+    assert!(restored_decode, "fixture must reach deferred decode admission");
+    assert_eq!(pipeline.block_symbols_received(0), Some(k));
+    assert!(!pipeline.is_complete());
+    pipeline
+}
+
+#[test]
+fn source_streaming_seed_threshold_does_not_double_count_seeded_sources() {
+    let object_id = entry_object_id("source-stream-seed-threshold", 0);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut decoder = source_streaming_test_decoder(object_id, dir.path().join("entry0"), 16, 4);
+    let block = &mut decoder.source_blocks[0];
+    block.received[..3].fill(true);
+    block.received_count = 3;
+    block.mark_pipeline_seeded(0);
+    block.mark_pipeline_seeded(1);
+    let mut pipeline = DecodingPipeline::new(DecodingConfig {
+        symbol_size: 4,
+        max_block_size: 16,
+        verify_auth: false,
+        ..DecodingConfig::default()
+    });
+    pipeline
+        .set_object_params(object_params_for(object_id, 16, 4, 16))
+        .expect("set threshold fixture params");
+    for esi in 0..2 {
+        let symbol = Symbol::new(
+            SymbolId::new(object_id, 0, esi),
+            vec![1; 4],
+            SymbolKind::Source,
+        );
+        pipeline
+            .feed_streaming_block_deferred(AuthenticatedSymbol::new_unauthenticated(symbol))
+            .expect("retain already-seeded source");
+    }
+    decoder.pipeline = Some(pipeline);
+    // Two retained sources plus one unseeded source is three, not five.
+    assert!(!source_streaming_block_ready_to_seed(&decoder, 0));
+    let repair = Symbol::new(
+        SymbolId::new(object_id, 0, 4),
+        vec![2; 4],
+        SymbolKind::Repair,
+    );
+    decoder
+        .pipeline
+        .as_mut()
+        .expect("threshold pipeline")
+        .feed_streaming_block_deferred(AuthenticatedSymbol::new_unauthenticated(repair))
+        .expect("retain one repair");
+    // Three retained equations plus one unseeded source reaches K exactly.
+    assert!(source_streaming_block_ready_to_seed(&decoder, 0));
+}
+
+#[test]
+fn source_streaming_repair_only_retry_does_not_read_staging() {
+    let object_id = entry_object_id("source-stream-repair-only-retry", 0);
+    let symbol_size = 4u16;
+    let data: Vec<u8> = (1..=16).collect();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let staging_path = dir.path().join("entry0");
+    // There are no received source symbols to read. An empty file makes a
+    // redundant full-block read fail with UnexpectedEof on every platform.
+    std::fs::write(&staging_path, []).expect("empty staging sentinel");
+    let mut decoder =
+        source_streaming_test_decoder(object_id, staging_path.clone(), 16, symbol_size);
+    decoder.pipeline = Some(source_streaming_repair_retry_pipeline(
+        object_id,
+        &data,
+        symbol_size,
+    ));
+    assert_eq!(decoder.source_blocks[0].received_count, 0);
+    assert!(!source_streaming_block_ready_to_seed(&decoder, 0));
+
+    let cx = Cx::for_testing();
+    for _ in 0..3 {
+        futures_lite::future::block_on(seed_source_streaming_pipeline(
+            &cx,
+            &mut decoder,
+            0,
+            symbol_size,
+            None,
+            false,
+            1,
+        ))
+        .expect("repair-only retry must not read absent source bytes");
+    }
+    assert_eq!(
+        decoder
+            .pipeline
+            .as_ref()
+            .expect("repair pipeline remains")
+            .block_symbols_received(0),
+        Some(4)
+    );
+    assert_eq!(decoder.bytes_written, 0);
+    assert!(decoder.pending_decodes.is_empty());
+    assert!(!decoder.complete);
+    assert!(
+        std::fs::read(staging_path)
+            .expect("staging sentinel remains")
+            .is_empty()
+    );
+}
+
+#[test]
+fn source_streaming_seeded_retry_skips_io_until_a_new_source_arrives() {
+    let object_id = entry_object_id("source-stream-seeded-retry", 0);
+    let symbol_size = 4u16;
+    let data: Vec<u8> = (1..=16).collect();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let staging_path = dir.path().join("entry0");
+    let mut decoder =
+        source_streaming_test_decoder(object_id, staging_path.clone(), 16, symbol_size);
+    let mut source = ParsedDatagram {
+        entry: 0,
+        sbn: 0,
+        esi: 0,
+        kind: SymbolKind::Source,
+        auth_tag: None,
+        payload_len: 4,
+        header_len: 0,
+    };
+    assert!(
+        futures_lite::future::block_on(persist_source_symbol(
+            &mut decoder,
+            &source,
+            &data[..4],
+            symbol_size,
+        ))
+        .expect("persist first source")
+    );
+    let mut pipeline = source_streaming_repair_retry_pipeline(object_id, &data, symbol_size);
+    let seeded_source = Symbol::new(
+        SymbolId::new(object_id, 0, 0),
+        data[..4].to_vec(),
+        SymbolKind::Source,
+    );
+    let result = pipeline
+        .feed_streaming_block_deferred(AuthenticatedSymbol::new_unauthenticated(seeded_source))
+        .expect("retain source in retrying pipeline");
+    if let DeferredSymbolAcceptResult::Decode(job) = result {
+        pipeline.restore_decode_job(job);
+    }
+    assert_eq!(pipeline.block_symbols_received(0), Some(5));
+    decoder.pipeline = Some(pipeline);
+    decoder.source_blocks[0].mark_pipeline_seeded(0);
+    decoder.source_blocks[0].mark_pipeline_seeded(0);
+    assert_eq!(decoder.source_blocks[0].pipeline_seeded_count, 1);
+    assert!(!source_streaming_block_ready_to_seed(&decoder, 0));
+
+    // After the real source has been retained by the decoder, its staged bytes
+    // are unnecessary until another source arrives. Detect any redundant read.
+    let staged = std::fs::read(&staging_path).expect("snapshot staged source");
+    std::fs::write(&staging_path, []).expect("empty staging sentinel");
+    let cx = Cx::for_testing();
+    futures_lite::future::block_on(seed_source_streaming_pipeline(
+        &cx,
+        &mut decoder,
+        0,
+        symbol_size,
+        None,
+        false,
+        1,
+    ))
+    .expect("already-seeded retry must not read staging");
+    assert_eq!(decoder.source_blocks[0].pipeline_seeded_count, 1);
+    assert_eq!(
+        decoder
+            .pipeline
+            .as_ref()
+            .expect("seeded pipeline remains")
+            .block_symbols_received(0),
+        Some(5)
+    );
+    std::fs::write(&staging_path, staged).expect("restore staged source");
+
+    assert!(
+        !futures_lite::future::block_on(persist_source_symbol(
+            &mut decoder,
+            &source,
+            &data[..4],
+            symbol_size,
+        ))
+        .expect("duplicate source")
+    );
+    assert!(!source_streaming_block_ready_to_seed(&decoder, 0));
+    source.esi = 1;
+    assert!(
+        futures_lite::future::block_on(persist_source_symbol(
+            &mut decoder,
+            &source,
+            &data[4..8],
+            symbol_size,
+        ))
+        .expect("persist late source")
+    );
+    assert_eq!(decoder.source_blocks[0].received_count, 2);
+    assert_eq!(decoder.source_blocks[0].pipeline_seeded_count, 1);
+    assert!(source_streaming_block_ready_to_seed(&decoder, 0));
+    assert!(!source_streaming_block_ready_to_seed(&decoder, 1));
+}
+
 #[test]
 fn signed_source_streaming_seeds_fec_decoder_from_staged_sources() {
     let ctx = SecurityContext::for_testing(31339);
@@ -5381,6 +5623,7 @@ fn signed_source_streaming_seeds_fec_decoder_from_staged_sources() {
     assert!(!decoder.complete);
     assert_eq!(decoder.source_blocks[0].received_count, 1);
     assert!(!decoder.source_blocks[0].pipeline_seeded[0]);
+    assert_eq!(decoder.source_blocks[0].pipeline_seeded_count, 0);
 
     let pool = SymbolPool::new(PoolConfig::default());
     let mut encoder = EncodingPipeline::new(
@@ -5415,6 +5658,7 @@ fn signed_source_streaming_seeds_fec_decoder_from_staged_sources() {
 
     assert!(decoder.complete, "repair fallback should finish the block");
     assert!(decoder.source_blocks[0].pipeline_seeded[0]);
+    assert_eq!(decoder.source_blocks[0].pipeline_seeded_count, 1);
     assert_eq!(
         std::fs::read(staging_path).expect("read repaired source stream"),
         data

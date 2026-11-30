@@ -8453,7 +8453,15 @@ fn source_streaming_block_ready_to_seed(dec: &EntryDecoder, sbn: usize) -> bool 
     let Some(block) = dec.source_blocks.get(sbn) else {
         return false;
     };
-    if block.complete {
+    // Repair intake calls this for every accepted symbol. Source/seed bits
+    // only transition false -> true, so their maintained counts avoid an
+    // O(K) bitmap scan on each packet. Once all staged sources are seeded,
+    // no block read can contribute another equation, even if repair symbols
+    // already meet K while a decode is being retried or awaiting admission.
+    let unseeded_sources = block
+        .received_count
+        .saturating_sub(block.pipeline_seeded_count);
+    if block.complete || unseeded_sources == 0 {
         return false;
     }
     let Ok(block_sbn) = u8::try_from(sbn) else {
@@ -8468,13 +8476,6 @@ fn source_streaming_block_ready_to_seed(dec: &EntryDecoder, sbn: usize) -> bool 
     else {
         return false;
     };
-    let unseeded_sources = block
-        .received
-        .iter()
-        .zip(&block.pipeline_seeded)
-        .filter(|(received, seeded)| **received && !**seeded)
-        .count();
-
     symbols_received.saturating_add(unseeded_sources) >= block.k
 }
 
@@ -8519,9 +8520,20 @@ struct SourceBlockProgress {
     k: usize,
     received: Vec<bool>,
     pipeline_seeded: Vec<bool>,
+    pipeline_seeded_count: usize,
     auth_tags: Vec<Option<AuthenticationTag>>,
     received_count: usize,
     complete: bool,
+}
+
+impl SourceBlockProgress {
+    fn mark_pipeline_seeded(&mut self, esi: usize) {
+        debug_assert!(self.received[esi], "only staged sources can be seeded");
+        if !self.pipeline_seeded[esi] {
+            self.pipeline_seeded[esi] = true;
+            self.pipeline_seeded_count += 1;
+        }
+    }
 }
 
 /// Best-effort backstop for receive staging directories.
@@ -12988,6 +13000,7 @@ fn source_block_progress_for(
             k,
             received: vec![false; k],
             pipeline_seeded: vec![false; k],
+            pipeline_seeded_count: 0,
             auth_tags: vec![None; k],
             received_count: 0,
             complete: false,
@@ -13782,7 +13795,7 @@ async fn seed_source_streaming_pipeline(
                 .feed_streaming_block_deferred(auth_symbol)
         };
         if result.is_ok() {
-            dec.source_blocks[sbn].pipeline_seeded[esi] = true;
+            dec.source_blocks[sbn].mark_pipeline_seeded(esi);
         }
         match result {
             Ok(DeferredSymbolAcceptResult::Immediate(SymbolAcceptResult::BlockComplete {
