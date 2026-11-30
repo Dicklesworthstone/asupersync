@@ -1382,7 +1382,7 @@ impl ServerRequestRegion {
     /// (`CancelReason::strengthen`), so a hop that saw the deadline late lost
     /// its attribution to the timer's (br-asupersync-pev2xi).
     fn cancel_deadline_exceeded(&self) {
-        let now = self.cx.now_for_observability();
+        let now = region_now(&self.cx);
         let at = self
             .cx
             .budget()
@@ -1525,7 +1525,14 @@ impl ServerRequestRegion {
         // checkpoint past the request's deadline cancels it with Deadline;
         // that is the deadline outcome, not a cancellation
         // (br-asupersync-m8xsjx).
-        if self.cx.checkpoint().is_err() {
+        let refused = {
+            // A driverless request must not borrow a polling task's clock
+            // while checking its budget. Restore that task before polling any
+            // protocol work; only the handler installs the request authority.
+            let _owner = Cx::set_current(Some(self.cx.clone()));
+            self.cx.checkpoint().is_err()
+        };
+        if refused {
             if self.cx.cancelled_by(CancelKind::Deadline) {
                 self.finish("deadline_exceeded");
                 return ServerHopOutcome::DeadlineExceeded;
@@ -1575,8 +1582,8 @@ impl ServerRequestRegion {
         });
 
         let phase_a = match self.cx.budget().deadline {
-            Some(deadline) => crate::time::timeout_at(deadline, primary).await,
-            None => Ok(primary.await),
+            Some(deadline) => timeout_on_region_clock(&self.cx, deadline, primary).await,
+            None => Some(primary.await),
         };
         if let Some(registration) = connection_cancel_waker.as_mut() {
             registration.clear();
@@ -1587,19 +1594,19 @@ impl ServerRequestRegion {
         // budget-deadline timer, or a checkpoint past the deadline, cancels it
         // with Deadline before the timeout observes the elapsed deadline
         // (br-asupersync-m8xsjx).
-        let own_deadline = matches!(phase_a, Ok(PhaseA::ConnCancelled))
+        let own_deadline = matches!(phase_a, Some(PhaseA::ConnCancelled))
             && self.cx.cancelled_by(CancelKind::Deadline);
         match phase_a {
-            Ok(PhaseA::Done(Ok(response))) => {
+            Some(PhaseA::Done(Ok(response))) => {
                 self.finish("ok");
                 ServerHopOutcome::Ok(response)
             }
-            Ok(PhaseA::Done(Err(payload))) => {
+            Some(PhaseA::Done(Err(payload))) => {
                 let message = extract_panic_message(&payload);
                 self.finish("panicked");
                 ServerHopOutcome::Panicked(message)
             }
-            Ok(PhaseA::ConnCancelled) if !own_deadline => {
+            Some(PhaseA::ConnCancelled) if !own_deadline => {
                 self.cx.cancel_with(
                     CancelKind::ParentCancelled,
                     Some("connection cancelled while request in flight"),
@@ -1622,7 +1629,7 @@ impl ServerRequestRegion {
                     }
                 }
             }
-            Ok(PhaseA::ConnCancelled) | Err(_) => {
+            Some(PhaseA::ConnCancelled) | None => {
                 self.cancel_deadline_exceeded();
                 match self.drain_handler(drain_grace, fut.as_mut()).await {
                     Some(Ok(response)) => {
@@ -1689,10 +1696,35 @@ impl fmt::Debug for ServerRequestRegion {
     }
 }
 
-/// Current time from the region's timer driver, falling back to wall time.
+/// Current time from the region's clock, including a restricted timer driver.
 fn region_now(cx: &Cx) -> Time {
-    cx.timer_driver()
-        .map_or_else(crate::time::wall_now, |timer| timer.now())
+    // The driverless fallback consults the ambient context. Keep this guard
+    // local to the sample so a foreign polling task cannot supply its clock.
+    let _owner = Cx::set_current(Some(cx.clone()));
+    cx.now_for_observability()
+}
+
+/// Bound one lifecycle phase to the request's clock without changing the
+/// authority under which the wrapped future is polled. Completion wins at the
+/// exact boundary; after it, no further protocol work starts. Cancellation is
+/// handled by the hop and cannot turn the deadline into an early timeout.
+async fn timeout_on_region_clock<F: Future>(
+    cx: &Cx,
+    deadline: Time,
+    future: F,
+) -> Option<F::Output> {
+    let mut timer = std::pin::pin!(cx.sleep_until_on_clock(deadline));
+    let mut future = std::pin::pin!(future);
+    std::future::poll_fn(|task| {
+        if region_now(cx) > deadline {
+            return std::task::Poll::Ready(None);
+        }
+        if let std::task::Poll::Ready(output) = future.as_mut().poll(task) {
+            return std::task::Poll::Ready(Some(output));
+        }
+        timer.as_mut().poll_deadline(task).map(|()| None)
+    })
+    .await
 }
 
 /// Awaits `fut` for at most `grace`, returning `None` on expiry (or when
@@ -1707,7 +1739,7 @@ where
         return None;
     }
     let now = region_now(cx);
-    crate::time::timeout(now, grace, fut).await.ok()
+    timeout_on_region_clock(cx, now + grace, fut).await
 }
 
 // ─── Helpers ────────────────────────────────────────────────────────────────

@@ -1449,6 +1449,186 @@ mod scoped_requests {
         );
     }
 
+    async fn poll_under_context<F: Future>(cx: &Cx, mut future: Pin<&mut F>) -> Poll<F::Output> {
+        poll_fn(|task| {
+            let _ambient = Cx::set_current(Some(cx.clone()));
+            Poll::Ready(future.as_mut().poll(task))
+        })
+        .await
+    }
+
+    async fn explicit_hop_deadlines_follow_owner_clock(
+        cx: Cx,
+        clock: Arc<VirtualClock>,
+        timer: TimerDriverHandle,
+    ) {
+        for foreign_ahead in [false, true] {
+            for restrict_time in [false, true] {
+                for finish_during_drain in [false, true] {
+                    let started_at = timer.now();
+                    let deadline = started_at + Duration::from_secs(1);
+                    let grace = Duration::from_millis(10);
+                    let foreign_now = if foreign_ahead {
+                        started_at + Duration::from_secs(10_000)
+                    } else {
+                        Time::ZERO
+                    };
+                    let foreign_timer = TimerDriverHandle::with_virtual_clock(Arc::new(
+                        VirtualClock::starting_at(foreign_now),
+                    ));
+                    let foreign = Cx::new_with_drivers(
+                        cx.region_id(),
+                        cx.task_id(),
+                        Budget::INFINITE,
+                        None,
+                        None,
+                        None,
+                        Some(foreign_timer.clone()),
+                        None,
+                    );
+                    foreign.cancel_with(CancelKind::User, Some("unrelated polling context"));
+                    let connection = if restrict_time {
+                        let _restricted = cx.restrict::<cap::None>().set_current_restricted();
+                        Cx::current().unwrap()
+                    } else {
+                        cx.clone()
+                    };
+                    let request = ServerRequestRegion::mint_from_connection(
+                        "explicit-clock-test",
+                        Budget::INFINITE.with_deadline(deadline),
+                        started_at,
+                        &connection,
+                    );
+                    let request_cx = request.cx().clone();
+                    assert_eq!(request_cx.timer_driver().is_none(), restrict_time);
+                    let finished = Arc::new(AtomicBool::new(false));
+                    let complete = Arc::clone(&finished);
+                    let drops = Arc::new(AtomicUsize::new(0));
+                    let handler_drops = Arc::clone(&drops);
+                    let mut running = Box::pin(request.run_with_protocol_drain(
+                        RequestBudgetSource::ServerConfig,
+                        Some(connection),
+                        grace,
+                        async move {
+                            let _dropped = Dropped(handler_drops);
+                            poll_fn(move |_| {
+                                let owner = Cx::current().unwrap();
+                                assert_eq!(owner.budget().deadline, Some(deadline));
+                                if complete.load(Ordering::SeqCst) {
+                                    Poll::Ready(42_u8)
+                                } else {
+                                    Poll::Pending
+                                }
+                            })
+                            .await
+                        },
+                    ));
+                    assert!(
+                        poll_under_context(&foreign, running.as_mut())
+                            .await
+                            .is_pending()
+                    );
+                    assert!(!request_cx.is_cancel_requested());
+                    assert_eq!(timer.next_deadline(), Some(deadline));
+                    assert!(foreign_timer.is_empty());
+                    assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+                    // The actual task has polled the parked handler and armed
+                    // its owner's timer before either clock advances.
+                    clock.advance_to(deadline);
+                    let _ = timer.process_timers();
+                    assert!(
+                        poll_under_context(&foreign, running.as_mut())
+                            .await
+                            .is_pending()
+                    );
+                    assert!(request_cx.cancelled_by(CancelKind::Timeout));
+                    assert_eq!(timer.next_deadline(), Some(deadline + grace));
+                    assert_eq!(drops.load(Ordering::SeqCst), 0);
+                    assert!(!cx.is_cancel_requested());
+
+                    // Completion at the exact drain boundary must still be
+                    // committed. An unresponsive handler is dropped there.
+                    finished.store(finish_during_drain, Ordering::SeqCst);
+                    clock.advance_to(deadline + grace);
+                    let _ = timer.process_timers();
+                    let outcome = poll_under_context(&foreign, running.as_mut()).await;
+                    if finish_during_drain {
+                        assert!(matches!(outcome, Poll::Ready(ServerHopOutcome::Ok(42))));
+                    } else {
+                        assert!(matches!(
+                            outcome,
+                            Poll::Ready(ServerHopOutcome::DeadlineExceeded)
+                        ));
+                    }
+                    drop(running);
+                    assert_eq!(drops.load(Ordering::SeqCst), 1);
+                    assert!(timer.is_empty(), "both lifecycle timers must retire");
+                    assert!(
+                        foreign_timer.is_empty(),
+                        "the polling clock owns no timer"
+                    );
+                    assert!(!foreign.inner.read().cancel_acknowledged);
+                    assert!(!cx.is_cancel_requested());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn native_explicit_hop_deadline_and_drain_ignore_foreign_polling_clocks() {
+        let clock = Arc::new(VirtualClock::starting_at(Time::from_secs(120_000)));
+        let timer = TimerDriverHandle::with_virtual_clock(Arc::clone(&clock));
+        native_with_timer(Some(timer.clone()), move |cx| {
+            explicit_hop_deadlines_follow_owner_clock(cx, Arc::clone(&clock), timer.clone())
+        });
+    }
+
+    #[test]
+    fn native_driverless_hop_budget_gate_ignores_foreign_polling_clock() {
+        let foreign_now = crate::time::raw_wall_now() + Duration::from_secs(7_200);
+        let foreign_timer = TimerDriverHandle::with_virtual_clock(Arc::new(
+            VirtualClock::starting_at(foreign_now),
+        ));
+        native_with_timer(Some(foreign_timer), |cx| async move {
+            let owner = Cx::new_with_drivers(
+                cx.region_id(),
+                cx.task_id(),
+                Budget::INFINITE,
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+            let now = crate::time::raw_wall_now();
+            let deadline = now + Duration::from_secs(3_600);
+            let request = ServerRequestRegion::mint_from_connection(
+                "driverless-clock-test",
+                Budget::INFINITE.with_deadline(deadline),
+                now,
+                &owner,
+            );
+            let request_cx = request.cx().clone();
+            let outcome = request
+                .run_with_protocol_drain(
+                    RequestBudgetSource::ServerConfig,
+                    Some(owner.clone()),
+                    Duration::from_secs(1),
+                    async {
+                        assert!(Cx::current().unwrap().checkpoint().is_ok());
+                        42_u8
+                    },
+                )
+                .await;
+            assert!(matches!(outcome, ServerHopOutcome::Ok(42)));
+            assert!(!request_cx.is_cancel_requested());
+            assert!(!owner.is_cancel_requested());
+            assert!(!cx.is_cancel_requested());
+            assert!(cx.timer_driver().unwrap().is_empty());
+        });
+    }
+
     struct MaskWakeProbe {
         parent: Cx,
         calls: AtomicUsize,
