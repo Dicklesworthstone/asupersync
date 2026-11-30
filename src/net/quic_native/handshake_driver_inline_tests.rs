@@ -337,6 +337,124 @@ fn authenticated_server_replays_do_not_amplify_client_flights() {
 }
 
 #[test]
+fn authenticated_client_replays_do_not_exhaust_server_flights() {
+    // Keep the real client's Finished off the wire after it has authenticated
+    // the server. More than the entire flight budget of processed ClientHello
+    // replays must leave this same server handshake able to finish.
+    let original_cid = ConnectionId::new(&[0x54; 8]).unwrap();
+    let client_scid = ConnectionId::new(&[0x55; 8]).unwrap();
+    let server_scid = ConnectionId::new(&[0x56; 8]).unwrap();
+    udp_runtime().block_on(async {
+        let cx = Cx::current().expect("native context");
+        let mut server_endpoint = loopback_endpoint(&cx).await;
+        let mut client_endpoint = loopback_endpoint(&cx).await;
+        let server_addr = server_endpoint.local_addr();
+        let client_addr = client_endpoint.local_addr();
+        let metrics = server_endpoint.metrics();
+        let (mut client, mut server) = alpn_pair(ATP_QUIC_ALPN);
+        client
+            .install_initial_keys(original_cid.as_bytes())
+            .unwrap();
+        let mut packet_number = 0;
+        let hello = client
+            .assemble_pending_flight(
+                client_endpoint.config().max_packet_size,
+                server_addr,
+                original_cid,
+                client_scid,
+                &mut packet_number,
+            )
+            .unwrap();
+        assert!(!hello.packets.is_empty());
+
+        let scripted_client = async {
+            client_endpoint.send_batch(&cx, &hello.packets).await.unwrap();
+            let mut finished = Vec::new();
+            while !client.is_complete() {
+                let received = client_endpoint
+                    .receive_batch(&cx, HANDSHAKE_RECEIVE_BATCH_SIZE)
+                    .await
+                    .unwrap();
+                for packet in received {
+                    assert_eq!(packet.src_addr, server_addr);
+                    assert_eq!(
+                        client.recv_handshake_packet(&packet.data).unwrap(),
+                        server_scid
+                    );
+                    // Pump after each packet to install keys before reading
+                    // the server's next encryption level. Retain every output
+                    // packet instead of sending Finished yet.
+                    let flight = client
+                        .assemble_pending_flight(
+                            client_endpoint.config().max_packet_size,
+                            server_addr,
+                            server_scid,
+                            client_scid,
+                            &mut packet_number,
+                        )
+                        .unwrap();
+                    finished.extend(flight.packets);
+                }
+            }
+            assert!(client.one_rtt_keys_installed());
+            assert!(!finished.is_empty(), "retain the genuine client Finished");
+
+            // An observed receive-batch increment proves each replay reached
+            // the server. A UDP burst alone could fit in only a few batches or
+            // be dropped by the kernel and would not exercise the flight cap.
+            for _ in 0..HANDSHAKE_MAX_FLIGHTS + 8 {
+                let before = metrics
+                    .receive_batches
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                client_endpoint.send_batch(&cx, &hello.packets).await.unwrap();
+                std::future::poll_fn(|task_cx| {
+                    if metrics
+                        .receive_batches
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                        > before
+                    {
+                        std::task::Poll::Ready(())
+                    } else {
+                        // The shared parent polls the server first on every
+                        // turn; yield until that actual receive is witnessed.
+                        task_cx.waker().wake_by_ref();
+                        std::task::Poll::Pending
+                    }
+                })
+                .await;
+            }
+            client_endpoint.send_batch(&cx, &finished).await.unwrap();
+        };
+        let (served, scripted) = join_within(
+            &cx,
+            Duration::from_secs(10),
+            server_handshake_over_udp(
+                &cx,
+                &mut server_endpoint,
+                &mut server,
+                original_cid,
+                server_scid,
+            ),
+            scripted_client,
+        )
+        .await;
+        assert_eq!(
+            served
+                .expect("the server completes within the bound")
+                .expect("authenticated replay does not exhaust the flight budget"),
+            client_addr
+        );
+        scripted.expect("the client released its withheld Finished");
+        assert!(server.is_complete() && server.one_rtt_keys_installed());
+        assert_eq!(
+            server.received_handshake_packet_numbers(HandshakeLevel::Initial),
+            (0..u64::try_from(hello.packets.len()).unwrap()).collect::<Vec<_>>(),
+            "replays do not fabricate distinct authenticated Initial packets"
+        );
+    });
+}
+
+#[test]
 fn retry_integrity_tag_matches_rfc_9001_appendix_a4() {
     // RFC 9001 Appendix A.4: a Retry answering an Initial whose DCID was
     // 0x8394c8f03e515708, with source CID 0xf067a5502a4262b5 and token "token".

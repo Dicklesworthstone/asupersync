@@ -2486,7 +2486,7 @@ pub(crate) async fn server_handshake_over_udp_with_early_data(
         if !received.is_empty() {
             no_peer_idle_timeouts = 0;
         }
-        let mut accepted_batch = false;
+        let mut progress_batch = false;
         // Pump after EACH packet so newly-derived keys are installed before the
         // next packet is processed (symmetry with the client side).
         for packet in received {
@@ -2585,9 +2585,6 @@ pub(crate) async fn server_handshake_over_udp_with_early_data(
             if driver.has_authenticated_handshake_packet() {
                 budget.validated = true;
             }
-            accepted_batch = true;
-            pto = HANDSHAKE_PTO;
-            receive_deadline = cx.now() + pto;
             if let Some((addr, client_cid)) = peer {
                 let flight = driver.assemble_pending_flight(
                     endpoint.config().max_packet_size,
@@ -2599,6 +2596,9 @@ pub(crate) async fn server_handshake_over_udp_with_early_data(
                 if !flight.packets.is_empty() {
                     budget.held.extend(flight.packets.iter().cloned());
                     last_flight = flight;
+                    pto = HANDSHAKE_PTO;
+                    receive_deadline = cx.now() + pto;
+                    progress_batch = true;
                 } else if !driver.is_complete() {
                     let now = cx.now();
                     if stale_resend_at.is_none_or(|at| now >= at) {
@@ -2613,7 +2613,12 @@ pub(crate) async fn server_handshake_over_udp_with_early_data(
             }
             budget.flush(cx, endpoint).await?;
         }
-        if accepted_batch {
+        // Receiving a valid packet is not necessarily TLS progress. Replayed
+        // Initials, ACK-only packets, and partial CRYPTO must neither exhaust
+        // the flight budget nor postpone the PTO while the missing peer flight
+        // is withheld. Only new TLS output resets recovery and spends a flight;
+        // PTO expirations continue to bound a peer that stops making progress.
+        if progress_batch {
             flights += 1;
         }
     }
