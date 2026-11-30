@@ -987,3 +987,82 @@ fn typed_symbol_json_snapshot_scrubbed_ids() {
         })
     );
 }
+
+#[test]
+fn typed_decoder_stream_rejects_empty_substitution_after_nonempty_header() {
+    let mut encoder = TypedEncoder::with_serializer(
+        test_encoding_config(),
+        SerializationFormat::Custom,
+        EmptyCustomCodec,
+    );
+    let empty = encoder
+        .encode(ObjectId::new_for_test(182), &EmptyCustomValue)
+        .expect("empty sentinel")
+        .remove(0)
+        .into_symbol();
+    let mut unfinished = empty.clone();
+    // Two source symbols are required, so this first symbol cannot finish.
+    let nonempty_header = TypedHeader::new::<EmptyCustomValue>(
+        SerializationFormat::Custom,
+        TYPED_SYMBOL_VERSION,
+        74,
+    );
+    unfinished.data_mut()[..TYPED_SYMBOL_HEADER_LEN]
+        .copy_from_slice(&nonempty_header.encode());
+    let mut stream = ReadyThenPendingStream::new(vec![
+        AuthenticatedSymbol::new_unauthenticated(unfinished),
+        AuthenticatedSymbol::new_unauthenticated(empty),
+    ]);
+    let mut decoder = TypedDecoder::with_deserializer(
+        test_decoding_config(),
+        SerializationFormat::Custom,
+        EmptyCustomCodec,
+    );
+    let waker = noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    let mut future = Box::pin(decoder.decode_from_stream(&mut stream));
+    assert!(matches!(
+        Future::poll(future.as_mut(), &mut cx),
+        Poll::Ready(Err(DecodingError::InconsistentMetadata { details, .. }))
+            if details == "typed symbol header mismatch"
+    ));
+}
+
+#[test]
+fn typed_decoder_empty_sentinel_cannot_bypass_required_authentication() {
+    let mut encoder = TypedEncoder::with_serializer(
+        test_encoding_config(),
+        SerializationFormat::Custom,
+        EmptyCustomCodec,
+    );
+    let symbols = encoder
+        .encode(ObjectId::new_for_test(183), &EmptyCustomValue)
+        .expect("empty sentinel");
+    let expected_id = symbols[0].symbol().id();
+    let mut config = test_decoding_config();
+    config.verify_auth = true;
+    let mut decoder = TypedDecoder::with_deserializer(
+        config,
+        SerializationFormat::Custom,
+        EmptyCustomCodec,
+    );
+    assert!(matches!(
+        decoder.decode(symbols.clone()),
+        Err(DecodingError::AuthenticationFailed { symbol_id }) if symbol_id == expected_id
+    ));
+
+    let mut stream = ReadyThenPendingStream::new(
+        symbols
+            .into_iter()
+            .map(|symbol| AuthenticatedSymbol::new_unauthenticated(symbol.into_symbol()))
+            .collect(),
+    );
+    let waker = noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    let mut future = Box::pin(decoder.decode_from_stream(&mut stream));
+    assert!(matches!(
+        Future::poll(future.as_mut(), &mut cx),
+        Poll::Ready(Err(DecodingError::AuthenticationFailed { symbol_id }))
+            if symbol_id == expected_id
+    ));
+}

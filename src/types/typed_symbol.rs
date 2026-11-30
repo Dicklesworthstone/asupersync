@@ -955,6 +955,11 @@ impl<T: 'static> TypedDecoder<T> {
         })?;
 
         if header.payload_len == 0 {
+            if self.config.verify_auth {
+                return Err(DecodingError::AuthenticationFailed {
+                    symbol_id: first.symbol().id(),
+                });
+            }
             validate_empty_typed_symbol(&first, inner_size)?;
             if let Some(extra) = iter.next() {
                 return Err(DecodingError::InconsistentMetadata {
@@ -1034,7 +1039,22 @@ impl<T: 'static> TypedDecoder<T> {
                     })?;
 
             let current = validate_header::<T>(&typed, self.format, self.version)?;
+            // The first header fixes the object contract, including empty vs
+            // nonempty payloads. Check it before any successful fast path.
+            if let Some(expected) = header {
+                if current != expected {
+                    return Err(DecodingError::InconsistentMetadata {
+                        sbn: typed.symbol().sbn(),
+                        details: "typed symbol header mismatch".to_string(),
+                    });
+                }
+            }
             if current.payload_len == 0 {
+                if self.config.verify_auth {
+                    return Err(DecodingError::AuthenticationFailed {
+                        symbol_id: typed.symbol().id(),
+                    });
+                }
                 let empty_inner_size =
                     inner_symbol_size(self.config.symbol_size).map_err(|reason| {
                         DecodingError::InconsistentMetadata {
@@ -1045,14 +1065,7 @@ impl<T: 'static> TypedDecoder<T> {
                 validate_empty_typed_symbol(&typed, empty_inner_size)?;
                 return self.deserialize_payload(&[], current);
             }
-            if let Some(expected) = header {
-                if current != expected {
-                    return Err(DecodingError::InconsistentMetadata {
-                        sbn: typed.symbol().sbn(),
-                        details: "typed symbol header mismatch".to_string(),
-                    });
-                }
-            } else {
+            if header.is_none() {
                 inner_size = inner_symbol_size(self.config.symbol_size).map_err(|reason| {
                     DecodingError::InconsistentMetadata {
                         sbn: 0,
