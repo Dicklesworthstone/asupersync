@@ -1290,6 +1290,116 @@ impl AckPolicy {
     }
 }
 
+/// Conditions and deduplication identity for one JetStream publish.
+///
+/// The broker applies the supplied expectations to a new publication. Stream,
+/// last-sequence and last-message-ID expectations require NATS 2.2 or later;
+/// a last-subject-sequence expectation requires NATS 2.3.1 or later. These
+/// requirements apply to every server reachable through reconnection.
+///
+/// Expectations may be combined. Sequence zero is an explicit condition, not
+/// an omitted option. No client-side read/check/write race or retry is used.
+///
+/// A deduplication ID must identify the same immutable publication intent,
+/// including its payload and conditions. A duplicate acknowledgement refers
+/// to an earlier publication; it does not certify a new write or that every
+/// expectation was evaluated again. Deduplication lasts only for the stream's
+/// configured duplicate window.
+/// A conditional retry may conflict even when the earlier write committed,
+/// so callers must not assume it will return a duplicate acknowledgement.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PublishOptions {
+    message_id: Option<String>,
+    expected_stream: Option<String>,
+    expected_last_sequence: Option<u64>,
+    expected_last_subject_sequence: Option<u64>,
+    expected_last_message_id: Option<String>,
+}
+
+impl PublishOptions {
+    /// Publish without conditions or a deduplication ID.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            message_id: None,
+            expected_stream: None,
+            expected_last_sequence: None,
+            expected_last_subject_sequence: None,
+            expected_last_message_id: None,
+        }
+    }
+
+    /// Set the broker's `Nats-Msg-Id` deduplication identity.
+    ///
+    /// IDs must be nonempty, have no ASCII control characters, and have no
+    /// surrounding whitespace. Validation occurs before publication.
+    #[must_use]
+    pub fn message_id(mut self, message_id: impl Into<String>) -> Self {
+        self.message_id = Some(message_id.into());
+        self
+    }
+
+    /// Require the destination stream to have this name.
+    #[must_use]
+    pub fn expected_stream(mut self, stream: impl Into<String>) -> Self {
+        self.expected_stream = Some(stream.into());
+        self
+    }
+
+    /// Require the stream's last sequence to equal `sequence`.
+    ///
+    /// Zero requires a stream with no previously assigned message sequence.
+    #[must_use]
+    pub const fn expected_last_sequence(mut self, sequence: u64) -> Self {
+        self.expected_last_sequence = Some(sequence);
+        self
+    }
+
+    /// Require the last sequence for the publication's subject to equal `sequence`.
+    ///
+    /// Zero requires no stored message for that subject. This condition requires
+    /// NATS 2.3.1 or later, including after reconnection.
+    #[must_use]
+    pub const fn expected_last_subject_sequence(mut self, sequence: u64) -> Self {
+        self.expected_last_subject_sequence = Some(sequence);
+        self
+    }
+
+    /// Require the stream's last message ID to equal this value.
+    ///
+    /// The same validation as [`Self::message_id`] applies. An empty string is
+    /// rejected because the broker treats an empty header as no condition.
+    #[must_use]
+    pub fn expected_last_message_id(mut self, message_id: impl Into<String>) -> Self {
+        self.expected_last_message_id = Some(message_id.into());
+        self
+    }
+
+    fn validate(&self) -> Result<(), JsError> {
+        if let Some(stream) = &self.expected_stream {
+            ConsumerConfig::validate_stream_name(stream)?;
+        }
+        for (field, value) in [
+            ("message_id", self.message_id.as_deref()),
+            (
+                "expected_last_message_id",
+                self.expected_last_message_id.as_deref(),
+            ),
+        ] {
+            if let Some(value) = value
+                && (value.is_empty()
+                    || value.bytes().any(|byte| byte.is_ascii_control())
+                    || value.trim() != value)
+            {
+                return Err(JsError::InvalidConfig(format!(
+                    "publish {field} must be nonempty and contain no ASCII control characters or surrounding whitespace"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Publish acknowledgement from JetStream.
 #[derive(Debug, Clone)]
 pub struct PubAck {
@@ -1648,6 +1758,77 @@ impl JetStreamContext {
             .request_with_headers(cx, subject, &headers, payload)
             .await?;
         Self::parse_pub_ack(&response.payload)
+    }
+
+    /// Publish with broker-enforced expectations and an optional deduplication ID.
+    ///
+    /// An empty [`PublishOptions`] uses the ordinary PUB request path. Otherwise
+    /// the exact configured conditions are sent as NATS headers; a server that
+    /// does not advertise header support refuses before HPUB. See
+    /// [`PublishOptions`] for the server versions each condition requires.
+    ///
+    /// The existing request timeout, cancellation, publish backpressure and
+    /// reply-subscription cleanup apply. Broker refusal is returned as
+    /// [`JsError::Api`]; this method never retries a refused or ambiguous publish.
+    /// A timeout or cancellation after sending does not roll back a broker write.
+    /// Inspect [`PubAck::duplicate`] when using a deduplication ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JsError::InvalidConfig`] for malformed conditions before
+    /// publication, or the existing transport, admission and PubAck errors.
+    pub async fn publish_with_options(
+        &mut self,
+        cx: &Cx,
+        subject: &str,
+        payload: &[u8],
+        options: PublishOptions,
+    ) -> Result<PubAck, JsError> {
+        push_checkpoint(cx)?;
+        options.validate()?;
+
+        let sequence = options.expected_last_sequence.map(|value| value.to_string());
+        let subject_sequence = options
+            .expected_last_subject_sequence
+            .map(|value| value.to_string());
+        let mut headers: Vec<(&str, &[u8])> = Vec::with_capacity(5);
+        for (name, value) in [
+            ("Nats-Msg-Id", options.message_id.as_deref()),
+            ("Nats-Expected-Stream", options.expected_stream.as_deref()),
+            ("Nats-Expected-Last-Sequence", sequence.as_deref()),
+            (
+                "Nats-Expected-Last-Subject-Sequence",
+                subject_sequence.as_deref(),
+            ),
+            (
+                "Nats-Expected-Last-Msg-Id",
+                options.expected_last_message_id.as_deref(),
+            ),
+        ] {
+            if let Some(value) = value {
+                headers.push((name, value.as_bytes()));
+            }
+        }
+
+        let _permit = self.publish_backpressure.begin_publish(cx, subject)?;
+        let response = if headers.is_empty() {
+            self.client.request(cx, subject, payload).await?
+        } else {
+            self.client
+                .request_with_headers(cx, subject, &headers, payload)
+                .await?
+        };
+        let ack = Self::parse_pub_ack(&response.payload)?;
+        if options
+            .expected_stream
+            .as_deref()
+            .is_some_and(|expected| expected != ack.stream)
+        {
+            return Err(JsError::ParseError(
+                "PubAck stream does not match the expected stream".to_string(),
+            ));
+        }
+        Ok(ack)
     }
 
     /// Create a consumer on a stream.
