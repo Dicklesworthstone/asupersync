@@ -166,6 +166,43 @@ impl Fixture {
         }
         command
     }
+    fn shared_receiver(&self, config: &Value, catalog: &Path, compact: bool) -> Process {
+        let mut command = Command::new(BINARY);
+        command
+            .arg("serve-journaled")
+            .arg("--config")
+            .arg(self.json_file(config))
+            .arg("--catalog")
+            .arg(catalog)
+            .args([
+                "--max-sessions",
+                "1",
+                "--max-sessions-per-client",
+                "1",
+                "--max-session-keys",
+                "1",
+                "--attempts-per-session",
+                "8",
+                "--idle-retention-secs",
+                "60",
+                "--proof-recovery-secs",
+                "60",
+            ]);
+        if compact {
+            command.args([
+                "--journal-profile",
+                "compact",
+                "--journal-snapshots",
+                "262144",
+                "--journal-bytes",
+                "16384",
+            ]);
+        } else {
+            // A restarted command's defaults and ceilings apply only to NEW keys.
+            command.args(["--journal-snapshots", "32", "--journal-bytes", "1024"]);
+        }
+        self.launch(command)
+    }
     fn sender(
         &self,
         config: &Value,
@@ -705,6 +742,212 @@ fn compact_receiver_executable_resumes_a_large_file_with_a_small_wal() {
             Sha256::digest(&bytes).as_slice()
         );
         assert_eq!(relay.connections.load(Ordering::SeqCst), 2);
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn shared_compact_receiver_restarts_with_its_recorded_profile_and_original_inodes() {
+    const WAL_LIMIT: u64 = 16_384;
+    const INTENT_BYTES: u64 = 131_328;
+    for workers in [1, 2] {
+        let fixture = Fixture::new();
+        let bytes: Vec<_> = (0_usize..524_288)
+            .map(|n| ((n * 29) ^ (n / 251)).to_le_bytes()[0])
+            .collect();
+        let source = fixture.source(&bytes);
+        let directory = fixture.unique("receiver-catalog");
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let catalog = directory.join("sessions.catalog");
+        let mut initialize = Command::new(BINARY);
+        initialize
+            .arg("init-receiver-catalog")
+            .arg("--path")
+            .arg(&catalog)
+            .args(["--max-keys", "1", "--max-total-journal-bytes"])
+            .arg((WAL_LIMIT + INTENT_BYTES).to_string());
+        let mut initialized = fixture.launch(initialize);
+        assert_eq!(
+            initialized.until("receiver_catalog_initialized")["maximum_total_journal_bytes"],
+            WAL_LIMIT + INTENT_BYTES
+        );
+        assert!(initialized.exit().success());
+
+        let data = fixture.inbox.join("transfer-0000000000000000.data");
+        let wal = directory.join("transfer-0000000000000000.wal");
+        let intent = directory.join("transfer-0000000000000000.intent");
+        let sender_wal = fixture.unique("sender-wal");
+        let mut config = fixture.receiver_config(workers, bytes.len());
+        config["epoch_bytes"] = json!(65_536);
+        config["operation_timeout_secs"] = json!(8);
+        let mut original = fixture.shared_receiver(&config, &catalog, true);
+        let ready = original.until("ready");
+        assert_eq!(ready["mode"], "shared_journaled");
+        assert_eq!(ready["new_session_journal_profile"], "compact");
+        let address = ready["address"].as_str().unwrap().parse().unwrap();
+        config["bind"] = json!(address);
+        let relay = Relay::new(address, data.clone());
+        let mut send_config = fixture.sender_config(relay.address, workers, bytes.len());
+        send_config["epoch_bytes"] = json!(65_536);
+        send_config["operation_timeout_secs"] = json!(8);
+        let mut sender = fixture.sender(&send_config, &sender_wal, &source, true, 60_000);
+        let sent = sender.until("journal_attempt");
+        let received = original.until("journal_completion");
+        assert!(relay.cut.load(Ordering::SeqCst));
+        assert_eq!(sent["retry_eligible"], true);
+        assert_eq!(sent["journal"]["saved_pending_bytes"], 65_536);
+        assert_eq!(sent["journal"]["source_eof"], false);
+        assert_eq!(received["transfer"]["flushed_prefix_bytes"], 65_536);
+        assert_eq!(received["journal"]["journal_profile"], "compact");
+        assert_eq!(received["journal"]["checkpoint"]["phase"], "receiving");
+        assert_eq!(std::fs::read(&data).unwrap(), bytes[..65_536]);
+        sender.crash();
+        original.crash();
+
+        let original_catalog = std::fs::read(&catalog).unwrap();
+        let before = std::fs::read(&wal).unwrap();
+        assert_eq!(&before[..8], b"ATPRFL02");
+        assert_eq!(u32::from_be_bytes(before[8..12].try_into().unwrap()), 262_144);
+        assert_eq!(u64::from_be_bytes(before[16..24].try_into().unwrap()), WAL_LIMIT);
+        let saved = ReceiverJournalFile::open_existing_compact(&wal, &data, &intent)
+            .unwrap()
+            .checkpoint()
+            .unwrap();
+        assert_eq!(saved.prefix().bytes, 65_536);
+        assert_eq!(saved.attempts(), 1);
+        let inodes = [&catalog, &wal, &data, &intent].map(|path| {
+            let metadata = std::fs::metadata(path).unwrap();
+            (metadata.dev(), metadata.ino())
+        });
+
+        // Omitting --journal-profile deliberately requests the legacy default
+        // with smaller NEW-session ceilings. The claimed key must still reopen
+        // the compact WAL and intent, retaining their original larger ceilings.
+        let mut restored = fixture.shared_receiver(&config, &catalog, false);
+        let ready = restored.until("ready");
+        assert_eq!(ready["mode"], "shared_journaled");
+        assert_eq!(ready["new_session_journal_profile"], "legacy");
+        assert_eq!(ready["address"], json!(address));
+        let mut sender = fixture.sender(&send_config, &sender_wal, &source, false, 25);
+        let sent = sender.until("send_result");
+        assert!(
+            sender.exit().success(),
+            "shared resumed sender failed: {}",
+            std::fs::read_to_string(&sender.log).unwrap()
+        );
+        let received = restored.until("journal_completion");
+        assert_eq!(sent["transfer"]["status"], "complete");
+        assert_eq!(received["transfer"]["status"], "complete");
+        assert_eq!(sent["transfer"]["receipt"], received["transfer"]["receipt"]);
+        assert_eq!(sent["transfer"]["attempts"], 2);
+        assert_eq!(received["transfer"]["attempts"], 2);
+        assert_eq!(received["proof_write_confirmed"], true);
+        assert_eq!(received["journal"]["journal_profile"], "compact");
+        assert_eq!(received["journal"]["checkpoint"]["phase"], "committed");
+        kill(
+            Pid::from_raw(i32::try_from(restored.child.id()).unwrap()),
+            Signal::SIGTERM,
+        )
+        .unwrap();
+        assert_eq!(restored.until("stopped")["drained"], true);
+        assert!(restored.exit().success());
+
+        assert_eq!(std::fs::read(&data).unwrap(), bytes);
+        for (path, inode) in [&catalog, &wal, &data, &intent].into_iter().zip(inodes) {
+            let metadata = std::fs::metadata(path).unwrap();
+            assert_eq!((metadata.dev(), metadata.ino()), inode);
+        }
+        assert_eq!(std::fs::read(&catalog).unwrap(), original_catalog);
+        assert_eq!(std::fs::metadata(&intent).unwrap().len(), INTENT_BYTES);
+        assert_eq!(std::fs::read_dir(&fixture.inbox).unwrap().count(), 2);
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 3);
+        let complete = std::fs::read(&wal).unwrap();
+        assert!(complete.starts_with(&before));
+        assert!(complete.len() as u64 <= WAL_LIMIT);
+        assert!(bytes.len() as u64 > WAL_LIMIT);
+        let reopened = ReceiverJournalFile::open_existing_compact(&wal, &data, &intent).unwrap();
+        let receipt = reopened.checkpoint().unwrap().committed_receipt().unwrap();
+        assert_eq!(receipt.prefix.bytes, bytes.len() as u64);
+        assert_eq!(receipt.source_sha256.as_slice(), Sha256::digest(&bytes).as_slice());
+        assert_eq!(relay.connections.load(Ordering::SeqCst), 2);
+        drop(reopened);
+
+        // Retain a real Finalizing boundary from the completed compact history,
+        // simulating a process loss after data sync but before Committed. Only
+        // this test-owned WAL is shortened; the original data and intent remain.
+        let mut offset = 128;
+        let mut finalizing_end = None;
+        while offset < complete.len() {
+            let size = u32::from_be_bytes(
+                complete[offset + 8..offset + 12].try_into().unwrap(),
+            ) as usize;
+            let end = offset + 16 + size + 32;
+            assert!(end <= complete.len());
+            assert_eq!(&complete[offset + 16..offset + 24], b"ATPRCV01");
+            match complete[offset + 16 + 280] {
+                1 => finalizing_end = Some(end),
+                2 => assert!(finalizing_end.is_some()),
+                0 => assert!(finalizing_end.is_none()),
+                other => panic!("invalid checkpoint phase {other}"),
+            }
+            offset = end;
+        }
+        assert_eq!(offset, complete.len());
+        let cut = finalizing_end.expect("the completed history contains its final intent");
+        assert!(cut < complete.len());
+        let file = OpenOptions::new().write(true).open(&wal).unwrap();
+        file.set_len(cut as u64).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        let stranded = std::fs::read(&wal).unwrap();
+        let saved = ReceiverJournalFile::open_existing_compact(&wal, &data, &intent)
+            .unwrap()
+            .checkpoint()
+            .unwrap();
+        assert!(saved.committed_receipt().is_none());
+        assert_eq!(saved.prefix().bytes, bytes.len() as u64);
+        assert!(SenderJournalFile::open_existing(&sender_wal)
+            .unwrap()
+            .checkpoint()
+            .unwrap()
+            .source_eof());
+
+        // The shared adapter owns this exact built-in file sink and catalog key.
+        // Its blocking factory verifies/syncs the final intent and only then
+        // restores the committed session for a fresh authenticated Proof exchange.
+        let mut resolved = fixture.shared_receiver(&config, &catalog, false);
+        assert_eq!(resolved.until("ready")["new_session_journal_profile"], "legacy");
+        let mut sender = fixture.sender(&send_config, &sender_wal, &source, false, 25);
+        let recovered = sender.until("send_result");
+        assert!(sender.exit().success());
+        let completion = resolved.until("journal_completion");
+        assert_eq!(recovered["transfer"]["status"], "complete");
+        assert_eq!(recovered["transfer"]["receipt"], sent["transfer"]["receipt"]);
+        assert_eq!(completion["transfer"]["receipt"], sent["transfer"]["receipt"]);
+        assert_eq!(completion["transfer"]["receipt_reused"], true);
+        assert_eq!(completion["transfer"]["attempts"], 3);
+        assert_eq!(completion["proof_write_confirmed"], true);
+        assert_eq!(completion["journal"]["journal_profile"], "compact");
+        assert_eq!(completion["journal"]["checkpoint"]["phase"], "committed");
+        kill(
+            Pid::from_raw(i32::try_from(resolved.child.id()).unwrap()),
+            Signal::SIGTERM,
+        )
+        .unwrap();
+        assert_eq!(resolved.until("stopped")["drained"], true);
+        assert!(resolved.exit().success());
+        assert_eq!(std::fs::read(&data).unwrap(), bytes);
+        assert_eq!(std::fs::read(&catalog).unwrap(), original_catalog);
+        for (path, inode) in [&catalog, &wal, &data, &intent].into_iter().zip(inodes) {
+            let metadata = std::fs::metadata(path).unwrap();
+            assert_eq!((metadata.dev(), metadata.ino()), inode);
+        }
+        assert!(std::fs::read(&wal).unwrap().starts_with(&stranded));
+        assert!(std::fs::metadata(&wal).unwrap().len() <= WAL_LIMIT);
+        assert_eq!(std::fs::read_dir(&fixture.inbox).unwrap().count(), 2);
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 3);
+        assert_eq!(relay.connections.load(Ordering::SeqCst), 3);
     }
 }
 

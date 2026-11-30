@@ -84,17 +84,50 @@ fn open_journal(
     fresh: bool,
 ) -> io::Result<ReceiverJournalFile> {
     let wal = catalog.wal_path(entry);
-    match (catalog.intent_path(entry), fresh) {
-        (Some(intent), true) => ReceiverJournalFile::create_new_compact(
+    // A catalog-owned pristine creation is a distinct recovery state. Select
+    // its explicit SDK opener BEFORE attempting restoration; a failed opener
+    // never authorizes creation, truncation, or another recovery interpretation.
+    let header_bytes = match entry.policy.profile {
+        FileProfile::Legacy => 96,
+        FileProfile::Compact => 128,
+    };
+    let unstarted = !fresh && std::fs::symlink_metadata(&wal)?.len() == header_bytes;
+    let mut journal = match (catalog.intent_path(entry), fresh, unstarted) {
+        (Some(intent), true, _) => ReceiverJournalFile::create_new_compact(
             &wal,
             data,
             &intent,
             entry.policy.compact_limits(),
         ),
-        (Some(intent), false) => ReceiverJournalFile::open_existing_compact(&wal, data, &intent),
-        (None, true) => ReceiverJournalFile::create_new(&wal, data, entry.policy.limits()),
-        (None, false) => ReceiverJournalFile::open_existing(&wal, data),
+        (Some(intent), false, true) => ReceiverJournalFile::open_unstarted_compact(
+            &wal,
+            data,
+            &intent,
+            entry.policy.compact_limits(),
+        ),
+        (Some(intent), false, false) => {
+            ReceiverJournalFile::open_existing_compact(&wal, data, &intent)
+        }
+        (None, true, _) => ReceiverJournalFile::create_new(&wal, data, entry.policy.limits()),
+        (None, false, true) => {
+            ReceiverJournalFile::open_unstarted(&wal, data, entry.policy.limits())
+        }
+        (None, false, false) => ReceiverJournalFile::open_existing(&wal, data),
+    }?;
+    if !fresh && !unstarted {
+        let saved = journal.checkpoint()?;
+        if saved.client() != entry.key.client || saved.prefix().stream_nonce != entry.key.nonce {
+            return Err(invalid("receiver journal does not match its catalog session"));
+        }
+        if saved.phase() == ReceiverCheckpointPhase::Finalizing {
+            // This catalog owns only the built-in private file sink. Its commit
+            // can be resolved by rehashing and syncing the original inode; no
+            // external application effect is replayed or inferred. Record the
+            // result before handing the session back to the network service.
+            journal.resolve_finalizing()?;
+        }
     }
+    Ok(journal)
 }
 
 /// Reserve growth for every restorable entry, not just currently connected ones.
