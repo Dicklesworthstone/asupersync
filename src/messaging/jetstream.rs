@@ -238,6 +238,7 @@ impl PullRateLimiter {
         &self,
         global: &Mutex<GlobalPullRateTracker>,
         requested_batch: usize,
+        max_bytes: Option<usize>,
         clock: impl FnOnce() -> u64,
     ) -> Result<(usize, u64), Duration> {
         let mut state = self
@@ -265,7 +266,7 @@ impl PullRateLimiter {
             state.rate_limiting_active && !reset_backoff,
             global.estimated_memory_usage / (1_024 * 1_024),
         );
-        let estimated_batch_memory = effective_batch as u64 * 2048;
+        let estimated_batch_memory = pull_memory_estimate(effective_batch, max_bytes);
         global.check_global_pull_request_inner(now_ns, estimated_batch_memory, true)?;
 
         state.last_pull_ns = Some(now_ns);
@@ -382,15 +383,25 @@ fn local_max_ack_pending(server_value: i64) -> usize {
 
 /// A pull's share of the global memory estimate, released when the pull
 /// completes, fails or is dropped.
-struct GlobalPullReservation(u64);
+struct GlobalPullReservation<'a> {
+    tracker: &'a Mutex<GlobalPullRateTracker>,
+    bytes: u64,
+}
 
-impl Drop for GlobalPullReservation {
+impl Drop for GlobalPullReservation<'_> {
     fn drop(&mut self) {
-        GLOBAL_PULL_RATE_TRACKER
+        self.tracker
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .release(self.0);
+            .release(self.bytes);
     }
+}
+
+fn pull_memory_estimate(batch: usize, max_bytes: Option<usize>) -> u64 {
+    let per_message_estimate = batch as u64 * 2048;
+    max_bytes.map_or(per_message_estimate, |bytes| {
+        per_message_estimate.max(bytes as u64)
+    })
 }
 
 fn redacted_name_fingerprint(value: &str) -> String {
@@ -2548,6 +2559,82 @@ fn push_control(message: &Message) -> Result<Option<PushControl>, JsError> {
     }
 }
 
+/// Bounds for one JetStream pull request.
+///
+/// A request ends when its message count or optional byte allowance is reached,
+/// or its timeout expires. The byte allowance counts the original subject, ack
+/// reply subject, raw headers and payload, as the broker does; it is not just a
+/// payload limit. A message that does not fit the remaining allowance ends the
+/// request and is left for a later pull. An empty result may therefore require a
+/// larger allowance to make progress.
+///
+/// The allowance bounds broker delivery and the messages returned by this call.
+/// It is not a hard allocator limit: the NATS transport may already have buffered
+/// frames, and a misbehaving peer is still bounded by the connection's separate
+/// frame and read-buffer limits. A peer response exceeding the remaining byte
+/// allowance fails the pull with a protocol error.
+#[derive(Debug, Clone, Copy)]
+pub struct PullRequestOptions {
+    batch: usize,
+    timeout: Duration,
+    max_bytes: Option<usize>,
+}
+
+impl PullRequestOptions {
+    /// Largest byte allowance: the existing process-wide 512 MiB pull budget.
+    ///
+    /// Larger requests could never acquire the process-wide reservation, even
+    /// with no other pulls running, so they are rejected before admission.
+    pub const MAX_BYTES: usize = (MEMORY_PRESSURE_THRESHOLD_MB * 1_024 * 1_024) as usize;
+
+    /// Request at most `batch` messages with the default 30-second timeout.
+    ///
+    /// `batch` must be from 1 through 1024. Limits are checked by the pull API
+    /// before spending admission credit or creating a response subscription.
+    #[must_use]
+    pub const fn new(batch: usize) -> Self {
+        Self {
+            batch,
+            timeout: Consumer::DEFAULT_PULL_TIMEOUT,
+            max_bytes: None,
+        }
+    }
+
+    /// Set the broker wait after admission. Zero disables request expiry.
+    #[must_use]
+    pub const fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Set the response byte allowance, from 1 through [`Self::MAX_BYTES`].
+    ///
+    /// The process-wide memory reservation is at least this allowance. The
+    /// existing two-KiB estimate per admitted message remains a floor, since
+    /// small byte allowances still need inbox and collection metadata. The
+    /// reservation is released on completion, error, cancellation or drop.
+    /// This estimate does not track memory retained by the caller after the
+    /// completed pull returns.
+    #[must_use]
+    pub const fn max_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_bytes = Some(max_bytes);
+        self
+    }
+
+    fn validate(&self) -> Result<(), JsError> {
+        validate_pull_batch_size(self.batch)?;
+        if let Some(max_bytes) = self.max_bytes
+            && !(1..=Self::MAX_BYTES).contains(&max_bytes)
+        {
+            return Err(JsError::InvalidConfig(format!(
+                "pull max_bytes must be between 1 and {}",
+                Self::MAX_BYTES
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// A JetStream consumer for pulling messages.
 pub struct Consumer {
     stream: String,
@@ -2604,7 +2691,7 @@ impl Consumer {
     //    - Prevents cascade failure from overwhelming the JetStream cluster
     //
     // 4. Memory Pressure Monitoring:
-    //    - Estimates memory usage per pull request (2KB per message)
+    //    - Reserves at least 2KB per message, or a larger explicit byte allowance
     //    - Triggers progressive batch size reduction above 256MB threshold
     //    - Rejects requests that would exceed 512MB total memory usage
     //
@@ -2784,33 +2871,64 @@ impl Consumer {
         batch: usize,
         pull_timeout: Duration,
     ) -> Result<Vec<JsMessage>, JsError> {
-        let (effective_batch, reservation) = self.reserve_paced_pull(cx, batch).await?;
-        self.pull_reserved(client, cx, effective_batch, pull_timeout, reservation)
-            .await
+        self.pull_paced_with_options(
+            client,
+            cx,
+            PullRequestOptions::new(batch).timeout(pull_timeout),
+        )
+        .await
+    }
+
+    /// Pull with explicit message/byte bounds and cancellation-aware pacing.
+    ///
+    /// Admission follows [`Self::pull_paced_with_timeout`]. Invalid bounds fail
+    /// before waiting or spending credit. A byte allowance remains unchanged
+    /// if pressure reduces the requested message count.
+    pub async fn pull_paced_with_options(
+        &self,
+        client: &mut NatsClient,
+        cx: &Cx,
+        options: PullRequestOptions,
+    ) -> Result<Vec<JsMessage>, JsError> {
+        let (effective_batch, reservation) = self.reserve_paced_pull(cx, options).await?;
+        self.pull_reserved(
+            client,
+            cx,
+            PullRequestOptions {
+                batch: effective_batch,
+                ..options
+            },
+            reservation,
+        )
+        .await
     }
 
     async fn reserve_paced_pull(
         &self,
         cx: &Cx,
-        batch: usize,
-    ) -> Result<(usize, GlobalPullReservation), JsError> {
+        options: PullRequestOptions,
+    ) -> Result<(usize, GlobalPullReservation<'static>), JsError> {
         super::nats::nats_io(cx, async {
             // nats_io checks the explicit owner's clock and cancellation
             // before validation, including driverless owners polled by a
             // different runtime. Keep the existing typed validation error.
-            if let Err(error) = validate_pull_batch_size(batch) {
+            if let Err(error) = options.validate() {
                 return Ok::<_, NatsError>(Err(error));
             }
             loop {
                 match self.pull_rate_limiter.reserve_paced_pull(
                     &GLOBAL_PULL_RATE_TRACKER,
-                    batch,
+                    options.batch,
+                    options.max_bytes,
                     || crate::time::raw_wall_now().as_nanos(),
                 ) {
                     Ok((effective_batch, estimated_batch_memory)) => {
                         return Ok(Ok((
                             effective_batch,
-                            GlobalPullReservation(estimated_batch_memory),
+                            GlobalPullReservation {
+                                tracker: &GLOBAL_PULL_RATE_TRACKER,
+                                bytes: estimated_batch_memory,
+                            },
                         )));
                     }
                     Err(delay) => {
@@ -2839,9 +2957,29 @@ impl Consumer {
         batch: usize,
         pull_timeout: Duration,
     ) -> Result<Vec<JsMessage>, JsError> {
+        self.pull_with_options(
+            client,
+            cx,
+            PullRequestOptions::new(batch).timeout(pull_timeout),
+        )
+        .await
+    }
+
+    /// Pull with explicit message/byte bounds, using immediate admission.
+    ///
+    /// This has the same rate-limit behavior as [`Self::pull_with_timeout`].
+    /// Use [`Self::pull_paced_with_options`] to wait for admission instead.
+    /// Byte-limit completion, server expiry and the client timeout preserve
+    /// any messages already collected; unrelated server errors still fail.
+    pub async fn pull_with_options(
+        &self,
+        client: &mut NatsClient,
+        cx: &Cx,
+        options: PullRequestOptions,
+    ) -> Result<Vec<JsMessage>, JsError> {
         cx.checkpoint().map_err(|_| NatsError::Cancelled)?;
         // Invalid input must not spend a consumer's next admission interval.
-        validate_pull_batch_size(batch)?;
+        options.validate()?;
 
         // DoS Protection Step 1: Rate limiting check
         // Both quotas are shared across clients and runtimes, so they require
@@ -2856,10 +2994,10 @@ impl Consumer {
         }
 
         // DoS Protection Step 2: Enhanced batch size validation with dynamic clamping
-        let effective_batch = validate_and_clamp_pull_batch_size(batch, self)?;
+        let effective_batch = validate_and_clamp_pull_batch_size(options.batch, self)?;
 
         // DoS Protection Step 3: Global rate limiting and memory pressure check
-        let estimated_batch_memory = effective_batch as u64 * 2048; // Rough estimate: 2KB per message
+        let estimated_batch_memory = pull_memory_estimate(effective_batch, options.max_bytes);
         {
             let mut global_tracker = GLOBAL_PULL_RATE_TRACKER
                 .lock()
@@ -2874,20 +3012,32 @@ impl Consumer {
                 )));
             }
         }
-        let reservation = GlobalPullReservation(estimated_batch_memory);
+        let reservation = GlobalPullReservation {
+            tracker: &GLOBAL_PULL_RATE_TRACKER,
+            bytes: estimated_batch_memory,
+        };
 
-        self.pull_reserved(client, cx, effective_batch, pull_timeout, reservation)
-            .await
+        self.pull_reserved(
+            client,
+            cx,
+            PullRequestOptions {
+                batch: effective_batch,
+                ..options
+            },
+            reservation,
+        )
+        .await
     }
 
     async fn pull_reserved(
         &self,
         client: &mut NatsClient,
         cx: &Cx,
-        effective_batch: usize,
-        pull_timeout: Duration,
-        _reservation: GlobalPullReservation,
+        options: PullRequestOptions,
+        _reservation: GlobalPullReservation<'_>,
     ) -> Result<Vec<JsMessage>, JsError> {
+        let effective_batch = options.batch;
+        let pull_timeout = options.timeout;
         let subject = format!(
             "{}.CONSUMER.MSG.NEXT.{}.{}",
             self.prefix, self.stream, self.name
@@ -2900,7 +3050,7 @@ impl Consumer {
             let clamped = if nanos > max { max } else { nanos };
             clamped as i64
         };
-        let request = build_pull_request_json(effective_batch, expires, None);
+        let request = build_pull_request_json(effective_batch, expires, options.max_bytes);
 
         // Subscribe to get batch responses. A message dropped by a full inbox
         // is redelivered only after ack_wait, or lost with AckNone.
@@ -2922,6 +3072,7 @@ impl Consumer {
 
         let mut messages = Vec::with_capacity(effective_batch);
         let mut pull_state = PullSubscriberState::new(effective_batch);
+        let mut remaining_bytes = options.max_bytes;
         let now = cx
             .timer_driver()
             .map_or_else(wall_now, |driver| driver.now());
@@ -2955,6 +3106,12 @@ impl Consumer {
                             pull_state.observe_request_end();
                             continue;
                         }
+                        Some((409, ref error))
+                            if options.max_bytes.is_some() && is_pull_byte_limit_status(error) =>
+                        {
+                            pull_state.observe_request_end();
+                            continue;
+                        }
                         // 409 (consumer deleted, a pull limit exceeded), 503 (no
                         // JetStream responders) and the rest fail the pull.
                         Some((_, error)) => {
@@ -2962,6 +3119,16 @@ impl Consumer {
                             continue;
                         }
                         None => {}
+                    }
+                    if let Some(remaining) = remaining_bytes.as_mut() {
+                        let size = pull_message_bytes(&msg);
+                        if size > *remaining {
+                            pull_state.observe_error(JsError::Nats(NatsError::Protocol(
+                                "JetStream pull response exceeds requested max_bytes".to_string(),
+                            )));
+                            continue;
+                        }
+                        *remaining -= size;
                     }
                     if let Some(js_msg) =
                         Self::parse_js_message(msg, Some(self.pending_acks.clone()))
@@ -2975,6 +3142,12 @@ impl Consumer {
                         }
                     } else {
                         pull_state.observe_ignored_message();
+                    }
+                    // The broker can finish an exactly-full byte request
+                    // without a terminal status. Count even refused messages
+                    // because they consumed the broker's response allowance.
+                    if remaining_bytes == Some(0) {
+                        pull_state.observe_request_end();
                     }
                 }
                 Ok(Ok(Some(SubscriptionEvent::Lagged { dropped }))) => {
@@ -3050,6 +3223,26 @@ impl Consumer {
             pending_acks,
         })
     }
+}
+
+fn pull_message_bytes(message: &Message) -> usize {
+    // JetStream ADR-37: the server counts original subject, ack reply,
+    // raw headers and payload, excluding the NATS transport framing.
+    message
+        .subject
+        .len()
+        .saturating_add(message.reply_to.as_ref().map_or(0, String::len))
+        .saturating_add(message.headers.as_ref().map_or(0, Vec::len))
+        .saturating_add(message.payload.len())
+}
+
+fn is_pull_byte_limit_status(error: &NatsError) -> bool {
+    // status_reply normalizes both NATS status-line and Description headers
+    // into this exact form. Do not swallow other 409 failures such as a
+    // deleted consumer or an exceeded consumer configuration limit.
+    matches!(error, NatsError::Server(detail)
+        if detail.eq_ignore_ascii_case("status 409: Message Size Exceeds MaxBytes")
+            || detail.eq_ignore_ascii_case("status 409: Batch Completed"))
 }
 
 fn finish_pull(

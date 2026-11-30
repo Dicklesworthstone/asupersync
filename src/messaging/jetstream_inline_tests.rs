@@ -3406,6 +3406,395 @@ fn native_pull_reports_overflow_before_returning_a_successful_batch() {
     );
 }
 
+mod bounded_pull_tests {
+    use super::*;
+    use std::io::Write;
+    use std::task::Poll;
+
+    async fn pull(
+        consumer: &Consumer,
+        client: &mut NatsClient,
+        cx: &Cx,
+        options: PullRequestOptions,
+        paced: bool,
+    ) -> Result<Vec<JsMessage>, JsError> {
+        if paced {
+            consumer.pull_paced_with_options(client, cx, options).await
+        } else {
+            consumer.pull_with_options(client, cx, options).await
+        }
+    }
+
+    fn reservation(
+        tracker: &Mutex<GlobalPullRateTracker>,
+        batch: usize,
+        bytes: usize,
+    ) -> GlobalPullReservation<'_> {
+        let bytes = pull_memory_estimate(batch, Some(bytes));
+        tracker
+            .lock()
+            .unwrap()
+            .check_global_pull_request(0, bytes)
+            .expect("reserve isolated pull budget");
+        GlobalPullReservation { tracker, bytes }
+    }
+
+    #[test]
+    fn invalid_bounds_spend_no_admission_and_send_no_request() {
+        for supervised in [false, true] {
+            for paced in [false, true] {
+                run_push_wire_test(
+                    supervised,
+                    |stream| {
+                        // Only the final valid call may create a subscription
+                        // or publish; invalid calls cannot reach this peer.
+                        let request = push_read_request(stream);
+                        let body: serde_json::Value =
+                            serde_json::from_slice(&request.payload).expect("pull request JSON");
+                        assert_eq!(
+                            body,
+                            json!({"batch": 1, "expires": 2_000_000_000_u64, "max_bytes": 128})
+                        );
+                        push_send_data(stream, &request.sid, PUSH_ACK_V1, b"ok");
+                        push_expect_unsubscribe(stream, &request.sid);
+                        push_expect_publish(stream, PUSH_ACK_V1, b"+ACK");
+                    },
+                    move |cx, addr| async move {
+                        let mut context = push_test_context(&cx, addr).await;
+                        let consumer = pull_test_consumer(8);
+                        for options in [
+                            PullRequestOptions::new(1).max_bytes(0),
+                            PullRequestOptions::new(1).max_bytes(PullRequestOptions::MAX_BYTES + 1),
+                            PullRequestOptions::new(1).max_bytes(usize::MAX),
+                            PullRequestOptions::new(0).max_bytes(128),
+                            PullRequestOptions::new(MAX_PULL_BATCH + 1).max_bytes(128),
+                        ] {
+                            assert!(matches!(
+                                pull(&consumer, context.client(), &cx, options, paced).await,
+                                Err(JsError::InvalidConfig(_))
+                            ));
+                            assert!(
+                                consumer
+                                    .pull_rate_limiter
+                                    .state
+                                    .lock()
+                                    .unwrap()
+                                    .last_pull_ns
+                                    .is_none()
+                            );
+                        }
+                        let messages = pull(
+                            &consumer,
+                            context.client(),
+                            &cx,
+                            PullRequestOptions::new(1)
+                                .timeout(Duration::from_secs(2))
+                                .max_bytes(128),
+                            paced,
+                        )
+                        .await
+                        .expect("valid request immediately after invalid bounds");
+                        assert_eq!(messages.len(), 1);
+                        messages[0]
+                            .ack(context.client(), &cx)
+                            .await
+                            .expect("ack bounded delivery");
+                        assert_eq!(consumer.pending_acks(), 0);
+                        context.client().close(&cx).await.expect("close bounded connection");
+                    },
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn exact_byte_limit_counts_headers_and_subjects_without_a_terminal_status() {
+        const HEADERS: &str = "NATS/1.0\r\nCustomer: example\r\n\r\n";
+        const PAYLOAD: &[u8] = b"payload";
+        const BYTES: usize =
+            "orders.created".len() + PUSH_ACK_V1.len() + HEADERS.len() + PAYLOAD.len();
+        for supervised in [false, true] {
+            for paced in [false, true] {
+                run_push_wire_test(
+                    supervised,
+                    |stream| {
+                        let request = push_read_request(stream);
+                        let body: serde_json::Value =
+                            serde_json::from_slice(&request.payload).expect("bounded pull JSON");
+                        assert_eq!(body, json!({"batch": 4, "expires": 0, "max_bytes": BYTES}));
+                        write!(
+                            stream,
+                            "HMSG orders.created {} {PUSH_ACK_V1} {} {}\r\n",
+                            request.sid,
+                            HEADERS.len(),
+                            HEADERS.len() + PAYLOAD.len(),
+                        )
+                        .expect("write bounded HMSG frame");
+                        stream.write_all(HEADERS.as_bytes()).expect("write raw headers");
+                        stream.write_all(PAYLOAD).expect("write bounded payload");
+                        stream.write_all(b"\r\n").expect("finish bounded HMSG");
+                        // nats-server sends no status when the byte allowance
+                        // is exactly consumed. Waiting for one would hang.
+                        push_expect_unsubscribe(stream, &request.sid);
+                        push_expect_publish(stream, PUSH_ACK_V1, b"+ACK");
+                    },
+                    move |cx, addr| async move {
+                        let mut context = push_test_context(&cx, addr).await;
+                        let consumer = pull_test_consumer(8);
+                        let messages = pull(
+                            &consumer,
+                            context.client(),
+                            &cx,
+                            PullRequestOptions::new(4).timeout(Duration::ZERO).max_bytes(BYTES),
+                            paced,
+                        )
+                        .await
+                        .expect("byte allowance completes the short batch");
+                        assert_eq!(messages.len(), 1);
+                        assert_eq!(messages[0].payload, PAYLOAD);
+                        assert_eq!(consumer.pending_acks(), 1);
+                        messages[0]
+                            .ack(context.client(), &cx)
+                            .await
+                            .expect("ack exact-limit delivery");
+                        assert_eq!(consumer.pending_acks(), 0);
+                        context.client().close(&cx).await.expect("close exact-limit connection");
+                    },
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_explicit_byte_requests_accept_precise_byte_completion_statuses() {
+        for supervised in [false, true] {
+            for bounded in [false, true] {
+                for (headers, byte_completion) in [
+                    ("NATS/1.0 409 Message Size Exceeds MaxBytes\r\n\r\n", true),
+                    ("NATS/1.0 409 Batch Completed\r\n\r\n", true),
+                    (
+                        "NATS/1.0\r\nStatus: 409\r\nDescription: Message Size Exceeds MaxBytes\r\n\r\n",
+                        true,
+                    ),
+                    ("NATS/1.0 409 Consumer Deleted\r\n\r\n", false),
+                    ("NATS/1.0 409 Exceeded MaxRequestMaxBytes of 64\r\n\r\n", false),
+                    ("NATS/1.0 409 Message Size Exceeds MaxBytes Unexpected\r\n\r\n", false),
+                ] {
+                    run_push_wire_test(
+                        supervised,
+                        move |stream| {
+                            let request = push_read_request(stream);
+                            push_send_data(stream, &request.sid, PUSH_ACK_V1, b"partial");
+                            push_send_control(stream, &request.inbox, &request.sid, None, headers);
+                            push_expect_unsubscribe(stream, &request.sid);
+                        },
+                        move |cx, addr| async move {
+                            let mut context = push_test_context(&cx, addr).await;
+                            let consumer = pull_test_consumer(8);
+                            let options = PullRequestOptions::new(4).timeout(Duration::ZERO);
+                            let options = if bounded {
+                                options.max_bytes(512)
+                            } else {
+                                options
+                            };
+                            let result = consumer
+                                .pull_with_options(context.client(), &cx, options)
+                                .await;
+                            if bounded && byte_completion {
+                                let messages =
+                                    result.expect("byte completion retains partial delivery");
+                                assert_eq!(messages.len(), 1);
+                                assert_eq!(messages[0].payload, b"partial");
+                                assert_eq!(consumer.pending_acks(), 1);
+                                drop(messages);
+                            } else {
+                                assert!(
+                                    matches!(result, Err(JsError::Nats(NatsError::Server(_)))),
+                                    "{result:?}"
+                                );
+                            }
+                            assert_eq!(consumer.pending_acks(), 0);
+                            context.client().close(&cx).await.expect("close status connection");
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cumulative_byte_overrun_fails_and_releases_collected_ack_credit() {
+        const BYTES: usize = 2 * ("orders.created".len() + PUSH_ACK_V1.len() + 1) - 1;
+        for supervised in [false, true] {
+            run_push_wire_test(
+                supervised,
+                |stream| {
+                    let request = push_read_request(stream);
+                    push_send_data(stream, &request.sid, PUSH_ACK_V1, b"a");
+                    push_send_data(stream, &request.sid, PUSH_ACK_V1, b"b");
+                    push_expect_unsubscribe(stream, &request.sid);
+                },
+                |cx, addr| async move {
+                    let mut context = push_test_context(&cx, addr).await;
+                    let consumer = pull_test_consumer(8);
+                    let tracker = Mutex::new(GlobalPullRateTracker::new());
+                    let result = consumer
+                        .pull_reserved(
+                            context.client(),
+                            &cx,
+                            PullRequestOptions::new(4).timeout(Duration::ZERO).max_bytes(BYTES),
+                            reservation(&tracker, 4, BYTES),
+                        )
+                        .await;
+                    assert!(
+                        matches!(result, Err(JsError::Nats(NatsError::Protocol(ref message)))
+                            if message == "JetStream pull response exceeds requested max_bytes"),
+                        "{result:?}"
+                    );
+                    assert_eq!(consumer.pending_acks(), 0);
+                    assert_eq!(tracker.lock().unwrap().estimated_memory_usage, 0);
+                    context.client().close(&cx).await.expect("close overrun connection");
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn exact_byte_completion_after_flow_control_refusal_releases_only_its_reservation() {
+        const BYTES: usize = "orders.created".len() + PUSH_ACK_V1.len() + 1;
+        for supervised in [false, true] {
+            run_push_wire_test(
+                supervised,
+                |stream| {
+                    let request = push_read_request(stream);
+                    push_send_data(stream, &request.sid, PUSH_ACK_V1, b"x");
+                    push_expect_unsubscribe(stream, &request.sid);
+                },
+                |cx, addr| async move {
+                    let mut context = push_test_context(&cx, addr).await;
+                    let consumer = pull_test_consumer(1);
+                    assert!(
+                        consumer.increment_pending(),
+                        "an earlier delivery holds the only slot"
+                    );
+                    let tracker = Mutex::new(GlobalPullRateTracker::new());
+                    let messages = consumer
+                        .pull_reserved(
+                            context.client(),
+                            &cx,
+                            PullRequestOptions::new(4).timeout(Duration::ZERO).max_bytes(BYTES),
+                            reservation(&tracker, 4, BYTES),
+                        )
+                        .await
+                        .expect("a refused frame still consumes the server byte allowance");
+                    assert!(messages.is_empty());
+                    assert_eq!(consumer.pending_acks(), 1, "the earlier delivery keeps its credit");
+                    assert_eq!(tracker.lock().unwrap().estimated_memory_usage, 0);
+                    consumer.decrement_pending();
+                    context.client().close(&cx).await.expect("close refusal connection");
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn cancelled_or_dropped_partial_pull_releases_bytes_and_ack_credit() {
+        for cancel in [false, true] {
+            run_push_wire_test(
+                true,
+                |stream| {
+                    let request = push_read_request(stream);
+                    push_send_data(stream, &request.sid, PUSH_ACK_V1, b"partial");
+                    push_expect_unsubscribe(stream, &request.sid);
+                    push_expect_publish(stream, "pull.cleanup", b"done");
+                },
+                move |cx, addr| async move {
+                    let mut context = push_test_context(&cx, addr).await;
+                    let consumer = pull_test_consumer(8);
+                    let tracker = Mutex::new(GlobalPullRateTracker::new());
+                    let owner = Cx::for_testing();
+                    let mut request = Box::pin(consumer.pull_reserved(
+                        context.client(),
+                        &owner,
+                        PullRequestOptions::new(4).timeout(Duration::ZERO).max_bytes(1024),
+                        reservation(&tracker, 4, 1024),
+                    ));
+                    std::future::poll_fn(|task| {
+                        assert!(request.as_mut().poll(task).is_pending());
+                        if consumer.pending_acks() == 1 {
+                            Poll::Ready(())
+                        } else {
+                            Poll::Pending
+                        }
+                    })
+                    .await;
+                    assert_eq!(tracker.lock().unwrap().estimated_memory_usage, 8192);
+                    if cancel {
+                        owner.cancel_with(
+                            crate::types::CancelKind::User,
+                            Some("abandon bounded pull"),
+                        );
+                        assert!(matches!(
+                            request.await,
+                            Err(JsError::Nats(NatsError::Cancelled))
+                        ));
+                    } else {
+                        drop(request);
+                    }
+                    assert_eq!(consumer.pending_acks(), 0);
+                    assert_eq!(tracker.lock().unwrap().estimated_memory_usage, 0);
+                    // A healthy caller lets the native supervisor flush the
+                    // abandoned inbox before processing this next command.
+                    context
+                        .client()
+                        .publish(&cx, "pull.cleanup", b"done")
+                        .await
+                        .expect("flush abandoned inbox");
+                    context.client().close(&cx).await.expect("close cancelled pull connection");
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn paced_admission_charges_byte_allowance_under_pressure_and_refuses_atomically() {
+        let small_tracker = Mutex::new(GlobalPullRateTracker::new());
+        let small_limiter = PullRateLimiter::new();
+        assert_eq!(
+            small_limiter.reserve_paced_pull(&small_tracker, 100, Some(1), || 0),
+            Ok((100, 204_800)),
+            "small byte caps must still reserve inbox and collection metadata"
+        );
+
+        let existing_bytes = 400 * 1024 * 1024;
+        let tracker = Mutex::new(GlobalPullRateTracker::new());
+        tracker.lock().unwrap().estimated_memory_usage = existing_bytes;
+        let limiter = PullRateLimiter::new();
+        let allowance = 16 * 1024 * 1024;
+        let (batch, bytes) = limiter
+            .reserve_paced_pull(&tracker, 100, Some(allowance), || 0)
+            .expect("bounded pull fits despite pressure");
+        assert!(batch < 100 && batch > 0);
+        assert_eq!(bytes, allowance as u64, "clamping messages must preserve the byte allowance");
+        let reservation = GlobalPullReservation {
+            tracker: &tracker,
+            bytes,
+        };
+        assert_eq!(tracker.lock().unwrap().estimated_memory_usage, existing_bytes + bytes);
+        drop(reservation);
+        assert_eq!(tracker.lock().unwrap().estimated_memory_usage, existing_bytes);
+
+        let refused = PullRateLimiter::new();
+        assert_eq!(
+            refused.reserve_paced_pull(&tracker, 1, Some(PullRequestOptions::MAX_BYTES), || 1),
+            Err(Duration::from_millis(500)),
+        );
+        assert!(refused.state.lock().unwrap().last_pull_ns.is_none());
+        assert_eq!(tracker.lock().unwrap().estimated_memory_usage, existing_bytes);
+        assert_eq!(tracker.lock().unwrap().recent_pulls.len(), 1);
+    }
+}
+
 /// A dropped ack() (a timeout, a lost select) left the message in
 /// flight: every later ack returned AlreadyAcknowledged and the pending
 /// credit was never released.
@@ -4643,12 +5032,12 @@ mod paced_pull_tests {
             5_000_000_000
         };
         assert_eq!(
-            limiter.reserve_paced_pull(&global, 100, clock),
+            limiter.reserve_paced_pull(&global, 100, None, clock),
             Ok((100, 204_800))
         );
         for _ in 0..16 {
             assert_eq!(
-                limiter.reserve_paced_pull(&global, 100, || 5_001_000_000),
+                limiter.reserve_paced_pull(&global, 100, None, || 5_001_000_000),
                 Err(Duration::from_millis(49)),
             );
         }
@@ -4664,7 +5053,7 @@ mod paced_pull_tests {
         tracker.release(204_800);
         drop(tracker);
         assert_eq!(
-            limiter.reserve_paced_pull(&global, 100, || 5_050_000_000),
+            limiter.reserve_paced_pull(&global, 100, None, || 5_050_000_000),
             Ok((100, 204_800)),
         );
     }
@@ -4676,20 +5065,20 @@ mod paced_pull_tests {
         assert!(limiter.check_pull_request(0).is_ok());
         assert_eq!(limiter.check_pull_request(1), Err(Duration::from_millis(100)));
         assert_eq!(
-            limiter.reserve_paced_pull(&global, 1, || 50_000_000),
+            limiter.reserve_paced_pull(&global, 1, None, || 50_000_000),
             Err(Duration::from_millis(50)),
         );
         assert_eq!(limiter.state.lock().unwrap().rapid_request_count, 1);
         assert_eq!(global.lock().unwrap().estimated_memory_usage, 0);
         assert_eq!(
-            limiter.reserve_paced_pull(&global, 1, || 100_000_000),
+            limiter.reserve_paced_pull(&global, 1, None, || 100_000_000),
             Ok((1, 2048)),
         );
         global.lock().unwrap().release(2048);
         // A sufficiently quiet interval resets the existing backoff before
         // calculating the admitted batch, just as the immediate API does.
         assert_eq!(
-            limiter.reserve_paced_pull(&global, 100, || 301_000_000),
+            limiter.reserve_paced_pull(&global, 100, None, || 301_000_000),
             Ok((100, 204_800)),
         );
         assert!(!limiter.is_rate_limiting_active());
@@ -4707,17 +5096,17 @@ mod paced_pull_tests {
                 .unwrap();
         }
         assert_eq!(
-            limiter.reserve_paced_pull(&global, 2, || 0),
+            limiter.reserve_paced_pull(&global, 2, None, || 0),
             Err(Duration::from_secs(1)),
         );
         assert_eq!(
-            limiter.reserve_paced_pull(&global, 2, || 999_999_999),
+            limiter.reserve_paced_pull(&global, 2, None, || 999_999_999),
             Err(Duration::from_nanos(1)),
         );
         assert!(limiter.state.lock().unwrap().last_pull_ns.is_none());
         assert_eq!(global.lock().unwrap().estimated_memory_usage, 0);
         assert_eq!(
-            limiter.reserve_paced_pull(&global, 2, || 1_000_000_000),
+            limiter.reserve_paced_pull(&global, 2, None, || 1_000_000_000),
             Ok((2, 4096)),
         );
         assert_eq!(global.lock().unwrap().recent_pulls.len(), 1);
@@ -4727,14 +5116,17 @@ mod paced_pull_tests {
         let global = Mutex::new(GlobalPullRateTracker::new());
         global.lock().unwrap().estimated_memory_usage = memory_limit;
         assert_eq!(
-            limiter.reserve_paced_pull(&global, 1, || 0),
+            limiter.reserve_paced_pull(&global, 1, None, || 0),
             Err(Duration::from_millis(500)),
         );
         assert!(limiter.state.lock().unwrap().last_pull_ns.is_none());
         assert!(global.lock().unwrap().recent_pulls.is_empty());
         assert_eq!(global.lock().unwrap().estimated_memory_usage, memory_limit);
         global.lock().unwrap().release(2048);
-        assert_eq!(limiter.reserve_paced_pull(&global, 1, || 0), Ok((1, 2048)));
+        assert_eq!(
+            limiter.reserve_paced_pull(&global, 1, None, || 0),
+            Ok((1, 2048))
+        );
         assert_eq!(global.lock().unwrap().estimated_memory_usage, memory_limit);
     }
 
@@ -4748,7 +5140,7 @@ mod paced_pull_tests {
                 .map(|_| {
                     scope.spawn(|| {
                         barrier.wait();
-                        limiter.reserve_paced_pull(&global, 1, || 5_000_000_000)
+                        limiter.reserve_paced_pull(&global, 1, None, || 5_000_000_000)
                     })
                 })
                 .collect();
@@ -4818,7 +5210,8 @@ mod paced_pull_tests {
         let counter = Arc::new(CountWake::default());
         let waker = Waker::from(Arc::clone(&counter));
         let mut task = Context::from_waker(&waker);
-        let mut waiting = Box::pin(consumer.reserve_paced_pull(&owner, 1));
+        let mut waiting =
+            Box::pin(consumer.reserve_paced_pull(&owner, PullRequestOptions::new(1)));
         assert!(waiting.as_mut().poll(&mut task).is_pending());
         assert_eq!(timer.next_deadline(), Some(Time::from_millis(100)));
         assert!(
@@ -4856,7 +5249,8 @@ mod paced_pull_tests {
             virtual_context(Budget::new().with_deadline(Time::from_secs(3600)));
         let mut task = Context::from_waker(Waker::noop());
         for batch in [0, MAX_PULL_BATCH + 1, usize::MAX] {
-            let mut invalid = Box::pin(consumer.reserve_paced_pull(&owner, batch));
+            let mut invalid =
+                Box::pin(consumer.reserve_paced_pull(&owner, PullRequestOptions::new(batch)));
             assert!(matches!(
                 invalid.as_mut().poll(&mut task),
                 Poll::Ready(Err(JsError::InvalidConfig(_)))
@@ -4872,7 +5266,8 @@ mod paced_pull_tests {
             );
         }
         hold_admission(&consumer);
-        let mut waiting = Box::pin(consumer.reserve_paced_pull(&owner, 1));
+        let mut waiting =
+            Box::pin(consumer.reserve_paced_pull(&owner, PullRequestOptions::new(1)));
         assert!(waiting.as_mut().poll(&mut task).is_pending());
         assert!(!owner.inner.read().cancel_waker_registrations.is_empty());
         assert_eq!(timer.pending_count(), 1);
