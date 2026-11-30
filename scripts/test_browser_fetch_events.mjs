@@ -702,6 +702,111 @@ test("reconnecting SSE cancels a legacy fetch that cannot prove independent reti
   assert.equal(owner.live.size, 0);
 });
 
+for (const stopping of ["EOF", "consumer cancellation"]) {
+  test(`reconnecting SSE preserves a fetch publication panic through ${stopping} and failed retirement`, { timeout: 3000 }, async (t) => {
+    const panic = { outcome: "panicked", message: "fetch publication panicked" };
+    const cleanup = deferred(), state = {};
+    t.after(cleanup.resolve);
+    const f = await fixture(t, { joinReceipt: panic,
+      body: bodyOf(["data:test\n\n"], state, () => cleanup.promise) });
+    const owner = reconnectScope(f), events = reconnect(f, owner.scope);
+    const reader = events.readable.getReader();
+    assert.equal((await reader.read()).value.data, "test");
+    if (stopping === "EOF") {
+      await assert.rejects(reader.read(), error => error.cause?.outcome === "panicked"
+        && error.cause.message === panic.message);
+    } else {
+      let settled = false;
+      const cancellation = events.cancel();
+      void cancellation.then(() => { settled = true; });
+      await turn();
+      assert.equal(state.cancels, 1, "source cleanup is actually parked before the late panic");
+      assert.equal(f.calls.join.length, 0);
+      assert.equal(settled, false, "cancellation must join source cleanup and terminal publication");
+      cleanup.resolve();
+      const stopped = await cancellation;
+      assert.equal(stopped.outcome, "panicked");
+      assert.equal(stopped.message, panic.message);
+    }
+    const terminal = await events.closed;
+    assert.equal(terminal.outcome, "panicked");
+    assert.equal(terminal.message, panic.message);
+    assert.equal(f.calls.join.length, 1, "the actual fetch manager reached terminal publication");
+    assert.equal(f.calls.fetch.length, 1);
+    assert.equal(owner.live.size, 0);
+  });
+}
+
+test("reconnecting SSE preserves an independent source cancellation over weaker retirement failure", { timeout: 3000 }, async (t) => {
+  const f = await fixture(t);
+  let source;
+  const owner = reconnectScope(f, request => {
+    const admitted = f.start(request);
+    if (admitted.outcome !== "ok") return admitted;
+    source = admitted.value;
+    return ok({ ...source, async retire() { await source.retire(); return refusal("retirement refused"); } });
+  });
+  const events = reconnect(f, owner.scope), reader = events.readable.getReader();
+  assert.equal((await reader.read()).value.data, "test");
+  await source.cancel("independent source cancellation");
+  const terminal = await events.closed;
+  assert.equal(terminal.outcome, "cancelled");
+  assert.equal(terminal.cancellation.message, "independent source cancellation");
+  await assert.rejects(reader.read(), error => error.cause?.outcome === "cancelled");
+  assert.equal(f.calls.fetch.length, 1);
+  assert.equal(owner.live.size, 0);
+});
+
+test("reconnecting SSE still reports failed cleanup after its own expected cancellation", { timeout: 3000 }, async (t) => {
+  const f = await fixture(t, { body: bodyOf(["data:first\n\n"], {}, () => { throw new Error("host cleanup refused"); }) });
+  const owner = reconnectScope(f), events = reconnect(f, owner.scope);
+  const reader = events.readable.getReader();
+  assert.equal((await reader.read()).value.data, "first");
+  const stopped = await events.cancel();
+  assert.equal(stopped.outcome, "err");
+  assert.match(stopped.failure.message, /cancellation failed/);
+  assert.equal((await events.closed).outcome, "err");
+  assert.equal(f.calls.join.length, 1);
+  assert.equal(owner.live.size, 0);
+});
+
+test("reconnecting SSE preserves a supervisor panic after source cleanup failure", { timeout: 3000 }, async (t) => {
+  const f = await fixture(t, { body: bodyOf(["data:first\n\n"], {}, () => { throw new Error("host cleanup refused"); }) });
+  const owner = reconnectScope(f), runTask = owner.scope.runTask;
+  owner.scope.runTask = work => {
+    const admitted = runTask(work);
+    return ok({ ...admitted.value, completed: admitted.value.completed.then(() => ({
+      outcome: "panicked", message: "supervisor publication panicked",
+    })) });
+  };
+  const events = reconnect(f, owner.scope), reader = events.readable.getReader();
+  assert.equal((await reader.read()).value.data, "first");
+  const stopped = await events.cancel();
+  assert.equal(stopped.outcome, "panicked");
+  assert.equal(stopped.message, "supervisor publication panicked");
+  assert.equal((await events.closed).outcome, "panicked");
+  assert.equal(owner.live.size, 0);
+});
+
+test("reconnecting SSE ignores forged abort events but still observes real owner cancellation", { timeout: 3000 }, async (t) => {
+  const f = await fixture(t), owner = reconnectScope(f);
+  let signal;
+  const events = reconnect(f, owner.scope, context => {
+    signal = context.signal;
+    signal.dispatchEvent(new Event("abort"));
+    assert.equal(signal.aborted, false);
+    return { url: "https://example.test/events" };
+  });
+  const reader = events.readable.getReader();
+  assert.equal((await reader.read()).value.data, "test");
+  assert.equal(f.calls.fetch.length, 1);
+  assert.equal(signal.aborted, false);
+  await owner.owners[0].cancel();
+  assert.equal(signal.aborted, true);
+  assert.equal((await events.closed).outcome, "cancelled");
+  assert.equal(owner.live.size, 0);
+});
+
 // JSON-lines uses the same owner with a distinct delimiter/UTF-8/EOF policy.
 async function jsonFixture(t, chunks = ['{"ok":true}\n'], extra = {}) {
   return fixture(t, { body: bodyOf(chunks), headers: { "content-type": "application/x-ndjson" }, ...extra });

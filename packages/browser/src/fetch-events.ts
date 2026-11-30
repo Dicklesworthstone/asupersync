@@ -75,6 +75,8 @@ export interface ReconnectingServerSentEventStream extends ServerSentEventStream
 }
 
 type ReconnectFailure = Exclude<Outcome<never>, { outcome: "ok" }>;
+const reconnectSeverity = (outcome: ReconnectFailure): number => outcome.outcome === "panicked" ? 3
+  : outcome.outcome === "cancelled" ? 2 : 1;
 const reconnectOk = <T>(value: T): Outcome<T> => Object.freeze({ outcome: "ok", value });
 const reconnectFailure = (message: string): ReconnectFailure => recordFailure(message, "compatibility_rejected");
 const reconnectCancelled = (): ReconnectFailure => Object.freeze({ outcome: "cancelled", cancellation: Object.freeze({
@@ -176,6 +178,9 @@ function validateEventCursor(initialLastEventId: string, maxLineBytes: number): 
  * each fetch cleanup. cancel also works with a locked reader; repeated calls
  * can retry a refused supervisor retirement while closed preserves its first
  * terminal result. A nonsettling host cannot be forcibly drained.
+ * Independent failures retain panicked > cancelled > err severity, preserving
+ * the first cause at equal severity. Expected shutdown cancellation cannot
+ * replace a failed cleanup or erase a stronger source/supervisor failure.
  */
 export function reconnectingServerSentEvents(
   scope: ServerSentEventScope,
@@ -234,7 +239,8 @@ export function reconnectingServerSentEvents(
     let resolveClosed!: (value: Outcome<void>) => void;
     const closed = new Promise<Outcome<void>>(resolve => { resolveClosed = resolve; });
     let timer: { handle?: ReturnType<typeof setTimeout>; resume(): void } | undefined;
-    let cleanupFailure: ReconnectFailure | undefined;
+    let observedFailure: ReconnectFailure | undefined;
+    const sessionCancellation = reconnectCancelled();
     let bodyOutcome: Outcome<void> | undefined;
     let ownerCancel: BrowserOperationHandle<Outcome<void>>["cancel"] | undefined;
     let owner: BrowserOperationHandle<Outcome<void>> | undefined;
@@ -243,13 +249,17 @@ export function reconnectingServerSentEvents(
     let releaseAdmission!: () => void;
     const admissionReady = new Promise<void>(resolve => { releaseAdmission = resolve; });
 
+    function rememberFailure(outcome: Outcome<unknown>) {
+      if (outcome.outcome !== "ok" && (!observedFailure
+          || reconnectSeverity(outcome) > reconnectSeverity(observedFailure))) observedFailure = outcome;
+    }
     function notify() { const resume = wake; wake = undefined; resume?.(); }
     function clearTimer() {
       const waiting = timer;
       timer = undefined;
       if (!waiting) return;
       try { if (waiting.handle !== undefined) Reflect.apply(EVENT_UNSCHEDULE!, globalThis, [waiting.handle]); }
-      catch { cleanupFailure ??= reconnectFailure("server-sent event retry timer cleanup failed"); }
+      catch { rememberFailure(reconnectFailure("server-sent event retry timer cleanup failed")); }
       finally { waiting.resume(); }
     }
     function rememberParser(attempt: Attempt) {
@@ -267,7 +277,7 @@ export function reconnectingServerSentEvents(
           : attempt.retire ? reconnectOk(undefined)
           : attempt.cancel ? Reflect.apply(attempt.cancel, attempt.source, ["server-sent event connection retired"])
           : reconnectFailure("invalid server-sent event fetch cancellation"));
-        const [retirement, cancellationResult] = await Promise.all([
+        const [retirement, cancellationResult, terminal] = await Promise.all([
           retiring.catch(() => reconnectFailure("server-sent event fetch retirement rejected")),
           cancelling.then(value => ({ rejected: false, outcome: reconnectUnit(value) }),
             () => ({ rejected: true, outcome: reconnectFailure("server-sent event parser cancellation rejected") })),
@@ -279,7 +289,14 @@ export function reconnectingServerSentEvents(
         }
         const outcome = retirement.outcome !== "ok" ? retirement
           : cancellationResult.rejected ? cancellationResult.outcome : reconnectOk(undefined);
-        if (outcome.outcome !== "ok") cleanupFailure ??= outcome;
+        rememberFailure(outcome);
+        // Expected cancellation is merely an acknowledgement of this cleanup.
+        // Failed publication/parsing remains authoritative even if it arrives
+        // after stop, or a weaker retirement receipt settles first.
+        if (cancellationResult.outcome.outcome === "err" || cancellationResult.outcome.outcome === "panicked") {
+          rememberFailure(cancellationResult.outcome);
+        }
+        if (terminal.outcome === "err" || terminal.outcome === "panicked") rememberFailure(terminal);
         return outcome;
       });
     }
@@ -353,20 +370,25 @@ export function reconnectingServerSentEvents(
     }
     async function run(signal: AbortSignal): Promise<Outcome<void>> {
       let observedSignal: AbortSignal | undefined;
+      const onAbort = () => {
+        // The request factory can observe this signal and dispatch events.
+        // Only its native aborted state proves supervisor cancellation.
+        if (observedSignal && Reflect.apply(EVENT_ABORTED!, observedSignal, [])) stop();
+      };
       let outcome: Outcome<void> = reconnectOk(undefined);
       try {
         observedSignal = Reflect.apply(EVENT_ANY_SIGNAL!, EVENT_SIGNAL, [[signal]]) as AbortSignal;
-        Reflect.apply(EVENT_ADD_LISTENER!, observedSignal, ["abort", stop, { once: true }]);
+        Reflect.apply(EVENT_ADD_LISTENER!, observedSignal, ["abort", onAbort]);
         if (Reflect.apply(EVENT_ABORTED!, observedSignal, [])) stop();
         await admissionReady;
         if (!admitted) { outcome = reconnectFailure("server-sent event supervisor admission refused"); return outcome; }
         let reconnect = false;
         for (;;) {
           await awaitDemand();
-          if (stopped) { outcome = reconnectCancelled(); break; }
+          if (stopped) { outcome = sessionCancellation; break; }
           if (reconnect) {
             await delay();
-            if (stopped) { outcome = reconnectCancelled(); break; }
+            if (stopped) { outcome = sessionCancellation; break; }
           }
           attempts += 1;
           const supplied = requestFactory(Object.freeze({ attempt: attempts, lastEventId, signal: observedSignal }));
@@ -378,7 +400,7 @@ export function reconnectingServerSentEvents(
           const { url, method, credentials, headers, body, maxUploadBytes, maxResponseBytes, timeoutMs, signal: callerSignal } = supplied;
           const requestSignal = callerSignal == null ? observedSignal
             : Reflect.apply(EVENT_ANY_SIGNAL!, EVENT_SIGNAL, [[observedSignal, callerSignal]]) as AbortSignal;
-          if (stopped) { outcome = reconnectCancelled(); break; }
+          if (stopped) { outcome = sessionCancellation; break; }
           const raw = Reflect.apply(fetchMethod, scope, [{ url, method, credentials, headers, body,
             maxUploadBytes, maxResponseBytes, timeoutMs, signal: requestSignal }]);
           const asynchronous = reconnectThenable(raw);
@@ -390,10 +412,10 @@ export function reconnectingServerSentEvents(
           if (attempt.invalid || !attempt.retire || !attempt.response || !attempt.convert || !attempt.cancel) {
             outcome = reconnectFailure("reconnecting SSE requires a fetch handle with independent retire()"); break;
           }
-          if (stopped) { outcome = reconnectCancelled(); break; }
+          if (stopped) { outcome = sessionCancellation; break; }
           let connectionOutcome: Outcome<void>;
           const response = await attempt.response();
-          if (stopped) { outcome = reconnectCancelled(); break; }
+          if (stopped) { outcome = sessionCancellation; break; }
           if (response.outcome !== "ok") connectionOutcome = response;
           else if (response.value.status === 204) {
             // HTTP204 explicitly tells an event client to stop reconnecting.
@@ -424,12 +446,13 @@ export function reconnectingServerSentEvents(
                 const complete = resolvePull; resolvePull = undefined; complete?.();
               } catch { break; /* The owned parser receipt, not exception.cause, is authoritative. */ }
             }
-            if (stopped) { outcome = reconnectCancelled(); break; }
+            if (stopped) { outcome = sessionCancellation; break; }
             connectionOutcome = await decoded.value.closed;
           }
+          rememberFailure(connectionOutcome);
           const retired = await cleanup(attempt), terminal = await attempt.terminal;
           current = undefined;
-          if (stopped) { outcome = reconnectCancelled(); break; }
+          if (stopped) { outcome = sessionCancellation; break; }
           if (retired.outcome !== "ok") { outcome = retired; break; }
           if (connectionOutcome.outcome !== "ok") { outcome = connectionOutcome; break; }
           if (terminal.outcome !== "ok") { outcome = terminal; break; }
@@ -444,14 +467,15 @@ export function reconnectingServerSentEvents(
       } catch (error) {
         outcome = recordException(error, "server-sent event request factory or provider failed");
       } finally {
+        if (outcome !== sessionCancellation) rememberFailure(outcome);
         clearTimer();
         if (current) await cleanup(current);
         current = undefined;
         if (observedSignal) {
-          try { Reflect.apply(EVENT_REMOVE_LISTENER!, observedSignal, ["abort", stop]); }
-          catch { cleanupFailure ??= reconnectFailure("server-sent event abort observer cleanup failed"); }
+          try { Reflect.apply(EVENT_REMOVE_LISTENER!, observedSignal, ["abort", onAbort]); }
+          catch { rememberFailure(reconnectFailure("server-sent event abort observer cleanup failed")); }
         }
-        if (cleanupFailure) outcome = cleanupFailure;
+        if (observedFailure) outcome = observedFailure;
         bodyOutcome = outcome;
       }
       return outcome;
@@ -511,6 +535,7 @@ export function reconnectingServerSentEvents(
     void Promise.resolve(completed).then(value => reconnectChecked<Outcome<void>>(value),
       () => reconnectFailure("server-sent event supervisor completion rejected")).then(async terminal => {
       let result = terminal.outcome === "ok" ? reconnectUnit(terminal.value) : terminal;
+      const expectedCancellation = stopped && result.outcome === "cancelled";
       const premature = bodyOutcome === undefined;
       if (premature) {
         // A provider's completion thenable can reject after the synchronous
@@ -521,12 +546,13 @@ export function reconnectingServerSentEvents(
         cancellation ??= Promise.resolve().then(() => Reflect.apply(ownerCancel!, owner, [])).then(reconnectUnit,
           () => reconnectFailure("server-sent event supervisor cancellation rejected"));
       }
-      if (!premature && bodyOutcome?.outcome !== "ok" && bodyOutcome && terminal.outcome === "ok") result = bodyOutcome;
-      if (cleanupFailure) result = cleanupFailure;
+      if (!expectedCancellation) rememberFailure(result);
+      if (bodyOutcome && bodyOutcome !== sessionCancellation) rememberFailure(bodyOutcome);
       const cancelling = cancellation;
-      if (cancelling) { const receipt = await cancelling; if (receipt.outcome !== "ok") result = receipt; }
+      if (cancelling) rememberFailure(await cancelling);
       finished = true;
       clearTimer(); notify();
+      if (observedFailure) result = observedFailure;
       if (!consumerCancelled) {
         if (result.outcome === "ok") controller.close();
         else controller.error(recordError(result));
