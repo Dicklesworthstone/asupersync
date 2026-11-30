@@ -455,6 +455,185 @@ fn authenticated_client_replays_do_not_exhaust_server_flights() {
 }
 
 #[test]
+fn novel_client_hello_fragments_refresh_the_server_deadline_but_replays_do_not() {
+    use crate::time::{TimerDriverHandle, VirtualClock};
+    use crate::types::{Budget, Time};
+
+    let original_cid = ConnectionId::new(&[0x57; 8]).unwrap();
+    let client_scid = ConnectionId::new(&[0x58; 8]).unwrap();
+    let server_scid = ConnectionId::new(&[0x59; 8]).unwrap();
+    udp_runtime().block_on(async {
+        let native_cx = Cx::current().expect("native context");
+        let clock = Arc::new(VirtualClock::new());
+        let timer = TimerDriverHandle::with_virtual_clock(Arc::clone(&clock));
+        let server_cx = Cx::new_with_drivers(
+            native_cx.region_id(),
+            native_cx.task_id(),
+            Budget::INFINITE,
+            None,
+            native_cx.io_driver_handle(),
+            None,
+            Some(timer.clone()),
+            None,
+        );
+        let mut server_endpoint = loopback_endpoint(&server_cx).await;
+        let mut client_endpoint = loopback_endpoint(&native_cx).await;
+        let server_addr = server_endpoint.local_addr();
+        let client_addr = client_endpoint.local_addr();
+        let metrics = server_endpoint.metrics();
+        let (mut client, mut server) = alpn_pair(ATP_QUIC_ALPN);
+        client
+            .install_initial_keys(original_cid.as_bytes())
+            .unwrap();
+        let mut hello = client.pump_outbound().unwrap();
+        assert_eq!(hello.len(), 1);
+        let hello = hello.pop().unwrap();
+        assert_eq!(hello.level, HandshakeLevel::Initial);
+        assert!(hello.data.len() > 4);
+        let prefix = HandshakeSegment {
+            level: HandshakeLevel::Initial,
+            data: hello.data[..4].to_vec(),
+        };
+        let first = OutgoingPacket {
+            dst_addr: server_addr,
+            data: client
+                .assemble_handshake_packet(&prefix, original_cid, client_scid, 0)
+                .unwrap(),
+            send_time: None,
+        };
+        let fresh_number_replay = OutgoingPacket {
+            dst_addr: server_addr,
+            data: client
+                .assemble_handshake_packet_at(&prefix, 0, original_cid, client_scid, 1)
+                .unwrap(),
+            send_time: None,
+        };
+        let mut packet_number = 2;
+        let mut tail = Vec::new();
+        for chunk in hello.data[4..].chunks(512) {
+            tail.push(OutgoingPacket {
+                dst_addr: server_addr,
+                data: client
+                    .assemble_handshake_packet(
+                        &HandshakeSegment {
+                            level: HandshakeLevel::Initial,
+                            data: chunk.to_vec(),
+                        },
+                        original_cid,
+                        client_scid,
+                        packet_number,
+                    )
+                    .unwrap(),
+                send_time: None,
+            });
+            packet_number += 1;
+        }
+
+        let scripted_client = async {
+            // The native socket is genuinely parked, but only this server's
+            // timer uses virtual time. No wall-clock sleep chooses the race.
+            assert_eq!(timer.next_deadline(), Some(Time::from_millis(1_500)));
+            for (at, packet) in [
+                (1_000, first.clone()),
+                (1_250, first),
+                (1_750, fresh_number_replay),
+            ] {
+                clock.advance_to(Time::from_millis(at));
+                assert_eq!(timer.process_timers(), 0);
+                let before = metrics
+                    .receive_batches
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                client_endpoint
+                    .send_batch(&native_cx, &[packet])
+                    .await
+                    .unwrap();
+                std::future::poll_fn(|task_cx| {
+                    if metrics
+                        .receive_batches
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                        > before
+                    {
+                        std::task::Poll::Ready(())
+                    } else {
+                        task_cx.waker().wake_by_ref();
+                        std::task::Poll::Pending
+                    }
+                })
+                .await;
+                assert_eq!(
+                    timer.next_deadline(),
+                    Some(Time::from_millis(2_500)),
+                    "only the first, novel CRYPTO prefix refreshes the deadline"
+                );
+            }
+
+            // Finish the same ClientHello after the original 1.5-second
+            // receive window. The server had no outgoing flight to retransmit
+            // before these bytes arrived, so retaining its refreshed window is
+            // necessary for this real TLS exchange to complete.
+            clock.advance_to(Time::from_millis(2_000));
+            assert_eq!(timer.process_timers(), 0);
+            client_endpoint.send_batch(&native_cx, &tail).await.unwrap();
+            while !client.is_complete() {
+                let packets = client_endpoint
+                    .receive_batch(&native_cx, HANDSHAKE_RECEIVE_BATCH_SIZE)
+                    .await
+                    .unwrap();
+                for packet in packets {
+                    assert_eq!(packet.src_addr, server_addr);
+                    assert_eq!(
+                        client.recv_handshake_packet(&packet.data).unwrap(),
+                        server_scid
+                    );
+                    let output = client
+                        .assemble_pending_flight(
+                            client_endpoint.config().max_packet_size,
+                            server_addr,
+                            server_scid,
+                            client_scid,
+                            &mut packet_number,
+                        )
+                        .unwrap();
+                    client_endpoint
+                        .send_batch(&native_cx, &output.packets)
+                        .await
+                        .unwrap();
+                }
+            }
+        };
+        let (served, scripted) = {
+            let mut handshake = std::pin::pin!(server_handshake_over_udp(
+                &server_cx,
+                &mut server_endpoint,
+                &mut server,
+                original_cid,
+                server_scid,
+            ));
+            let on_server_clock = std::future::poll_fn(|task_cx| {
+                let _current = Cx::set_current(Some(server_cx.clone()));
+                std::future::Future::poll(handshake.as_mut(), task_cx)
+            });
+            join_within(
+                &native_cx,
+                Duration::from_secs(10),
+                on_server_clock,
+                scripted_client,
+            )
+            .await
+        };
+        assert_eq!(
+            served
+                .expect("server completes within the native watchdog")
+                .expect("novel ClientHello bytes preserve the receive window"),
+            client_addr
+        );
+        scripted.expect("scripted client completed TLS");
+        assert!(server.is_complete() && server.one_rtt_keys_installed());
+        assert!(timer.is_empty(), "the completed handshake retires its timer");
+    });
+}
+
+#[test]
 fn retry_integrity_tag_matches_rfc_9001_appendix_a4() {
     // RFC 9001 Appendix A.4: a Retry answering an Initial whose DCID was
     // 0x8394c8f03e515708, with source CID 0xf067a5502a4262b5 and token "token".
@@ -1250,15 +1429,18 @@ fn client_without_retry_rejects_each_authenticated_cid_mismatch() {
 #[test]
 fn crypto_reassembler_waits_for_gaps_and_rejects_conflicting_overlap() {
     let mut reassembler = HandshakeCryptoReassembler::default();
+    assert_eq!(reassembler.received_bytes(), 0);
     assert!(
         reassembler.push(4, b"ef").expect("buffer tail").is_empty(),
         "a tail beyond the receive offset must remain buffered"
     );
+    assert_eq!(reassembler.received_bytes(), 2);
     assert_eq!(
         reassembler.push(0, b"abcd").expect("fill gap"),
         vec![b"abcdef".to_vec()],
         "filling the gap must release one contiguous CRYPTO stream chunk"
     );
+    assert_eq!(reassembler.received_bytes(), 6);
     assert!(
         reassembler
             .push(2, b"cdef")
@@ -1266,6 +1448,7 @@ fn crypto_reassembler_waits_for_gaps_and_rejects_conflicting_overlap() {
             .is_empty(),
         "already delivered CRYPTO bytes must be idempotent"
     );
+    assert_eq!(reassembler.received_bytes(), 6);
 
     let mut conflicting = HandshakeCryptoReassembler::default();
     assert!(

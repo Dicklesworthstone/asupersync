@@ -549,6 +549,14 @@ struct HandshakeCryptoReassembler {
 }
 
 impl HandshakeCryptoReassembler {
+    /// Distinct bytes accepted in this space, including data behind a gap.
+    /// Moving buffered data into the delivered prefix does not change the
+    /// count, and retransmitting either kind of range adds no progress.
+    fn received_bytes(&self) -> u64 {
+        self.next_offset
+            .saturating_add(u64::try_from(self.pending_bytes).unwrap_or(u64::MAX))
+    }
+
     fn push(&mut self, mut offset: u64, mut data: &[u8]) -> Result<Vec<Vec<u8>>, QuicTlsError> {
         let data_len =
             u64::try_from(data.len()).map_err(|_| handshake_failure("crypto_offset_overflow"))?;
@@ -2526,6 +2534,10 @@ pub(crate) async fn server_handshake_over_udp_with_early_data(
             if peer.is_none() && packet.data.len() < MIN_INITIAL_DATAGRAM_BYTES {
                 continue;
             }
+            let crypto_before = driver
+                .handshake_crypto_reassembly
+                .each_ref()
+                .map(HandshakeCryptoReassembler::received_bytes);
             let (peer_scid, consumed) =
                 match driver.recv_handshake_packet_with_consumed(&packet.data) {
                     Ok(res) => res,
@@ -2585,6 +2597,20 @@ pub(crate) async fn server_handshake_over_udp_with_early_data(
             if driver.has_authenticated_handshake_packet() {
                 budget.validated = true;
             }
+            if driver
+                .handshake_crypto_reassembly
+                .iter()
+                .zip(crypto_before)
+                .any(|(space, before)| space.received_bytes() > before)
+            {
+                // A fragmented ClientHello can advance without producing a
+                // server flight yet. Give genuinely new CRYPTO bytes a fresh
+                // receive window, including bytes retained behind a gap.
+                // Replays and new packet numbers carrying old bytes do not
+                // reset recovery, and fragments spend no outgoing-flight slot.
+                pto = HANDSHAKE_PTO;
+                receive_deadline = cx.now() + pto;
+            }
             if let Some((addr, client_cid)) = peer {
                 let flight = driver.assemble_pending_flight(
                     endpoint.config().max_packet_size,
@@ -2614,10 +2640,10 @@ pub(crate) async fn server_handshake_over_udp_with_early_data(
             budget.flush(cx, endpoint).await?;
         }
         // Receiving a valid packet is not necessarily TLS progress. Replayed
-        // Initials, ACK-only packets, and partial CRYPTO must neither exhaust
-        // the flight budget nor postpone the PTO while the missing peer flight
-        // is withheld. Only new TLS output resets recovery and spends a flight;
-        // PTO expirations continue to bound a peer that stops making progress.
+        // Initials and ACK-only packets neither exhaust the flight budget nor
+        // postpone its PTO. Novel CRYPTO can reset recovery while assembling a
+        // flight, but only new TLS output spends an outgoing-flight slot. PTO
+        // expirations still bound a peer that stops making progress.
         if progress_batch {
             flights += 1;
         }
