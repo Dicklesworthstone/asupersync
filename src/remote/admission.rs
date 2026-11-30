@@ -1,6 +1,7 @@
-//! Isolated native transport admission. The old logical-payload executor supplies
-//! FIFO waiting; this domain additionally owns the actual native driver and its
-//! application buffers. No public legacy runtime handle can bypass its quotas.
+//! Isolated native transport admission. The logical-payload executor supplies
+//! FIFO waiting or opt-in application priorities; this domain additionally owns
+//! the actual native driver and its application buffers. No public legacy
+//! runtime handle can bypass its quotas.
 
 // This split implementation intentionally uses its parent module's private
 // native-remote machinery as one cohesive unit (as otel/queued.rs does).
@@ -8,8 +9,9 @@
 use super::*;
 use crate::distributed::remote_owned::{
     OwnedRemoteExchange, OwnedRemoteRequest, RemoteAdmissionLimits, RemoteExecutor,
-    RemotePeerLimits, RemoteQueueLimits, RemoteReservation as QueueReservation, RemoteReserveError,
-    RemoteRunConfig, RemoteRunError, RemoteRunHandle, RemoteRunReport, RemoteRunRetention,
+    RemotePeerLimits, RemotePriority, RemotePriorityPolicy, RemoteQueueLimits,
+    RemoteReservation as QueueReservation, RemoteReserveError, RemoteRunConfig, RemoteRunError,
+    RemoteRunHandle, RemoteRunReport, RemoteRunRetention,
     RemoteRunTaskError, prepare_owned_timing, run_owned_request, spawn_owned_request,
 };
 
@@ -84,7 +86,7 @@ pub enum NativeRemoteAdmissionError {
     /// A bounded control reason could not be encoded without truncation.
     #[error("native remote cancellation reason exceeds its protected control envelope")]
     ControlTooLarge,
-    /// The existing bounded FIFO admission path refused.
+    /// The bounded admission queue refused.
     #[error(transparent)]
     Queue(#[from] RemoteReserveError),
     /// The existing native route/driver configuration refused.
@@ -193,6 +195,46 @@ impl AdmittedNativeRemoteRuntime {
     where
         I: IntoIterator<Item = (NativeRemoteRoute, NativeRemotePeerAdmissionLimits)>,
     {
+        Self::build(runtime, local_node, routes, limits, config, None)
+    }
+
+    /// Opt into application priorities with admission-count promotion.
+    ///
+    /// All priorities share the same authenticated-peer, active-buffer and
+    /// waiter quotas. FIFO holds within each peer/class; older feasible work
+    /// promotes after the configured number of other queued admissions. This
+    /// is not a wall-clock bound and does not preempt a live invocation.
+    ///
+    /// Ordinary [`Self::reserve`] calls use [`RemotePriority::Normal`]. Select
+    /// other classes with [`Self::reserve_with_priority`] using local policy,
+    /// not untrusted request metadata. Application priority grants no lifecycle
+    /// authority: cancellation, renewal and drain retain their independent
+    /// coalesced controls. [`Self::new`] keeps the original FIFO policy.
+    pub fn new_prioritized<I>(
+        runtime: RuntimeHandle,
+        local_node: NodeId,
+        routes: I,
+        limits: NativeRemoteAdmissionLimits,
+        config: NativeRemoteRuntimeConfig,
+        priority: RemotePriorityPolicy,
+    ) -> Result<Self, NativeRemoteAdmissionError>
+    where
+        I: IntoIterator<Item = (NativeRemoteRoute, NativeRemotePeerAdmissionLimits)>,
+    {
+        Self::build(runtime, local_node, routes, limits, config, Some(priority))
+    }
+
+    fn build<I>(
+        runtime: RuntimeHandle,
+        local_node: NodeId,
+        routes: I,
+        limits: NativeRemoteAdmissionLimits,
+        config: NativeRemoteRuntimeConfig,
+        priority: Option<RemotePriorityPolicy>,
+    ) -> Result<Self, NativeRemoteAdmissionError>
+    where
+        I: IntoIterator<Item = (NativeRemoteRoute, NativeRemotePeerAdmissionLimits)>,
+    {
         if local_node.as_str().is_empty() || local_node.as_str().len() > 255 {
             return Err(NativeRemoteAdmissionError::InvalidConfig(
                 "local node length",
@@ -252,31 +294,35 @@ impl AdmittedNativeRemoteRuntime {
             }
             native_routes.push(route);
         }
-        let executor = RemoteExecutor::new_queued(
-            RemoteAdmissionLimits {
-                max_peers: peers.len(),
-                max_in_flight: limits.max_in_flight,
-                max_input_bytes: limits.max_buffer_bytes,
-            },
-            peers.into_values().map(|(peer, policy)| {
-                (
-                    peer,
-                    RemotePeerLimits {
-                        max_in_flight: policy.max_in_flight,
-                        max_input_bytes: policy.max_buffer_bytes,
-                        max_request_bytes: policy.max_buffer_bytes,
-                    },
-                )
-            }),
-            RemoteQueueLimits {
-                max_waiters: limits.max_waiters,
-                max_waiters_per_peer: limits.max_waiters_per_peer,
-                // These are prospective envelopes, not queued payloads. Checked
-                // arithmetic in the existing queue refuses counter overflow.
-                max_input_bytes: usize::MAX,
-                max_input_bytes_per_peer: usize::MAX,
-            },
-        )
+        let active_limits = RemoteAdmissionLimits {
+            max_peers: peers.len(),
+            max_in_flight: limits.max_in_flight,
+            max_input_bytes: limits.max_buffer_bytes,
+        };
+        let peer_limits = peers.into_values().map(|(peer, policy)| {
+            (
+                peer,
+                RemotePeerLimits {
+                    max_in_flight: policy.max_in_flight,
+                    max_input_bytes: policy.max_buffer_bytes,
+                    max_request_bytes: policy.max_buffer_bytes,
+                },
+            )
+        });
+        let queue_limits = RemoteQueueLimits {
+            max_waiters: limits.max_waiters,
+            max_waiters_per_peer: limits.max_waiters_per_peer,
+            // These are prospective envelopes, not queued payloads. Checked
+            // arithmetic in the existing queue refuses counter overflow.
+            max_input_bytes: usize::MAX,
+            max_input_bytes_per_peer: usize::MAX,
+        };
+        let executor = match priority {
+            Some(policy) => {
+                RemoteExecutor::new_prioritized(active_limits, peer_limits, queue_limits, policy)
+            }
+            None => RemoteExecutor::new_queued(active_limits, peer_limits, queue_limits),
+        }
         .map_err(|error| NativeRemoteAdmissionError::Queue(error.into()))?;
         let mut runtime =
             NativeRemoteRuntime::with_config(runtime, local_node, native_routes, config)?;
@@ -326,7 +372,11 @@ impl AdmittedNativeRemoteRuntime {
     }
 
     /// Reserve one invocation before materializing any owned request buffers.
-    /// FIFO is per pinned peer; the oldest currently feasible peer head wins.
+    ///
+    /// This uses the normal application class. With [`Self::new`], FIFO is per
+    /// pinned peer and the oldest currently feasible peer head wins. With
+    /// [`Self::new_prioritized`], normal work participates in the same priority
+    /// and promotion policy as explicitly classified reservations.
     /// Impossible sizes refuse immediately. Cancellation/drop removes a parked
     /// ticket and releases its metadata; a positive timer-backed wait is required.
     pub async fn reserve(
@@ -335,6 +385,26 @@ impl AdmittedNativeRemoteRuntime {
         node: &NodeId,
         input_bytes: usize,
         wait: Duration,
+    ) -> Result<NativeRemoteReservation, NativeRemoteAdmissionError> {
+        self.reserve_with_priority(cx, node, input_bytes, wait, RemotePriority::Normal)
+            .await
+    }
+
+    /// Reserve with an explicitly authorized local application priority.
+    ///
+    /// A non-normal class requires [`Self::new_prioritized`]; an ordinary
+    /// domain refuses it with [`RemoteReserveError::PriorityDisabled`]. Aliases
+    /// still share their pinned peer's limits and FIFO within each class.
+    /// Priority changes queued selection only: no extra capacity, deadline
+    /// extension, preemption, authentication bypass or lifecycle-control
+    /// authority is granted. Waiting owns no input or encoded request buffers.
+    pub async fn reserve_with_priority(
+        &self,
+        cx: &Cx,
+        node: &NodeId,
+        input_bytes: usize,
+        wait: Duration,
+        priority: RemotePriority,
     ) -> Result<NativeRemoteReservation, NativeRemoteAdmissionError> {
         let route = self
             .domain
@@ -347,7 +417,7 @@ impl AdmittedNativeRemoteRuntime {
         let reservation = self
             .domain
             .executor
-            .reserve(cx, &route.peer, route.charge, wait)
+            .reserve_with_priority(cx, &route.peer, route.charge, wait, priority)
             .await?;
         Ok(NativeRemoteReservation {
             domain: Arc::clone(&self.domain),

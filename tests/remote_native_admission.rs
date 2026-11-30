@@ -11,10 +11,14 @@
 // (rust-lang #159228) will turn into a hard error.
 #![recursion_limit = "256"]
 
+use asupersync::distributed::remote_owned::{
+    RemotePriority, RemotePriorityPolicy, RemoteReserveError,
+};
 use asupersync::distributed::{HasSchema, SchemaDescriptor};
 use asupersync::remote::{
     AdmittedNativeRemoteRuntime, ComputationName, NativeRemoteAdmissionError,
-    NativeRemoteAdmissionLimits, NativeRemotePeerAdmissionLimits, NativeRemoteRoute,
+    NativeRemoteAdmissionLimits, NativeRemoteAdmissionUsage, NativeRemotePeerAdmissionLimits,
+    NativeRemoteReservation, NativeRemoteRoute,
     NativeRemoteRuntime, NativeRemoteRuntimeConfig, NodeId, RemoteCap, RemoteComputationClient,
     RemoteComputationClientConfig, RemoteComputationListenerError, RemoteComputationRegistry,
     RemoteComputationService, RemoteComputationServiceConfig, RemoteComputationServiceHandle,
@@ -429,6 +433,357 @@ fn native_admission_pins_peers_and_retains_every_buffer_owner() {
         result
             .recv_timeout(Duration::from_secs(45))
             .expect("native admission scenario must finish without a wall-clock hang");
+        thread.join().unwrap();
+    }
+}
+
+async fn assert_admission_pending<F: Future>(mut future: std::pin::Pin<&mut F>) {
+    poll_fn(|task| {
+        assert!(future.as_mut().poll(task).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+}
+
+async fn take_selected_admission<F>(mut future: std::pin::Pin<&mut F>) -> NativeRemoteReservation
+where
+    F: Future<Output = Result<NativeRemoteReservation, NativeRemoteAdmissionError>>,
+{
+    match poll_fn(|task| Poll::Ready(future.as_mut().poll(task))).await {
+        Poll::Ready(result) => result.unwrap(),
+        Poll::Pending => panic!("the expected native admission must be selected now"),
+    }
+}
+
+async fn priority_echo(
+    cx: &Cx,
+    admitted: &AdmittedNativeRemoteRuntime,
+    reservation: NativeRemoteReservation,
+    byte: u8,
+) {
+    let mut handle = reservation
+        .commit(
+            cx,
+            &ComputationName::new("echo"),
+            &[byte],
+            Duration::from_secs(3),
+        )
+        .unwrap();
+    eventually(cx, || handle.state() == RemoteTaskState::Completed).await;
+    assert_eq!(
+        admitted.usage().in_flight,
+        1,
+        "an unread prioritized terminal must retain its admission"
+    );
+    assert!(matches!(
+        handle.join(cx).await,
+        Outcome::Ok(RemoteOutcome::Success(value)) if value == [byte]
+    ));
+    eventually(cx, || admitted.usage().in_flight == 0).await;
+    assert_eq!(admitted.usage().buffer_bytes, 0);
+}
+
+struct PriorityCleanup {
+    service: RemoteComputationServiceHandle,
+    domains: Vec<AdmittedNativeRemoteRuntime>,
+    witness: Arc<Witness>,
+}
+
+impl Drop for PriorityCleanup {
+    fn drop(&mut self) {
+        self.witness.release();
+        for domain in &self.domains {
+            domain.begin_drain();
+        }
+        let _ = self.service.begin_drain();
+    }
+}
+
+fn exercise_priority(workers: usize) {
+    let runtime = if workers == 1 {
+        RuntimeBuilder::current_thread().build().unwrap()
+    } else {
+        RuntimeBuilder::multi_thread()
+            .worker_threads(workers)
+            .build()
+            .unwrap()
+    };
+    let runtime_handle = runtime.handle();
+    runtime.block_on(async {
+        let cx = Cx::current().unwrap();
+        let witness = Arc::new(Witness::default());
+        let mut service = start_service(
+            &cx,
+            "a",
+            include_bytes!("fixtures/tls/server.crt"),
+            include_bytes!("fixtures/tls/server.key"),
+            Arc::clone(&witness),
+        )
+        .await;
+        let alias = NativeRemoteRoute::new(
+            NodeId::new("a-alias"),
+            service.route.hello().clone(),
+            service.route.client().clone(),
+        );
+        let charge = 16 * (4096 + 4) + 256 * 1024;
+        let peer = NativeRemotePeerAdmissionLimits {
+            max_in_flight: 1,
+            max_buffer_bytes: charge,
+            max_input_bytes: 1,
+        };
+        let limits = NativeRemoteAdmissionLimits {
+            max_routes: 2,
+            max_in_flight: 1,
+            max_buffer_bytes: charge,
+            max_waiters: 5,
+            max_waiters_per_peer: 5,
+        };
+        let config = || {
+            NativeRemoteRuntimeConfig::new()
+                .with_max_in_flight(1)
+                .with_drain_timeout(Duration::from_secs(3))
+        };
+        let ordinary = AdmittedNativeRemoteRuntime::new(
+            runtime_handle.clone(),
+            NodeId::new("origin"),
+            [(service.route.clone(), peer), (alias.clone(), peer)],
+            limits,
+            config(),
+        )
+        .unwrap();
+        let admitted = AdmittedNativeRemoteRuntime::new_prioritized(
+            runtime_handle,
+            NodeId::new("origin"),
+            [(service.route.clone(), peer), (alias, peer)],
+            limits,
+            config(),
+            RemotePriorityPolicy { max_bypass: 2 },
+        )
+        .unwrap();
+        let _cleanup = PriorityCleanup {
+            service: service.operator.clone(),
+            domains: vec![ordinary.clone(), admitted.clone()],
+            witness: Arc::clone(&witness),
+        };
+        let node = NodeId::new("a");
+        let alias = NodeId::new("a-alias");
+        let wait = Duration::from_secs(30);
+
+        // The existing constructor must keep FIFO and refuse non-normal
+        // classes even before any capacity is used or a connection is opened.
+        for priority in [RemotePriority::Background, RemotePriority::Urgent] {
+            assert!(matches!(
+                ordinary
+                    .reserve_with_priority(&cx, &node, 1, wait, priority)
+                    .await,
+                Err(NativeRemoteAdmissionError::Queue(
+                    RemoteReserveError::PriorityDisabled
+                ))
+            ));
+            assert_eq!(ordinary.usage(), NativeRemoteAdmissionUsage::default());
+        }
+        let held = ordinary.reserve(&cx, &node, 1, wait).await.unwrap();
+        let mut first = Box::pin(ordinary.reserve(&cx, &alias, 1, wait));
+        let mut second = Box::pin(ordinary.reserve(&cx, &node, 1, wait));
+        assert_admission_pending(first.as_mut()).await;
+        assert_admission_pending(second.as_mut()).await;
+        assert_eq!(ordinary.usage().waiters, 2);
+        drop(held);
+        assert_admission_pending(second.as_mut()).await;
+        drop(take_selected_admission(first.as_mut()).await);
+        drop(take_selected_admission(second.as_mut()).await);
+        assert_eq!(ordinary.usage(), NativeRemoteAdmissionUsage::default());
+        assert!(ordinary.close(&cx).await.unwrap());
+
+        let mut parked = admitted
+            .reserve(&cx, &node, 1, wait)
+            .await
+            .unwrap()
+            .commit(
+                &cx,
+                &ComputationName::new("wait"),
+                &[9],
+                Duration::from_secs(30),
+            )
+            .unwrap();
+        eventually(&cx, || {
+            witness.parked.load(Ordering::Acquire)
+                && parked.state() == RemoteTaskState::Running
+        })
+        .await;
+
+        // Enrollment is witnessed explicitly, in order, across two aliases of
+        // the same pinned identity. All classes share the one charged slot.
+        let mut background = Box::pin(admitted.reserve_with_priority(
+            &cx,
+            &alias,
+            1,
+            wait,
+            RemotePriority::Background,
+        ));
+        let mut normal = Box::pin(admitted.reserve(&cx, &node, 1, wait));
+        let mut urgent1 = Box::pin(admitted.reserve_with_priority(
+            &cx,
+            &node,
+            1,
+            wait,
+            RemotePriority::Urgent,
+        ));
+        let mut urgent2 = Box::pin(admitted.reserve_with_priority(
+            &cx,
+            &alias,
+            1,
+            wait,
+            RemotePriority::Urgent,
+        ));
+        let mut urgent3 = Box::pin(admitted.reserve_with_priority(
+            &cx,
+            &node,
+            1,
+            wait,
+            RemotePriority::Urgent,
+        ));
+        assert_admission_pending(background.as_mut()).await;
+        assert_admission_pending(normal.as_mut()).await;
+        assert_admission_pending(urgent1.as_mut()).await;
+        assert_admission_pending(urgent2.as_mut()).await;
+        assert_admission_pending(urgent3.as_mut()).await;
+        assert_eq!(admitted.usage().waiters, 5);
+        assert_eq!(admitted.usage().buffer_bytes, charge);
+        assert_eq!(admitted.peer_usage(&node), admitted.peer_usage(&alias));
+        assert!(matches!(
+            admitted
+                .reserve_with_priority(&cx, &alias, 1, wait, RemotePriority::Urgent)
+                .await,
+            Err(NativeRemoteAdmissionError::Queue(
+                RemoteReserveError::QueueLimit(_)
+            ))
+        ));
+
+        // Full data and waiter quotas cannot block lifecycle cancellation.
+        // The active charge stays owned until the remote handler retires.
+        let reason = CancelReason::user("native priority saturation");
+        let mut closing = Box::pin(parked.close(&cx, &reason));
+        assert_admission_pending(closing.as_mut()).await;
+        eventually(&cx, || witness.cancelled.load(Ordering::Acquire)).await;
+        assert_eq!(admitted.usage().buffer_bytes, charge);
+        assert_eq!(admitted.usage().waiters, 5);
+        assert!(!witness.retired.load(Ordering::Acquire));
+        witness.release();
+        assert!(matches!(
+            closing.await.unwrap(),
+            Outcome::Ok(RemoteOutcome::Cancelled(value)) if value == reason
+        ));
+        eventually(&cx, || admitted.usage().in_flight == 0).await;
+
+        assert_admission_pending(normal.as_mut()).await;
+        assert_admission_pending(background.as_mut()).await;
+        assert_admission_pending(urgent2.as_mut()).await;
+        let first = take_selected_admission(urgent1.as_mut()).await;
+        assert_eq!(admitted.usage().buffer_bytes, charge);
+        assert_admission_pending(urgent2.as_mut()).await;
+        priority_echo(&cx, &admitted, first, 1).await;
+
+        assert_admission_pending(background.as_mut()).await;
+        assert_admission_pending(urgent3.as_mut()).await;
+        let second = take_selected_admission(urgent2.as_mut()).await;
+        priority_echo(&cx, &admitted, second, 2).await;
+
+        // Two queued grants promote the older background/normal heads. A
+        // younger urgent request cannot steal the next free reservation.
+        assert_admission_pending(urgent3.as_mut()).await;
+        assert_admission_pending(normal.as_mut()).await;
+        let promoted = take_selected_admission(background.as_mut()).await;
+        priority_echo(&cx, &admitted, promoted, 3).await;
+        assert_admission_pending(urgent3.as_mut()).await;
+        let promoted = take_selected_admission(normal.as_mut()).await;
+        priority_echo(&cx, &admitted, promoted, 4).await;
+        let last = take_selected_admission(urgent3.as_mut()).await;
+        priority_echo(&cx, &admitted, last, 5).await;
+        assert_eq!(admitted.usage(), NativeRemoteAdmissionUsage::default());
+
+        // Cancellation belongs to a separate caller. Cloning the root Cx
+        // would share cancellation with the service and invalidate this proof.
+        let held = admitted.reserve(&cx, &node, 1, wait).await.unwrap();
+        let mut dropped = Box::pin(admitted.reserve_with_priority(
+            &cx,
+            &node,
+            1,
+            wait,
+            RemotePriority::Background,
+        ));
+        assert_admission_pending(dropped.as_mut()).await;
+        let queued_cx = Arc::new(Mutex::new(None));
+        let queued_seen = Arc::clone(&queued_cx);
+        let queued_domain = admitted.clone();
+        let mut queued = cx
+            .spawn(move |task_cx| async move {
+                *queued_seen.lock() = Some(task_cx.clone());
+                queued_domain
+                    .reserve_with_priority(
+                        &task_cx,
+                        &NodeId::new("a-alias"),
+                        1,
+                        wait,
+                        RemotePriority::Urgent,
+                    )
+                    .await
+            })
+            .unwrap();
+        eventually(&cx, || admitted.usage().waiters == 2).await;
+        queued_cx
+            .lock()
+            .as_ref()
+            .unwrap()
+            .set_cancel_reason(CancelReason::user("cancel parked prioritized reservation"));
+        assert!(matches!(
+            queued.join(&cx).await.unwrap(),
+            Err(NativeRemoteAdmissionError::Queue(RemoteReserveError::Cancelled))
+        ));
+        assert_eq!(admitted.usage().waiters, 1);
+        assert_eq!(admitted.usage().buffer_bytes, charge);
+        drop(dropped);
+        drop(held);
+        assert_eq!(admitted.usage(), NativeRemoteAdmissionUsage::default());
+        let recovered = admitted
+            .reserve_with_priority(&cx, &alias, 1, wait, RemotePriority::Urgent)
+            .await
+            .unwrap();
+        priority_echo(&cx, &admitted, recovered, 6).await;
+        assert!(admitted.close(&cx).await.unwrap());
+        let _ = service.operator.begin_drain();
+        assert!(service.task.join(&cx).await.unwrap().is_ok());
+        assert_eq!(admitted.usage(), NativeRemoteAdmissionUsage::default());
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "bead": "asupersync-bi2462.77",
+                "workers": workers,
+                "scenario": "native_prioritized_admission",
+                "grant_order": ["urgent1", "urgent2", "background", "normal", "urgent3"],
+                "max_bypass": 2,
+                "high_water_waiters": 5,
+                "high_water_bytes": charge,
+                "control_under_full_data": "terminal_cancelled",
+                "cancelled_waiter_removed": true,
+                "remaining_bytes": admitted.usage().buffer_bytes,
+                "remaining_waiters": admitted.usage().waiters
+            })
+        );
+    });
+}
+
+#[test]
+fn native_priority_admission_preserves_fifo_promotes_waiters_and_drains_control() {
+    for workers in [1, 2] {
+        let (done, result) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            exercise_priority(workers);
+            done.send(()).unwrap();
+        });
+        result
+            .recv_timeout(Duration::from_secs(60))
+            .expect("native prioritized admission must finish within its watchdog");
         thread.join().unwrap();
     }
 }
