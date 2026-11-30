@@ -863,6 +863,159 @@ fn protobuf_wire_field_key_boundaries_br_asupersync_5z2scg_1_1() {
 }
 
 #[test]
+fn map_admission_preserves_exact_wire_budgets_without_consuming_them() {
+    for tag in [1, 16, MAX_PROTOBUF_FIELD_NUMBER] {
+        let key_len = encoded_varint_len(u64::from((tag << 3) | 2));
+        let wire_len = key_len + 5;
+        let limits = ProtobufWireLimits::for_message_size(wire_len)
+            .with_max_field_len(4)
+            .with_max_fields(3)
+            .with_max_depth(1)
+            .with_max_work(wire_len + 4);
+        let mut encoder = ProtobufWireEncoder::new(limits);
+        encoder.check_map_entries(tag, 1, false).unwrap();
+        assert!(encoder.is_empty());
+        assert_eq!(encoder.fields_written(), 0);
+        assert_eq!(encoder.work_used(), 0);
+        encoder
+            .write_nested_message(tag, |entry| {
+                entry.write_varint(1, 0)?;
+                entry.write_varint(2, 0)
+            })
+            .unwrap();
+        assert_eq!(encoder.len(), wire_len);
+        assert_eq!(encoder.fields_written(), 3);
+        assert_eq!(encoder.work_used(), wire_len + 4);
+        if tag == 1 {
+            assert_eq!(encoder.as_bytes(), &[0x0a, 4, 0x08, 0, 0x10, 0]);
+        }
+    }
+}
+
+#[test]
+fn map_admission_includes_existing_prefix_and_pending_ancestor_costs() {
+    let exact = ProtobufWireLimits::for_message_size(10)
+        .with_max_field_len(6)
+        .with_max_fields(5)
+        .with_max_depth(2)
+        .with_max_work(20);
+    let encode_map = |outer: &mut ProtobufWireEncoder| {
+        outer.check_map_entries(1, 1, false)?;
+        outer.write_nested_message(1, |entry| {
+            entry.write_varint(1, 0)?;
+            entry.write_varint(2, 0)
+        })
+    };
+    let mut encoder = ProtobufWireEncoder::new(exact);
+    encoder.write_varint(9, 1).unwrap();
+    encoder.write_nested_message(1, encode_map).unwrap();
+    assert_eq!(encoder.fields_written(), 5);
+    assert_eq!(encoder.work_used(), 20);
+    assert_eq!(encoder.as_bytes(), &[0x48, 1, 0x0a, 6, 0x0a, 4, 8, 0, 16, 0]);
+
+    for limits in [
+        ProtobufWireLimits {
+            max_message_len: 9,
+            ..exact
+        },
+        exact.with_max_field_len(5),
+        exact.with_max_fields(4),
+        exact.with_max_depth(1),
+        exact.with_max_work(19),
+    ] {
+        let mut encoder = ProtobufWireEncoder::new(limits);
+        encoder.write_varint(9, 1).unwrap();
+        assert!(encoder.write_nested_message(1, encode_map).is_err());
+        assert_eq!(encoder.as_bytes(), &[0x48, 1]);
+        assert_eq!(encoder.fields_written(), 1);
+        assert_eq!(encoder.work_used(), 2);
+    }
+}
+
+#[test]
+fn map_admission_handles_empty_maps_depth_and_count_overflow() {
+    let empty = ProtobufWireLimits {
+        max_message_len: 0,
+        max_field_len: 0,
+        max_fields: 0,
+        max_depth: 0,
+        max_work: 0,
+    };
+    let encoder = ProtobufWireEncoder::new(empty);
+    encoder.check_map_entries(1, 0, true).unwrap();
+    encoder.check_map_string_keys(1, std::iter::empty()).unwrap();
+
+    let encoder = ProtobufWireEncoder::new(generous_limits(128).with_max_depth(1));
+    assert!(matches!(
+        encoder.check_map_entries(1, 1, true),
+        Err(ProtobufWireError::RecursionLimitExceeded {
+            depth: 2,
+            limit: 1,
+            ..
+        })
+    ));
+    assert!(matches!(
+        encoder.check_map_entries(1, usize::MAX, false),
+        Err(ProtobufWireError::MessageLimitExceeded {
+            length: usize::MAX,
+            ..
+        })
+    ));
+    assert!(matches!(
+        encoder.check_map_entries(0, 1, false),
+        Err(ProtobufWireError::InvalidFieldNumber {
+            field_number: 0,
+            ..
+        })
+    ));
+    assert!(encoder.is_empty());
+    assert_eq!(encoder.fields_written(), 0);
+    assert_eq!(encoder.work_used(), 0);
+}
+
+#[test]
+fn map_string_key_admission_preserves_varint_length_boundaries() {
+    for length in [0, 123, 124, 127, 128] {
+        let key = "x".repeat(length);
+        let payload_len = length + encoded_varint_len(length as u64) + 3;
+        let wire_len = 2 + encoded_varint_len(payload_len as u64) + payload_len;
+        let exact = ProtobufWireLimits::for_message_size(wire_len)
+            .with_max_field_len(payload_len)
+            .with_max_fields(3)
+            .with_max_depth(1)
+            .with_max_work(wire_len + payload_len);
+        let mut encoder = ProtobufWireEncoder::new(exact);
+        encoder.check_map_entries(16, 1, false).unwrap();
+        encoder.check_map_string_keys(16, [key.as_str()]).unwrap();
+        assert_eq!(encoder.work_used(), 0);
+        encoder
+            .write_nested_message(16, |entry| {
+                entry.write_string(1, &key)?;
+                entry.write_varint(2, 0)
+            })
+            .unwrap();
+        assert_eq!(encoder.len(), wire_len);
+        assert_eq!(encoder.work_used(), wire_len + payload_len);
+        assert_eq!(encoder.fields_written(), 3);
+
+        for limits in [
+            ProtobufWireLimits {
+                max_message_len: wire_len - 1,
+                ..exact
+            },
+            exact.with_max_field_len(payload_len - 1),
+            exact.with_max_work(wire_len + payload_len - 1),
+        ] {
+            let encoder = ProtobufWireEncoder::new(limits);
+            assert!(encoder.check_map_string_keys(16, [key.as_str()]).is_err());
+            assert!(encoder.is_empty());
+            assert_eq!(encoder.fields_written(), 0);
+            assert_eq!(encoder.work_used(), 0);
+        }
+    }
+}
+
+#[test]
 fn nested_encoder_rolls_back_groups_and_rejects_cross_boundary_close() {
     let limits = generous_limits(128);
     let mut encoder = ProtobufWireEncoder::new(limits);

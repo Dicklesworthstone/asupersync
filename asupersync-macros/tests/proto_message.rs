@@ -655,6 +655,132 @@ fn derived_map_has_independent_wire_bytes_and_exact_shared_budgets() {
     ));
 }
 
+// Observe traversal through the same map API the derive uses, without a global
+// allocator hook or assertions about the generated source text.
+mod map_admission_probe {
+    use std::cell::Cell;
+    use std::hash::Hash;
+
+    pub(super) struct HashMap<K, V> {
+        entries: std::collections::HashMap<K, V>,
+        iterations: Cell<usize>,
+        visits: Cell<usize>,
+    }
+
+    impl<K, V> Default for HashMap<K, V> {
+        fn default() -> Self {
+            Self {
+                entries: std::collections::HashMap::new(),
+                iterations: Cell::new(0),
+                visits: Cell::new(0),
+            }
+        }
+    }
+
+    impl<K, V> HashMap<K, V> {
+        pub(super) fn len(&self) -> usize {
+            self.entries.len()
+        }
+
+        pub(super) fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
+            self.iterations.set(self.iterations.get() + 1);
+            self.entries.iter().inspect(move |_| {
+                self.visits.set(self.visits.get() + 1);
+            })
+        }
+
+        pub(super) fn traversal_counts(&self) -> (usize, usize) {
+            (self.iterations.get(), self.visits.get())
+        }
+    }
+
+    impl<K: Eq + Hash, V> HashMap<K, V> {
+        pub(super) fn insert(&mut self, key: K, value: V) -> Option<V> {
+            self.entries.insert(key, value)
+        }
+    }
+}
+
+#[derive(Default, ProtoMessage)]
+struct ObservedMap {
+    #[proto(map, key = "string", value = "uint64", tag = 1)]
+    entries: map_admission_probe::HashMap<String, u64>,
+}
+
+/// br-asupersync-fe1plr: map sorting must be admitted before allocating or
+/// traversing entries, including when only the work or depth budget is small.
+#[test]
+fn derived_map_refuses_impossible_budgets_before_entry_traversal() {
+    let exact = ProtobufWireLimits::for_message_size(6)
+        .with_max_field_len(4)
+        .with_max_fields(3)
+        .with_max_depth(1)
+        .with_max_work(10);
+    for limits in [
+        ProtobufWireLimits {
+            max_message_len: 5,
+            ..exact
+        },
+        exact.with_max_field_len(3),
+        exact.with_max_fields(2),
+        exact.with_max_depth(0),
+        exact.with_max_work(9),
+    ] {
+        let mut value = ObservedMap::default();
+        value.entries.insert(String::new(), 0);
+        let mut encoder = ProtobufWireEncoder::new(limits);
+        assert!(value.encode_fields(&mut encoder).is_err());
+        assert_eq!(value.entries.traversal_counts(), (0, 0));
+        assert!(encoder.is_empty());
+        assert_eq!(encoder.fields_written(), 0);
+        assert_eq!(encoder.work_used(), 0);
+    }
+}
+
+#[test]
+fn derived_map_rejects_oversized_string_keys_before_collecting_or_comparing_them() {
+    let common_prefix = "x".repeat(64 * 1024);
+    let mut value = ObservedMap::default();
+    value.entries.insert(format!("{common_prefix}a"), 0);
+    value.entries.insert(format!("{common_prefix}z"), 0);
+    let limits = ProtobufWireLimits::for_message_size(12)
+        .with_max_fields(6)
+        .with_max_depth(1)
+        .with_max_work(20);
+    let mut encoder = ProtobufWireEncoder::new(limits);
+    assert!(matches!(
+        value.encode_fields(&mut encoder),
+        Err(ProtobufWireError::FieldLimitExceeded { limit: 12, .. })
+    ));
+    // The count lower bound fits exactly; inspecting the first key's length
+    // rejects the map before collecting both entries or scanning their bytes.
+    assert_eq!(value.entries.traversal_counts(), (1, 1));
+    assert!(encoder.is_empty());
+    assert_eq!(encoder.fields_written(), 0);
+    assert_eq!(encoder.work_used(), 0);
+}
+
+#[test]
+fn derived_map_keeps_deterministic_bytes_and_exact_work_after_admission() {
+    let mut value = ObservedMap::default();
+    value.entries.insert("z".to_owned(), 0);
+    value.entries.insert("a".to_owned(), 1);
+    let limits = ProtobufWireLimits::for_message_size(14)
+        .with_max_field_len(5)
+        .with_max_fields(6)
+        .with_max_depth(1)
+        .with_max_work(24);
+    let mut encoder = ProtobufWireEncoder::new(limits);
+    value.encode_fields(&mut encoder).unwrap();
+    assert_eq!(value.entries.traversal_counts(), (2, 4));
+    assert_eq!(encoder.fields_written(), 6);
+    assert_eq!(encoder.work_used(), 24);
+    assert_eq!(
+        encoder.as_bytes(),
+        &[0x0a, 5, 0x0a, 1, b'a', 0x10, 1, 0x0a, 5, 0x0a, 1, b'z', 0x10, 0]
+    );
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct ManualBlob(Blob);
 

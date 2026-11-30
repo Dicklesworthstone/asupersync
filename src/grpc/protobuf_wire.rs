@@ -1189,6 +1189,159 @@ impl ProtobufWireEncoder {
         Ok(())
     }
 
+    /// Admit the minimum wire cost of a derived map before ordering its entries.
+    ///
+    /// Each entry emits its wrapper, key, and value, even for default values.
+    /// This check includes open ancestor wrappers but neither reserves storage
+    /// nor consumes budget; the actual field writes remain authoritative.
+    #[doc(hidden)]
+    pub fn check_map_entries(
+        &self,
+        field_number: u32,
+        entries: usize,
+        message_values: bool,
+    ) -> Result<(), ProtobufWireError> {
+        if entries == 0 {
+            return Ok(());
+        }
+        let key = make_key(field_number, WireType::LengthDelimited, self.output.len())?;
+        let depth = self
+            .nested_messages
+            .len()
+            .saturating_add(self.groups.len())
+            .saturating_add(1 + usize::from(message_values));
+        if depth > self.limits.max_depth {
+            return Err(ProtobufWireError::RecursionLimitExceeded {
+                offset: self.output.len(),
+                depth,
+                limit: self.limits.max_depth,
+            });
+        }
+        let field_limit = self.limits.effective_field_limit();
+        if field_limit < 4 {
+            return Err(ProtobufWireError::FieldLimitExceeded {
+                offset: self.output.len(),
+                length: 4,
+                limit: field_limit,
+            });
+        }
+        let entry_len = encoded_varint_len(u64::from(key)) + 5;
+        let Some(wire_bytes) = entries.checked_mul(entry_len) else {
+            return Err(ProtobufWireError::MessageLimitExceeded {
+                length: usize::MAX,
+                limit: self.limits.effective_message_limit(),
+            });
+        };
+        // Every entry has at least four payload bytes, shifted once to make
+        // room for its length-delimited wrapper.
+        let Some(payload_bytes) = entries.checked_mul(4) else {
+            return Err(ProtobufWireError::WorkLimitExceeded {
+                offset: self.output.len(),
+                work: usize::MAX,
+                limit: self.limits.max_work,
+            });
+        };
+        self.check_map_output(entries, wire_bytes, payload_bytes)
+    }
+
+    /// Refine map admission using string lengths before comparing any keys.
+    ///
+    /// Called after count admission, this visits boundedly many entries and
+    /// reads only lengths, so keys that cannot fit are rejected before sorting
+    /// can scan their contents. It does not charge comparisons as wire work.
+    #[doc(hidden)]
+    pub fn check_map_string_keys<'a>(
+        &self,
+        field_number: u32,
+        keys: impl IntoIterator<Item = &'a str>,
+    ) -> Result<(), ProtobufWireError> {
+        let key = make_key(field_number, WireType::LengthDelimited, self.output.len())?;
+        let key_len = encoded_varint_len(u64::from(key));
+        let field_limit = self.limits.effective_field_limit();
+        let mut entries = 0usize;
+        let mut wire_bytes = 0usize;
+        let mut payload_bytes = 0usize;
+        for string_key in keys {
+            // Field 1 is the string key; field 2 is at least a two-byte value.
+            let Some(payload_len) = string_key
+                .len()
+                .checked_add(encoded_varint_len(string_key.len() as u64))
+                .and_then(|length| length.checked_add(3))
+            else {
+                return Err(ProtobufWireError::FieldLimitExceeded {
+                    offset: self.output.len(),
+                    length: u64::MAX,
+                    limit: field_limit,
+                });
+            };
+            if payload_len > field_limit {
+                return Err(ProtobufWireError::FieldLimitExceeded {
+                    offset: self.output.len(),
+                    length: payload_len as u64,
+                    limit: field_limit,
+                });
+            }
+            let Some(next_entries) = entries.checked_add(1) else {
+                return Err(ProtobufWireError::FieldCountExceeded {
+                    offset: self.output.len(),
+                    count: usize::MAX,
+                    limit: self.limits.max_fields,
+                });
+            };
+            entries = next_entries;
+            let Some(next_wire_bytes) = wire_bytes
+                .checked_add(key_len + encoded_varint_len(payload_len as u64))
+                .and_then(|length| length.checked_add(payload_len))
+            else {
+                return Err(ProtobufWireError::MessageLimitExceeded {
+                    length: usize::MAX,
+                    limit: self.limits.effective_message_limit(),
+                });
+            };
+            wire_bytes = next_wire_bytes;
+            let Some(next_payload_bytes) = payload_bytes.checked_add(payload_len) else {
+                return Err(ProtobufWireError::WorkLimitExceeded {
+                    offset: self.output.len(),
+                    work: usize::MAX,
+                    limit: self.limits.max_work,
+                });
+            };
+            payload_bytes = next_payload_bytes;
+            self.check_map_output(entries, wire_bytes, payload_bytes)?;
+        }
+        Ok(())
+    }
+
+    fn check_map_output(
+        &self,
+        entries: usize,
+        wire_bytes: usize,
+        payload_bytes: usize,
+    ) -> Result<(), ProtobufWireError> {
+        let Some(prospective_fields) = entries
+            .checked_mul(3)
+            .and_then(|fields| self.fields_written.checked_add(fields))
+        else {
+            return Err(ProtobufWireError::FieldCountExceeded {
+                offset: self.output.len(),
+                count: usize::MAX,
+                limit: self.limits.max_fields,
+            });
+        };
+        let Some(prospective_work) = self
+            .work_used
+            .checked_add(wire_bytes)
+            .and_then(|work| work.checked_add(payload_bytes))
+        else {
+            return Err(ProtobufWireError::WorkLimitExceeded {
+                offset: self.output.len(),
+                work: usize::MAX,
+                limit: self.limits.max_work,
+            });
+        };
+        self.check_output_with_wrapper(wire_bytes, prospective_fields, prospective_work, None)
+    }
+
     /// Borrow the serialized prefix without finishing the encoder.
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {

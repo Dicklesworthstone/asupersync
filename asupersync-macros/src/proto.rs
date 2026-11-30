@@ -767,10 +767,30 @@ fn encode_map(ident: &Ident, key_kind: &Kind, value_kind: &Kind, tag: u32) -> To
         &quote!(__proto_value),
         2,
     );
+    let message_values = matches!(value_kind, Kind::Message);
+    let check_string_keys = matches!(key_kind, Kind::String).then(|| {
+        quote! {
+            encoder.check_map_string_keys(
+                #tag,
+                self.#ident.iter().map(|(__proto_key, _)| __proto_key.as_ref()),
+            )?;
+        }
+    });
     quote! {
         {
-            let mut __proto_entries: ::std::vec::Vec<_> = self.#ident.iter().collect();
-            __proto_entries.sort_by(|(left, _), (right, _)| left.cmp(right));
+            let __proto_entry_count = self.#ident.len();
+            encoder.check_map_entries(#tag, __proto_entry_count, #message_values)?;
+            #check_string_keys
+            let mut __proto_entries: ::std::vec::Vec<_> = ::std::vec::Vec::new();
+            __proto_entries.try_reserve_exact(__proto_entry_count).map_err(|_| {
+                ::asupersync::grpc::protobuf::ProtobufWireError::AllocationFailed {
+                    offset: encoder.len(),
+                    resource: "map entry ordering",
+                    additional: __proto_entry_count,
+                }
+            })?;
+            __proto_entries.extend(self.#ident.iter());
+            __proto_entries.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
             for (__proto_key, __proto_value) in __proto_entries {
                 encoder.write_nested_message(#tag, |__proto_entry| {
                     #key_encode
