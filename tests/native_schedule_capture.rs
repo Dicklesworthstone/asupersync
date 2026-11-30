@@ -10,7 +10,7 @@ use asupersync::lab::runtime::production_strict::{
     StrictProductionReplayTermination,
 };
 use asupersync::lab::{LabConfig, LabRuntime};
-use asupersync::runtime::{RootDrainOutcome, Runtime, RuntimeBuilder};
+use asupersync::runtime::{JoinError, RootDrainOutcome, Runtime, RuntimeBuilder, TaskHandle};
 use asupersync::trace::capture::ScheduleCaptureArchiveLimits;
 use asupersync::trace::replay::ProductionCancellationPhase;
 use asupersync::trace::{
@@ -860,6 +860,508 @@ fn native_direct_cx_cancellation_replays_request_and_cleanup_acknowledgements() 
             assert!(runtime.is_quiescent());
             assert!(runtime.shutdown_timeout(WATCHDOG));
         }
+    }
+}
+
+fn wait_native_task_event(runtime: &Runtime, task: TaskId, kind: TraceEventKind) -> u64 {
+    let deadline = Instant::now() + WATCHDOG;
+    loop {
+        let snapshot = runtime.schedule_capture_snapshot().unwrap();
+        if let Some(event) = snapshot.events().iter().find(|event| {
+            event.kind == kind
+                && matches!(
+                    event.data,
+                    TraceData::Task { task: observed, .. }
+                        | TraceData::Cancel { task: observed, .. } if observed == task
+                )
+        }) {
+            return event.seq;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "native task {task:?} never recorded {kind:?}"
+        );
+        std::thread::yield_now();
+    }
+}
+
+fn wait_native_task_result<T>(handle: &mut TaskHandle<T>) -> Result<T, JoinError> {
+    let deadline = Instant::now() + WATCHDOG;
+    loop {
+        match handle.try_join() {
+            Ok(Some(value)) => return Ok(value),
+            Err(error) => return Err(error),
+            Ok(None) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "native task {:?} never retired",
+                    handle.task_id()
+                );
+                std::thread::yield_now();
+            }
+        }
+    }
+}
+
+fn assert_native_root_drained(runtime: &Runtime) {
+    let drain = runtime.shutdown_drained(WATCHDOG);
+    assert_eq!(drain.outcome, RootDrainOutcome::Quiescent, "{drain:?}");
+    assert_eq!(drain.live_tasks, 0);
+    assert_eq!(drain.live_regions, 0);
+    assert_eq!(drain.pending_obligations, 0);
+    assert_eq!(drain.pending_spawns, 0);
+    assert_eq!(drain.queued_finalizers, 0);
+    assert!(!drain.has_pending_obligation_posts);
+    assert!(runtime.is_quiescent());
+}
+
+#[derive(Clone, Copy, Debug)]
+enum HandleCancellationPath {
+    Abort,
+    AbortWithReason,
+    DropJoin,
+    DropJoinWithReason,
+}
+
+impl HandleCancellationPath {
+    fn reason(self, owner: &Cx) -> CancelReason {
+        match self {
+            Self::Abort | Self::DropJoin => CancelReason::user("abort"),
+            Self::AbortWithReason | Self::DropJoinWithReason => {
+                CancelReason::with_origin(CancelKind::RaceLost, owner.region_id(), owner.now())
+                    .with_task(owner.task_id())
+                    .with_message("handle capture cancellation")
+                    .with_cause(CancelReason::user("external winner selected"))
+            }
+        }
+    }
+
+    fn request<T>(self, handle: &mut TaskHandle<T>, observer: &Cx, reason: &CancelReason) {
+        match self {
+            Self::Abort => handle.abort(),
+            Self::AbortWithReason => handle.abort_with_reason(reason.clone()),
+            Self::DropJoin | Self::DropJoinWithReason => {
+                let waiting = if matches!(self, Self::DropJoinWithReason) {
+                    handle.join_with_drop_reason(observer, reason.clone())
+                } else {
+                    handle.join(observer)
+                };
+                let mut waiting = Box::pin(waiting);
+                let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+                assert!(
+                    waiting.as_mut().poll(&mut context).is_pending(),
+                    "drop must cancel a genuinely pending join, not an already finished task"
+                );
+                drop(waiting);
+            }
+        }
+    }
+}
+
+/// br-asupersync-bi2462.8: an external handle request must witness the flag
+/// publication itself, before its deferred command reaches a runtime worker.
+/// Without that witness these native captures reached an Ack or terminal with
+/// no supported Request and could not authorize cancellation replay.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn native_task_handle_cancellation_replays_request_and_cleanup_acknowledgements() {
+    for (workers, sharded) in [(1, false), (1, true), (2, false), (2, true)] {
+        for path in [
+            HandleCancellationPath::Abort,
+            HandleCancellationPath::AbortWithReason,
+            HandleCancellationPath::DropJoin,
+            HandleCancellationPath::DropJoinWithReason,
+        ] {
+            let runtime = RuntimeBuilder::new()
+                .worker_threads(workers)
+                .with_sharded_state(sharded)
+                .capture_schedules(true)
+                .build()
+                .unwrap();
+            // This public external-consumer context has real native authority,
+            // but is not an extra worker-polled task in the captured workload.
+            let controller = runtime.request_cx_with_budget(Budget::INFINITE);
+            let (sender, receiver) = oneshot::channel::<()>();
+            let (parked_tx, parked_rx) = mpsc::channel();
+            let cleanup = Arc::new(CancellationCleanupGate::default());
+            let native_observed = Arc::new(Mutex::new(Vec::new()));
+            let task_cleanup = Arc::clone(&cleanup);
+            let task_observed = Arc::clone(&native_observed);
+            let mut handle = controller
+                .spawn(move |_| {
+                    cancellation_receiver(
+                        receiver,
+                        Some(parked_tx),
+                        task_observed,
+                        task_cleanup,
+                        None,
+                    )
+                })
+                .expect("admit a real native TaskHandle");
+            let owner = parked_rx
+                .recv_timeout(WATCHDOG)
+                .expect("child registered its actual oneshot receive");
+            let task = owner.task_id();
+            assert_eq!(handle.task_id(), task);
+            let yield_sequence = wait_native_task_event(&runtime, task, TraceEventKind::Yield);
+            let reason = path.reason(&owner);
+
+            path.request(&mut handle, &controller, &reason);
+            assert!(owner.is_cancel_requested());
+            wait_native_task_event(&runtime, task, TraceEventKind::CancelAck);
+            assert!(
+                !handle.is_finished(),
+                "{path:?}: acknowledged cancellation cannot skip pending async cleanup"
+            );
+            // Keep the original oneshot sender alive. Cancellation alone must
+            // release that receive, and this separate wake finishes cleanup.
+            cleanup.release();
+            assert_eq!(
+                wait_native_task_result(&mut handle),
+                Ok(reason.clone()),
+                "{path:?}: ordinary Cx::spawn preserves the acknowledged application result"
+            );
+            assert_eq!(
+                *native_observed.lock().unwrap(),
+                vec![reason.clone(), reason.clone()]
+            );
+
+            let snapshot = completed_capture(&runtime);
+            assert_eq!(snapshot.dropped_events(), 0);
+            assert!(snapshot.caller_tasks().is_empty());
+            assert_eq!(snapshot.terminal_outcomes(), &[(task, Severity::Cancelled)]);
+            assert!(
+                snapshot
+                    .production_schedule()
+                    .unwrap()
+                    .cancellation_events()
+                    .is_none(),
+                "the legacy task-order-only projection keeps its contract"
+            );
+            let snapshot = archive_roundtrip(&snapshot);
+            let schedule = snapshot.production_schedule_with_cancellation().unwrap();
+            let dispatches = schedule.summary().steps;
+            assert_eq!(schedule.summary().spawned, 1);
+            assert!((3..=128).contains(&dispatches), "{schedule:?}");
+            let events = schedule.cancellation_events().unwrap();
+            assert_eq!(
+                events.len(),
+                3,
+                "{path:?}: one request, two checkpoint polls"
+            );
+            assert_eq!(events[0].phase(), ProductionCancellationPhase::Request);
+            assert_eq!(events[0].after_dispatches(), 1);
+            assert_eq!(events[0].task_poll_ordinal(), 1);
+            assert_eq!(
+                events[1].phase(),
+                ProductionCancellationPhase::Acknowledgement
+            );
+            assert_eq!(events[1].task_poll_ordinal(), 2);
+            assert_eq!(
+                events[2].phase(),
+                ProductionCancellationPhase::Acknowledgement
+            );
+            assert_eq!(events[2].task_poll_ordinal(), dispatches);
+            for event in events {
+                assert_eq!(event.task(), CompactTaskId::from(task));
+                assert_eq!(event.reason(), &reason);
+                assert_eq!(event.cleanup_budget(), reason.cleanup_budget());
+                assert!(event.source_sequence() > yield_sequence);
+            }
+
+            let mut lab = LabRuntime::new(LabConfig::new(110).max_steps(128));
+            let region = lab.state.create_root_region(Budget::INFINITE);
+            let (lab_sender, receiver) = oneshot::channel::<()>();
+            let lab_observed = Arc::new(Mutex::new(Vec::new()));
+            let (lab_task, mut lab_join) = lab
+                .state
+                .create_task(
+                    region,
+                    Budget::new(),
+                    cancellation_receiver(
+                        receiver,
+                        None,
+                        Arc::clone(&lab_observed),
+                        Arc::new(CancellationCleanupGate::default()),
+                        Some(events[2].task_poll_ordinal() - 1),
+                    ),
+                )
+                .unwrap();
+            lab.scheduler.lock().schedule(lab_task, 0);
+            let report = lab
+                .run_production_schedule_strict(
+                    &schedule,
+                    StrictProductionReplayLimits::new(512, 8, 128, 256, 0),
+                )
+                .unwrap();
+            assert_eq!(
+                report.termination,
+                StrictProductionReplayTermination::Matched,
+                "{report:?}"
+            );
+            assert_eq!(report.replay.steps_total, dispatches);
+            assert_eq!(report.replay.steps_matched, dispatches);
+            assert_eq!(report.observed_spawns, 1);
+            assert!(report.passed(), "{report:?}");
+            assert_eq!(
+                *lab_observed.lock().unwrap(),
+                *native_observed.lock().unwrap()
+            );
+            assert!(lab.is_quiescent());
+            assert!(lab.scheduler.lock().is_empty());
+            // State-created Lab tasks intentionally keep their lower-level
+            // cancellation-dominant join policy; the application body and the
+            // captured terminal classification are nevertheless identical.
+            assert_eq!(
+                lab_join.try_join(),
+                Err(JoinError::Cancelled(reason.clone()))
+            );
+            assert_native_root_drained(&runtime);
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "bead": "asupersync-bi2462.8",
+                    "case": "task_handle_cancellation_replay",
+                    "workers": workers,
+                    "sharded": sharded,
+                    "path": format!("{path:?}"),
+                    "task": format!("{task:?}"),
+                    "reason": format!("{reason:?}"),
+                    "cleanup_budget": format!("{:?}", reason.cleanup_budget()),
+                    "cancellation_events": format!("{events:?}"),
+                    "replay": format!("{report:?}"),
+                })
+            );
+            drop(sender);
+            drop(lab_sender);
+            assert!(runtime.shutdown_timeout(WATCHDOG));
+        }
+    }
+}
+
+#[test]
+fn native_handle_abort_inside_trace_builder_preserves_cancellation_and_refuses_replay() {
+    let (sent, received) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            for sharded in [false, true] {
+                let runtime = RuntimeBuilder::new()
+                    .worker_threads(2)
+                    .with_sharded_state(sharded)
+                    .capture_schedules(true)
+                    .build()
+                    .unwrap();
+                let controller = runtime.request_cx_with_budget(Budget::INFINITE);
+                let (sender, receiver) = oneshot::channel::<()>();
+                let (parked_tx, parked_rx) = mpsc::channel();
+                let cleanup = Arc::new(CancellationCleanupGate::default());
+                let observed = Arc::new(Mutex::new(Vec::new()));
+                let task_cleanup = Arc::clone(&cleanup);
+                let task_observed = Arc::clone(&observed);
+                let mut handle = controller
+                    .spawn(move |_| {
+                        cancellation_receiver(
+                            receiver,
+                            Some(parked_tx),
+                            task_observed,
+                            task_cleanup,
+                            None,
+                        )
+                    })
+                    .unwrap();
+                let owner = parked_rx
+                    .recv_timeout(WATCHDOG)
+                    .expect("native receive parked");
+                wait_native_task_event(&runtime, owner.task_id(), TraceEventKind::Yield);
+                let trace = owner.trace_buffer().expect("native capture trace buffer");
+                let timestamp = owner.now();
+                // record_event holds the real trace mutex while invoking its builder.
+                // Handle cancellation must neither wait on that mutex nor execute a
+                // captured user Waker here; a lost witness must poison strict capture.
+                trace.record_event(|seq| {
+                    handle.abort();
+                    TraceEvent::user_trace(seq, timestamp, "abort inside native trace builder")
+                });
+                assert!(owner.is_cancel_requested());
+                wait_native_task_event(&runtime, owner.task_id(), TraceEventKind::CancelAck);
+                cleanup.release();
+                let reason = CancelReason::user("abort");
+                assert_eq!(wait_native_task_result(&mut handle), Ok(reason.clone()));
+                assert_eq!(*observed.lock().unwrap(), vec![reason.clone(), reason]);
+                let snapshot = completed_capture(&runtime);
+                assert_eq!(snapshot.dropped_events(), 0);
+                assert!(snapshot.production_schedule().is_ok());
+                assert!(matches!(
+                    snapshot.production_schedule_with_cancellation(),
+                    Err(ScheduleCaptureError::CancellationWitnessesTruncated { dropped_spans })
+                        if dropped_spans > 0
+                ));
+                let restored = archive_roundtrip(&snapshot);
+                assert_eq!(
+                    restored
+                        .production_schedule_with_cancellation()
+                        .unwrap_err(),
+                    snapshot
+                        .production_schedule_with_cancellation()
+                        .unwrap_err(),
+                    "persisting a contended publication cannot restore missing authority"
+                );
+                assert_native_root_drained(&runtime);
+                drop(sender);
+                assert!(runtime.shutdown_timeout(WATCHDOG));
+            }
+        }));
+        let _ = sent.send(result);
+    });
+    // The synchronous trace builder is the precise lock-ownership witness.
+    // Keep its runtime inside the worker so a regressed recursive lock cannot
+    // also block the watchdog thread while it destroys that runtime.
+    let result = received
+        .recv_timeout(WATCHDOG.saturating_mul(3))
+        .expect("native abort must return while its caller owns the trace mutex");
+    worker.join().expect("native reentrant cancellation worker");
+    if let Err(payload) = result {
+        std::panic::resume_unwind(payload);
+    }
+}
+
+async fn cancellation_blind_handle_value(
+    parked: Option<mpsc::Sender<Cx>>,
+    gate: Arc<CancellationCleanupGate>,
+    replay_ready_poll: Option<usize>,
+    returned: Arc<Mutex<Option<(u32, CancelReason)>>>,
+) -> u32 {
+    let cx = Cx::current().expect("actual worker-polled context");
+    let mut parked = parked;
+    let mut polls = 0;
+    poll_fn(|task| {
+        polls += 1;
+        if let Some(ready_poll) = replay_ready_poll {
+            if polls == ready_poll {
+                gate.release();
+            } else if polls < ready_poll {
+                task.waker().wake_by_ref();
+            }
+        }
+        let result = gate.poll(task);
+        if result.is_pending()
+            && let Some(sender) = parked.take()
+        {
+            sender.send(cx.clone()).unwrap();
+        }
+        result
+    })
+    .await;
+    // These read-only observations do not acknowledge cancellation. The
+    // ordinary spawn wrapper must suppress this late application value.
+    assert!(cx.is_cancel_requested());
+    let reason = cx.cancel_reason().expect("abort attribution survives");
+    *returned.lock().unwrap() = Some((42, reason));
+    42
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn native_handle_cancellation_without_checkpoint_replays_the_terminal_request() {
+    for (workers, sharded) in [(1, false), (1, true), (2, false), (2, true)] {
+        let runtime = RuntimeBuilder::new()
+            .worker_threads(workers)
+            .with_sharded_state(sharded)
+            .capture_schedules(true)
+            .build()
+            .unwrap();
+        let controller = runtime.request_cx_with_budget(Budget::INFINITE);
+        let (parked_tx, parked_rx) = mpsc::channel();
+        let gate = Arc::new(CancellationCleanupGate::default());
+        let returned = Arc::new(Mutex::new(None));
+        let task_gate = Arc::clone(&gate);
+        let task_returned = Arc::clone(&returned);
+        let mut handle = controller
+            .spawn(move |_| {
+                cancellation_blind_handle_value(Some(parked_tx), task_gate, None, task_returned)
+            })
+            .unwrap();
+        let owner = parked_rx
+            .recv_timeout(WATCHDOG)
+            .expect("native task parked");
+        let task = owner.task_id();
+        wait_native_task_event(&runtime, task, TraceEventKind::Yield);
+        handle.abort();
+        gate.release();
+        let reason = CancelReason::user("abort");
+        assert_eq!(
+            wait_native_task_result(&mut handle),
+            Err(JoinError::Cancelled(reason.clone())),
+            "a read-only cancellation observation cannot preserve a late value"
+        );
+        assert_eq!(*returned.lock().unwrap(), Some((42, reason.clone())));
+        let snapshot = completed_capture(&runtime);
+        assert_eq!(snapshot.terminal_outcomes(), &[(task, Severity::Cancelled)]);
+        assert!(!snapshot.events().iter().any(|event| {
+            event.kind == TraceEventKind::CancelAck
+                && matches!(event.data, TraceData::Cancel { task: observed, .. } if observed == task)
+        }));
+        let snapshot = archive_roundtrip(&snapshot);
+        let schedule = snapshot.production_schedule_with_cancellation().unwrap();
+        let events = schedule.cancellation_events().unwrap();
+        assert_eq!(events.len(), 1, "a checkpoint ACK must not be fabricated");
+        assert_eq!(events[0].phase(), ProductionCancellationPhase::Request);
+        assert_eq!(events[0].after_dispatches(), 1);
+        assert_eq!(events[0].reason(), &reason);
+        assert_eq!(events[0].cleanup_budget(), reason.cleanup_budget());
+        let dispatches = schedule.summary().steps;
+        assert!((2..=128).contains(&dispatches), "{schedule:?}");
+
+        let mut lab = LabRuntime::new(LabConfig::new(111).max_steps(128));
+        let region = lab.state.create_root_region(Budget::INFINITE);
+        let lab_returned = Arc::new(Mutex::new(None));
+        let (lab_task, mut lab_join) = lab
+            .state
+            .create_task(
+                region,
+                Budget::INFINITE,
+                cancellation_blind_handle_value(
+                    None,
+                    Arc::new(CancellationCleanupGate::default()),
+                    Some(dispatches),
+                    Arc::clone(&lab_returned),
+                ),
+            )
+            .unwrap();
+        lab.scheduler.lock().schedule(lab_task, 0);
+        let report = lab
+            .run_production_schedule_strict(
+                &schedule,
+                StrictProductionReplayLimits::new(512, 8, 128, 256, 0),
+            )
+            .unwrap();
+        assert_eq!(
+            report.termination,
+            StrictProductionReplayTermination::Matched,
+            "{report:?}"
+        );
+        assert_eq!(report.replay.steps_total, dispatches);
+        assert_eq!(report.replay.steps_matched, dispatches);
+        assert!(report.passed(), "{report:?}");
+        assert_eq!(*lab_returned.lock().unwrap(), *returned.lock().unwrap());
+        assert_eq!(lab_join.try_join(), Err(JoinError::Cancelled(reason)));
+        assert!(lab.is_quiescent());
+        assert!(lab.scheduler.lock().is_empty());
+        assert_native_root_drained(&runtime);
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "bead": "asupersync-bi2462.8",
+                "case": "handle_cancellation_without_checkpoint",
+                "workers": workers,
+                "sharded": sharded,
+                "application_value": 42,
+                "native_join": "Cancelled",
+                "acknowledgements": 0,
+                "replay": format!("{report:?}"),
+            })
+        );
+        assert!(runtime.shutdown_timeout(WATCHDOG));
     }
 }
 
