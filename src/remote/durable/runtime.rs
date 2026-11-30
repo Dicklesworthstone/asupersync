@@ -170,6 +170,25 @@ impl DurableRemoteComputation {
         owner.journal_mut().pending_page(cursor, scan_limit)
     }
 
+    // Check the independently provisioned name as well as the wrapped schemas
+    // before a composing registration can mutate its registry.
+    pub(crate) fn validate_registration<I: HasSchema, O: HasSchema>(
+        &self,
+        computation: &str,
+    ) -> Result<(), DurableRemoteError> {
+        if computation != self.computation {
+            return Err(DurableRemoteError::Configuration);
+        }
+        let mut schemas = ComputationSchemaRegistry::new();
+        schemas
+            .register_typed::<I, O>(computation)
+            .map_err(|_| DurableRemoteError::Configuration)?;
+        if schemas.fingerprint() != self.schema {
+            return Err(DurableRemoteError::Configuration);
+        }
+        Ok(())
+    }
+
     /// Register this computation through the existing schema and peer-admission APIs.
     ///
     /// Input/output schemas must match the journal's independently provisioned
@@ -189,13 +208,7 @@ impl DurableRemoteComputation {
         F: Fn(Cx, RemoteComputationInvocation) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = RemoteOutcome> + Send + 'static,
     {
-        let mut schemas = ComputationSchemaRegistry::new();
-        schemas
-            .register_typed::<I, O>(self.computation.clone())
-            .map_err(|_| DurableRemoteError::Configuration)?;
-        if schemas.fingerprint() != self.schema {
-            return Err(DurableRemoteError::Configuration);
-        }
+        self.validate_registration::<I, O>(&self.computation)?;
         let owner = Arc::clone(self);
         let handler = Arc::new(handler);
         registry
@@ -317,7 +330,10 @@ impl DurableRemoteComputation {
         F: FnOnce(Cx, RemoteComputationInvocation) -> Fut + Send + 'static,
         Fut: Future<Output = RemoteOutcome> + Send + 'static,
     {
-        let calls = self.concurrency.as_ref().expect("concurrent execution mode");
+        let calls = self
+            .concurrency
+            .as_ref()
+            .expect("concurrent execution mode");
         let permit = OwnedSemaphorePermit::try_acquire_arc(&calls.capacity, 1)
             .map_err(|_| DurableRemoteError::Busy)?;
         let mut job = self.take_concurrent_journal(cx, permit).await?;
@@ -391,20 +407,18 @@ impl DurableRemoteComputation {
         cx: &Cx,
         invocation_permit: OwnedSemaphorePermit,
     ) -> Result<InvocationOwner, DurableRemoteError> {
-        let calls = self.concurrency.as_ref().expect("concurrent execution mode");
-        let mutation_permit =
-            OwnedSemaphorePermit::acquire(Arc::clone(&calls.mutation), cx, 1)
-                .await
-                .map_err(|_| DurableRemoteError::Unavailable)?;
+        let calls = self
+            .concurrency
+            .as_ref()
+            .expect("concurrent execution mode");
+        let mutation_permit = OwnedSemaphorePermit::acquire(Arc::clone(&calls.mutation), cx, 1)
+            .await
+            .map_err(|_| DurableRemoteError::Unavailable)?;
         // The mutation permit excludes all other journal operations. The slot
         // mutex protects only this short transfer, never disk or clock callbacks.
         // Unlike an admission refusal, a simultaneous status read must not make
         // a completed handler lose its chance to persist.
-        let journal = self
-            .journal
-            .lock()
-            .take()
-            .ok_or(DurableRemoteError::Busy)?;
+        let journal = self.journal.lock().take().ok_or(DurableRemoteError::Busy)?;
         Ok(InvocationOwner {
             owner: Arc::clone(self),
             journal: Some(journal),

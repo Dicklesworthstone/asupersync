@@ -583,7 +583,9 @@ async fn dispatch_admitted_probe(
         RemoteProtocolVersion::V3,
         registry.schema_registry().clone(),
     );
-    policy.grant_peer(peer.clone(), [AdmittedProbe::NAME]).unwrap();
+    policy
+        .grant_peer(peer.clone(), [AdmittedProbe::NAME])
+        .unwrap();
     let session = policy.admit(&policy.hello_for(peer.clone())).unwrap();
     registry
         .dispatch(
@@ -640,7 +642,11 @@ fn typed_admission_refusal_precedes_custom_decoding_and_codec_errors_release_cap
         if closed {
             assert!(admission.close_admission());
         }
-        let result = ready(dispatch_admitted_probe(&Cx::for_testing(), &registry, bytes.clone()));
+        let result = ready(dispatch_admitted_probe(
+            &Cx::for_testing(),
+            &registry,
+            bytes.clone(),
+        ));
         assert!(matches!(
             result,
             Ok(RemoteOutcome::Failed(message)) if message.contains("remote service admission refused")
@@ -667,8 +673,11 @@ fn typed_admission_refusal_precedes_custom_decoding_and_codec_errors_release_cap
         )
         .unwrap();
     let cx = Cx::for_testing();
-    let reason = CancelReason::user("cancel typed admission before decoding");
-    cx.cancel_with_reason(reason.clone());
+    cx.cancel_with(
+        crate::types::CancelKind::User,
+        Some("cancel typed admission before decoding"),
+    );
+    let reason = cx.cancel_reason().expect("cancellation reason");
     assert!(matches!(
         ready(dispatch_admitted_probe(&cx, &registry, bytes.clone())),
         Ok(RemoteOutcome::Cancelled(actual)) if actual == reason
@@ -681,7 +690,9 @@ fn typed_admission_refusal_precedes_custom_decoding_and_codec_errors_release_cap
     // retire its original-envelope charge, then accept a healthy request.
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let runtime = crate::runtime::RuntimeBuilder::current_thread().build().unwrap();
+        let runtime = crate::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
         let observed_calls = Arc::clone(&calls);
         runtime.block_on(async move {
             let cx = Cx::current().unwrap();

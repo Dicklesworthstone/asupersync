@@ -121,6 +121,8 @@ pub use admission::{
     NativeRemoteAdmissionUsage, NativeRemoteAdmittedHandle, NativeRemoteMembershipError,
     NativeRemoteOwnedError, NativeRemotePeerAdmissionLimits, NativeRemoteReservation,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use typed::TypedDurableRemoteError;
 pub use typed::{
     PreparedTypedRemoteCall, TypedRemoteComputation, TypedRemoteError, TypedRemoteHandle,
     TypedRemoteLimits, TypedRemoteOutcome, TypedRemoteRunError, TypedRemoteRunHandle,

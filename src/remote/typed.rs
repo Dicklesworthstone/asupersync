@@ -33,7 +33,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 mod admission;
+#[cfg(not(target_arch = "wasm32"))]
+mod durable;
 mod owned;
+#[cfg(not(target_arch = "wasm32"))]
+pub use durable::TypedDurableRemoteError;
 #[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
 pub(crate) use owned::TypedRemoteReportDecoder;
 pub use owned::{
@@ -490,11 +494,14 @@ impl<C: TypedRemoteComputation, F> TypedRemoteHandler<C, F> {
             return Ok(RemoteOutcome::Cancelled(reason));
         }
         match (self.handler)(cx, input).await {
-            TypedRemoteOutcome::Success(value) => {
-                encode_value(self.signature, TypedRemoteStage::Response, &value, self.limits)
-                    .map(RemoteOutcome::Success)
-                    .map_err(codec_dispatch_error)
-            }
+            TypedRemoteOutcome::Success(value) => encode_value(
+                self.signature,
+                TypedRemoteStage::Response,
+                &value,
+                self.limits,
+            )
+            .map(RemoteOutcome::Success)
+            .map_err(codec_dispatch_error),
             TypedRemoteOutcome::Failed(message) => Ok(RemoteOutcome::Failed(message)),
             TypedRemoteOutcome::Cancelled(reason) => Ok(RemoteOutcome::Cancelled(reason)),
             TypedRemoteOutcome::Panicked(message) => Ok(RemoteOutcome::Panicked(message)),
