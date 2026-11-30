@@ -467,7 +467,7 @@ fn one_rtt_receive_fails_closed_at_integrity_limit() {
         let mut data = encode_one_rtt_header(1_000_000, false).to_vec();
         data.extend_from_slice(&[0u8; ONE_RTT_TAG_LEN + 8]);
         let packet = ReceivedPacket {
-            src_addr: "127.0.0.1:0".parse().unwrap(),
+            src_addr: server.peer,
             data,
             receive_time: Instant::now(),
             transmit_time: None,
@@ -476,6 +476,51 @@ fn one_rtt_receive_fails_closed_at_integrity_limit() {
         assert!(
             matches!(&result, Err(QuicTransportError::Integrity(_))),
             "ingest must fail closed at the integrity limit, got {result:?}"
+        );
+    });
+}
+
+// Live ATP does not yet negotiate address migration. A third-party UDP port
+// must not count as an authenticated peer or spend the established path's
+// integrity budget; the same invalid packet from the peer still fails closed.
+#[test]
+fn foreign_address_cannot_exhaust_established_one_rtt_integrity_budget() {
+    use crate::net::atp::quic::packet_protection::AEAD_INTEGRITY_LIMIT;
+    use crate::net::quic_native::endpoint::ReceivedPacket;
+    use crate::net::quic_native::tls::PacketProtectionSpace;
+
+    block_on(async {
+        let cx = Cx::for_testing();
+        let (client, mut server) =
+            established_loopback_links(&cx, &QuicConfig::default()).await;
+        let attacker = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let attacker_addr = attacker.local_addr().unwrap();
+        assert_ne!(attacker_addr, server.peer);
+
+        let mut payload = encode_one_rtt_header(1_000_000, false).to_vec();
+        payload.extend_from_slice(&[0u8; ONE_RTT_TAG_LEN + 8]);
+        let packet = |src_addr| ReceivedPacket {
+            src_addr,
+            data: payload.clone(),
+            receive_time: Instant::now(),
+            transmit_time: None,
+        };
+        server.protection.set_auth_failure_count_for_test(
+            PacketProtectionSpace::OneRtt,
+            AEAD_INTEGRITY_LIMIT,
+        );
+        let dropped = server.ingest_packets(&cx, vec![packet(attacker_addr)]);
+        assert!(dropped.is_ok(), "foreign UDP traffic cannot close the link: {dropped:?}");
+        let report = dropped.unwrap();
+        assert_eq!(report.one_rtt_packets_processed, 0);
+        assert_eq!(report.packets_consumed, 1);
+        assert_eq!(server.peer, client.endpoint.local_addr());
+
+        // The ordinary peer's traffic still reaches the cryptographic guard.
+        let same_path = server.ingest_packets(&cx, vec![packet(server.peer)]);
+        assert!(
+            matches!(&same_path, Err(QuicTransportError::Integrity(_))),
+            "bad traffic on the authenticated path must still fail closed: {same_path:?}"
         );
     });
 }

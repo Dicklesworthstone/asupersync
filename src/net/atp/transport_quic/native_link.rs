@@ -5501,6 +5501,16 @@ impl QuicLink {
         cx: &Cx,
         packet: ReceivedPacket,
     ) -> Result<InboundPacketDecode, QuicTransportError> {
+        // This live ATP link is bound to the address authenticated during its
+        // handshake. QUIC path migration is not implemented here: accepting
+        // another address without PATH_CHALLENGE/PATH_RESPONSE would let an
+        // off-path datagram burn the established peer's AEAD integrity budget,
+        // potentially killing a healthy transfer. Drop it before parsing,
+        // ratcheting keys, or counting failed authentications. The original
+        // handshake address remains the only outbound destination.
+        if packet.src_addr != self.peer {
+            return Ok(InboundPacketDecode::Dropped);
+        }
         let Some((key_phase, packet_number)) = parse_one_rtt_header(&packet.data) else {
             return Ok(InboundPacketDecode::NotOneRtt);
         };
