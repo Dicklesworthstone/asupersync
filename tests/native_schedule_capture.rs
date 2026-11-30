@@ -10,7 +10,9 @@ use asupersync::lab::runtime::production_strict::{
     StrictProductionReplayTermination,
 };
 use asupersync::lab::{LabConfig, LabRuntime};
-use asupersync::runtime::{JoinError, RootDrainOutcome, Runtime, RuntimeBuilder, TaskHandle};
+use asupersync::runtime::{
+    BrowserHostServices, JoinError, RootDrainOutcome, Runtime, RuntimeBuilder, TaskHandle,
+};
 use asupersync::time::{TimerDriverHandle, VirtualClock};
 use asupersync::trace::capture::ScheduleCaptureArchiveLimits;
 use asupersync::trace::replay::ProductionCancellationPhase;
@@ -861,6 +863,178 @@ fn native_direct_cx_cancellation_replays_request_and_cleanup_acknowledgements() 
             assert!(runtime.is_quiescent());
             assert!(runtime.shutdown_timeout(WATCHDOG));
         }
+    }
+}
+
+/// A real native worker is caller-pumped so every escalation is provably
+/// between polls. Background-worker timing cannot turn this positive case into
+/// the intentionally unsupported overlapping-publication case.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn native_cancellation_escalation_before_repoll_survives_archive_and_strict_replay() {
+    for sharded in [false, true] {
+        let runtime = RuntimeBuilder::new()
+            .worker_threads(1)
+            .blocking_threads(0, 0)
+            .browser_host_services(Arc::new(BrowserHostServices::new()))
+            .with_sharded_state(sharded)
+            .capture_schedules(true)
+            .build()
+            .unwrap();
+        let pump = runtime
+            .browser_pump()
+            .expect("caller owns the native worker");
+        let drain = || {
+            for _ in 0..128 {
+                if !pump.step() {
+                    return;
+                }
+            }
+            panic!("native cancellation cleanup exceeded the pump work limit");
+        };
+        let (sender, receiver) = oneshot::channel::<()>();
+        let (parked_tx, parked_rx) = mpsc::channel();
+        let cleanup = Arc::new(CancellationCleanupGate::default());
+        let native_observed = Arc::new(Mutex::new(Vec::new()));
+        let join = runtime.handle().spawn(cancellation_receiver(
+            receiver,
+            Some(parked_tx),
+            Arc::clone(&native_observed),
+            Arc::clone(&cleanup),
+            None,
+        ));
+        drain();
+        let owner = parked_rx
+            .try_recv()
+            .expect("receive really returned Pending");
+        let task = owner.task_id();
+        assert!(!join.is_finished());
+        assert!(native_observed.lock().unwrap().is_empty());
+        let parked = runtime.schedule_capture_snapshot().unwrap();
+        assert!(parked.events().iter().any(|event| {
+            event.kind == TraceEventKind::Yield
+                && matches!(event.data, TraceData::Task { task: observed, .. } if observed == task)
+        }));
+
+        owner.cancel_with(CancelKind::User, Some("graceful request"));
+        let first = owner.cancel_reason().expect("first cancellation published");
+        let timeout =
+            CancelReason::with_origin(CancelKind::Timeout, owner.region_id(), owner.now())
+                .with_task(task)
+                .with_message("grace period expired")
+                .with_cause(first.clone());
+        owner.cancel_with_reason(timeout.clone());
+        let shutdown =
+            CancelReason::with_origin(CancelKind::Shutdown, owner.region_id(), owner.now())
+                .with_task(task)
+                .with_message("shutdown escalation")
+                .with_cause(timeout.clone());
+        owner.cancel_with_reason(shutdown.clone());
+        // Idempotent and weaker repeats may wake the task but must neither
+        // rewrite the final reason nor fabricate another effective request.
+        owner.cancel_with_reason(shutdown.clone());
+        owner.cancel_with_reason(first.clone());
+        assert_eq!(owner.cancel_reason(), Some(shutdown.clone()));
+        assert!(native_observed.lock().unwrap().is_empty());
+
+        drain();
+        assert_eq!(*native_observed.lock().unwrap(), vec![shutdown.clone()]);
+        assert!(
+            !join.is_finished(),
+            "acknowledgement must retain async cleanup"
+        );
+        cleanup.release();
+        drain();
+        assert!(join.is_finished());
+        assert_eq!(join_native(&runtime, join), shutdown);
+        assert_eq!(
+            *native_observed.lock().unwrap(),
+            vec![shutdown.clone(), shutdown.clone()]
+        );
+
+        let snapshot = completed_capture(&runtime);
+        assert_caller_tasks_left_out(&snapshot, 1);
+        assert_eq!(snapshot.dropped_events(), 0);
+        let snapshot = archive_roundtrip(&snapshot);
+        let schedule = snapshot.production_schedule_with_cancellation().unwrap();
+        let events = schedule.cancellation_events().unwrap();
+        assert_eq!(events.len(), 5, "three requests and two checkpoint polls");
+        for (event, expected) in events[..3].iter().zip([&first, &timeout, &shutdown]) {
+            assert_eq!(event.phase(), ProductionCancellationPhase::Request);
+            assert_eq!(event.task(), CompactTaskId::from(task));
+            assert_eq!(event.after_dispatches(), 1);
+            assert_eq!(event.task_poll_ordinal(), 1);
+            assert_eq!(event.reason(), expected);
+            assert_eq!(event.cleanup_budget(), expected.cleanup_budget());
+        }
+        for event in &events[3..] {
+            assert_eq!(event.phase(), ProductionCancellationPhase::Acknowledgement);
+            assert_eq!(event.reason(), &shutdown);
+            assert_eq!(event.cleanup_budget(), shutdown.cleanup_budget());
+        }
+        assert_eq!(events[3].task_poll_ordinal(), 2);
+        let dispatches = schedule.summary().steps;
+        assert_eq!(events[4].task_poll_ordinal(), dispatches);
+        assert_eq!(snapshot.terminal_outcomes(), &[(task, Severity::Cancelled)]);
+
+        let mut lab = LabRuntime::new(LabConfig::new(0xCA11).max_steps(128));
+        let region = lab.state.create_root_region(Budget::INFINITE);
+        let (lab_sender, receiver) = oneshot::channel::<()>();
+        let lab_observed = Arc::new(Mutex::new(Vec::new()));
+        let (lab_task, mut lab_join) = lab
+            .state
+            .create_task(
+                region,
+                Budget::new(),
+                cancellation_receiver(
+                    receiver,
+                    None,
+                    Arc::clone(&lab_observed),
+                    Arc::new(CancellationCleanupGate::default()),
+                    Some(events[4].task_poll_ordinal() - 1),
+                ),
+            )
+            .unwrap();
+        lab.scheduler.lock().schedule(lab_task, 0);
+        let report = lab
+            .run_production_schedule_strict(
+                &schedule,
+                StrictProductionReplayLimits::new(512, 8, 128, 256, 0),
+            )
+            .unwrap();
+        assert_eq!(
+            report.termination,
+            StrictProductionReplayTermination::Matched,
+            "{report:?}"
+        );
+        assert!(report.passed(), "{report:?}");
+        assert_eq!(report.replay.steps_matched, dispatches);
+        assert_eq!(
+            *lab_observed.lock().unwrap(),
+            *native_observed.lock().unwrap()
+        );
+        assert!(lab.is_quiescent());
+        assert!(lab.scheduler.lock().is_empty());
+        match lab_join.try_join() {
+            Err(JoinError::Cancelled(reason)) => assert_eq!(reason, shutdown),
+            other => panic!("replayed task must retain strongest cancellation: {other:?}"),
+        }
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "bead": "asupersync-bi2462.8",
+                "case": "native_cancellation_escalation_before_repoll",
+                "sharded": sharded,
+                "requests": 3,
+                "acknowledgements": 2,
+                "replay": format!("{report:?}"),
+            })
+        );
+        drop(sender);
+        drop(lab_sender);
+        drop(owner);
+        assert!(runtime.is_quiescent());
+        assert!(runtime.shutdown_timeout(WATCHDOG));
     }
 }
 

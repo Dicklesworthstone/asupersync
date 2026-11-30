@@ -116,6 +116,30 @@ compare application return values. A native task whose future panics records
 Panicked, including when `RuntimeHandle::spawn` re-raises the panic payload
 on its `JoinHandle`. The same severity is recorded for a panicking Lab task.
 
+For a cancelled workload, use
+`ScheduleCaptureSnapshot::production_schedule_with_cancellation()` and pass
+the checked result to `LabRuntime::run_production_schedule_strict`. The capture
+includes witnessed cancellation requests, checkpoint acknowledgements, full
+reason attribution and effective cleanup budgets. The strict driver checks
+these observations along with the recorded polls and terminal severity. A
+capture archive retains this evidence when saved and reopened.
+
+Direct `Cx::cancel_with` and `Cx::cancel_with_reason` calls can escalate a
+witnessed request before that task's next poll, such as User to Timeout to
+Shutdown. Each effective update must preserve the previous attribution under
+the normal reason merge and preserve or tighten its cleanup budget. Equal or
+weaker repeats produce no extra request. Replay charges each effective request
+as a separate work unit and checks the previous task and context state before
+applying it, so a later escalation cannot hide an unrecorded mutation.
+
+This support requires complete, serial publication evidence between worker
+polls. Strengthening after the target has polled its earlier request, including
+during acknowledged cleanup, remains refused because its budget timing is not
+yet reproduced. Overlapping publication, missing predecessors, capture loss
+and attempts to relax an earlier cleanup ceiling also remain refused. Direct
+cancellation observation never waits for a contended trace lock: cancellation
+still takes effect, and the lost evidence prevents a checked replay.
+
 Raw projection: a task that acts before its `Spawn` means the ring buffer
 truncated the trace (or it was filtered). `ProductionSchedule::from_runtime_trace`
 refuses with `ProjectionError::MissingSpawn { task, seq, kind }` rather than
