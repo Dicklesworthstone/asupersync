@@ -3832,8 +3832,22 @@ impl QuicLink {
         while let Some(frame) = control.try_recv(cx, &mut self.conn)? {
             match frame.frame_type() {
                 FrameType::KeepAlive => self.mark_peer_activity(),
-                FrameType::ObjectRequest | FrameType::Proof => {
+                FrameType::ObjectRequest => {
                     self.mark_peer_activity();
+                    self.pending_control_frames.push_back(frame);
+                }
+                FrameType::Proof => {
+                    self.mark_peer_activity();
+                    let receipt = super::parse_json::<ReceiveReceipt>(&frame)?;
+                    if !receipt.committed {
+                        // Repair-only sprays do not stop for queued feedback.
+                        // A terminal refusal must end their producer immediately.
+                        return Err(
+                            acknowledge_full_refusal(cx, self, control, receipt.reason).await,
+                        );
+                    }
+                    // Successful Proof still needs the ordinary manifest and
+                    // integrity checks after the spray finishes.
                     self.pending_control_frames.push_back(frame);
                 }
                 got => {
@@ -8502,6 +8516,19 @@ async fn acknowledge_full_receipt(
     close
 }
 
+/// Acknowledge a full-object refusal without replacing its reason if Close fails.
+async fn acknowledge_full_refusal(
+    cx: &Cx,
+    link: &mut QuicLink,
+    control: &mut NativeQuicFrameTransport,
+    reason: Option<String>,
+) -> QuicTransportError {
+    if super::send_native_close(cx, &mut link.conn, control).is_ok() {
+        let _ = link.flush(cx).await;
+    }
+    QuicTransportError::Integrity(reason.unwrap_or_else(|| "receiver did not commit".to_string()))
+}
+
 /// Read control frames the receiver sent while the source stream is still
 /// queueing. The sender otherwise reads control only after its last byte, so
 /// a refusal that arrived mid-stream went unheard until the sender's own
@@ -8546,14 +8573,7 @@ async fn check_source_stream_control(
                 if receipt.committed {
                     *early = Some(frame);
                 } else {
-                    if super::send_native_close(cx, &mut link.conn, control).is_ok() {
-                        let _ = link.flush(cx).await;
-                    }
-                    return Err(QuicTransportError::Integrity(
-                        receipt
-                            .reason
-                            .unwrap_or_else(|| "receiver did not commit".to_string()),
-                    ));
+                    return Err(acknowledge_full_refusal(cx, link, control, receipt.reason).await);
                 }
             }
             got if delta.is_some() => {
@@ -12601,7 +12621,9 @@ async fn run_receiver_session(
     let mut needmore_pto_attempts = 0u32;
     let needmore_pto_max_attempts = needmore_pto_attempt_budget(config.idle_timeout);
 
-    let receive_result: Result<ReceiveReport, QuicTransportError> = async {
+    // Keep all fountain intake separate from publication. Staging writes,
+    // decode jobs, and feedback can fail while the sender is still spraying.
+    let intake_result: Result<(), QuicTransportError> = async {
         'rounds: loop {
             cx.checkpoint().map_err(|_| QuicTransportError::Cancelled)?;
             let mut round_symbols_observed = 0u64;
@@ -13030,6 +13052,26 @@ async fn run_receiver_session(
         intake_stats.trace_summary(cx, manifest.transfer_id.as_str());
         send_native_keep_alive(cx, &mut link.conn, &mut control)?;
         link.flush(cx).await?;
+        Ok(())
+    }
+    .await;
+
+    let receive_result: Result<ReceiveReport, QuicTransportError> = async {
+        if let Err(error) = intake_result {
+            if !matches!(&error, QuicTransportError::Cancelled) && cx.checkpoint().is_ok() {
+                // No destination publication has been attempted. Keep local
+                // filesystem and decoder details out of the peer's receipt.
+                refuse_transfer_in_band(
+                    cx,
+                    link,
+                    &mut control,
+                    "receiver could not receive fountain data".to_string(),
+                    None,
+                )
+                .await;
+            }
+            return Err(error);
+        }
         // The commit is boxed behind `dyn Future + Send` (one allocation per
         // transfer): proving run_receiver_session Send through the commit,
         // keep-alive and flush chain overflowed rustc's default recursion

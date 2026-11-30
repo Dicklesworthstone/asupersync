@@ -1296,6 +1296,166 @@ fn cancelled_precommit_receive_does_not_queue_a_refusal() {
     });
 }
 
+/// The actual fountain receiver must report intake failures too: it previously
+/// cleaned staging and left its peer waiting for Proof or NeedMore until timeout.
+#[test]
+fn a_fountain_datagram_decode_failure_reaches_the_sender() {
+    block_on(async {
+        let cx = Cx::for_testing();
+        let mut config = QuicConfig {
+            idle_timeout: Duration::from_secs(3),
+            ..QuicConfig::default()
+        }
+        .use_transport_authenticated_symbols();
+        config.max_block_size = usize::from(config.symbol_size) * 4;
+        let (mut client, mut server) = established_loopback_links(&cx, &config).await;
+        let manifest = super::super::manifest_from_entries(
+            "entry.bin",
+            false,
+            &[("entry.bin".to_string(), vec![1, 2, 3, 4])],
+        );
+        let malformed = Bytes::from_static(b"short symbol");
+        let original_error = super::super::decode_native_symbol_envelope(malformed.clone(), false)
+            .expect_err("fixture must fail symbol decoding")
+            .to_string();
+        let destination = tempfile::tempdir().expect("temporary destination");
+        let options = QuicReceiveOptions::default();
+        let receiver = run_receiver_session(
+            &cx,
+            &mut server,
+            destination.path(),
+            &config,
+            "fountain-receiver",
+            &options,
+        );
+        let sender = async {
+            let mut control = NativeQuicFrameTransport::open(&cx, &mut client.conn).unwrap();
+            let hello = super::super::sender_hello_with_source_stream(
+                "fountain-sender",
+                &config,
+                false,
+                None,
+                manifest.total_bytes,
+                None,
+            );
+            let frame = super::super::json_frame(FrameType::Handshake, &hello).unwrap();
+            control.send(&cx, &mut client.conn, &frame).unwrap();
+            client.flush(&cx).await.unwrap();
+            let ack = client
+                .next_control_frame(&cx, &mut control, "receive fountain HelloAck")
+                .await
+                .unwrap();
+            assert!(!parse_hello_ack(&ack).unwrap().source_stream);
+            let frame = super::super::json_frame(FrameType::ObjectManifest, &manifest).unwrap();
+            control.send(&cx, &mut client.conn, &frame).unwrap();
+            client.flush(&cx).await.unwrap();
+            assert_eq!(
+                super::super::send_native_symbol_batch(&cx, &mut client.conn, [malformed])
+                    .unwrap(),
+                1
+            );
+            client.flush(&cx).await.unwrap();
+            expect_uncommitted_refusal(
+                &cx,
+                &mut client,
+                &mut control,
+                "receiver could not receive fountain data",
+            )
+            .await;
+        };
+        let (result, ()) = zip(receiver, sender).await;
+        assert_eq!(result.expect_err("intake must fail").to_string(), original_error);
+        assert_eq!(
+            std::fs::read_dir(destination.path()).unwrap().count(),
+            0,
+            "no destination is published and owned staging is reclaimed"
+        );
+    });
+}
+
+#[test]
+fn a_repair_spray_stops_on_refusal_and_preserves_successful_proof_for_validation() {
+    block_on(async {
+        for committed in [false, true] {
+            let cx = Cx::for_testing();
+            let config = QuicConfig {
+                idle_timeout: Duration::from_secs(3),
+                max_spray_symbols_per_flush: 1,
+                ..QuicConfig::default()
+            }
+            .use_transport_authenticated_symbols();
+            let (mut client, mut server) = established_loopback_links(&cx, &config).await;
+            let (mut client_control, mut server_control) =
+                opened_control_streams(&cx, &mut client, &mut server).await;
+            let receipt = ReceiveReceipt {
+                committed,
+                bytes_received: 0,
+                files: 0,
+                // A committed flag alone must not bypass later integrity checks.
+                sha_ok: false,
+                merkle_ok: false,
+                symbols_accepted: 0,
+                feedback_rounds: 0,
+                decode_count: 0,
+                decode_micros: 0,
+                reason: (!committed).then(|| "receiver stopped fountain intake".to_string()),
+                committed_paths: Vec::new(),
+            };
+            let proof = super::super::json_frame(FrameType::Proof, &receipt).unwrap();
+            server_control.send(&cx, &mut server.conn, &proof).unwrap();
+            server.flush(&cx).await.unwrap();
+            if committed {
+                client
+                    .service_spray_liveness(&cx, &mut client_control)
+                    .await
+                    .unwrap();
+                assert_eq!(client.pending_control_frames.pop_front(), Some(proof));
+                continue;
+            }
+
+            let bytes = vec![7; usize::from(config.symbol_size)];
+            let manifest = super::super::manifest_from_entries(
+                "entry.bin",
+                false,
+                &[("entry.bin".to_string(), bytes.clone())],
+            );
+            let object_id = super::super::entry_object_id(&manifest.transfer_id, 0);
+            let mut encoders = vec![QuicEntryEncoder::memory(0, object_id, bytes, &config)];
+            let requests = [QuicBlockRepairRequest {
+                entry: 0,
+                sbn: 0,
+                symbols: 64,
+            }];
+            let mut aimd = NativeQuicAimdPacer::default();
+            let result = spray_block_repair_requests(
+                &cx,
+                &mut client,
+                &mut client_control,
+                &manifest,
+                &mut encoders,
+                &requests,
+                1,
+                &config,
+                None,
+                &mut aimd,
+            )
+            .await;
+            assert!(matches!(
+                result,
+                Err(QuicTransportError::Integrity(reason))
+                    if reason == "receiver stopped fountain intake"
+            ));
+            assert_eq!(encoders[0].repair_cursor(0), 0, "repair round did not finish");
+            assert!(client.pending_control_frames.is_empty());
+            let closed = server
+                .next_control_frame(&cx, &mut server_control, "receive refusal Close")
+                .await
+                .unwrap();
+            assert_eq!(closed.frame_type(), FrameType::Close);
+        }
+    });
+}
+
 /// asupersync-nnm3gw (review MEDIUM 2): a source-stream sender held by its
 /// unacked-bytes cap, with credit to spare, reads control too. A refusing
 /// receiver that has stopped acknowledging leaves a sender exactly there,
