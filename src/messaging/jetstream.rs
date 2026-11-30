@@ -39,7 +39,7 @@ use super::nats::{
 };
 use crate::cx::Cx;
 use crate::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
-use crate::time::{timeout_at, wall_now};
+use crate::time::Sleep;
 use crate::tracing_compat::warn;
 use crate::types::Time;
 use std::borrow::Cow;
@@ -47,6 +47,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::fmt::Write as _;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use std::sync::Mutex;
@@ -2949,7 +2950,9 @@ impl Consumer {
     /// Pull a batch of messages with a timeout.
     ///
     /// A zero duration disables the client-side timeout and sets JetStream
-    /// `expires` to 0 (no expiry). Use a non-zero duration to bound the request.
+    /// `expires` to 0 (no expiry). A non-zero duration bounds response collection
+    /// on `cx`'s clock, including the client timeout slack. Request dispatch and
+    /// subscription cleanup use `cx`'s normal I/O budget and cancellation.
     pub async fn pull_with_timeout(
         &self,
         client: &mut NatsClient,
@@ -2977,7 +2980,9 @@ impl Consumer {
         cx: &Cx,
         options: PullRequestOptions,
     ) -> Result<Vec<JsMessage>, JsError> {
-        cx.checkpoint().map_err(|_| NatsError::Cancelled)?;
+        // NATS checks driverless owners on the process clock and preserves
+        // the polling task's separate cancellation and capability boundary.
+        super::nats::nats_io(cx, async { Ok::<(), NatsError>(()) }).await?;
         // Invalid input must not spend a consumer's next admission interval.
         options.validate()?;
 
@@ -3073,9 +3078,7 @@ impl Consumer {
         let mut messages = Vec::with_capacity(effective_batch);
         let mut pull_state = PullSubscriberState::new(effective_batch);
         let mut remaining_bytes = options.max_bytes;
-        let now = cx
-            .timer_driver()
-            .map_or_else(wall_now, |driver| driver.now());
+        let now = pull_now(cx);
         let client_deadline =
             compute_client_deadline(now, pull_timeout, Self::CLIENT_TIMEOUT_SLACK);
 
@@ -3086,16 +3089,10 @@ impl Consumer {
         // arrives. The event receiver checks and arms the inbox atomically;
         // direct clients still finish their protocol writes before delivery.
         while pull_state.is_active() && pull_state.received() < effective_batch {
-            let event = if let Some(event) = sub.try_next_event() {
-                Ok(Ok(Some(event)))
-            } else if let Some(deadline) = client_deadline {
-                timeout_at(deadline, client.next_subscription_event(cx, &mut sub)).await
-            } else {
-                Ok(client.next_subscription_event(cx, &mut sub).await)
-            };
+            let event = next_pull_event(client, cx, &mut sub, client_deadline).await;
 
             match event {
-                Ok(Ok(Some(SubscriptionEvent::Message(msg)))) => {
+                Ok(PullReceive::Event(Some(SubscriptionEvent::Message(msg)))) => {
                     // Status replies carry no reply subject, so they were taken
                     // for foreign messages and the pull waited out its timeout,
                     // returning no error even for a deleted consumer.
@@ -3150,14 +3147,14 @@ impl Consumer {
                         pull_state.observe_request_end();
                     }
                 }
-                Ok(Ok(Some(SubscriptionEvent::Lagged { dropped }))) => {
+                Ok(PullReceive::Event(Some(SubscriptionEvent::Lagged { dropped }))) => {
                     pull_state.observe_error(JsError::Nats(NatsError::Protocol(format!(
                         "JetStream pull inbox overflow: {dropped} messages dropped"
                     ))));
                 }
-                Ok(Ok(None)) | Ok(Err(NatsError::Closed)) => pull_state.observe_closed(),
-                Err(_) => pull_state.observe_timeout(),
-                Ok(Err(err)) => pull_state.observe_error(err.into()),
+                Ok(PullReceive::Event(None)) | Err(NatsError::Closed) => pull_state.observe_closed(),
+                Ok(PullReceive::TimedOut) => pull_state.observe_timeout(),
+                Err(err) => pull_state.observe_error(err.into()),
             }
         }
 
@@ -3223,6 +3220,58 @@ impl Consumer {
             pending_acks,
         })
     }
+}
+
+enum PullReceive {
+    Event(Option<SubscriptionEvent>),
+    TimedOut,
+}
+
+fn pull_now(cx: &Cx) -> Time {
+    cx.timer_driver()
+        .map_or_else(crate::time::raw_wall_now, |driver| driver.now())
+}
+
+async fn next_pull_event(
+    client: &mut NatsClient,
+    cx: &Cx,
+    subscription: &mut Subscription,
+    deadline: Option<Time>,
+) -> Result<PullReceive, NatsError> {
+    super::nats::nats_io(cx, async {
+        // Keep responses already in the inbox ahead of request expiry, but
+        // only after nats_io checks the owner and poller's cancellation.
+        if let Some(event) = subscription.try_next_event() {
+            return Ok(PullReceive::Event(Some(event)));
+        }
+        // The deadline and its wake source must share the explicit owner's clock.
+        // A generic timeout borrows the poller's driver, which may be unrelated.
+        let mut timer = deadline.map(|deadline| match cx.timer_driver() {
+            Some(driver) => Sleep::with_timer_driver(deadline, driver),
+            None => Sleep::with_wall_clock(deadline),
+        });
+        let mut receive = std::pin::pin!(client.next_subscription_event(cx, subscription));
+        std::future::poll_fn(|task| {
+            // As in NATS request waits, ready work wins at the exact boundary,
+            // but a late poll must not begin another transport operation.
+            if deadline.is_some_and(|deadline| pull_now(cx) > deadline) {
+                return Poll::Ready(Ok(PullReceive::TimedOut));
+            }
+            if let Poll::Ready(event) = receive.as_mut().poll(task) {
+                return Poll::Ready(event.map(PullReceive::Event));
+            }
+            if timer
+                .as_mut()
+                .is_some_and(|timer| std::pin::Pin::new(timer).poll_deadline(task).is_ready())
+            {
+                Poll::Ready(Ok(PullReceive::TimedOut))
+            } else {
+                Poll::Pending
+            }
+        })
+        .await
+    })
+    .await
 }
 
 fn pull_message_bytes(message: &Message) -> usize {

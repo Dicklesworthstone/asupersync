@@ -3793,6 +3793,360 @@ mod bounded_pull_tests {
         assert_eq!(tracker.lock().unwrap().estimated_memory_usage, existing_bytes);
         assert_eq!(tracker.lock().unwrap().recent_pulls.len(), 1);
     }
+
+    mod pull_clock_tests {
+        use super::*;
+        use crate::time::{TimerDriverHandle, VirtualClock};
+        use std::pin::Pin;
+        use std::task::Context;
+
+        fn owner_context(budget: Budget, timer: Option<TimerDriverHandle>) -> Cx {
+            Cx::new_with_drivers(
+                RegionId::new_for_test(0, 1),
+                TaskId::new_for_test(0, 0),
+                budget,
+                None,
+                None,
+                None,
+                timer,
+                None,
+            )
+        }
+
+        fn virtual_owner(budget: Budget) -> (Cx, Arc<VirtualClock>, TimerDriverHandle) {
+            let clock = Arc::new(VirtualClock::new());
+            let timer = TimerDriverHandle::with_virtual_clock(Arc::clone(&clock));
+            let cx = owner_context(budget, Some(timer.clone()));
+            (cx, clock, timer)
+        }
+
+        fn poll_under<F: Future>(
+            future: Pin<&mut F>,
+            driver: &Cx,
+            task: &mut Context<'_>,
+        ) -> Poll<F::Output> {
+            let _current = Cx::set_current(Some(driver.clone()));
+            future.poll(task)
+        }
+
+        #[test]
+        fn native_pull_timeout_uses_owner_clock_and_preserves_partial_delivery() {
+            run_push_wire_test(
+                true,
+                |stream| {
+                    let request = push_read_request(stream);
+                    push_send_data(stream, &request.sid, PUSH_ACK_V1, b"partial");
+                    // No expiry, PING, close or further response may wake the
+                    // pull. Only its explicit owner's timer can end the wait.
+                    push_expect_unsubscribe(stream, &request.sid);
+                    push_expect_publish(stream, PUSH_ACK_V1, b"+ACK");
+                },
+                |cx, addr| async move {
+                    let mut context = push_test_context(&cx, addr).await;
+                    let consumer = pull_test_consumer(8);
+                    let tracker = Mutex::new(GlobalPullRateTracker::new());
+                    let (owner, clock, timer) = virtual_owner(Budget::INFINITE);
+                    clock.advance_to(Time::from_secs(10));
+                    let (driver, foreign_clock, foreign_timer) = virtual_owner(Budget::INFINITE);
+                    foreign_clock.advance_to(Time::from_secs(1000));
+                    let mut request = Box::pin(consumer.pull_reserved(
+                        context.client(),
+                        &owner,
+                        PullRequestOptions::new(4)
+                            .timeout(Duration::from_secs(1))
+                            .max_bytes(1024),
+                        reservation(&tracker, 4, 1024),
+                    ));
+                    std::future::poll_fn(|task| {
+                        assert!(poll_under(request.as_mut(), &driver, task).is_pending());
+                        if consumer.pending_acks() == 1 && !timer.is_empty() {
+                            Poll::Ready(())
+                        } else {
+                            Poll::Pending
+                        }
+                    })
+                    .await;
+                    let deadline = Time::from_millis(11_100);
+                    assert_eq!(timer.next_deadline(), Some(deadline));
+                    assert!(
+                        foreign_timer.is_empty(),
+                        "no pull timer belongs to the poller"
+                    );
+                    foreign_clock.advance_to(Time::from_secs(2000));
+                    assert_eq!(foreign_timer.process_timers(), 0);
+                    std::future::poll_fn(|task| {
+                        assert!(poll_under(request.as_mut(), &driver, task).is_pending());
+                        Poll::Ready(())
+                    })
+                    .await;
+                    clock.advance_to(deadline);
+                    assert_eq!(timer.process_timers(), 1);
+                    let messages =
+                        std::future::poll_fn(|task| poll_under(request.as_mut(), &driver, task))
+                            .await
+                            .expect("owner timeout returns the collected partial batch");
+                    drop(request);
+                    assert_eq!(messages.len(), 1);
+                    assert_eq!(messages[0].payload, b"partial");
+                    assert_eq!(consumer.pending_acks(), 1);
+                    assert_eq!(tracker.lock().unwrap().estimated_memory_usage, 0);
+                    assert!(timer.is_empty());
+                    assert!(foreign_timer.is_empty());
+                    assert!(
+                        !owner.is_cancel_requested(),
+                        "request expiry is not cancellation"
+                    );
+                    messages[0]
+                        .ack(context.client(), &cx)
+                        .await
+                        .expect("ack preserved delivery");
+                    assert_eq!(consumer.pending_acks(), 0);
+                    context
+                        .client()
+                        .close(&cx)
+                        .await
+                        .expect("close clock test connection");
+                },
+            );
+        }
+
+        #[derive(Clone, Copy)]
+        enum Interruption {
+            Drop,
+            OwnerCancel,
+            OwnerDeadline,
+            DriverCancel,
+        }
+
+        #[test]
+        fn native_pull_interruption_retires_owner_timers_observers_and_credits() {
+            for (interruption, pull_timeout) in [
+                (Interruption::Drop, Duration::from_secs(1)),
+                (Interruption::OwnerCancel, Duration::from_secs(1)),
+                (Interruption::OwnerCancel, Duration::ZERO),
+                (Interruption::OwnerDeadline, Duration::from_secs(1)),
+                (Interruption::DriverCancel, Duration::from_secs(1)),
+            ] {
+                run_push_wire_test(
+                    true,
+                    |stream| {
+                        let request = push_read_request(stream);
+                        push_send_data(stream, &request.sid, PUSH_ACK_V1, b"partial");
+                        push_expect_unsubscribe(stream, &request.sid);
+                        push_expect_publish(stream, "pull.cleanup", b"done");
+                    },
+                    move |cx, addr| async move {
+                        let mut context = push_test_context(&cx, addr).await;
+                        let consumer = pull_test_consumer(8);
+                        let tracker = Mutex::new(GlobalPullRateTracker::new());
+                        let (owner, clock, timer) =
+                            virtual_owner(Budget::INFINITE.with_deadline(Time::from_millis(100)));
+                        let (driver, foreign_clock, foreign_timer) =
+                            virtual_owner(Budget::INFINITE);
+                        foreign_clock.advance_to(Time::from_secs(1000));
+                        let mut request = Box::pin(consumer.pull_reserved(
+                            context.client(),
+                            &owner,
+                            PullRequestOptions::new(4)
+                                .timeout(pull_timeout)
+                                .max_bytes(1024),
+                            reservation(&tracker, 4, 1024),
+                        ));
+                        std::future::poll_fn(|task| {
+                            assert!(poll_under(request.as_mut(), &driver, task).is_pending());
+                            if consumer.pending_acks() == 1 && !timer.is_empty() {
+                                Poll::Ready(())
+                            } else {
+                                Poll::Pending
+                            }
+                        })
+                        .await;
+                        assert_eq!(timer.next_deadline(), Some(Time::from_millis(100)));
+                        assert!(foreign_timer.is_empty());
+                        match interruption {
+                            Interruption::Drop => {}
+                            Interruption::OwnerCancel => {
+                                owner.cancel_with(crate::types::CancelKind::User, None);
+                            }
+                            Interruption::OwnerDeadline => {
+                                clock.advance_to(Time::from_millis(100));
+                                assert!(timer.process_timers() > 0);
+                            }
+                            Interruption::DriverCancel => {
+                                driver.cancel_with(crate::types::CancelKind::User, None);
+                            }
+                        }
+                        if !matches!(interruption, Interruption::Drop) {
+                            let result = std::future::poll_fn(|task| {
+                                poll_under(request.as_mut(), &driver, task)
+                            })
+                            .await;
+                            assert!(matches!(
+                                result,
+                                Err(JsError::Nats(NatsError::Cancelled))
+                            ));
+                        }
+                        drop(request);
+                        match interruption {
+                            Interruption::OwnerDeadline => {
+                                assert_eq!(
+                                    owner.cancel_reason().expect("owner deadline reason").kind,
+                                    crate::types::CancelKind::Deadline
+                                );
+                            }
+                            Interruption::OwnerCancel => {
+                                assert_eq!(
+                                    owner.cancel_reason().expect("owner cancellation reason").kind,
+                                    crate::types::CancelKind::User
+                                );
+                            }
+                            Interruption::Drop | Interruption::DriverCancel => {
+                                assert!(!owner.is_cancel_requested());
+                            }
+                        }
+                        assert_eq!(consumer.pending_acks(), 0);
+                        assert_eq!(tracker.lock().unwrap().estimated_memory_usage, 0);
+                        assert!(timer.is_empty());
+                        assert!(foreign_timer.is_empty());
+                        assert!(owner.inner.read().cancel_waker_registrations.is_empty());
+                        assert!(driver.inner.read().cancel_waker_registrations.is_empty());
+                        // Healthy I/O flushes the abandoned inbox's queued
+                        // UNSUB before the next command.
+                        context
+                            .client()
+                            .publish(&cx, "pull.cleanup", b"done")
+                            .await
+                            .expect("publish after interrupted pull");
+                        context
+                            .client()
+                            .close(&cx)
+                            .await
+                            .expect("close interrupted clock test");
+                    },
+                );
+            }
+        }
+
+        #[test]
+        fn native_driverless_pull_uses_process_time_under_a_frozen_foreign_clock() {
+            run_push_wire_test(
+                true,
+                |stream| {
+                    let request = push_read_request(stream);
+                    push_expect_unsubscribe(stream, &request.sid);
+                },
+                |cx, addr| async move {
+                    let mut context = push_test_context(&cx, addr).await;
+                    let consumer = pull_test_consumer(8);
+                    let owner = owner_context(
+                        Budget::INFINITE
+                            .with_deadline(crate::time::raw_wall_now() + Duration::from_secs(5)),
+                        None,
+                    );
+                    let (driver, foreign_clock, foreign_timer) = virtual_owner(Budget::INFINITE);
+                    foreign_clock.advance_to(Time::from_secs(1_000_000_000));
+                    let mut request = Box::pin(consumer.pull_with_timeout(
+                        context.client(),
+                        &owner,
+                        1,
+                        Duration::from_millis(10),
+                    ));
+                    // This watchdog uses the real runtime's own clock. The
+                    // foreign clock stays frozen for the entire silent pull.
+                    let messages = crate::time::timeout(
+                        cx.now(),
+                        Duration::from_secs(2),
+                        std::future::poll_fn(|task| poll_under(request.as_mut(), &driver, task)),
+                    )
+                    .await
+                    .expect("process timer wakes the driverless pull")
+                    .expect("foreign time must not cancel the driverless owner");
+                    drop(request);
+                    assert!(messages.is_empty());
+                    assert!(!owner.is_cancel_requested());
+                    assert!(foreign_timer.is_empty());
+                    assert!(owner.inner.read().cancel_waker_registrations.is_empty());
+                    assert!(driver.inner.read().cancel_waker_registrations.is_empty());
+                    assert_eq!(consumer.pending_acks(), 0);
+                    context
+                        .client()
+                        .close(&cx)
+                        .await
+                        .expect("close driverless clock test");
+                },
+            );
+        }
+
+        #[test]
+        fn buffered_pull_events_preserve_delivery_precedence_after_cancellation_check() {
+            for (cancel, late) in [(false, false), (false, true), (true, false)] {
+                let (pumped_tx, mut pumped_rx) = crate::channel::oneshot::channel();
+                run_push_wire_test(
+                    true,
+                    move |stream| {
+                        let (_, sid) = push_read_subscription(stream);
+                        push_send_data(stream, &sid, PUSH_ACK_V1, b"buffered");
+                        stream
+                            .write_all(b"PING\r\n")
+                            .expect("write delivery witness PING");
+                        assert_eq!(read_crlf_line(stream), b"PONG\r\n");
+                        pumped_tx
+                            .send_blocking(())
+                            .expect("delivery was dispatched");
+                        push_expect_unsubscribe(stream, &sid);
+                    },
+                    move |cx, addr| async move {
+                        let mut context = push_test_context(&cx, addr).await;
+                        let mut sub = context
+                            .client()
+                            .subscribe(&cx, "_INBOX.clock")
+                            .await
+                            .expect("subscribe");
+                        pumped_rx
+                            .recv(&cx)
+                            .await
+                            .expect("supervisor buffered delivery");
+                        let (owner, clock, timer) = virtual_owner(Budget::INFINITE);
+                        let deadline = Time::from_secs(10);
+                        clock.advance_to(if late {
+                            deadline + Duration::from_nanos(1)
+                        } else {
+                            deadline
+                        });
+                        if cancel {
+                            owner.cancel_with(crate::types::CancelKind::User, None);
+                        }
+                        let event =
+                            next_pull_event(context.client(), &owner, &mut sub, Some(deadline)).await;
+                        if cancel {
+                            assert!(matches!(event, Err(NatsError::Cancelled)));
+                            assert!(matches!(
+                                sub.try_next_event(),
+                                Some(SubscriptionEvent::Message(_))
+                            ));
+                        } else {
+                            assert!(matches!(
+                                event,
+                                Ok(PullReceive::Event(Some(SubscriptionEvent::Message(_))))
+                            ));
+                        }
+                        assert!(timer.is_empty());
+                        assert!(owner.inner.read().cancel_waker_registrations.is_empty());
+                        context
+                            .client()
+                            .unsubscribe(&cx, sub.sid())
+                            .await
+                            .expect("unsubscribe clock inbox");
+                        context
+                            .client()
+                            .close(&cx)
+                            .await
+                            .expect("close buffered clock test");
+                    },
+                );
+            }
+        }
+    }
 }
 
 /// A dropped ack() (a timeout, a lost select) left the message in
