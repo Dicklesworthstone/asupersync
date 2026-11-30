@@ -127,11 +127,34 @@ fn read(rel: &str) -> String {
     std::fs::read_to_string(&path).expect("read source file")
 }
 
+// Locate the task poll's own error arm. Earlier catch_unwind sites belong
+// to metrics and other callbacks, and are not this cancellation boundary.
 fn panic_err_arm(source: &str) -> &str {
-    let start = source.find("Err(payload) => {").expect("Err arm marker");
-    let tail = &source[start..];
+    let execute = source
+        .find("pub(crate) fn execute(&mut self, task_id: TaskId) {")
+        .expect("worker execute");
+    let execute = &source[execute..];
+    let poll_match = execute.find("match poll_result {").expect("task poll result");
+    let poll_match = &execute[poll_match..];
+    let start = poll_match.find("Err(payload) => {").expect("poll Err arm");
+    let tail = &poll_match[start..];
     let end_marker = "\n            }\n        }\n        drop(guard);";
     let end = tail.find(end_marker).expect("Err arm semantic boundary") + end_marker.len();
+    &tail[..end]
+}
+
+fn panic_completion_arm(source: &str) -> &str {
+    let apply = source
+        .find("fn apply_polled_completion(")
+        .expect("shared terminal transition");
+    let apply = &source[apply..];
+    let start = apply
+        .find("PolledCompletion::Panicked(outcome) => {")
+        .expect("panicked terminal arm");
+    let tail = &apply[start..];
+    let end = tail
+        .find("\n            PolledCompletion::AbandonedLocal")
+        .expect("next terminal arm");
     &tail[..end]
 }
 
@@ -183,12 +206,15 @@ fn catch_unwind_err_arm_marks_task_outcome_panicked() {
     // E1.2 subsystem 3b (br-asupersync-sched-hot-path-perf-bt4y5f.2.2): the
     // Err arm builds `panic_outcome` and routes it into the ordered
     // completion seam as `PolledCompletion::Panicked`; the shared apply arm
-    // performs the terminal transition (`record.complete(outcome)` guarded
-    // by `is_terminal`).
+    // performs the terminal transition with the prepared completion time,
+    // guarded by `is_terminal`.
+    let body = panic_err_arm(&source);
+    let completion = panic_completion_arm(&source);
     assert!(
-        source.contains("let panic_outcome = crate::types::Outcome::Panicked(panic_payload);")
-            && source.contains("PolledCompletion::Panicked(panic_outcome),")
-            && source.contains("record.complete(outcome);"),
+        body.contains("let panic_outcome = crate::types::Outcome::Panicked(panic_payload);")
+            && body.contains("PolledCompletion::Panicked(panic_outcome),")
+            && completion.contains("if !record.state.is_terminal() {")
+            && completion.contains("record.complete_at(outcome, Some(now));"),
         "REGRESSION: panic-in-task Err arm no longer marks \
          the task as Outcome::Panicked (via the ordered \
          completion seam). The task stays in \
@@ -248,8 +274,14 @@ fn catch_unwind_err_arm_wakes_dependents_so_parent_observes_panic() {
         .map_or(source.len(), |offset| seam_pos + offset);
     let seam = &source[seam_pos..seam_end];
 
+    // Pin each table layout's waiter set and prepared timestamp.
+    let calls = seam.split_whitespace().collect::<String>();
     assert!(
-        seam.contains("self.wake_dependents_locked(&state, waiters);"),
+        calls.contains(
+            "self.wake_dependents_locked(&state,waiters,detached.obligation_observers.completion_time()"
+        ) && calls.contains(
+            "self.wake_dependents_locked(&state,waiters,obligation_observers.completion_time()"
+        ),
         "REGRESSION: the ordered completion seam no longer wakes \
          dependents. The parent's JoinHandle awaiter never \
          re-enters the dispatch loop — silent swallow of the \

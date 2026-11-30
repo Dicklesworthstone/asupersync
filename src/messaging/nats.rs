@@ -199,7 +199,7 @@ async fn nats_channel_wait_until<T>(
     .await
 }
 
-fn request_timeout_error() -> NatsError {
+pub(super) fn request_timeout_error() -> NatsError {
     NatsError::Io(io::Error::new(
         io::ErrorKind::TimedOut,
         REQUEST_TIMEOUT_MESSAGE,
@@ -1604,6 +1604,54 @@ impl Drop for SubscribeGuard<'_> {
     }
 }
 
+
+/// Retire the local inbox before handing remote cleanup to the supervisor.
+/// Dropping an unadmitted or expired queued command still leaves an explicit
+/// cleanup owner, just as dropping a live Subscription does.
+struct RequestSubscriptionRetirement {
+    sid: u64,
+    state: Arc<SharedState>,
+    armed: bool,
+}
+
+impl RequestSubscriptionRetirement {
+    fn new(subscription: Subscription) -> Self {
+        let retirement = Self {
+            sid: subscription.sid,
+            state: Arc::clone(&subscription.state),
+            armed: true,
+        };
+        let removed = {
+            retirement
+                .state
+                .subscriptions
+                .lock()
+                .remove(&retirement.sid)
+        };
+        // The lease is already armed if dropping this sender runs a user
+        // waker that panics. No callback runs while the map is locked.
+        drop(removed);
+        // Subscription::drop sees the removed entry and cannot queue this
+        // SID a second time. The lease now owns its remote retirement.
+        retirement
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for RequestSubscriptionRetirement {
+    fn drop(&mut self) {
+        if self.armed
+            && self.state.supervised.load(Ordering::Acquire)
+            && !self.state.closed.load(Ordering::Acquire)
+        {
+            self.state.dropped_sids.lock().push(self.sid);
+        }
+    }
+}
+
 enum NatsStream {
     Plain(TcpStream),
     #[cfg(feature = "tls")]
@@ -1764,6 +1812,90 @@ struct NatsConnection {
     tls_required_on_connect: bool,
 }
 
+
+/// Complete the existing partial-write fence when a bounded wire future is
+/// abandoned. A direct retirement also owns the remote inbox before its first
+/// poll, so dropping that future closes the transport instead of leaking it.
+struct NatsRequestTransportGuard<'a> {
+    connection: &'a mut NatsConnection,
+    retirement: Option<RequestSubscriptionRetirement>,
+}
+
+impl<'a> NatsRequestTransportGuard<'a> {
+    fn new(connection: &'a mut NatsConnection) -> Self {
+        Self {
+            connection,
+            retirement: None,
+        }
+    }
+
+    fn retiring(
+        connection: &'a mut NatsConnection,
+        retirement: RequestSubscriptionRetirement,
+    ) -> Self {
+        Self {
+            connection,
+            retirement: Some(retirement),
+        }
+    }
+}
+
+impl Drop for NatsRequestTransportGuard<'_> {
+    fn drop(&mut self) {
+        if !self.connection.connected
+            || self.retirement.as_ref().is_some_and(|lease| lease.armed)
+        {
+            self.connection.connected = false;
+            self.connection
+                .state
+                .connected
+                .store(false, Ordering::Release);
+            let _ = self.connection.stream.shutdown(std::net::Shutdown::Both);
+            self.connection.stream = NatsStream::Closed;
+        }
+    }
+}
+
+/// Own a bounded pull's direct transport until its inbox has been retired.
+/// A supervisor has its own cleanup owner; direct mode must close an abandoned
+/// transport because Subscription::drop cannot send an asynchronous UNSUB.
+pub(super) struct NatsRequestCollectionGuard<'a> {
+    client: &'a mut NatsClient,
+    armed: bool,
+}
+
+impl<'a> NatsRequestCollectionGuard<'a> {
+    pub(super) fn new(client: &'a mut NatsClient, armed: bool) -> Self {
+        Self { client, armed }
+    }
+
+    pub(super) fn client(&mut self) -> &mut NatsClient {
+        self.client
+    }
+
+    pub(super) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for NatsRequestCollectionGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed
+            && let NatsClientMode::Direct(connection) = &mut self.client.mode
+        {
+            connection.connected = false;
+            connection.state.connected.store(false, Ordering::Release);
+            connection.state.closed.store(true, Ordering::Release);
+            let _ = connection.stream.shutdown(std::net::Shutdown::Both);
+            connection.stream = NatsStream::Closed;
+            let subscriptions = {
+                std::mem::take(&mut *connection.state.subscriptions.lock())
+            };
+            drop(subscriptions);
+        }
+    }
+}
+
 /// Reconnect progress a supervised client carries from one recovery to the
 /// next.
 ///
@@ -1883,7 +2015,7 @@ where
 /// Keep request and ping bounds on their explicit owner's clock. As with the
 /// generic timeout wrapper, completed work wins at the exact boundary, while
 /// work first polled after the deadline cannot start another transport action.
-fn nats_timeout_at<'a, T: Send + 'a>(
+pub(super) fn nats_timeout_at<'a, T: Send + 'a>(
     cx: &'a Cx,
     deadline: Time,
     timeout_error: fn() -> NatsError,
@@ -3085,6 +3217,62 @@ impl NatsConnection {
             .await
     }
 
+    /// Open a response inbox and commit its request within one wire deadline.
+    /// The subscription moves to the caller only after PUB has completed.
+    async fn request_subscription_until(
+        &mut self,
+        cx: &Cx,
+        subject: &str,
+        payload: &[u8],
+        capacity: usize,
+        deadline: Time,
+    ) -> Result<Subscription, NatsError> {
+        nats_checkpoint(cx)?;
+        if !self.connected {
+            return Err(NatsError::NotConnected);
+        }
+        validate_nats_publish_subject(subject, "subject")?;
+        if payload.len() > self.config.max_payload {
+            return Err(NatsError::Protocol(format!(
+                "payload too large: {} > {}",
+                payload.len(),
+                self.config.max_payload
+            )));
+        }
+        let inbox = format!(
+            "_INBOX.{}.{}",
+            self.next_sid.load(Ordering::Relaxed),
+            random_suffix(cx)
+        );
+        let transaction = NatsRequestTransportGuard::new(self);
+        let sub = nats_timeout_at(
+            cx,
+            deadline,
+            request_timeout_error,
+            transaction
+                .connection
+                .subscribe_with_capacity(cx, &inbox, capacity),
+        )
+        .await?;
+        let publish = nats_timeout_at(
+            cx,
+            deadline,
+            request_timeout_error,
+            transaction
+                .connection
+                .publish_request(cx, subject, &inbox, payload),
+        )
+        .await;
+        if let Err(error) = publish {
+            transaction
+                .connection
+                .cleanup_request_subscription(cx, sub.sid(), deadline)
+                .await;
+            return Err(error);
+        }
+        Ok(sub)
+    }
+
     /// One request budget covers SUB, PUB/HPUB, the reply and inbox cleanup.
     /// Progress and unrelated inbound traffic never reset that deadline.
     async fn request_with_deadline(
@@ -3591,6 +3779,9 @@ impl Drop for NatsConnection {
 
 const NATS_SUPERVISOR_COMMAND_CAPACITY: usize = 64;
 const NATS_SUPERVISOR_TURN_BUDGET: usize = 64;
+// A direct receive may keep reading unrelated ready traffic. Return control
+// after bounded read batches so its caller can poll a deadline or cancellation.
+const NATS_DIRECT_RECEIVE_TURN_BUDGET: usize = 8;
 
 /// Client-side keepalive of a supervised [`NatsClient`].
 ///
@@ -4005,6 +4196,20 @@ enum NatsSupervisorCommand {
         payload: Vec<u8>,
         reply: oneshot::Sender<Result<Message, NatsError>>,
     },
+    RequestSubscription {
+        cx: Cx,
+        deadline: Arc<NatsRequestDeadline>,
+        subject: String,
+        payload: Vec<u8>,
+        capacity: usize,
+        reply: oneshot::Sender<Result<Subscription, NatsError>>,
+    },
+    RetireRequestSubscription {
+        cx: Cx,
+        deadline: Arc<NatsRequestDeadline>,
+        retirement: RequestSubscriptionRetirement,
+        reply: oneshot::Sender<Result<(), NatsError>>,
+    },
     Subscribe {
         cx: Cx,
         subject: String,
@@ -4051,7 +4256,12 @@ impl NatsSupervisorCommand {
             Self::Request { reply, .. } | Self::RequestWithHeaders { reply, .. } => {
                 reply.is_closed()
             }
-            Self::Subscribe { reply, .. } => reply.is_closed(),
+            Self::Subscribe { reply, .. } | Self::RequestSubscription { reply, .. } => {
+                reply.is_closed()
+            }
+            // An abandoned queued retirement drops its lease. Once running,
+            // its own deadline bounds cleanup even if the caller disappears.
+            Self::RetireRequestSubscription { reply, .. } => reply.is_closed(),
             Self::Unsubscribe { .. } | Self::Close { .. } | Self::Drain { .. } => false,
         }
     }
@@ -4463,6 +4673,85 @@ impl NatsClient {
         }
     }
 
+    /// One deadline covers admission and the SUB/PUB setup transaction.
+    /// A running supervisor owns that deadline until it publishes its result.
+    pub(super) async fn request_subscription_until(
+        &mut self,
+        cx: &Cx,
+        subject: &str,
+        payload: &[u8],
+        capacity: usize,
+        deadline: Time,
+    ) -> Result<Subscription, NatsError> {
+        match &mut self.mode {
+            NatsClientMode::Direct(connection) => {
+                connection
+                    .request_subscription_until(cx, subject, payload, capacity, deadline)
+                    .await
+            }
+            NatsClientMode::Supervised(supervisor) => {
+                let subject = subject.to_string();
+                let payload = payload.to_vec();
+                let deadline = Arc::new(NatsRequestDeadline::new(deadline));
+                supervisor
+                    .request_until(cx, Some(Arc::clone(&deadline)), move |cx, reply| {
+                        NatsSupervisorCommand::RequestSubscription {
+                            cx,
+                            deadline,
+                            subject,
+                            payload,
+                            capacity,
+                            reply,
+                        }
+                    })
+                    .await
+            }
+        }
+    }
+
+    /// Retire the local inbox immediately, then spend only the request's
+    /// remaining deadline on wire cleanup. An unadmitted or expired queued
+    /// retirement delegates remote cleanup to the supervisor's dropped-SID
+    /// queue; this does not wait for a full connection drain.
+    pub(super) fn retire_request_subscription_until<'a>(
+        &'a mut self,
+        cx: &'a Cx,
+        subscription: Subscription,
+        deadline: Time,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        let retirement = RequestSubscriptionRetirement::new(subscription);
+        match &mut self.mode {
+            NatsClientMode::Direct(connection) => {
+                let mut transaction = NatsRequestTransportGuard::retiring(connection, retirement);
+                Box::pin(async move {
+                    let sid = transaction.retirement.as_ref().expect("retirement lease").sid;
+                    transaction
+                        .connection
+                        .cleanup_request_subscription(cx, sid, deadline)
+                        .await;
+                    transaction
+                        .retirement
+                        .as_mut()
+                        .expect("retirement lease")
+                        .disarm();
+                })
+            }
+            NatsClientMode::Supervised(supervisor) => Box::pin(async move {
+                let deadline = Arc::new(NatsRequestDeadline::new(deadline));
+                let _ = supervisor
+                    .request_until(cx, Some(Arc::clone(&deadline)), move |cx, reply| {
+                        NatsSupervisorCommand::RetireRequestSubscription {
+                            cx,
+                            deadline,
+                            retirement,
+                            reply,
+                        }
+                    })
+                    .await;
+            }),
+        }
+    }
+
     /// Subscribe to a subject.
     ///
     /// The subscription buffers up to 256 messages; one that arrives while the
@@ -4596,18 +4885,26 @@ impl NatsClient {
     ) -> Result<Option<SubscriptionEvent>, NatsError> {
         match &mut self.mode {
             NatsClientMode::Supervised(_) => subscription.next_event(cx).await,
-            NatsClientMode::Direct(connection) => loop {
-                // Poll once to distinguish an empty live inbox from a closed,
-                // drained one, and to preserve loss-before-data ordering.
-                let event = {
-                    let mut next = std::pin::pin!(subscription.next_event(cx));
-                    std::future::poll_fn(|task_cx| Poll::Ready(next.as_mut().poll(task_cx))).await
-                };
-                if let Poll::Ready(event) = event {
-                    return event;
+            NatsClientMode::Direct(connection) => {
+                let mut ready_turns = 0;
+                loop {
+                    // Finish protocol writes and check the inbox before a
+                    // cooperative yield, preserving ready delivery precedence.
+                    let event = {
+                        let mut next = std::pin::pin!(subscription.next_event(cx));
+                        std::future::poll_fn(|task_cx| Poll::Ready(next.as_mut().poll(task_cx))).await
+                    };
+                    if let Poll::Ready(event) = event {
+                        return event;
+                    }
+                    if ready_turns == NATS_DIRECT_RECEIVE_TURN_BUDGET {
+                        crate::runtime::yield_now().await;
+                        ready_turns = 0;
+                    }
+                    connection.process(cx).await?;
+                    ready_turns += 1;
                 }
-                connection.process(cx).await?;
-            },
+            }
         }
     }
 
@@ -5230,6 +5527,59 @@ async fn handle_supervisor_command(
                 )
                 .await;
             } else {
+                let _ = reply.send_blocking(Err(request_timeout_error()));
+            }
+        }
+        NatsSupervisorCommand::RequestSubscription {
+            cx,
+            deadline,
+            subject,
+            payload,
+            capacity,
+            reply,
+        } => {
+            if deadline.try_start() {
+                complete_supervisor_command(
+                    reply,
+                    connection.request_subscription_until(
+                        &cx,
+                        &subject,
+                        &payload,
+                        capacity,
+                        deadline.at,
+                    ),
+                )
+                .await;
+            } else {
+                let _ = reply.send_blocking(Err(request_timeout_error()));
+            }
+        }
+        NatsSupervisorCommand::RetireRequestSubscription {
+            cx,
+            deadline,
+            retirement,
+            reply,
+        } => {
+            if deadline.try_start() {
+                let mut transaction =
+                    NatsRequestTransportGuard::retiring(connection, retirement);
+                let sid = transaction.retirement.as_ref().expect("retirement lease").sid;
+                transaction
+                    .connection
+                    .cleanup_request_subscription(&cx, sid, deadline.at)
+                    .await;
+                transaction
+                    .retirement
+                    .as_mut()
+                    .expect("retirement lease")
+                    .disarm();
+                // A running retirement keeps the wire deadline even when its
+                // receiver closes. It cannot leave an unbounded UNSUB behind.
+                let _ = reply.send_blocking(Ok(()));
+            } else {
+                // Dropping the queued lease retires its remote inbox through
+                // the existing supervisor cleanup owner. Local removal
+                // already happened before queue admission.
                 let _ = reply.send_blocking(Err(request_timeout_error()));
             }
         }

@@ -3644,6 +3644,7 @@ mod bounded_pull_tests {
                             &cx,
                             PullRequestOptions::new(4).timeout(Duration::ZERO).max_bytes(BYTES),
                             reservation(&tracker, 4, BYTES),
+                            None,
                         )
                         .await;
                     assert!(
@@ -3684,6 +3685,7 @@ mod bounded_pull_tests {
                             &cx,
                             PullRequestOptions::new(4).timeout(Duration::ZERO).max_bytes(BYTES),
                             reservation(&tracker, 4, BYTES),
+                            None,
                         )
                         .await
                         .expect("a refused frame still consumes the server byte allowance");
@@ -3718,6 +3720,7 @@ mod bounded_pull_tests {
                         &owner,
                         PullRequestOptions::new(4).timeout(Duration::ZERO).max_bytes(1024),
                         reservation(&tracker, 4, 1024),
+                        None,
                     ));
                     std::future::poll_fn(|task| {
                         assert!(request.as_mut().poll(task).is_pending());
@@ -3856,6 +3859,7 @@ mod bounded_pull_tests {
                             .timeout(Duration::from_secs(1))
                             .max_bytes(1024),
                         reservation(&tracker, 4, 1024),
+                        None,
                     ));
                     std::future::poll_fn(|task| {
                         assert!(poll_under(request.as_mut(), &driver, task).is_pending());
@@ -3910,6 +3914,251 @@ mod bounded_pull_tests {
             );
         }
 
+
+        #[test]
+        fn native_total_pull_timeout_preserves_partial_delivery_on_the_owner_clock() {
+            for (supervised, pull_timeout) in [
+                (false, Duration::ZERO),
+                (true, Duration::ZERO),
+                (false, Duration::from_secs(10)),
+                (true, Duration::from_secs(10)),
+            ] {
+                run_push_wire_test(
+                    supervised,
+                    move |stream| {
+                        let request = push_read_request(stream);
+                        let payload: serde_json::Value =
+                            serde_json::from_slice(&request.payload).expect("pull request JSON");
+                        assert_eq!(payload["expires"], pull_timeout.as_nanos() as u64);
+                        assert!(payload.get("total_timeout").is_none());
+                        push_send_data(stream, &request.sid, PUSH_ACK_V1, b"partial");
+                        push_expect_unsubscribe(stream, &request.sid);
+                        push_expect_publish(stream, PUSH_ACK_V1, b"+ACK");
+                    },
+                    move |cx, addr| async move {
+                        let mut context = push_test_context(&cx, addr).await;
+                        let consumer = pull_test_consumer(8);
+                        let (owner, clock, timer) = virtual_owner(Budget::INFINITE);
+                        clock.advance_to(Time::from_secs(10));
+                        let (driver, foreign_clock, foreign_timer) =
+                            virtual_owner(Budget::INFINITE);
+                        foreign_clock.advance_to(Time::from_secs(1000));
+                        let mut request = Box::pin(consumer.pull_with_options(
+                            context.client(),
+                            &owner,
+                            PullRequestOptions::new(4)
+                                .timeout(pull_timeout)
+                                .total_timeout(Duration::from_millis(100))
+                                .max_bytes(1024),
+                        ));
+                        std::future::poll_fn(|task| {
+                            assert!(poll_under(request.as_mut(), &driver, task).is_pending());
+                            if consumer.pending_acks() == 1 && !timer.is_empty() {
+                                Poll::Ready(())
+                            } else {
+                                Poll::Pending
+                            }
+                        })
+                        .await;
+                        let deadline = Time::from_millis(10_100);
+                        assert_eq!(timer.next_deadline(), Some(deadline));
+                        assert!(foreign_timer.is_empty());
+                        foreign_clock.advance_to(Time::from_secs(2000));
+                        assert_eq!(foreign_timer.process_timers(), 0);
+                        std::future::poll_fn(|task| {
+                            assert!(poll_under(request.as_mut(), &driver, task).is_pending());
+                            Poll::Ready(())
+                        })
+                        .await;
+                        clock.advance_to(deadline);
+                        assert!(timer.process_timers() > 0);
+                        let messages =
+                            std::future::poll_fn(|task| poll_under(request.as_mut(), &driver, task))
+                                .await
+                                .expect("total expiry preserves accepted messages");
+                        drop(request);
+                        assert_eq!(messages.len(), 1);
+                        assert_eq!(messages[0].payload, b"partial");
+                        assert_eq!(consumer.pending_acks(), 1);
+                        assert!(!owner.is_cancel_requested());
+                        assert!(timer.is_empty());
+                        assert!(foreign_timer.is_empty());
+                        messages[0]
+                            .ack(context.client(), &cx)
+                            .await
+                            .expect("ack after bounded cleanup");
+                        assert_eq!(consumer.pending_acks(), 0);
+                        context.client().close(&cx).await.expect("close bounded pull");
+                    },
+                );
+            }
+        }
+
+        #[test]
+        fn interrupted_direct_total_pull_closes_its_remote_inbox_and_releases_credits() {
+            for cancel in [false, true] {
+                let (closed_tx, mut closed_rx) = crate::channel::oneshot::channel();
+                run_push_wire_test(
+                    false,
+                    move |stream| {
+                        let request = push_read_request(stream);
+                        push_send_data(stream, &request.sid, PUSH_ACK_V1, b"partial");
+                        let mut byte = [0];
+                        assert_eq!(
+                            std::io::Read::read(stream, &mut byte).expect("direct pull EOF"),
+                            0
+                        );
+                        closed_tx.send_blocking(()).expect("witness direct close");
+                    },
+                    move |cx, addr| async move {
+                        let mut context = push_test_context(&cx, addr).await;
+                        let consumer = pull_test_consumer(8);
+                        let tracker = Mutex::new(GlobalPullRateTracker::new());
+                        let (owner, _, timer) = virtual_owner(Budget::INFINITE);
+                        let mut request = Box::pin(consumer.pull_reserved(
+                            context.client(),
+                            &owner,
+                            PullRequestOptions::new(4)
+                                .timeout(Duration::ZERO)
+                                .total_timeout(Duration::from_secs(10))
+                                .max_bytes(1024),
+                            reservation(&tracker, 4, 1024),
+                            Some(Time::from_secs(10)),
+                        ));
+                        std::future::poll_fn(|task| {
+                            assert!(request.as_mut().poll(task).is_pending());
+                            if consumer.pending_acks() == 1 && !timer.is_empty() {
+                                Poll::Ready(())
+                            } else {
+                                Poll::Pending
+                            }
+                        })
+                        .await;
+                        if cancel {
+                            owner.cancel_with(crate::types::CancelKind::User, None);
+                            assert!(matches!(
+                                request.as_mut().await,
+                                Err(JsError::Nats(NatsError::Cancelled))
+                            ));
+                        }
+                        drop(request);
+                        assert_eq!(consumer.pending_acks(), 0);
+                        assert_eq!(tracker.lock().unwrap().estimated_memory_usage, 0);
+                        assert!(timer.is_empty());
+                        assert_eq!(owner.is_cancel_requested(), cancel);
+                        assert!(owner.inner.read().cancel_waker_registrations.is_empty());
+                        // Observe EOF while the original client is still
+                        // alive, before any subsequent I/O or client drop.
+                        closed_rx.recv(&cx).await.expect("remote inbox retired");
+                        assert!(matches!(
+                            context.client().publish(&cx, "must.not.write", b"x").await,
+                            Err(NatsError::NotConnected)
+                        ));
+                    },
+                );
+            }
+        }
+
+        #[test]
+        fn zero_total_timeout_spends_no_admission_and_sends_no_request() {
+            for supervised in [false, true] {
+                run_push_wire_test(
+                    supervised,
+                    |stream| {
+                        let request = push_read_request(stream);
+                        push_send_data(stream, &request.sid, PUSH_ACK_V1, b"valid");
+                        push_expect_unsubscribe(stream, &request.sid);
+                        push_expect_publish(stream, PUSH_ACK_V1, b"+ACK");
+                    },
+                    |cx, addr| async move {
+                        let mut context = push_test_context(&cx, addr).await;
+                        let consumer = pull_test_consumer(8);
+                        let invalid = PullRequestOptions::new(1).total_timeout(Duration::ZERO);
+                        for paced in [false, true] {
+                            let result =
+                                pull(&consumer, context.client(), &cx, invalid, paced).await;
+                            assert!(matches!(result, Err(JsError::InvalidConfig(_))));
+                            assert!(
+                                consumer
+                                    .pull_rate_limiter
+                                    .state
+                                    .lock()
+                                    .unwrap()
+                                    .last_pull_ns
+                                    .is_none()
+                            );
+                            assert_eq!(consumer.pending_acks(), 0);
+                        }
+                        let messages = consumer
+                            .pull_with_options(
+                                context.client(),
+                                &cx,
+                                PullRequestOptions::new(1)
+                                    .total_timeout(Duration::from_secs(2)),
+                            )
+                            .await
+                            .expect("invalid bounds leave the next admission available");
+                        messages[0].ack(context.client(), &cx).await.expect("ack valid pull");
+                        assert_eq!(consumer.pending_acks(), 0);
+                        context.client().close(&cx).await.expect("close zero-bound test");
+                    },
+                );
+            }
+        }
+
+        #[test]
+        fn paced_total_timeout_bounds_admission_without_cancelling_the_owner() {
+            for supervised in [false, true] {
+                run_push_wire_test(
+                    supervised,
+                    |_stream| {},
+                    |cx, addr| async move {
+                        let mut context = push_test_context(&cx, addr).await;
+                        let consumer = pull_test_consumer(8);
+                        {
+                            let mut state = consumer.pull_rate_limiter.state.lock().unwrap();
+                            state.last_pull_ns = Some(u64::MAX);
+                            state.current_backoff_ms = MAX_PULL_BACKOFF_MS;
+                        }
+                        let (owner, clock, timer) = virtual_owner(Budget::INFINITE);
+                        let (driver, foreign_clock, foreign_timer) =
+                            virtual_owner(Budget::INFINITE);
+                        foreign_clock.advance_to(Time::from_secs(1000));
+                        let mut request = Box::pin(consumer.pull_paced_with_options(
+                            context.client(),
+                            &owner,
+                            PullRequestOptions::new(1)
+                                .total_timeout(Duration::from_millis(100)),
+                        ));
+                        std::future::poll_fn(|task| {
+                            assert!(poll_under(request.as_mut(), &driver, task).is_pending());
+                            Poll::Ready(())
+                        })
+                        .await;
+                        assert_eq!(timer.next_deadline(), Some(Time::from_millis(100)));
+                        assert!(foreign_timer.is_empty());
+                        clock.advance_to(Time::from_millis(100) + Duration::from_nanos(1));
+                        assert_eq!(timer.process_timers(), 1);
+                        let result =
+                            std::future::poll_fn(|task| poll_under(request.as_mut(), &driver, task))
+                                .await;
+                        assert!(matches!(result, Err(ref error) if error.is_timeout()));
+                        drop(request);
+                        assert!(!owner.is_cancel_requested());
+                        assert!(timer.is_empty());
+                        assert!(foreign_timer.is_empty());
+                        assert_eq!(consumer.pending_acks(), 0);
+                        let state = consumer.pull_rate_limiter.state.lock().unwrap();
+                        assert_eq!(state.last_pull_ns, Some(u64::MAX));
+                        assert_eq!(state.current_backoff_ms, MAX_PULL_BACKOFF_MS);
+                        assert_eq!(state.rapid_request_count, 0);
+                        drop(state);
+                        context.client().close(&cx).await.expect("close paced bound test");
+                    },
+                );
+            }
+        }
+
         #[derive(Clone, Copy)]
         enum Interruption {
             Drop,
@@ -3951,6 +4200,7 @@ mod bounded_pull_tests {
                                 .timeout(pull_timeout)
                                 .max_bytes(1024),
                             reservation(&tracker, 4, 1024),
+                            None,
                         ));
                         std::future::poll_fn(|task| {
                             assert!(poll_under(request.as_mut(), &driver, task).is_pending());
@@ -4078,8 +4328,13 @@ mod bounded_pull_tests {
         }
 
         #[test]
-        fn buffered_pull_events_preserve_delivery_precedence_after_cancellation_check() {
-            for (cancel, late) in [(false, false), (false, true), (true, false)] {
+        fn buffered_pull_events_distinguish_collection_and_total_deadlines() {
+            for (cancel, late, total) in [
+                (false, false, false),
+                (false, true, false),
+                (true, false, false),
+                (false, true, true),
+            ] {
                 let (pumped_tx, mut pumped_rx) = crate::channel::oneshot::channel();
                 run_push_wire_test(
                     true,
@@ -4116,10 +4371,20 @@ mod bounded_pull_tests {
                         if cancel {
                             owner.cancel_with(crate::types::CancelKind::User, None);
                         }
-                        let event =
-                            next_pull_event(context.client(), &owner, &mut sub, Some(deadline)).await;
-                        if cancel {
-                            assert!(matches!(event, Err(NatsError::Cancelled)));
+                        let event = next_pull_event(
+                            context.client(),
+                            &owner,
+                            &mut sub,
+                            Some(deadline),
+                            total.then_some(deadline),
+                        )
+                        .await;
+                        if cancel || total {
+                            if cancel {
+                                assert!(matches!(event, Err(NatsError::Cancelled)));
+                            } else {
+                                assert!(matches!(event, Ok(PullReceive::TimedOut)));
+                            }
                             assert!(matches!(
                                 sub.try_next_event(),
                                 Some(SubscriptionEvent::Message(_))

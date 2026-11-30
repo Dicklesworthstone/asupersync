@@ -166,6 +166,37 @@ fn read(rel: &str) -> String {
     std::fs::read_to_string(&path).expect("read source file")
 }
 
+// Locate the task poll's own error arm. Earlier catch_unwind sites belong
+// to metrics and other callbacks, and are not this cancellation boundary.
+fn panic_err_arm(source: &str) -> &str {
+    let execute = source
+        .find("pub(crate) fn execute(&mut self, task_id: TaskId) {")
+        .expect("worker execute");
+    let execute = &source[execute..];
+    let poll_match = execute.find("match poll_result {").expect("task poll result");
+    let poll_match = &execute[poll_match..];
+    let start = poll_match.find("Err(payload) => {").expect("poll Err arm");
+    let tail = &poll_match[start..];
+    let end_marker = "\n            }\n        }\n        drop(guard);";
+    let end = tail.find(end_marker).expect("Err arm semantic boundary") + end_marker.len();
+    &tail[..end]
+}
+
+fn panic_completion_arm(source: &str) -> &str {
+    let apply = source
+        .find("fn apply_polled_completion(")
+        .expect("shared terminal transition");
+    let apply = &source[apply..];
+    let start = apply
+        .find("PolledCompletion::Panicked(outcome) => {")
+        .expect("panicked terminal arm");
+    let tail = &apply[start..];
+    let end = tail
+        .find("\n            PolledCompletion::AbandonedLocal")
+        .expect("next terminal arm");
+    &tail[..end]
+}
+
 #[test]
 fn outcome_has_distinct_panicked_and_cancelled_variants() {
     // Pin (link 2): Outcome is a four-valued ADT. Panicked
@@ -194,22 +225,16 @@ fn worker_panic_path_marks_outcome_panicked_not_cancelled() {
     // Err arm builds `panic_outcome` once and routes it into the single
     // ordered completion seam as `PolledCompletion::Panicked`; the terminal
     // transition itself is applied by the shared `apply_polled_completion`
-    // arm (`record.complete(outcome)` guarded by `is_terminal`). The window
-    // from the Err arm covers both the routing and the shared apply arm.
-    let err_marker = "Err(payload) => {";
-    let pos = source.find(err_marker).expect("Err arm marker");
-    let window_end = (pos + 9000).min(source.len());
-    let safe_end = source
-        .char_indices()
-        .map(|(i, _)| i)
-        .rfind(|&i| i <= window_end)
-        .unwrap_or(window_end);
-    let body = &source[pos..safe_end];
+    // arm, guarded by `is_terminal` and given the prepared completion time.
+    // Inspect those two semantic boundaries independently.
+    let body = panic_err_arm(&source);
+    let completion = panic_completion_arm(&source);
 
     assert!(
         body.contains("let panic_outcome = crate::types::Outcome::Panicked(panic_payload);")
             && body.contains("PolledCompletion::Panicked(panic_outcome),")
-            && body.contains("record.complete(outcome);"),
+            && completion.contains("if !record.state.is_terminal() {")
+            && completion.contains("record.complete_at(outcome, Some(now));"),
         "REGRESSION: catch_unwind Err arm no longer marks \
          the task Outcome::Panicked (routing through the \
          ordered completion seam). Either it marks \
@@ -220,7 +245,10 @@ fn worker_panic_path_marks_outcome_panicked_not_cancelled() {
     // Forbid conflation: the Err arm must NOT use
     // Outcome::Cancelled for panic-payload paths.
     assert!(
-        !body.contains("record.complete(crate::types::Outcome::Cancelled("),
+        !body.contains("record.complete(crate::types::Outcome::Cancelled(")
+            && !body.contains("record.complete_at(crate::types::Outcome::Cancelled(")
+            && !completion.contains("record.complete(crate::types::Outcome::Cancelled(")
+            && !completion.contains("record.complete_at(crate::types::Outcome::Cancelled("),
         "REGRESSION: catch_unwind Err arm now marks \
          Outcome::Cancelled for panic-payload paths. The \
          spec requires distinct variants — supervisors and \
@@ -265,15 +293,7 @@ fn worker_panic_path_wakes_dependents_so_parent_observes_panicked() {
     // dependent wakes live in the seam's two arms (external-record and
     // unified fallback), so the audit scans the arm routing first and then
     // the seam function itself.
-    let err_marker = "Err(payload) => {";
-    let pos = source.find(err_marker).expect("Err arm marker");
-    let arm_end = (pos + 2000).min(source.len());
-    let safe_arm_end = source
-        .char_indices()
-        .map(|(i, _)| i)
-        .rfind(|&i| i <= arm_end)
-        .unwrap_or(arm_end);
-    let arm = &source[pos..safe_arm_end];
+    let arm = panic_err_arm(&source);
     assert!(
         arm.contains("self.complete_polled_task_ordered(")
             && arm.contains("PolledCompletion::Panicked(panic_outcome),")
@@ -300,10 +320,14 @@ fn worker_panic_path_wakes_dependents_so_parent_observes_panicked() {
          resolves — silent task hang.",
     );
 
+    // Ignore formatting while retaining the arguments for each layout.
+    let calls = seam.split_whitespace().collect::<String>();
     assert!(
-        seam.matches("self.wake_dependents_locked(&state, waiters);")
-            .count()
-            >= 2,
+        calls.contains(
+            "self.wake_dependents_locked(&state,waiters,detached.obligation_observers.completion_time()"
+        ) && calls.contains(
+            "self.wake_dependents_locked(&state,waiters,obligation_observers.completion_time()"
+        ),
         "REGRESSION: the ordered completion seam no longer wakes \
          dependents in both completion arms. Parent JoinHandle never \
          re-enters the dispatch loop — silent task hang.",
@@ -381,15 +405,7 @@ fn worker_panic_path_does_not_propagate_panic_via_resume_unwind() {
     // worker.
     let source = read("src/runtime/scheduler/three_lane.rs");
 
-    let err_marker = "Err(payload) => {";
-    let pos = source.find(err_marker).expect("Err arm marker");
-    let window_end = (pos + 4000).min(source.len());
-    let safe_end = source
-        .char_indices()
-        .map(|(i, _)| i)
-        .rfind(|&i| i <= window_end)
-        .unwrap_or(window_end);
-    let body = &source[pos..safe_end];
+    let body = panic_err_arm(&source);
 
     let suspect_propagation = [
         "std::panic::resume_unwind(payload)",
@@ -417,15 +433,7 @@ fn worker_panic_disables_credit_adaptive_epoch_to_protect_policy_learning() {
     // drop.
     let source = read("src/runtime/scheduler/three_lane.rs");
 
-    let err_marker = "Err(payload) => {";
-    let pos = source.find(err_marker).expect("Err arm marker");
-    let window_end = (pos + 4000).min(source.len());
-    let safe_end = source
-        .char_indices()
-        .map(|(i, _)| i)
-        .rfind(|&i| i <= window_end)
-        .unwrap_or(window_end);
-    let body = &source[pos..safe_end];
+    let body = panic_err_arm(&source);
 
     assert!(
         body.contains("credit_adaptive_epoch = false;"),
@@ -496,15 +504,7 @@ fn panic_payload_carries_message_for_parent_join_observation() {
     // E1.2: the message is extracted once into `panic_message` (the opaque
     // payload is then leaked fail-closed) and the PanicPayload is built
     // from that string.
-    let err_marker = "Err(payload) => {";
-    let pos = source.find(err_marker).expect("Err arm marker");
-    let window_end = (pos + 9000).min(source.len());
-    let safe_end = source
-        .char_indices()
-        .map(|(i, _)| i)
-        .rfind(|&i| i <= window_end)
-        .unwrap_or(window_end);
-    let body = &source[pos..safe_end];
+    let body = panic_err_arm(&source);
 
     assert!(
         body.contains("let panic_message = crate::cx::scope::payload_to_string(&payload);")
@@ -546,15 +546,7 @@ fn worker_panic_path_releases_state_lock_with_drop_state() {
 
     // guard.completed = true is the final action that
     // suppresses the safety-net guard's Drop.
-    let err_marker = "Err(payload) => {";
-    let pos = source.find(err_marker).expect("Err arm marker");
-    let window_end = (pos + 2000).min(source.len());
-    let safe_end = source
-        .char_indices()
-        .map(|(i, _)| i)
-        .rfind(|&i| i <= window_end)
-        .unwrap_or(window_end);
-    let body = &source[pos..safe_end];
+    let body = panic_err_arm(&source);
     assert!(
         body.contains("guard.completed = true;"),
         "REGRESSION: panic Err arm no longer sets \

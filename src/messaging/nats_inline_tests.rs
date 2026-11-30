@@ -5694,3 +5694,471 @@ fn nats_connect_confirmation_counts_confirmation_ping_in_pings_sent() {
 
     server.join().expect("server join");
 }
+
+
+mod bounded_request_subscription_tests {
+    use super::*;
+    use crate::time::{TimerDriverHandle, VirtualClock};
+    use crate::types::{Budget, RegionId, TaskId};
+
+    fn owner_clock() -> (Cx, Arc<VirtualClock>, TimerDriverHandle) {
+        let clock = Arc::new(VirtualClock::starting_at(Time::from_secs(100)));
+        let timer = TimerDriverHandle::with_virtual_clock(Arc::clone(&clock));
+        let owner = Cx::new_with_drivers(
+            RegionId::new_for_test(0, 1),
+            TaskId::new_for_test(71, 0),
+            Budget::INFINITE,
+            None,
+            None,
+            None,
+            Some(timer.clone()),
+            None,
+        );
+        (owner, clock, timer)
+    }
+
+    #[test]
+    fn request_subscription_deadline_covers_admission_and_queued_dispatch() {
+        for admission_blocked in [false, true] {
+            let (owner, clock, timer) = owner_clock();
+            let (driver, foreign_clock, foreign_timer) = owner_clock();
+            foreign_clock.advance_to(Time::from_secs(10_000));
+            let _current = Cx::set_current(Some(driver.clone()));
+            let (commands, mut queued) = mpsc::channel(1);
+            if admission_blocked {
+                let (reply, _response) = oneshot::channel();
+                assert!(
+                    commands
+                        .try_send(NatsSupervisorCommand::Ping {
+                            cx: owner.clone(),
+                            reply,
+                        })
+                        .is_ok()
+                );
+            }
+            let state = Arc::new(SharedState::new());
+            let mut client = NatsClient {
+                config: NatsConfig::default(),
+                state: Arc::clone(&state),
+                mode: NatsClientMode::Supervised(NatsSupervisor {
+                    commands,
+                    task: None,
+                }),
+            };
+            let deadline = Time::from_secs(100) + Duration::from_millis(100);
+            let mut request = Box::pin(client.request_subscription_until(
+                &owner,
+                "pull.service",
+                b"{}",
+                4,
+                deadline,
+            ));
+            let mut task = std::task::Context::from_waker(Waker::noop());
+            assert!(request.as_mut().poll(&mut task).is_pending());
+            let command = if admission_blocked {
+                None
+            } else {
+                Some(queued.try_recv().expect("admitted bounded setup"))
+            };
+            assert_eq!(timer.next_deadline(), Some(deadline));
+            assert!(foreign_timer.is_empty());
+            foreign_clock.advance_to(Time::from_secs(20_000));
+            assert_eq!(foreign_timer.process_timers(), 0);
+            assert!(request.as_mut().poll(&mut task).is_pending());
+            clock.advance_to(deadline + Duration::from_nanos(1));
+            assert_eq!(timer.process_timers(), 1);
+            let Poll::Ready(Err(error)) = request.as_mut().poll(&mut task) else {
+                panic!("setup queue wait must spend its original deadline");
+            };
+            assert!(error.is_timeout());
+            drop(request);
+            if let Some(NatsSupervisorCommand::RequestSubscription {
+                deadline: queued_deadline,
+                reply,
+                ..
+            }) = command
+            {
+                assert_eq!(queued_deadline.at, deadline);
+                assert!(!queued_deadline.try_start());
+                assert!(reply.is_closed());
+            } else {
+                assert!(admission_blocked);
+                assert!(matches!(
+                    queued.try_recv(),
+                    Ok(NatsSupervisorCommand::Ping { .. })
+                ));
+            }
+            assert!(matches!(queued.try_recv(), Err(mpsc::RecvError::Empty)));
+            assert!(state.subscriptions.lock().is_empty());
+            assert!(!owner.is_cancel_requested());
+            assert!(timer.is_empty());
+            assert!(foreign_timer.is_empty());
+            assert!(owner.inner.read().cancel_waker_registrations.is_empty());
+            assert!(driver.inner.read().cancel_waker_registrations.is_empty());
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum RetirementStop {
+        Unpolled,
+        AdmissionTimeout,
+        QueuedTimeout,
+        QueuedDrop,
+    }
+
+    #[test]
+    fn retirement_lease_survives_unpolled_unadmitted_and_expired_queued_calls() {
+        for stop in [
+            RetirementStop::Unpolled,
+            RetirementStop::AdmissionTimeout,
+            RetirementStop::QueuedTimeout,
+            RetirementStop::QueuedDrop,
+        ] {
+            let (owner, clock, timer) = owner_clock();
+            let (mut connection, subscription) = subscription_event_fixture(1);
+            let state = Arc::clone(&connection.state);
+            state.supervised.store(true, Ordering::Release);
+            state.connected.store(true, Ordering::Release);
+            let (commands, mut queued) = mpsc::channel(1);
+            if matches!(stop, RetirementStop::AdmissionTimeout) {
+                let (reply, _response) = oneshot::channel();
+                assert!(
+                    commands
+                        .try_send(NatsSupervisorCommand::Ping {
+                            cx: owner.clone(),
+                            reply,
+                        })
+                        .is_ok()
+                );
+            }
+            let mut client = NatsClient {
+                config: NatsConfig::default(),
+                state: Arc::clone(&state),
+                mode: NatsClientMode::Supervised(NatsSupervisor {
+                    commands,
+                    task: None,
+                }),
+            };
+            let deadline = Time::from_secs(100) + Duration::from_millis(100);
+            let mut retirement =
+                client.retire_request_subscription_until(&owner, subscription, deadline);
+            assert!(
+                state.subscriptions.lock().is_empty(),
+                "local retirement precedes even the first queue-admission poll"
+            );
+            assert!(state.dropped_sids.lock().is_empty());
+            let mut task = std::task::Context::from_waker(Waker::noop());
+            if !matches!(stop, RetirementStop::Unpolled) {
+                assert!(retirement.as_mut().poll(&mut task).is_pending());
+                if !matches!(stop, RetirementStop::QueuedDrop) {
+                    clock.advance_to(deadline + Duration::from_nanos(1));
+                    assert_eq!(timer.process_timers(), 1);
+                    assert!(retirement.as_mut().poll(&mut task).is_ready());
+                }
+            }
+            drop(retirement);
+            match stop {
+                RetirementStop::QueuedTimeout | RetirementStop::QueuedDrop => {
+                    assert!(
+                        state.dropped_sids.lock().is_empty(),
+                        "the queued command still owns remote retirement"
+                    );
+                    let command = queued.try_recv().expect("queued retirement owner");
+                    let mut waiters = Vec::new();
+                    let mut dispatch = Box::pin(handle_supervisor_command(
+                        &mut connection,
+                        command,
+                        &mut waiters,
+                        None,
+                    ));
+                    assert!(matches!(
+                        dispatch.as_mut().poll(&mut task),
+                        Poll::Ready(true)
+                    ));
+                    drop(dispatch);
+                    assert!(
+                        connection.connected,
+                        "an expired queued retirement must not begin wire I/O"
+                    );
+                }
+                RetirementStop::AdmissionTimeout => {
+                    assert!(matches!(
+                        queued.try_recv(),
+                        Ok(NatsSupervisorCommand::Ping { .. })
+                    ));
+                }
+                RetirementStop::Unpolled => {}
+            }
+            assert_eq!(state.dropped_sids.lock().as_slice(), &[1]);
+            assert!(matches!(queued.try_recv(), Err(mpsc::RecvError::Empty)));
+            assert!(timer.is_empty());
+            assert!(owner.inner.read().cancel_waker_registrations.is_empty());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_setup_deadline_interrupts_a_blocked_pub_and_retires_the_inbox() {
+        const PAYLOAD_BYTES: usize = 1024 * 1024;
+        for supervised in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind setup pressure peer");
+            SockRef::from(&listener)
+                .set_recv_buffer_size(4096)
+                .expect("bound request peer receive window");
+            let addr = listener.local_addr().expect("setup pressure address");
+            let (header_tx, mut header_rx) = oneshot::channel();
+            let (release_tx, release_rx) = std_mpsc::channel();
+            let server = thread::spawn(move || {
+                let (stream, _) = listener.accept().expect("accept setup pressure client");
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .expect("bound setup peer reads");
+                let mut reader = BufReader::new(stream);
+                assert!(read_protocol_line(&mut reader).starts_with("SUB _INBOX."));
+                let publish = read_protocol_line(&mut reader);
+                assert!(publish.starts_with("PUB pull.pressure _INBOX."));
+                assert_eq!(parse_pub_payload_len(&publish), PAYLOAD_BYTES);
+                header_tx.send_blocking(()).expect("witness committed PUB header");
+                release_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("keep the body backpressured through expiry");
+                let mut partial = Vec::new();
+                match reader.read_to_end(&mut partial) {
+                    Ok(_) => {}
+                    Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
+                    Err(error) => panic!("bounded setup transport did not retire: {error}"),
+                }
+                assert!(partial.len() < PAYLOAD_BYTES + 2);
+                assert!(partial.iter().all(|byte| *byte == b'x'));
+            });
+
+            run_test_with_cx(move |cx| async move {
+                let stream = TcpStream::connect(addr.to_string()).await.expect("connect native fixture");
+                SockRef::from(&stream)
+                    .set_send_buffer_size(4096)
+                    .expect("bound request sender buffer");
+                // Start from an established protocol position. All setup
+                // commands below use the real TCP stream and NATS encoder.
+                let (mut connection, unused) = subscription_event_fixture(1);
+                drop(unused);
+                connection.stream = stream.into();
+                connection.config.max_payload = PAYLOAD_BYTES;
+                let state = Arc::clone(&connection.state);
+                state.connected.store(true, Ordering::Release);
+                state.supervised.store(supervised, Ordering::Release);
+                let (owner, clock, timer) = owner_clock();
+                let deadline = Time::from_secs(100) + Duration::from_millis(100);
+                let payload = vec![b'x'; PAYLOAD_BYTES];
+                let mut witness = Box::pin(header_rx.recv(&cx));
+
+                if supervised {
+                    let (commands, mut queued) = mpsc::channel(1);
+                    let mut client = NatsClient {
+                        config: connection.config.clone(),
+                        state: Arc::clone(&state),
+                        mode: NatsClientMode::Supervised(NatsSupervisor {
+                            commands,
+                            task: None,
+                        }),
+                    };
+                    let mut request = Box::pin(client.request_subscription_until(
+                        &owner,
+                        "pull.pressure",
+                        &payload,
+                        4,
+                        deadline,
+                    ));
+                    std::future::poll_fn(|task| {
+                        assert!(request.as_mut().poll(task).is_pending());
+                        Poll::Ready(())
+                    })
+                    .await;
+                    let command = queued.try_recv().expect("supervisor owns bounded setup");
+                    let mut waiters = Vec::new();
+                    let mut dispatch = Box::pin(handle_supervisor_command(
+                        &mut connection,
+                        command,
+                        &mut waiters,
+                        None,
+                    ));
+                    std::future::poll_fn(|task| {
+                        assert!(dispatch.as_mut().poll(task).is_pending());
+                        assert!(request.as_mut().poll(task).is_pending());
+                        witness.as_mut().poll(task)
+                    })
+                    .await
+                    .expect("peer has header and withholds the body");
+                    assert_eq!(state.subscriptions.lock().len(), 1);
+                    clock.advance_to(deadline + Duration::from_nanos(1));
+                    assert!(timer.process_timers() > 0);
+                    std::future::poll_fn(|task| {
+                        assert!(
+                            request.as_mut().poll(task).is_pending(),
+                            "a RUNNING transaction retains its bounded wire cleanup"
+                        );
+                        assert!(matches!(dispatch.as_mut().poll(task), Poll::Ready(true)));
+                        let Poll::Ready(Err(error)) = request.as_mut().poll(task) else {
+                            panic!("wire owner must publish the setup timeout");
+                        };
+                        assert!(error.is_timeout());
+                        Poll::Ready(())
+                    })
+                    .await;
+                    drop(request);
+                    drop(dispatch);
+                } else {
+                    let mut request = Box::pin(connection.request_subscription_until(
+                        &owner,
+                        "pull.pressure",
+                        &payload,
+                        4,
+                        deadline,
+                    ));
+                    std::future::poll_fn(|task| {
+                        assert!(request.as_mut().poll(task).is_pending());
+                        witness.as_mut().poll(task)
+                    })
+                    .await
+                    .expect("direct PUB is backpressured");
+                    assert_eq!(state.subscriptions.lock().len(), 1);
+                    clock.advance_to(deadline + Duration::from_nanos(1));
+                    assert!(timer.process_timers() > 0);
+                    std::future::poll_fn(|task| {
+                        let Poll::Ready(Err(error)) = request.as_mut().poll(task) else {
+                            panic!("direct setup must end at its original deadline");
+                        };
+                        assert!(error.is_timeout());
+                        Poll::Ready(())
+                    })
+                    .await;
+                    drop(request);
+                }
+                assert!(state.subscriptions.lock().is_empty());
+                assert!(!connection.connected);
+                assert!(matches!(connection.stream, NatsStream::Closed));
+                assert!(timer.is_empty());
+                assert!(!owner.is_cancel_requested());
+                assert!(owner.inner.read().cancel_waker_registrations.is_empty());
+                release_tx.send(()).expect("inspect retired partial write");
+            });
+            server.join().expect("join setup pressure peer");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_direct_receive_yields_with_ready_unrelated_frames_before_deadline() {
+        const FRAMES: usize = 2048;
+        const FRAME: &[u8] = b"MSG other 2 1\r\nx\r\nPING\r\n";
+        for cancel in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind ready receive peer");
+            let addr = listener.local_addr().expect("ready receive address");
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("accept ready receive client");
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .expect("bound ready peer reads");
+                stream
+                    .set_write_timeout(Some(Duration::from_secs(5)))
+                    .expect("bound ready peer writes");
+                stream.write_all(&FRAME.repeat(FRAMES)).expect("preload finite ready burst");
+                let mut pongs = Vec::new();
+                match stream.read_to_end(&mut pongs) {
+                    Ok(_) => {}
+                    // Teardown deliberately leaves unread inbound frames.
+                    Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
+                    Err(error) => panic!("ready receive peer close: {error}"),
+                }
+                assert!(
+                    pongs.iter().enumerate().all(|(index, byte)| *byte == b"PONG\r\n"[index % 6])
+                );
+            });
+            run_test_with_cx(move |cx| async move {
+                let stream = TcpStream::connect(addr.to_string()).await.expect("connect ready fixture");
+                let (mut connection, mut target) = subscription_event_fixture(1);
+                connection.stream = stream.into();
+                let state = Arc::clone(&connection.state);
+                let loss = Arc::new(SubscriptionLoss::default());
+                let (sender, rx) = mpsc::channel(1);
+                state.subscriptions.lock().insert(
+                    2,
+                    SubscriptionState {
+                        subject: "other".to_string(),
+                        queue_group: None,
+                        sender,
+                        loss: Arc::clone(&loss),
+                    },
+                );
+                let other = Subscription {
+                    sid: 2,
+                    subject: "other".to_string(),
+                    rx,
+                    state: Arc::clone(&state),
+                    loss,
+                    reported_dropped_messages: 0,
+                };
+                let NatsStream::Plain(socket) = &connection.stream else {
+                    panic!("native TCP fixture");
+                };
+                let mut ready = vec![0; FRAME.len() * FRAMES];
+                let bound = std::time::Instant::now() + Duration::from_secs(5);
+                loop {
+                    match socket.try_as_std().expect("native socket").peek(&mut ready) {
+                        Ok(size) if size == ready.len() => break,
+                        Ok(_) => {}
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                        Err(error) => panic!("peek complete burst: {error}"),
+                    }
+                    assert!(std::time::Instant::now() < bound, "finite burst did not become readable");
+                    crate::runtime::yield_now().await;
+                }
+                let (owner, clock, timer) = owner_clock();
+                let deadline = Time::from_secs(100) + Duration::from_millis(100);
+                let mut client = NatsClient {
+                    config: connection.config.clone(),
+                    state,
+                    mode: NatsClientMode::Direct(connection),
+                };
+                let mut receive = nats_timeout_at(
+                    &owner,
+                    deadline,
+                    request_timeout_error,
+                    client.next_subscription_event(&owner, &mut target),
+                );
+                let mut task = std::task::Context::from_waker(Waker::noop());
+                assert!(receive.as_mut().poll(&mut task).is_pending());
+                let consumed = other.dropped_messages() + 1;
+                assert!(
+                    consumed > 1 && consumed < FRAMES as u64,
+                    "must yield with known-ready input still unread, consumed {consumed}"
+                );
+                if cancel {
+                    owner.cancel_with(crate::types::CancelKind::User, None);
+                } else {
+                    clock.advance_to(deadline + Duration::from_nanos(1));
+                    assert!(timer.process_timers() > 0);
+                }
+                let Poll::Ready(Err(error)) = receive.as_mut().poll(&mut task) else {
+                    panic!("caller must regain its deadline/cancellation boundary");
+                };
+                if cancel {
+                    assert!(matches!(error, NatsError::Cancelled));
+                } else {
+                    assert!(error.is_timeout());
+                }
+                drop(receive);
+                assert_eq!(other.dropped_messages() + 1, consumed);
+                let NatsClientMode::Direct(connection) = &client.mode else {
+                    unreachable!();
+                };
+                assert!(
+                    connection.connected,
+                    "Pending came from cooperative yield, not an interrupted PONG write"
+                );
+                assert!(timer.is_empty());
+                client.close(&cx).await.expect("close ready receive client");
+            });
+            server.join().expect("join ready receive peer");
+        }
+    }
+}
