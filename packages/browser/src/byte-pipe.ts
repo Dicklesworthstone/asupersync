@@ -228,6 +228,7 @@ export function createBrowserBytePipeManager(dependencies: {
     acquisitionFailure: Failure | null = null;
     readerTerminal = false;
     writerTerminal = false;
+    writerCloseRequested = false;
     readerReleased = false;
     writerReleased = false;
     sourceCleanup: Promise<Outcome<void>> | null = null;
@@ -342,7 +343,16 @@ export function createBrowserBytePipeManager(dependencies: {
         this.writerAcquisitionAttempted = true;
         this.writer = Reflect.apply(native.getWriter, this.destination, []);
         void Promise.resolve(Reflect.apply(native.writerClosed, this.writer, [])).then(
-          () => { this.writerTerminal = true; },
+          () => {
+            this.writerTerminal = true;
+            // A caller can supply an unlocked sink whose close has already
+            // completed or is still pending. It cannot accept our bytes. Stop
+            // before reading, or cancel a read already parked on the source;
+            // otherwise this transfer and its owning scope can wait forever.
+            if (!this.writerCloseRequested && !this.writerReleased) {
+              this.stop(fail("Destination stream closed before transfer EOF"));
+            }
+          },
           () => {
             this.writerTerminal = true;
             if (!this.writerReleased) this.stop(fail("Destination stream failed"));
@@ -401,6 +411,9 @@ export function createBrowserBytePipeManager(dependencies: {
         const result = await Reflect.apply(native.read, this.reader!, []);
         if (this.operation !== null) return;
         if (result.done) {
+          // Only the close issued after our observed source EOF is success.
+          // Publish intent before close() can settle the writer.closed observer.
+          this.writerCloseRequested = true;
           await Reflect.apply(native.close, this.writer!, []);
           this.operation ??= ok(undefined);
           return;

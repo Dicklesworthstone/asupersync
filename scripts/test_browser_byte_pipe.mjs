@@ -274,6 +274,60 @@ test("copies exact subviews in FIFO order, handles empty chunks, closes destinat
   assert.equal(f.tasks.size, 0);
 });
 
+test("an already-closed destination retires without pulling a parked source", async t => {
+  const f = fixture(t), cleanup = f.gate();
+  const streams = f.pair({ cancel: () => cleanup.promise });
+  await streams.output.close();
+  const handle = value(f.start(streams));
+  await turn();
+  assert.equal(streams.events.reads, 0, "a terminal destination cannot accept another source chunk");
+  assert.equal(streams.events.cancels.length, 1, "closed destination must initiate source cleanup without a read");
+  assert.equal(streams.events.aborts.length, 0, "the already-closed sink needs no abort");
+  assert.equal(f.calls.join.length, 0);
+  await pending(handle.completed);
+  cleanup.resolve();
+  const outcome = await bounded(handle.completed);
+  assert.equal(outcome.outcome, "err");
+  assert.equal(outcome.failure.code, "internal_failure");
+  assert.match(outcome.failure.message, /destination.*closed/i);
+  assert.deepEqual({ ...handle.progress() }, { bytesWritten: 0, chunksWritten: 0 });
+  assert.equal(streams.input.locked || streams.output.locked, false);
+  assert.equal(f.tasks.size, 0);
+  assert.equal(f.calls.join.length, 1);
+  assert.equal((await bounded(handle.retire())).outcome, "ok");
+});
+
+test("a destination closed during a parked read drains source cleanup before retirement", async t => {
+  const f = fixture(t), readStarted = f.gate(), closeStarted = f.gate();
+  const finishClose = f.gate(), cleanup = f.gate();
+  const streams = f.pair({
+    pull() { readStarted.resolve(); },
+    close() { closeStarted.resolve(); return finishClose.promise; },
+    cancel: () => cleanup.promise,
+  });
+  const closing = streams.output.close();
+  await bounded(closeStarted.promise);
+  const handle = value(f.start(streams));
+  await bounded(readStarted.promise);
+  assert.equal(streams.events.reads, 1, "the source read is already parked when the sink closes");
+  finishClose.resolve();
+  await bounded(closing);
+  await turn();
+  assert.equal(streams.events.cancels.length, 1);
+  assert.equal(streams.events.aborts.length, 0);
+  assert.equal(f.calls.join.length, 0);
+  await pending(handle.completed);
+  cleanup.resolve();
+  const outcome = await bounded(handle.completed);
+  assert.equal(outcome.outcome, "err");
+  assert.match(outcome.failure.message, /destination.*closed/i);
+  assert.deepEqual({ ...handle.progress() }, { bytesWritten: 0, chunksWritten: 0 });
+  assert.equal(streams.input.locked || streams.output.locked, false);
+  assert.equal(f.tasks.size, 0);
+  assert.equal(f.calls.join.length, 1);
+  assert.equal((await bounded(handle.retire())).outcome, "ok");
+});
+
 test("slow native writes apply backpressure before pulling another chunk and retain the admitted copy", async t => {
   const f = fixture(t), writeStarted = f.gate(), finishWrite = f.gate();
   const bytes = Uint8Array.of(7, 8);
