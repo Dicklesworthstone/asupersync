@@ -43,6 +43,7 @@ use subtle::ConstantTimeEq;
 
 const REQUEST_TIMEOUT_MESSAGE: &str = "request timeout";
 const CONNECT_TIMEOUT_MESSAGE: &str = "connection attempt timed out";
+const DRAIN_TIMEOUT_MESSAGE: &str = "connection drain timed out";
 
 /// Transfer timeout authority from the caller's queue wait to the wire
 /// operation exactly once. A queued timeout and dispatch cannot both win.
@@ -202,6 +203,13 @@ fn request_timeout_error() -> NatsError {
     NatsError::Io(io::Error::new(
         io::ErrorKind::TimedOut,
         REQUEST_TIMEOUT_MESSAGE,
+    ))
+}
+
+fn drain_timeout_error() -> NatsError {
+    NatsError::Io(io::Error::new(
+        io::ErrorKind::TimedOut,
+        DRAIN_TIMEOUT_MESSAGE,
     ))
 }
 
@@ -3384,8 +3392,15 @@ impl NatsConnection {
         // still be unprocessed when it arrives.
         let answered_at = self.state.pings_sent.fetch_add(1, Ordering::AcqRel) + 1;
 
-        // Wait for PONG
+        // Wait for PONG. Even an always-readable peer must periodically let
+        // the caller's deadline and cancellation futures regain control.
+        let mut turns = 0;
         loop {
+            if turns == NATS_SUPERVISOR_TURN_BUDGET {
+                crate::runtime::yield_now().await;
+                turns = 0;
+            }
+            turns += 1;
             nats_checkpoint(cx)?;
 
             if let Some(msg) = self.try_parse_message()? {
@@ -3508,6 +3523,33 @@ impl NatsConnection {
         }
 
         Ok(())
+    }
+
+    /// Retire subscriptions on the server while preserving their local
+    /// senders until every delivery preceding the flush barrier is parsed.
+    /// The owning client or supervisor closes the transport if this future
+    /// fails or is dropped, so a partially drained session is never reused.
+    async fn drain(&mut self, cx: &Cx) -> Result<(), NatsError> {
+        nats_checkpoint(cx)?;
+        if !self.connected {
+            return Err(NatsError::NotConnected);
+        }
+
+        let mut sids: Vec<_> = self.state.subscriptions.lock().keys().copied().collect();
+        sids.sort_unstable();
+        self.connected = false;
+        for (index, sid) in sids.into_iter().enumerate() {
+            if index > 0 && index % NATS_SUPERVISOR_TURN_BUDGET == 0 {
+                crate::runtime::yield_now().await;
+            }
+            let command = format!("UNSUB {sid}\r\n");
+            nats_io(cx, self.stream.write_all(command.as_bytes())).await?;
+        }
+        // PING flushes all preceding writes. Its matching PONG also fences
+        // messages the server had already routed before seeing our UNSUBs.
+        self.connected = true;
+        self.ping(cx).await?;
+        self.close(cx).await
     }
 
     /// Close the connection gracefully.
@@ -3987,13 +4029,18 @@ enum NatsSupervisorCommand {
         cx: Cx,
         reply: oneshot::Sender<Result<(), NatsError>>,
     },
+    Drain {
+        cx: Cx,
+        deadline: Time,
+        reply: oneshot::Sender<Result<(), NatsError>>,
+    },
 }
 
 impl NatsSupervisorCommand {
     /// Whether the caller stopped waiting before the supervisor reached this
     /// command, for example because a timeout dropped its future. Such a
     /// command is skipped, so a publish the caller saw fail is not sent later.
-    /// Unsubscribe and close still run: they release server state.
+    /// Unsubscribe, close, and drain still run: they release server state.
     fn caller_gave_up(&self) -> bool {
         match self {
             Self::Publish { reply, .. }
@@ -4005,7 +4052,7 @@ impl NatsSupervisorCommand {
                 reply.is_closed()
             }
             Self::Subscribe { reply, .. } => reply.is_closed(),
-            Self::Unsubscribe { .. } | Self::Close { .. } => false,
+            Self::Unsubscribe { .. } | Self::Close { .. } | Self::Drain { .. } => false,
         }
     }
 }
@@ -4585,7 +4632,81 @@ impl NatsClient {
         }
     }
 
+    /// Stop subscriptions, receive their in-flight deliveries, and close the
+    /// connection, waiting at most `timeout` for successful completion.
+    ///
+    /// This consumes the client. It sends `UNSUB` for every active
+    /// subscription, then waits for the matching `PING`/`PONG` flush barrier
+    /// before closing the transport and subscription senders. Publishes
+    /// completed before this call precede that barrier as well. Messages
+    /// received before the barrier remain available through the existing
+    /// [`Subscription`] handles; their receive methods return `None` after
+    /// those local queues are empty. Subscription capacity limits and
+    /// [`SubscriptionEvent::Lagged`] reports remain in effect during drain.
+    ///
+    /// The barrier confirms transport processing by the server. Application
+    /// message handlers, replies they might publish, and JetStream
+    /// acknowledgements are outside this operation; finish those before
+    /// transferring ownership of the client to `drain`.
+    ///
+    /// One deadline on `cx`'s clock covers supervisor admission, wire I/O,
+    /// the flush barrier, and supervisor retirement. Timeout returns
+    /// [`NatsError::Io`] with [`io::ErrorKind::TimedOut`]. A zero timeout
+    /// starts teardown without sending drain commands. Only `Ok(())`
+    /// acknowledges both the server barrier and supervisor retirement.
+    ///
+    /// Cancellation, an error, or dropping even an unpolled drain future
+    /// closes local subscription senders and requests supervisor abort.
+    /// The direct transport closes immediately; a supervised transport closes
+    /// as that task retires. These interrupted paths do not wait past the
+    /// deadline for retirement, and a partial drain never reconnects.
+    /// Buffered deliveries remain readable after an interrupted drain.
+    ///
+    /// ```no_run
+    /// # async fn shutdown(cx: &asupersync::Cx) -> Result<(), asupersync::messaging::nats::NatsError> {
+    /// use asupersync::messaging::nats::NatsClient;
+    /// use std::time::Duration;
+    ///
+    /// let mut client = NatsClient::connect(cx, "nats://localhost:4222").await?;
+    /// let mut subscription = client.subscribe(cx, "events").await?;
+    /// client.drain(cx, Duration::from_secs(5)).await?;
+    /// while let Some(message) = subscription.next(cx).await? {
+    ///     println!("{} bytes received", message.payload.len());
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn drain(mut self, cx: &Cx, timeout: Duration) -> Result<(), NatsError> {
+        nats_checkpoint(cx)?;
+        if timeout.is_zero() {
+            return Err(drain_timeout_error());
+        }
+        let deadline = timeout_now(cx) + timeout;
+        nats_timeout_at(cx, deadline, drain_timeout_error, async {
+            match &mut self.mode {
+                NatsClientMode::Direct(connection) => connection.drain(cx).await,
+                NatsClientMode::Supervised(supervisor) => {
+                    supervisor
+                        .request(cx, move |cx, reply| NatsSupervisorCommand::Drain {
+                            cx,
+                            deadline,
+                            reply,
+                        })
+                        .await?;
+                    if let Some(task) = supervisor.task.as_mut() {
+                        task.join(cx).await.map_err(|_| NatsError::Closed)?;
+                    }
+                    Ok(())
+                }
+            }
+        })
+        .await
+    }
+
     /// Close the connection gracefully and drain its supervisor task.
+    ///
+    /// This flushes local writes and closes subscription senders immediately.
+    /// Use [`Self::drain`] to fence pending deliveries before closing them.
     pub async fn close(&mut self, cx: &Cx) -> Result<(), NatsError> {
         nats_checkpoint(cx)?;
         match &mut self.mode {
@@ -5182,6 +5303,24 @@ async fn handle_supervisor_command(
         NatsSupervisorCommand::Close { cx, reply } => {
             let result = connection.close(&cx).await;
             let _ = reply.send_blocking(result);
+            return false;
+        }
+        NatsSupervisorCommand::Drain {
+            cx,
+            deadline,
+            reply,
+        } => {
+            let result = nats_timeout_at(
+                &cx,
+                deadline,
+                drain_timeout_error,
+                connection.drain(&cx),
+            )
+            .await;
+            let _ = reply.send_blocking(result);
+            // UNSUB may have reached the server even if the barrier failed.
+            // Teardown is terminal; replaying these subscriptions would undo
+            // the shutdown requested by the consuming client.
             return false;
         }
     }

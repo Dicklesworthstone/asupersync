@@ -1395,6 +1395,451 @@ fn nats_queue_subscription_capacity_preserves_a_full_wire_burst() {
     server.join().expect("join burst server");
 }
 
+#[test]
+fn nats_native_drain_fences_publishes_and_preserves_inflight_subscription_queues() {
+    for worker_threads in [1, 2] {
+        for supervised in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind drain peer");
+            let addr = listener.local_addr().expect("drain peer address");
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("accept drain client");
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .expect("bound drain peer reads");
+                stream
+                    .write_all(b"INFO {\"server_id\":\"drain\",\"max_payload\":1048576}\r\n")
+                    .expect("write drain INFO");
+                let mut reader = BufReader::new(stream);
+                assert!(read_protocol_line(&mut reader).starts_with("CONNECT "));
+                let plain = trim_protocol_line(read_protocol_line(&mut reader));
+                let plain: Vec<_> = plain.split_whitespace().collect();
+                assert_eq!(&plain[..2], &["SUB", "drain.events"]);
+                let plain_sid = plain[2].to_string();
+                let queue = trim_protocol_line(read_protocol_line(&mut reader));
+                let queue: Vec<_> = queue.split_whitespace().collect();
+                assert_eq!(&queue[..3], &["SUB", "drain.jobs", "workers"]);
+                let queue_sid = queue[3].to_string();
+                assert_eq!(
+                    trim_protocol_line(read_protocol_line(&mut reader)),
+                    "PUB drain.sent 4"
+                );
+                assert_eq!(trim_protocol_line(read_protocol_line(&mut reader)), "sent");
+                if !supervised {
+                    assert_eq!(trim_protocol_line(read_protocol_line(&mut reader)), "PING");
+                    reader
+                        .get_mut()
+                        .write_all(b"PONG\r\n")
+                        .expect("acknowledge the earlier keepalive only");
+                }
+                assert_eq!(
+                    trim_protocol_line(read_protocol_line(&mut reader)),
+                    format!("UNSUB {plain_sid}")
+                );
+                assert_eq!(
+                    trim_protocol_line(read_protocol_line(&mut reader)),
+                    format!("UNSUB {queue_sid}")
+                );
+                assert_eq!(trim_protocol_line(read_protocol_line(&mut reader)), "PING");
+
+                // These deliveries were already in flight when the server
+                // accepted UNSUB. Both local senders must survive until the
+                // matching PONG, including ordinary overflow accounting.
+                let messages = format!(
+                    "MSG drain.events {plain_sid} 3\r\none\r\n\
+                     MSG drain.events {plain_sid} 3\r\ntwo\r\n\
+                     MSG drain.jobs {queue_sid} 1\r\na\r\n\
+                     MSG drain.jobs {queue_sid} 1\r\nb\r\nPING\r\n"
+                );
+                reader
+                    .get_mut()
+                    .write_all(messages.as_bytes())
+                    .expect("send deliveries before drain barrier");
+                assert_eq!(trim_protocol_line(read_protocol_line(&mut reader)), "PONG");
+                reader
+                    .get_mut()
+                    .write_all(b"PONG\r\n")
+                    .expect("acknowledge drain barrier");
+                assert_eq!(reader.read(&mut [0]).expect("observe drained close"), 0);
+            });
+
+            let runtime = crate::runtime::RuntimeBuilder::new()
+                .worker_threads(worker_threads)
+                .build()
+                .expect("build native drain runtime");
+            runtime.block_on(runtime.handle().spawn(async move {
+                let cx = if supervised {
+                    Cx::current().expect("supervised drain owner")
+                } else {
+                    Cx::for_testing()
+                };
+                let mut client = NatsClient::connect_with_keepalive(
+                    &cx,
+                    NatsConfig {
+                        host: addr.ip().to_string(),
+                        port: addr.port(),
+                        ..Default::default()
+                    },
+                    NatsKeepalive::disabled(),
+                )
+                .await
+                .expect("connect drain peer");
+                assert_eq!(
+                    matches!(&client.mode, NatsClientMode::Supervised(_)),
+                    supervised
+                );
+                let state = Arc::clone(&client.state);
+                let mut plain = client
+                    .subscribe_with_capacity(&cx, "drain.events", 2)
+                    .await
+                    .expect("subscribe to drain events");
+                let mut queue = client
+                    .queue_subscribe_with_capacity(&cx, "drain.jobs", "workers", 1)
+                    .await
+                    .expect("subscribe to drain queue");
+                client
+                    .publish(&cx, "drain.sent", b"sent")
+                    .await
+                    .expect("publish before drain");
+                if let NatsClientMode::Direct(connection) = &mut client.mode {
+                    connection
+                        .send_keepalive_ping(&cx)
+                        .await
+                        .expect("leave an earlier PONG outstanding before drain");
+                }
+                client
+                    .drain(&cx, Duration::from_secs(2))
+                    .await
+                    .expect("complete drain barrier and supervisor retirement");
+                assert!(state.closed.load(Ordering::Acquire));
+                assert!(!state.connected.load(Ordering::Acquire));
+                assert!(state.subscriptions.lock().is_empty());
+                for payload in [b"one", b"two"] {
+                    assert_eq!(
+                        plain
+                            .next(&cx)
+                            .await
+                            .expect("receive drained event")
+                            .expect("event retained until consumption")
+                            .payload,
+                        payload
+                    );
+                }
+                assert!(plain.next(&cx).await.expect("plain drain complete").is_none());
+                assert!(matches!(
+                    queue.next_event(&cx).await.expect("retained overflow report"),
+                    Some(SubscriptionEvent::Lagged { dropped: 1 })
+                ));
+                let Some(SubscriptionEvent::Message(message)) =
+                    queue.next_event(&cx).await.expect("retained queue message")
+                else {
+                    panic!("drain discarded an accepted queue message");
+                };
+                assert_eq!(message.payload, b"a");
+                assert!(queue.next_event(&cx).await.expect("queue drain complete").is_none());
+            }));
+            server.join().expect("join drain peer");
+        }
+    }
+}
+
+#[test]
+fn nats_native_unpolled_or_zero_timeout_drain_closes_without_sending_commands() {
+    for supervised in [false, true] {
+        for unpolled in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind preflight drain peer");
+            let addr = listener.local_addr().expect("preflight drain peer address");
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("accept preflight drain client");
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .expect("bound preflight drain peer reads");
+                stream
+                    .write_all(
+                        b"INFO {\"server_id\":\"drain-preflight\",\"max_payload\":1048576}\r\n",
+                    )
+                    .expect("write preflight drain INFO");
+                let mut reader = BufReader::new(stream);
+                assert!(read_protocol_line(&mut reader).starts_with("CONNECT "));
+                assert!(read_protocol_line(&mut reader).starts_with("SUB drain.events "));
+                assert_eq!(
+                    reader.read(&mut [0]).expect("observe preflight close"),
+                    0,
+                    "unpolled and zero-timeout drains must send no UNSUB or PING"
+                );
+            });
+            let runtime = crate::runtime::RuntimeBuilder::new()
+                .worker_threads(1)
+                .build()
+                .expect("build preflight drain runtime");
+            runtime.block_on(runtime.handle().spawn(async move {
+                let cx = if supervised {
+                    Cx::current().expect("supervised preflight owner")
+                } else {
+                    Cx::for_testing()
+                };
+                let mut client = NatsClient::connect_with_keepalive(
+                    &cx,
+                    NatsConfig {
+                        host: addr.ip().to_string(),
+                        port: addr.port(),
+                        ..Default::default()
+                    },
+                    NatsKeepalive::disabled(),
+                )
+                .await
+                .expect("connect preflight drain peer");
+                let state = Arc::clone(&client.state);
+                let mut subscription = client
+                    .subscribe(&cx, "drain.events")
+                    .await
+                    .expect("subscribe before preflight drain");
+                if unpolled {
+                    drop(client.drain(&cx, Duration::from_secs(2)));
+                } else {
+                    assert!(
+                        client
+                            .drain(&cx, Duration::ZERO)
+                            .await
+                            .expect_err("zero timeout")
+                            .is_timeout()
+                    );
+                }
+                assert!(state.closed.load(Ordering::Acquire));
+                assert!(state.subscriptions.lock().is_empty());
+                assert!(subscription.next(&cx).await.expect("closed inbox").is_none());
+            }));
+            server.join().expect("join preflight drain peer");
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum NativeDrainStop {
+    Timeout,
+    Cancel,
+    Drop,
+}
+
+fn native_interrupted_drain(
+    worker_threads: usize,
+    supervised: bool,
+    queued: bool,
+    stop: NativeDrainStop,
+) {
+    use crate::time::{TimerDriverHandle, VirtualClock};
+    use crate::types::{Budget, RegionId, TaskId};
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind interrupted drain peer");
+    let addr = listener.local_addr().expect("interrupted drain peer address");
+    let (ping_tx, ping_rx) = std_mpsc::channel();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept interrupted drain client");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("bound interrupted drain peer reads");
+        stream
+            .write_all(b"INFO {\"server_id\":\"drain-stop\",\"max_payload\":1048576}\r\n")
+            .expect("write interrupted drain INFO");
+        let mut reader = BufReader::new(stream);
+        assert!(read_protocol_line(&mut reader).starts_with("CONNECT "));
+        let subscription = trim_protocol_line(read_protocol_line(&mut reader));
+        let parts: Vec<_> = subscription.split_whitespace().collect();
+        assert_eq!(&parts[..2], &["SUB", "drain.events"]);
+        if !queued {
+            assert_eq!(
+                trim_protocol_line(read_protocol_line(&mut reader)),
+                format!("UNSUB {}", parts[2])
+            );
+        }
+        assert_eq!(trim_protocol_line(read_protocol_line(&mut reader)), "PING");
+        ping_tx.send(()).expect("report withheld PONG");
+        // A queued drain is behind an earlier live PING; a running drain
+        // is awaiting its own PONG. Neither gets a server wake to finish it.
+        assert_eq!(reader.read(&mut [0]).expect("observe interrupted close"), 0);
+        listener
+            .set_nonblocking(true)
+            .expect("inspect reconnect admission");
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock),
+            "interrupted drain attempted to reconnect"
+        );
+    });
+
+    let clock = Arc::new(VirtualClock::starting_at(
+        crate::time::raw_wall_now() + Duration::from_secs(86_400),
+    ));
+    let timer = TimerDriverHandle::with_virtual_clock(Arc::clone(&clock));
+    let owner = Cx::new_with_drivers(
+        RegionId::new_for_test(0, 1),
+        TaskId::new_for_test(1, 0),
+        Budget::INFINITE,
+        None,
+        None,
+        None,
+        Some(timer.clone()),
+        None,
+    );
+    let operation_owner = owner.clone();
+    let drop_requested = Arc::new(AtomicU64::new(0));
+    let drop_watch = Arc::clone(&drop_requested);
+    let (parked_tx, parked_rx) = std_mpsc::channel();
+    let (result_tx, result_rx) = std_mpsc::channel();
+    let runtime = crate::runtime::RuntimeBuilder::new()
+        .worker_threads(worker_threads)
+        .build()
+        .expect("build interrupted drain runtime");
+    let task = runtime.handle().spawn(async move {
+        let driver = Cx::current().expect("interrupted drain driver");
+        let connect_owner = if supervised {
+            driver.clone()
+        } else {
+            operation_owner.clone()
+        };
+        let mut client = NatsClient::connect_with_keepalive(
+            &connect_owner,
+            NatsConfig {
+                host: addr.ip().to_string(),
+                port: addr.port(),
+                auto_reconnect: true,
+                reconnect_delay: Duration::from_millis(1),
+                ..Default::default()
+            },
+            NatsKeepalive::disabled(),
+        )
+        .await
+        .expect("connect interrupted drain peer");
+        let mut subscription = client
+            .subscribe(&connect_owner, "drain.events")
+            .await
+            .expect("subscribe before interrupted drain");
+        let state = Arc::clone(&client.state);
+        let _prior_response = if queued {
+            let NatsClientMode::Supervised(supervisor) = &client.mode else {
+                panic!("queued drain needs a real supervisor");
+            };
+            let (reply, response) = oneshot::channel();
+            assert!(
+                supervisor
+                    .commands
+                    .try_send(NatsSupervisorCommand::Ping { cx: driver, reply })
+                    .is_ok()
+            );
+            Some(response)
+        } else {
+            None
+        };
+
+        let mut drain = Some(Box::pin(
+            client.drain(&operation_owner, Duration::from_millis(100)),
+        ));
+        let mut parked_tx = Some(parked_tx);
+        let result = std::future::poll_fn(|task_cx| {
+            if drop_watch.load(Ordering::Acquire) != 0 {
+                drop(drain.take());
+                return Poll::Ready(None);
+            }
+            let result = drain
+                .as_mut()
+                .expect("owned drain future")
+                .as_mut()
+                .poll(task_cx);
+            if result.is_pending()
+                && let Some(parked_tx) = parked_tx.take()
+            {
+                let _ = parked_tx.send(task_cx.waker().clone());
+            }
+            result.map(Some)
+        })
+        .await;
+        drop(drain);
+        assert!(
+            subscription
+                .next(&Cx::for_testing())
+                .await
+                .expect("receive after interrupted drain")
+                .is_none()
+        );
+        let _ = result_tx.send((result, state));
+    });
+
+    let parked = parked_rx.recv_timeout(Duration::from_secs(3));
+    let peer_waiting = ping_rx.recv_timeout(Duration::from_secs(3));
+    let timer_armed = timer.pending_count() > 0;
+    if let (Ok(waker), Ok(())) = (&parked, &peer_waiting) {
+        match stop {
+            NativeDrainStop::Timeout => {
+                clock.advance(100_000_000);
+                let _ = timer.process_timers();
+            }
+            NativeDrainStop::Cancel => {
+                owner.cancel_with(crate::types::CancelKind::User, Some("stop drain owner"));
+            }
+            NativeDrainStop::Drop => {
+                drop_requested.store(1, Ordering::Release);
+                waker.wake_by_ref();
+            }
+        }
+    } else {
+        owner.cancel_with(
+            crate::types::CancelKind::User,
+            Some("clean up failed drain witness"),
+        );
+    }
+    let observed = result_rx.recv_timeout(Duration::from_secs(3));
+    if observed.is_err() {
+        owner.cancel_with(crate::types::CancelKind::User, Some("clean up stuck drain"));
+    }
+    let peer_closed = server.join();
+    drop(task);
+    let retired = runtime.shutdown_timeout(Duration::from_secs(3));
+
+    assert!(parked.is_ok(), "drain did not park: {parked:?}");
+    assert!(
+        peer_waiting.is_ok(),
+        "peer did not withhold PONG: {peer_waiting:?}"
+    );
+    assert!(
+        peer_closed.is_ok(),
+        "drain did not close its original transport"
+    );
+    assert!(retired, "interrupted drain supervisor failed to retire");
+    assert!(timer_armed, "explicit drain owner's deadline was not armed");
+    assert_eq!(
+        timer.pending_count(),
+        0,
+        "drain left an owner timer registered"
+    );
+    assert!(owner.inner.read().cancel_waker_registrations.is_empty());
+    let (result, state) = observed.expect("bounded drain result");
+    assert!(state.closed.load(Ordering::Acquire));
+    assert!(!state.connected.load(Ordering::Acquire));
+    assert!(state.subscriptions.lock().is_empty());
+    match (stop, result) {
+        (NativeDrainStop::Timeout, Some(Err(error))) if error.is_timeout() => {}
+        (NativeDrainStop::Cancel, Some(Err(NatsError::Cancelled)))
+        | (NativeDrainStop::Drop, None) => {}
+        (_, result) => panic!(
+            "NATS_DRAIN_STOP workers={worker_threads} supervised={supervised} \
+             queued={queued} source={stop:?} observed={result:?}"
+        ),
+    }
+}
+
+#[test]
+fn nats_native_drain_timeout_cancellation_and_drop_close_queued_and_running_operations() {
+    for worker_threads in [1, 2] {
+        for (supervised, queued) in [(false, false), (true, false), (true, true)] {
+            for stop in [
+                NativeDrainStop::Timeout,
+                NativeDrainStop::Cancel,
+                NativeDrainStop::Drop,
+            ] {
+                native_interrupted_drain(worker_threads, supervised, queued, stop);
+            }
+        }
+    }
+}
+
 fn native_supervisor_progress_during_ready_reads(worker_threads: usize, keepalive_tick: bool) {
     use crate::time::{TimerDriverHandle, VirtualClock};
     use crate::types::{Budget, RegionId, TaskId};
