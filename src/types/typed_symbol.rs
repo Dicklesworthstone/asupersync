@@ -4,6 +4,11 @@
 //! validate type identity, schema version, and serialization format before
 //! decoding. The encoder/decoder integrate with the existing RaptorQ
 //! pipelines by reserving header space per symbol.
+//!
+//! Use [`TypedEncoder::encode_authenticated`] and
+//! [`TypedDecoder::decode_authenticated`] (or their sink/stream counterparts)
+//! for per-symbol authentication with an explicit security context and caller
+//! cancellation. The original raw-symbol APIs remain erasure-only helpers.
 
 use crate::config::EncodingConfig;
 use crate::decoding::{DecodingConfig, DecodingError, DecodingPipeline};
@@ -19,6 +24,8 @@ use sha2::{Digest, Sha256};
 use std::any::TypeId;
 use std::collections::HashMap;
 use std::marker::PhantomData;
+
+mod authenticated;
 
 /// Magic prefix for typed symbols.
 pub const TYPED_SYMBOL_MAGIC: [u8; 4] = *b"TSYM";
@@ -821,7 +828,11 @@ impl<T: 'static> TypedEncoder<T> {
         Ok(inserted)
     }
 
-    /// Encode to a symbol sink.
+    /// Encode unauthenticated symbols to a symbol sink.
+    ///
+    /// This legacy helper emits zero-tagged symbols. Use
+    /// [`Self::encode_to_authenticated_sink`] to sign the complete typed
+    /// envelope and provide explicit caller cancellation.
     pub async fn encode_to_sink<S: SymbolSink + Unpin>(
         &mut self,
         object_id: ObjectId,
@@ -834,11 +845,8 @@ impl<T: 'static> TypedEncoder<T> {
         let symbols = self.encode(object_id, value)?;
         let mut count = 0;
         for symbol in symbols {
-            // asupersync-8kumb7: Use new_unauthenticated() to make the lack of
-            // authentication explicit. This encoding path has not yet been
-            // wired to a runtime-managed key via Cx-rooted capability.
-            // The AuthenticatedSymbol will be marked as unverified and
-            // downstream cap-aware code will reject it.
+            // Preserve the legacy unauthenticated contract. Callers with
+            // explicit key authority use encode_to_authenticated_sink instead.
             let auth = AuthenticatedSymbol::new_unauthenticated(symbol.into_symbol());
             sink.send(auth)
                 .await
@@ -889,8 +897,10 @@ impl<T: 'static> TypedDecoder<T> {
     /// authentication via [`DecodingConfig::without_auth`]. (Were it to use the
     /// now-fail-closed [`DecodingConfig::default`], every symbol would be
     /// rejected for lack of an auth context.) Callers that need anti-forgery at
-    /// the symbol layer must authenticate symbols upstream before decoding, or
-    /// use [`Self::with_config`] with an auth-enabled pipeline.
+    /// the symbol layer should use [`Self::decode_authenticated`] or
+    /// [`Self::decode_from_authenticated_stream`] with an explicit security
+    /// context. Those methods require authentication regardless of this legacy
+    /// configuration; `with_config` alone does not install a verification key.
     #[must_use]
     pub fn new(format: SerializationFormat) -> Self
     where
@@ -1014,7 +1024,11 @@ impl<T: 'static> TypedDecoder<T> {
         self.decode(symbols)
     }
 
-    /// Decode from a symbol stream.
+    /// Decode from a symbol stream without authenticating its envelopes.
+    ///
+    /// This legacy helper discards incoming authentication tags. Use
+    /// [`Self::decode_from_authenticated_stream`] to verify each complete typed
+    /// envelope before interpreting its header or deserializing its payload.
     pub async fn decode_from_stream<S: SymbolStream + Unpin>(
         &mut self,
         stream: &mut S,
@@ -1187,9 +1201,11 @@ fn feed_typed_symbol<T>(
         });
     }
     let inner_symbol = Symbol::new(raw.id(), payload, raw.kind());
-    // asupersync-8kumb7: Use new_unauthenticated() to make the lack of
-    // authentication explicit. Same caveat as the TypedEncoder::encode_to_sink
-    // callsite — a full fix routes a real Cx-anchored AuthKey through the pipeline.
+    // Header-stripped bytes carry no transferable outer authentication tag.
+    // Authenticated entry points verify the complete envelope before calling
+    // this helper through their private reconstruction-only pipeline. Raw
+    // entry points retain the caller-selected pipeline policy and cannot gain
+    // authentication from this wrapper.
     let auth = AuthenticatedSymbol::new_unauthenticated(inner_symbol);
     let _ = pipeline.feed(auth)?;
     Ok(())
