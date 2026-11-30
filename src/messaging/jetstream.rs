@@ -52,6 +52,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use std::sync::Mutex;
 
+#[path = "jetstream_stored.rs"]
+mod stored;
+pub use stored::StoredMessage;
+
 /// br-asupersync-w7n2qx: client-side cap on stream and consumer name
 /// length, in bytes. Mirrors the upstream `nats-server` 256-byte cap on
 /// stream / consumer names so a buggy or hostile caller cannot smuggle
