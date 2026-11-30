@@ -6950,13 +6950,35 @@ function startBrowserOperation<T>(
   version: AbiVersion | null,
   work: (signal: AbortSignal) => T | PromiseLike<T>,
   label: string | undefined,
+  timeout?: { readonly durationMs: number },
 ): BrowserOutcome<BrowserOperationHandle<T>> {
+  type Failure = Exclude<BrowserOutcome<never>, { outcome: "ok" }>;
   const scopeKey = browserWebTransportStateKey(scope);
   const unavailable = () => !browserMessageScopeIsTracked(scopeKey) || browserOwnerIsClosing(scopeKey);
   if (typeof work !== "function" || (label !== undefined && typeof label !== "string")) {
     return OutcomeFactory.err("compatibility_rejected", "permanent", "Expected an operation function and an optional string label.");
   }
   if (unavailable()) return OutcomeFactory.err("capability_denied", "transient", "Operation owner is closing or unavailable.");
+  const duration = timeout?.durationMs;
+  let scheduleTimer: ((callback: () => void) => unknown) | null = null;
+  let cancelTimer: ((handle: unknown) => void) | null = null;
+  if (timeout !== undefined) {
+    if (typeof duration !== "number" || !Number.isInteger(duration) || duration < 0 || duration > 2_147_483_647) {
+      return OutcomeFactory.err("compatibility_rejected", "permanent", "Task timeout must be an integer between 0 and 2147483647 milliseconds.");
+    }
+    // Capture a complete host pair before admitting a task. Zero expires
+    // before callback entry and needs no host timer at all.
+    if (duration > 0) {
+      const host = defaultGlobalObject();
+      const schedule = host?.setTimeout;
+      const clear = host?.clearTimeout;
+      if (typeof schedule !== "function" || typeof clear !== "function") {
+        return OutcomeFactory.err("capability_denied", "permanent", "Task timeouts require host setTimeout and clearTimeout.");
+      }
+      scheduleTimer = callback => Reflect.apply(schedule, host, [callback, duration]);
+      cancelTimer = handle => { Reflect.apply(clear, host, [handle]); };
+    }
+  }
   if (typeof AbortController !== "function") {
     return OutcomeFactory.err("capability_denied", "permanent", "Region-owned operations require AbortController.");
   }
@@ -6983,6 +7005,8 @@ function startBrowserOperation<T>(
   let finished = false;
   let bodyDone = false;
   let abortRequested = false;
+  let startupFailure: Failure | null = null;
+  let clearDeadline: ((retry: boolean) => Failure | null) | null = null;
   let attempt: Promise<BrowserOutcome<void>> | null = null;
   let publish!: (outcome: BrowserOutcome<T>) => void;
   const completed = new Promise<BrowserOutcome<T>>(resolve => { publish = resolve; });
@@ -6992,6 +7016,7 @@ function startBrowserOperation<T>(
   const body = Promise.resolve().then(async (): Promise<BrowserOutcome<T>> => {
     try {
       if (cancelKind === null) {
+        if (startupFailure !== null) return startupFailure;
         const value = await work(signal);
         if (cancelKind === null) return OutcomeFactory.ok(value);
       }
@@ -7007,6 +7032,7 @@ function startBrowserOperation<T>(
       if (!ownCancellation) return { outcome: "panicked", message: "Browser operation threw or rejected." };
     } finally {
       bodyDone = true;
+      clearDeadline?.(false);
     }
     return webTransportCancellationOutcome(cancelKind ?? "operation_cancel", "Browser operation cancelled.");
   });
@@ -7024,6 +7050,8 @@ function startBrowserOperation<T>(
           else refused = admitted;
         }
         const outcome = await body;
+        const timerRefusal = clearDeadline?.(false);
+        if (timerRefusal) { publish(timerRefusal); return timerRefusal; }
         if (!released && refused !== null) { publish(refused); return refused; }
         if (!released) {
           // The JS result stays in this realm. Only a unit success or a typed
@@ -7058,8 +7086,11 @@ function startBrowserOperation<T>(
     ancestry,
     stop(kind, ownerReleased = false) {
       released ||= ownerReleased;
+      if (!bodyDone) cancelKind ??= kind;
+      // Revoke the callback before either host cleanup or abort listeners can
+      // reenter. An explicit later cancellation retries a refused timer clear.
+      clearDeadline?.(true);
       if (!bodyDone) {
-        cancelKind ??= kind;
         if (!abortRequested) {
           abortRequested = true;
           try { abort(); }
@@ -7075,6 +7106,47 @@ function startBrowserOperation<T>(
   BROWSER_OPERATIONS.add(owner);
   if (unavailable()) {
     void owner.stop("scope_close", !browserMessageScopeIsTracked(scopeKey));
+  } else if (duration === 0) {
+    void owner.stop("timeout");
+  } else if (scheduleTimer !== null) {
+    const timer: {
+      fire: (() => void) | null; handle: unknown; armed: boolean;
+      disposed: boolean; cleared: boolean; clearing: boolean; refusal: Failure | null;
+    } = {
+      fire: () => { if (!bodyDone && cancelKind === null) void owner.stop("timeout"); },
+      handle: undefined, armed: false, disposed: false, cleared: false, clearing: false, refusal: null,
+    };
+    clearDeadline = retry => {
+      timer.fire = null;
+      timer.disposed = true;
+      if (timer.armed && !timer.cleared && !timer.clearing && (timer.refusal === null || retry)) {
+        timer.clearing = true;
+        try {
+          cancelTimer!(timer.handle);
+          timer.cleared = true;
+          timer.refusal = null;
+        } catch {
+          timer.refusal = OutcomeFactory.err("internal_failure", "transient",
+            "Browser task timer cleanup failed; retry cancellation or owner closeAsync.") as Failure;
+        } finally { timer.clearing = false; }
+      }
+      return timer.refusal;
+    };
+    // Registration and cleanup ownership precede the host call. A timer may
+    // fire synchronously or reenter scope close before returning its handle.
+    try {
+      timer.handle = scheduleTimer(() => {
+        const fire = timer.fire;
+        timer.fire = null;
+        fire?.();
+      });
+      timer.armed = true;
+      if (timer.disposed) clearDeadline(false);
+    } catch {
+      clearDeadline(false);
+      startupFailure = OutcomeFactory.err("internal_failure", "transient",
+        "Browser task timer scheduling failed.") as Failure;
+    }
   }
   void body.then(retire);
   return OutcomeFactory.ok(Object.freeze({ completed, cancel: () => owner.stop("operation_cancel") }));
@@ -7857,6 +7929,40 @@ export class RegionHandle {
       const version = snapshotOwnerCloseVersion(options.consumerVersion ?? this.consumerVersion);
       return startBrowserOperation(scope, version, work, options.label);
     } catch (error) { return ownerCloseFailure("run_task", error); }
+  }
+
+  /**
+   * Run one region-owned operation with a cooperative timeout. The duration
+   * must be an integer from 0 through 2,147,483,647 milliseconds. Zero admits
+   * the task but cancels it before the callback starts. A positive host timer
+   * starts only after task admission and cancellation ownership are installed.
+   *
+   * Expiry aborts the callback's private signal and reports cancellation kind
+   * "timeout" only after its returned promise and asynchronous finally blocks
+   * settle. The first cancellation cause is preserved; callback/cleanup panics
+   * retain runTask's panic semantics. Work already settled before expiry keeps
+   * its result. This cannot preempt synchronous code or an abort-insensitive
+   * promise, and host timer scheduling can delay the cancellation request.
+   *
+   * Timer callbacks are revoked on completion and every cancellation path.
+   * A refused timer clear or ABI publication retains the real owner for an
+   * explicit cancel() or enclosing closeAsync() retry, without rerunning work.
+   * The callback must return all asynchronous work that needs to be joined.
+   */
+  timeoutTask<T>(
+    timeoutMs: number,
+    work: BrowserTaskWork<T>,
+    options: BrowserScopeOptions = {},
+  ): BrowserOutcome<BrowserOperationHandle<T>> {
+    const lane = this.runtime?.laneAvailabilityOutcome("run a region-owned browser operation with a timeout");
+    if (lane) return lane;
+    try {
+      const scope = snapshotRegionHandle(this.core);
+      const version = snapshotOwnerCloseVersion(options.consumerVersion ?? this.consumerVersion);
+      return startBrowserOperation(scope, version, work, options.label, { durationMs: timeoutMs });
+    } catch {
+      return OutcomeFactory.err("compatibility_rejected", "permanent", "Task timeout requires a valid SDK region, duration, callback and options.");
+    }
   }
 
   /**

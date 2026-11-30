@@ -366,6 +366,49 @@ checked-in JavaScript/WASM ownership ledger, including partial admission,
 loser cleanup, cancellation races, and real retained tasks after injected ABI
 refusals. This is Node execution, not browser-engine or Rust executor evidence.
 
+### Cooperative timeouts for application tasks
+
+Use `scope.timeoutTask(timeoutMs, work, options?)` when an application operation
+needs an owned deadline. It returns the same `BrowserOperationHandle<T>` as
+`runTask`: `completed` delivers the result after callback settlement and cleanup;
+`cancel()` requests cancellation and joins retirement.
+
+```ts
+const operation = unwrapOutcome(scope.timeoutTask(5_000, async signal => {
+  const response = await fetch(url, { signal });
+  return response.text();
+}, { label: "document-timeout" }));
+
+const outcome = await operation.completed;
+if (outcome.outcome === "cancelled" && outcome.cancellation.kind === "timeout") {
+  // The deadline expired and the callback's returned work has now settled.
+}
+```
+
+This uses the application's native fetch authority, just like the examples
+above. The timeout itself creates no network grant. Durations must be integer
+milliseconds from `0` through `2_147_483_647`. A zero timeout admits the task
+and cancels it before callback entry, without creating a host timer. Positive
+timeouts require paired host `setTimeout` and `clearTimeout` methods and begin
+only after the task has been admitted into its scope.
+
+Expiry aborts the private signal; it does not abandon the returned promise.
+Asynchronous `finally` blocks remain owned until they settle, so an operation
+that ignores abort can keep both `completed` and `closeAsync()` pending beyond
+the requested duration. Timers cannot interrupt synchronous JavaScript, and a
+busy or throttled host may deliver expiry late. The first cancellation cause
+is preserved: earlier manual or owner cancellation stays distinct from
+`"timeout"`. Genuine callback or cleanup exceptions retain `runTask`'s panic
+semantics; throwing the operation's own signal reason remains cancellation.
+
+Completion and cancellation revoke the deadline callback and clear its timer.
+A refused timer clear or ABI publication remains visible and retains ownership
+for an explicit `operation.cancel()` or owner `closeAsync()` retry. Retry does
+not rerun work or restart a deadline. The existing scope harness exercises
+controlled timers, a native Node timer, asynchronous cleanup, reentrant hosts,
+and real retained WASM ledger tasks; it does not claim browser-engine timing
+or Rust executor coverage.
+
 ### Real React and packaged-WASM task harness
 
 The task integration harness uses React's actual renderer, the complete

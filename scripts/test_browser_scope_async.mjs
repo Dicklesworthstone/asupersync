@@ -39,12 +39,13 @@ console.log(JSON.stringify({
   source_sha256: hashes,
 }));
 
-async function loadSdk(closeInterceptor, joinInterceptor, spawnInterceptor, cancelInterceptor) {
+async function loadSdk(closeInterceptor, joinInterceptor, spawnInterceptor, cancelInterceptor,
+  timers = { setTimeout, clearTimeout }) {
   const context = createContext({
     console, AbortController, AbortSignal, ArrayBuffer, DataView, Uint8Array, URL,
     EventTarget, MessageEvent, WebSocket, TextEncoder, TextDecoder,
     ReadableStream, WritableStream, WebAssembly, Response, Request, structuredClone,
-    queueMicrotask, setTimeout, clearTimeout,
+    queueMicrotask, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout,
     window: {}, document: {}, isSecureContext: true,
     closeInterceptor, joinInterceptor, spawnInterceptor, cancelInterceptor,
   });
@@ -120,9 +121,10 @@ async function bounded(promise) {
 }
 async function fixture(t, {
   closeInterceptor, joinInterceptor, spawnInterceptor, cancelInterceptor,
+  timers,
   beforeCleanup = () => {}, runtimeAlreadyClosed = () => false,
 } = {}) {
-  const loaded = await loadSdk(closeInterceptor, joinInterceptor, spawnInterceptor, cancelInterceptor);
+  const loaded = await loadSdk(closeInterceptor, joinInterceptor, spawnInterceptor, cancelInterceptor, timers);
   const runtime = unwrap(await loaded.sdk.createBrowserRuntime({ eagerInit: false }));
   t.after(async () => {
     beforeCleanup();
@@ -145,6 +147,25 @@ function quietPipe(scope) {
   return {
     handle, readable, writable, cancelled, aborted,
     counts: () => ({ cancellations, aborts }),
+  };
+}
+
+function controlledTaskTimers() {
+  const scheduled = [], cleared = [], pending = new Set();
+  return {
+    scheduled, cleared, pending,
+    setTimeout(callback, delay) {
+      const handle = { callback, delay };
+      scheduled.push(handle);
+      pending.add(handle);
+      return handle;
+    },
+    clearTimeout(handle) { cleared.push(handle); pending.delete(handle); },
+    fire(handle = scheduled[0]) {
+      assert.ok(pending.has(handle), "the deadline must actually be armed before it fires");
+      pending.delete(handle);
+      handle.callback();
+    },
   };
 }
 
@@ -712,6 +733,355 @@ test("runTask retains a refused publication and retries only its ledger release"
   assert.equal(executions, 1);
   assert.equal(snapshot().tasks.total, 0);
   unwrap(await scope.closeAsync());
+});
+
+test("task timeouts validate duration, callback and admission before creating a host timer", async t => {
+  const timers = controlledTaskTimers();
+  const { runtime, snapshot } = await fixture(t, { timers });
+  const scope = unwrap(runtime.enterScope("timeout-admission"));
+  let calls = 0;
+  for (const duration of [-1, 0.5, NaN, Infinity, 2_147_483_648, undefined, null, "1"]) {
+    const refused = scope.timeoutTask(duration, () => ++calls);
+    assert.equal(refused.outcome, "err");
+    assert.equal(refused.failure.code, "compatibility_rejected");
+  }
+  assert.equal(scope.timeoutTask(1, null).outcome, "err");
+  assert.equal(scope.timeoutTask(1, () => ++calls, { label: 1 }).outcome, "err");
+  assert.equal(scope.timeoutTask(1, () => ++calls, {
+    consumerVersion: { major: 65_535, minor: 0 },
+  }).outcome, "err");
+  assert.equal(calls, 0);
+  assert.equal(timers.scheduled.length, 0);
+  assert.equal(snapshot().tasks.total, 0);
+  unwrap(await scope.closeAsync());
+  assert.equal(scope.timeoutTask(1, () => ++calls).outcome, "err");
+  assert.equal(timers.scheduled.length, 0);
+});
+
+for (const missing of ["setTimeout", "clearTimeout"]) {
+  test("positive task timeouts refuse a missing " + missing + " without disabling ordinary operations", async t => {
+    const timers = controlledTaskTimers();
+    const { runtime, snapshot } = await fixture(t, { timers: { ...timers, [missing]: undefined } });
+    const scope = unwrap(runtime.enterScope("timeout-host-refusal"));
+    let calls = 0;
+    const refused = scope.timeoutTask(10, () => ++calls);
+    assert.equal(refused.outcome, "err");
+    assert.equal(refused.failure.code, "capability_denied");
+    assert.equal(snapshot().tasks.total, 0);
+    assert.equal(timers.scheduled.length, 0);
+    assert.equal(calls, 0);
+    assert.equal(unwrap(await unwrap(scope.runTask(() => 73)).completed), 73);
+  });
+}
+
+test("zero task timeout admits and retires a real task without launching work or requiring timers", async t => {
+  let admissions = 0;
+  const { runtime, snapshot } = await fixture(t, {
+    timers: {}, spawnInterceptor() { admissions++; return undefined; },
+  });
+  const scope = unwrap(runtime.enterScope("zero-task-timeout"));
+  let calls = 0;
+  const handle = unwrap(scope.timeoutTask(0, () => ++calls));
+  assert.equal(admissions, 1);
+  assert.equal(snapshot().tasks.total, 1);
+  const result = await bounded(handle.completed);
+  assert.equal(result.outcome, "cancelled");
+  assert.equal(result.cancellation.kind, "timeout");
+  assert.equal(calls, 0);
+  assert.equal(snapshot().tasks.total, 0);
+  unwrap(await handle.cancel());
+});
+
+test("task deadline expiry waits for asynchronous finally and keeps its cause through owner close", async t => {
+  const timers = controlledTaskTimers(), started = deferred(), cleaning = deferred(), cleanup = deferred();
+  const { runtime, snapshot } = await fixture(t, { timers, beforeCleanup: () => cleanup.resolve() });
+  const scope = unwrap(runtime.enterScope("deadline-cleanup"));
+  let finished = false;
+  const handle = unwrap(scope.timeoutTask(37, async signal => {
+    started.resolve(signal);
+    try {
+      await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+      throw signal.reason;
+    } finally {
+      cleaning.resolve();
+      await cleanup.promise;
+    }
+  }));
+  void handle.completed.then(() => { finished = true; });
+  const signal = await bounded(started.promise);
+  assert.equal(timers.scheduled[0].delay, 37);
+  assert.equal(snapshot().tasks.total, 1);
+  timers.fire();
+  await bounded(cleaning.promise);
+  let ownerClosed = false;
+  const closing = scope.closeAsync().then(result => { ownerClosed = true; return result; });
+  await nextTurn();
+  assert.equal(signal.aborted, true);
+  assert.equal(timers.pending.size, 0);
+  assert.equal(timers.cleared.length, 1);
+  assert.equal(finished, false, "timeout is a cancellation request, not abandonment of the callback");
+  assert.equal(ownerClosed, false, "the actual scope must still own the pending finally block");
+  assert.equal(snapshot().tasks.total, 1);
+  cleanup.resolve();
+  const result = await bounded(handle.completed);
+  assert.equal(result.outcome, "cancelled");
+  assert.equal(result.cancellation.kind, "timeout");
+  unwrap(await bounded(closing));
+  assert.equal(snapshot().tasks.total, 0);
+  assert.equal(snapshot().tasks.cleanup_pending, 0);
+});
+
+for (const owner of ["manual", "scope", "runtime"]) {
+  test("task timeout disarms before " + owner + " cancellation drains the callback", async t => {
+    const timers = controlledTaskTimers(), started = deferred(), cleanup = deferred();
+    let runtimeClosed = false;
+    const { runtime, snapshot } = await fixture(t, {
+      timers, beforeCleanup: () => cleanup.resolve(), runtimeAlreadyClosed: () => runtimeClosed,
+    });
+    const scope = unwrap(runtime.enterScope("cancel-before-deadline"));
+    const child = unwrap(scope.enterScope("timed-child"));
+    const handle = unwrap(child.timeoutTask(1000, async signal => {
+      started.resolve(signal);
+      await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+      await cleanup.promise;
+      return "late value must stay cancelled";
+    }));
+    const signal = await bounded(started.promise);
+    let retired = false;
+    const stopping = (owner === "manual" ? handle.cancel()
+      : (owner === "scope" ? scope : runtime).closeAsync()).then(result => {
+      retired = true;
+      if (owner === "runtime") runtimeClosed = result.outcome === "ok";
+      return result;
+    });
+    assert.equal(signal.aborted, true);
+    assert.equal(timers.pending.size, 0);
+    timers.scheduled[0].callback(); // A queued stale host callback cannot change attribution.
+    await nextTurn();
+    assert.equal(retired, false);
+    assert.equal(snapshot().tasks.total, 1);
+    cleanup.resolve();
+    const result = await bounded(handle.completed);
+    assert.equal(result.outcome, "cancelled");
+    assert.equal(result.cancellation.kind, owner === "manual" ? "operation_cancel" : owner + "_close");
+    unwrap(await bounded(stopping));
+    assert.equal(snapshot().tasks.total, 0);
+    assert.equal(timers.cleared.length, 1);
+  });
+}
+
+test("completed and pre-launch-cancelled timed tasks revoke their deadline callbacks", async t => {
+  const timers = controlledTaskTimers();
+  const { runtime, snapshot } = await fixture(t, { timers });
+  const scope = unwrap(runtime.enterScope("deadline-revocation"));
+  const value = Object.freeze({ identity: Symbol("realm-local") });
+  let calls = 0;
+  const ready = unwrap(scope.timeoutTask(2_147_483_647, () => { calls++; return value; }));
+  assert.strictEqual(unwrap(await bounded(ready.completed)), value);
+  assert.equal(timers.scheduled[0].delay, 2_147_483_647);
+  assert.equal(timers.pending.size, 0);
+  timers.scheduled[0].callback();
+  unwrap(await ready.cancel());
+  assert.strictEqual(unwrap(await ready.completed), value);
+  const cancelled = unwrap(scope.timeoutTask(1, () => ++calls));
+  unwrap(await bounded(cancelled.cancel()));
+  timers.scheduled[1].callback();
+  const result = await cancelled.completed;
+  assert.equal(result.outcome, "cancelled");
+  assert.equal(result.cancellation.kind, "operation_cancel");
+  assert.equal(calls, 1);
+  assert.equal(timers.cleared.length, 2);
+  assert.equal(snapshot().tasks.total, 0);
+});
+
+test("a real task timeout preserves a genuine asynchronous cleanup panic", async t => {
+  const timers = controlledTaskTimers(), started = deferred();
+  const { runtime, snapshot } = await fixture(t, { timers });
+  const scope = unwrap(runtime.enterScope("timed-panic"));
+  let inspected = 0;
+  const thrown = Object.freeze({
+    get name() { inspected++; throw new Error("do not inspect"); },
+    toString() { inspected++; throw new Error("do not render"); },
+  });
+  const handle = unwrap(scope.timeoutTask(5, async signal => {
+    started.resolve();
+    try { await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true })); }
+    finally { await Promise.resolve(); throw thrown; }
+  }));
+  await bounded(started.promise);
+  timers.fire();
+  const result = await bounded(handle.completed);
+  assert.equal(result.outcome, "panicked");
+  assert.equal(result.message, "Browser operation threw or rejected.");
+  assert.equal(inspected, 0);
+  assert.equal(timers.pending.size, 0);
+  assert.equal(snapshot().tasks.total, 0);
+});
+
+for (const action of ["fire", "close", "throw", "close-then-throw"]) {
+  test("task timeout owns reentrant timer scheduling: " + action, async t => {
+    const timers = controlledTaskTimers();
+    let scope, snapshot, closing, callback, calls = 0;
+    const loaded = await fixture(t, { timers: {
+      setTimeout(fire, delay) {
+        callback = fire;
+        assert.equal(snapshot().tasks.total, 1, "timer scheduling follows actual ABI task admission");
+        if (action.startsWith("close")) closing = scope.closeAsync();
+        if (action.includes("throw")) throw new Error("timer host refused scheduling");
+        const handle = timers.setTimeout(fire, delay);
+        if (action === "fire") timers.fire(handle);
+        return handle;
+      },
+      clearTimeout: timers.clearTimeout,
+    } });
+    snapshot = loaded.snapshot;
+    scope = unwrap(loaded.runtime.enterScope("reentrant-timer"));
+    const handle = unwrap(scope.timeoutTask(12, () => ++calls));
+    const result = await bounded(handle.completed);
+    if (action === "throw") {
+      assert.equal(result.outcome, "err");
+      assert.equal(result.failure.message, "Browser task timer scheduling failed.");
+    } else {
+      assert.equal(result.outcome, "cancelled");
+      assert.equal(result.cancellation.kind, action === "fire" ? "timeout" : "scope_close");
+    }
+    if (closing) unwrap(await bounded(closing));
+    callback();
+    assert.equal(calls, 0);
+    assert.equal(timers.pending.size, 0);
+    assert.equal(timers.cleared.length, action.includes("throw") ? 0 : 1);
+    assert.equal(snapshot().tasks.total, 0);
+  });
+}
+
+test("reentrant timer cleanup cannot replace an already-requested timeout", async t => {
+  const timers = controlledTaskTimers(), started = deferred();
+  let scope, closing;
+  const { runtime, snapshot } = await fixture(t, { timers: {
+    setTimeout: timers.setTimeout,
+    clearTimeout(handle) {
+      timers.clearTimeout(handle);
+      closing ??= scope.closeAsync();
+    },
+  } });
+  scope = unwrap(runtime.enterScope("reentrant-deadline-clear"));
+  const handle = unwrap(scope.timeoutTask(25, async signal => {
+    started.resolve();
+    await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+    throw signal.reason;
+  }));
+  await bounded(started.promise);
+  timers.fire();
+  const result = await bounded(handle.completed);
+  assert.equal(result.outcome, "cancelled");
+  assert.equal(result.cancellation.kind, "timeout");
+  unwrap(await bounded(closing));
+  assert.equal(timers.cleared.length, 1);
+  assert.equal(snapshot().tasks.total, 0);
+});
+
+for (const refusedOperation of ["cancel", "join"]) {
+  test("task timeout retains refused " + refusedOperation + " publication without rearming or rerunning", async t => {
+    const timers = controlledTaskTimers(), started = deferred();
+    let refuse = true, calls = 0, joins = 0;
+    const refusal = { outcome: "err", failure: {
+      code: "internal_failure", recoverability: "transient", message: "injected timeout " + refusedOperation + " refusal",
+    } };
+    const { runtime, snapshot } = await fixture(t, {
+      timers, beforeCleanup: () => { refuse = false; },
+      cancelInterceptor() {
+        if (refusedOperation === "cancel" && refuse) return refusal;
+        return undefined;
+      },
+      joinInterceptor(_task, outcome) {
+        joins++;
+        assert.equal(outcome.outcome, "cancelled");
+        assert.equal(outcome.cancellation.kind, "timeout");
+        if (refusedOperation === "join" && refuse) return refusal;
+        return undefined;
+      },
+    });
+    const scope = unwrap(runtime.enterScope("timed-retirement-retry"));
+    const handle = unwrap(scope.timeoutTask(10, async signal => {
+      calls++;
+      started.resolve();
+      await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+      throw signal.reason;
+    }));
+    await bounded(started.promise);
+    timers.fire();
+    const result = await bounded(handle.completed);
+    assert.equal(result.outcome, "err");
+    assert.equal(result.failure.message, refusal.failure.message);
+    assert.equal(snapshot().tasks.total, 1, "a refused publication retains the actual task");
+    assert.equal(timers.pending.size, 0);
+    refuse = false;
+    unwrap(await bounded(handle.cancel()));
+    assert.strictEqual(await handle.completed, result);
+    assert.equal(joins, refusedOperation === "join" ? 2 : 1);
+    assert.equal(calls, 1);
+    assert.equal(timers.scheduled.length, 1);
+    assert.equal(timers.cleared.length, 1);
+    assert.equal(snapshot().tasks.total, 0);
+  });
+}
+
+test("refused task timer cleanup retains ownership until an explicit retry", async t => {
+  const timers = controlledTaskTimers();
+  let attempts = 0, calls = 0, refuse = true;
+  const { runtime, snapshot } = await fixture(t, {
+    beforeCleanup: () => { refuse = false; },
+    timers: {
+      setTimeout: timers.setTimeout,
+      clearTimeout(handle) {
+        attempts++;
+        if (refuse) throw new Error("timer clear refused");
+        timers.clearTimeout(handle);
+      },
+    },
+  });
+  const scope = unwrap(runtime.enterScope("timer-retirement-retry"));
+  const handle = unwrap(scope.timeoutTask(10, () => ++calls));
+  const result = await bounded(handle.completed);
+  assert.equal(result.outcome, "err");
+  assert.equal(result.failure.message, "Browser task timer cleanup failed; retry cancellation or owner closeAsync.");
+  assert.equal(attempts, 1, "cleanup failure is not silently retried by terminal publication");
+  assert.equal(snapshot().tasks.total, 1);
+  assert.equal(timers.pending.size, 1);
+  timers.scheduled[0].callback();
+  refuse = false;
+  unwrap(await bounded(handle.cancel()));
+  assert.strictEqual(await handle.completed, result);
+  assert.equal(calls, 1);
+  assert.equal(attempts, 2);
+  assert.equal(timers.pending.size, 0);
+  assert.equal(snapshot().tasks.total, 0);
+});
+
+test("native host task timeout aborts a parked operation and joins its asynchronous cleanup", async t => {
+  const started = deferred(), cleaning = deferred(), cleanup = deferred();
+  const { runtime, snapshot } = await fixture(t, { beforeCleanup: () => cleanup.resolve() });
+  const scope = unwrap(runtime.enterScope("native-timer-cleanup"));
+  const handle = unwrap(scope.timeoutTask(5, async signal => {
+    started.resolve(signal);
+    try {
+      await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+      throw signal.reason;
+    } finally { cleaning.resolve(); await cleanup.promise; }
+  }));
+  const signal = await bounded(started.promise);
+  await bounded(cleaning.promise);
+  assert.equal(signal.aborted, true);
+  let finished = false;
+  void handle.completed.then(() => { finished = true; });
+  await nextTurn();
+  assert.equal(finished, false);
+  assert.equal(snapshot().tasks.total, 1);
+  cleanup.resolve();
+  const result = await bounded(handle.completed);
+  assert.equal(result.outcome, "cancelled");
+  assert.equal(result.cancellation.kind, "timeout");
+  assert.equal(snapshot().tasks.total, 0);
 });
 
 test("runtime close joins an operation still cleaning up after synchronous child closure", async t => {
