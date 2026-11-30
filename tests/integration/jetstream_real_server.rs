@@ -1154,3 +1154,148 @@ fn jetstream_real_deliver_by_start_time_matches_raw_nats_first_delivery_tick137(
 
     log.end("pass");
 }
+
+/// Exercise non-consuming lookup plus broker-enforced compare-and-swap against
+/// a real JetStream server. An unrelated subject advances the stream revision
+/// without advancing the target subject revision.
+#[test]
+fn jetstream_real_stored_message_read_modify_write() {
+    use asupersync::messaging::jetstream::{JsError, PublishOptions};
+
+    let cfg = RealJetStreamConfig::from_env();
+    if skip_if_disabled(&cfg, "jetstream_real_stored_message_read_modify_write") {
+        return;
+    }
+    let log = Arc::new(JetStreamTestLogger::new(
+        "jetstream_real",
+        "jetstream_real_stored_message_read_modify_write",
+    ));
+    let local_server = cfg
+        .external_url
+        .is_none()
+        .then(|| {
+            LocalJetStreamServer::start(
+                cfg.nats_server_bin.as_deref().expect("nats-server binary"),
+                &log,
+            )
+        })
+        .transpose()
+        .expect("start local nats-server");
+    let url = local_server.as_ref().map_or_else(
+        || cfg.external_url.clone().expect("external URL"),
+        |server| server.url.clone(),
+    );
+    let stream = unique_stream_name("jetstream_read_cas");
+    let subject = unique_subject("read_cas");
+    let other = unique_subject("read_cas_other");
+
+    run_runtime("jetstream-real-read-cas", async move {
+        let cx = Cx::current().expect("runtime task context");
+        let mut first = JetStreamContext::new(
+            NatsClient::connect(&cx, &url).await.expect("first writer"),
+        );
+        let mut second = JetStreamContext::new(
+            NatsClient::connect(&cx, &url).await.expect("second writer"),
+        );
+        first
+            .create_stream(
+                &cx,
+                StreamConfig::new(&stream)
+                    .subjects(&[&subject, &other])
+                    .storage(StorageType::Memory)
+                    .max_messages(64),
+            )
+            .await
+            .expect("create stream");
+        assert!(
+            first
+                .get_last_message(&cx, &stream, &subject)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let first_ack = first
+            .publish_with_options(
+                &cx,
+                &subject,
+                &[0, 255, 128],
+                PublishOptions::new()
+                    .expected_stream(&stream)
+                    .expected_last_subject_sequence(0),
+            )
+            .await
+            .expect("create subject value");
+
+        let previous = second
+            .get_last_message(&cx, &stream, &subject)
+            .await
+            .unwrap()
+            .expect("latest revision");
+        assert_eq!(previous.sequence, first_ack.seq);
+        assert_eq!(previous.payload, [0, 255, 128]);
+        assert!(!previous.published_at.is_empty());
+        assert_eq!(
+            first.get_message(&cx, &stream, first_ack.seq).await.unwrap(),
+            Some(previous.clone())
+        );
+
+        let unrelated = first.publish(&cx, &other, b"unrelated").await.unwrap();
+        assert!(unrelated.seq > previous.sequence);
+        let next_ack = first
+            .publish_with_options(
+                &cx,
+                &subject,
+                b"new value",
+                PublishOptions::new()
+                    .expected_stream(&stream)
+                    .expected_last_subject_sequence(previous.sequence),
+            )
+            .await
+            .expect("subject revision survives unrelated publish");
+        assert!(next_ack.seq > unrelated.seq);
+        assert!(matches!(
+            second
+                .publish_with_options(
+                    &cx,
+                    &subject,
+                    b"stale writer must not win",
+                    PublishOptions::new()
+                        .expected_stream(&stream)
+                        .expected_last_subject_sequence(previous.sequence),
+                )
+                .await,
+            Err(JsError::Api { code: 400, .. })
+        ));
+        let latest = second
+            .get_last_message(&cx, &stream, &subject)
+            .await
+            .unwrap()
+            .expect("latest value");
+        assert_eq!(latest.sequence, next_ack.seq);
+        assert_eq!(latest.payload, b"new value");
+        let info = first.get_stream(&cx, &stream).await.unwrap();
+        assert_eq!(
+            info.state.messages, 3,
+            "failed conditional publication must not append"
+        );
+        assert_eq!(
+            info.state.consumer_count, 0,
+            "direct retrieval must not allocate consumers"
+        );
+        assert!(
+            first
+                .get_message(&cx, &stream, next_ack.seq + 1)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        first
+            .delete_stream(&cx, &stream)
+            .await
+            .expect("delete fixture stream");
+        second.client().close(&cx).await.expect("close second writer");
+        first.client().close(&cx).await.expect("close first writer");
+    });
+    log.end("pass");
+}
