@@ -3548,6 +3548,7 @@ impl Drop for NatsConnection {
 }
 
 const NATS_SUPERVISOR_COMMAND_CAPACITY: usize = 64;
+const NATS_SUPERVISOR_TURN_BUDGET: usize = 64;
 
 /// Client-side keepalive of a supervised [`NatsClient`].
 ///
@@ -4630,6 +4631,50 @@ impl Drop for NatsClient {
     }
 }
 
+type NatsSupervisorEvent = Either<
+    Either<Result<(), NatsError>, ()>,
+    Result<NatsSupervisorCommand, mpsc::RecvError>,
+>;
+
+async fn next_supervisor_event(
+    cx: &Cx,
+    connection: &mut NatsConnection,
+    commands: &mut mpsc::Receiver<NatsSupervisorCommand>,
+    ping_timer: &mut Option<(Time, Pin<Box<crate::time::Sleep>>)>,
+    tick_pending: &mut bool,
+    command_first: &mut bool,
+) -> Result<NatsSupervisorEvent, crate::combinator::select::SelectError> {
+    let mut read = Box::pin(connection.read_more(cx));
+    let io = Box::pin(std::future::poll_fn(move |task| {
+        if *tick_pending {
+            return Poll::Ready(Either::Right(()));
+        }
+        let timer_ready = ping_timer
+            .as_mut()
+            .is_some_and(|(_, sleep)| sleep.as_mut().poll(task).is_ready());
+        if let Poll::Ready(result) = read.as_mut().poll(task) {
+            *tick_pending = timer_ready;
+            return Poll::Ready(Either::Left(result));
+        }
+        if timer_ready {
+            Poll::Ready(Either::Right(()))
+        } else {
+            Poll::Pending
+        }
+    }));
+    let command = Box::pin(commands.recv(cx));
+    let selected = if *command_first {
+        Select::new(command, io).await.map(|selected| match selected {
+            Either::Left(command) => Either::Right(command),
+            Either::Right(io) => Either::Left(io),
+        })
+    } else {
+        Select::new(io, command).await
+    };
+    *command_first = !*command_first;
+    selected
+}
+
 async fn run_nats_supervisor(
     supervisor_cx: &Cx,
     mut connection: NatsConnection,
@@ -4641,8 +4686,21 @@ async fn run_nats_supervisor(
     let mut keepalive = KeepaliveClock::new(supervisor_cx, keepalive);
     // Kept across iterations: a frame loop turn must not re-arm the timer.
     let mut ping_timer: Option<(Time, Pin<Box<crate::time::Sleep>>)> = None;
+    let mut keepalive_tick_pending = false;
+    let mut command_first = true;
+    let mut turns = 0;
     connection.state.supervised.store(true, Ordering::Release);
     loop {
+        // Ready socket reads and queued commands need not ever return Pending.
+        // Bound a supervisor poll so other tasks can enqueue work and cancel it.
+        if turns == NATS_SUPERVISOR_TURN_BUDGET {
+            crate::runtime::yield_now().await;
+            turns = 0;
+        }
+        turns += 1;
+        if nats_checkpoint(supervisor_cx).is_err() {
+            break;
+        }
         let pumped = match connection.flush_dropped_subscriptions(supervisor_cx).await {
             Ok(()) => drain_supervisor_frames(supervisor_cx, &mut connection).await,
             Err(error) => Err(error),
@@ -4656,7 +4714,6 @@ async fn run_nats_supervisor(
                         .fetch_add(processed, Ordering::AcqRel)
                         .saturating_add(processed);
                     answer_process_waiters(&mut process_waiters, epoch);
-                    continue;
                 }
             }
             Err(error) => {
@@ -4679,30 +4736,27 @@ async fn run_nats_supervisor(
         let due = keepalive.as_ref().map(|clock| clock.next_ping);
         if ping_timer.as_ref().map(|(at, _)| *at) != due {
             ping_timer = due.map(|at| (at, Box::pin(nats_deadline_timer(supervisor_cx, at))));
+            keepalive_tick_pending = false;
         }
 
         // All three operations are drop-cancel-safe: mpsc recv leaves the
         // queued command untouched, poll_read commits no bytes while pending,
         // and the keepalive timer outlives the select. A selected command
         // therefore cannot steal socket bytes, and a selected read cannot
-        // lose a command reservation. The socket is always polled before the
-        // timer (`Select` alternates its sides), so a PONG that has arrived
-        // is parsed before a keepalive tick judges the connection.
-        let selected = {
-            let mut read = Box::pin(connection.read_more(supervisor_cx));
-            let timer = &mut ping_timer;
-            let io = Box::pin(std::future::poll_fn(move |task| {
-                if let Poll::Ready(result) = read.as_mut().poll(task) {
-                    return Poll::Ready(Either::Left(result));
-                }
-                match timer.as_mut() {
-                    Some((_, sleep)) => sleep.as_mut().poll(task).map(Either::Right),
-                    None => Poll::Pending,
-                }
-            }));
-            let command = Box::pin(commands.recv(supervisor_cx));
-            Select::new(io, command).await
-        };
+        // lose a command reservation. Alternate priority across completed
+        // turns: a fresh Select always starts with its left side, so its
+        // within-poll alternation cannot prevent a continuously ready socket
+        // from starving commands. A due timer permits one last ready read,
+        // whose buffered PONGs are parsed above before the retained tick runs.
+        let selected = next_supervisor_event(
+            supervisor_cx,
+            &mut connection,
+            &mut commands,
+            &mut ping_timer,
+            &mut keepalive_tick_pending,
+            &mut command_first,
+        )
+        .await;
 
         match selected {
             Ok(Either::Left(Either::Left(Ok(())))) => {}
@@ -4724,6 +4778,7 @@ async fn run_nats_supervisor(
                 // A finished Sleep must not be polled again; the next turn
                 // arms one for the new deadline.
                 ping_timer = None;
+                keepalive_tick_pending = false;
                 let Some(clock) = keepalive.as_mut() else {
                     continue;
                 };

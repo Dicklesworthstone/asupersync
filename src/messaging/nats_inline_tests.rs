@@ -1395,6 +1395,251 @@ fn nats_queue_subscription_capacity_preserves_a_full_wire_burst() {
     server.join().expect("join burst server");
 }
 
+fn native_supervisor_progress_during_ready_reads(worker_threads: usize, keepalive_tick: bool) {
+    use crate::time::{TimerDriverHandle, VirtualClock};
+    use crate::types::{Budget, RegionId, TaskId};
+
+    const FRAMES: usize = 6_000;
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ready-read peer");
+    let addr = listener.local_addr().expect("ready-read peer address");
+    let (commands, mut receiver) = mpsc::channel(4);
+    let (state_tx, state_rx) = std_mpsc::channel::<Arc<SharedState>>();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept ready-read client");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("bound ready-read peer reads");
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .expect("bound ready-read peer writes");
+        stream
+            .write_all(b"INFO {\"server_id\":\"ready-read\",\"max_payload\":1048576}\r\n")
+            .expect("write ready-read INFO");
+        let mut reader = BufReader::new(stream);
+        assert!(read_protocol_line(&mut reader).starts_with("CONNECT "));
+        let _state = state_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("supervisor state witness");
+        let frame = if keepalive_tick {
+            b"PONG\r\n".as_slice()
+        } else {
+            b"+OK\r\n".as_slice()
+        };
+        reader
+            .get_mut()
+            .write_all(&frame.repeat(FRAMES))
+            .expect("fill client receive queue");
+
+        let mut byte = [0];
+        match reader.read(&mut byte) {
+            Ok(0) => {}
+            Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
+            result => panic!("expected client teardown after progress checks: {result:?}"),
+        }
+    });
+
+    let runtime = crate::runtime::RuntimeBuilder::new()
+        .worker_threads(worker_threads)
+        .build()
+        .expect("build ready-read runtime");
+    runtime.block_on(runtime.handle().spawn(async move {
+        let clock = Arc::new(VirtualClock::starting_at(crate::time::raw_wall_now()));
+        let timer = TimerDriverHandle::with_virtual_clock(Arc::clone(&clock));
+        let owner = Cx::new_with_drivers(
+            RegionId::new_for_test(0, 1),
+            TaskId::new_for_test(1, 0),
+            Budget::INFINITE,
+            None,
+            None,
+            None,
+            Some(timer),
+            None,
+        );
+        let config = NatsConfig {
+            host: addr.ip().to_string(),
+            port: addr.port(),
+            auto_reconnect: false,
+            ..Default::default()
+        };
+        let mut tls_floor = false;
+        let mut connection = NatsConnection::connect_with_policy(
+            &owner,
+            config,
+            NatsConnectPolicy::default(),
+            &mut tls_floor,
+        )
+        .await
+        .expect("establish real ready-read transport");
+        let state = Arc::clone(&connection.state);
+        state_tx.send(Arc::clone(&state)).expect("send state witness");
+
+        // Prove the complete burst is already readable before admitting the
+        // supervisor. No sleep or sender scheduling assumption substitutes
+        // for this kernel receive-queue witness, and peek consumes no bytes.
+        let NatsStream::Plain(stream) = &mut connection.stream else {
+            panic!("test requires the real TCP transport");
+        };
+        let mut readable = vec![0; FRAMES * if keepalive_tick { 6 } else { 5 }];
+        let bound = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match stream
+                .try_as_std()
+                .expect("native TCP stream")
+                .peek(&mut readable)
+            {
+                Ok(size) if size == readable.len() => break,
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) => panic!("peek ready-read witness: {error}"),
+            }
+            assert!(
+                std::time::Instant::now() < bound,
+                "receive queue did not fill"
+            );
+            crate::runtime::yield_now().await;
+        }
+        assert_eq!(state.processed_epoch.load(Ordering::Acquire), 0);
+
+        if !keepalive_tick {
+            let (reply, mut response) = oneshot::channel();
+            assert!(
+                commands
+                    .try_send(NatsSupervisorCommand::Close {
+                        cx: owner.clone(),
+                        reply,
+                    })
+                    .is_ok()
+            );
+            run_nats_supervisor(&owner, connection, receiver, NatsKeepalive::disabled()).await;
+            response
+                .recv(&owner)
+                .await
+                .expect("close command receipt")
+                .expect("close ready-read connection");
+            // Close stops the real supervisor loop. Its epoch is now frozen,
+            // so this witness does not depend on when the test is scheduled.
+            assert!(
+                state.processed_epoch.load(Ordering::Acquire) < FRAMES as u64,
+                "queued close starved behind the complete readable burst"
+            );
+            assert!(state.closed.load(Ordering::Acquire));
+            assert!(!state.connected.load(Ordering::Acquire));
+            return;
+        }
+
+        let mut keepalive = KeepaliveClock::new(
+            &owner,
+            NatsKeepalive::new(Duration::from_millis(10), 1),
+        )
+        .expect("enabled keepalive clock");
+        let deadline = keepalive.next_ping;
+        let mut ping_timer = Some((deadline, Box::pin(nats_deadline_timer(&owner, deadline))));
+        let mut tick_pending = false;
+        let mut command_first = true;
+        assert!(matches!(
+            next_supervisor_event(
+                &owner,
+                &mut connection,
+                &mut receiver,
+                &mut ping_timer,
+                &mut tick_pending,
+                &mut command_first,
+            )
+            .await,
+            Ok(Either::Left(Either::Left(Ok(()))))
+        ));
+        let mut processed = drain_supervisor_frames(&owner, &mut connection)
+            .await
+            .expect("dispatch first ready batch");
+        state.pings_sent.store(
+            state.pongs.load(Ordering::Acquire) + 1,
+            Ordering::Release,
+        );
+        assert_eq!(connection.unanswered_pings(), 1);
+        clock.advance(20_000_000);
+        assert!(matches!(
+            next_supervisor_event(
+                &owner,
+                &mut connection,
+                &mut receiver,
+                &mut ping_timer,
+                &mut tick_pending,
+                &mut command_first,
+            )
+            .await,
+            Ok(Either::Left(Either::Left(Ok(()))))
+        ));
+        assert!(tick_pending, "due keepalive survives the final ready read");
+        processed += drain_supervisor_frames(&owner, &mut connection)
+            .await
+            .expect("dispatch final ready batch before keepalive");
+        assert_eq!(connection.unanswered_pings(), 0);
+        let (reply, _response) = oneshot::channel();
+        assert!(
+            commands
+                .try_send(NatsSupervisorCommand::Process {
+                    after_epoch: 0,
+                    reply,
+                })
+                .is_ok()
+        );
+        assert!(matches!(
+            next_supervisor_event(
+                &owner,
+                &mut connection,
+                &mut receiver,
+                &mut ping_timer,
+                &mut tick_pending,
+                &mut command_first,
+            )
+            .await,
+            Ok(Either::Right(Ok(NatsSupervisorCommand::Process { .. })))
+        ));
+        assert!(matches!(
+            next_supervisor_event(
+                &owner,
+                &mut connection,
+                &mut receiver,
+                &mut ping_timer,
+                &mut tick_pending,
+                &mut command_first,
+            )
+            .await,
+            Ok(Either::Left(Either::Right(())))
+        ));
+        assert!(matches!(
+            keepalive.tick(&owner, connection.unanswered_pings()),
+            KeepaliveTick::Ping(_)
+        ));
+        assert!(
+            processed > 0 && processed < FRAMES as u64,
+            "NATS_SUPERVISOR_PROGRESS workers={worker_threads} keepalive={keepalive_tick} \
+             kernel_ready_frames={FRAMES} processed_before_control={processed}"
+        );
+        connection
+            .close(&owner)
+            .await
+            .expect("close ready-read connection");
+        assert!(state.closed.load(Ordering::Acquire));
+        assert!(!state.connected.load(Ordering::Acquire));
+    }));
+    server.join().expect("join ready-read peer");
+}
+
+#[test]
+fn nats_native_supervisor_commands_progress_before_ready_input_is_exhausted() {
+    for worker_threads in [1, 2] {
+        native_supervisor_progress_during_ready_reads(worker_threads, false);
+    }
+}
+
+#[test]
+fn nats_native_supervisor_keepalive_progresses_before_ready_input_is_exhausted() {
+    for worker_threads in [1, 2] {
+        native_supervisor_progress_during_ready_reads(worker_threads, true);
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn direct_subscription_receive_finishes_backpressured_pongs_before_returning_data() {
