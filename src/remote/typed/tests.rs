@@ -442,3 +442,309 @@ fn missing_capability_or_cancellation_refuses_before_application_serialization()
         Err(TypedRemoteError::Remote(RemoteError::Cancelled(actual))) if actual == reason));
     assert_eq!(ENCODE_CALLS.load(Ordering::SeqCst), 0);
 }
+
+fn typed_admission_budget(
+    peer: &str,
+    max_in_flight: usize,
+    max_request_bytes: usize,
+) -> crate::distributed::remote_owned::RemoteServiceAdmission {
+    use crate::distributed::remote_owned::{
+        RemoteAdmissionLimits, RemotePeerLimits, RemotePriorityPolicy, RemoteQueueLimits,
+        RemoteServiceAdmission,
+    };
+    RemoteServiceAdmission::new_prioritized(
+        RemoteAdmissionLimits {
+            max_peers: 1,
+            max_in_flight,
+            max_input_bytes: 8192,
+        },
+        [(
+            NodeId::new(peer),
+            RemotePeerLimits {
+                max_in_flight: 1,
+                max_input_bytes: 8192,
+                max_request_bytes,
+            },
+        )],
+        RemoteQueueLimits {
+            max_waiters: 2,
+            max_input_bytes: 16384,
+            max_waiters_per_peer: 2,
+            max_input_bytes_per_peer: 16384,
+        },
+        RemotePriorityPolicy { max_bypass: 2 },
+    )
+    .unwrap()
+}
+
+#[test]
+fn typed_admission_registration_preserves_negotiated_schemas_and_atomic_refusal() {
+    use crate::cx::ChildRegionSpec;
+    use crate::distributed::remote_owned::RemotePriority;
+
+    struct InvalidAdmissionName;
+    impl TypedRemoteComputation for InvalidAdmissionName {
+        const NAME: &'static str = "";
+        type Input = (u64, u64);
+        type Output = u64;
+    }
+
+    let mut ordinary = RemoteComputationRegistry::new();
+    ordinary
+        .register_typed_json::<Add, _, _>(TypedRemoteLimits::default(), |_, (a, b)| async move {
+            TypedRemoteOutcome::Success(a + b)
+        })
+        .unwrap();
+    let expected = ordinary.schema_registry().fingerprint();
+    for mode in 0..3 {
+        let admission = typed_admission_budget("typed-origin", 1, 8192);
+        let mut registry = RemoteComputationRegistry::new();
+        let handler = |_, (a, b)| async move { TypedRemoteOutcome::Success(a + b) };
+        match mode {
+            0 => admission.register_typed_json::<Add, _, _>(
+                &mut registry,
+                TypedRemoteLimits::default(),
+                ChildRegionSpec::inherit(),
+                handler,
+            ),
+            1 => admission.register_typed_json_waiting::<Add, _, _>(
+                &mut registry,
+                TypedRemoteLimits::default(),
+                ChildRegionSpec::inherit(),
+                std::time::Duration::from_secs(1),
+                handler,
+            ),
+            _ => admission.register_typed_json_waiting_with_priority::<Add, _, _>(
+                &mut registry,
+                TypedRemoteLimits::default(),
+                ChildRegionSpec::inherit(),
+                std::time::Duration::from_secs(1),
+                RemotePriority::Urgent,
+                handler,
+            ),
+        }
+        .unwrap();
+        assert_eq!(registry.schema_registry().fingerprint(), expected);
+        assert_eq!(registry.len(), 1);
+        assert!(matches!(
+            admission.register_typed_json::<Add, _, _>(
+                &mut registry,
+                TypedRemoteLimits::default(),
+                ChildRegionSpec::inherit(),
+                |_, (a, b)| async move { TypedRemoteOutcome::Success(a + b) },
+            ),
+            Err(TypedRemoteError::Registration(_))
+        ));
+        assert!(matches!(
+            admission.register_typed_json::<InvalidAdmissionName, _, _>(
+                &mut registry,
+                TypedRemoteLimits::default(),
+                ChildRegionSpec::inherit(),
+                |_, (a, b)| async move { TypedRemoteOutcome::Success(a + b) },
+            ),
+            Err(TypedRemoteError::InvalidName)
+        ));
+        assert_eq!(registry.schema_registry().fingerprint(), expected);
+        assert_eq!(registry.len(), 1);
+        assert_eq!(admission.usage().in_flight, 0);
+        assert_eq!(admission.queue_usage().waiters, 0);
+    }
+}
+
+static ADMISSION_DECODE_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Serialize)]
+struct AdmissionDecodeProbe(u64);
+impl HasSchema for AdmissionDecodeProbe {
+    fn schema() -> SchemaDescriptor {
+        u64::schema()
+    }
+}
+impl<'de> Deserialize<'de> for AdmissionDecodeProbe {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        ADMISSION_DECODE_CALLS.fetch_add(1, Ordering::SeqCst);
+        u64::deserialize(deserializer).map(Self)
+    }
+}
+struct AdmittedProbe;
+impl TypedRemoteComputation for AdmittedProbe {
+    const NAME: &'static str = "typed.admitted-probe";
+    type Input = AdmissionDecodeProbe;
+    type Output = u64;
+}
+
+async fn dispatch_admitted_probe(
+    cx: &Cx,
+    registry: &RemoteComputationRegistry,
+    bytes: Vec<u8>,
+) -> Result<RemoteOutcome, RemoteComputationDispatchError> {
+    let peer = NodeId::new("typed-origin");
+    let mut policy = RemotePeerAdmissionPolicy::new(
+        RemoteProtocolVersion::V3,
+        registry.schema_registry().clone(),
+    );
+    policy.grant_peer(peer.clone(), [AdmittedProbe::NAME]).unwrap();
+    let session = policy.admit(&policy.hello_for(peer.clone())).unwrap();
+    registry
+        .dispatch(
+            cx,
+            &session,
+            SpawnRequest {
+                remote_task_id: RemoteTaskId::from_raw(88),
+                computation: ComputationName::new(AdmittedProbe::NAME),
+                input: RemoteInput::new(bytes),
+                lease: std::time::Duration::from_secs(30),
+                idempotency_key: IdempotencyKey::from_raw(88),
+                budget: None,
+                origin_node: peer,
+                origin_region: cx.region_id(),
+                origin_task: cx.task_id(),
+            },
+        )
+        .await
+}
+
+#[test]
+fn typed_admission_refusal_precedes_custom_decoding_and_codec_errors_release_capacity() {
+    use crate::cx::ChildRegionSpec;
+
+    ADMISSION_DECODE_CALLS.store(0, Ordering::SeqCst);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let call = PreparedTypedRemoteCall::<AdmittedProbe>::encode(
+        &AdmissionDecodeProbe(42),
+        TypedRemoteLimits::default(),
+    )
+    .unwrap();
+    let bytes = call.encoded_input().to_vec();
+    assert!(bytes.len() > 1);
+    for (peer, slots, request_limit, closed) in [
+        ("typed-origin", 0, 8192, false),
+        ("typed-origin", 1, bytes.len() - 1, false),
+        ("another-peer", 1, 8192, false),
+        ("typed-origin", 1, 8192, true),
+    ] {
+        let admission = typed_admission_budget(peer, slots, request_limit);
+        let observed = Arc::clone(&calls);
+        let mut registry = RemoteComputationRegistry::new();
+        admission
+            .register_typed_json::<AdmittedProbe, _, _>(
+                &mut registry,
+                TypedRemoteLimits::default(),
+                ChildRegionSpec::inherit(),
+                move |_, value| {
+                    observed.fetch_add(1, Ordering::SeqCst);
+                    async move { TypedRemoteOutcome::Success(value.0) }
+                },
+            )
+            .unwrap();
+        if closed {
+            assert!(admission.close_admission());
+        }
+        let result = ready(dispatch_admitted_probe(&Cx::for_testing(), &registry, bytes.clone()));
+        assert!(matches!(
+            result,
+            Ok(RemoteOutcome::Failed(message)) if message.contains("remote service admission refused")
+        ));
+        assert_eq!(admission.usage().in_flight, 0);
+        assert_eq!(admission.usage().input_bytes, 0);
+        assert_eq!(admission.queue_usage().waiters, 0);
+    }
+    assert_eq!(ADMISSION_DECODE_CALLS.load(Ordering::SeqCst), 0);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    let admission = typed_admission_budget("typed-origin", 1, 8192);
+    let observed = Arc::clone(&calls);
+    let mut registry = RemoteComputationRegistry::new();
+    admission
+        .register_typed_json::<AdmittedProbe, _, _>(
+            &mut registry,
+            TypedRemoteLimits::default(),
+            ChildRegionSpec::inherit(),
+            move |_, value| {
+                observed.fetch_add(1, Ordering::SeqCst);
+                async move { TypedRemoteOutcome::Success(value.0) }
+            },
+        )
+        .unwrap();
+    let cx = Cx::for_testing();
+    let reason = CancelReason::user("cancel typed admission before decoding");
+    cx.cancel_with_reason(reason.clone());
+    assert!(matches!(
+        ready(dispatch_admitted_probe(&cx, &registry, bytes.clone())),
+        Ok(RemoteOutcome::Cancelled(actual)) if actual == reason
+    ));
+    assert_eq!(ADMISSION_DECODE_CALLS.load(Ordering::SeqCst), 0);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(admission.usage().in_flight, 0);
+
+    // The actual admitted child must reject metadata before custom decoding,
+    // retire its original-envelope charge, then accept a healthy request.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let runtime = crate::runtime::RuntimeBuilder::current_thread().build().unwrap();
+        let observed_calls = Arc::clone(&calls);
+        runtime.block_on(async move {
+            let cx = Cx::current().unwrap();
+            let mut task = cx
+                .spawn(move |cx| async move {
+                    let admission = typed_admission_budget("typed-origin", 1, 8192);
+                    let charge = bytes.len();
+                    let seen = admission.clone();
+                    let parent = cx.region_id();
+                    let observed = Arc::clone(&observed_calls);
+                    let mut registry = RemoteComputationRegistry::new();
+                    admission
+                        .register_typed_json::<AdmittedProbe, _, _>(
+                            &mut registry,
+                            TypedRemoteLimits::default(),
+                            ChildRegionSpec::inherit(),
+                            move |child, value| {
+                                assert_ne!(child.region_id(), parent);
+                                assert_eq!(seen.usage().in_flight, 1);
+                                assert_eq!(seen.usage().input_bytes, charge);
+                                observed.fetch_add(1, Ordering::SeqCst);
+                                async move { TypedRemoteOutcome::Success(value.0) }
+                            },
+                        )
+                        .unwrap();
+                    let mut bad: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    bad["input_schema"] = serde_json::json!(0);
+                    assert!(matches!(
+                        dispatch_admitted_probe(&cx, &registry, serde_json::to_vec(&bad).unwrap()).await,
+                        Err(RemoteComputationDispatchError::Execution(RemoteError::SerializationError(message)))
+                            if message.contains("request schema mismatch")
+                    ));
+                    assert_eq!(ADMISSION_DECODE_CALLS.load(Ordering::SeqCst), 0);
+                    assert_eq!(observed_calls.load(Ordering::SeqCst), 0);
+                    assert_eq!(admission.usage().in_flight, 0);
+                    assert_eq!(admission.usage().input_bytes, 0);
+                    let RemoteOutcome::Success(output) =
+                        dispatch_admitted_probe(&cx, &registry, bytes).await.unwrap()
+                    else {
+                        panic!("healthy typed request must recover after codec refusal");
+                    };
+                    assert_eq!(
+                        decode_value::<u64>(
+                            Signature::of::<AdmittedProbe>().unwrap(),
+                            TypedRemoteStage::Response,
+                            &output,
+                            TypedRemoteLimits::default(),
+                        )
+                        .unwrap(),
+                        42,
+                    );
+                    assert_eq!(ADMISSION_DECODE_CALLS.load(Ordering::SeqCst), 1);
+                    assert_eq!(observed_calls.load(Ordering::SeqCst), 1);
+                    assert_eq!(admission.usage().in_flight, 0);
+                    assert_eq!(admission.usage().input_bytes, 0);
+                })
+                .unwrap();
+            crate::time::timeout(cx.now(), std::time::Duration::from_secs(10), task.join(&cx))
+                .await
+                .expect("typed admitted child test watchdog")
+                .expect("typed admitted child test task");
+        });
+        assert!(runtime.diagnostics().find_leaked_obligations().is_empty());
+        assert!(runtime.shutdown_timeout(std::time::Duration::from_secs(3)));
+    }
+}

@@ -32,6 +32,7 @@ use std::sync::Arc;
 #[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
 use std::time::Duration;
 
+mod admission;
 mod owned;
 #[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
 pub(crate) use owned::TypedRemoteReportDecoder;
@@ -405,8 +406,8 @@ fn decode_value<T: DeserializeOwned>(
 // The negotiated registry commits to this opt-in codec and version as well as
 // its decoded payload types. A raw registration of the same I/O types does not
 // accidentally advertise the typed-JSON adapter's dispatch contract.
-struct RequestSchema<C>(PhantomData<fn() -> C>);
-struct ResponseSchema<C>(PhantomData<fn() -> C>);
+pub(crate) struct RequestSchema<C>(PhantomData<fn() -> C>);
+pub(crate) struct ResponseSchema<C>(PhantomData<fn() -> C>);
 
 impl<C: TypedRemoteComputation> HasSchema for RequestSchema<C> {
     fn schema() -> SchemaDescriptor {
@@ -429,6 +430,75 @@ impl<C: TypedRemoteComputation> HasSchema for ResponseSchema<C> {
                 ("decoded_output", C::Output::schema()),
             ],
         )
+    }
+}
+
+// The same typed codec is used inside ordinary, admitted, and durable handlers.
+// Cloning shares only the application factory; each call owns its envelope and
+// runs under the Cx supplied by its registration policy.
+pub(crate) struct TypedRemoteHandler<C, F> {
+    signature: Signature,
+    limits: TypedRemoteLimits,
+    handler: Arc<F>,
+    marker: PhantomData<fn() -> C>,
+}
+
+impl<C, F> Clone for TypedRemoteHandler<C, F> {
+    fn clone(&self) -> Self {
+        Self {
+            signature: self.signature,
+            limits: self.limits,
+            handler: Arc::clone(&self.handler),
+            marker: PhantomData,
+        }
+    }
+}
+
+impl<C: TypedRemoteComputation, F> TypedRemoteHandler<C, F> {
+    pub(crate) fn new(limits: TypedRemoteLimits, handler: F) -> Result<Self, TypedRemoteError> {
+        Ok(Self {
+            signature: Signature::of::<C>()?,
+            limits,
+            handler: Arc::new(handler),
+            marker: PhantomData,
+        })
+    }
+
+    pub(crate) async fn call<Fut>(
+        self,
+        cx: Cx,
+        invocation: super::RemoteComputationInvocation,
+    ) -> Result<RemoteOutcome, RemoteError>
+    where
+        F: Fn(Cx, C::Input) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = TypedRemoteOutcome<C::Output>> + Send + 'static,
+    {
+        if let Some(reason) = caller_cancellation(&cx) {
+            return Ok(RemoteOutcome::Cancelled(reason));
+        }
+        let input = decode_value::<C::Input>(
+            self.signature,
+            TypedRemoteStage::Request,
+            invocation.request().input.data(),
+            self.limits,
+        )
+        .map_err(codec_dispatch_error)?;
+        // A custom deserializer may have cooperated with an external
+        // cancellation request. Never start its handler after that request
+        // becomes observable.
+        if let Some(reason) = caller_cancellation(&cx) {
+            return Ok(RemoteOutcome::Cancelled(reason));
+        }
+        match (self.handler)(cx, input).await {
+            TypedRemoteOutcome::Success(value) => {
+                encode_value(self.signature, TypedRemoteStage::Response, &value, self.limits)
+                    .map(RemoteOutcome::Success)
+                    .map_err(codec_dispatch_error)
+            }
+            TypedRemoteOutcome::Failed(message) => Ok(RemoteOutcome::Failed(message)),
+            TypedRemoteOutcome::Cancelled(reason) => Ok(RemoteOutcome::Cancelled(reason)),
+            TypedRemoteOutcome::Panicked(message) => Ok(RemoteOutcome::Panicked(message)),
+        }
     }
 }
 
@@ -472,45 +542,10 @@ impl RemoteComputationRegistry {
         F: Fn(Cx, C::Input) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = TypedRemoteOutcome<C::Output>> + Send + 'static,
     {
-        let signature = Signature::of::<C>()?;
-        let handler = Arc::new(handler);
+        let handler = TypedRemoteHandler::<C, F>::new(limits, handler)?;
         self.register::<RequestSchema<C>, ResponseSchema<C>, _, _>(
             C::NAME,
-            move |cx, invocation| {
-                let handler = Arc::clone(&handler);
-                async move {
-                    if let Some(reason) = caller_cancellation(&cx) {
-                        return Ok(RemoteOutcome::Cancelled(reason));
-                    }
-                    let input = decode_value::<C::Input>(
-                        signature,
-                        TypedRemoteStage::Request,
-                        invocation.request().input.data(),
-                        limits,
-                    )
-                    .map_err(codec_dispatch_error)?;
-                    // A custom deserializer may have cooperated with an
-                    // external cancellation request; never start its handler
-                    // after that request has become observable.
-                    if let Some(reason) = caller_cancellation(&cx) {
-                        return Ok(RemoteOutcome::Cancelled(reason));
-                    }
-                    match handler(cx, input).await {
-                        TypedRemoteOutcome::Success(value) => {
-                            encode_value(signature, TypedRemoteStage::Response, &value, limits)
-                                .map(RemoteOutcome::Success)
-                                .map_err(codec_dispatch_error)
-                        }
-                        TypedRemoteOutcome::Failed(message) => Ok(RemoteOutcome::Failed(message)),
-                        TypedRemoteOutcome::Cancelled(reason) => {
-                            Ok(RemoteOutcome::Cancelled(reason))
-                        }
-                        TypedRemoteOutcome::Panicked(message) => {
-                            Ok(RemoteOutcome::Panicked(message))
-                        }
-                    }
-                }
-            },
+            move |cx, invocation| handler.clone().call(cx, invocation),
         )?;
         Ok(())
     }

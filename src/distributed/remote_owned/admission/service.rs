@@ -257,84 +257,106 @@ impl RemoteServiceAdmission {
         F: Fn(Cx, RemoteComputationInvocation) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<RemoteOutcome, RemoteError>> + Send + 'static,
     {
-        let budget = self.budget.clone();
+        let admission = self.clone();
         let handler = Arc::new(handler);
         registry.register::<I, O, _, _>(name, move |cx, invocation| {
-            let budget = budget.clone();
-            let handler = Arc::clone(&handler);
-            let spec = child.clone();
-            async move {
-                if cx.checkpoint().is_err() {
-                    return Ok(cancelled(&cx));
-                }
-                let permit = if let Some((timeout, priority)) = wait {
-                    match budget
-                        .reserve_with_priority(
-                            &cx,
-                            invocation.peer_node(),
-                            invocation.request().input.len(),
-                            timeout,
-                            priority,
-                        )
-                        .await
-                    {
-                        Ok(reservation) => reservation.permit,
-                        Err(RemoteReserveError::Cancelled) => return Ok(cancelled(&cx)),
-                        Err(error) => {
-                            return Ok(RemoteOutcome::Failed(format!(
-                                "remote service admission refused: {error}"
-                            )));
-                        }
-                    }
-                } else {
-                    match budget.acquire(invocation.peer_node(), invocation.request().input.len()) {
-                        Ok(permit) => permit,
-                        Err(error) => {
-                            return Ok(RemoteOutcome::Failed(format!(
-                                "remote service admission refused: {error}"
-                            )));
-                        }
-                    }
-                };
-                // The complete coordinator future is destroyed before its charge.
-                // Dropping the waiter aborts the coordinator, whose own
-                // cancellation path awaits the actual child-region close.
-                let task = cx
-                    .spawn(
-                        move |owner| crate::distributed::remote_owned::AdmittedProxy {
-                            future: execute(owner, invocation, spec, handler),
-                            _admission: Some(permit),
-                            // Inbound service admission is charged by its permit alone;
-                            // no outbound native credit travels with the result.
-                            _retention: None,
-                        },
-                    )
-                    .map_err(|_| setup_error("remote service coordinator admission refused"))?;
-                let mut coordinator = Coordinator { task, cx: &cx };
-                let mut cancel = std::pin::pin!(cx.cancelled());
-                let first = poll_fn(|context| {
-                    if cancel.as_mut().poll(context).is_ready() {
-                        return Poll::Ready(None);
-                    }
-                    coordinator.task.poll_join(context).map(Some)
-                })
-                .await;
-                let result = match first {
-                    Some(result) => result,
-                    None => {
-                        let _ = cx.checkpoint(); // Acknowledge before asynchronous drain.
-                        coordinator.cancel();
-                        let result = coordinator.task.join(&cx).await;
-                        let _ = cx.checkpoint();
-                        result
-                    }
-                };
-                match result {
-                    Ok(result) => result.into_inner(),
-                    Err(error) => Ok(join_outcome(error)),
+            admission.clone().dispatch_registered(
+                cx,
+                invocation,
+                child.clone(),
+                wait,
+                Arc::clone(&handler),
+            )
+        })
+    }
+
+    // Shared by registration and durable typed composition. The invocation
+    // already comes from authenticated registry dispatch. Keeping the complete
+    // admission/coordinator/close operation here lets a durable caller persist
+    // only the outcome after subtree drain, while journal replays bypass new
+    // handler admission entirely.
+    pub(crate) async fn dispatch_registered<F, Fut>(
+        self,
+        cx: Cx,
+        invocation: RemoteComputationInvocation,
+        child: ChildRegionSpec,
+        wait: Option<(Duration, RemotePriority)>,
+        handler: Arc<F>,
+    ) -> Result<RemoteOutcome, RemoteError>
+    where
+        F: Fn(Cx, RemoteComputationInvocation) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<RemoteOutcome, RemoteError>> + Send + 'static,
+    {
+        let budget = self.budget;
+        if cx.checkpoint().is_err() {
+            return Ok(cancelled(&cx));
+        }
+        let permit = if let Some((timeout, priority)) = wait {
+            match budget
+                .reserve_with_priority(
+                    &cx,
+                    invocation.peer_node(),
+                    invocation.request().input.len(),
+                    timeout,
+                    priority,
+                )
+                .await
+            {
+                Ok(reservation) => reservation.permit,
+                Err(RemoteReserveError::Cancelled) => return Ok(cancelled(&cx)),
+                Err(error) => {
+                    return Ok(RemoteOutcome::Failed(format!(
+                        "remote service admission refused: {error}"
+                    )));
                 }
             }
+        } else {
+            match budget.acquire(invocation.peer_node(), invocation.request().input.len()) {
+                Ok(permit) => permit,
+                Err(error) => {
+                    return Ok(RemoteOutcome::Failed(format!(
+                        "remote service admission refused: {error}"
+                    )));
+                }
+            }
+        };
+        // The complete coordinator future is destroyed before its charge.
+        // Dropping the waiter aborts the coordinator, whose own
+        // cancellation path awaits the actual child-region close.
+        let task = cx
+            .spawn(
+                move |owner| crate::distributed::remote_owned::AdmittedProxy {
+                    future: execute(owner, invocation, child, handler),
+                    _admission: Some(permit),
+                    // Inbound service admission is charged by its permit alone;
+                    // no outbound native credit travels with the result.
+                    _retention: None,
+                },
+            )
+            .map_err(|_| setup_error("remote service coordinator admission refused"))?;
+        let mut coordinator = Coordinator { task, cx: &cx };
+        let mut cancel = std::pin::pin!(cx.cancelled());
+        let first = poll_fn(|context| {
+            if cancel.as_mut().poll(context).is_ready() {
+                return Poll::Ready(None);
+            }
+            coordinator.task.poll_join(context).map(Some)
         })
+        .await;
+        let result = match first {
+            Some(result) => result,
+            None => {
+                let _ = cx.checkpoint(); // Acknowledge before asynchronous drain.
+                coordinator.cancel();
+                let result = coordinator.task.join(&cx).await;
+                let _ = cx.checkpoint();
+                result
+            }
+        };
+        match result {
+            Ok(result) => result.into_inner(),
+            Err(error) => Ok(join_outcome(error)),
+        }
     }
 }
 
@@ -445,12 +467,14 @@ where
     };
     let close = child.close_with_outcome().await;
     if result.is_none() {
-        result = Some(match task.as_mut().expect("started handler").try_join() {
-            Ok(Some(value)) => value,
+        // Region close precedes publication of the task's join result: another
+        // worker can reach this point before the scheduler opens the task's
+        // retirement barrier. Keep the admission charge and wait for that
+        // publication instead of inventing a missing-terminal-result failure.
+        let task = task.as_mut().expect("started handler");
+        result = Some(match poll_fn(|context| task.poll_join(context)).await {
+            Ok(value) => value,
             Err(error) => Ok(join_outcome(error)),
-            Ok(None) => Err(setup_error(
-                "remote service handler has no terminal result after close",
-            )),
         });
     }
     drop(task);

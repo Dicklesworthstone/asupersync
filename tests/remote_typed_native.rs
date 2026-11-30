@@ -112,6 +112,18 @@ impl Drop for Fixture {
 }
 impl Fixture {
     async fn new(cx: &Cx, runtime: RuntimeHandle) -> Self {
+        Self::with_extra_registration(cx, runtime, |_, _, _| Vec::new()).await
+    }
+
+    async fn with_extra_registration(
+        cx: &Cx,
+        runtime: RuntimeHandle,
+        register: impl FnOnce(
+            &mut RemoteComputationRegistry,
+            &Arc<Gate>,
+            &Arc<AtomicUsize>,
+        ) -> Vec<&'static str>,
+    ) -> Self {
         let certificate = Certificate::from_pem(include_bytes!("fixtures/tls/server.crt"))
             .unwrap()
             .remove(0);
@@ -182,6 +194,8 @@ impl Fixture {
                 ))
             })
             .unwrap();
+        let mut allowed = vec![Add::NAME, Wait::NAME, Large::NAME, "raw.echo"];
+        allowed.extend(register(&mut registry, &gate, &calls));
         let mut policy = RemotePeerAdmissionPolicy::new(
             RemoteProtocolVersion::V3,
             registry.schema_registry().clone(),
@@ -190,7 +204,7 @@ impl Fixture {
             .grant_tls_peer(
                 NodeId::new("origin"),
                 pins,
-                [Add::NAME, Wait::NAME, Large::NAME, "raw.echo"],
+                allowed,
             )
             .unwrap();
         let hello = policy.hello_for(NodeId::new("origin"));
@@ -765,3 +779,5 @@ fn typed_owned_cancelled_and_dropped_observations_preserve_the_later_cleanup_rep
 
 #[path = "remote_typed_native/admitted_owned.rs"]
 mod admitted_owned;
+#[path = "remote_typed_native/service_admission.rs"]
+mod service_admission;
