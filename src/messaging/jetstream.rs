@@ -1881,6 +1881,7 @@ impl JetStreamContext {
             prefix: self.prefix.clone(),
             pending_acks: Arc::new(AtomicUsize::new(0)),
             max_ack_pending: local_max_ack_pending(config.max_ack_pending),
+            pull_delivery_reserved: Mutex::new(0),
             pull_rate_limiter: PullRateLimiter::new(),
         })
     }
@@ -2076,6 +2077,7 @@ impl JetStreamContext {
             prefix: self.prefix.clone(),
             pending_acks: Arc::new(AtomicUsize::new(0)),
             max_ack_pending,
+            pull_delivery_reserved: Mutex::new(0),
             pull_rate_limiter: PullRateLimiter::new(),
         })
     }
@@ -2565,6 +2567,7 @@ impl PushConsumerInfo {
             prefix,
             pending_acks: Arc::new(AtomicUsize::new(0)),
             max_ack_pending: self.max_ack_pending,
+            pull_delivery_reserved: Mutex::new(0),
             pull_rate_limiter: PullRateLimiter::new(),
         }
     }
@@ -2862,8 +2865,55 @@ pub struct Consumer {
     pending_acks: Arc<AtomicUsize>,
     /// Maximum pending acks allowed (from ConsumerConfig).
     max_ack_pending: usize,
+    /// Reserved slots for in-flight pulls, not yet returned as messages.
+    /// All increments of pending_acks and reservation changes use this lock.
+    /// Acknowledgment and Drop only decrement pending_acks.
+    pull_delivery_reserved: Mutex<usize>,
     /// Pull rate limiter to prevent DoS via rapid pull requests.
     pull_rate_limiter: PullRateLimiter,
+}
+
+/// A pull's unused delivery credits. Conversion into a delivered message
+/// transfers one slot from reserved to pending without an admission gap.
+/// No lock is held across I/O, and dropping an unfinished request releases
+/// only the slots it has not transferred to messages.
+struct PullDeliveryCredit<'a> {
+    consumer: &'a Consumer,
+    remaining: usize,
+}
+
+impl PullDeliveryCredit<'_> {
+    fn admit(&mut self, mut message: JsMessage) -> Result<JsMessage, JsError> {
+        if self.remaining == 0 {
+            return Err(JsError::Nats(NatsError::Protocol(
+                "JetStream response exceeded reserved delivery credit".to_string(),
+            )));
+        }
+        debug_assert!(message.pending_acks.is_none());
+        let mut reserved = self
+            .consumer
+            .pull_delivery_reserved
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.consumer.pending_acks.fetch_add(1, Ordering::AcqRel);
+        *reserved -= 1;
+        self.remaining -= 1;
+        message.pending_acks = Some(Arc::clone(&self.consumer.pending_acks));
+        Ok(message)
+    }
+}
+
+impl Drop for PullDeliveryCredit<'_> {
+    fn drop(&mut self) {
+        if self.remaining != 0 {
+            let mut reserved = self
+                .consumer
+                .pull_delivery_reserved
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *reserved -= self.remaining;
+        }
+    }
 }
 
 impl fmt::Debug for Consumer {
@@ -2936,44 +2986,66 @@ impl Consumer {
         self.pending_acks.load(Ordering::Relaxed)
     }
 
-    /// Check if we can accept more messages based on max_ack_pending limit.
+    /// Check whether there is unreserved capacity for another delivery.
+    ///
+    /// Outstanding pull requests hold credit until they return or retire.
+    /// This is a snapshot, not a reservation.
     #[must_use]
     pub fn can_accept_message(&self) -> bool {
-        self.pending_acks.load(Ordering::Relaxed) < self.max_ack_pending
+        let reserved = self
+            .pull_delivery_reserved
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.available_delivery_credit(*reserved) > 0
     }
 
-    /// Admits a pulled message under `max_ack_pending`, or drops it.
-    ///
-    /// A refused message is dropped with its counter handle detached:
-    /// `increment_pending` already rolled back its own increment, and the
-    /// message's `Drop` decrementing again freed a slot held by another
-    /// outstanding message (br-asupersync-pm29wb).
-    fn admit_pulled_message(&self, mut js_msg: JsMessage) -> Option<JsMessage> {
-        if self.increment_pending() {
-            return Some(js_msg);
+    fn available_delivery_credit(&self, reserved: usize) -> usize {
+        self.max_ack_pending
+            .saturating_sub(self.pending_acks.load(Ordering::Acquire))
+            .saturating_sub(reserved)
+    }
+
+    fn pull_credit_exhausted(&self) -> JsError {
+        JsError::Api {
+            code: 429,
+            description: format!(
+                "local JetStream delivery credit exhausted: max_ack_pending={}",
+                self.max_ack_pending
+            ),
         }
-        warn!(
-            stream = %self.stream,
-            consumer = %self.name,
-            pending = self.pending_acks(),
-            max_ack_pending = self.max_ack_pending,
-            sequence = js_msg.sequence,
-            "JetStream flow control: dropping message - max_ack_pending exceeded"
-        );
-        js_msg.pending_acks = None;
-        None
     }
 
-    /// Increment pending ack count (called when receiving a message).
+    /// Reserve capacity before creating a response inbox or asking the broker
+    /// to deliver data. Concurrent pulls of the same Consumer cannot promise
+    /// the same slot, even when they use different NATS connections.
+    fn reserve_pull_delivery(&self, requested: usize) -> Result<PullDeliveryCredit<'_>, JsError> {
+        let mut reserved = self
+            .pull_delivery_reserved
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let remaining = requested.min(self.available_delivery_credit(*reserved));
+        if remaining == 0 {
+            return Err(self.pull_credit_exhausted());
+        }
+        *reserved += remaining;
+        Ok(PullDeliveryCredit {
+            consumer: self,
+            remaining,
+        })
+    }
+
+    /// Increment pending ack count for an individually admitted push delivery.
+    /// Check against reservations too, without a speculative counter increment.
     fn increment_pending(&self) -> bool {
-        let current = self.pending_acks.fetch_add(1, Ordering::Relaxed);
-        if current >= self.max_ack_pending {
-            // Rollback the increment if we exceeded the limit
-            self.pending_acks.fetch_sub(1, Ordering::Relaxed);
-            false
-        } else {
-            true
+        let reserved = self
+            .pull_delivery_reserved
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.available_delivery_credit(*reserved) == 0 {
+            return false;
         }
+        self.pending_acks.fetch_add(1, Ordering::AcqRel);
+        true
     }
 
     /// Decrement pending ack count (called when ack/nack).
@@ -3100,8 +3172,10 @@ impl Consumer {
     /// Pull with explicit message/byte bounds and cancellation-aware pacing.
     ///
     /// Admission follows [`Self::pull_paced_with_timeout`]. Invalid bounds fail
-    /// before waiting or spending credit. A byte allowance remains unchanged
-    /// if pressure reduces the requested message count. An optional
+    /// before waiting or spending credit. The requested batch is a maximum:
+    /// local delivery credit can reduce it further. With no free slot, returns
+    /// a capacity error (429) rather than sending a pull or waiting for ACKs.
+    /// A byte allowance remains unchanged when the batch is reduced. An optional
     /// [`PullRequestOptions::total_timeout`] starts before admission and includes
     /// every later transport phase.
     pub async fn pull_paced_with_options(
@@ -3151,6 +3225,9 @@ impl Consumer {
                 return Ok::<_, NatsError>(Err(error));
             }
             loop {
+                if !self.can_accept_message() {
+                    return Ok(Err(self.pull_credit_exhausted()));
+                }
                 match self.pull_rate_limiter.reserve_paced_pull(
                     &GLOBAL_PULL_RATE_TRACKER,
                     options.batch,
@@ -3208,6 +3285,10 @@ impl Consumer {
     /// Use [`Self::pull_paced_with_options`] to wait for admission instead.
     /// Byte-limit completion, server expiry and the client timeout preserve
     /// any messages already collected; unrelated server errors still fail.
+    /// The batch is capped by unreserved acknowledgment credit for this
+    /// Consumer. If no slot is free, returns a capacity error (429) before
+    /// dispatch. Release returned messages or let another pull retire before
+    /// retrying. Separate Consumer handles are not a shared local quota.
     /// Set [`PullRequestOptions::total_timeout`] to bound admission, setup and
     /// cleanup waiting as well as collection.
     pub async fn pull_with_options(
@@ -3224,6 +3305,10 @@ impl Consumer {
         options.validate()?;
         if let Some(deadline) = total_deadline {
             check_pull_total_deadline(cx, deadline)?;
+        }
+
+        if !self.can_accept_message() {
+            return Err(self.pull_credit_exhausted());
         }
 
         // DoS Protection Step 1: Rate limiting check
@@ -3283,7 +3368,11 @@ impl Consumer {
         _reservation: GlobalPullReservation<'_>,
         total_deadline: Option<Time>,
     ) -> Result<Vec<JsMessage>, JsError> {
-        let effective_batch = options.batch;
+        // Pressure/rate admission has already bounded options.batch. Reserve
+        // actual acknowledgment slots before any wire effect. The global byte
+        // estimate may now be conservative; its guard still releases it.
+        let mut delivery_credit = self.reserve_pull_delivery(options.batch)?;
+        let effective_batch = delivery_credit.remaining;
         let pull_timeout = options.timeout;
         let subject = format!(
             "{}.CONSUMER.MSG.NEXT.{}.{}",
@@ -3390,22 +3479,23 @@ impl Consumer {
                         }
                         *remaining -= size;
                     }
-                    if let Some(js_msg) =
-                        Self::parse_js_message(msg, Some(self.pending_acks.clone()))
-                    {
-                        // Flow control: check if we can accept this message
-                        if let Some(js_msg) = self.admit_pulled_message(js_msg) {
-                            messages.push(js_msg);
-                            pull_state.observe_parsed_message();
-                        } else {
-                            pull_state.observe_ignored_message();
+                    // Attach acknowledgment ownership only when the already
+                    // reserved slot transfers to a returned message. Never
+                    // discard a valid broker delivery due to local credit.
+                    if let Some(js_msg) = Self::parse_js_message(msg, None) {
+                        match delivery_credit.admit(js_msg) {
+                            Ok(js_msg) => {
+                                messages.push(js_msg);
+                                pull_state.observe_parsed_message();
+                            }
+                            Err(error) => pull_state.observe_error(error),
                         }
                     } else {
                         pull_state.observe_ignored_message();
                     }
                     // The broker can finish an exactly-full byte request
-                    // without a terminal status. Count even refused messages
-                    // because they consumed the broker's response allowance.
+                    // without a terminal status. Count every consumed byte,
+                    // including bytes of an unparseable frame.
                     if remaining_bytes == Some(0) {
                         pull_state.observe_request_end();
                     }
@@ -4136,6 +4226,7 @@ pub fn fuzz_create_test_consumer(max_ack_pending: usize) -> Consumer {
         prefix: "$JS.API".to_string(),
         pending_acks: Arc::new(AtomicUsize::new(0)),
         max_ack_pending: max_ack_pending.max(1),
+        pull_delivery_reserved: Mutex::new(0),
         pull_rate_limiter: PullRateLimiter::new(),
     }
 }

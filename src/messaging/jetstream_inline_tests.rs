@@ -2554,6 +2554,7 @@ fn terminal_ack_pending_counter_decrements_once_and_saturates_6xjxd7() {
         prefix: "$JS.API".to_string(),
         pending_acks: Arc::clone(&pending_acks),
         max_ack_pending: 1000,
+        pull_delivery_reserved: Mutex::new(0),
         pull_rate_limiter: PullRateLimiter::new(),
     };
 
@@ -3260,6 +3261,7 @@ fn confirmed_ack_uses_reply_inbox_and_releases_credit_only_once() {
                 prefix: "$JS.API".to_string(),
                 pending_acks: Arc::clone(&pending),
                 max_ack_pending: 1000,
+                pull_delivery_reserved: Mutex::new(0),
                 pull_rate_limiter: PullRateLimiter::new(),
             };
             assert!(!message.is_ack_confirmed());
@@ -3662,6 +3664,7 @@ fn pull_ends_on_a_jetstream_status_reply() {
                     prefix: "$JS.API".to_string(),
                     pending_acks: Arc::new(AtomicUsize::new(0)),
                     max_ack_pending: 1000,
+                    pull_delivery_reserved: Mutex::new(0),
                     pull_rate_limiter: PullRateLimiter::new(),
                 };
                 let started = Instant::now();
@@ -3698,6 +3701,7 @@ fn pull_test_consumer(max_ack_pending: usize) -> Consumer {
         prefix: "$JS.API".to_string(),
         pending_acks: Arc::new(AtomicUsize::new(0)),
         max_ack_pending,
+        pull_delivery_reserved: Mutex::new(0),
         pull_rate_limiter: PullRateLimiter::new(),
     }
 }
@@ -4097,24 +4101,19 @@ mod bounded_pull_tests {
 
     #[test]
     fn exact_byte_completion_after_flow_control_refusal_releases_only_its_reservation() {
+        // The old path requested data with no free slot and dropped it after
+        // receipt. Refuse before creating the inbox, preserving older credit.
         const BYTES: usize = "orders.created".len() + PUSH_ACK_V1.len() + 1;
         for supervised in [false, true] {
             run_push_wire_test(
                 supervised,
-                |stream| {
-                    let request = push_read_request(stream);
-                    push_send_data(stream, &request.sid, PUSH_ACK_V1, b"x");
-                    push_expect_unsubscribe(stream, &request.sid);
-                },
+                |_| {},
                 |cx, addr| async move {
                     let mut context = push_test_context(&cx, addr).await;
                     let consumer = pull_test_consumer(1);
-                    assert!(
-                        consumer.increment_pending(),
-                        "an earlier delivery holds the only slot"
-                    );
+                    assert!(consumer.increment_pending(), "earlier delivery holds the slot");
                     let tracker = Mutex::new(GlobalPullRateTracker::new());
-                    let messages = consumer
+                    let result = consumer
                         .pull_reserved(
                             context.client(),
                             &cx,
@@ -4122,15 +4121,92 @@ mod bounded_pull_tests {
                             reservation(&tracker, 4, BYTES),
                             None,
                         )
-                        .await
-                        .expect("a refused frame still consumes the server byte allowance");
-                    assert!(messages.is_empty());
-                    assert_eq!(consumer.pending_acks(), 1, "the earlier delivery keeps its credit");
+                        .await;
+                    assert!(matches!(result, Err(JsError::Api { code: 429, .. })));
+                    assert_eq!(consumer.pending_acks(), 1, "earlier delivery keeps its credit");
                     assert_eq!(tracker.lock().unwrap().estimated_memory_usage, 0);
                     consumer.decrement_pending();
                     context.client().close(&cx).await.expect("close refusal connection");
                 },
             );
+        }
+    }
+
+    #[test]
+    fn native_pull_requests_only_available_delivery_credit() {
+        for supervised in [false, true] {
+            for paced in [false, true] {
+                run_push_wire_test(
+                    supervised,
+                    |stream| {
+                        let request = push_read_request(stream);
+                        let body: serde_json::Value =
+                            serde_json::from_slice(&request.payload).expect("pull JSON");
+                        assert_eq!(body["batch"], 2, "request must not exceed available slots");
+                        push_send_data(
+                            stream, &request.sid, "$JS.ACK.ORDERS.test.1.7.1.123.0", b"first",
+                        );
+                        push_send_data(
+                            stream, &request.sid, "$JS.ACK.ORDERS.test.1.8.2.123.0", b"second",
+                        );
+                        push_expect_unsubscribe(stream, &request.sid);
+                    },
+                    move |cx, addr| async move {
+                        let mut context = push_test_context(&cx, addr).await;
+                        let consumer = pull_test_consumer(3);
+                        assert!(consumer.increment_pending());
+                        let messages = pull(
+                            &consumer,
+                            context.client(),
+                            &cx,
+                            PullRequestOptions::new(4).timeout(Duration::ZERO),
+                            paced,
+                        )
+                        .await
+                        .expect("deliver exactly the admitted batch");
+                        assert_eq!(messages.len(), 2);
+                        assert_eq!(messages[0].sequence, 7);
+                        assert_eq!(messages[1].sequence, 8);
+                        assert_eq!(consumer.pending_acks(), 3);
+                        assert!(!consumer.can_accept_message());
+                        drop(messages);
+                        assert_eq!(consumer.pending_acks(), 1);
+                        assert!(consumer.can_accept_message());
+                        consumer.decrement_pending();
+                        assert_eq!(consumer.pending_acks(), 0);
+                        context.client().close(&cx).await.expect("close clamped pull");
+                    },
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fully_occupied_consumer_refuses_immediate_and_paced_pull_without_wire_effect() {
+        for supervised in [false, true] {
+            for paced in [false, true] {
+                run_push_wire_test(
+                    supervised,
+                    |_| {},
+                    move |cx, addr| async move {
+                        let mut context = push_test_context(&cx, addr).await;
+                        let consumer = pull_test_consumer(1);
+                        assert!(consumer.increment_pending());
+                        let result = pull(
+                            &consumer,
+                            context.client(),
+                            &cx,
+                            PullRequestOptions::new(4).timeout(Duration::ZERO),
+                            paced,
+                        )
+                        .await;
+                        assert!(matches!(result, Err(JsError::Api { code: 429, .. })));
+                        assert_eq!(consumer.pending_acks(), 1);
+                        consumer.decrement_pending();
+                        context.client().close(&cx).await.expect("close occupied consumer");
+                    },
+                );
+            }
         }
     }
 
@@ -4181,6 +4257,9 @@ mod bounded_pull_tests {
                     }
                     assert_eq!(consumer.pending_acks(), 0);
                     assert_eq!(tracker.lock().unwrap().estimated_memory_usage, 0);
+                    // Both the returned-message slots and the unused batch
+                    // reservation must be available again after interruption.
+                    assert_eq!(consumer.reserve_pull_delivery(8).unwrap().remaining, 8);
                     // A healthy caller lets the native supervisor flush the
                     // abandoned inbox before processing this next command.
                     context
@@ -4957,44 +5036,67 @@ fn unlimited_max_ack_pending_does_not_drop_pulled_messages() {
         prefix: "$JS.API".to_string(),
         pending_acks: Arc::new(AtomicUsize::new(0)),
         max_ack_pending: local_max_ack_pending(-1),
+        pull_delivery_reserved: Mutex::new(0),
         pull_rate_limiter: PullRateLimiter::new(),
     };
     assert!(consumer.increment_pending());
     assert!(consumer.increment_pending());
 }
 
-/// br-asupersync-pm29wb: a message refused at max_ack_pending rolled back
-/// its own increment and then decremented again when dropped, freeing a
-/// slot held by the message still outstanding.
+/// br-asupersync-pm29wb: an extra frame must not release credit belonging
+/// to a previously admitted message. Credits now transfer from the reservation
+/// before a message receives its pending counter handle.
 #[test]
 fn a_message_refused_at_max_ack_pending_does_not_free_another_slot() {
-    let consumer = Consumer {
-        stream: "ORDERS".to_string(),
-        name: "processor".to_string(),
-        prefix: "$JS.API".to_string(),
-        pending_acks: Arc::new(AtomicUsize::new(0)),
-        max_ack_pending: 1,
-        pull_rate_limiter: PullRateLimiter::new(),
-    };
+    let consumer = pull_test_consumer(1);
     let message = |sequence| JsMessage {
         subject: "orders".to_string(),
         payload: Vec::new(),
         sequence,
         delivered: 1,
-        reply_subject: format!("$JS.ACK.ORDERS.processor.1.{sequence}.{sequence}.0.0"),
+        reply_subject: format!("$JS.ACK.ORDERS.test.1.{sequence}.{sequence}.0.0"),
         ack_state: AtomicU8::new(ACK_STATE_PENDING),
-        pending_acks: Some(Arc::clone(&consumer.pending_acks)),
+        pending_acks: None,
     };
-    let admitted = consumer.admit_pulled_message(message(1));
-    assert!(admitted.is_some());
-    assert!(consumer.admit_pulled_message(message(2)).is_none());
-    assert_eq!(
-        consumer.pending_acks(),
-        1,
-        "the outstanding message keeps its slot"
-    );
+    let mut reservation = consumer.reserve_pull_delivery(1).unwrap();
+    assert_eq!(consumer.pending_acks(), 0);
+    assert!(!consumer.can_accept_message());
+    let admitted = reservation.admit(message(1)).unwrap();
+    assert!(reservation.admit(message(2)).is_err());
+    assert!(consumer.reserve_pull_delivery(1).is_err());
+    drop(reservation);
+    assert_eq!(consumer.pending_acks(), 1, "the outstanding message keeps its slot");
     drop(admitted);
     assert_eq!(consumer.pending_acks(), 0);
+    assert!(consumer.can_accept_message());
+}
+
+#[test]
+fn concurrent_pull_reservations_never_promise_the_same_slot() {
+    let consumer = pull_test_consumer(3);
+    let barrier = std::sync::Barrier::new(3);
+    let (left, right, available, extra) = std::thread::scope(|scope| {
+        let reserve = || {
+            let credit = consumer.reserve_pull_delivery(2);
+            barrier.wait();
+            barrier.wait();
+            credit.map(|credit| credit.remaining)
+        };
+        let left = scope.spawn(reserve);
+        let right = scope.spawn(reserve);
+        barrier.wait();
+        let available = consumer.can_accept_message();
+        let extra = consumer.increment_pending();
+        barrier.wait();
+        (left.join().unwrap(), right.join().unwrap(), available, extra)
+    });
+    let mut counts = [left.unwrap(), right.unwrap()];
+    counts.sort_unstable();
+    assert_eq!(counts, [1, 2]);
+    assert!(!available);
+    assert!(!extra);
+    assert_eq!(consumer.pending_acks(), 0);
+    assert_eq!(consumer.reserve_pull_delivery(3).unwrap().remaining, 3);
 }
 
 #[test]
@@ -5143,6 +5245,7 @@ fn jetstream_api_pub_sub_consume_match_raw_nats_wire_tick122() {
                     prefix: "$JS.API".to_string(),
                     pending_acks: Arc::new(AtomicUsize::new(0)),
                     max_ack_pending: 1000,
+                    pull_delivery_reserved: Mutex::new(0),
                     pull_rate_limiter: PullRateLimiter::new(),
                 };
 
@@ -6072,6 +6175,7 @@ mod paced_pull_tests {
             prefix: "$JS.API".to_string(),
             pending_acks: Arc::new(AtomicUsize::new(0)),
             max_ack_pending: 1000,
+            pull_delivery_reserved: Mutex::new(0),
             pull_rate_limiter: PullRateLimiter::new(),
         }
     }
