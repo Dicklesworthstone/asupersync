@@ -1721,6 +1721,148 @@ fn native_legacy_completion_lifecycle_observers_preserve_retirement_and_waiters(
     }
 }
 
+fn run_legacy_completion_clock(
+    logical_mode: crate::trace::distributed::LogicalClockMode,
+    panic_task: bool,
+    unwind_task: bool,
+    panic_clock: bool,
+) {
+    use crate::runtime::state::completion_observer_test_support::CompletionClockProbe;
+    use crate::runtime::{RuntimeState, config::ObligationLeakResponse};
+    use crate::time::{TimerDriver, TimerDriverHandle};
+    use crate::types::Budget;
+
+    let clock = if panic_clock {
+        CompletionClockProbe::panic_once()
+    } else {
+        CompletionClockProbe::new()
+    };
+    let mut runtime = RuntimeState::new();
+    runtime.set_timer_driver(TimerDriverHandle::new(Arc::new(TimerDriver::with_clock(
+        Arc::clone(&clock),
+    ))));
+    runtime.set_logical_clock_mode(logical_mode);
+    runtime.set_obligation_leak_response(ObligationLeakResponse::Recover);
+    let root = runtime.create_root_region(Budget::INFINITE);
+    let child = runtime.create_child_region(root, Budget::INFINITE).unwrap();
+    let state = Arc::new(ContendedMutex::new("runtime_state", runtime));
+    let completing_state = Arc::downgrade(&state);
+    let completing_clock = Arc::clone(&clock);
+    let (task, mut handle, healthy, mut healthy_handle) = {
+        let mut runtime = state.lock().unwrap();
+        let (task, handle) = runtime
+            .create_task(child, Budget::INFINITE, async move {
+                completing_clock.arm(&completing_state.upgrade().unwrap());
+                assert!(!panic_task, "completion clock task panic sentinel");
+                37_u8
+            })
+            .unwrap();
+        let (healthy, healthy_handle) = runtime
+            .create_task(root, Budget::INFINITE, async { 19_u8 })
+            .unwrap();
+        runtime.task_mut(task).unwrap().add_waiter(healthy);
+        runtime
+            .create_obligation(crate::record::ObligationKind::SendPermit, task, child, None)
+            .unwrap();
+        runtime.region(child).unwrap().seal(root);
+        (task, handle, healthy, healthy_handle)
+    };
+    let global = Arc::new(GlobalQueue::new());
+    let mut worker = Worker::new(
+        0,
+        Vec::new(),
+        Arc::clone(&global),
+        Arc::clone(&state),
+        Arc::new(AtomicBool::new(false)),
+    );
+    if unwind_task {
+        worker.panic_isolator = PanicIsolator::new(
+            PanicIsolationConfig {
+                isolate_task_panics: false,
+                ..PanicIsolationConfig::default()
+            },
+            state.lock().unwrap().metrics_provider(),
+        );
+    }
+    let completed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        worker.execute(task);
+    }));
+    assert_eq!(
+        completed.is_err(),
+        unwind_task || panic_clock,
+        "only an unisolated task panic or the injected completion-clock panic escapes"
+    );
+    if !unwind_task {
+        assert!(clock.sample_count() > 0, "completion must read its clock");
+    }
+    assert_eq!(
+        clock.locked_samples(),
+        0,
+        "completion, obligation recovery, and region close must not call a clock under RuntimeState"
+    );
+    if panic_clock {
+        assert_eq!(
+            clock.sample_count(),
+            1,
+            "unwind recovery must reuse the fallback instead of retrying user code"
+        );
+    }
+    {
+        let runtime = state.lock().unwrap();
+        assert!(runtime.task(task).is_none());
+        assert!(runtime.region(child).is_none());
+        assert_eq!(runtime.pending_obligation_count(), 0);
+    }
+    assert_eq!(global.pop(), Some(healthy), "completion retains its waiter");
+    worker.execute(healthy);
+    assert_eq!(clock.locked_samples(), 0);
+    let cx = crate::cx::Cx::for_testing();
+    let mut join = std::pin::pin!(handle.join(&cx));
+    let result = join.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+    assert!(
+        result.is_ready(),
+        "the completed task's retirement barrier must open"
+    );
+    if !panic_task && !panic_clock {
+        assert!(matches!(result, Poll::Ready(Ok(37))));
+    }
+    assert_eq!(
+        futures_lite::future::block_on(healthy_handle.join(&cx)).unwrap(),
+        19,
+        "the same worker remains usable after completion recovery"
+    );
+    assert!(
+        state
+            .lock()
+            .unwrap()
+            .region(root)
+            .unwrap()
+            .task_ids()
+            .is_empty()
+    );
+}
+
+#[test]
+fn native_legacy_completion_clock_reenters_during_ready_panic_and_unwind_cleanup() {
+    use crate::trace::distributed::LogicalClockMode;
+
+    for logical_mode in [LogicalClockMode::Lamport, LogicalClockMode::Hybrid] {
+        for (panic_task, unwind_task) in [(false, false), (true, false), (true, true)] {
+            run_legacy_completion_clock(logical_mode.clone(), panic_task, unwind_task, false);
+        }
+    }
+}
+
+#[test]
+fn native_legacy_completion_clock_panic_reuses_fallback_and_preserves_waiters() {
+    run_legacy_completion_clock(
+        crate::trace::distributed::LogicalClockMode::Lamport,
+        false,
+        false,
+        true,
+    );
+}
+
 #[test]
 fn legacy_guard_drop_suppresses_completion_observer_payload() {
     use crate::record::task::TaskRecord;

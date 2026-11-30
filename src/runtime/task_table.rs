@@ -447,9 +447,20 @@ impl TaskTable {
     /// as it enables object pool recycling to reduce allocation overhead.
     #[inline]
     pub fn remove_and_recycle(&mut self, index: ArenaIndex) {
+        self.remove_and_recycle_at(index, None);
+    }
+
+    fn remove_and_recycle_at(
+        &mut self,
+        index: ArenaIndex,
+        trace_now: Option<crate::types::Time>,
+    ) {
         if let Some(record) = self.remove(index) {
             // Recycle the TaskRecord for future reuse
-            if self.task_record_pool.put_recycled(record) {
+            if self
+                .task_record_pool
+                .put_recycled_with(record, |record| record.reset_at(trace_now))
+            {
                 self.task_record_pool_stats.recycled += 1;
             } else {
                 self.task_record_pool_stats.recycle_drops += 1;
@@ -578,15 +589,30 @@ impl TaskTable {
     where
         F: FnOnce(ArenaIndex, &mut TaskRecord),
     {
+        self.insert_pooled_task_with_at(factory, None)
+    }
+
+    /// Admits a native cleanup record using the completion's prepared trace time.
+    #[inline]
+    pub(crate) fn insert_pooled_task_with_at<F>(
+        &mut self,
+        factory: F,
+        trace_now: Option<crate::types::Time>,
+    ) -> ArenaIndex
+    where
+        F: FnOnce(ArenaIndex, &mut TaskRecord),
+    {
         let mut record = if let Some(record) = self.task_record_pool.try_get() {
             self.task_record_pool_stats.hits += 1;
             record
         } else {
             self.task_record_pool_stats.misses += 1;
-            TaskRecord::new(
+            TaskRecord::new_with_time_at(
                 TaskId::from_arena(crate::util::ArenaIndex::new(0, 0)),
                 crate::types::RegionId::testing_default(),
                 crate::types::Budget::INFINITE,
+                crate::types::Time::from_nanos(1_000_000_000),
+                trace_now,
             )
         };
 
@@ -653,6 +679,16 @@ impl TaskTable {
     #[inline]
     pub fn remove_and_recycle_task(&mut self, task_id: TaskId) {
         self.remove_and_recycle(task_id.arena_index())
+    }
+
+    /// Retires a native task without resampling its clock during pooled reset.
+    #[inline]
+    pub(crate) fn remove_and_recycle_task_at(
+        &mut self,
+        task_id: TaskId,
+        trace_now: Option<crate::types::Time>,
+    ) {
+        self.remove_and_recycle_at(task_id.arena_index(), trace_now);
     }
 
     /// Stores a spawned task's future for later polling.

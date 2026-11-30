@@ -2,6 +2,70 @@ use super::*;
 use crate::sync::ContendedMutex;
 use std::sync::{Mutex, Weak};
 
+/// A custom clock that witnesses its actual runtime-lock boundary.
+/// Arm it from the completing future, after fixture admission has finished.
+/// Failed reentry is recorded instead of deadlocking the old implementation.
+#[derive(Debug)]
+pub(crate) struct CompletionClockProbe {
+    target: Mutex<Option<Weak<ContendedMutex<RuntimeState>>>>,
+    samples: AtomicUsize,
+    locked: AtomicUsize,
+    panic_next: std::sync::atomic::AtomicBool,
+}
+
+impl CompletionClockProbe {
+    pub(crate) fn new() -> Arc<Self> {
+        Self::with_panic(false)
+    }
+
+    pub(crate) fn panic_once() -> Arc<Self> {
+        Self::with_panic(true)
+    }
+
+    fn with_panic(panic_next: bool) -> Arc<Self> {
+        Arc::new(Self {
+            target: Mutex::new(None),
+            samples: AtomicUsize::new(0),
+            locked: AtomicUsize::new(0),
+            panic_next: std::sync::atomic::AtomicBool::new(panic_next),
+        })
+    }
+
+    pub(crate) fn arm(&self, state: &Arc<ContendedMutex<RuntimeState>>) {
+        *self.target.lock().unwrap() = Some(Arc::downgrade(state));
+    }
+
+    pub(crate) fn sample_count(&self) -> usize {
+        self.samples.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn locked_samples(&self) -> usize {
+        self.locked.load(Ordering::SeqCst)
+    }
+}
+
+impl crate::time::TimeSource for CompletionClockProbe {
+    fn now(&self) -> Time {
+        let state = self
+            .target
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(Weak::upgrade);
+        if let Some(state) = state {
+            self.samples.fetch_add(1, Ordering::SeqCst);
+            if matches!(state.try_lock(), Err(std::sync::TryLockError::WouldBlock)) {
+                self.locked.fetch_add(1, Ordering::SeqCst);
+            }
+            assert!(
+                !self.panic_next.swap(false, Ordering::SeqCst),
+                "completion clock panic sentinel"
+            );
+        }
+        Time::from_nanos(2_000_000_000)
+    }
+}
+
 /// Observes the actual completion lock and authoritative cleanup state.
 /// A failed try-lock is recorded instead of blocking the old implementation
 /// forever, so the same native test is a deterministic old-code failure.

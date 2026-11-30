@@ -384,6 +384,18 @@ impl Worker {
             .or_else(|| stealing::steal_task(&self.stealers, &mut self.rng))
     }
 
+    fn prepare_completion_time(
+        &self,
+        observers: &mut crate::runtime::state::LifecycleObserverBatch,
+    ) {
+        observers.prepare_completion_time(|| {
+            self.state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .completion_time_source()
+        });
+    }
+
     #[allow(clippy::too_many_lines)]
     fn execute(&self, task_id: TaskId) {
         use crate::runtime::stored_task::AnyStoredTask;
@@ -405,11 +417,15 @@ impl Worker {
                         if let Some(stored) = self.stored.take() {
                             let _ = retire_terminal_task(stored);
                         }
-                        let mut state = self
-                            .worker
-                            .state
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        self.worker
+                            .prepare_completion_time(&mut self.obligation_observers);
+                        let completion_time = Some(self.obligation_observers.completion_time());
+                        let mut state = self.obligation_observers.completion_time_guard(
+                            self.worker
+                                .state
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner),
+                        );
                         state.revoke_obligation_admission_before_completion(self.task_id, None);
                         let _ = state.drain_obligation_posts_before_completion_deferred(
                             None,
@@ -417,11 +433,14 @@ impl Worker {
                         );
                         let _ = state.update_task(self.task_id, |record| {
                             if !record.state.is_terminal() {
-                                record.complete(crate::types::Outcome::Panicked(
-                                    crate::types::outcome::PanicPayload::new(
-                                        "task panicked during poll",
+                                record.complete_at(
+                                    crate::types::Outcome::Panicked(
+                                        crate::types::outcome::PanicPayload::new(
+                                            "task panicked during poll",
+                                        ),
                                     ),
-                                ));
+                                    completion_time,
+                                );
                             }
                         });
 
@@ -673,10 +692,13 @@ impl Worker {
                         task_outcome = crate::types::Outcome::Panicked(panic);
                     }
                 }
-                let mut state = self
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                self.prepare_completion_time(&mut guard.obligation_observers);
+                let completion_time = Some(guard.obligation_observers.completion_time());
+                let mut state = guard.obligation_observers.completion_time_guard(
+                    self.state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                );
                 // Obligation posts made during this poll are applied while
                 // the task record is still live, inside the lock this arm
                 // already holds (br-asupersync-bi2462.13): a reserve+resolve
@@ -720,7 +742,7 @@ impl Worker {
                                     record.state,
                                     crate::record::task::TaskState::Finalizing { .. }
                                 ) {
-                                    record.finalize_done();
+                                    record.finalize_done_at(completion_time);
                                 }
                                 completed_via_cancel = matches!(
                                     record.state,
@@ -731,7 +753,7 @@ impl Worker {
                             }
                         }
                         if !completed_via_cancel {
-                            record.complete(task_outcome);
+                            record.complete_at(task_outcome, completion_time);
                         }
                     }
                 });
@@ -878,10 +900,13 @@ impl Worker {
                 let _ = retire_terminal_task(guard.stored.take().expect("panicked task storage"));
 
                 // Complete the task with panic outcome (similar to Ready case but with panic outcome)
-                let mut state = self
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                self.prepare_completion_time(&mut guard.obligation_observers);
+                let completion_time = Some(guard.obligation_observers.completion_time());
+                let mut state = guard.obligation_observers.completion_time_guard(
+                    self.state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                );
                 state.revoke_obligation_admission_before_completion(task_id, None);
                 let _ = state.drain_obligation_posts_before_completion_deferred(
                     None,
@@ -891,7 +916,7 @@ impl Worker {
                     Self::consume_cancel_ack_locked(&mut state, task_id).into_parts();
                 let _ = state.update_task(task_id, |record| {
                     if !record.state.is_terminal() {
-                        record.complete(panic_outcome);
+                        record.complete_at(panic_outcome, completion_time);
                     }
                 });
 

@@ -126,8 +126,16 @@ where
     }
 
     /// Returns an object to the pool after resetting it.
-    pub fn put_recycled(&self, mut item: T) -> bool {
-        item.reset();
+    pub fn put_recycled(&self, item: T) -> bool {
+        self.put_recycled_with(item, T::reset)
+    }
+
+    /// Applies the caller's equivalent reset before taking the pool storage lock.
+    pub(crate) fn put_recycled_with<F>(&self, mut item: T, reset: F) -> bool
+    where
+        F: FnOnce(&mut T),
+    {
+        reset(&mut item);
         self.pool.put(item)
     }
 

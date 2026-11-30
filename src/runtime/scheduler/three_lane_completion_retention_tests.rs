@@ -11,7 +11,10 @@ use crate::runtime::spawn_mailbox::{SpawnGateway, SpawnMailbox, is_spawn_mailbox
 use crate::runtime::state::{
     AdmissionRegionTarget, AdmissionTaskTarget,
     close_wake_test_support::{ClosePanic, CloseProbe},
+    completion_observer_test_support::CompletionClockProbe,
 };
+use crate::time::{TimerDriver, TimerDriverHandle};
+use crate::trace::distributed::LogicalClockMode;
 use crate::types::{Budget, RegionId};
 use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -20,9 +23,17 @@ use std::task::{Context, Poll, Wake, Waker};
 
 #[derive(Clone, Copy)]
 enum LeakStage {
+    None,
     OwnTask,
     ParentAfterRetirement,
     OwnTaskAndParent,
+}
+
+#[derive(Clone, Copy)]
+enum CompletionMode {
+    Ready,
+    PollPanic,
+    ClockPanic,
 }
 
 /// Foreign Wake/Drop callbacks only try locks. A broken completion path fails
@@ -154,14 +165,40 @@ impl Drop for DeliveryWake {
     }
 }
 
-fn run_completion_retention(sharded: bool, stage: LeakStage) {
+fn run_completion_retention(
+    sharded: bool,
+    stage: LeakStage,
+    mode: CompletionMode,
+    hybrid: bool,
+    finalizer: bool,
+) {
+    let clock = match mode {
+        CompletionMode::ClockPanic => CompletionClockProbe::panic_once(),
+        CompletionMode::Ready | CompletionMode::PollPanic => CompletionClockProbe::new(),
+    };
     let mut runtime = RuntimeState::new();
+    let fallback_time = runtime.now;
+    runtime.set_timer_driver(TimerDriverHandle::new(Arc::new(TimerDriver::with_clock(
+        Arc::clone(&clock),
+    ))));
+    runtime.set_logical_clock_mode(if hybrid {
+        LogicalClockMode::Hybrid
+    } else {
+        LogicalClockMode::Lamport
+    });
     runtime.set_obligation_leak_response(crate::runtime::config::ObligationLeakResponse::Panic);
     let root = runtime.create_root_region(Budget::INFINITE);
     let parent = runtime.create_child_region(root, Budget::INFINITE).unwrap();
     let child = runtime
         .create_child_region(parent, Budget::INFINITE)
         .unwrap();
+    let finalizer_runs = Arc::new(AtomicUsize::new(0));
+    if finalizer {
+        let counter = Arc::clone(&finalizer_runs);
+        assert!(runtime.register_async_finalizer(parent, async move {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }));
+    }
     let state = Arc::new(ContendedMutex::new("runtime_state", runtime));
     let shards = sharded.then(|| {
         let mut runtime = state.lock().unwrap();
@@ -244,9 +281,18 @@ fn run_completion_retention(sharded: bool, stage: LeakStage) {
 
     let target_runs = Arc::new(AtomicUsize::new(0));
     let target_counter = Arc::clone(&target_runs);
+    let task_clock = Arc::clone(&clock);
+    let task_state = Arc::downgrade(&state);
     let mut handle = producer_cx
         .spawn(move |_| async move {
             target_counter.fetch_add(1, Ordering::SeqCst);
+            // Setup and ordinary dispatch are outside this regression's
+            // boundary. Observe every clock call after the user's last poll.
+            task_clock.arm(&task_state.upgrade().expect("live completing runtime"));
+            assert!(
+                !matches!(mode, CompletionMode::PollPanic),
+                "native completion task-panic sentinel"
+            );
             73_u8
         })
         .unwrap();
@@ -381,6 +427,8 @@ fn run_completion_retention(sharded: bool, stage: LeakStage) {
     child_close.assert_pending();
     parent_close.assert_pending();
 
+    let completion_clock = Arc::clone(&clock);
+    let completion_state = Arc::clone(&state);
     let (done, observed) = probe::channel();
     std::thread::scope(|scope| {
         scope.spawn(move || {
@@ -392,19 +440,55 @@ fn run_completion_retention(sharded: bool, stage: LeakStage) {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 worker.execute(task);
             }));
-            assert!(
+            assert_eq!(
                 result.is_err(),
-                "the configured leak-policy panic must occur"
+                !matches!(stage, LeakStage::None)
+                    || matches!(mode, CompletionMode::ClockPanic),
+                "task poll panics are contained; configured leak/clock panics unwind"
             );
             if let Err(payload) = result {
                 std::mem::forget(payload);
             }
-            assert_eq!(
-                worker.next_task(),
-                Some(dependent),
-                "only the retained TaskId waiter can schedule this dependent"
+            assert!(
+                completion_clock.sample_count() > 0,
+                "completion samples the runtime's custom clock"
             );
-            worker.execute(dependent);
+            assert_eq!(
+                completion_clock.locked_samples(),
+                0,
+                "completion and finalizer admission never call foreign time under RuntimeState"
+            );
+            if matches!(mode, CompletionMode::ClockPanic) {
+                assert_eq!(
+                    completion_clock.sample_count(),
+                    1,
+                    "unwind recovery reuses its fallback instead of retrying the panicking clock"
+                );
+            }
+            let mut published = vec![dependent];
+            if finalizer {
+                let runtime = completion_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let cleanup_tasks = runtime
+                    .region(parent)
+                    .expect("parent waits for its admitted finalizer")
+                    .task_ids();
+                assert_eq!(cleanup_tasks.len(), 1);
+                published.extend(cleanup_tasks);
+            }
+            for _ in 0..published.len() {
+                let next = worker
+                    .next_task()
+                    .expect("retained waiter and cleanup use their real published lanes");
+                let index = published
+                    .iter()
+                    .position(|task| *task == next)
+                    .expect("completion publishes each dependent/finalizer exactly once");
+                published.remove(index);
+                worker.execute(next);
+            }
+            assert!(published.is_empty());
             assert!(
                 worker.next_task().is_none(),
                 "completion does not enqueue duplicate effects"
@@ -416,8 +500,17 @@ fn run_completion_retention(sharded: bool, stage: LeakStage) {
 
     assert_eq!(target_runs.load(Ordering::SeqCst), 1);
     assert_eq!(dependent_runs.load(Ordering::SeqCst), 1);
+    assert_eq!(finalizer_runs.load(Ordering::SeqCst), usize::from(finalizer));
+    assert_eq!(clock.locked_samples(), 0);
     assert!(barrier.is_open());
-    assert_eq!(handle.try_join().unwrap(), Some(73));
+    if matches!(mode, CompletionMode::PollPanic) {
+        assert!(matches!(
+            handle.try_join(),
+            Err(crate::runtime::task_handle::JoinError::Panicked(_))
+        ));
+    } else {
+        assert_eq!(handle.try_join().unwrap(), Some(73));
+    }
     assert_eq!(dependent_handle.try_join().unwrap(), Some(19));
     join_probe.assert_delivered(1);
     down_probe.assert_delivered(1);
@@ -428,9 +521,10 @@ fn run_completion_retention(sharded: bool, stage: LeakStage) {
     };
     assert_eq!(notification.monitored, task);
     assert_eq!(notification.monitor_ref, monitor.monitor_ref());
-    assert!(
+    assert_eq!(
         notification.reason.is_normal(),
-        "the task's original Ok outcome is preserved"
+        matches!(mode, CompletionMode::Ready),
+        "DOWN preserves task panic and pre-transition bookkeeping panic classification"
     );
     child_close.assert_delivered();
     parent_close.assert_delivered();
@@ -442,6 +536,18 @@ fn run_completion_retention(sharded: bool, stage: LeakStage) {
     assert!(runtime.region(root).unwrap().task_ids().is_empty());
     assert_eq!(runtime.region(root).unwrap().pending_spawn_count(), 0);
     assert_eq!(runtime.pending_obligation_count(), 0);
+    let expected_time = match mode {
+        CompletionMode::ClockPanic => fallback_time,
+        CompletionMode::Ready | CompletionMode::PollPanic => Time::from_nanos(2_000_000_000),
+    };
+    assert_eq!(
+        runtime
+            .down_history()
+            .find(|(watcher, target, _)| *watcher == dependent && *target == task)
+            .map(|(_, _, time)| time),
+        Some(expected_time),
+        "watch delivery uses the same completion sample, including unwind fallback"
+    );
     assert_eq!(
         runtime
             .down_history()
@@ -455,20 +561,91 @@ fn run_completion_retention(sharded: bool, stage: LeakStage) {
 #[test]
 fn native_own_leak_panic_retains_real_pending_join_and_completion_effects() {
     for sharded in [false, true] {
-        run_completion_retention(sharded, LeakStage::OwnTask);
+        for hybrid in [false, true] {
+            run_completion_retention(
+                sharded,
+                LeakStage::OwnTask,
+                CompletionMode::Ready,
+                hybrid,
+                false,
+            );
+        }
     }
 }
 
 #[test]
 fn native_parent_leak_after_recycling_retains_real_pending_join_and_completion_effects() {
     for sharded in [false, true] {
-        run_completion_retention(sharded, LeakStage::ParentAfterRetirement);
+        for hybrid in [false, true] {
+            run_completion_retention(
+                sharded,
+                LeakStage::ParentAfterRetirement,
+                CompletionMode::Ready,
+                hybrid,
+                false,
+            );
+        }
     }
 }
 
 #[test]
 fn native_combined_leaks_retain_completion_effects_through_cleanup() {
     for sharded in [false, true] {
-        run_completion_retention(sharded, LeakStage::OwnTaskAndParent);
+        for hybrid in [false, true] {
+            run_completion_retention(
+                sharded,
+                LeakStage::OwnTaskAndParent,
+                CompletionMode::Ready,
+                hybrid,
+                false,
+            );
+        }
+    }
+}
+
+#[test]
+fn native_ready_completion_samples_clock_before_locks_and_admits_cleanup() {
+    for sharded in [false, true] {
+        for hybrid in [false, true] {
+            for finalizer in [false, true] {
+                run_completion_retention(
+                    sharded,
+                    LeakStage::None,
+                    CompletionMode::Ready,
+                    hybrid,
+                    finalizer,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn native_poll_panic_and_leak_recovery_keep_clock_callbacks_outside_locks() {
+    for sharded in [false, true] {
+        for hybrid in [false, true] {
+            for stage in [LeakStage::None, LeakStage::OwnTaskAndParent] {
+                run_completion_retention(
+                    sharded,
+                    stage,
+                    CompletionMode::PollPanic,
+                    hybrid,
+                    false,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn native_panicking_completion_clock_is_not_reentered_during_cleanup() {
+    for sharded in [false, true] {
+        run_completion_retention(
+            sharded,
+            LeakStage::None,
+            CompletionMode::ClockPanic,
+            false,
+            false,
+        );
     }
 }

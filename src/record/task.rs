@@ -558,6 +558,20 @@ impl TaskRecord {
     /// Creates a new task record with an explicit creation time.
     #[must_use]
     pub fn new_with_time(id: TaskId, owner: RegionId, budget: Budget, created_at: Time) -> Self {
+        Self::new_with_time_at(id, owner, budget, created_at, None)
+    }
+
+    /// Builds a record with an already sampled native trace clock when supplied.
+    #[must_use]
+    pub(crate) fn new_with_time_at(
+        id: TaskId,
+        owner: RegionId,
+        budget: Budget,
+        created_at: Time,
+        trace_now: Option<Time>,
+    ) -> Self {
+        #[cfg(not(feature = "tracing-integration"))]
+        let _ = trace_now;
         Self {
             id,
             owner,
@@ -570,11 +584,10 @@ impl TaskRecord {
             deadline: budget.deadline,
             polls_remaining: budget.poll_quota,
             total_polls: 0,
-            // br-asupersync-1w9aot: route through wall_now() so the
-            // lab runtime's virtual clock can intercept; production
-            // unchanged.
+            // Native completion already sampled its owning clock outside
+            // runtime locks. Other construction keeps the replayable clock.
             #[cfg(feature = "tracing-integration")]
-            created_instant: crate::time::wall_now(),
+            created_instant: trace_now.unwrap_or_else(crate::time::wall_now),
             last_polled_step: 0,
             waiters: SmallVec::new(),
             cached_waker: None,
@@ -1319,6 +1332,14 @@ impl TaskRecord {
     /// Returns true if the state changed.
     #[allow(clippy::used_underscore_binding, clippy::no_effect_underscore_binding)]
     pub fn complete(&mut self, outcome: TaskOutcome) -> bool {
+        self.complete_at(outcome, None)
+    }
+
+    /// Completes a native record without resampling foreign time under its table lock.
+    #[allow(clippy::used_underscore_binding, clippy::no_effect_underscore_binding)]
+    pub(crate) fn complete_at(&mut self, outcome: TaskOutcome, trace_now: Option<Time>) -> bool {
+        #[cfg(not(feature = "tracing-integration"))]
+        let _ = trace_now;
         if self.state.is_terminal() {
             return false;
         }
@@ -1362,7 +1383,7 @@ impl TaskRecord {
             // arithmetic. `Time::duration_since` is saturating, so a
             // backward clock step (NTP slew, Time::ZERO default) can
             // never produce a negative or wrap-around duration.
-            let now: Time = crate::time::wall_now();
+            let now = trace_now.unwrap_or_else(crate::time::wall_now);
             let duration_us = now.duration_since(self.created_instant) / 1000;
             let total_polls = self.total_polls;
             crate::tracing_compat::debug!(
@@ -1475,12 +1496,28 @@ impl TaskRecord {
     /// ```
     #[allow(clippy::no_effect_underscore_binding)]
     pub fn finalize_done(&mut self) -> bool {
-        self.finalize_done_with_witness().is_some()
+        self.finalize_done_at(None)
+    }
+
+    /// Completes cancellation with an optional prepared native trace timestamp.
+    pub(crate) fn finalize_done_at(&mut self, trace_now: Option<Time>) -> bool {
+        self.finalize_done_with_witness_at(trace_now).is_some()
     }
 
     /// Transitions from `Finalizing` to `Completed(Cancelled)` and returns a witness.
     #[allow(clippy::no_effect_underscore_binding)]
     pub fn finalize_done_with_witness(&mut self) -> Option<CancelWitness> {
+        self.finalize_done_with_witness_at(None)
+    }
+
+    /// Preserves the cancellation witness while reusing an existing native sample.
+    #[allow(clippy::no_effect_underscore_binding)]
+    pub(crate) fn finalize_done_with_witness_at(
+        &mut self,
+        trace_now: Option<Time>,
+    ) -> Option<CancelWitness> {
+        #[cfg(not(feature = "tracing-integration"))]
+        let _ = trace_now;
         let TaskState::Finalizing {
             reason,
             cleanup_budget,
@@ -1497,7 +1534,7 @@ impl TaskRecord {
         {
             // br-asupersync-1w9aot: same wall_now-routed Time
             // arithmetic as the success-path trace site above.
-            let now: Time = crate::time::wall_now();
+            let now = trace_now.unwrap_or_else(crate::time::wall_now);
             let duration_us = now.duration_since(self.created_instant) / 1000;
             let total_polls = self.total_polls;
             crate::tracing_compat::debug!(
@@ -1652,6 +1689,15 @@ impl crate::util::Recyclable for TaskRecord {
     /// to enable efficient recycling. The reset record can be reused for a new
     /// task by calling the appropriate initialization methods.
     fn reset(&mut self) {
+        self.reset_at(None);
+    }
+}
+
+impl TaskRecord {
+    /// Resets pooled bookkeeping without invoking a clock inside native retirement.
+    pub(crate) fn reset_at(&mut self, trace_now: Option<Time>) {
+        #[cfg(not(feature = "tracing-integration"))]
+        let _ = trace_now;
         // Reset core task state
         self.id = TaskId::from_arena(crate::util::ArenaIndex::new(0, 0));
         self.owner = RegionId::from_arena(crate::util::ArenaIndex::new(0, 0));
@@ -1667,11 +1713,11 @@ impl crate::util::Recyclable for TaskRecord {
         self.deadline = None;
         self.polls_remaining = 0;
         self.total_polls = 0;
-        // br-asupersync-1w9aot: reset path also routes through
-        // wall_now() so the lab runtime can intercept on replay.
+        // Public recycling keeps the replayable clock. Native retirement
+        // supplies its prepared value before returning the record to the pool.
         #[cfg(feature = "tracing-integration")]
         {
-            self.created_instant = crate::time::wall_now();
+            self.created_instant = trace_now.unwrap_or_else(crate::time::wall_now);
         }
         self.last_polled_step = 0;
 

@@ -245,6 +245,11 @@ impl HybridClock {
     #[must_use]
     pub fn new(time_source: Arc<dyn TimeSource>) -> Self {
         let now = time_source.now();
+        Self::new_at(time_source, now)
+    }
+
+    /// Constructs a clock from a physical sample prepared by its runtime.
+    fn new_at(time_source: Arc<dyn TimeSource>, now: Time) -> Self {
         Self {
             time_source,
             state: Mutex::new(HybridState {
@@ -272,6 +277,18 @@ impl HybridClock {
     pub fn tick(&self) -> HybridTime {
         let mut state = self.state.lock();
         let physical = self.physical_now(&state);
+        Self::tick_state(&mut state, physical)
+    }
+
+    /// Records a runtime event without invoking the physical clock under its
+    /// caller's locks. Clamp stale samples exactly as `physical_now` does.
+    fn tick_at(&self, now: Time) -> HybridTime {
+        let mut state = self.state.lock();
+        let physical = now.max(state.last_physical);
+        Self::tick_state(&mut state, physical)
+    }
+
+    fn tick_state(state: &mut HybridState, physical: Time) -> HybridTime {
         if physical == state.last_physical {
             state.logical = state
                 .logical
@@ -523,6 +540,16 @@ impl LogicalClockHandle {
         }
     }
 
+    /// Uses an already sampled physical time for runtime-owned bookkeeping.
+    /// Lamport and vector clocks retain their ordinary local-tick semantics.
+    pub(crate) fn tick_at(&self, now: Time) -> LogicalTime {
+        match self {
+            Self::Lamport(clock) => LogicalTime::Lamport(clock.tick()),
+            Self::Vector(clock) => LogicalTime::Vector(clock.tick()),
+            Self::Hybrid(clock) => LogicalTime::Hybrid(clock.tick_at(now)),
+        }
+    }
+
     /// Updates the clock using a received logical time and returns the updated time.
     #[must_use]
     pub fn receive(&self, sender_time: &LogicalTime) -> LogicalTime {
@@ -584,6 +611,24 @@ impl LogicalClockMode {
                 };
                 LogicalClockHandle::Hybrid(Arc::new(HybridClock::new(time_source)))
             }
+        }
+    }
+
+    /// Builds a runtime-owned clock without sampling physical time again.
+    pub(crate) fn build_handle_at(
+        &self,
+        timer_driver: Option<TimerDriverHandle>,
+        now: Time,
+    ) -> LogicalClockHandle {
+        match self {
+            Self::Hybrid => {
+                let time_source: Arc<dyn TimeSource> = match timer_driver {
+                    Some(driver) => Arc::new(TimerDriverSource::new(driver)),
+                    None => Arc::new(WallClock::new()),
+                };
+                LogicalClockHandle::Hybrid(Arc::new(HybridClock::new_at(time_source, now)))
+            }
+            Self::Lamport | Self::Vector { .. } => self.build_handle(timer_driver),
         }
     }
 }

@@ -1615,6 +1615,59 @@ pub(crate) enum LifecycleObserverEffect {
     },
 }
 
+/// Clock handles captured without invoking the user time source.
+///
+/// Native completion samples this value only after releasing runtime locks.
+#[derive(Debug)]
+pub(crate) struct CompletionTimeSource {
+    fallback: Time,
+    timer: Option<TimerDriverHandle>,
+}
+
+/// Owns a runtime-state guard and a closed completion timestamp.
+///
+/// Restoring the previous timestamp precedes unlocking, including on unwind.
+/// Owning the original guard preserves callers' existing `drop(state)`
+/// boundaries; wrapping a borrowed guard would leave that mutex locked.
+#[derive(Debug)]
+#[must_use = "retain the completion timestamp until runtime bookkeeping finishes"]
+pub(crate) struct CompletionTimeGuard<G>
+where
+    G: std::ops::DerefMut<Target = RuntimeState>,
+{
+    state: G,
+    previous: Option<Time>,
+}
+
+impl<G> std::ops::Deref for CompletionTimeGuard<G>
+where
+    G: std::ops::DerefMut<Target = RuntimeState>,
+{
+    type Target = RuntimeState;
+
+    fn deref(&self) -> &Self::Target {
+        &self.state
+    }
+}
+
+impl<G> std::ops::DerefMut for CompletionTimeGuard<G>
+where
+    G: std::ops::DerefMut<Target = RuntimeState>,
+{
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.state
+    }
+}
+
+impl<G> Drop for CompletionTimeGuard<G>
+where
+    G: std::ops::DerefMut<Target = RuntimeState>,
+{
+    fn drop(&mut self) {
+        self.state.completion_time = self.previous;
+    }
+}
+
 /// One-shot effects collected while a native caller owns runtime locks.
 ///
 /// Kernel accounting and mailbox receipts are applied immediately. The owning
@@ -1645,6 +1698,9 @@ struct LifecycleObserverPayload {
 /// Ordinary completion metrics remain on their existing one-shot observer.
 #[derive(Default)]
 struct NativeCompletionProgress {
+    /// Prepared outside runtime locks and retained across completion recovery.
+    /// Installing the fallback before sampling also records a failed attempt.
+    time: Option<Time>,
     task: Option<(TaskId, RegionId)>,
     retirement_cx_inner: Option<Arc<crate::sync::pl::RwLock<CxInner>>>,
     waiters: SmallVec<[TaskId; 4]>,
@@ -1757,6 +1813,51 @@ impl Drop for NativeCompletionProgress {
 }
 
 impl LifecycleObserverBatch {
+    /// Samples once before native completion takes any runtime or table lock.
+    ///
+    /// The capture closure only clones the driver and copies logical time.
+    /// Publish the fallback before invoking the clock: if it panics, the
+    /// execution guard resumes with that closed value instead of retrying a
+    /// hostile callback. A first preparation during unwind uses the fallback
+    /// directly, so clock failure cannot interrupt already-running cleanup.
+    pub(crate) fn prepare_completion_time(
+        &mut self,
+        capture: impl FnOnce() -> CompletionTimeSource,
+    ) {
+        if self.completion.time.is_some() {
+            return;
+        }
+        let source = capture();
+        self.completion.time = Some(source.fallback);
+        if !std::thread::panicking() {
+            let now = source
+                .timer
+                .as_ref()
+                .map_or(source.fallback, TimerDriverHandle::now);
+            self.completion.time = Some(now);
+        }
+    }
+
+    /// The already prepared time, including a fallback retained after panic.
+    pub(crate) fn completion_time(&self) -> Time {
+        self.completion
+            .time
+            .expect("prepare completion time before taking runtime locks")
+    }
+
+    /// Binds the prepared timestamp to the entire locked completion tail.
+    ///
+    /// Obligation projection, leak audits, region advancement, epoch receipts,
+    /// and finalizer admission must use this guard. It owns and releases the
+    /// supplied mutex guard, and never borrows this batch across bookkeeping.
+    pub(crate) fn completion_time_guard<G>(&self, mut state: G) -> CompletionTimeGuard<G>
+    where
+        G: std::ops::DerefMut<Target = RuntimeState>,
+    {
+        let previous = state.completion_time.replace(self.completion_time());
+        CompletionTimeGuard { state, previous }
+    }
+
     fn for_metrics(
         &mut self,
         metrics: &Arc<dyn MetricsProvider>,
@@ -2933,6 +3034,9 @@ pub struct RuntimeState {
         Option<crate::runtime::obligation_conservation::ObligationConservationMonitor>,
     /// Current logical time.
     pub now: Time,
+    /// Closed timestamp installed only while a native completion guard owns
+    /// this state. Public state-threaded operations retain their clock policy.
+    completion_time: Option<Time>,
     /// The root region.
     pub root_region: Option<RegionId>,
     /// Trace buffer for events.
@@ -3288,6 +3392,7 @@ impl RuntimeState {
             admitted_obligations: DetHashMap::default(),
             obligation_conservation: None,
             now: Time::from_nanos(1_000_000_000),
+            completion_time: None,
             root_region: None,
             trace: TraceBufferHandle::new(trace_capacity),
             metrics,
@@ -3597,11 +3702,22 @@ impl RuntimeState {
         self.timer_driver.clone()
     }
 
+    /// Captures clock ownership without invoking a time-source callback.
+    /// The caller releases its state guard before sampling this value.
+    pub(crate) fn completion_time_source(&self) -> CompletionTimeSource {
+        CompletionTimeSource {
+            fallback: self.now,
+            timer: self.timer_driver_handle(),
+        }
+    }
+
     #[inline]
     fn current_runtime_time(&self) -> Time {
-        self.timer_driver
-            .as_ref()
-            .map_or(self.now, TimerDriverHandle::now)
+        self.completion_time.unwrap_or_else(|| {
+            self.timer_driver
+                .as_ref()
+                .map_or(self.now, TimerDriverHandle::now)
+        })
     }
 
     /// Returns the producer-side spawn gateway, if installed
@@ -4057,9 +4173,7 @@ impl RuntimeState {
         parent: Option<&(u64, LogicalTime)>,
     ) -> crate::trace::distributed::LogicalClockHandle {
         if !self.task_causality {
-            return self
-                .logical_clock_mode
-                .build_handle(self.timer_driver_handle());
+            return self.build_runtime_logical_clock();
         }
         let clock = LogicalClockMode::Vector {
             node: crate::trace::distributed::vclock::NodeId::new(format!(
@@ -4074,6 +4188,17 @@ impl RuntimeState {
             let _ = clock.receive(time);
         }
         clock
+    }
+
+    fn build_runtime_logical_clock(&self) -> crate::trace::distributed::LogicalClockHandle {
+        match self.completion_time {
+            Some(now) => self
+                .logical_clock_mode
+                .build_handle_at(self.timer_driver_handle(), now),
+            None => self
+                .logical_clock_mode
+                .build_handle(self.timer_driver_handle()),
+        }
     }
 
     /// Returns the cancel attribution configuration for this runtime.
@@ -4868,7 +4993,8 @@ impl RuntimeState {
         task_id: TaskId,
         outcome: crate::record::task::TaskOutcome,
     ) -> bool {
-        self.update_task(task_id, |record| record.complete(outcome))
+        let completion_time = self.completion_time;
+        self.update_task(task_id, |record| record.complete_at(outcome, completion_time))
             .unwrap_or(false)
     }
 
@@ -4920,7 +5046,8 @@ impl RuntimeState {
     where
         F: FnOnce(ArenaIndex, &mut TaskRecord),
     {
-        self.tasks.insert_pooled_task_with(f)
+        self.tasks
+            .insert_pooled_task_with_at(f, self.completion_time)
     }
 
     /// Removes a task record from the arena.
@@ -4938,7 +5065,8 @@ impl RuntimeState {
     /// Removes a task record from the arena and recycles it into the pool.
     #[inline]
     pub fn recycle_task(&mut self, task_id: TaskId) {
-        self.tasks.remove_and_recycle_task(task_id);
+        self.tasks
+            .remove_and_recycle_task_at(task_id, self.completion_time);
         // Drop the task's cancel-protocol state machine now that the task is
         // fully retired. Without this, `task_machines` grows without bound — one
         // ~100-byte entry per task ever spawned, since `register_task` runs on
@@ -5578,29 +5706,30 @@ impl RuntimeState {
     where
         T: Send + 'static,
     {
-        // Create the TaskRecord
+        // Create the TaskRecord. A native completion's finalizer inherits
+        // the timestamp sampled before entering the runtime-state lock.
         let now = self.current_runtime_time();
+        let trace_now = self.completion_time;
         let idx = tasks
             .resolve(&mut self.tasks)
-            .insert_pooled_task_with(|idx, record| {
-                // br-asupersync-j1e7zy: mutate the recycled record in place
-                // instead of `*record = TaskRecord::new_with_time(...)`. The
-                // assignment form drops the `wake_state` Arc and `waiters`
-                // SmallVec freshly created by `Recyclable::reset` only to
-                // allocate identical replacements, defeating the purpose of
-                // the pool. `Recyclable::reset` (and the miss-path
-                // `TaskRecord::new` fallback) already leave every field at its
-                // default, so we only set the per-task identity and budget.
-                record.id = TaskId::from_arena(idx);
-                record.owner = region;
-                record.created_at = now;
-                record.deadline = budget.deadline;
-                record.polls_remaining = budget.poll_quota;
-                #[cfg(feature = "tracing-integration")]
-                {
-                    record.created_instant = crate::time::wall_now();
-                }
-            });
+            .insert_pooled_task_with_at(
+                |idx, record| {
+                    // br-asupersync-j1e7zy: mutate the recycled record in place
+                    // instead of replacing it and discarding pooled allocations.
+                    // Both a recycled record and the miss-path constructor
+                    // already leave every field at its default.
+                    record.id = TaskId::from_arena(idx);
+                    record.owner = region;
+                    record.created_at = now;
+                    record.deadline = budget.deadline;
+                    record.polls_remaining = budget.poll_quota;
+                    #[cfg(feature = "tracing-integration")]
+                    {
+                        record.created_instant = trace_now.unwrap_or_else(crate::time::wall_now);
+                    }
+                },
+                trace_now,
+            );
         let task_id = TaskId::from_arena(idx);
 
         // Register task with cancel protocol validator
@@ -5658,7 +5787,7 @@ impl RuntimeState {
                 // path does.
                 tasks
                     .resolve(&mut self.tasks)
-                    .remove_and_recycle_task(task_id);
+                    .remove_and_recycle_task_at(task_id, trace_now);
                 if self.cancel_protocol_tracking {
                     self.cancel_protocol_validator.lock().remove_task(task_id);
                 }
@@ -5679,7 +5808,7 @@ impl RuntimeState {
             // `Self::recycle_task`, as above).
             tasks
                 .resolve(&mut self.tasks)
-                .remove_and_recycle_task(task_id);
+                .remove_and_recycle_task_at(task_id, trace_now);
             if self.cancel_protocol_tracking {
                 self.cancel_protocol_validator.lock().remove_task(task_id);
             }
@@ -5754,7 +5883,7 @@ impl RuntimeState {
         let spawn_effects = if publish_spawn {
             self.notify_runtime_epoch_advance(super::epoch_tracker::ModuleId::TaskTable);
             let logical_time =
-                Self::logical_time_from_table(tasks.resolve_ref(&self.tasks), task_id);
+                self.logical_time_from_table(tasks.resolve_ref(&self.tasks), task_id);
             self.prepare_task_spawn_effects_with_logical_time(
                 task_id,
                 region,
@@ -6136,19 +6265,23 @@ impl RuntimeState {
         let spawn_fallback_permitted = region_record.permits_spawn_fallback();
 
         let now = self.current_runtime_time();
+        let trace_now = self.completion_time;
         let idx = tasks
             .resolve(&mut self.tasks)
-            .insert_pooled_task_with(|idx, record| {
-                record.id = TaskId::from_arena(idx);
-                record.owner = region;
-                record.created_at = now;
-                record.deadline = budget.deadline;
-                record.polls_remaining = budget.poll_quota;
-                #[cfg(feature = "tracing-integration")]
-                {
-                    record.created_instant = crate::time::wall_now();
-                }
-            });
+            .insert_pooled_task_with_at(
+                |idx, record| {
+                    record.id = TaskId::from_arena(idx);
+                    record.owner = region;
+                    record.created_at = now;
+                    record.deadline = budget.deadline;
+                    record.polls_remaining = budget.poll_quota;
+                    #[cfg(feature = "tracing-integration")]
+                    {
+                        record.created_instant = trace_now.unwrap_or_else(crate::time::wall_now);
+                    }
+                },
+                trace_now,
+            );
         let task_id = TaskId::from_arena(idx);
 
         if self.cancel_protocol_tracking {
@@ -6183,7 +6316,7 @@ impl RuntimeState {
             // does.
             tasks
                 .resolve(&mut self.tasks)
-                .remove_and_recycle_task(task_id);
+                .remove_and_recycle_task_at(task_id, trace_now);
             if self.cancel_protocol_tracking {
                 self.cancel_protocol_validator.lock().remove_task(task_id);
             }
@@ -6612,8 +6745,7 @@ impl RuntimeState {
                     // order between unrelated principals.
                     crate::trace::distributed::LogicalClockHandle::default()
                 } else {
-                    self.logical_clock_mode
-                        .build_handle(self.timer_driver_handle())
+                    self.build_runtime_logical_clock()
                 }
             },
             |cx| cx.logical_clock_handle(),
@@ -6735,7 +6867,7 @@ impl RuntimeState {
             crate::runtime::spawn_mailbox::AdmissionPublication::new(cx_inner, admitted_slot);
 
         self.notify_runtime_epoch_advance(super::epoch_tracker::ModuleId::TaskTable);
-        let logical_time = Self::logical_time_from_table(tasks.resolve_ref(&self.tasks), task_id);
+        let logical_time = self.logical_time_from_table(tasks.resolve_ref(&self.tasks), task_id);
         let spawn_effects = self.prepare_task_spawn_effects_with_logical_time(
             task_id,
             region,
@@ -6860,7 +6992,7 @@ impl RuntimeState {
             crate::runtime::spawn_mailbox::AdmissionPublication::new(cx_inner, admitted_slot);
 
         self.notify_runtime_epoch_advance(super::epoch_tracker::ModuleId::TaskTable);
-        let logical_time = Self::logical_time_from_table(tasks.resolve_ref(&self.tasks), task_id);
+        let logical_time = self.logical_time_from_table(tasks.resolve_ref(&self.tasks), task_id);
         let spawn_effects = self.prepare_task_spawn_effects_with_logical_time(
             task_id,
             region,
@@ -6943,10 +7075,17 @@ impl RuntimeState {
         Ok((task_id, handle))
     }
 
+    fn logical_tick(&self, cx: &crate::cx::Cx) -> LogicalTime {
+        match self.completion_time {
+            Some(now) => cx.logical_tick_at(now),
+            None => cx.logical_tick(),
+        }
+    }
+
     fn logical_time_for_task(&self, task_id: TaskId) -> Option<LogicalTime> {
         let record = self.task(task_id)?;
         let cx = record.cx.as_ref()?;
-        Some(cx.logical_tick())
+        Some(self.logical_tick(cx))
     }
 
     pub(crate) fn record_trace_event<F>(&self, build: F)
@@ -7077,10 +7216,14 @@ impl RuntimeState {
 
     /// Reads a task's logical tick from an explicit table. Mirror of
     /// [`Self::logical_time_for_task`] for external-table admission.
-    fn logical_time_from_table(tasks: &TaskTable, task_id: TaskId) -> Option<LogicalTime> {
+    fn logical_time_from_table(
+        &self,
+        tasks: &TaskTable,
+        task_id: TaskId,
+    ) -> Option<LogicalTime> {
         let record = tasks.task(task_id)?;
         let cx = record.cx.as_ref()?;
-        Some(cx.logical_tick())
+        Some(self.logical_tick(cx))
     }
 
     fn prepare_task_completion_observer(
@@ -7728,7 +7871,7 @@ impl RuntimeState {
             // The credit already admitted this exact holder and region. Close,
             // quota consumption by later work, and holder retirement cannot
             // retroactively refuse its arena projection.
-            Self::logical_time_from_table(tasks.resolve_ref(&self.tasks), holder)
+            self.logical_time_from_table(tasks.resolve_ref(&self.tasks), holder)
         } else {
             let Some(region_record) = regions.resolve_ref(&self.regions).get(region.arena_index())
             else {
@@ -7794,7 +7937,7 @@ impl RuntimeState {
                 });
             }
 
-            Self::logical_time_from_table(tasks, holder)
+            self.logical_time_from_table(tasks, holder)
         };
 
         let acquired_at = SourceLocation::from_panic_location(std::panic::Location::caller());
@@ -7846,6 +7989,7 @@ impl RuntimeState {
     /// metrics, and the debt monitor must never be reached while a shard
     /// guard is held.
     fn settle_obligation_reads(
+        &self,
         obligations: &ObligationTable,
         tasks: &TaskTable,
         obligation: ObligationId,
@@ -7862,7 +8006,7 @@ impl RuntimeState {
                     created_at: record.reserved_at,
                     validation_level: CancelValidationLevel::Basic,
                 }),
-                holder_logical_time: Self::logical_time_from_table(tasks, record.holder),
+                holder_logical_time: self.logical_time_from_table(tasks, record.holder),
             },
         )
     }
@@ -8309,7 +8453,7 @@ impl RuntimeState {
         // (Shard C + Shard A) and the Shard C table mutation. Sharded-shape
         // callers run these against held shard guards and dispatch the
         // deferred effects below only after release.
-        let reads = Self::settle_obligation_reads(
+        let reads = self.settle_obligation_reads(
             obligations.resolve_ref(&self.obligations),
             tasks.resolve_ref(&self.tasks),
             obligation,
@@ -8504,7 +8648,7 @@ impl RuntimeState {
         let now = self.current_runtime_time();
         // Shard-phase core (br-asupersync-m9wsza / E2 S3a): see
         // `commit_obligation`.
-        let reads = Self::settle_obligation_reads(
+        let reads = self.settle_obligation_reads(
             obligations.resolve_ref(&self.obligations),
             tasks.resolve_ref(&self.tasks),
             obligation,
@@ -8761,7 +8905,7 @@ impl RuntimeState {
             .resolve_mut(&mut self.obligations)
             .mark_leaked(obligation, now)?;
         let holder_logical_time =
-            Self::logical_time_from_table(tasks.resolve_ref(&self.tasks), info.holder);
+            self.logical_time_from_table(tasks.resolve_ref(&self.tasks), info.holder);
         let region = info.region;
         let duration = info.duration;
 
@@ -9156,7 +9300,7 @@ impl RuntimeState {
                 // embedded read silently lost logical time for shard-A
                 // tasks — the S3a divergence class).
                 let holder_logical_time =
-                    Self::logical_time_from_table(tasks.resolve_ref(&self.tasks), task_id);
+                    self.logical_time_from_table(tasks.resolve_ref(&self.tasks), task_id);
                 self.record_task_trace_event_with_logical_time(holder_logical_time, |seq| {
                     request_sequence = Some(seq);
                     TraceEvent::cancel_request(seq, now, task_id, region, reason.clone())
@@ -9565,7 +9709,7 @@ impl RuntimeState {
                     // embedded read silently lost logical time for shard-A
                     // tasks — the S3a divergence class).
                     let holder_logical_time =
-                        Self::logical_time_from_table(tasks.resolve_ref(&self.tasks), task_id);
+                        self.logical_time_from_table(tasks.resolve_ref(&self.tasks), task_id);
                     self.record_task_trace_event_with_logical_time(holder_logical_time, |seq| {
                         request_sequence = Some(seq);
                         TraceEvent::cancel_request(seq, now, task_id, rid, task_reason.clone())
@@ -10060,8 +10204,9 @@ impl RuntimeState {
         //
         // Monitors and links (kpmoy5.6.1) are resolved right after the leak
         // audit, while the outcome is still borrowed (resolve_task_watches).
-        // Their timestamp is read here, before any shard lock: the clock may
-        // be user code.
+        // Native callers installed one timestamp before taking the outer
+        // state lock. Reuse it for watches and every recursive cleanup phase;
+        // the clock may be user code. State-threaded callers keep inline time.
         if let Some(progress) = completion_progress.as_deref_mut() {
             // A configured leak panic can interrupt the later region walk.
             // Keep one sample on the native recovery carrier, so retrying
@@ -10071,11 +10216,7 @@ impl RuntimeState {
                 progress.deadline_completion = sample;
             }
         }
-        let watch_now = (!self.task_watches.is_empty()).then(|| {
-            self.timer_driver
-                .as_ref()
-                .map_or(self.now, TimerDriverHandle::now)
-        });
+        let watch_now = (!self.task_watches.is_empty()).then(|| self.current_runtime_time());
         let watch_effects;
         let mut lifecycle = std::mem::take(&mut observer.lifecycle);
         match self.shard_tables.clone() {
@@ -10658,8 +10799,7 @@ impl RuntimeState {
             let logical_clock = if self.task_causality {
                 crate::trace::distributed::LogicalClockHandle::default()
             } else {
-                self.logical_clock_mode
-                    .build_handle(self.timer_driver_handle())
+                self.build_runtime_logical_clock()
             };
             let cx = crate::cx::Cx::new_with_drivers_and_clock(
                 region_id,
@@ -11010,7 +11150,7 @@ impl RuntimeState {
             ) {
                 log_cancel_protocol_violation("prepared cleanup activation", &transition);
             }
-            let logical_time = Self::logical_time_from_table(tasks.resolve_ref(&self.tasks), task);
+            let logical_time = self.logical_time_from_table(tasks.resolve_ref(&self.tasks), task);
             self.notify_runtime_epoch_advance(super::epoch_tracker::ModuleId::TaskTable);
             let mut infrastructure = prepared.infrastructure;
             infrastructure.4 = self.prepare_task_spawn_effects_with_logical_time(

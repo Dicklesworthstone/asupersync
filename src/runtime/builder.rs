@@ -6625,12 +6625,23 @@ impl CallerTaskRetirement<'_> {
         registration.cx.revoke_obligation_admission();
         let task_id = registration.cx.task_id();
         let dispatch_table = registration.inner.scheduler.dispatch_task_table();
-        let (observer, retirements, cancel_wakes, finalizers) = {
-            let mut state = registration
+        self.obligation_observers.prepare_completion_time(|| {
+            registration
                 .inner
                 .state
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .completion_time_source()
+        });
+        let completion_time = self.obligation_observers.completion_time();
+        let (observer, retirements, cancel_wakes, finalizers) = {
+            let mut state = self.obligation_observers.completion_time_guard(
+                registration
+                    .inner
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
             // The finite sweep still dequeues one post at a time. Preserve
             // earlier successful observations on this retirement guard if a
             // later configured leak-policy panic interrupts the drain.
@@ -6650,7 +6661,12 @@ impl CallerTaskRetirement<'_> {
                         });
                     let (ack, wakes) = effects.into_parts();
                     let _ = tasks.update_task(task_id, |record| {
-                        ThreeLaneWorker::complete_polled_record(record, outcome, ack.is_some());
+                        ThreeLaneWorker::complete_polled_record(
+                            record,
+                            outcome,
+                            ack.is_some(),
+                            completion_time,
+                        );
                     });
                     (tasks.remove_task(task_id), ack, wakes)
                 };

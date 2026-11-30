@@ -9673,6 +9673,7 @@ impl ThreeLaneWorker {
         &self,
         state: &RuntimeState,
         waiters: impl IntoIterator<Item = TaskId>,
+        now: Time,
     ) {
         let mut global_tasks = smallvec::SmallVec::<[(TaskId, u8); 16]>::new();
         for waiter in waiters {
@@ -9684,7 +9685,7 @@ impl ThreeLaneWorker {
                     if let Some(worker_id) = metadata.pinned_worker {
                         if let Some(queue) = self.all_local_ready.get(worker_id) {
                             queue.lock().push_back(waiter);
-                            self.record_scheduler_evidence_enqueue(waiter);
+                            self.record_scheduler_evidence_enqueue_at(waiter, now.as_nanos());
                             self.coordinator.wake_worker(worker_id);
                         } else {
                             // SAFETY: Invalid worker id for a local waiter means
@@ -9702,7 +9703,7 @@ impl ThreeLaneWorker {
                         // Local task without a pinned worker yet.
                         // Schedule on the current worker's local queue.
                         self.local_ready.lock().push_back(waiter);
-                        self.record_scheduler_evidence_enqueue(waiter);
+                        self.record_scheduler_evidence_enqueue_at(waiter, now.as_nanos());
                         self.parker.unpark();
                     }
                 } else {
@@ -9718,7 +9719,7 @@ impl ThreeLaneWorker {
             let mut reservation = self.global.reserve_ready_count(global_wakes);
             for (task, priority) in global_tasks {
                 self.global.inject_ready_uncounted(task, priority);
-                self.record_scheduler_evidence_enqueue(task);
+                self.record_scheduler_evidence_enqueue_at(task, now.as_nanos());
                 reservation.publish_one();
             }
             self.coordinator.wake_many(global_wakes);
@@ -10272,14 +10273,15 @@ impl ThreeLaneWorker {
         record: &mut crate::record::task::TaskRecord,
         completion: PolledCompletion,
         cancel_ack: bool,
+        now: Time,
     ) {
         match completion {
             PolledCompletion::Ready(outcome) => {
-                Self::complete_polled_record(record, outcome, cancel_ack);
+                Self::complete_polled_record(record, outcome, cancel_ack, now);
             }
             PolledCompletion::Panicked(outcome) => {
                 if !record.state.is_terminal() {
-                    record.complete(outcome);
+                    record.complete_at(outcome, Some(now));
                 }
             }
             PolledCompletion::AbandonedLocal { panic, barrier } => {
@@ -10288,7 +10290,7 @@ impl ThreeLaneWorker {
                         || crate::types::Outcome::Cancelled(crate::types::CancelReason::shutdown()),
                         crate::types::Outcome::Panicked,
                     );
-                    record.complete(outcome);
+                    record.complete_at(outcome, Some(now));
                 }
                 // The typed sender died with the future. Publish the actual
                 // terminal classification, including a stronger prior reason,
@@ -10375,6 +10377,8 @@ impl ThreeLaneWorker {
         completion: PolledCompletion,
         obligation_observers: &mut crate::runtime::state::LifecycleObserverBatch,
     ) -> PolledCompletionArtifacts {
+        self.prepare_completion_time(obligation_observers);
+        let completion_time = obligation_observers.completion_time();
         let abandoned_cancel = matches!(
             &completion,
             PolledCompletion::AbandonedLocal { panic: None, .. }
@@ -10419,10 +10423,12 @@ impl ThreeLaneWorker {
                         let Some(mut record) = record else {
                             return;
                         };
-                        let mut state = worker
-                            .state
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let mut state = obligation_observers.completion_time_guard(
+                            worker
+                                .state
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner),
+                        );
                         let retirement_cx_inner = record.cx_inner.clone();
                         let (waiters, cancel_waker_retirements) = state
                             .task_completed_from_external_record_resuming_with_observers(
@@ -10432,7 +10438,11 @@ impl ThreeLaneWorker {
                             )
                             .into_waiters_and_retirements_without_observers();
                         let finalizers = worker.drain_ready_finalizers_locked(&mut state);
-                        worker.wake_dependents_locked(&state, waiters);
+                        worker.wake_dependents_locked(
+                            &state,
+                            waiters,
+                            obligation_observers.completion_time(),
+                        );
                         let finalizer_publication = worker.publish_ready_finalizers(finalizers);
                         drop(state);
                         *committed = true;
@@ -10486,7 +10496,12 @@ impl ThreeLaneWorker {
                 cancel_wakes.merge(checkpoint_wakes);
                 let ack_materialized = cancel_ack.is_some();
                 let _ = tt.update_task(task_id, |record| {
-                    Self::apply_polled_completion(record, completion, ack_materialized);
+                    Self::apply_polled_completion(
+                        record,
+                        completion,
+                        ack_materialized,
+                        completion_time,
+                    );
                 });
                 let detached_record = tt.remove_task(task_id);
                 (cancel_ack, cancel_wakes, detached_record)
@@ -10509,10 +10524,11 @@ impl ThreeLaneWorker {
             #[cfg(not(feature = "full-runtime"))]
             let _ = capture_time;
 
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut state = detached.obligation_observers.completion_time_guard(
+                self.state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
             if let Some(receipt) = cancel_ack.as_ref()
                 && let Some(validation_result) = state
                     .external_checkpoint_cancel_materialization_violation(task_id, receipt, true)
@@ -10536,7 +10552,11 @@ impl ThreeLaneWorker {
             detached.committed = true;
             let (waiters, completion_observer) = completion_effects.into_parts();
             let finalizers = self.drain_ready_finalizers_locked(&mut state);
-            self.wake_dependents_locked(&state, waiters);
+            self.wake_dependents_locked(
+                &state,
+                waiters,
+                detached.obligation_observers.completion_time(),
+            );
             let finalizer_publication = self.publish_ready_finalizers(finalizers);
             drop(state);
             let detached_record = detached.record.take();
@@ -10553,16 +10573,16 @@ impl ThreeLaneWorker {
                 finalizer_publication,
             }
         } else {
-            // Unified fallback: one state acquisition covers the holder's
-            // obligation backlog, ack consumption, the terminal transition,
-            // cross-cutting completion, finalizer discovery, and dependent
-            // wakes. The record stays in this table until `task_completed`, so
-            // its Reserve posts are admitted first, as on the sharded path
-            // (br-asupersync-e6igie M2: this took the state lock twice).
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // After the clock-capture guard is released, one mutation guard
+            // covers the obligation backlog, ack consumption, terminal
+            // transition, cross-cutting completion, finalizer discovery and
+            // dependent wakes. Reserve posts precede record retirement, as
+            // on the sharded path (br-asupersync-e6igie M2).
+            let mut state = obligation_observers.completion_time_guard(
+                self.state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
             state.revoke_obligation_admission_before_completion(task_id, None);
             let _ =
                 state.drain_obligation_posts_before_completion_deferred(None, obligation_observers);
@@ -10589,7 +10609,12 @@ impl ThreeLaneWorker {
             let _ = capture_time;
             let ack_materialized = cancel_ack.is_some();
             let _ = state.update_task(task_id, |record| {
-                Self::apply_polled_completion(record, completion, ack_materialized);
+                Self::apply_polled_completion(
+                    record,
+                    completion,
+                    ack_materialized,
+                    completion_time,
+                );
             });
             // Capture the CxInner (a cheap Arc clone, never an E-tier read
             // under the A-tier state lock) before task_completed recycles the
@@ -10602,7 +10627,7 @@ impl ThreeLaneWorker {
                 .task_completed_with_obligation_observers(task_id, obligation_observers)
                 .into_parts();
             let finalizers = self.drain_ready_finalizers_locked(&mut state);
-            self.wake_dependents_locked(&state, waiters);
+            self.wake_dependents_locked(&state, waiters, obligation_observers.completion_time());
             let finalizer_publication = self.publish_ready_finalizers(finalizers);
             drop(state);
             PolledCompletionArtifacts {
@@ -10645,6 +10670,7 @@ impl ThreeLaneWorker {
         closed_barrier: Option<&crate::runtime::task_handle::RetirementBarrier>,
     ) -> UnwindCompletionArtifacts {
         self.drain_completion_obligation_posts(task_id, obligation_observers);
+        let completion_time = obligation_observers.completion_time();
         let panic_outcome = crate::types::Outcome::Panicked(
             crate::types::outcome::PanicPayload::new("task panicked during scheduler bookkeeping"),
         );
@@ -10658,6 +10684,7 @@ impl ThreeLaneWorker {
                         record,
                         PolledCompletion::Panicked(panic_outcome),
                         false,
+                        completion_time,
                     );
                     if let Some(barrier) = closed_barrier {
                         Self::publish_closed_record_error(record, barrier);
@@ -10672,6 +10699,7 @@ impl ThreeLaneWorker {
                         record,
                         PolledCompletion::Panicked(panic_outcome),
                         false,
+                        completion_time,
                     );
                     if let Some(barrier) = closed_barrier {
                         Self::publish_closed_record_error(record, barrier);
@@ -10681,10 +10709,11 @@ impl ThreeLaneWorker {
             None
         };
 
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = obligation_observers.completion_time_guard(
+            self.state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
         // Capture the CxInner before completion recycles the record, so the
         // retirement barrier can be opened post-lock across both table layouts
         // (br-asupersync-yhueis): from the detached record on the sharded
@@ -10709,7 +10738,7 @@ impl ThreeLaneWorker {
         let (waiters, cancel_waker_retirements) =
             completion.into_waiters_and_retirements_without_observers();
         let finalizers = self.drain_ready_finalizers_locked(&mut state);
-        self.wake_dependents_locked(&state, waiters);
+        self.wake_dependents_locked(&state, waiters, obligation_observers.completion_time());
         let finalizer_publication = self.publish_ready_finalizers(finalizers);
         drop(state);
         UnwindCompletionArtifacts {
@@ -10729,15 +10758,29 @@ impl ThreeLaneWorker {
             .is_some_and(|mailbox| !mailbox.is_empty())
     }
 
+    fn prepare_completion_time(
+        &self,
+        observers: &mut crate::runtime::state::LifecycleObserverBatch,
+    ) {
+        observers.prepare_completion_time(|| {
+            self.state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .completion_time_source()
+        });
+    }
+
     fn drain_completion_obligation_posts(
         &self,
         task_id: TaskId,
         obligation_observers: &mut crate::runtime::state::LifecycleObserverBatch,
     ) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.prepare_completion_time(obligation_observers);
+        let mut state = obligation_observers.completion_time_guard(
+            self.state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
         state.revoke_obligation_admission_before_completion(task_id, self.task_table.as_ref());
         let _ = state.drain_obligation_posts_before_completion_deferred(
             self.task_table.as_ref(),
@@ -10909,6 +10952,7 @@ impl ThreeLaneWorker {
         record: &mut crate::record::task::TaskRecord,
         task_outcome: crate::types::Outcome<(), crate::error::Error>,
         cancel_ack: bool,
+        now: Time,
     ) {
         if record.state.is_terminal() {
             return;
@@ -10941,7 +10985,7 @@ impl ThreeLaneWorker {
                     record.state,
                     crate::record::task::TaskState::Finalizing { .. }
                 ) {
-                    record.finalize_done();
+                    record.finalize_done_at(Some(now));
                 }
                 completed_via_cancel = matches!(
                     record.state,
@@ -10950,7 +10994,7 @@ impl ThreeLaneWorker {
             }
         }
         if !completed_via_cancel {
-            record.complete(task_outcome);
+            record.complete_at(task_outcome, Some(now));
         }
     }
 }

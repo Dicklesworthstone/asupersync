@@ -2448,6 +2448,13 @@ impl<Caps> Cx<Caps> {
         self.handles.logical_clock.tick()
     }
 
+    /// Runtime bookkeeping already sampled this physical time outside its
+    /// locks; a Hybrid tick must not re-enter that clock while they are held.
+    #[inline]
+    pub(crate) fn logical_tick_at(&self, now: Time) -> LogicalTime {
+        self.handles.logical_clock.tick_at(now)
+    }
+
     /// Merges a received logical time and returns the updated time.
     #[inline]
     #[must_use]

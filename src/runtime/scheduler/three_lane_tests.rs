@@ -7455,7 +7455,7 @@ fn invalid_local_waiter_route_clears_wake_state_for_retry() {
         let guard = state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        worker.wake_dependents_locked(&guard, [waiter_id]);
+        worker.wake_dependents_locked(&guard, [waiter_id], guard.now);
     }
 
     let guard = state
@@ -8953,7 +8953,7 @@ fn task_table_backed_waiter_wake_routing_uses_sharded_table() {
         let guard = state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        worker.wake_dependents_locked(&guard, [waiter_id]);
+        worker.wake_dependents_locked(&guard, [waiter_id], guard.now);
     }
 
     let popped = worker.global.pop_ready();
