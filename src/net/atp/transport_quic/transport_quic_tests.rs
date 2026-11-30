@@ -3658,6 +3658,182 @@ mod tests {
     }
 
     #[test]
+    fn initial_fanout_count_trace_matches_materialized_plans() {
+        let cases = [
+            Vec::new(),
+            vec![("empty.bin".to_string(), Vec::new())],
+            vec![("one.bin".to_string(), vec![1_u8])],
+            vec![
+                ("long.bin".to_string(), vec![3_u8; 973]),
+                ("short.bin".to_string(), vec![5_u8; 33]),
+                ("empty.bin".to_string(), Vec::new()),
+            ],
+        ];
+        for entries in &cases {
+            let manifest = manifest_from_entries("payload", false, entries);
+            for (fanout, capacity, cpu) in
+                [(1, 1, 1), (8, 3, 8), (8, 8, 2), (4, 4, 0), (8, 0, 8)]
+            {
+                for repair_overhead in [1.0, 1.25] {
+                    let config = QuicConfig {
+                        datagram_fanout: fanout,
+                        max_active_connections: capacity,
+                        symbol_size: 64,
+                        max_block_size: 150,
+                        repair_overhead,
+                        ..trusted_quic_config()
+                    };
+                    let plan = quic_plan_initial_fanout_dispatch(&config, cpu, &manifest, &[])
+                        .expect("small reference plan");
+                    let cx = Cx::for_testing();
+                    let collector = crate::observability::LogCollector::new(16)
+                        .with_min_level(crate::observability::LogLevel::Trace);
+                    cx.set_diagnostic_context(crate::observability::DiagnosticContext::new());
+                    // A log collector must work without installing a trace buffer.
+                    cx.set_log_collector(collector.clone());
+                    trace_quic_fanout_dispatch_plan(&cx, 13, &plan);
+                    trace_quic_initial_fanout_dispatch(&cx, 13, &config, cpu, &manifest)
+                        .expect("count-only trace");
+                    let events = collector
+                        .peek()
+                        .into_iter()
+                        .filter(|entry| entry.message() == "atp_quic.spray.fanout_dispatch")
+                        .collect::<Vec<_>>();
+                    assert_eq!(events.len(), plan.connection_count * 2);
+                    let (reference, counted) = events.split_at(plan.connection_count);
+                    for (reference, counted) in reference.iter().zip(counted) {
+                        for field in [
+                            "transport",
+                            "round",
+                            "logical_connection",
+                            "physical_connection",
+                            "migration_generation",
+                            "connections",
+                            "symbols",
+                            "total_symbols",
+                        ] {
+                            assert_eq!(
+                                reference.get_field(field),
+                                counted.get_field(field),
+                                "{field}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn initial_fanout_count_trace_handles_billions_of_symbols_without_a_schedule() {
+        let config = QuicConfig {
+            datagram_fanout: 3,
+            max_active_connections: 3,
+            symbol_size: 1,
+            max_block_size: 512 * 1024 * 1024,
+            repair_overhead: 1.0,
+            ..trusted_quic_config()
+        };
+        let mut manifest = manifest_from_entries(
+            "payload",
+            false,
+            &[("large.bin".to_string(), vec![7_u8])],
+        );
+        // Geometry only: no source allocation, hashing or symbol-slot schedule.
+        // The previous diagnostic planner would allocate over two billion slots.
+        manifest.total_bytes = 2_147_483_654;
+        manifest.entries[0].size = manifest.total_bytes;
+        let cx = Cx::for_testing();
+        let collector = crate::observability::LogCollector::new(8)
+            .with_min_level(crate::observability::LogLevel::Trace);
+        cx.set_diagnostic_context(crate::observability::DiagnosticContext::new());
+        cx.set_log_collector(collector.clone());
+
+        trace_quic_initial_fanout_dispatch(&cx, 0, &config, usize::MAX, &manifest)
+            .expect("large geometry trace needs no per-symbol storage");
+
+        let events = collector.peek();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].get_field("symbols"), Some("715827885"));
+        assert_eq!(events[1].get_field("symbols"), Some("715827885"));
+        assert_eq!(events[2].get_field("symbols"), Some("715827884"));
+        assert!(events.iter().all(|event| {
+            event.get_field("total_symbols") == Some("2147483654")
+                && event.get_field("connections") == Some("3")
+        }));
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn initial_fanout_counts_divide_before_saturating_diagnostic_totals() {
+        let config = QuicConfig {
+            datagram_fanout: 4,
+            max_active_connections: 4,
+            symbol_size: 1,
+            repair_overhead: f64::MAX,
+            ..trusted_quic_config()
+        };
+        let manifest = manifest_from_entries(
+            "payload",
+            false,
+            &[
+                ("first.bin".to_string(), vec![1_u8]),
+                ("second.bin".to_string(), vec![2_u8]),
+                ("third.bin".to_string(), vec![3_u8]),
+            ],
+        );
+        let cx = Cx::for_testing();
+        let collector = crate::observability::LogCollector::new(8)
+            .with_min_level(crate::observability::LogLevel::Trace);
+        cx.set_diagnostic_context(crate::observability::DiagnosticContext::new());
+        cx.set_log_collector(collector.clone());
+
+        trace_quic_initial_fanout_dispatch(&cx, 0, &config, usize::MAX, &manifest)
+            .expect("overflowing diagnostic total remains bounded");
+
+        let events = collector.peek();
+        assert_eq!(events.len(), 4);
+        assert_eq!(events[0].get_field("symbols"), Some("13835058055282163712"));
+        assert!(events[1..].iter().all(|event| {
+            event.get_field("symbols") == Some("13835058055282163711")
+        }));
+        assert!(events.iter().all(|event| {
+            event.get_field("total_symbols") == Some("18446744073709551615")
+        }));
+    }
+
+    #[test]
+    fn initial_fanout_count_trace_keeps_validation_without_a_collector() {
+        let cx = Cx::for_testing();
+        let mut manifest = manifest_from_entries(
+            "payload",
+            false,
+            &[("entry.bin".to_string(), vec![1_u8])],
+        );
+        let config = QuicConfig {
+            symbol_size: 0,
+            ..trusted_quic_config()
+        };
+        assert!(matches!(
+            trace_quic_initial_fanout_dispatch(&cx, 0, &config, 1, &manifest),
+            Err(QuicTransportError::Config(_))
+        ));
+
+        let config = QuicConfig {
+            max_block_size: 1,
+            ..trusted_quic_config()
+        };
+        manifest.total_bytes = 257;
+        manifest.entries[0].size = manifest.total_bytes;
+        let original = quic_plan_initial_fanout_dispatch(&config, 1, &manifest, &[])
+            .expect_err("reference planner rejects too many blocks");
+        let counted = trace_quic_initial_fanout_dispatch(&cx, 0, &config, 1, &manifest)
+            .expect_err("disabled diagnostics cannot bypass geometry validation");
+        assert!(matches!(counted, QuicTransportError::TooLarge { .. }));
+        assert_eq!(counted.to_string(), original.to_string());
+    }
+
+    #[test]
     fn d1_quic_fanout_spray_counts_trace_emits_per_connection_fields() {
         let cx = Cx::for_testing();
         let collector = crate::observability::LogCollector::new(8)

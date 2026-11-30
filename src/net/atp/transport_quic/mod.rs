@@ -2479,6 +2479,45 @@ pub fn quic_plan_initial_fanout_dispatch(
     ))
 }
 
+/// Trace the initial plan without retaining one slot per source/repair symbol.
+/// Live sends currently use this plan only for diagnostics. Lane assignment is
+/// round-robin across all emitted symbols, regardless of block interleaving, so
+/// exact lane counts need only the original validated block geometry.
+fn trace_quic_initial_fanout_dispatch(
+    cx: &Cx,
+    round: u64,
+    config: &QuicConfig,
+    cpu_parallelism: usize,
+    manifest: &TransferManifest,
+) -> Result<(), QuicTransportError> {
+    let blocks = quic_initial_fanout_blocks_for_manifest(manifest, config)?;
+    let connection_count = quic_effective_datagram_fanout(config, cpu_parallelism);
+    // Keep the division exact even when the diagnostic total exceeds u64;
+    // reduce only the emitted fields to their bounded u64 representation.
+    let total = blocks.iter().fold(0_u128, |total, block| {
+        total.saturating_add(block.symbols as u128)
+    });
+    let lanes = connection_count as u128;
+    let symbols_per_lane = total / lanes;
+    let extra_symbols = total % lanes;
+    trace_quic_fanout_dispatch_counts(
+        cx,
+        round,
+        connection_count,
+        u64::try_from(total).unwrap_or(u64::MAX),
+        (0..connection_count).map(|connection| {
+            let symbols = symbols_per_lane + u128::from((connection as u128) < extra_symbols);
+            (
+                connection,
+                connection,
+                0,
+                u64::try_from(symbols).unwrap_or(u64::MAX),
+            )
+        }),
+    );
+    Ok(())
+}
+
 /// Emit stable per-connection spray counts for D1 fan-out diagnostics.
 pub fn trace_quic_fanout_spray_counts(cx: &Cx, round: u64, counts: &[u64]) {
     let round = round.to_string();
@@ -2501,14 +2540,37 @@ pub fn trace_quic_fanout_spray_counts(cx: &Cx, round: u64, counts: &[u64]) {
 
 /// Emit stable per-lane dispatch fields for a planned fan-out spray epoch.
 pub fn trace_quic_fanout_dispatch_plan(cx: &Cx, round: u64, plan: &QuicFanoutDispatchPlan) {
+    trace_quic_fanout_dispatch_counts(
+        cx,
+        round,
+        plan.connection_count,
+        plan.total_symbols,
+        plan.batches.iter().map(|batch| {
+            (
+                batch.logical_connection,
+                batch.physical_connection,
+                batch.migration_generation,
+                u64::try_from(batch.symbol_count()).unwrap_or(u64::MAX),
+            )
+        }),
+    );
+}
+
+fn trace_quic_fanout_dispatch_counts(
+    cx: &Cx,
+    round: u64,
+    connection_count: usize,
+    total_symbols: u64,
+    counts: impl IntoIterator<Item = (usize, usize, u64, u64)>,
+) {
     let round = round.to_string();
-    let connections = plan.connection_count.to_string();
-    let total_symbols = plan.total_symbols.to_string();
-    for batch in &plan.batches {
-        let logical_connection = batch.logical_connection.to_string();
-        let physical_connection = batch.physical_connection.to_string();
-        let migration_generation = batch.migration_generation.to_string();
-        let symbols = batch.symbol_count().to_string();
+    let connections = connection_count.to_string();
+    let total_symbols = total_symbols.to_string();
+    for (logical_connection, physical_connection, migration_generation, symbols) in counts {
+        let logical_connection = logical_connection.to_string();
+        let physical_connection = physical_connection.to_string();
+        let migration_generation = migration_generation.to_string();
+        let symbols = symbols.to_string();
         cx.trace_with_fields(
             "atp_quic.spray.fanout_dispatch",
             &[
@@ -9539,9 +9601,7 @@ where
     cx.checkpoint().map_err(|_| QuicTransportError::Cancelled)?;
     config.validate()?;
     validate_quic_manifest(&prepared.manifest, &config)?;
-    let fanout_plan =
-        quic_plan_initial_fanout_dispatch(&config, usize::MAX, &prepared.manifest, &[])?;
-    trace_quic_fanout_dispatch_plan(cx, 0, &fanout_plan);
+    trace_quic_initial_fanout_dispatch(cx, 0, &config, usize::MAX, &prepared.manifest)?;
     let symbol_auth = config.symbol_auth_context()?;
     let symbol_auth_enabled = symbol_auth.is_some();
     let mut control = NativeQuicFrameTransport::open(cx, conn)?;
@@ -12599,9 +12659,7 @@ async fn send_path_outcome(
         let prepared = prepare_source_manifest(cx, source, &config).await?;
         let config = prepared.effective_config(&config);
         config.validate()?;
-        let fanout_plan =
-            quic_plan_initial_fanout_dispatch(&config, usize::MAX, &prepared.manifest, &[])?;
-        trace_quic_fanout_dispatch_plan(cx, 0, &fanout_plan);
+        trace_quic_initial_fanout_dispatch(cx, 0, &config, usize::MAX, &prepared.manifest)?;
         #[cfg(feature = "tls")]
         {
             let (report, limiter) = native_link::send_prepared_over_udp(
