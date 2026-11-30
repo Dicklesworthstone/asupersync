@@ -4049,12 +4049,13 @@ fn remote_service_abandoned_result_keeps_wire_limit_and_terminal_retention() {
         RemoteServiceIdempotencyAdmission::CachedExecutionRejection(message)
             if message.contains("wire frame limit")
     ));
+    let mut retired = Vec::new();
     let mut inner = state.inner.lock();
     let expiry = inner.peers[&peer].store.entries[&request.idempotency_key]
         .expires_at
         .expect("abandonment starts terminal retention");
     assert!(expiry >= admitted_at + Duration::from_secs(10));
-    assert_eq!(inner.evict_expired(expiry), None);
+    assert_eq!(inner.evict_expired(expiry, &mut retired), None);
     assert!(
         inner.peers.is_empty(),
         "quiet abandoned requests are reclaimable"
@@ -4287,8 +4288,9 @@ fn remote_service_native_abandoned_exchange_waits_for_descendants_and_preserves_
                 .expect("descendant cancellation is observed");
                 assert!(!witness.retired.load(Ordering::Acquire));
                 {
+                    let mut retired = Vec::new();
                     let mut inner = state.inner.lock();
-                    assert_eq!(inner.evict_expired(Time::MAX), None);
+                    assert_eq!(inner.evict_expired(Time::MAX, &mut retired), None);
                     let record = &inner.peers[&peer].store.entries[&request.idempotency_key];
                     assert!(
                         record.outcome.is_none() && record.expires_at.is_none(),
@@ -4330,7 +4332,9 @@ fn remote_service_native_abandoned_exchange_waits_for_descendants_and_preserves_
                 // Retire the unrelated peer's terminal entry so the next
                 // expiry notification belongs to the abandoned operation.
                 // Its still-live key must survive even this maximal sweep.
-                state.inner.lock().evict_expired(Time::MAX);
+                let mut retired = Vec::new();
+                let _ = state.inner.lock().evict_expired(Time::MAX, &mut retired);
+                drop(retired);
                 assert!(matches!(
                     state.admit(&peer, &request, cx.now()),
                     RemoteServiceIdempotencyAdmission::InFlight
@@ -4442,9 +4446,10 @@ fn remote_service_idempotency_expiry_refresh_preserves_generation_and_rejection(
         assert_eq!(state.inner.lock().expiries.len(), 1);
     }
     {
+        let mut retired = Vec::new();
         let mut inner = state.inner.lock();
         assert_eq!(
-            inner.evict_expired(Time::from_secs(110)),
+            inner.evict_expired(Time::from_secs(110), &mut retired),
             Some(Time::from_secs(115))
         );
         assert!(inner.peers[&peer].execution_rejections.is_empty());
@@ -4470,8 +4475,9 @@ fn remote_service_idempotency_expiry_refresh_preserves_generation_and_rejection(
         RemoteOutcome::Success(vec![2]),
         Time::from_secs(116),
     ));
+    let mut retired = Vec::new();
     let mut inner = state.inner.lock();
-    assert_eq!(inner.evict_expired(Time::from_secs(10_000)), None);
+    assert_eq!(inner.evict_expired(Time::from_secs(10_000), &mut retired), None);
     assert!(inner.expiries.is_empty());
     let record = &inner.peers[&peer].store.entries[&request.idempotency_key];
     assert_eq!(record.remote_task_id, request.remote_task_id);

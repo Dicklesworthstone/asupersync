@@ -112,6 +112,8 @@ use std::time::Duration;
 mod admission;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod durable;
+#[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
+mod service_recovery;
 pub mod typed;
 #[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
 mod write_progress;
@@ -121,6 +123,8 @@ pub use admission::{
     NativeRemoteAdmissionUsage, NativeRemoteAdmittedHandle, NativeRemoteMembershipError,
     NativeRemoteOwnedError, NativeRemotePeerAdmissionLimits, NativeRemoteReservation,
 };
+#[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
+pub use service_recovery::RemoteServiceRejectionRecovery;
 #[cfg(not(target_arch = "wasm32"))]
 pub use typed::{TypedDurableRemoteError, TypedRemoteRecoveryRequest};
 pub use typed::{
@@ -3616,6 +3620,19 @@ struct CachedExecutionRejection {
     canonical_task_id: RemoteTaskId,
     diagnostic: String,
     expires_at: Time,
+    #[cfg(not(target_arch = "wasm32"))]
+    recovery: Option<RemoteServiceRejectionRecoveryMetadata>,
+}
+
+// Copy only the publication boundary. Retaining the reservation itself would
+// retain task state and create a cycle back through the idempotency cache.
+#[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
+#[derive(Clone, Debug)]
+struct RemoteServiceRejectionRecoveryMetadata {
+    generation: Arc<()>,
+    clock: Option<crate::time::TimerDriverHandle>,
+    max_frame_bytes: usize,
+    session_envelope: bool,
 }
 
 #[cfg(feature = "tls")]
@@ -3636,7 +3653,11 @@ impl RemoteServicePeerIdempotency {
         }
     }
 
-    fn evict_expired(&mut self, key: &IdempotencyKey, now: Time) {
+    fn evict_expired(
+        &mut self,
+        key: &IdempotencyKey,
+        now: Time,
+    ) -> Option<CachedExecutionRejection> {
         if self.store.entries.get(key).is_some_and(|record| {
             record.outcome.is_some() && record.expires_at.is_some_and(|expiry| now >= expiry)
         }) {
@@ -3647,8 +3668,9 @@ impl RemoteServicePeerIdempotency {
             .get(key)
             .is_some_and(|rejection| now >= rejection.expires_at)
         {
-            self.execution_rejections.remove(key);
+            return self.execution_rejections.remove(key);
         }
+        None
     }
 
     fn is_empty(&self) -> bool {
@@ -3705,7 +3727,11 @@ impl RemoteServiceIdempotencyInner {
             .is_some_and(|next| previous_first.is_none_or(|previous| next < previous))
     }
 
-    fn evict_expired(&mut self, now: Time) -> Option<Time> {
+    fn evict_expired(
+        &mut self,
+        now: Time,
+        retired: &mut Vec<CachedExecutionRejection>,
+    ) -> Option<Time> {
         while self.next_expiry().is_some_and(|next| now >= next) {
             let Some((_, peer, raw_key)) = self.expiries.pop_first() else {
                 break;
@@ -3714,7 +3740,9 @@ impl RemoteServiceIdempotencyInner {
                 continue;
             };
             let key = IdempotencyKey::from_raw(raw_key);
-            peer_state.evict_expired(&key, now);
+            if let Some(rejection) = peer_state.evict_expired(&key, now) {
+                retired.push(rejection);
+            }
             if peer_state.is_empty() {
                 self.peers.remove(&peer);
             } else if let Some(next) = peer_state.key_expiry(&key) {
@@ -3774,10 +3802,13 @@ impl RemoteServiceIdempotency {
         request: &SpawnRequest,
         now: Time,
     ) -> RemoteServiceIdempotencyAdmission {
+        // Declare retired values before the guard so every early return releases
+        // the lock before dropping a retained clock or its timer wakers.
+        let mut retired = Vec::new();
         let mut inner = self.inner.lock();
         // Retain lazy eviction for adapters without a listener, and free all
         // peers whose terminal retention has elapsed before admitting more work.
-        let _ = inner.evict_expired(now);
+        let _ = inner.evict_expired(now, &mut retired);
         let peer_state = inner
             .peers
             .entry(peer.clone())
@@ -3862,7 +3893,7 @@ impl RemoteServiceIdempotency {
         &self,
         commit: RemoteServiceTerminalCommit,
         now: Time,
-        reservation: Option<&Arc<()>>,
+        reservation: Option<&RemoteServiceReservation>,
     ) -> bool {
         let (peer, key, canonical_task_id, outcome, rejection) = match commit {
             RemoteServiceTerminalCommit::Outcome {
@@ -3884,7 +3915,7 @@ impl RemoteServiceIdempotency {
                 Some(diagnostic),
             ),
             RemoteServiceTerminalCommit::Reserved { commit, guard } => {
-                let completed = self.complete_terminal(*commit, now, Some(&guard.generation));
+                let completed = self.complete_terminal(*commit, now, Some(guard.as_ref()));
                 drop(guard);
                 return completed;
             }
@@ -3899,7 +3930,7 @@ impl RemoteServiceIdempotency {
             && !peer_state
                 .reservations
                 .get(&key)
-                .is_some_and(|current| Arc::ptr_eq(current, reservation))
+                .is_some_and(|current| Arc::ptr_eq(current, &reservation.generation))
         {
             return false;
         }
@@ -3910,19 +3941,31 @@ impl RemoteServiceIdempotency {
         if completed {
             peer_state.reservations.remove(&key);
         }
-        if completed && let Some(diagnostic) = rejection {
+        let retired = if completed && let Some(diagnostic) = rejection {
             peer_state.execution_rejections.insert(
                 key,
                 CachedExecutionRejection {
                     canonical_task_id,
                     diagnostic,
                     expires_at: now + self.retention,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    recovery: reservation.map(|reservation| {
+                        RemoteServiceRejectionRecoveryMetadata {
+                            generation: Arc::clone(&reservation.generation),
+                            clock: reservation.clock.clone(),
+                            max_frame_bytes: reservation.max_frame_bytes,
+                            session_envelope: reservation.session_envelope,
+                        }
+                    }),
                 },
-            );
-        }
+            )
+        } else {
+            None
+        };
         let next_expiry = peer_state.key_expiry(&key);
         let notify = completed && inner.record_expiry(&peer, key, previous_expiry, next_expiry);
         drop(inner);
+        drop(retired);
         if notify {
             self.expiry_changed.notify_one();
         }
@@ -3981,7 +4024,9 @@ impl RemoteServiceIdempotency {
                 crate::time::raw_wall_now,
                 crate::time::TimerDriverHandle::now,
             );
-            let deadline = self.inner.lock().evict_expired(now);
+            let mut retired = Vec::new();
+            let deadline = self.inner.lock().evict_expired(now, &mut retired);
+            drop(retired);
             let mut timer = deadline.map(|deadline| match &clock {
                 Some(clock) => crate::time::Sleep::with_timer_driver(deadline, clock.clone()),
                 None => crate::time::Sleep::with_wall_clock(deadline),
@@ -4222,9 +4267,7 @@ impl Drop for RemoteServiceReservation {
             crate::time::TimerDriverHandle::now,
         );
         if let Some(commit) = commit {
-            let _ = self
-                .state
-                .complete_terminal(commit, now, Some(&self.generation));
+            let _ = self.state.complete_terminal(commit, now, Some(self));
         }
     }
 }
@@ -4912,7 +4955,7 @@ impl RemoteServiceTerminalCommit {
                 diagnostic,
             } => state.complete_execution_rejection(&peer, key, canonical_task_id, diagnostic, now),
             Self::Reserved { commit, guard } => {
-                let completed = state.complete_terminal(*commit, now, Some(&guard.generation));
+                let completed = state.complete_terminal(*commit, now, Some(guard.as_ref()));
                 drop(guard);
                 completed
             }
@@ -6196,7 +6239,7 @@ async fn remote_service_v3_abort_after_transport(
             if reservation.state.complete_terminal(
                 commit,
                 remote_service_idempotency_now(cx),
-                Some(&reservation.generation),
+                Some(reservation),
             ) {
                 source
             } else {
@@ -10757,6 +10800,7 @@ pub struct RemoteComputationServiceHandle {
     connections: ConnectionManager,
     drain_timeout: Duration,
     peer_admission: Option<Arc<RemoteServicePeerAdmission>>,
+    idempotency: std::sync::Weak<RemoteServiceIdempotency>,
 }
 
 #[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
@@ -11039,6 +11083,7 @@ impl RemoteComputationService {
             connections: self.connections.clone(),
             drain_timeout: self.config.drain_timeout,
             peer_admission: self.peer_admission.clone(),
+            idempotency: Arc::downgrade(&self.idempotency),
         }
     }
 
