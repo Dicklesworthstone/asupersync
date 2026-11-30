@@ -1253,6 +1253,83 @@ fn rq_round0_clean_ramp_caps_fanout_aggregate_rate() {
 }
 
 #[test]
+fn rq_send_options_preserve_defaults_and_require_auth_for_delta() {
+    let defaults = RqSendOptions::new();
+    assert_eq!(defaults, RqSendOptions::default());
+    assert_eq!(defaults.bandwidth_limit(), None);
+    assert!(!defaults.authenticated_control());
+    assert!(!defaults.delta_chunks());
+    assert!(!defaults.cdc_delta());
+
+    let options = defaults
+        .with_bandwidth_limit(Some(1_024))
+        .with_cdc_delta(true)
+        .with_delta_chunks(false)
+        .with_authenticated_control(false);
+    assert_eq!(options.bandwidth_limit(), Some(1_024));
+    assert!(options.authenticated_control());
+    assert!(options.delta_chunks());
+    assert!(options.cdc_delta());
+
+    let fixed = defaults.with_delta_chunks(true);
+    assert!(fixed.authenticated_control());
+    assert!(fixed.delta_chunks());
+    assert!(!fixed.cdc_delta());
+}
+
+#[test]
+fn rq_zero_bandwidth_is_rejected_before_source_or_connection() {
+    let result = futures_lite::future::block_on(send_path_with_options(
+        &Cx::for_testing(),
+        "127.0.0.1:9".parse().unwrap(),
+        Path::new("missing-bandwidth-validation-source"),
+        RqConfig::default(),
+        "sender",
+        RqSendOptions::new().with_bandwidth_limit(Some(0)),
+    ));
+    assert!(
+        matches!(result, Err(RqError::Io(ref error)) if error.kind() == std::io::ErrorKind::InvalidInput),
+        "zero cap must fail before source access or symbol-auth preflight: {result:?}"
+    );
+}
+
+#[test]
+fn rq_bandwidth_debt_survives_repair_pacer_reconfiguration() {
+    let config = RqConfig::default();
+    let mut pacer = RqSprayPacer::new_round0(
+        RqSprayPacing::cold_start(config.symbol_size),
+        &config,
+        false,
+    );
+    pacer.bandwidth_limiter = BandwidthLimiter::new(Some(1_024)).unwrap();
+    let now = crate::types::Time::ZERO;
+    pacer.bandwidth_limiter.record_send(now, 1_024);
+    assert_eq!(pacer.bandwidth_limiter.delay(now), Duration::from_secs(1));
+
+    pacer.configure_with_shared_decision(
+        RqSprayPacing::from_rate(
+            RQ_MIN_PACING_BPS,
+            config.symbol_size,
+            RQ_ADAPTIVE_BURST_SYMBOLS,
+            Some(Duration::from_millis(200)),
+            true,
+        ),
+        None,
+    );
+
+    assert_eq!(
+        pacer.bandwidth_limiter.delay(now),
+        Duration::from_secs(1),
+        "feedback must not grant a fresh burst or apply the congestion-rate floor to the user cap"
+    );
+    pacer.bandwidth_limiter.record_send(now, 512);
+    assert_eq!(
+        pacer.bandwidth_limiter.delay(now),
+        Duration::from_millis(1_500)
+    );
+}
+
+#[test]
 fn rq_round0_clean_ramp_resets_on_feedback_pacer_reconfigure() {
     let config = RqConfig {
         symbol_size: 1200,
@@ -6669,6 +6746,60 @@ impl crate::io::AsyncWrite for CountingControlIo {
     }
 }
 
+#[test]
+fn rq_bandwidth_cancelled_partial_authenticated_frame_stays_terminal() {
+    use crate::time::{TimerDriverHandle, VirtualClock};
+    use crate::types::{Budget, RegionId, TaskId};
+    use std::future::Future as _;
+    use std::task::{Context, Poll, Waker};
+
+    let clock = Arc::new(VirtualClock::new());
+    let driver = TimerDriverHandle::with_virtual_clock(Arc::clone(&clock));
+    let cx = Cx::new_with_drivers(
+        RegionId::new_for_test(0, 1),
+        TaskId::new_for_test(0, 1),
+        Budget::INFINITE,
+        None,
+        None,
+        None,
+        Some(driver.clone()),
+        None,
+    );
+    let mut control = FrameTransport::new(CountingControlIo::default());
+    control
+        .enable_authenticated_control(
+            &SecurityContext::for_testing(138),
+            RqDeltaSessionContext {
+                session_id: [7; 32],
+                destination_root: [9; 32],
+            },
+            "paced-authenticated-frame",
+            ControlRole::Sender,
+        )
+        .unwrap();
+    let frame = json_frame(FrameType::ObjectData, &"payload").unwrap();
+    let mut limiter = BandwidthLimiter::new(Some(1)).unwrap();
+    let mut write = Box::pin(control.send_data_unflushed(&cx, &frame, &mut limiter));
+    let mut task = Context::from_waker(Waker::noop());
+
+    assert!(write.as_mut().poll(&mut task).is_pending());
+    assert_eq!(driver.pending_count(), 1);
+    cx.set_cancel_requested(true);
+    assert!(matches!(
+        write.as_mut().poll(&mut task),
+        Poll::Ready(Err(RqError::Cancelled))
+    ));
+    drop(write);
+
+    assert_eq!(control.stream.bytes.len(), 1, "only the initial byte may burst");
+    assert_eq!(limiter.delay(cx.now()), Duration::from_secs(1));
+    assert_eq!(driver.pending_count(), 0);
+    assert!(
+        control.ensure_healthy().is_err(),
+        "cancelling a partial authenticated frame must not permit sequence reuse"
+    );
+}
+
 #[derive(Default)]
 struct PendingCloseControlIo;
 
@@ -6917,6 +7048,7 @@ fn control_source_stream_full_precomputed_seed_does_not_duplicate_plain_digests(
         &precomputed,
         transfer_id,
         None,
+        &mut BandwidthLimiter::default(),
     ))
     .expect("stream");
 
@@ -7000,6 +7132,7 @@ fn control_source_stream_seed_keeps_packed_member_digests() {
         &precomputed,
         transfer_id,
         None,
+        &mut BandwidthLimiter::default(),
     ))
     .expect("stream");
     drop(pack_tempdir);

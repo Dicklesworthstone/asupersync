@@ -382,7 +382,7 @@ struct SendArgs {
     /// Maximum transfer size in bytes.
     #[arg(long, default_value_t = DEFAULT_MAX_TRANSFER_BYTES)]
     max_bytes: u64,
-    /// Sender bandwidth cap in bytes per second (tcp, quic, or auto).
+    /// Sender bandwidth cap in bytes per second (all transports).
     #[arg(long = "bwlimit", value_name = "BPS")]
     bwlimit_bps: Option<u64>,
     /// Compress bulk data (tcp and quic; rq never compresses). With `zstd` the
@@ -1446,18 +1446,10 @@ fn normalize_bwlimit_bps(bwlimit_bps: Option<u64>) -> Result<Option<u64>, String
 }
 
 fn validate_requested_bwlimit_transport(
-    requested: Transport,
+    _requested: Transport,
     bwlimit_bps: Option<u64>,
 ) -> Result<(), String> {
-    let bwlimit_bps = normalize_bwlimit_bps(bwlimit_bps)?;
-    if bwlimit_bps.is_some() && requested == Transport::Rq {
-        return Err(
-            "--bwlimit is currently wired for tcp, quic, or auto; \
-             --transport rq would ignore the cap"
-                .to_string(),
-        );
-    }
-    Ok(())
+    normalize_bwlimit_bps(bwlimit_bps).map(|_| ())
 }
 
 /// `--compress` is refused wherever it would be silently ignored: on rq,
@@ -4403,11 +4395,6 @@ fn send_to_addr_with_transport(
         args.compress,
     )?;
     let bwlimit_bps = normalize_bwlimit_bps(args.bwlimit_bps)?;
-    if bwlimit_bps.is_some() && transport == Transport::Rq {
-        return Err(SendTransportFailure::transport_fallback(
-            "rq skipped: --bwlimit needs tcp or quic",
-        ));
-    }
 
     let source = args.source.clone();
     let peer_id = args.peer_id.clone();
@@ -4482,17 +4469,17 @@ fn send_to_addr_with_transport(
                 None => rq_send_config(args)?,
             };
             let chosen_fanout = cfg.udp_fanout.max(1);
-            let cdc_delta = args.rq_cdc_delta;
+            let options = transport_rq::RqSendOptions::new()
+                .with_cdc_delta(args.rq_cdc_delta)
+                .with_bandwidth_limit(bwlimit_bps);
             let start = Instant::now();
             let report = runtime
                 .block_on(runtime.handle().spawn(async move {
                     let cx = Cx::current().expect("sender cx");
-                    if cdc_delta {
-                        transport_rq::send_path_with_cdc_delta(&cx, addr, &source, cfg, &peer_id)
-                            .await
-                    } else {
-                        transport_rq::send_path(&cx, addr, &source, cfg, &peer_id).await
-                    }
+                    transport_rq::send_path_with_options(
+                        &cx, addr, &source, cfg, &peer_id, options,
+                    )
+                    .await
                 }))
                 .map_err(classify_rq_send_failure)?;
             let elapsed = start.elapsed();
@@ -12264,7 +12251,7 @@ YuX2YYZ2gAU6aNU/up/PediXcN5u\n\
     }
 
     #[test]
-    fn bwlimit_rejects_zero_and_unsupported_transports() {
+    fn bwlimit_rejects_zero_for_every_transport() {
         assert_eq!(normalize_bwlimit_bps(None), Ok(None));
         assert_eq!(
             normalize_bwlimit_bps(Some(256 * 1024)),
@@ -12275,24 +12262,19 @@ YuX2YYZ2gAU6aNU/up/PediXcN5u\n\
             Err("--bwlimit must be greater than 0".to_string())
         );
 
-        assert!(validate_requested_bwlimit_transport(Transport::Quic, Some(1)).is_ok());
-        assert!(validate_requested_bwlimit_transport(Transport::Auto, Some(1)).is_ok());
-        assert!(validate_requested_bwlimit_transport(Transport::Tcp, Some(1)).is_ok());
         for transport in [Transport::Tcp, Transport::Rq, Transport::Quic, Transport::Auto] {
             assert!(validate_requested_bwlimit_transport(transport, Some(0)).is_err());
             assert!(validate_requested_bwlimit_transport(transport, None).is_ok());
+            assert!(validate_requested_bwlimit_transport(transport, Some(1)).is_ok());
+            assert!(validate_requested_bwlimit_transport(transport, Some(u64::MAX)).is_ok());
         }
-        assert!(
-            validate_requested_bwlimit_transport(Transport::Rq, Some(1))
-                .expect_err("rq must not silently ignore bwlimit")
-                .contains("would ignore the cap")
-        );
     }
 
     #[test]
     fn send_parser_accepts_rsync_style_bwlimit_flag() {
         for (flag, transport) in [
             ("tcp", Transport::Tcp),
+            ("rq", Transport::Rq),
             ("quic", Transport::Quic),
             ("auto", Transport::Auto),
         ] {

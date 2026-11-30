@@ -100,6 +100,7 @@ use crate::net::atp::protocol::codec::AtpFrameCodec;
 use crate::net::atp::protocol::frames::{Frame, FrameType, MAX_FRAME_SIZE, ProtocolVersion};
 use crate::net::atp::protocol::session::TransferNonce;
 use crate::net::atp::protocol::varint::VarInt;
+use crate::net::atp::transport_common::bandwidth::BandwidthLimiter;
 use crate::net::atp::transport_common::delta::ATP_DELTA_CHUNK_MANIFEST_SCHEMA;
 #[cfg(not(unix))]
 use crate::net::atp::transport_common::metadata::apply_entry_metadata;
@@ -612,6 +613,96 @@ pub struct RqConfig {
     pub delta_control_timeout: Duration,
 }
 
+/// Sender-only policies for ATP-over-RaptorQ.
+///
+/// This additive type preserves exhaustive construction of [`RqConfig`].
+/// Defaults retain the existing unlimited, legacy-compatible send behavior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RqSendOptions {
+    bandwidth_limit: Option<u64>,
+    authenticated_control: bool,
+    delta_chunks: bool,
+    cdc_delta: bool,
+}
+
+impl RqSendOptions {
+    /// Create sender options with compatibility-preserving defaults.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            bandwidth_limit: None,
+            authenticated_control: false,
+            delta_chunks: false,
+            cdc_delta: false,
+        }
+    }
+
+    /// Cap encoded data bytes per second across the entire transfer.
+    ///
+    /// The cap includes data-frame headers, source and repair datagrams, and
+    /// all UDP sockets. Handshakes, manifests, feedback, and keepalives remain
+    /// unthrottled. One bounded stream write or indivisible UDP datagram may
+    /// burst immediately; idle time does not accumulate additional credit.
+    /// Congestion control can lower the send rate further.
+    ///
+    /// `None` disables the cap; `Some(0)` is rejected before opening the source
+    /// or connecting. Very low rates must allow enough time between complete
+    /// frames for the peer's existing receive deadlines.
+    #[must_use]
+    pub const fn with_bandwidth_limit(mut self, bytes_per_second: Option<u64>) -> Self {
+        self.bandwidth_limit = bytes_per_second;
+        self
+    }
+
+    /// The encoded-data cap in bytes per second, or `None` for unlimited.
+    #[must_use]
+    pub const fn bandwidth_limit(&self) -> Option<u64> {
+        self.bandwidth_limit
+    }
+
+    /// Require authenticated control, as in [`send_path_with_authenticated_control`].
+    #[must_use]
+    pub const fn with_authenticated_control(mut self, enabled: bool) -> Self {
+        self.authenticated_control = enabled;
+        self
+    }
+
+    /// Whether authenticated control is required, including for delta options.
+    #[must_use]
+    pub const fn authenticated_control(&self) -> bool {
+        self.authenticated_control || self.delta_chunks || self.cdc_delta
+    }
+
+    /// Offer authenticated changed-chunk reuse, as in [`send_path_with_delta_chunks`].
+    #[must_use]
+    pub const fn with_delta_chunks(mut self, enabled: bool) -> Self {
+        self.delta_chunks = enabled;
+        self
+    }
+
+    /// Whether authenticated changed-chunk reuse is offered.
+    #[must_use]
+    pub const fn delta_chunks(&self) -> bool {
+        self.delta_chunks || self.cdc_delta
+    }
+
+    /// Offer content-defined chunk reuse, as in [`send_path_with_cdc_delta`].
+    ///
+    /// This also enables changed-chunk delivery and requires authenticated
+    /// control, even if the other builders were explicitly disabled.
+    #[must_use]
+    pub const fn with_cdc_delta(mut self, enabled: bool) -> Self {
+        self.cdc_delta = enabled;
+        self
+    }
+
+    /// Whether content-defined delta negotiation is offered.
+    #[must_use]
+    pub const fn cdc_delta(&self) -> bool {
+        self.cdc_delta
+    }
+}
+
 /// Receiver-only filesystem reconstruction options for ATP-over-RaptorQ.
 ///
 /// This type is separate from [`RqConfig`] so adding receiver behaviors does
@@ -1065,6 +1156,7 @@ struct RqSprayPacer {
     shared_decision: Option<DatagramRateDecision>,
     round0_ramp: Option<RqRound0CleanPacingRamp>,
     small_clean_burst: Option<RqSmallCleanBurstPacer>,
+    bandwidth_limiter: BandwidthLimiter,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1204,6 +1296,7 @@ impl RqSprayPacer {
             shared_decision: None,
             round0_ramp,
             small_clean_burst: small_clean_burst.then(RqSmallCleanBurstPacer::new),
+            bandwidth_limiter: BandwidthLimiter::default(),
         }
     }
 
@@ -3735,6 +3828,47 @@ where
         let len = bytes.len();
         self.stream.write_all(&bytes).await?;
         Ok(len)
+    }
+
+    async fn send_data_unflushed(
+        &mut self,
+        cx: &Cx,
+        frame: &Frame,
+        bandwidth_limiter: &mut BandwidthLimiter,
+    ) -> Result<usize, RqError> {
+        if !bandwidth_limiter.is_enabled() {
+            return self.send_unflushed(frame).await;
+        }
+        // Encode and authenticate once. A partial write, cancellation, or
+        // timeout must leave authenticated control in its in-flight state.
+        let bytes = match &mut self.authenticated_control {
+            Some(auth) => auth.prepare_send(frame)?,
+            None => frame
+                .to_wire_bytes()
+                .map_err(|error| RqError::Frame(error.to_string()))?,
+        };
+        let mut offset = 0usize;
+        let quantum = bandwidth_limiter.write_quantum(bytes.len());
+        while offset < bytes.len() {
+            bandwidth_limiter
+                .wait(cx)
+                .await
+                .map_err(rq_bandwidth_error)?;
+            let end = offset.saturating_add(quantum).min(bytes.len());
+            let written = self.stream.write(&bytes[offset..end]).await?;
+            if written == 0 {
+                return Err(RqError::Io(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write paced RQ data frame",
+                )));
+            }
+            bandwidth_limiter.record_send(cx.now(), written);
+            offset += written;
+        }
+        if let Some(auth) = &mut self.authenticated_control {
+            auth.finish_write();
+        }
+        Ok(bytes.len())
     }
 
     async fn flush(&mut self) -> Result<(), RqError> {
@@ -8439,7 +8573,24 @@ pub async fn send_path(
     config: RqConfig,
     peer_id: &str,
 ) -> Result<SendReport, RqError> {
-    send_path_inner(cx, addr, source, config, peer_id, false, false, false).await
+    send_path_with_options(cx, addr, source, config, peer_id, RqSendOptions::new()).await
+}
+
+/// Transfer a file or directory with explicit sender policies.
+///
+/// Existing entry points retain their wire behavior and unlimited bandwidth.
+/// Delta and authenticated-control options have the same prerequisites as
+/// their dedicated entry points. The bandwidth cap applies to every selected
+/// data path, including reliable source streaming and changed-chunk delivery.
+pub async fn send_path_with_options(
+    cx: &Cx,
+    addr: SocketAddr,
+    source: &Path,
+    config: RqConfig,
+    peer_id: &str,
+    options: RqSendOptions,
+) -> Result<SendReport, RqError> {
+    send_path_inner(cx, addr, source, config, peer_id, options).await
 }
 
 /// Transfer a bounded single file with authenticated delta negotiation and a
@@ -8461,7 +8612,15 @@ pub async fn send_path_with_authenticated_control(
     config: RqConfig,
     peer_id: &str,
 ) -> Result<SendReport, RqError> {
-    send_path_inner(cx, addr, source, config, peer_id, true, false, false).await
+    send_path_with_options(
+        cx,
+        addr,
+        source,
+        config,
+        peer_id,
+        RqSendOptions::new().with_authenticated_control(true),
+    )
+    .await
 }
 
 /// Transfer one bounded regular file with authenticated changed-chunk reuse.
@@ -8481,7 +8640,15 @@ pub async fn send_path_with_delta_chunks(
     config: RqConfig,
     peer_id: &str,
 ) -> Result<SendReport, RqError> {
-    send_path_inner(cx, addr, source, config, peer_id, true, true, false).await
+    send_path_with_options(
+        cx,
+        addr,
+        source,
+        config,
+        peer_id,
+        RqSendOptions::new().with_delta_chunks(true),
+    )
+    .await
 }
 
 /// Transfer one bounded regular file with negotiated content-defined delta.
@@ -8504,21 +8671,30 @@ pub async fn send_path_with_cdc_delta(
     config: RqConfig,
     peer_id: &str,
 ) -> Result<SendReport, RqError> {
-    send_path_inner(cx, addr, source, config, peer_id, true, true, true).await
+    send_path_with_options(
+        cx,
+        addr,
+        source,
+        config,
+        peer_id,
+        RqSendOptions::new().with_cdc_delta(true),
+    )
+    .await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn send_path_inner(
     cx: &Cx,
     addr: SocketAddr,
     source: &Path,
     mut config: RqConfig,
     peer_id: &str,
-    require_authenticated_control: bool,
-    offer_delta_chunks: bool,
-    offer_cdc_delta: bool,
+    options: RqSendOptions,
 ) -> Result<SendReport, RqError> {
     cx.checkpoint().map_err(|_| RqError::Cancelled)?;
+    let mut bandwidth_limiter = BandwidthLimiter::new(options.bandwidth_limit())?;
+    let require_authenticated_control = options.authenticated_control();
+    let offer_delta_chunks = options.delta_chunks();
+    let offer_cdc_delta = options.cdc_delta();
     if require_authenticated_control {
         validate_authenticated_control_config(&config)?;
     }
@@ -8659,6 +8835,7 @@ async fn send_path_inner(
             &prepared.precomputed_logical_digests,
             &transfer_id,
             symbol_auth.as_ref(),
+            &mut bandwidth_limiter,
         )
         .await?;
         if digest_report.bytes_streamed != total_bytes {
@@ -9115,6 +9292,7 @@ async fn send_path_inner(
                     &config,
                     &request.request,
                     peer,
+                    &mut bandwidth_limiter,
                 ))
                 .await;
             }
@@ -9134,6 +9312,7 @@ async fn send_path_inner(
             &logical_digests,
             &transfer_id,
             symbol_auth.as_ref(),
+            &mut bandwidth_limiter,
         )
         .await?;
         if digest_report.bytes_streamed != total_bytes {
@@ -9246,6 +9425,7 @@ async fn send_path_inner(
     // spray would grant a fresh burst each time and overflow rate-capped qdiscs.
     let mut pacer =
         RqSprayPacer::new_round0(round_tuning.pacing, &config, round0_small_clean_source_only);
+    pacer.bandwidth_limiter = bandwidth_limiter;
     let mut round_started = Instant::now();
     let mut round_symbols_start = symbols_sent;
     let mut round_delivery_sample_kind = RqDeliverySampleKind::InitialOrRepair;
@@ -11036,6 +11216,7 @@ async fn prepare_control_source_transfer(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn stream_control_source_entries<S>(
     cx: &Cx,
     control: &mut FrameTransport<S>,
@@ -11044,11 +11225,14 @@ async fn stream_control_source_entries<S>(
     precomputed_logical_digests: &[EntryDigest],
     transfer_id: &str,
     symbol_auth: Option<&SecurityContext>,
+    bandwidth_limiter: &mut BandwidthLimiter,
 ) -> Result<ControlSourceStreamDigestReport, RqError>
 where
     S: AsyncReadExt + AsyncWriteExt + Unpin,
 {
-    let mut buf = vec![0u8; control_source_data_chunk_bytes(symbol_auth.is_some())];
+    let chunk_bytes =
+        bandwidth_limiter.write_quantum(control_source_data_chunk_bytes(symbol_auth.is_some()));
+    let mut buf = vec![0u8; chunk_bytes];
     let mut bytes_streamed = 0u64;
     let mut chunks = 0u64;
     let mut pending_flush_bytes = 0usize;
@@ -11152,6 +11336,10 @@ where
                     });
                 logical_hash.update_with_chunk(&buf[..n]);
             }
+            bandwidth_limiter
+                .wait(cx)
+                .await
+                .map_err(rq_bandwidth_error)?;
             let written = control
                 .send_control_source_data_unflushed(
                     transfer_id,
@@ -11161,8 +11349,13 @@ where
                     symbol_auth,
                 )
                 .await?;
+            if bandwidth_limiter.is_enabled() {
+                bandwidth_limiter.record_send(cx.now(), written);
+            }
             pending_flush_bytes = pending_flush_bytes.saturating_add(written);
-            if pending_flush_bytes >= RQ_CONTROL_SOURCE_FLUSH_BYTES {
+            if bandwidth_limiter.is_enabled()
+                || pending_flush_bytes >= RQ_CONTROL_SOURCE_FLUSH_BYTES
+            {
                 control.flush().await?;
                 pending_flush_bytes = 0;
                 flushes = flushes.saturating_add(1);
@@ -11352,21 +11545,50 @@ where
         }
     }
 
+    let bandwidth_capped = pacer.bandwidth_limiter.is_enabled();
+    if bandwidth_capped {
+        while !pacer.bandwidth_limiter.delay(cx.now()).is_zero() {
+            // A single datagram can require seconds at a low cap. Keep the
+            // reliable control channel live while retaining cancellable waits.
+            service_rq_spray_control(cx, control, adaptive).await?;
+            pacer
+                .bandwidth_limiter
+                .wait_slice(cx, Duration::from_millis(100))
+                .await
+                .map_err(rq_bandwidth_error)?;
+        }
+    }
     pacer.before_send(cx).await?;
     let auth = symbol_auth.map(|ctx| ctx.sign_symbol(sym));
     let dgram =
         encode_symbol_datagram(tag, entry, sym, auth.as_ref().map(AuthenticatedSymbol::tag));
+    let datagram_bytes = dgram.len();
     let fanout = send_batch.fanout();
     let socket_index = *rr % fanout;
     *rr = rr.wrapping_add(1);
     send_batch.push(socket_index, dgram);
     pacer.observe_datagram_sent();
-    if send_batch.should_flush() {
+    // A capped transfer sends one indivisible datagram at a time. Keeping the
+    // ordinary 64-datagram batch would grant a large burst at very low rates.
+    if bandwidth_capped || send_batch.should_flush() {
         let report = send_batch.flush(sockets, symbols_sent).await?;
+        if bandwidth_capped {
+            pacer
+                .bandwidth_limiter
+                .record_send(cx.now(), datagram_bytes);
+        }
         udp_send_acceleration.observe_flush_report(report);
         service_rq_spray_control(cx, control, adaptive).await?;
     }
     Ok(())
+}
+
+fn rq_bandwidth_error(error: std::io::Error) -> RqError {
+    if error.kind() == std::io::ErrorKind::Interrupted {
+        RqError::Cancelled
+    } else {
+        RqError::Io(error)
+    }
 }
 
 async fn service_rq_spray_control<S>(

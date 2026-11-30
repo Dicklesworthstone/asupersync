@@ -192,6 +192,37 @@ fn append_transmits_only_the_new_tail() {
 }
 
 #[test]
+fn bandwidth_cap_paces_only_transferred_authenticated_delta_frames() {
+    let baseline = payload(2, 0);
+    let updated = payload(2, 16_519);
+    let (source, destination) = fixture("delta_bandwidth", &updated, &baseline);
+    let source = std::fs::canonicalize(source).unwrap();
+    let destination = std::fs::canonicalize(destination).unwrap();
+    let (addr, receive) = receiver(destination.clone());
+    let started = std::time::Instant::now();
+    let sent = run_sender_with_options(
+        addr,
+        source,
+        config(),
+        RqSendOptions::new()
+            .with_delta_chunks(true)
+            .with_bandwidth_limit(Some(16 * 1024)),
+    )
+    .expect("paced authenticated delta succeeds");
+    let elapsed = started.elapsed();
+    let received = receive.join().unwrap().unwrap();
+
+    assert_delta(&sent, &received, 16_519);
+    assert_clean_destination(&destination, &updated);
+    assert!(
+        elapsed >= Duration::from_millis(850),
+        "changed-chunk data must pay transfer-wide byte debt; elapsed={elapsed:?}"
+    );
+    // Charging the reused 2 MiB prefix at 16 KiB/s would exhaust the sender's
+    // 30-second watchdog before this verified completion.
+}
+
+#[test]
 fn reordered_and_repeated_chunks_reconstruct_at_their_new_offsets() {
     let baseline = payload(3, 0);
     let mut updated = Vec::with_capacity(baseline.len());

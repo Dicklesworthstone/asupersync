@@ -18,6 +18,7 @@ use super::{
     send_delta_control_frame, sign_rq_delta_control, validate_rq_delta_source_unchanged,
     verify_and_commit_with_options, verify_rq_delta_control, write_entry_staging_range,
 };
+use crate::net::atp::transport_common::bandwidth::BandwidthLimiter;
 use crate::net::atp::transport_common::delta::cdc;
 use serde::{Deserialize, Serialize};
 
@@ -539,6 +540,7 @@ fn verify_chunk_bytes(chunk: &DeltaChunkWire, bytes: &[u8], label: &str) -> Resu
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn send<S>(
     cx: &Cx,
     control: &mut FrameTransport<S>,
@@ -547,6 +549,7 @@ pub(super) async fn send<S>(
     config: &RqConfig,
     request: &DeltaObjectRequest,
     peer: SocketAddr,
+    bandwidth_limiter: &mut BandwidthLimiter,
 ) -> Result<SendReport, RqError>
 where
     S: AsyncReadExt + AsyncWriteExt + Unpin,
@@ -580,14 +583,27 @@ where
                 RqError::Control("changed-chunk fragment offset overflow".to_string())
             })?;
             let frame = data_frame(chunk, relative_offset, bytes)?;
-            send_delta_control_frame(
-                cx,
-                control,
-                &frame,
-                config.delta_control_timeout,
-                "send authenticated changed chunk",
-            )
-            .await?;
+            // Preserve the receiver's exact fragment contract and the existing
+            // whole-frame deadline. Only encoded socket writes are split for
+            // pacing, so very low caps require a sufficiently long timeout.
+            let write = async {
+                control
+                    .send_data_unflushed(cx, &frame, bandwidth_limiter)
+                    .await?;
+                control.flush().await
+            };
+            match crate::time::timeout(cx.now(), config.delta_control_timeout, write).await {
+                Ok(result) => result?,
+                Err(_) => {
+                    return Err(RqError::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!(
+                            "delta control timed out during send authenticated changed chunk after {:?}",
+                            config.delta_control_timeout
+                        ),
+                    )));
+                }
+            }
         }
     }
     validate_rq_delta_source_unchanged(cx, manifest, entries, config).await?;

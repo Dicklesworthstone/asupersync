@@ -24,8 +24,8 @@ use std::thread;
 use asupersync::cx::Cx;
 use asupersync::net::TcpListener;
 use asupersync::net::atp::transport_rq::{
-    ReceiveReport, RqConfig, RqError, RqReceiveOptions, SendReport, receive_once_with_options,
-    send_path,
+    ReceiveReport, RqConfig, RqError, RqReceiveOptions, RqSendOptions, SendReport,
+    receive_once_with_options, send_path, send_path_with_options,
 };
 use asupersync::runtime::RuntimeBuilder;
 use asupersync::security::SecurityContext;
@@ -254,6 +254,125 @@ fn run_sender(addr: SocketAddr, source: PathBuf, config: RqConfig) -> Result<Sen
         let cx = Cx::current().expect("sender cx");
         send_path(&cx, addr, &source, config, "sender").await
     }))
+}
+
+fn run_sender_with_options(
+    addr: SocketAddr,
+    source: PathBuf,
+    config: RqConfig,
+    options: RqSendOptions,
+) -> Result<SendReport, RqError> {
+    let runtime = RuntimeBuilder::multi_thread()
+        .worker_threads(2)
+        .enable_platform_reactor(true)
+        .build()
+        .expect("sender runtime");
+    runtime.block_on(runtime.handle().spawn(async move {
+        let cx = Cx::current().expect("sender cx");
+        asupersync::time::timeout(
+            cx.now(),
+            std::time::Duration::from_secs(30),
+            send_path_with_options(&cx, addr, &source, config, "sender", options),
+        )
+        .await
+        .expect("bandwidth-limited sender reaches its terminal result")
+    }))
+}
+
+#[test]
+fn bandwidth_cap_covers_source_stream_fragments() {
+    let root = unique_tmp("bandwidth_source_stream");
+    std::fs::create_dir_all(&root).unwrap();
+    let root = std::fs::canonicalize(root).unwrap();
+    let destination = root.join("destination");
+    std::fs::create_dir_all(&destination).unwrap();
+    let source = root.join("payload.bin");
+    let payload: Vec<u8> = (0..65_536u32)
+        .map(|index| index.wrapping_mul(131).rotate_left(7) as u8)
+        .collect();
+    std::fs::write(&source, &payload).unwrap();
+
+    let (addr, receiver) =
+        spawn_receiver(destination.clone(), source_stream_fragment_config());
+    let started = std::time::Instant::now();
+    let sent = run_sender_with_options(
+        addr,
+        source,
+        source_stream_fragment_config(),
+        RqSendOptions::new().with_bandwidth_limit(Some(32 * 1024)),
+    )
+    .expect("paced source stream succeeds");
+    let elapsed = started.elapsed();
+    let received = receiver.join().unwrap().unwrap();
+
+    assert_eq!(sent.symbols_sent, 0, "exercise the reliable source stream");
+    assert!(sent.receipt.committed && sent.receipt.sha_ok && sent.receipt.merkle_ok);
+    assert!(received.committed);
+    assert_eq!(sent.bytes_sent, payload.len() as u64);
+    assert_eq!(std::fs::read(destination.join("payload.bin")).unwrap(), payload);
+    assert!(
+        elapsed >= std::time::Duration::from_millis(1_700),
+        "64 KiB at 32 KiB/s must retain debt across source fragments; elapsed={elapsed:?}"
+    );
+}
+
+#[test]
+fn bandwidth_cap_is_aggregate_across_udp_fanout_and_repair_rounds() {
+    let root = unique_tmp("bandwidth_udp_repair");
+    std::fs::create_dir_all(&root).unwrap();
+    let root = std::fs::canonicalize(root).unwrap();
+    let destination = root.join("destination");
+    std::fs::create_dir_all(&destination).unwrap();
+    let source = root.join("payload.bin");
+    let payload: Vec<u8> = (0..8_192u32)
+        .map(|index| index.wrapping_mul(40_503).rotate_right(5) as u8)
+        .collect();
+    std::fs::write(&source, &payload).unwrap();
+    let config = RqConfig {
+        symbol_size: 1_024,
+        max_block_size: 4 * 1024,
+        repair_overhead: 1.0,
+        round0_loss_target: 0.0,
+        udp_fanout: 4,
+        // Require actual FEC repair instead of systematic source retries.
+        source_retransmit_rounds: 0,
+        round_tail_drain: std::time::Duration::from_millis(5),
+        ..test_config()
+    };
+    let (addr, receiver) = spawn_receiver(destination.clone(), config.clone());
+    let lossy = RqConfig {
+        // Force the UDP path and missing source symbols in the first round.
+        debug_drop_one_in: 3,
+        ..config
+    };
+    let started = std::time::Instant::now();
+    let sent = run_sender_with_options(
+        addr,
+        source,
+        lossy,
+        RqSendOptions::new().with_bandwidth_limit(Some(4 * 1024)),
+    )
+    .expect("paced UDP repair succeeds");
+    let elapsed = started.elapsed();
+    let received = receiver.join().unwrap().unwrap();
+
+    assert!(sent.receipt.committed && sent.receipt.sha_ok && sent.receipt.merkle_ok);
+    assert!(received.committed);
+    assert!(sent.feedback_rounds > 0, "injected loss must require feedback");
+    assert!(sent.symbols_sent > 1);
+    assert!(received.symbols_accepted > 0);
+    assert_eq!(std::fs::read(destination.join("payload.bin")).unwrap(), payload);
+    // Ignore datagram headers and allow one immediate packet; the real encoded
+    // byte cost can only make this conservative lower bound longer. Four
+    // independent per-socket budgets or a reset on repair would violate it.
+    let minimum = std::time::Duration::from_secs_f64(
+        sent.symbols_sent.saturating_sub(1) as f64 * 1_024.0 / 4_096.0 * 0.9,
+    );
+    assert!(
+        elapsed >= minimum,
+        "the cap must cover every emitted source/repair datagram across all sockets: elapsed={elapsed:?}, minimum={minimum:?}, symbols={}",
+        sent.symbols_sent
+    );
 }
 
 #[test]
