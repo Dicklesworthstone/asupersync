@@ -781,3 +781,6 @@ fn typed_owned_cancelled_and_dropped_observations_preserve_the_later_cleanup_rep
 mod admitted_owned;
 #[path = "remote_typed_native/service_admission.rs"]
 mod service_admission;
+
+#[path = "remote_typed_native/rejection_recovery.rs"]
+mod rejection_recovery;

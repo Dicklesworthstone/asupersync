@@ -84,13 +84,14 @@ impl DurableRemoteComputation {
     /// as ordinary execution, so the two cannot coexist under that name in one
     /// registry. Do not replace ordinary serving with recovery accidentally.
     ///
-    /// V2/V3 listeners can retain execution rejections independently of this
-    /// journal. After an unsuccessful recovery attempt, their retained rejection
-    /// can prevent a later attempt from reaching the resolver until transport
-    /// retention expires or the operator provisions fresh service state. Direct
-    /// controlled dispatch and a dedicated authenticated V1 listener avoid that
-    /// failed-attempt memoization. Never change the idempotency key to work around
-    /// a transport cache or an in-doubt fence.
+    /// V2/V3/V4 listeners retain execution rejections independently of this
+    /// journal. An unsuccessful recovery attempt can therefore prevent later
+    /// dispatch from reaching the resolver. A local operator can capture the
+    /// exact refusal with `RemoteComputationServiceHandle::prepare_rejection_recovery`,
+    /// call [Self::reconcile_typed_json] with its invocation, and conditionally
+    /// publish the established outcome through that ticket. Direct controlled
+    /// dispatch and a dedicated authenticated V1 listener remain alternatives.
+    /// Never change the idempotency key to work around either fence.
     ///
     /// The requester must use the original authenticated peer, idempotency key
     /// and EXACT encoded typed request bytes. Preserve
@@ -153,53 +154,128 @@ impl DurableRemoteComputation {
                     let resolver = Arc::clone(&resolver);
                     async move {
                         owner
-                            .reconcile_fallible(&cx, invocation, move |cx, invocation| async move {
-                                check_caller(&cx)?;
-                                let input = decode_value::<C::Input>(
-                                    signature,
-                                    TypedRemoteStage::Request,
-                                    invocation.request().input.data(),
-                                    limits,
-                                )?;
-                                // A custom deserializer may request cancellation.
-                                // That is not evidence about the original effect.
-                                check_caller(&cx)?;
-                                let request = TypedRemoteRecoveryRequest::<C> { invocation, input };
-                                let outcome = resolver(cx.clone(), request).await;
-                                check_caller(&cx)?;
-                                let Some(outcome) = outcome else {
-                                    return Ok(None);
-                                };
-                                let outcome = match outcome {
-                                    TypedRemoteOutcome::Success(value) => encode_value(
-                                        signature,
-                                        TypedRemoteStage::Response,
-                                        &value,
-                                        limits,
-                                    )
-                                    .map(RemoteOutcome::Success)?,
-                                    TypedRemoteOutcome::Failed(message) => {
-                                        RemoteOutcome::Failed(message)
-                                    }
-                                    TypedRemoteOutcome::Cancelled(reason) => {
-                                        RemoteOutcome::Cancelled(reason)
-                                    }
-                                    TypedRemoteOutcome::Panicked(message) => {
-                                        RemoteOutcome::Panicked(message)
-                                    }
-                                };
-                                // Serialization and value destruction may also
-                                // cooperate with cancellation before commit.
-                                check_caller(&cx)?;
-                                Ok::<_, TypedRemoteError>(Some(outcome))
-                            })
+                            .reconcile_typed_json_checked::<C, _, _>(
+                                &cx,
+                                invocation,
+                                signature,
+                                limits,
+                                move |cx, request| resolver(cx, request),
+                            )
                             .await
-                            .map_err(|error| RemoteError::TransportError(error.to_string()))?
-                            .map_err(codec_dispatch_error)
+                            .map_err(|error| match error {
+                                TypedDurableRemoteError::Codec(error) => {
+                                    codec_dispatch_error(error)
+                                }
+                                TypedDurableRemoteError::Durable(error) => {
+                                    RemoteError::TransportError(error.to_string())
+                                }
+                            })
                     }
                 },
             )
             .map_err(TypedRemoteError::from)?;
         Ok(())
+    }
+
+    /// Reconcile one authenticated invocation without creating a recovery registry.
+    ///
+    /// This is an explicit local operator operation with the same journal,
+    /// schema, ownership, cancellation and evidence requirements as
+    /// [Self::register_typed_json_reconciliation]. It never executes the original
+    /// application handler. The invocation must come from an authenticated
+    /// registry dispatch or a live listener's rejection-recovery ticket; its
+    /// peer, key and exact encoded input still have to match the durable fence.
+    ///
+    /// Return `None` until authoritative application state establishes the
+    /// original external operation's terminal outcome after it has been fenced
+    /// or drained. Codec refusal, unknown evidence, observed cancellation, panic
+    /// or abandonment before persistence preserve that pending fence. A saved
+    /// terminal replays without decoding input or invoking `resolver`.
+    ///
+    /// The returned [RemoteOutcome] already contains the typed response
+    /// envelope, if successful, and has passed the durable persistence boundary.
+    /// A native TLS listener's `RemoteServiceRejectionRecovery::complete` can
+    /// publish it to the exact retained transport refusal. Publication is a
+    /// separate, conditional step: listener expiry, shutdown, another recovery,
+    /// or its wire limit can still refuse it without undoing the journal commit.
+    /// This method does not clear a transport cache, retry a request, or extend
+    /// either layer's retention interval.
+    pub async fn reconcile_typed_json<C, F, Fut>(
+        self: &Arc<Self>,
+        cx: &Cx,
+        invocation: RemoteComputationInvocation,
+        limits: TypedRemoteLimits,
+        resolver: F,
+    ) -> Result<RemoteOutcome, TypedDurableRemoteError>
+    where
+        C: TypedRemoteComputation,
+        F: FnOnce(Cx, TypedRemoteRecoveryRequest<C>) -> Fut + Send + 'static,
+        Fut: Future<Output = Option<TypedRemoteOutcome<C::Output>>> + Send + 'static,
+    {
+        let signature = Signature::of::<C>()?;
+        self.validate_registration::<RequestSchema<C>, ResponseSchema<C>>(C::NAME)?;
+        self.reconcile_typed_json_checked::<C, F, Fut>(
+            cx,
+            invocation,
+            signature,
+            limits,
+            resolver,
+        )
+        .await
+    }
+
+    // Registration validates once before installing its handler; the direct
+    // operator entry validates before acquiring journal ownership. Both paths
+    // then share the exact same decode/evidence/encode/commit boundary.
+    async fn reconcile_typed_json_checked<C, F, Fut>(
+        self: &Arc<Self>,
+        cx: &Cx,
+        invocation: RemoteComputationInvocation,
+        signature: Signature,
+        limits: TypedRemoteLimits,
+        resolver: F,
+    ) -> Result<RemoteOutcome, TypedDurableRemoteError>
+    where
+        C: TypedRemoteComputation,
+        F: FnOnce(Cx, TypedRemoteRecoveryRequest<C>) -> Fut + Send + 'static,
+        Fut: Future<Output = Option<TypedRemoteOutcome<C::Output>>> + Send + 'static,
+    {
+        let result = self
+            .reconcile_fallible(cx, invocation, move |cx, invocation| async move {
+                check_caller(&cx)?;
+                let input = decode_value::<C::Input>(
+                    signature,
+                    TypedRemoteStage::Request,
+                    invocation.request().input.data(),
+                    limits,
+                )?;
+                // A custom deserializer may request cancellation.
+                // That is not evidence about the original effect.
+                check_caller(&cx)?;
+                let request = TypedRemoteRecoveryRequest::<C> { invocation, input };
+                let outcome = resolver(cx.clone(), request).await;
+                check_caller(&cx)?;
+                let Some(outcome) = outcome else {
+                    return Ok(None);
+                };
+                let outcome = match outcome {
+                    TypedRemoteOutcome::Success(value) => encode_value(
+                        signature,
+                        TypedRemoteStage::Response,
+                        &value,
+                        limits,
+                    )
+                    .map(RemoteOutcome::Success)?,
+                    TypedRemoteOutcome::Failed(message) => RemoteOutcome::Failed(message),
+                    TypedRemoteOutcome::Cancelled(reason) => RemoteOutcome::Cancelled(reason),
+                    TypedRemoteOutcome::Panicked(message) => RemoteOutcome::Panicked(message),
+                };
+                // Serialization and value destruction may also cooperate with
+                // cancellation before commit.
+                check_caller(&cx)?;
+                Ok::<_, TypedRemoteError>(Some(outcome))
+            })
+            .await?;
+        result.map_err(TypedDurableRemoteError::Codec)
     }
 }

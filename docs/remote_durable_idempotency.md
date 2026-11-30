@@ -402,6 +402,114 @@ adapter's active and queued concurrency exclusions. The restart journey checks
 both the reconciled result's replay and the remaining entry's in-doubt fence.
 These are authored validation targets; an execution receipt is still required.
 
+## Publishing recovery through a running listener
+
+V2, V3 and V4 listeners retain execution refusals separately from the durable
+journal. For example, a restarted listener may cache an `ExecutionFailed`
+response for an in-doubt operation. Reconciliation can later persist the actual
+terminal result while that listener still has its earlier refusal. Waiting for
+the transport TTL or replacing the listener is no longer the only way to expose
+the established result.
+
+The listener's local control handle now exposes
+`prepare_rejection_recovery(peer, original_request)`. It returns an opaque,
+single-use `RemoteServiceRejectionRecovery` only for a matching, unexpired
+execution refusal. The peer, key, computation and exact encoded input must match
+the request previously admitted over TLS. Active reservations, ordinary terminal
+outcomes, different inputs or computations, missing peers and expired entries
+produce no ticket. Capturing or dropping a ticket changes no cache state and
+grants no execution permission.
+
+A ticket exposes an authenticated `RemoteComputationInvocation` for the
+existing durable recovery boundary. Its peer and canonical task ID come from
+the retained cache identity. The remaining budget, lease and origin region/task
+context comes from the operator's supplied request; it is not a reconstruction
+of the original process's execution context or a durable lineage receipt.
+Applications must still independently locate and fence the original external
+effect.
+
+Use `DurableRemoteComputation::reconcile_typed_json` for direct typed recovery
+without constructing a separate registry. It validates the marker against the
+journal, checks the original durable peer/key/input fence before deserialization,
+and uses the same resolver, cancellation, encoding and drained persistence path
+as `register_typed_json_reconciliation`. It returns the already encoded
+`RemoteOutcome` that can be passed to the ticket.
+
+```rust,no_run
+use asupersync::Cx;
+use asupersync::remote::{
+    NodeId, RemoteComputationServiceHandle, SpawnRequest,
+    TypedRemoteComputation, TypedRemoteLimits, TypedRemoteOutcome,
+    TypedRemoteRecoveryRequest,
+};
+use asupersync::remote::durable::DurableRemoteComputation;
+use std::future::Future;
+use std::sync::Arc;
+
+async fn publish_recovery<C, F, Fut>(
+    service: &RemoteComputationServiceHandle,
+    journal: &Arc<DurableRemoteComputation>,
+    cx: &Cx,
+    peer: &NodeId,
+    original: &SpawnRequest,
+    limits: TypedRemoteLimits,
+    resolve: F,
+) -> Result<bool, Box<dyn std::error::Error>>
+where
+    C: TypedRemoteComputation,
+    F: FnOnce(Cx, TypedRemoteRecoveryRequest<C>) -> Fut + Send + 'static,
+    Fut: Future<Output = Option<TypedRemoteOutcome<C::Output>>> + Send + 'static,
+{
+    let Some(ticket) = service.prepare_rejection_recovery(peer, original) else {
+        return Ok(false);
+    };
+    let outcome = journal
+        .reconcile_typed_json::<C, _, _>(
+            cx, ticket.invocation().clone(), limits, resolve,
+        )
+        .await?;
+    Ok(ticket.complete(outcome)?)
+}
+```
+
+The resolver must return `None` while the external effect is unknown. An error
+or cancellation during recovery leaves the pending journal fence intact under
+the existing commit rules. Dropping the ticket leaves the transport refusal
+unchanged. The ordinary application handler is never invoked by either recovery
+operation. A known journal terminal replays without invoking the resolver.
+
+`ticket.complete(outcome)` performs only conditional local cache publication;
+it is not a persistence operation and cannot attest application evidence.
+Only trusted operator code should call it, after independently establishing the
+outcome or receiving it from durable reconciliation. Do not expose it as a wire
+operation that accepts peer-asserted outcomes. The live listener still performs
+its normal TLS, peer-grant and computation-authorization checks on every later
+request.
+
+Publication checks the original refusal generation, exact identity and expiry.
+It uses the original listener timer source, including the original driverless
+wall-clock fallback, rather than the operator task's ambient clock. A ticket
+cannot replace an active operation, a later reused key, an already recovered
+terminal or state whose listener ownership has ended. Its outcome must also
+round-trip through the original strict response codec within the listener's
+frame bound, allowing the largest task correlation ID on a later retry.
+Oversized or malformed output leaves the refusal untouched.
+
+A successful publication preserves the existing canonical ID, conflict fence,
+capacity accounting and original expiry. It replaces the refusal with the
+established terminal; it never removes the key or makes the handler executable
+again. Two tickets may observe the same refusal, but only one can replace it.
+Stale publication returns `false`; encoding failure returns an error. Neither
+result undoes a durable journal commit, so applications may recover the saved
+result again without repeating the effect. Normal retention expiry remains the
+existing boundary after which the transport may admit a new attempt; the
+journal independently enforces its own pending fences and retention policy.
+
+This path changes no wire protocol, automatic client retry policy, journal
+encoding or default registration behavior. It requires native TLS for the
+listener ticket; direct typed journal reconciliation is available on native
+targets without TLS.
+
 ## Validation targets
 
 The journal unit module covers authenticated reopen, exact replay identity,
@@ -419,7 +527,24 @@ boundaries: after durable completion but before its response, and after an
 effect but before durable completion. Process termination establishes restart
 behavior; it does not establish power-loss or filesystem conformance.
 
+The `remote::service_recovery` unit tests exercise exact transport refusal
+identity, competing and stale tickets, unchanged retention, weak cache lifetime,
+the original clock source, expiry during outcome validation, strict codec bounds
+and clock-destructor reentry. The live recovery journey in
+`remote_typed_native` uses real mTLS connections and an actual journal file
+across V2/V3/V4, one and two workers, and unified and sharded runtime state. It
+checks unresolved and wrong-schema recovery, oversized publication, direct
+saved-terminal replay, conditional publication on the same listener, and replay
+after reopening the journal. Its seeded pending record models an uncertain
+operation; it does not establish external-effect discovery. A separate native
+V3 journey refuses recovery while a handler is parked and while its acknowledged
+cancellation is still finishing asynchronous cleanup.
+
 Execution receipts for this feature must include the default all-target check,
 the `tls,test-internals` feature check, the complete `remote::durable` unit
 module, unfiltered `remote_durable_process`, the existing remote wire/codec
 compatibility targets, and unfiltered `runtime_abort_vs_cancel_semantics_audit`.
+
+Listener recovery receipts also include `remote::service_recovery`,
+`remote::typed`, and the unfiltered `remote_typed_native` integration target
+with `tls,test-internals` enabled.

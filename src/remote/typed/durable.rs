@@ -16,14 +16,14 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Provisioning or registration failure for a durable typed computation.
+/// Provisioning, registration, or explicit recovery failure for a durable typed computation.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum TypedDurableRemoteError {
-    /// The computation's typed codec or marker configuration is invalid.
+    /// The typed codec, marker configuration, or recovery result was refused.
     #[error(transparent)]
     Codec(#[from] TypedRemoteError),
-    /// The journal identity, storage configuration, or registration was refused.
+    /// The journal identity, storage, ownership, registration, or recovery was refused.
     #[error(transparent)]
     Durable(#[from] DurableRemoteError),
 }
