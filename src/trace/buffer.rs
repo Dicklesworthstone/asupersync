@@ -176,6 +176,17 @@ pub(crate) struct CancellationPublication {
     pub(crate) unsupported_mutation: bool,
 }
 
+/// Capture-only state observed before a direct primary-context mutation.
+/// The caller compares this predecessor to the Cx while holding its write lock;
+/// a trace event alone cannot authorize strengthening an unknown cancellation.
+#[cfg(any(feature = "full-runtime", test))]
+#[derive(Debug)]
+pub(crate) struct DirectCancellationPublication {
+    pub(crate) start_sequence: u64,
+    pub(crate) prior_request: Option<CancelReason>,
+    pub(crate) predecessor_supported: bool,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct TerminalCancellationState {
     pub(crate) requested: bool,
@@ -284,6 +295,80 @@ impl TraceBufferHandle {
         Some(self.begin_cancellation_publication_locked(task, buffer.capacity(), &mut publications))
     }
 
+    /// Starts a direct-Cx witness and retains its last fully published reason.
+    ///
+    /// Only a completed, supported span whose canonical request is still in
+    /// the ring supplies a predecessor. An unfinished predecessor can overlap
+    /// this mutation, so it is never interpreted as an unrequested context.
+    /// Like handle cancellation, direct cancellation may run inside a public
+    /// trace builder: contention loses evidence instead of blocking delivery.
+    #[cfg(any(feature = "full-runtime", test))]
+    pub(crate) fn try_begin_direct_cancellation_publication(
+        &self,
+        task: TaskId,
+    ) -> Option<DirectCancellationPublication> {
+        let publications = self.inner.cancellation_publications.get()?;
+        let Some(buffer) = self.inner.buffer.try_lock() else {
+            self.lose_cancellation_publication();
+            return None;
+        };
+        let Some(mut publications) = publications.try_lock() else {
+            self.lose_cancellation_publication();
+            return None;
+        };
+        let retained = publications.dropped_spans == 0
+            && self
+                .inner
+                .lost_cancellation_publications
+                .load(Ordering::Acquire)
+                == 0;
+        let (prior_request, predecessor_supported) = if !retained {
+            (None, false)
+        } else if let Some(previous) = publications
+            .spans
+            .iter()
+            .rev()
+            .find(|span| span.task == task)
+        {
+            let request = match (previous.end_sequence, previous.request_sequence) {
+                (Some(end), Some(request))
+                    if !previous.unsupported_mutation
+                        && previous.cleanup_budget.is_some()
+                        && previous.start_sequence < request
+                        && request < end =>
+                {
+                    buffer.iter().find_map(|event| {
+                        if event.seq != request
+                            || event.kind != super::event::TraceEventKind::CancelRequest
+                        {
+                            return None;
+                        }
+                        match &event.data {
+                            super::event::TraceData::Cancel {
+                                task: previous_task,
+                                reason,
+                                ..
+                            } if *previous_task == task => Some(reason.clone()),
+                            _ => None,
+                        }
+                    })
+                }
+                _ => None,
+            };
+            let supported = request.is_some();
+            (request, supported)
+        } else {
+            (None, true)
+        };
+        let start_sequence =
+            self.begin_cancellation_publication_locked(task, buffer.capacity(), &mut publications);
+        Some(DirectCancellationPublication {
+            start_sequence,
+            prior_request,
+            predecessor_supported,
+        })
+    }
+
     #[cfg(any(feature = "full-runtime", test))]
     fn lose_cancellation_publication(&self) {
         let counter = &self.inner.lost_cancellation_publications;
@@ -297,10 +382,11 @@ impl TraceBufferHandle {
         }
     }
 
-    /// Records a handle's first canonical request and closes its witness in
+    /// Records a canonical request and closes its witness in
     /// one nonblocking trace transaction, after the Cx/reason locks are released
     /// and before the runtime is notified. No provider, Waker or trace-builder
-    /// callback runs here. Effective strengthening remains unsupported.
+    /// callback runs here. Handle callers still refuse effective strengthening;
+    /// direct-Cx callers may publish it after checking their captured predecessor.
     #[cfg(any(feature = "full-runtime", test))]
     pub(crate) fn try_finish_handle_cancellation_publication(
         &self,

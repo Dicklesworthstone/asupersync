@@ -441,6 +441,8 @@ impl LabRuntime {
     /// choices matched. A cancellation annex additionally authorizes requests
     /// at its recorded dispatch boundaries and requires the matching actual
     /// checkpoint receipts, including acknowledgements on later cleanup polls.
+    /// Successive direct requests may strengthen the captured reason before
+    /// the target's next poll while retaining every earlier cleanup ceiling.
     /// Each request consumes one work unit; missing or extra acknowledgements
     /// stop replay before the next task poll.
     ///
@@ -916,7 +918,7 @@ fn inject_cancellation(
     runtime: &mut LabRuntime,
     task_id: crate::types::TaskId,
     source: &ProductionCancellationEvent,
-    already_requested: bool,
+    previous: Option<&ProductionCancellationEvent>,
 ) -> Result<(), CancellationReplayDivergence> {
     use CancellationReplayDivergence as Why;
     let record = runtime
@@ -924,8 +926,40 @@ fn inject_cancellation(
         .task(task_id)
         .filter(|record| !record.state.is_terminal())
         .ok_or(Why::TargetUnavailable)?;
-    if !already_requested
-        && (record.cancel_reason().is_some() || record.context_cancel_requested() == Some(true))
+    if let Some(previous) = previous {
+        // Direct native requests remain local to Cx until the target polls.
+        // The captured subset only strengthens them before that next poll,
+        // when early TaskRecord materialization has the same cleanup policy.
+        if previous.task_poll_ordinal() != source.task_poll_ordinal() {
+            return Err(Why::RequestBoundary);
+        }
+        let context_matches = record.cx_inner.as_ref().is_some_and(|inner| {
+            let inner = inner.read();
+            inner.is_cancel_requested() && inner.cancel_reason.as_ref() == Some(previous.reason())
+        });
+        if record.cancel_reason() != Some(previous.reason())
+            || record.cleanup_budget() != Some(previous.cleanup_budget())
+            || !context_matches
+        {
+            // Do not let a later stronger source request hide an unrecorded
+            // cancellation performed by the reconstructed workload.
+            return Err(Why::RequestMismatch);
+        }
+        let mut effective_reason = previous.reason().clone();
+        effective_reason.strengthen(source.reason());
+        if &effective_reason != source.reason()
+            || previous
+                .cleanup_budget()
+                .combine_untraced(source.cleanup_budget())
+                != source.cleanup_budget()
+        {
+            return Err(Why::RequestMismatch);
+        }
+    } else if record.cancel_reason().is_some()
+        || record.cx_inner.as_ref().is_some_and(|inner| {
+            let inner = inner.read();
+            inner.is_cancel_requested() || inner.cancel_reason.is_some()
+        })
     {
         return Err(Why::UnexpectedRequest);
     }
@@ -1004,16 +1038,20 @@ fn drive(
             if event.boundary != replay.next {
                 return cancellation.mismatch(Why::RequestBoundary);
             }
+            if cancellation.task_polls[event.ordinal] != event.source.task_poll_ordinal() {
+                return cancellation.mismatch(Why::RequestBoundary);
+            }
             Some((
                 cancellation.next,
                 event.ordinal,
                 event.source.clone(),
-                cancellation.requested[event.ordinal].is_some(),
+                cancellation.requested[event.ordinal]
+                    .map(|index| cancellation.events[index].source.clone()),
             ))
         } else {
             None
         };
-        if let Some((event_index, ordinal, source, already_requested)) = due_request {
+        if let Some((event_index, ordinal, source, previous)) = due_request {
             // Injection is driver work. Neither a request nor a preparatory
             // admission pump may escape the caller's/configured work budget.
             if let Some(end) = work_boundary(runtime, limits, *work_units) {
@@ -1035,7 +1073,7 @@ fn drive(
                 };
             };
             *work_units += 1;
-            if let Err(reason) = inject_cancellation(runtime, target, &source, already_requested) {
+            if let Err(reason) = inject_cancellation(runtime, target, &source, previous.as_ref()) {
                 return End::CancellationMismatch {
                     event_index,
                     reason,

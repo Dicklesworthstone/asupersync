@@ -4427,11 +4427,18 @@ impl<Caps> Cx<Caps> {
         }
         .and_then(|(trace, task)| {
             trace
-                .begin_cancellation_publication(task)
-                .map(|start| (trace, start))
+                .try_begin_direct_cancellation_publication(task)
+                .map(|publication| {
+                    (
+                        trace,
+                        publication.start_sequence,
+                        publication.prior_request,
+                        publication.predecessor_supported,
+                    )
+                })
         });
         #[cfg(not(feature = "full-runtime"))]
-        let capture: Option<(TraceBufferHandle, u64)> = None;
+        let capture: Option<(TraceBufferHandle, u64, Option<CancelReason>, bool)> = None;
 
         let (region, task, wakers, request, unsupported_mutation) = {
             let mut inner = self.inner.write();
@@ -4439,11 +4446,20 @@ impl<Caps> Cx<Caps> {
             let task = inner.task;
             let reason = build_reason(region, task);
             // Decide this under the same write lock as flag/reason publication.
-            // A previously visible fast flag without a reason is not a witnessed
-            // first request merely because attribution is being filled in now.
-            let was_requested = capture.is_some() && inner.is_cancel_requested();
-            let first_request =
-                capture.is_some() && !was_requested && inner.cancel_reason.is_none();
+            // A repeated mutation is supported only when the exact prior state
+            // was witnessed. A fast flag, a reason installed elsewhere, or an
+            // unfinished publisher must not acquire authority merely because
+            // this call now supplies attribution.
+            let supported = capture.as_ref().is_some_and(|(_, _, previous, retained)| {
+                *retained
+                    && match previous {
+                        Some(previous) => {
+                            inner.is_cancel_requested()
+                                && inner.cancel_reason.as_ref() == Some(previous)
+                        }
+                        None => !inner.is_cancel_requested() && inner.cancel_reason.is_none(),
+                    }
+            });
             inner.set_cancel_requested(true);
             let changed = if let Some(existing) = inner.cancel_reason.as_mut() {
                 existing.strengthen(&reason)
@@ -4451,7 +4467,7 @@ impl<Caps> Cx<Caps> {
                 inner.cancel_reason = Some(reason);
                 true
             };
-            let request = first_request.then(|| {
+            let request = (supported && changed).then(|| {
                 inner
                     .cancel_reason
                     .as_ref()
@@ -4465,30 +4481,25 @@ impl<Caps> Cx<Caps> {
                 task,
                 wakers,
                 request,
-                !first_request && (changed || !was_requested),
+                capture.is_some() && !supported,
             )
         };
 
-        if let Some((trace, start)) = capture {
-            let mut request_sequence = None;
-            // The native checkpoint materialization derives this same budget;
-            // both native and replay defer applying it until acknowledgement.
-            let cleanup_budget = request.as_ref().map(CancelReason::cleanup_budget);
-            if let Some(reason) = request {
-                trace.record_event(|seq| {
-                    request_sequence = Some(seq);
-                    TraceEvent::cancel_request(seq, reason.timestamp, task, region, reason)
-                });
-            }
-            // Equal/weaker repeats preserve their ordinary wake dispatch but
-            // add no second Request. Effective strengthening remains a refusal.
-            trace.finish_cancellation_publication(
-                Some(start),
-                request_sequence,
-                cleanup_budget,
+        #[cfg(feature = "full-runtime")]
+        if let Some((trace, start, _, _)) = capture {
+            // Capture the effective reason before waking user code. Equal or
+            // weaker repeats add no Request; an unknown predecessor remains an
+            // explicit refusal. A contended observer cannot block cancellation.
+            trace.try_finish_handle_cancellation_publication(
+                start,
+                task,
+                region,
+                request,
                 unsupported_mutation,
             );
         }
+        #[cfg(not(feature = "full-runtime"))]
+        let _ = (request, unsupported_mutation);
         crate::types::task_context::CancelWakeEffects::new(wakers).dispatch();
         (region, task)
     }

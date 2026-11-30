@@ -502,7 +502,7 @@ fn cancellation_capture_refuses_acknowledgement_crossing_a_later_request() {
 }
 
 #[test]
-fn cancellation_capture_refuses_unfinished_strengthened_and_evicted_publications() {
+fn cancellation_capture_refuses_unfinished_unsupported_and_evicted_publications() {
     for case in 0..3 {
         let trace = TraceBufferHandle::new(8);
         let recorder = ScheduleCaptureRecorder::new(trace.clone(), 1);
@@ -724,13 +724,14 @@ fn direct_cx_capture_keeps_one_request_and_finishes_before_every_wake() {
         recorder: Arc::clone(&recorder),
         calls: AtomicUsize::new(0),
     });
-    cx.inner.write().cancel_waker = Some(Arc::new(CancelWaker::new(Waker::from(
-        Arc::clone(&observer),
-    ))));
-    let reason = CancelReason::with_origin(CancelKind::Timeout, cx.region_id(), Time::from_nanos(7))
-        .with_task(cx.task_id())
-        .with_message("direct timeout")
-        .with_cause(CancelReason::user("external cause"));
+    cx.inner.write().cancel_waker = Some(Arc::new(CancelWaker::new(Waker::from(Arc::clone(
+        &observer,
+    )))));
+    let reason =
+        CancelReason::with_origin(CancelKind::Timeout, cx.region_id(), Time::from_nanos(7))
+            .with_task(cx.task_id())
+            .with_message("direct timeout")
+            .with_cause(CancelReason::user("external cause"));
     cx.cancel_with_reason(reason.clone());
     cx.clone().cancel_with_reason(reason.clone());
     cx.cancel_with(CancelKind::User, Some("weaker repeated signal"));
@@ -772,18 +773,219 @@ fn direct_cx_capture_keeps_one_request_and_finishes_before_every_wake() {
 }
 
 #[test]
-fn direct_cx_capture_refuses_strengthening_and_unwitnessed_existing_cancellation() {
-    for case in 0..3 {
+fn direct_cx_capture_replays_monotone_strengthening_before_the_next_poll() {
+    let (cx, trace, recorder) = captured_primary_context();
+    let reasons = [
+        CancelReason::with_origin(CancelKind::User, cx.region_id(), Time::from_nanos(7))
+            .with_task(cx.task_id())
+            .with_message("external user request"),
+        CancelReason::with_origin(CancelKind::Timeout, cx.region_id(), Time::from_nanos(11))
+            .with_task(cx.task_id())
+            .with_message("external timeout")
+            .with_cause(CancelReason::user("request deadline")),
+        CancelReason::with_origin(CancelKind::Shutdown, cx.region_id(), Time::from_nanos(19))
+            .with_task(cx.task_id())
+            .with_message("external shutdown")
+            .with_cause(CancelReason::timeout()),
+    ];
+    for reason in &reasons {
+        cx.cancel_with_reason(reason.clone());
+        // A known equal request does not add an observation or
+        // discard its predecessor's provenance for the next strengthening.
+        cx.clone().cancel_with_reason(reason.clone());
+    }
+    cx.cancel_with(CancelKind::User, Some("weaker repeated signal"));
+    assert_eq!(cx.cancel_reason(), Some(reasons[2].clone()));
+    let snapshot = finish_cancelled_context(&cx, &trace, &recorder);
+    assert_eq!(snapshot.cancellation_publications.spans.len(), 3);
+    let schedule = snapshot.production_schedule_with_cancellation().unwrap();
+    let events = schedule.cancellation_events().unwrap();
+    assert_eq!(
+        events.len(),
+        4,
+        "three effective requests and one checkpoint"
+    );
+    for (event, reason) in events[..3].iter().zip(&reasons) {
+        assert_eq!(event.phase(), ProductionCancellationPhase::Request);
+        assert_eq!(event.after_dispatches(), 1);
+        assert_eq!(event.task_poll_ordinal(), 1);
+        assert_eq!(event.reason(), reason);
+        assert_eq!(event.cleanup_budget(), reason.cleanup_budget());
+    }
+    assert_eq!(
+        events[3].phase(),
+        ProductionCancellationPhase::Acknowledgement
+    );
+    assert_eq!(events[3].task_poll_ordinal(), 2);
+    assert_eq!(events[3].reason(), &reasons[2]);
+    assert_eq!(events[3].cleanup_budget().poll_quota, 50);
+
+    let limits = ScheduleCaptureArchiveLimits::default();
+    let encoded = snapshot.to_bytes(limits).unwrap();
+    let restored = ScheduleCaptureSnapshot::from_bytes(encoded.as_bytes(), limits).unwrap();
+    assert_eq!(
+        restored
+            .production_schedule_with_cancellation()
+            .unwrap()
+            .cancellation_events(),
+        schedule.cancellation_events(),
+        "archive reopening preserves the full effective-request chain"
+    );
+    assert_eq!(
+        restored.to_bytes(limits).unwrap().as_bytes(),
+        encoded.as_bytes()
+    );
+
+    for unfinished in [false, true] {
+        let mut incomplete_predecessor = snapshot.clone();
+        let first = &mut incomplete_predecessor.cancellation_publications.spans[0];
+        if unfinished {
+            first.end_sequence = None;
+        } else {
+            first.unsupported_mutation = true;
+        }
+        assert!(
+            matches!(
+                incomplete_predecessor.production_schedule_with_cancellation(),
+                Err(ScheduleCaptureError::CancellationPublication { .. })
+            ),
+            "later supported requests cannot repair an earlier invalid witness"
+        );
+    }
+
+    let mut overlapping = snapshot;
+    overlapping.cancellation_publications.spans[1].start_sequence =
+        overlapping.cancellation_publications.spans[0]
+            .end_sequence
+            .unwrap()
+            - 1;
+    assert!(matches!(
+        overlapping.production_schedule_with_cancellation(),
+        Err(ScheduleCaptureError::CancellationPublication {
+            reason: "task cancellation publications overlap or are out of order",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn direct_cx_capture_refuses_strengthening_after_a_target_poll() {
+    for acknowledged in [false, true] {
+        let (cx, trace, recorder) = captured_primary_context();
+        let first = CancelReason::user("first request");
+        cx.cancel_with_reason(first.clone());
+        captured_poll(&recorder, 0, cx.task_id(), cx.region_id());
+        if acknowledged {
+            assert!(cx.checkpoint().is_err());
+            captured_ack(&recorder, 0, cx.task_id(), cx.region_id(), &first);
+        }
+        captured_yield(&recorder, 0, cx.task_id(), cx.region_id());
+        cx.cancel_with_reason(CancelReason::shutdown());
+        let snapshot = finish_cancelled_context(&cx, &trace, &recorder);
+        assert!(snapshot.production_schedule().is_ok());
+        assert!(matches!(
+            snapshot.production_schedule_with_cancellation(),
+            Err(ScheduleCaptureError::CancellationOrder {
+                reason: "cancellation strengthening after a target poll is not supported",
+                ..
+            })
+        ));
+    }
+}
+
+#[test]
+fn cancellation_capture_refuses_updates_that_weaken_reason_or_cleanup_budget() {
+    for weaken_reason in [false, true] {
+        let trace = TraceBufferHandle::new(32);
+        let recorder = ScheduleCaptureRecorder::new(trace.clone(), 1);
+        let (task, region) = ids();
+        trace.record_event(|seq| TraceEvent::spawn(seq, Time::ZERO, task, region));
+        captured_poll(&recorder, 0, task, region);
+        captured_yield(&recorder, 0, task, region);
+        let (first, second, budget) = if weaken_reason {
+            (
+                CancelReason::shutdown(),
+                CancelReason::user("weaker request"),
+                CancelReason::shutdown().cleanup_budget(),
+            )
+        } else {
+            (
+                CancelReason::user("region-clamped request"),
+                CancelReason::shutdown(),
+                CancelReason::user("region-clamped request")
+                    .cleanup_budget()
+                    .with_poll_quota(7),
+            )
+        };
+        witnessed_request(&trace, task, region, &first, budget);
+        witnessed_request(&trace, task, region, &second, second.cleanup_budget());
+        captured_poll(&recorder, 0, task, region);
+        captured_ack(&recorder, 0, task, region, &second);
+        captured_completion(&trace, task, region, Severity::Cancelled, Some(&second));
+        let error = recorder
+            .snapshot()
+            .production_schedule_with_cancellation()
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ScheduleCaptureError::CancellationOrder { reason, .. }
+                if reason == if weaken_reason {
+                    "cancellation update does not preserve monotone attribution"
+                } else {
+                    "cancellation update relaxes its witnessed cleanup budget"
+                }
+        ));
+    }
+}
+
+#[test]
+fn direct_cx_capture_contention_preserves_cancellation_and_refuses_replay() {
+    let (cx, trace, recorder) = captured_primary_context();
+    let reason = CancelReason::shutdown();
+    // Public trace builders run under the ring lock. Cancellation invoked by
+    // such a callback must still publish its flag without waiting on that lock.
+    trace.record_event(|seq| {
+        cx.cancel_with_reason(reason.clone());
+        TraceEvent::user_trace(
+            seq,
+            Time::ZERO,
+            "cancellation from trace builder".to_owned(),
+        )
+    });
+    assert!(cx.is_cancel_requested());
+    assert_eq!(cx.cancel_reason(), Some(reason));
+    let snapshot = finish_cancelled_context(&cx, &trace, &recorder);
+    assert_eq!(snapshot.cancellation_publications.dropped_spans, 1);
+    assert!(snapshot.production_schedule().is_ok());
+    assert_eq!(
+        snapshot
+            .production_schedule_with_cancellation()
+            .unwrap_err(),
+        ScheduleCaptureError::CancellationWitnessesTruncated { dropped_spans: 1 }
+    );
+}
+
+#[test]
+fn direct_cx_capture_refuses_unwitnessed_existing_cancellation() {
+    for case in 0..4 {
         let (cx, trace, recorder) = captured_primary_context();
         match case {
-            0 => cx.cancel_with(CancelKind::User, Some("first request")),
-            1 => cx
+            0 => cx
                 .inner
                 .read()
                 .fast_cancel
                 .store(true, crate::sync::atomic::Ordering::Release),
-            2 => {
+            1 => {
                 cx.inner.write().cancel_reason = Some(CancelReason::user("earlier attribution"));
+            }
+            2 => {
+                let mut inner = cx.inner.write();
+                inner.set_cancel_requested(true);
+                inner.cancel_reason = Some(CancelReason::user("unwitnessed first request"));
+            }
+            3 => {
+                cx.cancel_with(CancelKind::User, Some("witnessed first request"));
+                cx.inner.write().cancel_reason = Some(CancelReason::timeout());
             }
             _ => unreachable!(),
         }

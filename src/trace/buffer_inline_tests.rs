@@ -288,6 +288,201 @@ fn handle_publication_is_inert_when_capture_is_disabled() {
 }
 
 #[test]
+fn direct_publication_retains_the_last_completed_canonical_predecessor() {
+    let trace = TraceBufferHandle::new(16);
+    let task = TaskId::new_for_test(0, 1);
+    let region = RegionId::new_for_test(0, 1);
+    trace.enable_cancellation_publications();
+
+    let first = trace
+        .try_begin_direct_cancellation_publication(task)
+        .unwrap();
+    assert!(first.predecessor_supported);
+    assert!(first.prior_request.is_none());
+    let user = CancelReason::user("first cancellation");
+    trace.try_finish_handle_cancellation_publication(
+        first.start_sequence,
+        task,
+        region,
+        Some(user.clone()),
+        false,
+    );
+
+    // A no-op repeats the wake, but must not erase the earlier witness or
+    // manufacture a canonical request with new attribution.
+    let repeated = trace
+        .try_begin_direct_cancellation_publication(task)
+        .unwrap();
+    assert!(repeated.predecessor_supported);
+    assert_eq!(repeated.prior_request, Some(user.clone()));
+    trace.try_finish_handle_cancellation_publication(
+        repeated.start_sequence,
+        task,
+        region,
+        None,
+        false,
+    );
+
+    let strengthened = trace
+        .try_begin_direct_cancellation_publication(task)
+        .unwrap();
+    assert!(strengthened.predecessor_supported);
+    assert_eq!(strengthened.prior_request, Some(user.clone()));
+    let shutdown = CancelReason::shutdown();
+    trace.try_finish_handle_cancellation_publication(
+        strengthened.start_sequence,
+        task,
+        region,
+        Some(shutdown.clone()),
+        false,
+    );
+
+    let next = trace
+        .try_begin_direct_cancellation_publication(task)
+        .unwrap();
+    assert!(next.predecessor_supported);
+    assert_eq!(next.prior_request, Some(shutdown));
+    trace.try_finish_handle_cancellation_publication(
+        next.start_sequence,
+        task,
+        region,
+        None,
+        false,
+    );
+    let (_, _, _, publications) = trace.snapshot_with_cancellation_publications();
+    assert_eq!(publications.spans.len(), 2);
+    assert_eq!(publications.spans[0].start_sequence, first.start_sequence);
+    assert_eq!(
+        publications.spans[1].start_sequence,
+        strengthened.start_sequence
+    );
+    assert!(publications.spans[0].end_sequence.unwrap() < strengthened.start_sequence);
+    assert_eq!(trace.total_pushed(), 2);
+    assert_eq!(publications.dropped_spans, 0);
+}
+
+#[test]
+fn direct_publication_never_treats_an_unknown_predecessor_as_a_first_request() {
+    let task = TaskId::new_for_test(0, 1);
+    let other = TaskId::new_for_test(1, 1);
+    let region = RegionId::new_for_test(0, 1);
+    for case in 0..6 {
+        let trace = TraceBufferHandle::new(8);
+        trace.enable_cancellation_publications();
+        let previous = trace.try_begin_cancellation_publication(task).unwrap();
+        match case {
+            0 => {} // An overlapping publisher has not completed.
+            1 => trace.try_finish_handle_cancellation_publication(
+                previous,
+                task,
+                region,
+                Some(CancelReason::user("unsupported predecessor")),
+                true,
+            ),
+            2 => {
+                // A completed span cannot authorize a request for another task.
+                let mut request = None;
+                trace.record_event(|seq| {
+                    request = Some(seq);
+                    TraceEvent::cancel_request(
+                        seq,
+                        Time::ZERO,
+                        other,
+                        region,
+                        CancelReason::user("wrong task"),
+                    )
+                });
+                trace.finish_cancellation_publication(
+                    Some(previous),
+                    request,
+                    Some(Budget::INFINITE),
+                    false,
+                );
+            }
+            3..=5 => {
+                trace.try_finish_handle_cancellation_publication(
+                    previous,
+                    task,
+                    region,
+                    Some(CancelReason::user("known predecessor")),
+                    false,
+                );
+                match case {
+                    // Losing the canonical event loses its attribution proof.
+                    3 => trace.inner.buffer.lock().clear(),
+                    // A lost capture attempt must remain a permanent refusal.
+                    4 => {
+                        let buffer = trace.inner.buffer.lock();
+                        assert!(
+                            trace
+                                .try_begin_direct_cancellation_publication(task)
+                                .is_none()
+                        );
+                        drop(buffer);
+                    }
+                    // Unsupported metadata cannot be skipped to recover an
+                    // older, apparently valid request for this same task.
+                    5 => {
+                        let unknown = trace.try_begin_cancellation_publication(task).unwrap();
+                        trace.try_finish_handle_cancellation_publication(
+                            unknown, task, region, None, true,
+                        );
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            _ => unreachable!(),
+        }
+        let next = trace
+            .try_begin_direct_cancellation_publication(task)
+            .unwrap();
+        assert!(!next.predecessor_supported, "case {case}");
+        assert!(next.prior_request.is_none(), "case {case}");
+    }
+}
+
+#[test]
+fn direct_publication_disabled_and_contended_boundaries_do_not_block_cancellation() {
+    let task = TaskId::new_for_test(0, 1);
+    let trace = TraceBufferHandle::new(4);
+    {
+        let buffer = trace.inner.buffer.lock();
+        assert!(
+            trace
+                .try_begin_direct_cancellation_publication(task)
+                .is_none()
+        );
+        drop(buffer);
+    }
+    assert_eq!(trace.sequence_cursor(), 0);
+    assert_eq!(
+        trace
+            .inner
+            .lost_cancellation_publications
+            .load(Ordering::Acquire),
+        0
+    );
+    trace.enable_cancellation_publications();
+    {
+        let publications = trace.inner.cancellation_publications.get().unwrap().lock();
+        assert!(
+            trace
+                .try_begin_direct_cancellation_publication(task)
+                .is_none()
+        );
+        drop(publications);
+    }
+    assert_eq!(trace.sequence_cursor(), 0);
+    let (_, _, _, publications) = trace.snapshot_with_cancellation_publications();
+    assert_eq!(publications.dropped_spans, 1);
+    let next = trace
+        .try_begin_direct_cancellation_publication(task)
+        .unwrap();
+    assert!(!next.predecessor_supported);
+    assert!(next.prior_request.is_none());
+}
+
+#[test]
 fn handle_publication_pairs_canonical_request_with_exact_boundaries() {
     let trace = TraceBufferHandle::new(4);
     trace.enable_cancellation_publications();

@@ -244,7 +244,12 @@ impl ScheduleCaptureSnapshot {
     /// The native runtime witnesses region and sibling cancellation publication,
     /// plus the first direct [`crate::Cx::cancel_with`],
     /// [`crate::Cx::cancel_with_reason`], or [`crate::runtime::TaskHandle::abort`]
-    /// request on a worker-polled task's primary context. The first budget
+    /// request on a worker-polled task's primary context. Direct Cx requests
+    /// may strengthen an earlier witnessed request before the target's next
+    /// poll: every update must preserve its predecessor's attribution through
+    /// the normal reason merge and tighten its cleanup budget. Equal or weaker
+    /// direct repeats retain their ordinary wake behavior without adding an
+    /// extra request event. The first budget
     /// deadline cancellation published by that context's native timer is also
     /// witnessed. Explicit
     /// [`crate::runtime::TaskHandle::abort_with_reason`] and cancellation from
@@ -263,8 +268,11 @@ impl ScheduleCaptureSnapshot {
     /// harness inputs. Derived-context cancellation, handle or deadline-timer
     /// cancellation without a worker-installed primary-context witness,
     /// deadlines first discovered inside a checkpoint or another worker poll,
-    /// and reason/budget strengthening are not covered: missing or inconsistent
-    /// evidence is refused. The capture observers for handle abort, join-drop,
+    /// and strengthening after the target has polled its previous request are
+    /// not covered: missing or inconsistent evidence is refused. In particular,
+    /// a later direct request cannot replay the timing of an already-active
+    /// cleanup budget merely by recording its final reason. The capture
+    /// observers for direct Cx requests, handle abort, join-drop,
     /// and deadline timers never wait on tracing locks. Timer callbacks retain
     /// their existing Waker dispatch after publication. A contended capture
     /// attempt preserves cancellation and records lost publication evidence instead.
@@ -474,6 +482,7 @@ fn witnessed_request_budgets(
         prefix_ends.push(maximum_end.expect("a poll interval supplies its end"));
     }
     let mut budgets = BTreeMap::new();
+    let mut previous_publication_ends = BTreeMap::new();
     for span in &snapshot.cancellation_publications.spans {
         if snapshot.caller_tasks.binary_search(&span.task).is_ok() {
             continue;
@@ -496,6 +505,14 @@ fn witnessed_request_budgets(
         };
         if !(span.start_sequence < request_sequence && request_sequence < end) {
             return Err(refuse("request is outside its publication span"));
+        }
+        if previous_publication_ends
+            .insert(span.task, end)
+            .is_some_and(|previous| previous >= span.start_sequence)
+        {
+            return Err(refuse(
+                "task cancellation publications overlap or are out of order",
+            ));
         }
         let Some(budget) = span.cleanup_budget else {
             return Err(refuse("effective cleanup budget was not captured"));
@@ -554,6 +571,7 @@ fn captured_worker(
 struct CapturedCancellationRequest {
     reason: CancelReason,
     cleanup_budget: Budget,
+    request_poll_ordinal: usize,
     last_acknowledged_poll: usize,
 }
 
@@ -669,16 +687,34 @@ fn project_cancellation_events(
                         reason: "request has no witnessed publication span",
                     });
                 };
-                if requests.contains_key(task) {
-                    return Err(refuse_order(
-                        "repeated or strengthened requests are not supported",
-                    ));
+                if let Some(previous) = requests.get(task) {
+                    // Direct Cx requests do not materialize TaskRecord cleanup
+                    // state until a checkpoint. Replaying an update after the
+                    // target has polled would apply that budget too early.
+                    if preceding_task_polls != previous.request_poll_ordinal {
+                        return Err(refuse_order(
+                            "cancellation strengthening after a target poll is not supported",
+                        ));
+                    }
+                    let mut merged_reason = previous.reason.clone();
+                    merged_reason.strengthen(reason);
+                    if merged_reason != *reason {
+                        return Err(refuse_order(
+                            "cancellation update does not preserve monotone attribution",
+                        ));
+                    }
+                    if previous.cleanup_budget.combine_untraced(cleanup_budget) != cleanup_budget {
+                        return Err(refuse_order(
+                            "cancellation update relaxes its witnessed cleanup budget",
+                        ));
+                    }
                 }
                 requests.insert(
                     *task,
                     CapturedCancellationRequest {
                         reason: reason.clone(),
                         cleanup_budget,
+                        request_poll_ordinal: preceding_task_polls,
                         last_acknowledged_poll: preceding_task_polls,
                     },
                 );

@@ -3,7 +3,7 @@ use crate::lab::LabConfig;
 use crate::runtime::task_handle::TaskHandle;
 use crate::trace::TraceEvent;
 use crate::trace::replay::ProjectionOptions;
-use crate::types::{Budget, RegionId, TaskId, Time};
+use crate::types::{Budget, CancelReason, RegionId, TaskId, Time};
 use crate::util::ArenaIndex;
 use std::future::poll_fn;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -1196,6 +1196,27 @@ fn cancel_observation(
     )
 }
 
+fn cancel_observation_with_reason(
+    phase: ProductionCancellationPhase,
+    after_dispatches: usize,
+    ordinal: usize,
+    task_poll_ordinal: usize,
+    sequence: u64,
+    reason: CancelReason,
+) -> ProductionCancellationEvent {
+    let cleanup_budget = reason.cleanup_budget();
+    ProductionCancellationEvent::new(
+        sequence,
+        after_dispatches,
+        source_task(ordinal).into(),
+        RegionId::from_arena(ArenaIndex::new(31, 2)).into(),
+        reason,
+        phase,
+        task_poll_ordinal,
+        cleanup_budget,
+    )
+}
+
 fn source_with_cancel(spawns: usize, order: &[usize]) -> ProductionSchedule {
     source(spawns, order).with_cancellation_events(vec![
         cancel_observation(ProductionCancellationPhase::Request, 1, 0, 1, 100),
@@ -1292,6 +1313,226 @@ fn injected_cancellation_keeps_native_provenance_and_effective_cleanup_budget() 
         protocol.is_ok(),
         "drained cancellation completes: {protocol:?}"
     );
+}
+
+#[test]
+fn successive_requests_before_the_next_target_poll_match_the_final_acknowledgement() {
+    let initial = CancelReason::user("first native request");
+    let timed = CancelReason::timeout().with_message("native timeout escalation");
+    let final_reason = CancelReason::shutdown()
+        .with_task(source_task(0))
+        .with_message("native shutdown escalation");
+    let expected = final_reason.clone();
+    let mut runtime = LabRuntime::new(LabConfig::new(71).max_steps(128));
+    let region = runtime.state.create_root_region(Budget::INFINITE);
+    let (task, handle) = runtime
+        .state
+        .create_task(region, Budget::INFINITE, async move {
+            let cx = crate::Cx::current().unwrap();
+            let mut polls = 0;
+            poll_fn(|task| {
+                polls += 1;
+                if polls == 1 {
+                    task.waker().wake_by_ref();
+                    Poll::Pending
+                } else {
+                    assert_eq!(cx.cancel_reason().as_ref(), Some(&expected));
+                    assert!(cx.checkpoint().is_err());
+                    Poll::Ready(())
+                }
+            })
+            .await;
+        })
+        .unwrap();
+    runtime.scheduler.lock().schedule(task, 0);
+    let schedule = source(1, &[0, 0]).with_cancellation_events(vec![
+        cancel_observation_with_reason(ProductionCancellationPhase::Request, 1, 0, 1, 100, initial),
+        cancel_observation_with_reason(ProductionCancellationPhase::Request, 1, 0, 1, 101, timed),
+        cancel_observation_with_reason(
+            ProductionCancellationPhase::Request,
+            1,
+            0,
+            1,
+            102,
+            final_reason.clone(),
+        ),
+        cancel_observation_with_reason(
+            ProductionCancellationPhase::Acknowledgement,
+            2,
+            0,
+            2,
+            103,
+            final_reason,
+        ),
+    ]);
+    let report = runtime
+        .run_production_schedule_strict(&schedule, limits())
+        .unwrap();
+    assert_eq!(
+        report.termination,
+        StrictProductionReplayTermination::Matched,
+        "{report:?}"
+    );
+    assert!(report.passed(), "{report:?}");
+    assert_eq!(report.work_units, 5, "two polls plus three requests");
+    assert_eq!(report.replay.steps_matched, 2);
+    assert!(handle.is_finished());
+    assert!(runtime.is_quiescent());
+    let _ = runtime.discard_production_replay();
+}
+
+#[test]
+fn stronger_request_cannot_hide_an_unrecorded_intermediate_cancellation() {
+    let mut runtime = LabRuntime::new(
+        LabConfig::new(71)
+            .max_steps(128)
+            .panic_on_cancellation_violation(false),
+    );
+    let region = runtime.state.create_root_region(Budget::INFINITE);
+    let saved = Arc::new(parking_lot::Mutex::new(None::<crate::Cx>));
+    let target_cx = Arc::clone(&saved);
+    let polls = Arc::new(AtomicUsize::new(0));
+    let target_polls = Arc::clone(&polls);
+    let (task, handle) = runtime
+        .state
+        .create_task(region, Budget::INFINITE, async move {
+            let cx = crate::Cx::current().unwrap();
+            *target_cx.lock() = Some(cx.clone());
+            poll_fn(|task| {
+                if target_polls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    task.waker().wake_by_ref();
+                    Poll::Pending
+                } else {
+                    assert!(cx.checkpoint().is_err());
+                    Poll::Ready(())
+                }
+            })
+            .await;
+        })
+        .unwrap();
+    let unrecorded = CancelReason::timeout().with_message("unrecorded intermediate request");
+    let other_reason = unrecorded.clone();
+    let (other, other_handle) = runtime
+        .state
+        .create_task(region, Budget::INFINITE, async move {
+            let cx = saved.lock().as_ref().unwrap().clone();
+            cx.cancel_with_reason(other_reason);
+        })
+        .unwrap();
+    runtime.scheduler.lock().schedule(task, 0);
+    runtime.scheduler.lock().schedule(other, 0);
+    let initial = CancelReason::user("captured first request");
+    let schedule = source(2, &[0, 1, 0]).with_cancellation_events(vec![
+        cancel_observation_with_reason(
+            ProductionCancellationPhase::Request,
+            1,
+            0,
+            1,
+            100,
+            initial.clone(),
+        ),
+        cancel_observation_with_reason(
+            ProductionCancellationPhase::Request,
+            2,
+            0,
+            1,
+            101,
+            CancelReason::shutdown(),
+        ),
+    ]);
+    let report = runtime
+        .run_production_schedule_strict(&schedule, limits())
+        .unwrap();
+    assert_eq!(
+        report.termination,
+        StrictProductionReplayTermination::CancellationMismatch {
+            event_index: 1,
+            reason: CancellationReplayDivergence::RequestMismatch,
+        }
+    );
+    assert_eq!(report.replay.steps_matched, 2);
+    assert_eq!(polls.load(Ordering::SeqCst), 1);
+    let record = runtime.state.task(task).unwrap();
+    assert_eq!(record.cancel_reason(), Some(&initial));
+    assert_eq!(
+        record.cx_inner.as_ref().unwrap().read().cancel_reason,
+        Some(unrecorded),
+        "the rejected stronger source request must not overwrite the divergence"
+    );
+    assert!(!report.passed());
+    let _ = runtime.discard_production_replay();
+    runtime.run_until_quiescent();
+    assert!(handle.is_finished());
+    assert!(other_handle.is_finished());
+}
+
+#[test]
+fn repeated_request_cannot_relax_the_captured_cleanup_budget() {
+    let initial = cancel_observation(ProductionCancellationPhase::Request, 1, 0, 1, 100);
+    // This inherited ceiling is tighter than the default shutdown quota.
+    let schedule = source(1, &[0, 0]).with_cancellation_events(vec![
+        initial.clone(),
+        cancel_observation_with_reason(
+            ProductionCancellationPhase::Request,
+            1,
+            0,
+            1,
+            101,
+            CancelReason::shutdown(),
+        ),
+    ]);
+    let mut fx = Fixture::new(
+        &[2],
+        LabConfig::new(71)
+            .max_steps(128)
+            .panic_on_cancellation_violation(false),
+    );
+    let report = fx
+        .runtime
+        .run_production_schedule_strict(&schedule, limits())
+        .unwrap();
+    assert_eq!(
+        report.termination,
+        StrictProductionReplayTermination::CancellationMismatch {
+            event_index: 1,
+            reason: CancellationReplayDivergence::RequestMismatch,
+        }
+    );
+    assert_eq!(fx.counts(), [1]);
+    let task = fx.runtime.scheduler.lock().first_entry(0).unwrap();
+    let record = fx.runtime.state.task(task).unwrap();
+    assert_eq!(record.cancel_reason(), Some(initial.reason()));
+    assert_eq!(record.cleanup_budget(), Some(initial.cleanup_budget()));
+    fx.drain();
+}
+
+#[test]
+fn request_must_match_the_target_poll_boundary_before_it_mutates_state() {
+    let schedule = source(1, &[0, 0]).with_cancellation_events(vec![cancel_observation(
+        ProductionCancellationPhase::Request,
+        1,
+        0,
+        0,
+        100,
+    )]);
+    let mut fx = fixture(&[2]);
+    let report = fx
+        .runtime
+        .run_production_schedule_strict(&schedule, limits())
+        .unwrap();
+    assert_eq!(
+        report.termination,
+        StrictProductionReplayTermination::CancellationMismatch {
+            event_index: 0,
+            reason: CancellationReplayDivergence::RequestBoundary,
+        }
+    );
+    assert_eq!(fx.counts(), [1]);
+    let task = fx.runtime.scheduler.lock().first_entry(0).unwrap();
+    let record = fx.runtime.state.task(task).unwrap();
+    assert_eq!(record.context_cancel_requested(), Some(false));
+    assert!(record.cancel_reason().is_none());
+    fx.drain();
 }
 
 #[test]
