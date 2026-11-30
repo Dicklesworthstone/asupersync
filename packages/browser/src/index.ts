@@ -202,6 +202,11 @@ export interface BrowserOperationHandle<T> {
 /** Return every asynchronous effect that this task group must join. */
 export type BrowserTaskWork<T> = (signal: AbortSignal) => T | PromiseLike<T>;
 
+export interface BrowserSleepOptions extends BrowserScopeOptions {
+  /** Borrowed, unmodified same-realm native signal. Its reason is not inspected. */
+  signal?: AbortSignal | null;
+}
+
 export const BROWSER_TASK_MAP_LIMITS = Object.freeze({
   maxInputs: 65_536,
   maxConcurrency: 64,
@@ -6992,12 +6997,15 @@ interface BrowserOperationOwner {
 
 const BROWSER_OPERATIONS = new Set<BrowserOperationOwner>();
 
+type BrowserOperationTiming = { readonly kind: "timeout"; readonly durationMs: number }
+  | { readonly kind: "sleep"; readonly durationMs: number; readonly wake: () => void; readonly signal?: AbortSignal | null };
+
 function startBrowserOperation<T>(
   scope: CoreRegionHandle,
   version: AbiVersion | null,
   work: (signal: AbortSignal) => T | PromiseLike<T>,
   label: string | undefined,
-  timeout?: { readonly durationMs: number },
+  timing?: BrowserOperationTiming,
 ): BrowserOutcome<BrowserOperationHandle<T>> {
   type Failure = Exclude<BrowserOutcome<never>, { outcome: "ok" }>;
   const scopeKey = browserWebTransportStateKey(scope);
@@ -7006,21 +7014,48 @@ function startBrowserOperation<T>(
     return OutcomeFactory.err("compatibility_rejected", "permanent", "Expected an operation function and an optional string label.");
   }
   if (unavailable()) return OutcomeFactory.err("capability_denied", "transient", "Operation owner is closing or unavailable.");
-  const duration = timeout?.durationMs;
+  const duration = timing?.durationMs;
+  const sleep = timing?.kind === "sleep" ? timing : null;
+  const signalClass = sleep?.signal != null && typeof AbortSignal === "function" ? AbortSignal : null;
+  const anySignal = signalClass?.any;
+  const borrowedAborted = signalClass && Object.getOwnPropertyDescriptor(signalClass.prototype, "aborted")?.get;
+  const targetClass = sleep?.signal != null && typeof EventTarget === "function" ? EventTarget : null;
+  const addListener = targetClass?.prototype.addEventListener;
+  const removeListener = targetClass?.prototype.removeEventListener;
+  let borrowedSignal: AbortSignal | null = null;
+  if (sleep?.signal != null) {
+    try {
+      const supplied = sleep.signal;
+      if (!signalClass || typeof anySignal !== "function" || !borrowedAborted || !addListener || !removeListener
+          || Object.getPrototypeOf(supplied) !== signalClass.prototype
+          || Object.getOwnPropertyDescriptor(supplied, "aborted") || Object.getOwnPropertyDescriptor(supplied, "reason")) {
+        throw new TypeError();
+      }
+      Reflect.apply(borrowedAborted, supplied, []);
+      borrowedSignal = Reflect.apply(anySignal, signalClass, [[supplied]]) as AbortSignal;
+      Reflect.apply(borrowedAborted, borrowedSignal, []);
+    } catch {
+      return OutcomeFactory.err("compatibility_rejected", "permanent", "Task sleeps require an unmodified same-realm native AbortSignal.");
+    }
+  }
   let scheduleTimer: ((callback: () => void) => unknown) | null = null;
   let cancelTimer: ((handle: unknown) => void) | null = null;
-  if (timeout !== undefined) {
+  if (timing !== undefined) {
     if (typeof duration !== "number" || !Number.isInteger(duration) || duration < 0 || duration > 2_147_483_647) {
-      return OutcomeFactory.err("compatibility_rejected", "permanent", "Task timeout must be an integer between 0 and 2147483647 milliseconds.");
+      return OutcomeFactory.err("compatibility_rejected", "permanent", sleep
+        ? "Task sleep must be an integer between 0 and 2147483647 milliseconds."
+        : "Task timeout must be an integer between 0 and 2147483647 milliseconds.");
     }
-    // Capture a complete host pair before admitting a task. Zero expires
-    // before callback entry and needs no host timer at all.
-    if (duration > 0) {
+    // Timeout zero expires before callback entry. Sleep zero still owns a
+    // deferred host turn, so even continuously ready sleep loops can yield.
+    if (duration > 0 || sleep !== null) {
       const host = defaultGlobalObject();
       const schedule = host?.setTimeout;
       const clear = host?.clearTimeout;
       if (typeof schedule !== "function" || typeof clear !== "function") {
-        return OutcomeFactory.err("capability_denied", "permanent", "Task timeouts require host setTimeout and clearTimeout.");
+        return OutcomeFactory.err("capability_denied", "permanent", sleep
+          ? "Task sleeps require host setTimeout and clearTimeout."
+          : "Task timeouts require host setTimeout and clearTimeout.");
       }
       scheduleTimer = callback => Reflect.apply(schedule, host, [callback, duration]);
       cancelTimer = handle => { Reflect.apply(clear, host, [handle]); };
@@ -7133,7 +7168,12 @@ function startBrowserOperation<T>(
     ancestry,
     stop(kind, ownerReleased = false) {
       released ||= ownerReleased;
-      if (!bodyDone) cancelKind ??= kind;
+      if (!bodyDone) {
+        cancelKind ??= kind;
+        // Releasing the internal wait cannot run user code synchronously and
+        // prevents cancellation from joining an unresolved sleep promise.
+        sleep?.wake();
+      }
       // Revoke the callback before either host cleanup or abort listeners can
       // reenter. An explicit later cancellation retries a refused timer clear.
       clearDeadline?.(true);
@@ -7153,18 +7193,28 @@ function startBrowserOperation<T>(
   BROWSER_OPERATIONS.add(owner);
   if (unavailable()) {
     void owner.stop("scope_close", !browserMessageScopeIsTracked(scopeKey));
-  } else if (duration === 0) {
+  } else if (duration === 0 && sleep === null) {
     void owner.stop("timeout");
   } else if (scheduleTimer !== null) {
     const timer: {
       fire: (() => void) | null; handle: unknown; armed: boolean;
       disposed: boolean; cleared: boolean; clearing: boolean; refusal: Failure | null;
+      signalFire: (() => void) | null; signalListener: (() => void) | null;
+      signalBound: boolean; signalInstalling: boolean; signalClearing: boolean; signalRefusal: Failure | null;
     } = {
-      fire: () => { if (!bodyDone && cancelKind === null) void owner.stop("timeout"); },
+      fire: () => {
+        if (!bodyDone && cancelKind === null) {
+          if (sleep) sleep.wake();
+          else void owner.stop("timeout");
+        }
+      },
       handle: undefined, armed: false, disposed: false, cleared: false, clearing: false, refusal: null,
+      signalFire: null, signalListener: null, signalBound: false, signalInstalling: false,
+      signalClearing: false, signalRefusal: null,
     };
     clearDeadline = retry => {
       timer.fire = null;
+      timer.signalFire = null;
       timer.disposed = true;
       if (timer.armed && !timer.cleared && !timer.clearing && (timer.refusal === null || retry)) {
         timer.clearing = true;
@@ -7177,22 +7227,67 @@ function startBrowserOperation<T>(
             "Browser task timer cleanup failed; retry cancellation or owner closeAsync.") as Failure;
         } finally { timer.clearing = false; }
       }
-      return timer.refusal;
+      // Both resources are attempted independently. A refused timer clear
+      // must not leave the borrowed signal listener active, or vice versa.
+      if (timer.signalBound && !timer.signalInstalling && !timer.signalClearing
+          && (timer.signalRefusal === null || retry)) {
+        timer.signalClearing = true;
+        try {
+          Reflect.apply(removeListener!, borrowedSignal, ["abort", timer.signalListener]);
+          timer.signalBound = false;
+          timer.signalRefusal = null;
+        } catch {
+          timer.signalRefusal = OutcomeFactory.err("internal_failure", "transient",
+            "Task sleep signal cleanup failed; retry cancellation or owner closeAsync.") as Failure;
+        } finally { timer.signalClearing = false; }
+      }
+      return timer.refusal ?? timer.signalRefusal;
     };
-    // Registration and cleanup ownership precede the host call. A timer may
-    // fire synchronously or reenter scope close before returning its handle.
-    try {
-      timer.handle = scheduleTimer(() => {
-        const fire = timer.fire;
-        timer.fire = null;
+    // Publish listener ownership before registration: a host may reenter
+    // close/abort before addEventListener returns and before a timer exists.
+    if (borrowedSignal) {
+      timer.signalFire = () => { if (!bodyDone && cancelKind === null) void owner.stop("sleep_signal"); };
+      timer.signalListener = () => {
+        const fire = timer.signalFire;
+        timer.signalFire = null;
         fire?.();
-      });
-      timer.armed = true;
-      if (timer.disposed) clearDeadline(false);
-    } catch {
-      clearDeadline(false);
-      startupFailure = OutcomeFactory.err("internal_failure", "transient",
-        "Browser task timer scheduling failed.") as Failure;
+      };
+      timer.signalBound = true;
+      timer.signalInstalling = true;
+      try { Reflect.apply(addListener!, borrowedSignal, ["abort", timer.signalListener, { once: true }]); }
+      catch {
+        startupFailure = OutcomeFactory.err("internal_failure", "transient", "Task sleep signal registration failed.") as Failure;
+      } finally { timer.signalInstalling = false; }
+      if (timer.disposed || startupFailure !== null) { clearDeadline(false); sleep?.wake(); }
+      else if (Reflect.apply(borrowedAborted!, borrowedSignal, [])) void owner.stop("sleep_signal");
+    }
+    // Registration and cleanup ownership precede the host call. Cancellation
+    // during installation revokes the callback and clears its late handle.
+    if (!timer.disposed && startupFailure === null) {
+      let installing = true, firedInline = false;
+      try {
+        timer.handle = scheduleTimer(() => {
+          if (sleep && installing) { firedInline = true; return; }
+          const fire = timer.fire;
+          timer.fire = null;
+          fire?.();
+        });
+        timer.armed = true;
+        installing = false;
+        if (firedInline) {
+          startupFailure = OutcomeFactory.err("compatibility_rejected", "permanent",
+            "Task sleep host timers must defer callbacks.") as Failure;
+          clearDeadline(false);
+          sleep?.wake();
+        }
+        if (timer.disposed) clearDeadline(false);
+      } catch {
+        installing = false;
+        clearDeadline(false);
+        startupFailure = OutcomeFactory.err("internal_failure", "transient",
+          "Browser task timer scheduling failed.") as Failure;
+        sleep?.wake();
+      }
     }
   }
   void body.then(retire);
@@ -8613,9 +8708,46 @@ export class RegionHandle {
     try {
       const scope = snapshotRegionHandle(this.core);
       const version = snapshotOwnerCloseVersion(options.consumerVersion ?? this.consumerVersion);
-      return startBrowserOperation(scope, version, work, options.label, { durationMs: timeoutMs });
+      return startBrowserOperation(scope, version, work, options.label, { kind: "timeout", durationMs: timeoutMs });
     } catch {
       return OutcomeFactory.err("compatibility_rejected", "permanent", "Task timeout requires a valid SDK region, duration, callback and options.");
+    }
+  }
+
+  /**
+   * Wait for a host timer as a real region-owned task. Expiry returns Ok(void);
+   * even a zero delay takes a deferred host turn. The duration must be an
+   * integer from 0 through 2,147,483,647 milliseconds, and a complete host
+   * setTimeout/clearTimeout pair is required before task admission.
+   *
+   * Manual cancellation, owner close and an optional borrowed native signal
+   * revoke the timer, release the internal wait and join task retirement.
+   * An already-aborted signal prevents host timer registration. Caller signals
+   * are not mutated and their reasons are not inspected. Failed timer/listener
+   * cleanup or ABI publication retains the owner for an explicit retry.
+   *
+   * Arbitration follows runTask: a cancellation request before the returned
+   * wait settles may win even after the timer callback fired. Already completed
+   * success remains success. Host scheduling may delay expiry; this is a live
+   * SDK timer, not a Rust timer-wheel or deterministic virtual-clock API.
+   */
+  sleepTask(
+    durationMs: number,
+    options: BrowserSleepOptions = {},
+  ): BrowserOutcome<BrowserOperationHandle<void>> {
+    const lane = this.runtime?.laneAvailabilityOutcome("wait on a region-owned browser timer");
+    if (lane) return lane;
+    try {
+      const scope = snapshotRegionHandle(this.core);
+      const version = snapshotOwnerCloseVersion(options.consumerVersion ?? this.consumerVersion);
+      const label = options.label, signal = options.signal;
+      let wake!: () => void;
+      const waiting = new Promise<void>(resolve => { wake = resolve; });
+      return startBrowserOperation(scope, version, () => waiting,
+        label === undefined ? "browser-task-sleep" : label,
+        { kind: "sleep", durationMs, wake, signal });
+    } catch {
+      return OutcomeFactory.err("compatibility_rejected", "permanent", "Task sleeps require a valid SDK region, duration and options.");
     }
   }
 
