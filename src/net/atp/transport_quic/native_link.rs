@@ -339,6 +339,57 @@ async fn create_quic_staging_dir_guard(path: PathBuf) -> std::io::Result<QuicSta
     .await
 }
 
+/// Create owned staging after a validated full-object manifest. No destination
+/// has been published, so a local failure can still send an uncommitted Proof.
+async fn prepare_native_receiver_staging(
+    cx: &Cx,
+    link: &mut QuicLink,
+    control: &mut NativeQuicFrameTransport,
+    dest_dir: &Path,
+    transfer_id: &str,
+) -> Result<QuicStagingDirGuard, QuicTransportError> {
+    let result = async {
+        for _ in 0..32 {
+            cx.checkpoint().map_err(|_| QuicTransportError::Cancelled)?;
+            let staging_seq = QUIC_STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+            let staging_nonce = quic_staging_nonce_hex()?;
+            let candidate = dest_dir.join(format!(
+                ".atp-quic-staging-{transfer_id}-{staging_nonce}-{staging_seq}"
+            ));
+            match create_quic_staging_dir_guard(candidate).await {
+                Ok(guard) => {
+                    super::prepare_quic_destination_root(dest_dir).await?;
+                    super::reject_quic_existing_symlink(&guard.dir).await?;
+                    cx.checkpoint().map_err(|_| QuicTransportError::Cancelled)?;
+                    return Ok(guard);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err(QuicTransportError::Source(format!(
+            "unable to create a unique owned QUIC staging directory under {}",
+            dest_dir.display()
+        )))
+    }
+    .await;
+    if let Err(error) = &result {
+        if !matches!(error, QuicTransportError::Cancelled) && cx.checkpoint().is_ok() {
+            // Filesystem paths and OS diagnostics remain local. The existing
+            // FullObject admission uses a plain Proof, even after delta hello.
+            refuse_transfer_in_band(
+                cx,
+                link,
+                control,
+                "receiver could not prepare its staging directory".to_string(),
+                None,
+            )
+            .await;
+        }
+    }
+    result
+}
+
 /// Bytes of the simplified 1-RTT data-plane header (flags + 8-byte packet number).
 const ONE_RTT_HEADER_LEN: usize = 9;
 /// QUIC AES-128-GCM authentication tag length.
@@ -11513,6 +11564,55 @@ fn validate_native_source_stream_observed_completion(
     }
 }
 
+/// Fail the sender promptly if source intake or staging fails, while publication
+/// is still impossible. Keep this boundary before `commit_staged_entries`:
+/// errors from that later step can follow a destination rename.
+#[allow(clippy::too_many_arguments)]
+async fn receive_native_source_stream_before_commit(
+    cx: &Cx,
+    link: &mut QuicLink,
+    control: &mut NativeQuicFrameTransport,
+    stream: StreamId,
+    hello_total_bytes: u64,
+    manifest: &TransferManifest,
+    staged: &mut [QuicStagedEntryReceive],
+    config: &QuicConfig,
+    chunk_codec: Option<&CodecAccept>,
+) -> Result<(u64, u64, super::QuicDecodeStats), QuicTransportError> {
+    let result = async {
+        if hello_total_bytes != manifest.total_bytes {
+            return Err(QuicTransportError::Integrity(format!(
+                "source stream hello total_bytes {hello_total_bytes} did not match manifest total_bytes {}",
+                manifest.total_bytes
+            )));
+        }
+        if !super::quic_native_source_stream_enabled(manifest.total_bytes, config, &link.conn) {
+            return Err(QuicTransportError::Integrity(format!(
+                "sender advertised QUIC source stream {} for an ineligible or oversized transfer",
+                stream.0
+            )));
+        }
+        erase_send(receive_native_source_stream_entries_pumped(
+            cx, link, stream, manifest, staged, config, chunk_codec,
+        ))
+        .await
+    }
+    .await;
+    if let Err(error) = &result {
+        if !matches!(error, QuicTransportError::Cancelled) && cx.checkpoint().is_ok() {
+            refuse_transfer_in_band(
+                cx,
+                link,
+                control,
+                "receiver could not receive source data".to_string(),
+                None,
+            )
+            .await;
+        }
+    }
+    result
+}
+
 async fn receive_native_source_stream_entries_pumped(
     cx: &Cx,
     link: &mut QuicLink,
@@ -12376,31 +12476,14 @@ async fn run_receiver_session(
         refuse_transfer_in_band(cx, link, &mut control, reason, None).await;
         return Err(error);
     }
-    let mut staging_guard = None;
-    for _ in 0..32 {
-        let staging_seq = QUIC_STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
-        let staging_nonce = quic_staging_nonce_hex()?;
-        let candidate = dest_dir.join(format!(
-            ".atp-quic-staging-{}-{staging_nonce}-{staging_seq}",
-            manifest.transfer_id
-        ));
-        match create_quic_staging_dir_guard(candidate).await {
-            Ok(guard) => {
-                super::prepare_quic_destination_root(dest_dir).await?;
-                super::reject_quic_existing_symlink(&guard.dir).await?;
-                staging_guard = Some(guard);
-                break;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
-    let mut staging_guard = staging_guard.ok_or_else(|| {
-        QuicTransportError::Source(format!(
-            "unable to create a unique owned QUIC staging directory under {}",
-            dest_dir.display()
-        ))
-    })?;
+    let mut staging_guard = prepare_native_receiver_staging(
+        cx,
+        link,
+        &mut control,
+        dest_dir,
+        &manifest.transfer_id,
+    )
+    .await?;
     let staging_dir = staging_guard.dir.clone();
     let mut staged = manifest
         .entries
@@ -12420,26 +12503,16 @@ async fn run_receiver_session(
         link.source_stream_observed_end = 0;
         link.source_stream_observed_fin_end = None;
         let source_receive_result: Result<ReceiveReport, QuicTransportError> = async {
-            if hello.total_bytes != manifest.total_bytes {
-                return Err(QuicTransportError::Integrity(format!(
-                    "source stream hello total_bytes {} did not match manifest total_bytes {}",
-                    hello.total_bytes, manifest.total_bytes
-                )));
-            }
-            if !super::quic_native_source_stream_enabled(manifest.total_bytes, config, &link.conn) {
-                return Err(QuicTransportError::Integrity(format!(
-                    "sender advertised QUIC source stream {} for an ineligible or oversized transfer",
-                    source_stream.0
-                )));
-            }
             // Boxed (one allocation per transfer) so the session's Send proof
             // does not nest through the source-stream receive and its flushes
             // (br-asupersync-c2unfu).
             let (bytes_received, symbols_accepted, decode_stats) =
-                erase_send(receive_native_source_stream_entries_pumped(
+                erase_send(receive_native_source_stream_before_commit(
                     cx,
                     link,
+                    &mut control,
                     source_stream,
+                    hello.total_bytes,
                     &manifest,
                     &mut staged,
                     config,

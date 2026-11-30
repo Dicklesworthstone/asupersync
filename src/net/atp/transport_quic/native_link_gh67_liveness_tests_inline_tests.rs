@@ -1102,6 +1102,200 @@ fn a_refusing_receiver_waits_its_bound_for_a_busy_sender_and_sends_only_the_proo
     });
 }
 
+async fn expect_uncommitted_refusal(
+    cx: &Cx,
+    client: &mut QuicLink,
+    control: &mut NativeQuicFrameTransport,
+    reason: &str,
+) {
+    let frame = client
+        .next_control_frame(cx, control, "receive precommit refusal")
+        .await
+        .expect("receiver sends a refusal instead of leaving the sender idle");
+    assert_eq!(frame.frame_type(), FrameType::Proof);
+    let receipt = super::super::parse_json::<ReceiveReceipt>(&frame).expect("refusal receipt");
+    assert!(!receipt.committed);
+    assert!(!receipt.sha_ok);
+    assert!(!receipt.merkle_ok);
+    assert!(receipt.committed_paths.is_empty());
+    assert_eq!(receipt.bytes_received, 0);
+    assert_eq!(receipt.reason.as_deref(), Some(reason));
+    super::super::send_native_close(cx, &mut client.conn, control).expect("acknowledge refusal");
+    client.flush(cx).await.expect("flush refusal Close");
+}
+
+/// asupersync-nnm3gw: a destination can pass the initial root check but become
+/// unusable when staging is created. Keep the local error, notify the peer,
+/// and never expose the receiver's private filesystem path in its Proof.
+#[test]
+fn a_staging_creation_failure_reaches_the_sender_without_paths() {
+    block_on(async {
+        let cx = Cx::for_testing();
+        let config = QuicConfig {
+            idle_timeout: Duration::from_secs(3),
+            ..QuicConfig::default()
+        };
+        let (mut client, mut server) = established_loopback_links(&cx, &config).await;
+        let (mut client_control, mut server_control) =
+            opened_control_streams(&cx, &mut client, &mut server).await;
+        let temp = tempfile::tempdir().expect("temporary destination");
+        let destination = temp.path().join("receiver-private-destination");
+        std::fs::write(&destination, b"keep destination").expect("unusable staging parent");
+
+        let (result, ()) = zip(
+            prepare_native_receiver_staging(
+                &cx,
+                &mut server,
+                &mut server_control,
+                &destination,
+                "known-transfer",
+            ),
+            expect_uncommitted_refusal(
+                &cx,
+                &mut client,
+                &mut client_control,
+                "receiver could not prepare its staging directory",
+            ),
+        )
+        .await;
+        assert!(matches!(result, Err(QuicTransportError::Io(_))));
+        assert_eq!(std::fs::read(&destination).unwrap(), b"keep destination");
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
+    });
+}
+
+async fn assert_source_intake_failure_reaches_the_sender(staging_failure: bool) {
+    let cx = Cx::for_testing();
+    let config = QuicConfig {
+        idle_timeout: Duration::from_secs(3),
+        ..QuicConfig::default()
+    }
+    .use_transport_authenticated_symbols();
+    let (mut client, mut server) = established_loopback_links(&cx, &config).await;
+    let (mut client_control, mut server_control) =
+        opened_control_streams(&cx, &mut client, &mut server).await;
+    let source = client.conn.open_local_bidi(&cx).expect("source stream");
+    server.paced_source_stream = Some(source);
+    let manifest = super::super::manifest_from_entries(
+        "entry.bin",
+        false,
+        &[("entry.bin".to_string(), vec![1, 2, 3, 4])],
+    );
+    let temp = tempfile::tempdir().expect("temporary destination");
+    let staging_dir = temp.path().join("owned-staging");
+    std::fs::create_dir(&staging_dir).expect("staging directory");
+    let guard = QuicStagingDirGuard::new(staging_dir.clone());
+    let path = if staging_failure {
+        let parent = staging_dir.join("receiver-private-blocker");
+        std::fs::write(&parent, b"not a directory").expect("unusable staging parent");
+        parent.join("entry")
+    } else {
+        staging_dir.join("entry")
+    };
+    let mut staged = vec![QuicStagedEntryReceive::new(path, manifest.total_bytes, 1)];
+    let bytes = if staging_failure { &[1, 2, 3, 4][..] } else { &[1][..] };
+    client
+        .conn
+        .write_stream_bytes(&cx, source, Bytes::copy_from_slice(bytes), true)
+        .expect("queue source bytes and FIN");
+    client.flush(&cx).await.expect("send source bytes");
+
+    let (result, ()) = zip(
+        receive_native_source_stream_before_commit(
+            &cx,
+            &mut server,
+            &mut server_control,
+            source,
+            manifest.total_bytes,
+            &manifest,
+            &mut staged,
+            &config,
+            None,
+        ),
+        expect_uncommitted_refusal(
+            &cx,
+            &mut client,
+            &mut client_control,
+            "receiver could not receive source data",
+        ),
+    )
+    .await;
+    if staging_failure {
+        assert!(matches!(result, Err(QuicTransportError::Io(_))));
+        assert!(!staged[0].created);
+    } else {
+        assert!(matches!(
+            result,
+            Err(QuicTransportError::Integrity(reason))
+                if reason.contains("ended before entry 0 completed (1 of 4 bytes)")
+        ));
+        assert!(staged[0].created, "the partial source was staged before EOF");
+    }
+    assert!(!temp.path().join("entry.bin").exists(), "nothing published");
+    drop(staged);
+    drop(guard);
+    assert!(!staging_dir.exists(), "owned partial staging is reclaimed");
+}
+
+#[test]
+fn a_source_staging_write_failure_reaches_the_sender() {
+    block_on(assert_source_intake_failure_reaches_the_sender(true));
+}
+
+#[test]
+fn a_truncated_source_stream_reaches_the_sender_as_a_refusal() {
+    block_on(assert_source_intake_failure_reaches_the_sender(false));
+}
+
+#[test]
+fn cancelled_precommit_receive_does_not_queue_a_refusal() {
+    block_on(async {
+        let cx = Cx::for_testing();
+        let config = QuicConfig::default().use_transport_authenticated_symbols();
+        let (mut client, mut server) = established_loopback_links(&cx, &config).await;
+        let (_, mut control) = opened_control_streams(&cx, &mut client, &mut server).await;
+        let source = client.conn.open_local_bidi(&cx).expect("source stream");
+        let manifest = super::super::manifest_from_entries(
+            "entry.bin",
+            false,
+            &[("entry.bin".to_string(), vec![1])],
+        );
+        let temp = tempfile::tempdir().expect("temporary destination");
+        let mut staged = vec![QuicStagedEntryReceive::new(temp.path().join("entry"), 1, 1)];
+        let pending = server.conn.pending_stream_frame_count();
+        cx.cancel_with_reason(crate::types::CancelReason::user("stop receive"));
+
+        assert!(matches!(
+            prepare_native_receiver_staging(
+                &cx,
+                &mut server,
+                &mut control,
+                temp.path(),
+                &manifest.transfer_id,
+            )
+            .await,
+            Err(QuicTransportError::Cancelled)
+        ));
+        assert!(matches!(
+            receive_native_source_stream_before_commit(
+                &cx,
+                &mut server,
+                &mut control,
+                source,
+                manifest.total_bytes,
+                &manifest,
+                &mut staged,
+                &config,
+                None,
+            )
+            .await,
+            Err(QuicTransportError::Cancelled)
+        ));
+        assert_eq!(server.conn.pending_stream_frame_count(), pending);
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+    });
+}
+
 /// asupersync-nnm3gw (review MEDIUM 2): a source-stream sender held by its
 /// unacked-bytes cap, with credit to spare, reads control too. A refusing
 /// receiver that has stopped acknowledging leaves a sender exactly there,
