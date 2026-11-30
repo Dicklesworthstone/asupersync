@@ -25,7 +25,8 @@ const files = [
 const inputs = new Map();
 const hashes = {};
 for (const [, path] of files) {
-  const bytes = readFileSync(new URL(`../${path}`, import.meta.url));
+  const bytes = readFileSync(path === "packages/browser/src/index.ts" && process.env.ASUPERSYNC_BROWSER_SDK_SOURCE
+    ? process.env.ASUPERSYNC_BROWSER_SDK_SOURCE : new URL(`../${path}`, import.meta.url));
   inputs.set(path, bytes.toString());
   hashes[path] = createHash("sha256").update(bytes).digest("hex");
 }
@@ -1522,4 +1523,392 @@ test("reentrant scope close during group admission owns the in-progress child an
   unwrap(await bounded(closing));
   assert.equal(calls, 0);
   assert.equal(snapshot().tasks.total, 0);
+});
+
+test("task maps validate and snapshot the whole bounded input before task admission", async (t) => {
+  let admissions = 0, calls = 0, elementReads = 0, iteratorCalls = 0;
+  const { runtime, snapshot, sdk } = await fixture(t, { spawnInterceptor() { admissions += 1; } });
+  const scope = unwrap(runtime.enterScope("map-validation"));
+  const excessive = new Array(sdk.BROWSER_TASK_MAP_LIMITS.maxInputs + 1);
+  Object.defineProperty(excessive, 0, { get() { elementReads += 1; return 1; } });
+  const throwing = [1, 2];
+  Object.defineProperty(throwing, 1, { get() { throw new Error("private getter failure"); } });
+  const mapper = () => { calls += 1; };
+  for (const input of [null, {}, excessive, throwing]) assert.equal(scope.mapTasks(input, mapper).outcome, "err");
+  for (const concurrency of [0, -1, 0.5, 65, NaN, Infinity, "2", null]) {
+    assert.equal(scope.mapTasks([1], mapper, { concurrency }).outcome, "err");
+  }
+  assert.equal(scope.mapTasks([], null).outcome, "err");
+  assert.equal(scope.mapTasks([1], mapper, { label: 4 }).outcome, "err");
+  assert.equal(admissions, 0);
+  assert.equal(calls, 0);
+  assert.equal(elementReads, 0, "reject oversized arrays before reading their elements");
+  const empty = unwrap(scope.mapTasks([], mapper));
+  const identity = unwrap(await bounded(empty.completed));
+  assert.equal(identity.length, 0);
+  assert.equal(Object.isFrozen(identity), true);
+  unwrap(await empty.cancel());
+  assert.equal(admissions, 0);
+  const input = [4];
+  input[Symbol.iterator] = () => { iteratorCalls += 1; throw new Error("must not use user iterator"); };
+  assert.deepEqual(Array.from(unwrap(await unwrap(scope.mapTasks(input, value => value)).completed)), [4]);
+  assert.equal(iteratorCalls, 0);
+  const largest = unwrap(scope.mapTasks(new Array(sdk.BROWSER_TASK_MAP_LIMITS.maxInputs), mapper, { concurrency: 1 }));
+  unwrap(await bounded(largest.cancel()));
+  assert.equal(calls, 0, "max-size input can be cancelled before its first callback");
+  assert.equal(snapshot().tasks.total, 0);
+  unwrap(await scope.closeAsync());
+});
+
+test("task maps fill freed slots without a batch barrier and preserve input value identity", async (t) => {
+  const gates = Array.from({ length: 5 }, deferred);
+  const original = [{ id: "zero" }, { outcome: "err", failure: "ordinary value" }, undefined, null, { id: "four" }];
+  const input = [...original], entered = [], signals = new Set();
+  const { runtime, snapshot } = await fixture(t, {
+    beforeCleanup() { for (const gate of gates) gate.resolve(); },
+  });
+  const scope = unwrap(runtime.enterScope("map-order"));
+  const map = unwrap(scope.mapTasks(input, async (value, index, signal) => {
+    entered.push(index); signals.add(signal);
+    assert.strictEqual(value, original[index]);
+    assert.ok(snapshot().tasks.total <= 2);
+    await gates[index].promise;
+    return value;
+  }, { concurrency: 2 }));
+  input.fill("mutated");
+  assert.equal(entered.length, 0, "no mapper runs during synchronous admission");
+  assert.equal(snapshot().tasks.total, 2);
+  await nextTurn();
+  assert.deepEqual(entered, [0, 1]);
+  for (const index of [1, 2, 3]) {
+    gates[index].resolve();
+    await nextTurn();
+    assert.deepEqual(entered, Array.from({ length: index + 2 }, (_, value) => value));
+  }
+  gates[4].resolve();
+  let complete = false;
+  void map.completed.then(() => { complete = true; });
+  await nextTurn();
+  assert.equal(complete, false);
+  assert.equal(snapshot().tasks.total, 1);
+  gates[0].resolve();
+  const result = unwrap(await bounded(map.completed));
+  assert.equal(Object.isFrozen(result), true);
+  for (let index = 0; index < result.length; index += 1) assert.strictEqual(result[index], original[index]);
+  assert.equal(signals.size, 5, "every input has its own task cancellation signal");
+  assert.equal(snapshot().tasks.total, 0);
+  unwrap(await scope.closeAsync());
+});
+
+for (const concurrency of [1, 4, 64]) {
+  test("task maps process more than 64 inputs within " + concurrency + " live ownership slots", async (t) => {
+    const { runtime, snapshot } = await fixture(t);
+    const scope = unwrap(runtime.enterScope("large-map"));
+    const inputs = Array.from({ length: 193 }, (_, index) => index);
+    let peak = 0, calls = 0;
+    const map = unwrap(scope.mapTasks(inputs, value => {
+      calls += 1;
+      peak = Math.max(peak, snapshot().tasks.total);
+      return value * 3;
+    }, { concurrency }));
+    assert.equal(snapshot().tasks.total, concurrency);
+    assert.deepEqual(Array.from(unwrap(await bounded(map.completed))), inputs.map(value => value * 3));
+    assert.equal(calls, inputs.length);
+    assert.equal(peak, concurrency);
+    assert.equal(snapshot().tasks.total, 0);
+    unwrap(await scope.closeAsync());
+  });
+}
+
+for (const failedIndex of [0, 1, 3]) {
+  test("task maps roll back initial admission refusal at " + failedIndex + " before callback entry", async (t) => {
+    let admissions = 0, calls = 0;
+    const refusal = { outcome: "err", failure: {
+      code: "capability_denied", recoverability: "transient", message: "map admission refused",
+    } };
+    const { runtime, snapshot } = await fixture(t, {
+      spawnInterceptor(request) {
+        if (request.label.startsWith("partial-map:") && admissions++ === failedIndex) return refusal;
+      },
+    });
+    const scope = unwrap(runtime.enterScope("partial-map-owner"));
+    const map = unwrap(scope.mapTasks(new Array(10), () => { calls += 1; }, { label: "partial-map" }));
+    assert.equal(admissions, failedIndex + 1);
+    assert.strictEqual(await bounded(map.completed), refusal);
+    assert.equal(calls, 0);
+    assert.equal(snapshot().tasks.total, 0);
+    unwrap(await scope.closeAsync());
+  });
+}
+
+test("task maps fence later admission failure and drain the still-live original member", async (t) => {
+  const parked = parkedGroupBranch();
+  const refusal = { outcome: "err", failure: {
+    code: "capability_denied", recoverability: "transient", message: "later map admission refused",
+  } };
+  const called = [];
+  const { runtime, snapshot } = await fixture(t, {
+    spawnInterceptor(request) { if (request.label === "late-map:2") return refusal; },
+    beforeCleanup() { parked.cleanup.resolve(); },
+  });
+  const scope = unwrap(runtime.enterScope("late-map-owner"));
+  const map = unwrap(scope.mapTasks([0, 1, 2, 3, 4], async (value, _index, signal) => {
+    called.push(value);
+    return value === 0 ? parked.work(signal) : value;
+  }, { concurrency: 2, label: "late-map" }));
+  await bounded(parked.aborted.promise);
+  assert.deepEqual(called, [0, 1]);
+  let complete = false;
+  void map.completed.then(() => { complete = true; });
+  await nextTurn();
+  assert.equal(complete, false);
+  assert.equal(snapshot().tasks.total, 1);
+  parked.cleanup.resolve();
+  assert.strictEqual(await bounded(map.completed), refusal);
+  assert.equal(snapshot().tasks.total, 0);
+  unwrap(await scope.closeAsync());
+});
+
+test("task map cancellation before callback entry starts no queued work", async (t) => {
+  let calls = 0;
+  const { runtime, snapshot } = await fixture(t);
+  const scope = unwrap(runtime.enterScope("map-pre-entry"));
+  const map = unwrap(scope.mapTasks(new Array(100), () => { calls += 1; }));
+  const stopping = map.cancel();
+  assert.strictEqual(map.cancel(), stopping);
+  unwrap(await bounded(stopping));
+  const outcome = await bounded(map.completed);
+  assert.equal(outcome.outcome, "cancelled");
+  assert.equal(outcome.cancellation.kind, "task_map_cancel");
+  assert.equal(calls, 0);
+  assert.equal(snapshot().tasks.total, 0);
+  unwrap(await scope.closeAsync());
+});
+
+test("task maps abort all entered siblings before joining any asynchronous cleanup", async (t) => {
+  const branches = [parkedGroupBranch(), parkedGroupBranch(), parkedGroupBranch()];
+  const calls = [];
+  const { runtime, snapshot } = await fixture(t, {
+    beforeCleanup() { for (const branch of branches) branch.cleanup.resolve(); },
+  });
+  const scope = unwrap(runtime.enterScope("map-cancel-drain"));
+  const map = unwrap(scope.mapTasks([0, 1, 2, 3, 4, 5], (value, _index, signal) => {
+    calls.push(value);
+    return branches[value].work(signal);
+  }, { concurrency: 3 }));
+  await bounded(Promise.all(branches.map(branch => branch.entered.promise)));
+  const stopping = map.cancel();
+  await bounded(Promise.all(branches.map(branch => branch.aborted.promise)));
+  assert.deepEqual(calls, [0, 1, 2]);
+  let complete = false;
+  void map.completed.then(() => { complete = true; });
+  branches[2].cleanup.resolve();
+  branches[0].cleanup.resolve();
+  await nextTurn();
+  assert.equal(complete, false);
+  assert.equal(snapshot().tasks.total, 1);
+  branches[1].cleanup.resolve();
+  unwrap(await bounded(stopping));
+  assert.equal((await map.completed).outcome, "cancelled");
+  assert.equal(snapshot().tasks.total, 0);
+  unwrap(await scope.closeAsync());
+});
+
+test("task map callback failure fences queued inputs and preserves a genuine sibling cleanup panic", async (t) => {
+  let inspected = 0;
+  const hostile = Object.freeze({ toString() { inspected += 1; throw new Error("must not inspect"); } });
+  const branch = parkedGroupBranch({ failCleanup: true, cleanupError: hostile });
+  const failed = deferred(), called = [];
+  const { runtime, snapshot } = await fixture(t, {
+    beforeCleanup() { failed.resolve(); branch.cleanup.resolve(); },
+  });
+  const scope = unwrap(runtime.enterScope("map-panic"));
+  const map = unwrap(scope.mapTasks([0, 1, 2, 3], async (value, _index, signal) => {
+    called.push(value);
+    if (value === 0) return branch.work(signal);
+    await failed.promise;
+    throw hostile;
+  }, { concurrency: 2 }));
+  await bounded(branch.entered.promise);
+  failed.resolve();
+  await bounded(branch.aborted.promise);
+  let complete = false;
+  void map.completed.then(() => { complete = true; });
+  await nextTurn();
+  assert.equal(complete, false);
+  assert.deepEqual(called, [0, 1]);
+  branch.cleanup.resolve();
+  const outcome = await bounded(map.completed);
+  assert.equal(outcome.outcome, "panicked");
+  assert.equal(outcome.message, "Browser operation threw or rejected.");
+  assert.equal(inspected, 0);
+  assert.equal(snapshot().tasks.total, 0);
+  unwrap(await scope.closeAsync());
+});
+
+test("task map publication refusal cannot recycle a slot and can be retried without replaying work", async (t) => {
+  let refusing = true, calls = 0;
+  const refusal = { outcome: "err", failure: {
+    code: "internal_failure", recoverability: "transient", message: "map publication refused",
+  } };
+  const { runtime, snapshot } = await fixture(t, {
+    joinInterceptor(_task, outcome) { if (refusing && outcome.outcome === "ok") return refusal; },
+    beforeCleanup() { refusing = false; },
+  });
+  const scope = unwrap(runtime.enterScope("map-refusal"));
+  const map = unwrap(scope.mapTasks([1, 2, 3], value => { calls += 1; return value; }, { concurrency: 1 }));
+  assert.strictEqual(await bounded(map.completed), refusal);
+  assert.equal(calls, 1);
+  assert.equal(snapshot().tasks.total, 1);
+  assert.strictEqual(await bounded(scope.closeAsync()), refusal);
+  refusing = false;
+  unwrap(await bounded(map.cancel()));
+  assert.equal(calls, 1);
+  assert.equal(snapshot().tasks.total, 0);
+  assert.strictEqual(await map.completed, refusal, "the original failure remains observable after retirement retry");
+  unwrap(await scope.closeAsync());
+});
+
+for (const ownerKind of ["scope", "runtime"]) {
+  test(ownerKind + " close drains active task mappings and never starts queued inputs", async (t) => {
+    const branch = parkedGroupBranch();
+    let calls = 0, runtimeClosed = false;
+    const { runtime, snapshot } = await fixture(t, {
+      beforeCleanup() { branch.cleanup.resolve(); },
+      runtimeAlreadyClosed: () => runtimeClosed,
+    });
+    const scope = unwrap(runtime.enterScope("map-owner-close"));
+    const map = unwrap(scope.mapTasks([1, 2, 3], (_value, _index, signal) => {
+      calls += 1;
+      return branch.work(signal);
+    }, { concurrency: 1 }));
+    await bounded(branch.entered.promise);
+    const closing = ownerKind === "scope" ? scope.closeAsync() : runtime.closeAsync();
+    await bounded(branch.aborted.promise);
+    let complete = false;
+    void closing.then(() => { complete = true; });
+    await nextTurn();
+    assert.equal(complete, false);
+    assert.equal(snapshot().tasks.total, 1);
+    branch.cleanup.resolve();
+    const outcome = await bounded(map.completed);
+    assert.equal(outcome.outcome, "cancelled");
+    assert.equal(outcome.cancellation.kind, ownerKind + "_close");
+    unwrap(await bounded(closing));
+    runtimeClosed = ownerKind === "runtime";
+    assert.equal(calls, 1);
+    assert.equal(snapshot().tasks.total, 0);
+  });
+}
+
+test("task map reentrant scope closure during admission retains its new child for drain", async (t) => {
+  let scope, closing, calls = 0;
+  const { runtime, snapshot } = await fixture(t, {
+    spawnInterceptor(request) {
+      if (request.label === "reentrant-map:1") closing = scope.closeAsync();
+    },
+  });
+  scope = unwrap(runtime.enterScope("reentrant-map-owner"));
+  const map = unwrap(scope.mapTasks(new Array(10), () => { calls += 1; }, { label: "reentrant-map" }));
+  assert.ok(closing);
+  const outcome = await bounded(map.completed);
+  assert.equal(outcome.outcome, "cancelled");
+  assert.equal(outcome.cancellation.kind, "scope_close");
+  unwrap(await bounded(closing));
+  assert.equal(calls, 0);
+  assert.equal(snapshot().tasks.total, 0);
+});
+
+for (const concurrency of [1, 4, 64]) {
+  test("ready task mappings yield to host cancellation with concurrency " + concurrency, async (t) => {
+    let calls = 0, peak = 0, timer;
+    const { runtime, snapshot } = await fixture(t);
+    t.after(() => clearTimeout(timer));
+    const scope = unwrap(runtime.enterScope("map-host-fairness"));
+    const map = unwrap(scope.mapTasks(new Array(500), () => {
+      calls += 1;
+      peak = Math.max(peak, snapshot().tasks.total);
+    }, { concurrency }));
+    timer = setTimeout(() => { void map.cancel(); }, 0);
+    const outcome = await bounded(map.completed);
+    assert.equal(outcome.outcome, "cancelled");
+    assert.ok(calls > 0 && calls <= 64, `host cancellation must run before queued admissions: ${calls}`);
+    assert.ok(peak <= concurrency);
+    assert.equal(snapshot().tasks.total, 0);
+    unwrap(await scope.closeAsync());
+  });
+}
+
+test("task map cancellation clears its unfired shared host turn", async (t) => {
+  const timers = controlledTaskTimers();
+  let calls = 0;
+  const { runtime, snapshot } = await fixture(t, { timers });
+  const scope = unwrap(runtime.enterScope("map-pending-turn"));
+  const map = unwrap(scope.mapTasks(new Array(200), () => { calls += 1; }));
+  await nextTurn();
+  assert.equal(calls, 64);
+  assert.equal(timers.pending.size, 1);
+  assert.equal(snapshot().tasks.total, 0);
+  unwrap(await bounded(map.cancel()));
+  assert.equal((await map.completed).outcome, "cancelled");
+  assert.equal(timers.pending.size, 0);
+  assert.equal(timers.cleared.length, 1);
+  for (const timer of timers.scheduled) timer.callback();
+  await nextTurn();
+  assert.equal(calls, 64, "stale host callbacks cannot reopen admission");
+  unwrap(await scope.closeAsync());
+});
+
+test("task map retains a refused timer cleanup for explicit owner retirement retry", async (t) => {
+  const timers = controlledTaskTimers();
+  const clear = timers.clearTimeout;
+  let refusing = true, calls = 0;
+  timers.clearTimeout = token => { if (refusing) throw new Error("timer cleanup refused"); clear(token); };
+  const { runtime, snapshot } = await fixture(t, { timers, beforeCleanup() { refusing = false; } });
+  const scope = unwrap(runtime.enterScope("map-timer-refusal"));
+  const map = unwrap(scope.mapTasks(new Array(200), () => { calls += 1; }));
+  await nextTurn();
+  const refused = await bounded(map.cancel());
+  assert.equal(refused.outcome, "err");
+  assert.match(refused.failure.message, /scheduling cleanup/);
+  assert.equal((await bounded(scope.closeAsync())).outcome, "err");
+  assert.equal(timers.pending.size, 1);
+  assert.equal(snapshot().tasks.total, 0);
+  refusing = false;
+  unwrap(await bounded(map.cancel()));
+  assert.equal(timers.pending.size, 0);
+  assert.equal(calls, 64);
+  unwrap(await scope.closeAsync());
+});
+
+test("timer-free task mapping keeps bounded admission without requiring host scheduling", async (t) => {
+  const { runtime, snapshot } = await fixture(t, { timers: { setTimeout: undefined, clearTimeout: undefined } });
+  const scope = unwrap(runtime.enterScope("map-no-timers"));
+  const map = unwrap(scope.mapTasks(new Array(129), (_value, index) => index, { concurrency: 1 }));
+  assert.deepEqual(Array.from(unwrap(await bounded(map.completed))), Array.from({ length: 129 }, (_, index) => index));
+  assert.equal(snapshot().tasks.total, 0);
+  unwrap(await scope.closeAsync());
+});
+
+test("completed task mapping and late cancellation leave unrelated same-scope work alone", async (t) => {
+  const unrelated = parkedGroupBranch();
+  const { runtime, snapshot } = await fixture(t, {
+    beforeCleanup() { unrelated.cleanup.resolve(); },
+  });
+  const scope = unwrap(runtime.enterScope("map-isolation"));
+  const other = unwrap(scope.runTask(unrelated.work));
+  await bounded(unrelated.entered.promise);
+  const map = unwrap(scope.mapTasks([1, 2, 3], value => value));
+  assert.deepEqual(Array.from(unwrap(await bounded(map.completed))), [1, 2, 3]);
+  unwrap(await map.cancel());
+  assert.equal(snapshot().tasks.total, 1);
+  let aborted = false;
+  void unrelated.aborted.promise.then(() => { aborted = true; });
+  await nextTurn();
+  assert.equal(aborted, false);
+  const stopping = other.cancel();
+  await bounded(unrelated.aborted.promise);
+  unrelated.cleanup.resolve();
+  unwrap(await bounded(stopping));
+  unwrap(await scope.closeAsync());
 });

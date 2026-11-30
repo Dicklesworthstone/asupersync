@@ -202,6 +202,19 @@ export interface BrowserOperationHandle<T> {
 /** Return every asynchronous effect that this task group must join. */
 export type BrowserTaskWork<T> = (signal: AbortSignal) => T | PromiseLike<T>;
 
+export const BROWSER_TASK_MAP_LIMITS = Object.freeze({
+  maxInputs: 65_536,
+  maxConcurrency: 64,
+  defaultConcurrency: 4,
+});
+
+export interface BrowserTaskMapOptions extends BrowserScopeOptions {
+  /** Maximum admitted, not-yet-retired mapper tasks. Default 4; integer in 1..64. */
+  concurrency?: number;
+}
+
+export type BrowserTaskMapper<T, R> = (value: T, index: number, signal: AbortSignal) => R | PromiseLike<R>;
+
 export interface BrowserTaskRaceWinner<T> {
   /** Input index of the first observed successful completion. */
   readonly index: number;
@@ -7357,6 +7370,243 @@ function startBrowserTaskGroup<T>(
   }));
 }
 
+function startBrowserTaskMap<T, R>(
+  scope: CoreRegionHandle, version: AbiVersion | null,
+  input: readonly T[], mapper: BrowserTaskMapper<T, R>, label: string | undefined, concurrency: number,
+): BrowserOutcome<BrowserOperationHandle<readonly R[]>> {
+  type Failure = Exclude<BrowserOutcome<never>, { outcome: "ok" }>;
+  const inputs: T[] = [];
+  try {
+    if (!Array.isArray(input) || typeof mapper !== "function"
+        || (label !== undefined && typeof label !== "string")
+        || !Number.isInteger(concurrency) || concurrency < 1
+        || concurrency > BROWSER_TASK_MAP_LIMITS.maxConcurrency) throw new TypeError();
+    const count = input.length;
+    if (!Number.isSafeInteger(count) || count < 0 || count > BROWSER_TASK_MAP_LIMITS.maxInputs) throw new TypeError();
+    // Snapshot before the first task admission. Do not invoke an overridden
+    // iterator or leave a throwing array getter to fail after work has started.
+    for (let index = 0; index < count; index += 1) inputs.push(input[index]!);
+  } catch {
+    return OutcomeFactory.err("compatibility_rejected", "permanent",
+      "Task mapping requires at most 65536 array values, a mapper, concurrency in 1..64 and an optional string label.");
+  }
+  const scopeKey = browserWebTransportStateKey(scope);
+  if (!browserMessageScopeIsTracked(scopeKey) || browserOwnerIsClosing(scopeKey)) {
+    return OutcomeFactory.err("capability_denied", "transient", "Task map owner is closing or unavailable.");
+  }
+  const count = inputs.length;
+  if (count === 0) {
+    return OutcomeFactory.ok(Object.freeze({
+      completed: Promise.resolve(OutcomeFactory.ok(Object.freeze([]) as readonly R[])),
+      cancel: () => Promise.resolve(OutcomeFactory.ok(undefined)),
+    }));
+  }
+  let scheduleTurn: ((callback: () => void) => unknown) | null = null;
+  let clearTurn: ((handle: unknown) => void) | null = null;
+  try {
+    const host = defaultGlobalObject();
+    const schedule = host?.setTimeout, clear = host?.clearTimeout;
+    if (typeof schedule === "function" && typeof clear === "function") {
+      scheduleTurn = callback => Reflect.apply(schedule, host, [callback, 0]);
+      clearTurn = handle => { Reflect.apply(clear, host, [handle]); };
+    }
+  } catch {
+    return OutcomeFactory.err("compatibility_rejected", "permanent", "Task mapping host scheduling is unavailable.");
+  }
+  interface Member {
+    handle: BrowserOperationHandle<R>;
+    terminal: Promise<BrowserOutcome<R>>;
+    outcome?: BrowserOutcome<R>;
+    expectedCancellation: boolean;
+    cleanup: Promise<BrowserOutcome<void>> | null;
+  }
+  interface AdmissionTurn {
+    handle: unknown;
+    armed: boolean;
+    disposed: boolean;
+    clearing: boolean;
+    refusal: Failure | null;
+  }
+  const members = new Map<number, Member>();
+  const values: R[] = new Array(count);
+  const rank = (outcome: Failure) => outcome.outcome === "panicked" ? 3
+    : outcome.outcome === "cancelled" ? 2 : 1;
+  let nextIndex = 0, settledCount = 0, readyAdmissions = 0;
+  let pumping = false, stopping = false, finished = false, published = false;
+  let failure: Failure | null = null;
+  let hostTurn: AdmissionTurn | null = null;
+  let attempt: Promise<BrowserOutcome<void>> | null = null;
+  let publish!: (outcome: BrowserOutcome<readonly R[]>) => void;
+  const completed = new Promise<BrowserOutcome<readonly R[]>>(resolve => { publish = resolve; });
+  const internalFailure = () => OutcomeFactory.err("internal_failure", "unknown",
+    "Browser task map completion or retirement failed.") as Failure;
+  const observeFailure = (outcome: Failure) => {
+    if (failure === null || rank(outcome) > rank(failure)) failure = outcome;
+  };
+  const observeMember = (member: Member, outcome: BrowserOutcome<R>) => {
+    member.outcome = outcome;
+    if (outcome.outcome !== "ok"
+        && !(member.expectedCancellation && outcome.outcome === "cancelled"
+          && outcome.cancellation.kind === "operation_cancel")) observeFailure(outcome);
+  };
+  const cancelMember = (member: Member): Promise<BrowserOutcome<void>> => {
+    if (member.cleanup) return member.cleanup;
+    member.expectedCancellation ||= member.outcome === undefined;
+    try { member.cleanup = Promise.resolve(member.handle.cancel()).catch(internalFailure); }
+    catch { member.cleanup = Promise.resolve(internalFailure()); }
+    return member.cleanup;
+  };
+  function disposeHostTurn(retry = false): Failure | null {
+    const turn = hostTurn;
+    if (!turn) return null;
+    turn.disposed = true;
+    if (turn.armed && !turn.clearing && (turn.refusal === null || retry)) {
+      turn.clearing = true;
+      try {
+        clearTurn!(turn.handle);
+        turn.refusal = null;
+        if (hostTurn === turn) hostTurn = null;
+      } catch {
+        turn.refusal = OutcomeFactory.err("internal_failure", "transient",
+          "Task map scheduling cleanup failed; retry cancellation or owner closeAsync.") as Failure;
+      } finally { turn.clearing = false; }
+    }
+    return turn.refusal;
+  }
+  function retire(retry = false): Promise<BrowserOutcome<void>> {
+    if (finished) return Promise.resolve(OutcomeFactory.ok(undefined));
+    if (attempt) return attempt;
+    stopping = true;
+    // Queued values never become tasks after the admission fence closes.
+    inputs.length = 0;
+    let resolve!: (outcome: BrowserOutcome<void>) => void;
+    const current = new Promise<BrowserOutcome<void>>(done => { resolve = done; });
+    attempt = current;
+    const timerRefusal = disposeHostTurn(retry);
+    if (timerRefusal) observeFailure(timerRefusal);
+    for (const member of members.values()) cancelMember(member);
+    void (async () => {
+      // Include the child whose synchronous admission reentered owner close.
+      await Promise.resolve();
+      let receipt: BrowserOutcome<void>;
+      try {
+        const pending = [...members.values()];
+        const receipts = await Promise.all(pending.map(cancelMember));
+        const outcomes = await Promise.all(pending.map(member => member.terminal));
+        for (let index = 0; index < pending.length; index += 1) observeMember(pending[index]!, outcomes[index]!);
+        let refused: Failure | null = hostTurn?.refusal ?? null;
+        for (const result of receipts) {
+          if (result.outcome !== "ok") {
+            observeFailure(result);
+            if (refused === null || rank(result) > rank(refused)) refused = result;
+          }
+        }
+        if (refused) observeFailure(refused);
+        receipt = refused ?? OutcomeFactory.ok(undefined);
+        if (receipt.outcome === "ok") {
+          finished = true;
+          members.clear();
+          BROWSER_OPERATIONS.delete(owner);
+        }
+        if (!published) {
+          published = true;
+          if (failure !== null) { values.length = 0; publish(failure); }
+          else publish(settledCount === count ? OutcomeFactory.ok(Object.freeze(values)) : internalFailure());
+        }
+      } catch {
+        receipt = internalFailure();
+        observeFailure(receipt as Failure);
+        if (!published) { published = true; values.length = 0; publish(failure!); }
+      } finally {
+        for (const member of members.values()) member.cleanup = null;
+        if (attempt === current) attempt = null;
+      }
+      resolve(receipt);
+    })();
+    return current;
+  }
+  function yieldToHost(): void {
+    const turn: AdmissionTurn = { handle: undefined, armed: false, disposed: false, clearing: false, refusal: null };
+    hostTurn = turn;
+    let installing = true, firedInline = false;
+    try {
+      turn.handle = scheduleTurn!(() => {
+        if (installing) { firedInline = true; return; }
+        if (hostTurn !== turn || turn.disposed) return;
+        hostTurn = null;
+        readyAdmissions = 0;
+        admit();
+      });
+      turn.armed = true;
+      installing = false;
+      if (firedInline) {
+        observeFailure(OutcomeFactory.err("compatibility_rejected", "permanent",
+          "Task map host scheduling must defer callbacks.") as Failure);
+        void retire();
+      }
+      // Cancellation can occur inside installation, before its token exists.
+      if (turn.disposed) {
+        const refused = disposeHostTurn();
+        if (refused) observeFailure(refused);
+      }
+    } catch {
+      installing = false;
+      turn.disposed = true;
+      if (hostTurn === turn) hostTurn = null;
+      observeFailure(internalFailure());
+      void retire();
+    }
+  }
+  function admit(): void {
+    if (pumping || stopping || hostTurn) return;
+    pumping = true;
+    try {
+      while (nextIndex < count && members.size < concurrency && !stopping) {
+        if (scheduleTurn && readyAdmissions >= 64) { yieldToHost(); break; }
+        const index = nextIndex++, value = inputs[index]!;
+        // Retain the input only in its live callback, not the entire batch.
+        inputs[index] = undefined as T;
+        readyAdmissions += 1;
+        const admitted = startBrowserOperation(scope, version, signal => mapper(value, index, signal),
+          (label ?? "browser-task-map") + ":" + index);
+        if (admitted.outcome !== "ok") { observeFailure(admitted); void retire(); break; }
+        const member: Member = {
+          handle: admitted.value, terminal: admitted.value.completed.catch(internalFailure),
+          expectedCancellation: false, cleanup: null,
+        };
+        members.set(index, member);
+        if (stopping) cancelMember(member);
+        void member.terminal.then(outcome => {
+          observeMember(member, outcome);
+          if (stopping) return;
+          if (outcome.outcome !== "ok") { void retire(); return; }
+          // A fulfilled callback alone is not a slot: completed includes its
+          // accepted ABI publication, so failed retirement cannot recycle it.
+          values[index] = outcome.value;
+          settledCount += 1;
+          members.delete(index);
+          admit();
+        });
+      }
+      if (!stopping && settledCount === count) void retire();
+    } catch { observeFailure(internalFailure()); void retire(); }
+    finally { pumping = false; }
+  }
+  const owner: BrowserOperationOwner = {
+    ancestry: browserOwnerAncestry(scopeKey),
+    stop(kind) {
+      if (!finished && !published) observeFailure(OutcomeFactory.cancelled({
+        kind, phase: "completed", origin_region: scopeKey, origin_task: null,
+        timestamp_nanos: 0, message: "Browser task map cancelled.", truncated: false,
+      }) as Failure);
+      return retire(true);
+    },
+  };
+  BROWSER_OPERATIONS.add(owner);
+  admit();
+  return OutcomeFactory.ok(Object.freeze({ completed, cancel: () => owner.stop("task_map_cancel") }));
+}
+
 async function stopBrowserOperations(
   owners: Set<string>, kind: string, released = false,
 ): Promise<BrowserOutcome<void>> {
@@ -8020,6 +8270,45 @@ export class RegionHandle {
       const version = snapshotOwnerCloseVersion(options.consumerVersion ?? this.consumerVersion);
       return startBrowserTaskGroup(scope, version, work, options.label, true);
     } catch (error) { return ownerCloseFailure("join_tasks", error); }
+  }
+
+  /**
+   * Map a finite array through independently owned tasks, keeping at most
+   * concurrency (default 4, maximum 64) admitted until their callbacks and ABI
+   * retirement complete. Arrays may contain up to 65,536 values. The input
+   * list is snapshotted before admission; values retain their exact identity.
+   * Results are frozen and input-ordered, regardless of completion order.
+   * Outcome-shaped mapper returns remain ordinary values, as with runTask.
+   *
+   * The first observed admission, callback or publication failure fences queued
+   * work, aborts active siblings and joins every asynchronous finally block.
+   * Failure severity is Panicked > Cancelled > Err. cancel() and owner close
+   * use the same drain; failed retirement retains real owners for an explicit
+   * retry without rerunning callbacks. Queued inputs never receive a task or
+   * callback after cancellation. No mapper runs synchronously during admission.
+   *
+   * Ready work yields after at most 64 admissions through one owned host timer
+   * when a complete timer pair is available. Timer-free embedders retain
+   * microtask scheduling. Input/result payload sizes are the caller's concern.
+   * The mapper must return all asynchronous work to be joined and observe its
+   * private signal; an abort-insensitive promise cannot be forcibly drained.
+   */
+  mapTasks<T, R>(
+    values: readonly T[],
+    mapper: BrowserTaskMapper<T, R>,
+    options: BrowserTaskMapOptions = {},
+  ): BrowserOutcome<BrowserOperationHandle<readonly R[]>> {
+    const lane = this.runtime?.laneAvailabilityOutcome("map bounded region-owned browser operations");
+    if (lane) return lane;
+    try {
+      const scope = snapshotRegionHandle(this.core);
+      const version = snapshotOwnerCloseVersion(options.consumerVersion ?? this.consumerVersion);
+      const concurrency = options.concurrency;
+      return startBrowserTaskMap(scope, version, values, mapper, options.label,
+        concurrency === undefined ? BROWSER_TASK_MAP_LIMITS.defaultConcurrency : concurrency);
+    } catch {
+      return OutcomeFactory.err("compatibility_rejected", "permanent", "Task mapping requires a valid SDK region, input array, mapper and options.");
+    }
   }
 
   spawnTask(
