@@ -658,29 +658,37 @@ fn require_utf8_atpd_config_path(field: &str, path: &Path) -> Result<()> {
     }
 }
 
-/// Load daemon configuration from file or return default config
+/// Load daemon configuration, allowing only the default path to be absent.
 fn load_daemon_config(config_path: &PathBuf) -> Result<AtpdConfig> {
-    if config_path.exists() {
-        let content = std::fs::read_to_string(config_path)
-            .map_err(|e| cli_error(format!("Failed to read config file: {e}")))?;
-
-        if config_path
-            .extension()
-            .and_then(std::ffi::OsStr::to_str)
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
+    let content = match std::fs::read_to_string(config_path) {
+        Ok(content) => content,
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && *config_path == default_atpd_config_path() =>
         {
-            return AtpdConfig::from_json(&content);
+            warn!("Default config file not found, using default configuration");
+            return Ok(AtpdConfig::default());
         }
+        Err(error) => {
+            return Err(cli_error(format!(
+                "Failed to read config file {}: {error}",
+                config_path.display()
+            )));
+        }
+    };
 
-        let config: AtpdConfig = toml::from_str(&content)
-            .map_err(|e| cli_error(format!("Failed to parse config file: {e}")))?;
-
-        Ok(config)
-    } else {
-        // Return default configuration
-        warn!("Config file not found, using default configuration");
-        Ok(AtpdConfig::default())
+    if config_path
+        .extension()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
+    {
+        return AtpdConfig::from_json(&content);
     }
+
+    let config: AtpdConfig = toml::from_str(&content)
+        .map_err(|e| cli_error(format!("Failed to parse config file: {e}")))?;
+
+    Ok(config)
 }
 
 #[cfg(feature = "tls")]
@@ -791,6 +799,7 @@ fn spawn_quic_transfer_listener(
     config: &AtpdConfig,
     identity: &DurablePeerIdentity,
     transfer_stats: Arc<TransferStats>,
+    listener_events: mpsc::Sender<DaemonSignal>,
 ) -> Result<SocketAddr> {
     use asupersync::net::atp::transport_quic::native_link::{
         bind_server_endpoint, receive_on_endpoint,
@@ -805,7 +814,10 @@ fn spawn_quic_transfer_listener(
     let inbox_dir = config.storage.data_dir.join("inbox");
     let peer_label = identity.peer_id_hex();
     let (bind_tx, bind_rx) = mpsc::channel::<std::result::Result<SocketAddr, String>>();
-    let listening = transfer_stats.shutdown.reserve();
+    let listening = transfer_stats
+        .shutdown
+        .reserve()
+        .supervised(listener_events, "ATP QUIC transfer listener");
     let _quic_transfer_listener = runtime_handle.spawn(async move {
         let listener_registration = listening;
         let Some(cx) = asupersync::cx::Cx::current() else {
@@ -883,6 +895,7 @@ fn spawn_quic_transfer_listener(
     _config: &AtpdConfig,
     _identity: &DurablePeerIdentity,
     _transfer_stats: Arc<TransferStats>,
+    _listener_events: mpsc::Sender<DaemonSignal>,
 ) -> Result<SocketAddr> {
     Err(cli_error(
         "[ASUP-E702] ATP QUIC transfer listener requires the `tls` feature; refusing to \
@@ -895,6 +908,7 @@ enum DaemonSignal {
     Interrupt,
     Terminate,
     Reload,
+    ListenerExited(&'static str),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1378,8 +1392,9 @@ fn directory_stats(path: &Path) -> Result<DirectoryStats> {
 
 fn install_signal_listener(
     shutdown: Arc<ListenerShutdown>,
-) -> Result<mpsc::Receiver<DaemonSignal>> {
+) -> Result<(mpsc::Sender<DaemonSignal>, mpsc::Receiver<DaemonSignal>)> {
     let (sender, receiver) = mpsc::channel();
+    let listener_events = sender.clone();
 
     #[cfg(unix)]
     {
@@ -1444,7 +1459,7 @@ fn install_signal_listener(
         });
     }
 
-    Ok(receiver)
+    Ok((listener_events, receiver))
 }
 
 fn start_diagnostics_endpoint(
@@ -1505,14 +1520,24 @@ fn serve_diagnostics_connection(
     // Merge live transfer counters at request time so diagnostics report real
     // observed activity, not a stale config echo.
     let mut body_value = serde_json::to_value(&*snapshot)?;
+    let failed_listener = transfer_stats.shutdown.failed_listener();
     if let (serde_json::Value::Object(map), serde_json::Value::Object(stats)) =
         (&mut body_value, transfer_stats.as_json())
     {
         map.insert("transfers".to_string(), serde_json::Value::Object(stats));
+        if let Some(listener) = failed_listener {
+            map.insert("status".to_string(), serde_json::json!("failed"));
+            map.insert("failed_listener".to_string(), serde_json::json!(listener));
+        }
     }
     let body = serde_json::to_vec_pretty(&body_value)?;
+    let status = if failed_listener.is_some() {
+        "503 Service Unavailable"
+    } else {
+        "200 OK"
+    };
     let header = format!(
-        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(header.as_bytes())?;
@@ -1573,13 +1598,7 @@ fn start_daemon(cli: AtpdCli, args: StartArgs) -> Result<()> {
     info!("Starting ATP daemon...");
 
     // Load configuration
-    let mut config = load_daemon_config(&cli.config).unwrap_or_else(|_| {
-        warn!(
-            "Failed to load config from {}, using defaults",
-            cli.config.display()
-        );
-        AtpdConfig::default()
-    });
+    let mut config = load_daemon_config(&cli.config)?;
 
     apply_start_overrides(&mut config, args);
 
@@ -1710,7 +1729,8 @@ async fn run_daemon_service(
     // for the drain below instead of killing an in-flight receive by the
     // default action and leaving its staging behind (asupersync-fas2rq).
     let transfer_stats = Arc::new(TransferStats::default());
-    let signal_rx = install_signal_listener(Arc::clone(&transfer_stats.shutdown))?;
+    let (listener_events, signal_rx) =
+        install_signal_listener(Arc::clone(&transfer_stats.shutdown))?;
     // All later startup failures must retire accepted receives before the
     // runtime is dropped, including a failed QUIC or diagnostics bind.
     let mut listener_drain = ListenerDrain::new(
@@ -1728,7 +1748,10 @@ async fn run_daemon_service(
         let stats = Arc::clone(&transfer_stats);
         let (bind_tx, bind_rx) = mpsc::channel::<std::result::Result<SocketAddr, String>>();
         // Count the task before spawn so even an unpolled listener is drained.
-        let listening = stats.shutdown.reserve();
+        let listening = stats
+            .shutdown
+            .reserve()
+            .supervised(listener_events.clone(), "ATP TCP transfer listener");
         let _transfer_listener = runtime_handle.spawn(async move {
             let listener_registration = listening;
             let Some(cx) = asupersync::cx::Cx::current() else {
@@ -1804,10 +1827,12 @@ async fn run_daemon_service(
             &config,
             &identity,
             Arc::clone(&transfer_stats),
+            listener_events.clone(),
         )?)
     } else {
         None
     };
+    drop(listener_events);
 
     info!(
         peer_id = identity.peer_id_hex(),
@@ -1930,6 +1955,13 @@ async fn run_daemon_service(
             Ok(DaemonSignal::Interrupt | DaemonSignal::Terminate) => {
                 break;
             }
+            Ok(DaemonSignal::ListenerExited(listener)) => {
+                warn!(
+                    listener,
+                    "ATP daemon listener stopped unexpectedly; draining remaining listeners"
+                );
+                break;
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if daemon_state.config.service.health_check.enable {
                     info!(
@@ -1951,7 +1983,7 @@ async fn run_daemon_service(
     if let Some(error) = &reload_failure {
         warn!(%error, "ATP daemon configuration reload failed; draining listeners and stopping");
     } else {
-        info!("Received shutdown signal, stopping daemon...");
+        info!("Stopping ATP daemon...");
     }
     let drained = listener_drain.finish();
     for event in compiled_app.shutdown_events() {
@@ -1967,7 +1999,13 @@ async fn run_daemon_service(
     if let Some(endpoint) = diagnostics_endpoint {
         endpoint.stop();
     }
-    reload_failure.map_or(drained, Err)
+    match (reload_failure, drained) {
+        (Some(reload_error), Err(drain_error)) => Err(cli_error(format!(
+            "ATP daemon reload failed: {reload_error}; listener shutdown failed: {drain_error}"
+        ))),
+        (Some(error), Ok(())) => Err(error),
+        (None, result) => result,
+    }
 }
 
 fn stop_daemon(cli: AtpdCli) -> Result<()> {
@@ -2600,6 +2638,9 @@ struct ListenerShutdownState {
     contexts: Vec<asupersync::cx::Cx>,
     live: usize,
     requested: bool,
+    /// The first supervised listener to return before shutdown was requested.
+    /// This survives a concurrent signal or reload failure until the drain ends.
+    failed_listener: Option<&'static str>,
     /// Receives that the stop aborted.
     ///
     /// They are the receives reported as failed after the stop request.
@@ -2629,11 +2670,18 @@ impl ListenerShutdown {
     #[must_use = "the listener counts as running only while the guard lives"]
     fn reserve(self: &Arc<Self>) -> ListenerAttached {
         self.lock().live += 1;
-        ListenerAttached(Arc::clone(self))
+        ListenerAttached {
+            shutdown: Arc::clone(self),
+            exit_notification: None,
+        }
     }
 
     fn requested(&self) -> bool {
         self.lock().requested
+    }
+
+    fn failed_listener(&self) -> Option<&'static str> {
+        self.lock().failed_listener
     }
 
     /// Cancels every attached listener context.
@@ -2678,13 +2726,27 @@ impl ListenerShutdown {
 }
 
 /// Counts a listener task as running until it returns.
-struct ListenerAttached(Arc<ListenerShutdown>);
+struct ListenerAttached {
+    shutdown: Arc<ListenerShutdown>,
+    exit_notification: Option<(mpsc::Sender<DaemonSignal>, &'static str)>,
+}
 
 impl ListenerAttached {
+    /// Wake the service loop if this listener returns or unwinds unexpectedly.
+    /// Per-transfer errors do not retire this guard, so they remain recoverable.
+    fn supervised(
+        mut self,
+        sender: mpsc::Sender<DaemonSignal>,
+        listener: &'static str,
+    ) -> Self {
+        self.exit_notification = Some((sender, listener));
+        self
+    }
+
     /// Registers the running task's context without admitting another slot.
     fn attach(&self, cx: &asupersync::cx::Cx) {
         let requested = {
-            let mut state = self.0.lock();
+            let mut state = self.shutdown.lock();
             state.contexts.push(cx.clone());
             state.requested
         };
@@ -2696,11 +2758,26 @@ impl ListenerAttached {
 
 impl Drop for ListenerAttached {
     fn drop(&mut self) {
-        {
-            let mut state = self.0.lock();
+        let failed = {
+            let mut state = self.shutdown.lock();
             state.live = state.live.saturating_sub(1);
+            if !state.requested {
+                if let Some((_, listener)) = &self.exit_notification {
+                    state.failed_listener.get_or_insert(*listener);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        self.shutdown.returned.notify_all();
+        if failed
+            && let Some((sender, listener)) = &self.exit_notification
+        {
+            let _ = sender.send(DaemonSignal::ListenerExited(*listener));
         }
-        self.0.returned.notify_all();
     }
 }
 
@@ -2821,6 +2898,11 @@ impl TransferStats {
             aborted_receives = aborted,
             "ATP transfer listeners drained"
         );
+        if let Some(listener) = self.shutdown.failed_listener() {
+            return Err(cli_error(format!(
+                "{listener} stopped without a shutdown request; ATP daemon cannot continue serving"
+            )));
+        }
         Ok(())
     }
 }
@@ -3146,6 +3228,44 @@ mod tests {
         assert_eq!(load_daemon_config(&toml_path).unwrap(), config);
     }
 
+    #[test]
+    fn start_rejects_invalid_or_missing_custom_config_before_creating_state() {
+        let directory = tempfile::tempdir().expect("startup config directory");
+        for (name, contents) in [
+            ("broken.toml", Some("service = [not toml")),
+            ("broken.json", Some("{not json")),
+            ("absent.toml", None),
+        ] {
+            let config_path = directory.path().join(name);
+            if let Some(contents) = contents {
+                std::fs::write(&config_path, contents).expect("write invalid config");
+            }
+            let data_dir = directory.path().join(format!("{name}-data"));
+            let pid_file = directory.path().join(format!("{name}.pid"));
+            let cli = AtpdCli::try_parse_from([
+                std::ffi::OsString::from("atpd"),
+                std::ffi::OsString::from("--config"),
+                config_path.into_os_string(),
+                std::ffi::OsString::from("--pid-file"),
+                pid_file.as_os_str().to_owned(),
+                std::ffi::OsString::from("start"),
+                std::ffi::OsString::from("--data-dir"),
+                data_dir.as_os_str().to_owned(),
+            ])
+            .expect("parse daemon start command");
+            let AtpdCommand::Start(args) = cli.command.clone() else {
+                panic!("expected a start command");
+            };
+
+            let error = start_daemon(cli, args).expect_err("bad config must fail closed");
+            assert!(
+                !data_dir.exists(),
+                "{name} must fail before preparing storage, got {error}"
+            );
+            assert!(!pid_file.exists(), "{name} must not claim a daemon PID");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn atpd_canonical_paths_require_utf8_without_normalizing() {
@@ -3266,9 +3386,8 @@ mod tests {
         assert_eq!(config.diagnostics.metrics_bind, Some(loopback(0)));
     }
 
-    #[test]
-    fn diagnostics_snapshot_reports_tcp_and_quic_bound_addrs() {
-        let snapshot = DaemonHealthSnapshot {
+    fn test_health_snapshot() -> DaemonHealthSnapshot {
+        DaemonHealthSnapshot {
             status: "running",
             peer_id: "peer-test".to_string(),
             bind_addr: loopback(8472),
@@ -3283,9 +3402,12 @@ mod tests {
             service_order: vec!["transfer"],
             started_at_micros: 42,
             reload_count: 1,
-        };
+        }
+    }
 
-        let body = serde_json::to_value(snapshot).expect("snapshot serializes");
+    #[test]
+    fn diagnostics_snapshot_reports_tcp_and_quic_bound_addrs() {
+        let body = serde_json::to_value(test_health_snapshot()).expect("snapshot serializes");
         assert_eq!(
             body["transfer_listener_addr"],
             serde_json::Value::String("127.0.0.1:8472".to_string())
@@ -3295,6 +3417,48 @@ mod tests {
             serde_json::Value::String("127.0.0.1:8472".to_string())
         );
         assert_eq!(body["quic_enabled"], serde_json::Value::Bool(true));
+    }
+
+    #[test]
+    fn diagnostics_refuses_healthy_status_after_listener_exit_before_event_is_handled() {
+        let stats = Arc::new(TransferStats::default());
+        let (event_tx, event_rx) = mpsc::channel();
+        drop(
+            stats
+                .shutdown
+                .reserve()
+                .supervised(event_tx, "failed QUIC listener"),
+        );
+        let snapshot = Arc::new(Mutex::new(test_health_snapshot()));
+        let listener = TcpListener::bind(loopback(0)).expect("bind diagnostics test listener");
+        let address = listener.local_addr().expect("diagnostics test address");
+        let server_stats = Arc::clone(&stats);
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept diagnostics request");
+            serve_diagnostics_connection(stream, &snapshot, &server_stats)
+                .expect("serve diagnostics request");
+        });
+        let mut client = TcpStream::connect(address).expect("connect diagnostics client");
+        client
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .expect("bound diagnostics test read");
+        client
+            .write_all(b"GET /health HTTP/1.1\r\nhost: localhost\r\n\r\n")
+            .expect("request daemon health");
+        let mut response = String::new();
+        client.read_to_string(&mut response).expect("read daemon health");
+        server.join().expect("diagnostics server thread");
+        let (header, body) = response.split_once("\r\n\r\n").expect("HTTP response");
+        assert!(header.starts_with("HTTP/1.1 503 Service Unavailable"));
+        let body: serde_json::Value = serde_json::from_str(body).expect("health JSON");
+        assert_eq!(body["status"], "failed");
+        assert_eq!(body["failed_listener"], "failed QUIC listener");
+        assert_eq!(body["transfers"]["transfers_failed"], 0);
+        assert_eq!(
+            event_rx.try_recv(),
+            Ok(DaemonSignal::ListenerExited("failed QUIC listener")),
+            "failure must be visible before the service loop consumes its event"
+        );
     }
 
     #[test]
@@ -3436,6 +3600,134 @@ mod tests {
         drop(queued);
         assert_eq!(shutdown.lock().live, 0);
         assert!(shutdown.wait_until_returned(Duration::ZERO));
+    }
+
+    #[test]
+    fn supervised_listener_return_or_unwind_wakes_service_and_stays_failed() {
+        for unwind in [false, true] {
+            let stats = TransferStats::default();
+            let (event_tx, event_rx) = mpsc::channel();
+            let registration = stats
+                .shutdown
+                .reserve()
+                .supervised(event_tx, "test transfer listener");
+            let listener = thread::spawn(move || {
+                let _listening = registration;
+                assert!(!unwind, "listener failure witness");
+            });
+            assert_eq!(
+                event_rx
+                    .recv_timeout(Duration::from_secs(20))
+                    .expect("listener exit must wake the blocked service loop"),
+                DaemonSignal::ListenerExited("test transfer listener")
+            );
+            assert_eq!(listener.join().is_err(), unwind);
+
+            // A simultaneous stop request cannot turn an earlier fatal exit
+            // into a successful daemon shutdown.
+            stats.shutdown.request();
+            let error = stats.stop_and_drain(1).expect_err("listener death is fatal");
+            assert!(error.to_string().contains("test transfer listener"));
+            assert_eq!(
+                stats.shutdown.failed_listener(),
+                Some("test transfer listener")
+            );
+        }
+    }
+
+    #[test]
+    fn supervised_listener_allows_transfer_failure_and_intentional_stop() {
+        let stats = TransferStats::default();
+        let (event_tx, event_rx) = mpsc::channel();
+        let registration = stats
+            .shutdown
+            .reserve()
+            .supervised(event_tx.clone(), "test transfer listener");
+        stats.record_failed_receive("ATP transfer failed", &"sender disconnected");
+        assert_eq!(stats.failed.load(Ordering::Relaxed), 1);
+        assert_eq!(event_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+        assert_eq!(stats.shutdown.failed_listener(), None);
+
+        stats.shutdown.request();
+        drop(registration);
+        stats.stop_and_drain(1).expect("intentional stop succeeds");
+        assert_eq!(event_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+        assert_eq!(stats.shutdown.failed_listener(), None);
+    }
+
+    #[test]
+    fn fatal_listener_exit_drains_native_peer_before_pid_release() {
+        let runtime = RuntimeBuilder::new()
+            .worker_threads(1)
+            .build()
+            .expect("supervised listener runtime");
+        let stats = Arc::new(TransferStats::default());
+        let directory = tempfile::tempdir().expect("supervised listener PID directory");
+        let pid_path = directory.path().join("atpd.pid");
+        let (event_tx, event_rx) = mpsc::channel();
+        let (parked_tx, parked_rx) = mpsc::channel();
+        let cleaned = Arc::new(AtomicBool::new(false));
+        let task_cleaned = Arc::clone(&cleaned);
+        let registration = stats
+            .shutdown
+            .reserve()
+            .supervised(event_tx.clone(), "surviving TCP listener");
+        let listener = runtime.handle().spawn(async move {
+            let listening = registration;
+            let cx = asupersync::cx::Cx::current().expect("listener context");
+            listening.attach(&cx);
+            let socket = asupersync::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind surviving listener");
+            let address = socket.local_addr().expect("surviving listener address");
+            let mut parked_tx = Some(parked_tx);
+            let accepted = std::future::poll_fn(|task| {
+                let result = socket.poll_accept(task);
+                if result.is_pending()
+                    && let Some(parked_tx) = parked_tx.take()
+                {
+                    parked_tx.send(address).expect("publish parked peer accept");
+                }
+                result
+            })
+            .await;
+            let error = accepted.expect_err("fatal peer exit cancels native accept");
+            assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+            assert!(cx.is_cancel_requested());
+            drop(socket);
+            task_cleaned.store(true, Ordering::Release);
+            drop(listening);
+        });
+        let address = parked_rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("native accept is parked before its peer dies");
+        let error = {
+            let _pid = PidFileClaim::acquire(&pid_path)
+                .expect("claim test daemon PID")
+                .expect("PID path is writable");
+            let mut drain = ListenerDrain::new(Arc::clone(&stats), 20);
+            let failed = stats
+                .shutdown
+                .reserve()
+                .supervised(event_tx, "failed QUIC listener");
+            drop(failed);
+            assert_eq!(
+                event_rx
+                    .recv_timeout(Duration::from_secs(20))
+                    .expect("fatal listener exit wakes service"),
+                DaemonSignal::ListenerExited("failed QUIC listener")
+            );
+            let error = drain.finish().expect_err("daemon exits with listener failure");
+            assert!(cleaned.load(Ordering::Acquire));
+            assert!(pid_path.exists(), "PID remains claimed throughout the drain");
+            error
+        };
+        assert!(error.to_string().contains("failed QUIC listener"));
+        assert!(!pid_path.exists(), "daemon exit releases its PID after draining");
+        assert_eq!(stats.shutdown.lock().live, 0);
+        let rebound = TcpListener::bind(address).expect("drain released surviving listener port");
+        drop(rebound);
+        runtime.block_on(listener);
     }
 
     #[test]
