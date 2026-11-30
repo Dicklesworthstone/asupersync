@@ -430,15 +430,48 @@ impl std::task::Wake for BudgetDeadlineWake {
             let reason =
                 CancelReason::with_origin(CancelKind::Deadline, guard.region, self.deadline)
                     .with_task(guard.task);
+            // A worker's primary-context marker authorizes this timer's
+            // first request. Horizon rearming, stale deadlines and requests
+            // before that marker remain outside the captured publication.
+            // Both observer locks are try-locks: tracing cannot add a wait
+            // while this callback owns the context lock.
+            #[cfg(feature = "full-runtime")]
+            let capture = guard.native_cancel_capture.clone().and_then(|trace| {
+                trace
+                    .try_begin_cancellation_publication(guard.task)
+                    .map(|start| (trace, start))
+            });
+            #[cfg(feature = "full-runtime")]
+            let first_request = capture.is_some() && guard.cancel_reason.is_none();
             guard.set_cancel_requested(true);
             if let Some(existing) = guard.cancel_reason.as_mut() {
                 existing.strengthen(&reason);
             } else {
                 guard.cancel_reason = Some(reason);
             }
+            #[cfg(feature = "full-runtime")]
+            let request = first_request.then(|| {
+                guard
+                    .cancel_reason
+                    .as_ref()
+                    .expect("deadline cancellation published its reason")
+                    .clone()
+            });
+            #[cfg(feature = "full-runtime")]
+            let target = (guard.task, guard.region);
             let wakers = guard.cancel_waker_snapshot();
             guard.cancel_wakers_pending = false;
             drop(guard);
+            #[cfg(feature = "full-runtime")]
+            if let Some((trace, start)) = capture {
+                trace.try_finish_handle_cancellation_publication(
+                    start,
+                    target.0,
+                    target.1,
+                    request,
+                    !first_request,
+                );
+            }
             crate::types::task_context::CancelWakeEffects::new(wakers).dispatch();
             return;
         }

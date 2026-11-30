@@ -11,13 +11,14 @@ use asupersync::lab::runtime::production_strict::{
 };
 use asupersync::lab::{LabConfig, LabRuntime};
 use asupersync::runtime::{JoinError, RootDrainOutcome, Runtime, RuntimeBuilder, TaskHandle};
+use asupersync::time::{TimerDriverHandle, VirtualClock};
 use asupersync::trace::capture::ScheduleCaptureArchiveLimits;
 use asupersync::trace::replay::ProductionCancellationPhase;
 use asupersync::trace::{
     CompactTaskId, ProductionSchedule, ProjectionError, ProjectionOptions, ScheduleCaptureError,
     ScheduleCaptureSnapshot, TraceData, TraceEvent, TraceEventKind,
 };
-use asupersync::types::{Budget, CancelKind, CancelReason, Severity, TaskId};
+use asupersync::types::{Budget, CancelKind, CancelReason, Severity, TaskId, Time};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::{Future, poll_fn};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1361,6 +1362,272 @@ fn native_handle_cancellation_without_checkpoint_replays_the_terminal_request() 
                 "replay": format!("{report:?}"),
             })
         );
+        assert!(runtime.shutdown_timeout(WATCHDOG));
+    }
+}
+
+/// The deadline timer, rather than a checkpoint or an explicit cancel call,
+/// publishes the first request while the native task is genuinely parked.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn native_budget_deadline_replays_request_and_cleanup_acknowledgements() {
+    for (workers, sharded) in [(1, false), (1, true), (2, false), (2, true)] {
+        let initial_time = Time::from_millis(5_000);
+        let deadline = Time::from_millis(5_050);
+        let clock = Arc::new(VirtualClock::starting_at(initial_time));
+        let timer = TimerDriverHandle::with_virtual_clock(Arc::clone(&clock));
+        let runtime = RuntimeBuilder::new()
+            .worker_threads(workers)
+            .with_sharded_state(sharded)
+            .with_timer_driver(timer.clone())
+            .capture_schedules(true)
+            .build()
+            .unwrap();
+        let budget = Budget::INFINITE.with_deadline(deadline);
+        let controller = runtime.request_cx_with_budget(budget);
+        assert_eq!(timer.pending_count(), 0, "request construction stays lazy");
+        let (sender, receiver) = oneshot::channel::<()>();
+        let (parked_tx, parked_rx) = mpsc::channel();
+        let cleanup = Arc::new(CancellationCleanupGate::default());
+        let native_observed = Arc::new(Mutex::new(Vec::new()));
+        let task_cleanup = Arc::clone(&cleanup);
+        let task_observed = Arc::clone(&native_observed);
+        let mut handle = controller
+            .spawn(move |_| {
+                cancellation_receiver(receiver, Some(parked_tx), task_observed, task_cleanup, None)
+            })
+            .unwrap();
+        let owner = parked_rx
+            .recv_timeout(WATCHDOG)
+            .expect("native deadline task registered its oneshot receive");
+        let task = owner.task_id();
+        let yield_sequence = wait_native_task_event(&runtime, task, TraceEventKind::Yield);
+        assert_eq!(owner.budget().deadline, Some(deadline));
+        assert_eq!(owner.now(), initial_time);
+        assert!(!owner.is_cancel_requested());
+        assert_eq!(
+            timer.pending_count(),
+            1,
+            "admission armed one task deadline"
+        );
+
+        // Only advance the clock. The real native worker must process its
+        // timer wheel, publish the first Deadline, and wake the parked receive.
+        // The test does not call process_timers or any cancellation API.
+        clock.advance_to(deadline);
+        // Do not take capture snapshots while the timer's nonblocking witness
+        // is being recorded. Its publication finishes before waking the task,
+        // so this application observation proves that window has ended without
+        // contending for either trace lock.
+        let observation_deadline = Instant::now() + WATCHDOG;
+        while native_observed.lock().unwrap().is_empty() {
+            assert!(
+                Instant::now() < observation_deadline,
+                "native deadline did not wake the parked application"
+            );
+            std::thread::yield_now();
+        }
+        wait_native_task_event(&runtime, task, TraceEventKind::CancelAck);
+        assert!(
+            !handle.is_finished(),
+            "deadline cleanup still owns its work"
+        );
+        assert_eq!(timer.pending_count(), 0, "the deadline actually fired");
+        let reason = CancelReason::with_origin(CancelKind::Deadline, owner.region_id(), deadline)
+            .with_task(task);
+        assert_eq!(owner.cancel_reason(), Some(reason.clone()));
+        assert!(
+            !controller.is_cancel_requested(),
+            "deadline remains task scoped"
+        );
+        cleanup.release();
+        assert_eq!(wait_native_task_result(&mut handle), Ok(reason.clone()));
+        assert_eq!(
+            *native_observed.lock().unwrap(),
+            vec![reason.clone(), reason.clone()]
+        );
+
+        let snapshot = completed_capture(&runtime);
+        assert_eq!(snapshot.dropped_events(), 0);
+        assert!(snapshot.caller_tasks().is_empty());
+        assert_eq!(snapshot.terminal_outcomes(), &[(task, Severity::Cancelled)]);
+        let snapshot = archive_roundtrip(&snapshot);
+        let schedule = snapshot.production_schedule_with_cancellation().unwrap();
+        assert_eq!(schedule.summary().spawned, 1);
+        let dispatches = schedule.summary().steps;
+        assert!((3..=128).contains(&dispatches), "{schedule:?}");
+        let events = schedule.cancellation_events().unwrap();
+        assert_eq!(
+            events.len(),
+            3,
+            "one timer request and two cleanup acknowledgements"
+        );
+        assert_eq!(events[0].phase(), ProductionCancellationPhase::Request);
+        assert_eq!(events[0].after_dispatches(), 1);
+        assert_eq!(events[0].task_poll_ordinal(), 1);
+        assert_eq!(
+            events[1].phase(),
+            ProductionCancellationPhase::Acknowledgement
+        );
+        assert_eq!(events[1].task_poll_ordinal(), 2);
+        assert_eq!(
+            events[2].phase(),
+            ProductionCancellationPhase::Acknowledgement
+        );
+        assert_eq!(events[2].task_poll_ordinal(), dispatches);
+        for event in events {
+            assert_eq!(event.task(), CompactTaskId::from(task));
+            assert_eq!(event.reason(), &reason);
+            assert_eq!(event.cleanup_budget(), reason.cleanup_budget());
+            assert!(event.source_sequence() > yield_sequence);
+        }
+        assert_eq!(events[0].cleanup_budget().poll_quota, 500);
+        assert_eq!(events[0].cleanup_budget().priority, 210);
+        assert_eq!(events[0].cleanup_budget().deadline, None);
+
+        let mut lab = LabRuntime::new(LabConfig::new(112).max_steps(128));
+        lab.advance_time_to(initial_time);
+        let region = lab.state.create_root_region(Budget::INFINITE);
+        let (lab_sender, receiver) = oneshot::channel::<()>();
+        let lab_observed = Arc::new(Mutex::new(Vec::new()));
+        let (lab_task, mut lab_join) = lab
+            .state
+            .create_task(
+                region,
+                budget,
+                cancellation_receiver(
+                    receiver,
+                    None,
+                    Arc::clone(&lab_observed),
+                    Arc::new(CancellationCleanupGate::default()),
+                    Some(events[2].task_poll_ordinal() - 1),
+                ),
+            )
+            .unwrap();
+        lab.scheduler.lock().schedule(lab_task, 0);
+        assert_eq!(lab.pending_timer_count(), 1);
+        // Strict replay injects the captured cancellation boundary, not elapsed
+        // time. Keep the Lab clock before the deadline so its own timer cannot
+        // manufacture the request. Native deadline provenance stays exact in
+        // the injected reason, while the original budget and task body match.
+        let report = lab
+            .run_production_schedule_strict(
+                &schedule,
+                StrictProductionReplayLimits::new(512, 8, 128, 256, 0),
+            )
+            .unwrap();
+        assert_eq!(
+            report.termination,
+            StrictProductionReplayTermination::Matched,
+            "{report:?}"
+        );
+        assert_eq!(report.replay.steps_total, dispatches);
+        assert_eq!(report.replay.steps_matched, dispatches);
+        assert_eq!(report.observed_spawns, 1);
+        assert!(report.passed(), "{report:?}");
+        assert_eq!(
+            *lab_observed.lock().unwrap(),
+            *native_observed.lock().unwrap()
+        );
+        assert_eq!(
+            lab_join.try_join(),
+            Err(JoinError::Cancelled(reason.clone()))
+        );
+        assert_eq!(
+            lab.now(),
+            initial_time,
+            "this projection does not replay clock advances"
+        );
+        assert_eq!(
+            lab.pending_timer_count(),
+            0,
+            "retirement removes the unfired Lab timer"
+        );
+        assert!(lab.is_quiescent());
+        assert!(lab.scheduler.lock().is_empty());
+        assert_native_root_drained(&runtime);
+        assert_eq!(timer.pending_count(), 0);
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "bead": "asupersync-bi2462.8",
+                "case": "native_budget_deadline_replay",
+                "workers": workers,
+                "sharded": sharded,
+                "native_deadline_ns": deadline.as_nanos(),
+                "lab_time_ns": lab.now().as_nanos(),
+                "reason": format!("{reason:?}"),
+                "cleanup_budget": format!("{:?}", reason.cleanup_budget()),
+                "replay": format!("{report:?}"),
+            })
+        );
+        drop(sender);
+        drop(lab_sender);
+        assert!(runtime.shutdown_timeout(WATCHDOG));
+    }
+}
+
+#[test]
+fn native_checkpoint_discovered_deadline_still_refuses_cancellation_replay() {
+    for sharded in [false, true] {
+        let initial_time = Time::from_millis(7_000);
+        let deadline = Time::from_millis(7_050);
+        let clock = Arc::new(VirtualClock::starting_at(initial_time));
+        let timer = TimerDriverHandle::with_virtual_clock(Arc::clone(&clock));
+        // The only worker cannot process a newly due timer while it is still
+        // executing this task's first poll. That makes checkpoint publication
+        // inside the poll the actual first cause, without racing a second worker.
+        let runtime = RuntimeBuilder::new()
+            .worker_threads(1)
+            .with_sharded_state(sharded)
+            .with_timer_driver(timer.clone())
+            .capture_schedules(true)
+            .build()
+            .unwrap();
+        let controller = runtime.request_cx_with_budget(Budget::INFINITE.with_deadline(deadline));
+        let task_timer = timer.clone();
+        let mut handle = controller
+            .spawn(move |cx| async move {
+                assert_eq!(task_timer.pending_count(), 1);
+                assert!(!cx.is_cancel_requested());
+                clock.advance_to(deadline);
+                assert!(
+                    !cx.is_cancel_requested(),
+                    "the single worker has not returned to its timer driver"
+                );
+                assert!(cx.checkpoint().is_err());
+                let reason = cx.cancel_reason().expect("checkpoint discovered deadline");
+                assert_eq!(reason.kind, CancelKind::Deadline);
+                assert_eq!(reason.timestamp, deadline);
+                reason
+            })
+            .unwrap();
+        let reason = wait_native_task_result(&mut handle).expect("acknowledged deadline result");
+        let snapshot = completed_capture(&runtime);
+        let task = handle.task_id();
+        assert_eq!(snapshot.terminal_outcomes(), &[(task, Severity::Cancelled)]);
+        assert!(snapshot.events().iter().any(|event| {
+            event.kind == TraceEventKind::CancelAck
+                && matches!(&event.data, TraceData::Cancel { task: observed, reason: actual, .. }
+                    if *observed == task && actual == &reason)
+        }));
+        assert!(matches!(
+            snapshot.production_schedule_with_cancellation(),
+            Err(ScheduleCaptureError::MissingCancellationRequest { task: observed, .. })
+                if observed == task
+        ));
+        let restored = archive_roundtrip(&snapshot);
+        assert_eq!(
+            restored
+                .production_schedule_with_cancellation()
+                .unwrap_err(),
+            snapshot
+                .production_schedule_with_cancellation()
+                .unwrap_err(),
+            "archiving cannot certify an in-poll deadline publication"
+        );
+        assert_native_root_drained(&runtime);
+        assert_eq!(timer.pending_count(), 0);
         assert!(runtime.shutdown_timeout(WATCHDOG));
     }
 }

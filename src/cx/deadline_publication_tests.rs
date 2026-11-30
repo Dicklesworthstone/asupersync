@@ -285,3 +285,201 @@ fn registry_closure_during_horizon_replacement_removes_that_registration() {
     assert_eq!(timer.pending_count(), 0);
     assert!(!cx.is_cancel_requested());
 }
+
+#[cfg(feature = "full-runtime")]
+mod capture_tests {
+    use super::super::BudgetDeadlineWake;
+    use super::*;
+    use crate::trace::{TraceBufferHandle, TraceData, TraceEvent, TraceEventKind};
+    use crate::types::CancelReason;
+
+    fn captured_context(timer: &TimerDriverHandle, deadline: Time) -> (Cx, TraceBufferHandle) {
+        let cx = context(timer, deadline);
+        let trace = TraceBufferHandle::new(16);
+        trace.enable_cancellation_publications();
+        // Unit-test the real timer callback with the private marker installed.
+        // The native schedule journey covers actual worker authority/replay.
+        cx.inner.write().native_cancel_capture = Some(trace.clone());
+        (cx, trace)
+    }
+
+    fn with_deadlock_watchdog(test: impl FnOnce() + Send + 'static) {
+        let (sent, received) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(test));
+            let _ = sent.send(result);
+        });
+        let result = received
+            .recv_timeout(Duration::from_secs(5))
+            .expect("deadline capture must release its locks before waking user code");
+        worker.join().unwrap();
+        if let Err(payload) = result {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    struct InspectWake(Box<dyn Fn() + Send + Sync>);
+
+    impl Wake for InspectWake {
+        fn wake(self: Arc<Self>) {
+            (self.0)();
+        }
+    }
+
+    #[test]
+    fn deadline_request_is_complete_before_wake_and_keeps_its_original_timestamp() {
+        with_deadlock_watchdog(|| {
+            let clock = Arc::new(VirtualClock::new());
+            let timer = TimerDriverHandle::with_virtual_clock(Arc::clone(&clock));
+            let deadline = Time::from_millis(50);
+            let (cx, trace) = captured_context(&timer, deadline);
+            let reason = CancelReason::with_origin(CancelKind::Deadline, cx.region_id(), deadline)
+                .with_task(cx.task_id());
+            let observed = Arc::new(AtomicUsize::new(0));
+            let wake = Waker::from(Arc::new(InspectWake(Box::new({
+                let inner = Arc::downgrade(&cx.inner);
+                let trace = trace.clone();
+                let reason = reason.clone();
+                let observed = Arc::clone(&observed);
+                move || {
+                    let inner = inner.upgrade().unwrap();
+                    assert_eq!(inner.read().cancel_reason.as_ref(), Some(&reason));
+                    let (events, total, _, publications) =
+                        trace.snapshot_with_cancellation_publications();
+                    assert_eq!(total, 1);
+                    assert_eq!(events.len(), 1);
+                    assert_eq!(publications.spans.len(), 1);
+                    assert_eq!(publications.dropped_spans, 0);
+                    let span = &publications.spans[0];
+                    assert_eq!(span.request_sequence, Some(events[0].seq));
+                    assert_eq!(span.cleanup_budget, Some(reason.cleanup_budget()));
+                    assert!(span.start_sequence < events[0].seq);
+                    assert!(span.end_sequence.is_some_and(|end| events[0].seq < end));
+                    assert!(!span.unsupported_mutation);
+                    assert!(matches!(
+                        &events[0].data,
+                        TraceData::Cancel { reason: actual, .. } if actual == &reason
+                    ));
+                    observed.fetch_add(1, Ordering::SeqCst);
+                }
+            }))));
+            let token = cx.refresh_cancel_waker(None, &wake);
+            cx.arm_budget_deadline();
+            // Delivery may lag the timer; attribution must retain the exact
+            // expired deadline rather than sampling the delivery time.
+            clock.advance_to(Time::from_millis(57));
+            assert_eq!(timer.process_timers(), 1);
+            assert_eq!(observed.load(Ordering::SeqCst), 1);
+            assert_eq!(cx.cancel_reason(), Some(reason));
+            assert_eq!(timer.process_timers(), 0);
+            assert_eq!(trace.total_pushed(), 1);
+            cx.clear_cancel_waker(token);
+        });
+    }
+
+    #[test]
+    fn horizon_rearming_has_no_capture_until_the_actual_deadline() {
+        let clock = Arc::new(VirtualClock::new());
+        let timer = short_horizon_timer(&clock);
+        let (cx, trace) = captured_context(&timer, Time::from_millis(25));
+        cx.arm_budget_deadline();
+        clock.advance_to(Time::from_millis(10));
+        assert_eq!(timer.process_timers(), 1);
+        let (events, _, _, publications) = trace.snapshot_with_cancellation_publications();
+        assert!(!cx.is_cancel_requested());
+        assert!(events.is_empty());
+        assert!(publications.spans.is_empty());
+        assert_eq!(publications.dropped_spans, 0);
+        assert_eq!(timer.pending_count(), 1);
+
+        clock.advance_to(Time::from_millis(25));
+        assert_eq!(timer.process_timers(), 1);
+        let (events, _, _, publications) = trace.snapshot_with_cancellation_publications();
+        assert!(cx.is_cancel_requested());
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, TraceEventKind::CancelRequest);
+        assert_eq!(publications.spans.len(), 1);
+        assert_eq!(publications.dropped_spans, 0);
+        assert_eq!(timer.pending_count(), 0);
+    }
+
+    #[test]
+    fn stale_removed_closed_and_already_cancelled_callbacks_add_no_capture() {
+        with_deadlock_watchdog(|| {
+            for ignored in 0..4 {
+                let clock = Arc::new(VirtualClock::new());
+                let timer = TimerDriverHandle::with_virtual_clock(Arc::clone(&clock));
+                let deadline = Time::from_millis(50);
+                let (cx, trace) = captured_context(&timer, deadline);
+                cx.arm_budget_deadline();
+                // Exercise a delayed callback after its context changes,
+                // including delivery after the wheel removed its timer.
+                let delayed = Arc::new(BudgetDeadlineWake {
+                    inner: Arc::downgrade(&cx.inner),
+                    deadline,
+                    publication: std::sync::atomic::AtomicU8::new(BudgetDeadlineWake::PUBLISHED),
+                });
+                match ignored {
+                    0 => cx.inner.write().budget.deadline = Some(Time::from_millis(100)),
+                    1 => {
+                        let retired = cx.inner.write().budget_deadline_timer.take();
+                        drop(retired);
+                    }
+                    2 => {
+                        let retired = cx.inner.write().take_cancel_wakers();
+                        drop(retired);
+                    }
+                    _ => cx.cancel_with_reason(CancelReason::user("earlier request")),
+                }
+                let before = trace.snapshot_with_cancellation_publications();
+                clock.advance_to(deadline);
+                trace.record_event(|seq| {
+                    // An ignored callback must not even poison the capture
+                    // when its trace lock is unavailable.
+                    delayed.wake_by_ref();
+                    TraceEvent::user_trace(seq, deadline, "ignored deadline callback")
+                });
+                let (events, _, _, publications) = trace.snapshot_with_cancellation_publications();
+                assert_eq!(events.len(), before.0.len() + 1);
+                assert_eq!(publications.spans.len(), before.3.spans.len());
+                assert_eq!(publications.dropped_spans, 0);
+                if ignored == 3 {
+                    assert_eq!(
+                        cx.cancel_reason(),
+                        Some(CancelReason::user("earlier request"))
+                    );
+                } else {
+                    assert!(!cx.is_cancel_requested());
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn contended_deadline_capture_keeps_cancellation_and_marks_lost_evidence() {
+        with_deadlock_watchdog(|| {
+            let clock = Arc::new(VirtualClock::new());
+            let timer = TimerDriverHandle::with_virtual_clock(Arc::clone(&clock));
+            let deadline = Time::from_millis(50);
+            let (cx, trace) = captured_context(&timer, deadline);
+            // This ordinary user wake does not reenter trace recording. A
+            // captured scheduler wake has its own trace-lock requirements.
+            let wakes = Arc::new(WakeCount(AtomicUsize::new(0)));
+            let token = cx.refresh_cancel_waker(None, &Waker::from(Arc::clone(&wakes)));
+            cx.arm_budget_deadline();
+            clock.advance_to(deadline);
+            trace.record_event(|seq| {
+                assert_eq!(timer.process_timers(), 1);
+                TraceEvent::user_trace(seq, deadline, "contended deadline capture")
+            });
+            assert!(cx.is_cancel_requested());
+            assert_eq!(cx.cancel_reason().unwrap().kind, CancelKind::Deadline);
+            assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+            let (events, _, _, publications) = trace.snapshot_with_cancellation_publications();
+            assert_eq!(events.len(), 1);
+            assert!(publications.spans.is_empty());
+            assert_eq!(publications.dropped_spans, 1);
+            cx.clear_cancel_waker(token);
+        });
+    }
+}

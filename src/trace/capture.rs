@@ -244,7 +244,9 @@ impl ScheduleCaptureSnapshot {
     /// The native runtime witnesses region and sibling cancellation publication,
     /// plus the first direct [`crate::Cx::cancel_with`],
     /// [`crate::Cx::cancel_with_reason`], or [`crate::runtime::TaskHandle::abort`]
-    /// request on a worker-polled task's primary context. Explicit
+    /// request on a worker-polled task's primary context. The first budget
+    /// deadline cancellation published by that context's native timer is also
+    /// witnessed. Explicit
     /// [`crate::runtime::TaskHandle::abort_with_reason`] and cancellation from
     /// dropping an unfinished join future use the same witnessed handle
     /// boundary. A request is admitted only when its entire publication span
@@ -255,13 +257,18 @@ impl ScheduleCaptureSnapshot {
     ///
     /// This captures task cancellation, with its full reason and effective
     /// cleanup budget. The harness still reconstructs region lifecycle effects,
-    /// external inputs, and user effects. Derived-context cancellation,
-    /// handle cancellation without a worker-installed primary-context witness,
-    /// deadline publication, and reason/budget strengthening are not covered:
-    /// missing or inconsistent evidence is refused. Handle abort and join-drop
-    /// never wait on tracing locks: a contended capture attempt preserves
-    /// cancellation and records lost publication evidence instead. That loss
-    /// survives capture archival and refuses strict cancellation replay. Every
+    /// external inputs, and user effects. Replaying a timer's request preserves
+    /// its deadline attribution without advancing the Lab clock or rebuilding
+    /// timer registrations; timer timing and application clock reads remain
+    /// harness inputs. Derived-context cancellation, handle or deadline-timer
+    /// cancellation without a worker-installed primary-context witness,
+    /// deadlines first discovered inside a checkpoint or another worker poll,
+    /// and reason/budget strengthening are not covered: missing or inconsistent
+    /// evidence is refused. The capture observers for handle abort, join-drop,
+    /// and deadline timers never wait on tracing locks. Timer callbacks retain
+    /// their existing Waker dispatch after publication. A contended capture
+    /// attempt preserves cancellation and records lost publication evidence instead.
+    /// That loss survives capture archival and refuses strict cancellation replay. Every
     /// completion must also carry an authoritative terminal task-Cx witness, so
     /// a silent cancellation followed by an Ok result cannot attest absence of
     /// cancellation. Caller tasks remain external harness work, as in
@@ -269,9 +276,9 @@ impl ScheduleCaptureSnapshot {
     ///
     /// # Errors
     /// Includes all [`Self::production_schedule`] refusals, plus incomplete,
-    /// contended or evicted publication witnesses, publication overlapping a native poll,
-    /// unrecorded cancellation, reason drift, and acknowledgement order that a
-    /// serial Lab execution cannot reproduce.
+    /// contended or evicted publication witnesses, publication overlapping a
+    /// native poll, unrecorded cancellation, reason drift, and acknowledgement
+    /// order that a serial Lab execution cannot reproduce.
     pub fn production_schedule_with_cancellation(
         &self,
     ) -> Result<ProductionSchedule, ScheduleCaptureError> {
@@ -332,7 +339,7 @@ pub enum ScheduleCaptureError {
         task: TaskId,
     },
     /// Publication witnesses were lost independently of canonical events.
-    /// This includes ring eviction and nonblocking handle-capture contention;
+    /// This includes ring eviction and nonblocking cancellation-capture contention;
     /// the archive counter covers both loss sources.
     #[error("native cancellation capture lost {dropped_spans} publication witnesses")]
     CancellationWitnessesTruncated {
