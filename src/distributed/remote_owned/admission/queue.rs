@@ -11,7 +11,7 @@ use super::{
     Permit, RemoteAdmissionError, RemoteAdmissionLimits, RemoteAdmissionUsage, RemoteExecutor,
     RemotePeerLimits, Shared, State, charge, next_usage,
 };
-use crate::cx::Cx;
+use crate::cx::{CancelWakerToken, Cx};
 use crate::distributed::remote_owned::{
     RemoteRunConfig, RemoteRunError, RemoteRunReport, run_admitted,
 };
@@ -21,6 +21,7 @@ use crate::time::Sleep;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::future::{Future, poll_fn};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
@@ -388,6 +389,19 @@ impl Drop for Ticket {
     }
 }
 
+struct WaitCancellation<'a> {
+    cx: &'a Cx,
+    token: Option<CancelWakerToken>,
+}
+
+impl Drop for WaitCancellation<'_> {
+    fn drop(&mut self) {
+        if let Some(token) = self.token.take() {
+            self.cx.clear_cancel_waker(token);
+        }
+    }
+}
+
 impl RemoteExecutor {
     /// Opt into bounded waiting. The existing constructor/run still refuse on
     /// saturation; immediate calls on THIS executor share counters and cannot
@@ -464,6 +478,10 @@ impl RemoteExecutor {
     /// Impossible requests refuse immediately. Cancellation and deadline win
     /// readiness ties and destroy the ticket. Drop removes it without dispatch.
     /// Close wakes waiters to refusal but preserves already-delivered reservations.
+    /// Cancellation follows the explicit context's checkpoint and masking rules.
+    /// Its budget deadline wakes a parked wait and reports `Cancelled`; expiry of
+    /// the caller-selected `timeout` reports `Deadline` even while cancellation
+    /// is masked. An unrelated ambient context cannot cancel this reservation.
     ///
     /// Ordinary queues retain FIFO within a peer, oldest feasible heads across
     /// peers. On a priority-enabled executor this uses Normal. An earlier
@@ -568,17 +586,31 @@ impl RemoteExecutor {
                     .insert_priority(peer, bytes, priority)?,
             );
         }
-        let mut cancelled = std::pin::pin!(cx.cancelled());
+        let mut cancellation = WaitCancellation { cx, token: None };
+        // A narrower operation budget may have no task-admission timer. Wake
+        // for that deadline independently of this reservation's wait timeout.
+        let mut budget_deadline = cx.budget_deadline_sleep();
         let mut timer = std::pin::pin!(Sleep::with_timer_driver(deadline, clock.clone()));
         loop {
             {
                 let mut changed = std::pin::pin!(notify.wait_until(|| ticket.ready()));
                 poll_fn(|task| {
-                    if cancelled.as_mut().poll(task).is_ready() {
-                        let _ = cx.checkpoint();
+                    // Register before checking to cover concurrent cancellation;
+                    // retain the subscription until unmask or terminal cleanup.
+                    cancellation.token =
+                        Some(cx.refresh_cancel_waker(cancellation.token, task.waker()));
+                    if budget_deadline
+                        .as_mut()
+                        .is_some_and(|timer| Pin::new(timer).poll_deadline(task).is_ready())
+                    {
+                        // A masked expiry must not re-poll a completed Sleep or
+                        // spin. The checkpoint records it and unmask wakes us.
+                        budget_deadline = None;
+                    }
+                    if cx.checkpoint().is_err() {
                         return Poll::Ready(Err(RemoteReserveError::Cancelled));
                     }
-                    if clock.now() >= deadline || timer.as_mut().poll(task).is_ready() {
+                    if clock.now() >= deadline || timer.as_mut().poll_deadline(task).is_ready() {
                         return Poll::Ready(Err(RemoteReserveError::Deadline));
                     }
                     changed.as_mut().poll(task).map(|()| Ok(()))

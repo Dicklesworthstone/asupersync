@@ -266,6 +266,174 @@ fn cancellation_wins_available_credit_and_removes_timer_and_waiter() {
 }
 
 #[test]
+fn unrelated_ambient_cancellation_neither_expires_nor_acknowledges_a_reservation() {
+    let (cx, _, timer) = context();
+    let (ambient, ambient_clock, ambient_timer) = context();
+    let executor = executor(1, 1, queue_limits());
+    let node = NodeId::new("alpha");
+    let held = executor.acquire(&node, 8).unwrap();
+    let mut wait = Box::pin(executor.reserve(&cx, &node, 8, WAIT));
+    assert!(poll(wait.as_mut()).is_pending());
+    assert_eq!(timer.pending_count(), 1);
+
+    ambient_clock.advance_to(Time::from_secs(60));
+    ambient.cancel_with(CancelKind::User, Some("unrelated task"));
+    let _ambient = Cx::set_current(Some(ambient.clone()));
+    assert!(!ambient.inner.read().cancel_acknowledged);
+    assert!(poll(wait.as_mut()).is_pending());
+    assert!(!ambient.inner.read().cancel_acknowledged);
+    assert_eq!(executor.queue_usage().waiters, 1);
+    assert_eq!(timer.pending_count(), 1);
+    assert!(ambient_timer.is_empty());
+
+    drop(held);
+    let reservation = ready(wait.as_mut()).unwrap();
+    assert!(!ambient.inner.read().cancel_acknowledged);
+    assert_eq!(executor.queue_usage(), RemoteQueueUsage::default());
+    assert!(timer.is_empty());
+    assert!(cx.inner.read().cancel_waker_registrations.is_empty());
+    drop(reservation);
+    assert_eq!(executor.usage(), RemoteAdmissionUsage::default());
+}
+
+#[test]
+fn masked_cancellation_keeps_the_wait_parked_until_unmask() {
+    let (cx, _, timer) = context();
+    let executor = executor(1, 1, queue_limits());
+    let node = NodeId::new("alpha");
+    let held = executor.acquire(&node, 8).unwrap();
+    let counter = Arc::new(Counter(AtomicUsize::new(0)));
+    let waker = Waker::from(Arc::clone(&counter));
+    let mut task = Context::from_waker(&waker);
+    let mut wait = Box::pin(executor.reserve(&cx, &node, 8, WAIT));
+    cx.masked(|| {
+        assert!(wait.as_mut().poll(&mut task).is_pending());
+        cx.cancel_with(CancelKind::User, Some("masked reservation"));
+        assert!(wait.as_mut().poll(&mut task).is_pending());
+        assert!(!cx.inner.read().cancel_acknowledged);
+        assert_eq!(cx.inner.read().cancel_waker_registrations.len(), 1);
+        assert_eq!(executor.queue_usage().waiters, 1);
+        assert_eq!(timer.pending_count(), 1);
+        counter.0.store(0, Ordering::SeqCst);
+        assert!(wait.as_mut().poll(&mut task).is_pending());
+        assert_eq!(counter.0.load(Ordering::SeqCst), 0);
+    });
+    assert!(counter.0.load(Ordering::SeqCst) > 0, "unmask wakes the wait");
+    assert!(matches!(
+        ready(wait.as_mut()),
+        Err(RemoteReserveError::Cancelled)
+    ));
+    assert!(cx.inner.read().cancel_acknowledged);
+    assert!(cx.inner.read().cancel_waker_registrations.is_empty());
+    assert_eq!(executor.queue_usage(), RemoteQueueUsage::default());
+    assert!(timer.is_empty());
+    assert_eq!(executor.usage().in_flight, 1);
+    drop(held);
+    assert_eq!(executor.usage(), RemoteAdmissionUsage::default());
+}
+
+#[test]
+fn narrowed_context_budget_wakes_before_the_reservation_timeout() {
+    let (cx, clock, timer) = context();
+    let executor = executor(1, 1, queue_limits());
+    let node = NodeId::new("alpha");
+    let held = executor.acquire(&node, 8).unwrap();
+    let deadline = Time::from_secs(1);
+    // A later operation budget need not have a native task-admission timer.
+    cx.inner.write().budget.deadline = Some(deadline);
+    assert!(cx.inner.read().budget_deadline_timer.is_none());
+    let counter = Arc::new(Counter(AtomicUsize::new(0)));
+    let waker = Waker::from(Arc::clone(&counter));
+    let mut task = Context::from_waker(&waker);
+    let mut wait = Box::pin(executor.reserve(&cx, &node, 8, WAIT));
+    assert!(wait.as_mut().poll(&mut task).is_pending());
+    assert_eq!(timer.pending_count(), 2);
+    assert_eq!(timer.next_deadline(), Some(deadline));
+    assert_eq!(counter.0.load(Ordering::SeqCst), 0);
+    clock.advance_to(deadline);
+    assert_eq!(timer.process_timers(), 1);
+    assert!(counter.0.load(Ordering::SeqCst) > 0);
+    assert!(matches!(
+        ready(wait.as_mut()),
+        Err(RemoteReserveError::Cancelled)
+    ));
+    assert_eq!(cx.cancel_reason().unwrap().kind, CancelKind::Deadline);
+    assert!(cx.inner.read().cancel_acknowledged);
+    assert!(cx.inner.read().cancel_waker_registrations.is_empty());
+    assert_eq!(executor.queue_usage(), RemoteQueueUsage::default());
+    assert!(timer.is_empty());
+    assert_eq!(executor.usage().in_flight, 1);
+    drop(held);
+    assert_eq!(executor.usage(), RemoteAdmissionUsage::default());
+}
+
+#[test]
+fn masked_budget_expiry_retires_its_timer_without_spinning_or_losing_unmask_wake() {
+    let (cx, clock, timer) = context();
+    let executor = executor(1, 1, queue_limits());
+    let node = NodeId::new("alpha");
+    let held = executor.acquire(&node, 8).unwrap();
+    let deadline = Time::from_secs(1);
+    cx.inner.write().budget.deadline = Some(deadline);
+    let counter = Arc::new(Counter(AtomicUsize::new(0)));
+    let waker = Waker::from(Arc::clone(&counter));
+    let mut task = Context::from_waker(&waker);
+    let mut wait = Box::pin(executor.reserve(&cx, &node, 8, WAIT));
+    cx.masked(|| {
+        assert!(wait.as_mut().poll(&mut task).is_pending());
+        clock.advance_to(deadline);
+        assert_eq!(timer.process_timers(), 1);
+        assert!(wait.as_mut().poll(&mut task).is_pending());
+        assert_eq!(cx.cancel_reason().unwrap().kind, CancelKind::Deadline);
+        assert!(!cx.inner.read().cancel_acknowledged);
+        assert_eq!(timer.pending_count(), 1, "only the wait timeout remains");
+        assert_eq!(timer.next_deadline(), Some(Time::from_secs(10)));
+        assert_eq!(cx.inner.read().cancel_waker_registrations.len(), 1);
+        counter.0.store(0, Ordering::SeqCst);
+        assert!(wait.as_mut().poll(&mut task).is_pending());
+        assert_eq!(counter.0.load(Ordering::SeqCst), 0);
+        assert_eq!(executor.queue_usage().waiters, 1);
+    });
+    assert!(counter.0.load(Ordering::SeqCst) > 0, "unmask wakes the wait");
+    assert!(matches!(
+        ready(wait.as_mut()),
+        Err(RemoteReserveError::Cancelled)
+    ));
+    assert!(cx.inner.read().cancel_acknowledged);
+    assert!(cx.inner.read().cancel_waker_registrations.is_empty());
+    assert_eq!(executor.queue_usage(), RemoteQueueUsage::default());
+    assert!(timer.is_empty());
+    drop(held);
+    assert_eq!(executor.usage(), RemoteAdmissionUsage::default());
+}
+
+#[test]
+fn reservation_timeout_remains_enforced_while_cancellation_is_masked() {
+    let (cx, clock, timer) = context();
+    let executor = executor(1, 1, queue_limits());
+    let node = NodeId::new("alpha");
+    let held = executor.acquire(&node, 8).unwrap();
+    let mut wait = Box::pin(executor.reserve(&cx, &node, 8, WAIT));
+    cx.masked(|| {
+        assert!(poll(wait.as_mut()).is_pending());
+        cx.cancel_with(CancelKind::User, Some("masked reservation timeout"));
+        assert!(poll(wait.as_mut()).is_pending());
+        clock.advance_to(Time::from_secs(10));
+        assert_eq!(timer.process_timers(), 1);
+        assert!(matches!(
+            ready(wait.as_mut()),
+            Err(RemoteReserveError::Deadline)
+        ));
+        assert!(!cx.inner.read().cancel_acknowledged);
+        assert!(cx.inner.read().cancel_waker_registrations.is_empty());
+        assert_eq!(executor.queue_usage(), RemoteQueueUsage::default());
+        assert!(timer.is_empty());
+    });
+    drop(held);
+    assert_eq!(executor.usage(), RemoteAdmissionUsage::default());
+}
+
+#[test]
 fn exact_deadline_wins_a_simultaneously_released_slot() {
     let (cx, clock, timer) = context();
     let executor = executor(1, 1, queue_limits());
@@ -291,11 +459,15 @@ fn external_drop_removes_queued_bytes_and_timer_without_dispatch() {
     let executor = executor(1, 1, queue_limits());
     let node = NodeId::new("alpha");
     let held = executor.acquire(&node, 8).unwrap();
+    cx.inner.write().budget.deadline = Some(Time::from_secs(1));
     let mut wait = Box::pin(executor.reserve(&cx, &node, 8, WAIT));
     assert!(poll(wait.as_mut()).is_pending());
+    assert_eq!(timer.pending_count(), 2);
+    assert_eq!(cx.inner.read().cancel_waker_registrations.len(), 1);
     drop(wait);
     assert_eq!(executor.queue_usage(), RemoteQueueUsage::default());
     assert_eq!(timer.pending_count(), 0);
+    assert!(cx.inner.read().cancel_waker_registrations.is_empty());
     assert_eq!(executor.usage().in_flight, 1);
     drop(held);
 }
