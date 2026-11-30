@@ -289,5 +289,8 @@ impl DurableRemoteComputation {
     }
 }
 
+mod recovery;
+pub use recovery::TypedRemoteRecoveryRequest;
+
 #[cfg(test)]
 mod tests;

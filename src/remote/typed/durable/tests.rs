@@ -713,3 +713,5 @@ fn request_and_response_codec_failures_are_retained_across_restart() {
         assert_eq!(file.reopen::<Refused>().unwrap().records(), 4);
     });
 }
+
+mod recovery;

@@ -37,7 +37,7 @@ mod admission;
 mod durable;
 mod owned;
 #[cfg(not(target_arch = "wasm32"))]
-pub use durable::TypedDurableRemoteError;
+pub use durable::{TypedDurableRemoteError, TypedRemoteRecoveryRequest};
 #[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
 pub(crate) use owned::TypedRemoteReportDecoder;
 pub use owned::{
@@ -632,6 +632,25 @@ impl<C: TypedRemoteComputation> PreparedTypedRemoteCall<C> {
         self.input.data()
     }
 
+    /// Decode a terminal from an existing authenticated wire adapter.
+    ///
+    /// Successful payloads must match this prepared call's computation, codec
+    /// version, response direction and both schemas, within its response limit.
+    /// Failure, cancellation and panic retain their existing terminal variants.
+    ///
+    /// This performs only typed decoding. The caller must authenticate the
+    /// response and correlate its outer task, peer and idempotency key; this
+    /// method does not establish those identities or a durable commit receipt.
+    /// It publishes no request and changes no retry or handle lifecycle policy.
+    /// It is useful with an explicit original-key recovery dispatch using the
+    /// saved [Self::encoded_input] bytes.
+    pub fn decode_outcome(
+        &self,
+        outcome: RemoteOutcome,
+    ) -> Result<TypedRemoteOutcome<C::Output>, TypedRemoteError> {
+        decode_outcome::<C>(self.signature, self.limits, outcome)
+    }
+
     /// Publishes through the caller's existing remote capability.
     pub fn spawn(self, cx: &Cx, node: NodeId) -> Result<TypedRemoteHandle<C>, TypedRemoteError> {
         check_caller(cx)?;
@@ -839,18 +858,26 @@ impl<C: TypedRemoteComputation> TypedRemoteHandle<C> {
         &self,
         outcome: RemoteOutcome,
     ) -> Result<TypedRemoteOutcome<C::Output>, TypedRemoteError> {
-        Ok(match outcome {
-            RemoteOutcome::Success(bytes) => TypedRemoteOutcome::Success(decode_value(
-                self.signature,
-                TypedRemoteStage::Response,
-                &bytes,
-                self.limits,
-            )?),
-            RemoteOutcome::Failed(message) => TypedRemoteOutcome::Failed(message),
-            RemoteOutcome::Cancelled(reason) => TypedRemoteOutcome::Cancelled(reason),
-            RemoteOutcome::Panicked(message) => TypedRemoteOutcome::Panicked(message),
-        })
+        decode_outcome::<C>(self.signature, self.limits, outcome)
     }
+}
+
+fn decode_outcome<C: TypedRemoteComputation>(
+    signature: Signature,
+    limits: TypedRemoteLimits,
+    outcome: RemoteOutcome,
+) -> Result<TypedRemoteOutcome<C::Output>, TypedRemoteError> {
+    Ok(match outcome {
+        RemoteOutcome::Success(bytes) => TypedRemoteOutcome::Success(decode_value(
+            signature,
+            TypedRemoteStage::Response,
+            &bytes,
+            limits,
+        )?),
+        RemoteOutcome::Failed(message) => TypedRemoteOutcome::Failed(message),
+        RemoteOutcome::Cancelled(reason) => TypedRemoteOutcome::Cancelled(reason),
+        RemoteOutcome::Panicked(message) => TypedRemoteOutcome::Panicked(message),
+    })
 }
 
 #[cfg(test)]

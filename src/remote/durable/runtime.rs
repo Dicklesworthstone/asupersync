@@ -459,6 +459,32 @@ impl DurableRemoteComputation {
         F: FnOnce(Cx, RemoteComputationInvocation) -> Fut + Send + 'static,
         Fut: Future<Output = Option<RemoteOutcome>> + Send + 'static,
     {
+        let result = self
+            .reconcile_fallible(cx, invocation, move |cx, invocation| async move {
+                Ok::<_, std::convert::Infallible>(resolve(cx, invocation).await)
+            })
+            .await?;
+        match result {
+            Ok(outcome) => Ok(outcome),
+            Err(never) => match never {},
+        }
+    }
+
+    // The outer error is journal/ownership failure; the inner error is a resolver
+    // refusal. A resolver error never becomes a retained terminal. This lets typed
+    // recovery report codec/cancellation errors without weakening the pending
+    // fence or changing the public raw reconciliation contract.
+    pub(crate) async fn reconcile_fallible<F, Fut, E>(
+        self: &Arc<Self>,
+        cx: &Cx,
+        invocation: RemoteComputationInvocation,
+        resolve: F,
+    ) -> Result<Result<RemoteOutcome, E>, DurableRemoteError>
+    where
+        F: FnOnce(Cx, RemoteComputationInvocation) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<Option<RemoteOutcome>, E>> + Send + 'static,
+        E: Send + 'static,
+    {
         if cx.checkpoint().is_err() || cx.blocking_pool_handle().is_none() {
             return Err(DurableRemoteError::Unavailable);
         }
@@ -493,15 +519,17 @@ impl DurableRemoteComputation {
                 if cx.is_cancel_requested() {
                     let _ = cx.checkpoint();
                 }
-                return Ok(outcome);
+                return Ok(Ok(outcome));
             }
             DurableRemoteReconciliation::Pending(permit) => permit,
         };
         if cx.checkpoint().is_err() {
             return Err(DurableRemoteError::Unavailable);
         }
-        let Some(outcome) = resolve(cx.clone(), invocation).await else {
-            return Err(DurableRemoteError::InDoubt);
+        let outcome = match resolve(cx.clone(), invocation).await {
+            Ok(Some(outcome)) => outcome,
+            Ok(None) => return Err(DurableRemoteError::InDoubt),
+            Err(error) => return Ok(Err(error)),
         };
         let mut completion = cx
             .spawn_blocking_drained(move |_worker| {
@@ -517,7 +545,7 @@ impl DurableRemoteComputation {
         if cx.is_cancel_requested() {
             let _ = cx.checkpoint();
         }
-        result
+        result.map(Ok)
     }
 
     /// Reclaim expired journal records on an explicitly owned blocking worker.
