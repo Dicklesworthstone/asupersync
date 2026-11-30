@@ -3256,6 +3256,156 @@ fn pull_ends_on_a_jetstream_status_reply() {
     );
 }
 
+fn pull_test_consumer(max_ack_pending: usize) -> Consumer {
+    Consumer {
+        stream: "ORDERS".to_string(),
+        name: "test".to_string(),
+        prefix: "$JS.API".to_string(),
+        pending_acks: Arc::new(AtomicUsize::new(0)),
+        max_ack_pending,
+        pull_rate_limiter: PullRateLimiter::new(),
+    }
+}
+
+#[test]
+fn native_pull_returns_the_last_delivery_without_another_protocol_frame() {
+    for supervised in [false, true] {
+        run_push_wire_test(
+            supervised,
+            |stream| {
+                let request = push_read_request(stream);
+                assert_eq!(request.subject, "$JS.API.CONSUMER.MSG.NEXT.ORDERS.test");
+                push_send_data(stream, &request.sid, "$JS.ACK.ORDERS.test.1.7.7.123.0", b"last");
+                // No PING, status, close, or second message may be needed to
+                // wake the pull after its final response has been dispatched.
+                push_expect_unsubscribe(stream, &request.sid);
+                push_expect_publish(stream, "$JS.ACK.ORDERS.test.1.7.7.123.0", b"+ACK");
+            },
+            |cx, addr| async move {
+                let mut context = push_test_context(&cx, addr).await;
+                let consumer = pull_test_consumer(8);
+                let messages = consumer
+                    .pull_with_timeout(context.client(), &cx, 1, Duration::from_secs(2))
+                    .await
+                    .expect("receive the only peer delivery");
+                assert_eq!(messages.len(), 1);
+                assert_eq!(messages[0].sequence, 7);
+                assert_eq!(messages[0].payload, b"last");
+                assert_eq!(consumer.pending_acks(), 1);
+                messages[0].ack(context.client(), &cx).await.expect("ack last delivery");
+                assert_eq!(consumer.pending_acks(), 0);
+                context.client().close(&cx).await.expect("close pull connection");
+            },
+        );
+    }
+}
+
+#[test]
+fn native_pull_preserves_partial_delivery_when_the_request_expires() {
+    for supervised in [false, true] {
+        for server_expires in [false, true] {
+            run_push_wire_test(
+                supervised,
+                move |stream| {
+                    let request = push_read_request(stream);
+                    push_send_data(stream, &request.sid, PUSH_ACK_V1, b"partial");
+                    if server_expires {
+                        push_send_control(
+                            stream,
+                            &request.inbox,
+                            &request.sid,
+                            None,
+                            "NATS/1.0 408 Request Timeout\r\n\r\n",
+                        );
+                    }
+                    // Otherwise the peer stays silent while the client's
+                    // deadline ends the request. Both endings retain data.
+                    push_expect_unsubscribe(stream, &request.sid);
+                    push_expect_publish(stream, PUSH_ACK_V1, b"+ACK");
+                },
+                |cx, addr| async move {
+                    let mut context = push_test_context(&cx, addr).await;
+                    let consumer = pull_test_consumer(8);
+                    let messages = consumer
+                        .pull_with_timeout(context.client(), &cx, 2, Duration::from_millis(250))
+                        .await
+                        .expect("expiration returns the partial batch");
+                    assert_eq!(messages.len(), 1);
+                    assert_eq!(messages[0].payload, b"partial");
+                    assert_eq!(consumer.pending_acks(), 1);
+                    messages[0]
+                        .ack(context.client(), &cx)
+                        .await
+                        .expect("ack preserved partial delivery");
+                    assert_eq!(consumer.pending_acks(), 0);
+                    context.client().close(&cx).await.expect("close partial pull connection");
+                },
+            );
+        }
+    }
+}
+
+#[test]
+fn native_pull_reports_overflow_before_returning_a_successful_batch() {
+    let (seen_tx, mut seen_rx) = crate::channel::oneshot::channel();
+    let (pumped_tx, mut pumped_rx) = crate::channel::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    run_push_wire_test(
+        true,
+        move |stream| {
+            use std::io::Write;
+
+            let request = push_read_request(stream);
+            seen_tx.send_blocking(()).expect("observe parked pull request");
+            release_rx.recv_timeout(Duration::from_secs(5)).expect("release burst");
+            // The consumer is deliberately not polled during this burst.
+            // PONG proves that the independent native supervisor dispatched
+            // every preceding frame, so overflow is observed, not guessed.
+            for sequence in 0..pull_inbox_capacity(1) + 1 {
+                push_send_data(
+                    stream,
+                    &request.sid,
+                    &format!("$JS.ACK.ORDERS.test.1.{sequence}.{sequence}.123.0"),
+                    b"x",
+                );
+            }
+            stream.write_all(b"PING\r\n").expect("write overflow witness PING");
+            assert_eq!(read_crlf_line(stream), b"PONG\r\n");
+            pumped_tx.send_blocking(()).expect("all response frames dispatched");
+            push_expect_unsubscribe(stream, &request.sid);
+        },
+        move |cx, addr| async move {
+            let mut context = push_test_context(&cx, addr).await;
+            let consumer = pull_test_consumer(8);
+            let mut pull = Box::pin(consumer.pull_with_timeout(
+                context.client(),
+                &cx,
+                1,
+                Duration::from_secs(5),
+            ));
+            {
+                let mut seen = std::pin::pin!(seen_rx.recv(&cx));
+                std::future::poll_fn(|task_cx| {
+                    assert!(pull.as_mut().poll(task_cx).is_pending());
+                    seen.as_mut().poll(task_cx)
+                })
+                .await
+                .expect("peer observed pull before sending data");
+            }
+            release_tx.send(()).expect("allow peer burst");
+            pumped_rx.recv(&cx).await.expect("peer observed supervisor PONG");
+            let result = pull.await;
+            assert!(
+                matches!(result, Err(JsError::Nats(NatsError::Protocol(ref message)))
+                    if message == "JetStream pull inbox overflow: 1 messages dropped"),
+                "a truncated local inbox is not a complete batch: {result:?}"
+            );
+            assert_eq!(consumer.pending_acks(), 0);
+            context.client().close(&cx).await.expect("close overflow connection");
+        },
+    );
+}
+
 /// A dropped ack() (a timeout, a lost select) left the message in
 /// flight: every later ack returned AlreadyAcknowledged and the pending
 /// credit was never released.

@@ -2928,66 +2928,61 @@ impl Consumer {
         let client_deadline =
             compute_client_deadline(now, pull_timeout, Self::CLIENT_TIMEOUT_SLACK);
 
-        // Collect messages until we get batch or timeout.
-        // A live JetStream broker only delivers pull responses once the
-        // underlying NATS socket is actively pumped; awaiting `sub.next()`
-        // alone is insufficient because nothing reads frames off the wire.
-        // Keep driving the client via `process()` and only break on timeout,
-        // connection close, or a real protocol/server error.
-        loop {
-            if !pull_state.is_active() {
-                break;
-            }
+        // Receive through the actual transport owner. A supervised client
+        // can dispatch the last response after an empty inbox check but
+        // before process() captures its epoch. Waiting for a newer epoch
+        // then strands that already-buffered response until another frame
+        // arrives. The event receiver checks and arms the inbox atomically;
+        // direct clients still finish their protocol writes before delivery.
+        while pull_state.is_active() && pull_state.received() < effective_batch {
+            let event = if let Some(event) = sub.try_next_event() {
+                Ok(Ok(Some(event)))
+            } else if let Some(deadline) = client_deadline {
+                timeout_at(deadline, client.next_subscription_event(cx, &mut sub)).await
+            } else {
+                Ok(client.next_subscription_event(cx, &mut sub).await)
+            };
 
-            while pull_state.is_active() && pull_state.received() < effective_batch {
-                let Some(msg) = sub.try_next() else {
-                    break;
-                };
-                // Status replies carry no reply subject, so they were taken
-                // for foreign messages and the pull waited out its timeout,
-                // returning no error even for a deleted consumer.
-                match super::nats::status_reply(&msg) {
-                    // No messages (404), or the request expired on the server
-                    // (408): the pull is over and returns what it has.
-                    Some((404 | 408, _)) => {
-                        pull_state.observe_request_end();
-                        continue;
+            match event {
+                Ok(Ok(Some(SubscriptionEvent::Message(msg)))) => {
+                    // Status replies carry no reply subject, so they were taken
+                    // for foreign messages and the pull waited out its timeout,
+                    // returning no error even for a deleted consumer.
+                    match super::nats::status_reply(&msg) {
+                        // No messages (404), or the request expired on the server
+                        // (408): the pull is over and returns what it has.
+                        Some((404 | 408, _)) => {
+                            pull_state.observe_request_end();
+                            continue;
+                        }
+                        // 409 (consumer deleted, a pull limit exceeded), 503 (no
+                        // JetStream responders) and the rest fail the pull.
+                        Some((_, error)) => {
+                            pull_state.observe_error(JsError::Nats(error));
+                            continue;
+                        }
+                        None => {}
                     }
-                    // 409 (consumer deleted, a pull limit exceeded), 503 (no
-                    // JetStream responders) and the rest fail the pull.
-                    Some((_, error)) => {
-                        pull_state.observe_error(JsError::Nats(error));
-                        continue;
-                    }
-                    None => {}
-                }
-                if let Some(js_msg) = Self::parse_js_message(msg, Some(self.pending_acks.clone())) {
-                    // Flow control: check if we can accept this message
-                    if let Some(js_msg) = self.admit_pulled_message(js_msg) {
-                        messages.push(js_msg);
-                        pull_state.observe_parsed_message();
+                    if let Some(js_msg) =
+                        Self::parse_js_message(msg, Some(self.pending_acks.clone()))
+                    {
+                        // Flow control: check if we can accept this message
+                        if let Some(js_msg) = self.admit_pulled_message(js_msg) {
+                            messages.push(js_msg);
+                            pull_state.observe_parsed_message();
+                        } else {
+                            pull_state.observe_ignored_message();
+                        }
                     } else {
                         pull_state.observe_ignored_message();
                     }
-                } else {
-                    pull_state.observe_ignored_message();
                 }
-            }
-
-            if !pull_state.is_active() {
-                break;
-            }
-
-            let process_result = if let Some(deadline) = client_deadline {
-                let next = std::pin::pin!(client.process(cx));
-                timeout_at(deadline, next).await
-            } else {
-                Ok(client.process(cx).await)
-            };
-
-            match process_result {
-                Ok(Ok(())) => pull_state.observe_process_ready(),
-                Ok(Err(NatsError::Closed)) => pull_state.observe_closed(),
+                Ok(Ok(Some(SubscriptionEvent::Lagged { dropped }))) => {
+                    pull_state.observe_error(JsError::Nats(NatsError::Protocol(format!(
+                        "JetStream pull inbox overflow: {dropped} messages dropped"
+                    ))));
+                }
+                Ok(Ok(None)) | Ok(Err(NatsError::Closed)) => pull_state.observe_closed(),
                 Err(_) => pull_state.observe_timeout(),
                 Ok(Err(err)) => pull_state.observe_error(err.into()),
             }
@@ -3126,6 +3121,7 @@ impl PullSubscriberState {
         }
     }
 
+    #[cfg(any(test, feature = "test-internals"))]
     fn observe_process_ready(&mut self) {}
 
     fn observe_closed(&mut self) {
