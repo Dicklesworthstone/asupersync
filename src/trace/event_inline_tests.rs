@@ -2266,3 +2266,86 @@ fn trace_event_canonical_ndjson_serialization() {
 
     insta::assert_snapshot!("trace_event_canonical_ndjson_serialization", ndjson_output);
 }
+
+
+#[test]
+fn io_registration_private_codec_preserves_scalar_boundaries_and_envelope() {
+    let actor = TaskId::from_arena(crate::util::ArenaIndex::new(u32::MAX, u32::MAX));
+    for action in [
+        IoRegistrationAction::Register,
+        IoRegistrationAction::Rearm,
+        IoRegistrationAction::Retire,
+    ] {
+        let record = IoRegistrationTrace {
+            actor,
+            token: u64::MAX,
+            interest: u8::MAX,
+            action,
+        };
+        let message = record.to_message();
+        assert!(message.len() <= MAX_IO_REGISTRATION_TRACE_BYTES);
+        let event = TraceEvent::user_trace(19, Time::ZERO, message);
+        assert_eq!(event.kind, TraceEventKind::UserTrace);
+        assert_eq!(event.version, TRACE_EVENT_SCHEMA_VERSION);
+        assert_eq!(decode_io_registration_trace(&event), Ok(Some(record)));
+
+        #[cfg(feature = "full-serialization")]
+        {
+            let serialized = serde_json::to_string(&event).unwrap();
+            let restored: TraceEvent = serde_json::from_str(&serialized).unwrap();
+            assert_eq!(restored, event, "the established public envelope is unchanged");
+            assert_eq!(decode_io_registration_trace(&restored), Ok(Some(record)));
+        }
+    }
+}
+
+#[test]
+fn io_registration_private_codec_rejects_malformed_or_noncanonical_reserved_records() {
+    for message in [
+        "io_registration_v2 1:1;1;register;1",
+        "io_registration_v1",
+        "io_registration_v1 1;1;register;1",
+        "io_registration_v1 1:1;1;register",
+        "io_registration_v1 1:1;1;register;1;extra",
+        "io_registration_v1 1:1;1;unknown;1",
+        "io_registration_v1 01:1;1;register;1",
+        "io_registration_v1 1:01;1;register;1",
+        "io_registration_v1 1:1;01;register;1",
+        "io_registration_v1 1:1;1;register;01",
+        "io_registration_v1 +1:1;1;register;1",
+        "io_registration_v1 1:1;1;register;+1",
+        "io_registration_v1 4294967296:1;1;register;1",
+        "io_registration_v1 1:4294967296;1;register;1",
+        "io_registration_v1 1:1;18446744073709551616;register;1",
+        "io_registration_v1 1:1;1;register;256",
+        "io_registration_v1 1:1;-1;retire;1",
+        "io_registration_v1 1:1;1;retire;1 ",
+    ] {
+        let event = TraceEvent::user_trace(0, Time::ZERO, message);
+        assert!(decode_io_registration_trace(&event).is_err(), "{message}");
+    }
+    let oversized = format!("{IO_REGISTRATION_TRACE_PREFIX}{}", "0".repeat(129));
+    assert!(
+        decode_io_registration_trace(&TraceEvent::user_trace(0, Time::ZERO, oversized)).is_err()
+    );
+    let valid = IoRegistrationTrace {
+        actor: task(1),
+        token: 0,
+        interest: 0,
+        action: IoRegistrationAction::Retire,
+    };
+    let mut event = TraceEvent::user_trace(0, Time::ZERO, valid.to_message());
+    event.version = TRACE_EVENT_SCHEMA_VERSION + 1;
+    assert!(decode_io_registration_trace(&event).is_err());
+    event.version = TRACE_EVENT_SCHEMA_VERSION;
+    event.kind = TraceEventKind::IoRequested;
+    assert!(decode_io_registration_trace(&event).is_err());
+}
+
+#[test]
+fn io_registration_private_codec_ignores_unrelated_public_events() {
+    let message = TraceEvent::user_trace(0, Time::ZERO, "ordinary application trace");
+    let empty = TraceEvent::new(1, Time::ZERO, TraceEventKind::UserTrace, TraceData::None);
+    assert_eq!(decode_io_registration_trace(&message), Ok(None));
+    assert_eq!(decode_io_registration_trace(&empty), Ok(None));
+}

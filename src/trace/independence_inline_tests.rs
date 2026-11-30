@@ -76,6 +76,71 @@ fn oid(n: u32) -> ObligationId {
     ObligationId::new_for_test(n, 0)
 }
 
+#[test]
+fn io_lifecycle_conflicts_follow_full_registration_tokens() {
+    use crate::trace::event::{IoRegistrationAction, IoRegistrationTrace};
+
+    let token = (1_u64 << 32) | 7;
+    let actions = [
+        IoRegistrationAction::Register,
+        IoRegistrationAction::Rearm,
+        IoRegistrationAction::Retire,
+    ];
+    let event = |seq, token, action| {
+        TraceEvent::user_trace(
+            seq,
+            Time::ZERO,
+            IoRegistrationTrace {
+                actor: tid(1),
+                token,
+                interest: 1,
+                action,
+            }
+            .to_message(),
+        )
+    };
+    for first in actions {
+        let a = event(1, token, first);
+        assert_eq!(
+            resource_footprint(&a),
+            vec![ResourceAccess::write(Resource::IoToken(token))],
+        );
+        for second in actions {
+            let b = event(2, token, second);
+            assert!(!independent(&a, &b));
+            assert!(!independent(&b, &a));
+            // The same slab index in another generation is another resource.
+            let other = event(3, (2_u64 << 32) | 7, second);
+            assert!(independent(&a, &other));
+            assert!(independent(&other, &a));
+        }
+        assert!(!independent(&a, &TraceEvent::io_ready(4, Time::ZERO, token, 1)));
+        assert!(independent(
+            &a,
+            &TraceEvent::user_trace(5, Time::ZERO, "annotation"),
+        ));
+    }
+}
+
+#[test]
+fn invalid_reserved_io_records_never_commute_as_annotations() {
+    for message in [
+        "io_registration_v1 malformed",
+        "io_registration_v2 1:0;7;register;1",
+        "io_registration_v1 1:0;7;unknown;1",
+    ] {
+        let invalid = TraceEvent::user_trace(1, Time::ZERO, message);
+        for other in [
+            TraceEvent::user_trace(2, Time::ZERO, "ordinary annotation"),
+            TraceEvent::io_ready(3, Time::ZERO, 99, 1),
+            TraceEvent::poll(4, Time::ZERO, tid(2), rid(2)),
+        ] {
+            assert!(!independent(&invalid, &other));
+            assert!(!independent(&other, &invalid));
+        }
+    }
+}
+
 // === Irreflexivity ===
 
 #[test]

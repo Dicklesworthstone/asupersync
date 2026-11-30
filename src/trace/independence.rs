@@ -223,7 +223,7 @@ pub fn resource_footprint(event: &TraceEvent) -> Vec<ResourceAccess> {
             fp
         }
 
-        // === User trace: ownership messages carry real resources ===
+        // === User trace: reserved lifecycle messages carry real resources ===
         (UserTrace, _) => match super::event::decode_obligation_handoff(event) {
             Ok(Some(handoff)) => vec![
                 ResourceAccess::write(Resource::Obligation(handoff.id)),
@@ -232,7 +232,13 @@ pub fn resource_footprint(event: &TraceEvent) -> Vec<ResourceAccess> {
                 ResourceAccess::write(Resource::Region(handoff.source_region)),
                 ResourceAccess::write(Resource::Region(handoff.destination_region)),
             ],
-            Ok(None) => vec![],
+            Ok(None) => match super::event::decode_io_registration_trace(event) {
+                Ok(Some(registration)) => {
+                    vec![ResourceAccess::write(Resource::IoToken(registration.token))]
+                }
+                Ok(None) => vec![],
+                Err(_) => vec![ResourceAccess::write(Resource::GlobalState)],
+            },
             Err(_) => vec![ResourceAccess::write(Resource::GlobalState)],
         },
 
@@ -311,10 +317,12 @@ pub fn independent(a: &TraceEvent, b: &TraceEvent) -> bool {
         return false;
     }
 
-    // Unknown ownership cannot commute with any event, including an empty
+    // Unknown lifecycle effects cannot commute with any event, including an empty
     // annotation. GlobalState alone does not intersect every typed footprint.
     if super::event::decode_obligation_handoff(a).is_err()
         || super::event::decode_obligation_handoff(b).is_err()
+        || super::event::decode_io_registration_trace(a).is_err()
+        || super::event::decode_io_registration_trace(b).is_err()
     {
         return false;
     }

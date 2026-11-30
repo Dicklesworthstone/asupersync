@@ -73,6 +73,30 @@ impl LabRuntime {
             .set_io_driver(IoDriverHandle::new(model.clone()));
         (runtime, model)
     }
+
+    /// Creates a readiness-model runtime with task-level vector-clock causality.
+    ///
+    /// This combines [`Self::with_reactor_model`] with the causal policy of
+    /// [`Self::new_with_task_causality`] before any task capability is created.
+    /// The returned model remains the runtime's actual I/O backend and shares
+    /// its virtual clock, event queue and chaos source. Its one-shot, edge and
+    /// level policies are unchanged.
+    ///
+    /// Readiness delivered by the reactor is external input. It does not by
+    /// itself establish a task-to-task causal edge; an actual channel, lock or
+    /// other instrumented handoff still supplies that synchronization evidence.
+    /// Replay must reconstruct the same model mode and I/O script, as described
+    /// by [`Self::with_reactor_model`]. Ordinary lab constructors retain their
+    /// existing event and clock policies.
+    #[must_use]
+    pub fn with_reactor_model_and_task_causality(
+        config: LabConfig,
+        mode: ReadinessMode,
+    ) -> (Self, Arc<LabReactorModel>) {
+        let (mut runtime, model) = Self::with_reactor_model(config, mode);
+        runtime.state.enable_lab_task_causality();
+        (runtime, model)
+    }
 }
 
 impl LabReactorModel {
@@ -573,5 +597,102 @@ mod tests {
     #[test]
     fn latched_readiness_runs_before_a_later_event_advances_virtual_time() {
         assert_eq!(run_waiter(true), (0, 2));
+    }
+
+    #[test]
+    fn causal_model_constructor_preserves_real_parked_io_and_task_clocks() {
+        use crate::sync::atomic::AtomicBool;
+        use crate::trace::TraceEventKind;
+        use crate::trace::distributed::{LogicalTime, vclock::NodeId};
+
+        let (mut lab, model) = LabRuntime::with_reactor_model_and_task_causality(
+            LabConfig::new(15),
+            ReadinessMode::OneShot,
+        );
+        assert!(Arc::ptr_eq(lab.lab_reactor(), &model.events));
+        assert!(lab.state.task_causality_runtime().is_some());
+        let driver = lab.state.io_driver_handle().unwrap();
+        let task_driver = driver.clone();
+        let task_model = Arc::clone(&model);
+        let polls = Arc::new(AtomicUsize::new(0));
+        let task_polls = Arc::clone(&polls);
+        let completed = Arc::new(AtomicBool::new(false));
+        let task_completed = Arc::clone(&completed);
+        let mut registration = None;
+        let region = lab.state.create_root_region(Budget::INFINITE);
+        let (task, _join) = lab
+            .state
+            .create_task(
+                region,
+                Budget::INFINITE,
+                poll_fn(move |task_cx| {
+                    task_polls.fetch_add(1, Ordering::SeqCst);
+                    if registration.is_none() {
+                        let guard = task_driver
+                            .register(
+                                &std::io::stdin(),
+                                Interest::READABLE,
+                                task_cx.waker().clone(),
+                            )
+                            .unwrap();
+                        task_model
+                            .schedule_ready(
+                                guard.token(),
+                                Interest::READABLE,
+                                Duration::from_secs(5),
+                            )
+                            .unwrap();
+                        registration = Some(guard);
+                        return Poll::Pending;
+                    }
+                    let mut guard = registration.take().unwrap();
+                    assert!(!task_model.is_armed(guard.token()).unwrap());
+                    assert_eq!(
+                        task_model.readiness(guard.token()).unwrap(),
+                        Interest::READABLE
+                    );
+                    task_model
+                        .clear_ready(guard.token(), Interest::READABLE)
+                        .unwrap();
+                    assert!(guard.rearm(Interest::READABLE, task_cx.waker()).unwrap());
+                    assert!(task_model.is_armed(guard.token()).unwrap());
+                    drop(guard);
+                    task_completed.store(true, Ordering::SeqCst);
+                    Poll::Ready(())
+                }),
+            )
+            .unwrap();
+        lab.scheduler.lock().schedule(task, 0);
+        lab.run_until_idle();
+        assert_eq!(polls.load(Ordering::SeqCst), 1);
+        assert!(lab.scheduler.lock().is_empty());
+        assert_eq!(model.registration_count(), 1);
+
+        let _report = lab.run_with_auto_advance();
+        assert!(lab.report().lab_test_passed());
+        assert!(completed.load(Ordering::SeqCst));
+        assert_eq!(polls.load(Ordering::SeqCst), 2);
+        assert_eq!(lab.now(), Time::from_secs(5));
+        assert_eq!(lab.now(), model.now());
+        assert!(lab.is_quiescent());
+        assert!(driver.is_empty());
+        assert_eq!(model.registration_count(), 0);
+        let events = lab.trace().snapshot();
+        let task_polls: Vec<_> = events
+            .iter()
+            .filter(|event| event.kind == TraceEventKind::Poll)
+            .collect();
+        assert_eq!(task_polls.len(), 2);
+        let component = NodeId::new(format!("lab-task:{:016x}", task.as_u64()));
+        for event in task_polls {
+            let Some(LogicalTime::Vector(clock)) = &event.logical_time else {
+                panic!("model task lost its causal poll timestamp");
+            };
+            assert!(clock.get(&component) > 0);
+        }
+
+        let (legacy, _) =
+            LabRuntime::with_reactor_model(LabConfig::new(15), ReadinessMode::OneShot);
+        assert!(legacy.state.task_causality_runtime().is_none());
     }
 }

@@ -52,6 +52,108 @@ use std::time::Duration;
 
 mod shared;
 
+/// A captured task-local clock, never a retained creator context. This guard is
+/// declared before the driver gate: a callback that unwinds after a successful
+/// mutation still publishes the committed effect only after unlocking it.
+#[derive(Default)]
+struct IoRegistrationTraceGuard {
+    context: Option<(
+        crate::trace::TraceBufferHandle,
+        crate::types::Time,
+        crate::types::TaskId,
+        crate::trace::distributed::LogicalTime,
+    )>,
+    committed: Option<(Token, Interest, crate::trace::event::IoRegistrationAction)>,
+}
+
+impl IoRegistrationTraceGuard {
+    fn current(driver: *const Mutex<IoDriver>) -> Option<crate::Cx> {
+        if std::thread::panicking() {
+            return None;
+        }
+        crate::Cx::with_current(|current| {
+            // The ordinary native and legacy lab path takes no clock or driver
+            // lock, clones no handles, and allocates no lifecycle record.
+            current.task_causality_runtime()?;
+            let inherited = current.io_driver_handle()?;
+            if !std::ptr::eq(driver, Arc::as_ptr(&inherited.inner)) {
+                return None;
+            }
+            Some(current.clone())
+        })
+        .flatten()
+    }
+
+    fn from_context(current: &crate::Cx) -> Self {
+        let Some(trace) = current.trace_buffer() else {
+            return Self::default();
+        };
+        let Some((_, logical_time)) = current.task_causality_snapshot() else {
+            return Self::default();
+        };
+        Self {
+            context: Some((
+                trace,
+                current.now_for_observability(),
+                current.task_id(),
+                logical_time,
+            )),
+            committed: None,
+        }
+    }
+
+    fn capture(driver: *const Mutex<IoDriver>) -> Self {
+        Self::current(driver)
+            .as_ref()
+            .map_or_else(Self::default, Self::from_context)
+    }
+
+    fn capture_for_drop(driver: *const Mutex<IoDriver>) -> std::thread::Result<Self> {
+        let Some(current) = Self::current(driver) else {
+            return Ok(Self::default());
+        };
+        // A full logical clock can panic before cleanup starts. Preserve that
+        // panic, but never let it keep the registration or its Waker alive.
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Self::from_context(&current)))
+    }
+
+    fn commit(
+        &mut self,
+        token: Token,
+        interest: Interest,
+        action: crate::trace::event::IoRegistrationAction,
+    ) {
+        if self.context.is_some() {
+            self.committed = Some((token, interest, action));
+        }
+    }
+
+    fn publish(&mut self) {
+        let Some((token, interest, action)) = self.committed.take() else {
+            return;
+        };
+        let Some((trace, time, actor, logical_time)) = self.context.take() else {
+            return;
+        };
+        let message = crate::trace::event::IoRegistrationTrace {
+            actor,
+            token: token.0 as u64,
+            interest: interest.bits(),
+            action,
+        }
+        .to_message();
+        trace.record_event(|seq| {
+            crate::trace::TraceEvent::user_trace(seq, time, message).with_logical_time(logical_time)
+        });
+    }
+}
+
+impl Drop for IoRegistrationTraceGuard {
+    fn drop(&mut self) {
+        self.publish();
+    }
+}
+
 /// Default capacity for the events buffer.
 const DEFAULT_EVENTS_CAPACITY: usize = 1024;
 /// Default lower bound for the token->interest map.
@@ -385,6 +487,28 @@ impl IoDriver {
             Err(err) => Err(err),
         };
         (result, waker)
+    }
+
+    /// Observe the actual local-table retirement even if the backend refuses
+    /// deregistration. A retry cannot emit another retirement for the same slot.
+    fn deregister_observed(
+        &mut self,
+        token: Token,
+        trace: &mut IoRegistrationTraceGuard,
+    ) -> (io::Result<()>, Option<Waker>) {
+        let interest = trace
+            .context
+            .as_ref()
+            .and_then(|_| self.interests.get(&token).copied());
+        let result = self.deregister_detached(token);
+        if let Some(interest) = interest {
+            trace.commit(
+                token,
+                interest,
+                crate::trace::event::IoRegistrationAction::Retire,
+            );
+        }
+        result
     }
 
     /// Deregisters a waker by its key.
@@ -807,6 +931,7 @@ impl IoDriverHandle {
         interest: Interest,
         waker: Waker,
     ) -> io::Result<IoRegistration> {
+        let mut trace = IoRegistrationTraceGuard::capture(Arc::as_ptr(&self.inner));
         let registered = {
             let mut driver = lock_for_mutation(&self.inner, self.reactor.as_ref());
             // The final wake must follow acquisition of the driver gate.
@@ -835,7 +960,7 @@ impl IoDriverHandle {
         };
         // A refused waker is dropped only now, outside the driver gate.
         let token = registered.map_err(|(error, _waker)| error)?;
-        Ok(IoRegistration::new(
+        let registration = IoRegistration::new(
             token,
             Arc::downgrade(&self.inner),
             Arc::downgrade(&self._shared_owner),
@@ -843,7 +968,14 @@ impl IoDriverHandle {
             interest,
             self.reactor.clone(),
             !matches!(self.capabilities.backend(), IoReactorBackend::Epoll),
-        ))
+        );
+        trace.commit(
+            token,
+            interest,
+            crate::trace::event::IoRegistrationAction::Register,
+        );
+        trace.publish();
+        Ok(registration)
     }
 
     /// Updates the waker for an existing registration.
@@ -1156,6 +1288,7 @@ impl IoRegistration {
 
     /// Updates the interest set for this registration.
     pub fn set_interest(&mut self, interest: Interest) -> io::Result<()> {
+        let mut trace = IoRegistrationTraceGuard::capture(self.driver.as_ptr());
         let Some(driver) = self.driver.upgrade() else {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
@@ -1174,6 +1307,12 @@ impl IoRegistration {
             guard.modify_interest(self.token, interest)?;
         }
         self.interest = interest;
+        trace.commit(
+            self.token,
+            interest,
+            crate::trace::event::IoRegistrationAction::Rearm,
+        );
+        trace.publish();
         Ok(())
     }
 
@@ -1230,6 +1369,7 @@ impl IoRegistration {
         waker: &Waker,
         accumulate: bool,
     ) -> io::Result<bool> {
+        let mut trace = IoRegistrationTraceGuard::capture(self.driver.as_ptr());
         let Some(driver) = self.driver.upgrade() else {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
@@ -1252,6 +1392,11 @@ impl IoRegistration {
             guard.modify_interest(self.token, interest)?;
             interest
         };
+        trace.commit(
+            self.token,
+            self.interest,
+            crate::trace::event::IoRegistrationAction::Rearm,
+        );
 
         // Compare with the slab slot itself, under the lock already held:
         // `update_waker` and `IoDriver::deregister_waker` change the slot
@@ -1269,6 +1414,7 @@ impl IoRegistration {
             Some(std::mem::replace(slot, waker.clone()))
         };
         drop(guard);
+        trace.publish();
         drop(displaced);
 
         Ok(true)
@@ -1282,13 +1428,15 @@ impl IoRegistration {
             self.deregistered = true;
             return Ok(());
         }
+        let mut trace = IoRegistrationTraceGuard::capture(self.driver.as_ptr());
         if let Some(driver) = self.driver.upgrade() {
             // Each removed waker drops after its lock is released; see Drop.
             let (first, _removed) = {
                 let mut guard = lock_for_mutation(&driver, self.reactor.as_ref());
                 self.wake_polling_reactor();
-                guard.deregister_detached(self.token)
+                guard.deregister_observed(self.token, &mut trace)
             };
+            trace.publish();
             match first {
                 Ok(()) => {
                     self.deregistered = true;
@@ -1303,8 +1451,9 @@ impl IoRegistration {
                     let (second, _removed) = {
                         let mut guard = lock_for_mutation(&driver, self.reactor.as_ref());
                         self.wake_polling_reactor();
-                        guard.deregister_detached(self.token)
+                        guard.deregister_observed(self.token, &mut trace)
                     };
+                    trace.publish();
                     match second {
                         Ok(()) => {
                             self.deregistered = true;
@@ -1323,13 +1472,8 @@ impl IoRegistration {
             Ok(())
         }
     }
-}
 
-impl Drop for IoRegistration {
-    fn drop(&mut self) {
-        if self.deregistered || !self.is_active() {
-            return;
-        }
+    fn retire_on_drop(&mut self, mut trace: IoRegistrationTraceGuard) {
         if let Some(driver) = self.driver.upgrade() {
             // Best-effort cleanup: retry once on non-NotFound errors to reduce
             // stale-registration risk if the first deregister attempt fails transiently.
@@ -1341,8 +1485,9 @@ impl Drop for IoRegistration {
             let (first, removed) = {
                 let mut guard = lock_for_mutation(&driver, self.reactor.as_ref());
                 self.wake_polling_reactor();
-                guard.deregister_detached(self.token)
+                guard.deregister_observed(self.token, &mut trace)
             };
+            trace.publish();
             drop(removed);
             if first
                 .as_ref()
@@ -1351,9 +1496,31 @@ impl Drop for IoRegistration {
                 let (_, removed) = {
                     let mut guard = lock_for_mutation(&driver, self.reactor.as_ref());
                     self.wake_polling_reactor();
-                    guard.deregister_detached(self.token)
+                    guard.deregister_observed(self.token, &mut trace)
                 };
+                trace.publish();
                 drop(removed);
+            }
+        }
+    }
+}
+
+impl Drop for IoRegistration {
+    fn drop(&mut self) {
+        if self.deregistered || !self.is_active() {
+            return;
+        }
+        match IoRegistrationTraceGuard::capture_for_drop(self.driver.as_ptr()) {
+            Ok(trace) => self.retire_on_drop(trace),
+            Err(payload) => {
+                // Cleanup must not tick the exhausted clock again. Retain the
+                // original failure even if a cleanup callback also panics.
+                if let Err(secondary) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.retire_on_drop(IoRegistrationTraceGuard::default());
+                })) {
+                    std::mem::forget(secondary);
+                }
+                std::panic::resume_unwind(payload);
             }
         }
     }
@@ -1504,6 +1671,379 @@ mod tests {
     impl std::os::fd::AsRawFd for TestFdSource {
         fn as_raw_fd(&self) -> std::os::fd::RawFd {
             0
+        }
+    }
+
+
+    #[cfg(feature = "full-runtime")]
+    mod registration_causality {
+        use super::*;
+        use crate::Cx;
+        use crate::lab::{LabConfig, LabRuntime};
+        use crate::remote::NodeId;
+        use crate::runtime::reactor_model::{LabReactorModel, ReactorOperation};
+        use crate::trace::distributed::{CausalOrder, LogicalClockMode, LogicalTime, VectorClock};
+        use crate::trace::event::{
+            IoRegistrationAction, IoRegistrationTrace, decode_io_registration_trace,
+        };
+        use crate::trace::TraceEvent;
+        use crate::types::Budget;
+
+        fn runtime_with_model(causal: bool) -> (LabRuntime, Arc<LabReactorModel>, IoDriverHandle) {
+            let config = LabConfig::new(173).max_steps(128);
+            let mut lab = if causal {
+                LabRuntime::new_with_task_causality(config)
+            } else {
+                LabRuntime::new(config)
+            };
+            let model = Arc::new(LabReactorModel::new());
+            let driver = IoDriverHandle::new(model.clone());
+            lab.state.set_io_driver(driver.clone());
+            (lab, model, driver)
+        }
+
+        fn records(events: &[TraceEvent]) -> Vec<(IoRegistrationTrace, &TraceEvent)> {
+            events
+                .iter()
+                .filter_map(|event| {
+                    decode_io_registration_trace(event)
+                        .expect("driver records must use the supported private envelope")
+                        .map(|record| (record, event))
+                })
+                .collect()
+        }
+
+        #[test]
+        fn lifecycle_records_actual_interest_generations_and_task_clock_only_when_enabled() {
+            for causal in [false, true] {
+                let _host = Cx::set_current(None);
+                let (mut lab, model, driver) = runtime_with_model(causal);
+                let root = lab.state.create_root_region(Budget::INFINITE);
+                let completed = Arc::new(AtomicBool::new(false));
+                let finished = completed.clone();
+                let (task, _join) = lab
+                    .state
+                    .create_task(root, Budget::INFINITE, async move {
+                        let cx = Cx::current().unwrap();
+                        let driver = cx.io_driver_handle().unwrap();
+                        let before = cx.logical_now();
+                        let waker = Waker::noop();
+                        let mut registration = driver
+                            .register(&TestFdSource, Interest::READABLE, waker.clone())
+                            .unwrap();
+                        registration.set_interest(Interest::WRITABLE).unwrap();
+                        assert!(registration.rearm(Interest::READABLE, waker).unwrap());
+                        assert!(
+                            registration
+                                .rearm_accumulating(Interest::WRITABLE, waker)
+                                .unwrap()
+                        );
+                        assert_eq!(
+                            registration.interest(),
+                            Interest::READABLE | Interest::WRITABLE
+                        );
+                        registration.deregister().unwrap();
+                        drop(
+                            driver
+                                .register(&TestFdSource, Interest::READABLE, waker.clone())
+                                .unwrap(),
+                        );
+                        if !causal {
+                            assert_eq!(cx.logical_now(), before, "legacy I/O must not tick clocks");
+                        }
+                        finished.store(true, Ordering::SeqCst);
+                    })
+                    .unwrap();
+                lab.scheduler.lock().schedule(task, 0);
+                lab.run_until_quiescent();
+                assert!(completed.load(Ordering::SeqCst), "task assertions must complete");
+                assert!(lab.is_quiescent());
+                assert!(driver.is_empty());
+                assert_eq!(model.registration_count(), 0);
+                let events = lab.trace().snapshot();
+                let observed = records(&events);
+                if !causal {
+                    assert!(observed.is_empty(), "legacy traces keep their existing event stream");
+                    continue;
+                }
+                use IoRegistrationAction::{Rearm, Register, Retire};
+                let expected = [
+                    (Register, Interest::READABLE),
+                    (Rearm, Interest::WRITABLE),
+                    (Rearm, Interest::READABLE),
+                    (Rearm, Interest::READABLE | Interest::WRITABLE),
+                    (Retire, Interest::READABLE | Interest::WRITABLE),
+                    (Register, Interest::READABLE),
+                    (Retire, Interest::READABLE),
+                ];
+                assert_eq!(observed.len(), expected.len());
+                for ((record, event), (action, interest)) in observed.iter().zip(expected) {
+                    assert_eq!(record.actor, task);
+                    assert_eq!(record.action, action);
+                    assert_eq!(record.interest, interest.bits());
+                    assert!(matches!(event.logical_time, Some(LogicalTime::Vector(_))));
+                }
+                assert!(observed[..5].iter().all(|(record, _)| record.token == observed[0].0.token));
+                assert_eq!(observed[5].0.token, observed[6].0.token);
+                assert_ne!(observed[0].0.token, observed[5].0.token, "slot generations survive reuse");
+                for pair in observed.windows(2) {
+                    assert_eq!(
+                        pair[0].1.logical_time.as_ref().unwrap().causal_order(
+                            pair[1].1.logical_time.as_ref().unwrap()
+                        ),
+                        CausalOrder::Before
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn refused_mutations_emit_nothing_and_backend_error_retires_local_slot_once() {
+            let _host = Cx::set_current(None);
+            let (mut lab, model, driver) = runtime_with_model(true);
+            let root = lab.state.create_root_region(Budget::INFINITE);
+            let failures = model.clone();
+            let completed = Arc::new(AtomicBool::new(false));
+            let finished = completed.clone();
+            let (task, _join) = lab
+                .state
+                .create_task(root, Budget::INFINITE, async move {
+                    let driver = Cx::current().unwrap().io_driver_handle().unwrap();
+                    failures
+                        .fail_next(ReactorOperation::Register, None, io::ErrorKind::Other)
+                        .unwrap();
+                    assert!(
+                        driver
+                            .register(&TestFdSource, Interest::READABLE, Waker::noop().clone())
+                            .is_err()
+                    );
+                    let mut registration = driver
+                        .register(&TestFdSource, Interest::READABLE, Waker::noop().clone())
+                        .unwrap();
+                    let token = registration.token();
+                    failures
+                        .fail_next(ReactorOperation::Modify, Some(token), io::ErrorKind::Other)
+                        .unwrap();
+                    assert!(registration.set_interest(Interest::WRITABLE).is_err());
+                    failures
+                        .fail_next(ReactorOperation::Modify, Some(token), io::ErrorKind::Other)
+                        .unwrap();
+                    assert!(registration.rearm(Interest::WRITABLE, Waker::noop()).is_err());
+                    assert_eq!(registration.interest(), Interest::READABLE);
+                    for _ in 0..2 {
+                        failures
+                            .fail_next(
+                                ReactorOperation::Deregister,
+                                Some(token),
+                                io::ErrorKind::Other,
+                            )
+                            .unwrap();
+                    }
+                    // Both explicit attempts fail. Drop retries the backend, but
+                    // the first attempt has already retired the local table slot.
+                    assert!(registration.deregister().is_err());
+                    assert!(driver.is_empty());
+                    assert_eq!(failures.registration_count(), 0);
+                    finished.store(true, Ordering::SeqCst);
+                })
+                .unwrap();
+            lab.scheduler.lock().schedule(task, 0);
+            lab.run_until_quiescent();
+            assert!(completed.load(Ordering::SeqCst));
+            assert!(driver.is_empty());
+            assert_eq!(model.registration_count(), 0);
+            let events = lab.trace().snapshot();
+            let observed = records(&events);
+            assert_eq!(observed.len(), 2);
+            assert_eq!(observed[0].0.action, IoRegistrationAction::Register);
+            assert_eq!(observed[1].0.action, IoRegistrationAction::Retire);
+            assert_eq!(observed[0].0.token, observed[1].0.token);
+            assert!(observed.iter().all(|(record, _)| {
+                record.actor == task && record.interest == Interest::READABLE.bits()
+            }));
+        }
+
+        #[test]
+        fn foreign_dispatcher_and_off_task_cleanup_do_not_borrow_a_creator_clock() {
+            let _host = Cx::set_current(None);
+            let (mut lab, model, driver) = runtime_with_model(true);
+            let root = lab.state.create_root_region(Budget::INFINITE);
+            let slot = Arc::new(Mutex::new(None));
+            let published = slot.clone();
+            let completed = Arc::new(AtomicBool::new(false));
+            let finished = completed.clone();
+            let (task, _join) = lab
+                .state
+                .create_task(root, Budget::INFINITE, async move {
+                    let cx = Cx::current().unwrap();
+                    let before = cx.logical_now();
+                    let foreign = IoDriverHandle::new(Arc::new(LabReactor::new()));
+                    let mut unrelated = foreign
+                        .register(&TestFdSource, Interest::READABLE, Waker::noop().clone())
+                        .unwrap();
+                    unrelated.set_interest(Interest::WRITABLE).unwrap();
+                    assert!(unrelated.rearm(Interest::READABLE, Waker::noop()).unwrap());
+                    drop(unrelated);
+                    assert_eq!(cx.logical_now(), before, "foreign operations have no task evidence");
+                    *published.lock() = Some(
+                        cx.io_driver_handle()
+                            .unwrap()
+                            .register(&TestFdSource, Interest::READABLE, Waker::noop().clone())
+                            .unwrap(),
+                    );
+                    finished.store(true, Ordering::SeqCst);
+                })
+                .unwrap();
+            let source_cx = lab.state.task(task).unwrap().cx.as_ref().unwrap().clone();
+            lab.scheduler.lock().schedule(task, 0);
+            lab.run_until_idle();
+            assert!(completed.load(Ordering::SeqCst));
+            assert_eq!(driver.waker_count(), 1);
+            let clock = source_cx.logical_now();
+            let event_count = lab.trace().total_pushed();
+            let mut registration = slot.lock().take().unwrap();
+            registration.set_interest(Interest::WRITABLE).unwrap();
+            drop(registration);
+            assert_eq!(source_cx.logical_now(), clock, "no retained creator context");
+            assert_eq!(lab.trace().total_pushed(), event_count, "no fabricated actor event");
+            assert!(driver.is_empty());
+            assert_eq!(model.registration_count(), 0);
+            assert!(lab.is_quiescent());
+            let events = lab.trace().snapshot();
+            let observed = records(&events);
+            assert_eq!(observed.len(), 1);
+            assert_eq!(observed[0].0.action, IoRegistrationAction::Register);
+            assert_eq!(observed[0].0.actor, task);
+        }
+
+
+        struct CallbackWitness {
+            driver: Weak<Mutex<IoDriver>>,
+            trace: crate::trace::TraceBufferHandle,
+            action: IoRegistrationAction,
+            observed: Arc<AtomicBool>,
+        }
+
+        impl Wake for CallbackWitness {
+            fn wake(self: Arc<Self>) {}
+        }
+
+        impl Drop for CallbackWitness {
+            fn drop(&mut self) {
+                let driver = self.driver.upgrade().unwrap();
+                assert!(driver.try_lock().is_some(), "Waker drop must run outside the driver gate");
+                let events = self.trace.snapshot();
+                assert!(
+                    records(&events).iter().any(|(record, _)| record.action == self.action),
+                    "the committed operation must be visible before its Waker is destroyed"
+                );
+                self.observed.store(true, Ordering::SeqCst);
+            }
+        }
+
+        #[test]
+        fn mutation_trace_is_visible_before_out_of_lock_waker_destructors() {
+            let _host = Cx::set_current(None);
+            let (mut lab, model, driver) = runtime_with_model(true);
+            let root = lab.state.create_root_region(Budget::INFINITE);
+            let rearmed = Arc::new(AtomicBool::new(false));
+            let retired = Arc::new(AtomicBool::new(false));
+            let saw_rearm = rearmed.clone();
+            let saw_retire = retired.clone();
+            let completed = Arc::new(AtomicBool::new(false));
+            let finished = completed.clone();
+            let (task, _join) = lab
+                .state
+                .create_task(root, Budget::INFINITE, async move {
+                    let cx = Cx::current().unwrap();
+                    let driver = cx.io_driver_handle().unwrap();
+                    let make_waker = |action, observed| {
+                        Waker::from(Arc::new(CallbackWitness {
+                            driver: Arc::downgrade(&driver.inner),
+                            trace: cx.trace_buffer().unwrap(),
+                            action,
+                            observed,
+                        }))
+                    };
+                    let mut registration = driver
+                        .register(
+                            &TestFdSource,
+                            Interest::READABLE,
+                            make_waker(IoRegistrationAction::Rearm, saw_rearm),
+                        )
+                        .unwrap();
+                    let replacement = make_waker(IoRegistrationAction::Retire, saw_retire);
+                    assert!(registration.rearm(Interest::WRITABLE, &replacement).unwrap());
+                    drop(replacement);
+                    drop(registration);
+                    finished.store(true, Ordering::SeqCst);
+                })
+                .unwrap();
+            lab.scheduler.lock().schedule(task, 0);
+            lab.run_until_quiescent();
+            assert!(completed.load(Ordering::SeqCst));
+            assert!(rearmed.load(Ordering::SeqCst));
+            assert!(retired.load(Ordering::SeqCst));
+            assert!(driver.is_empty());
+            assert_eq!(model.registration_count(), 0);
+        }
+
+        #[test]
+        fn drop_retires_io_when_clock_overflows_or_is_already_unwinding() {
+            for already_unwinding in [false, true] {
+                let _host = Cx::set_current(None);
+                let (mut lab, model, driver) = runtime_with_model(true);
+                let root = lab.state.create_root_region(Budget::INFINITE);
+                let completed = Arc::new(AtomicBool::new(false));
+                let finished = completed.clone();
+                let (task, _join) = lab
+                    .state
+                    .create_task(root, Budget::INFINITE, async move {
+                        let cx = Cx::current().unwrap();
+                        let driver = cx.io_driver_handle().unwrap();
+                        let registration = driver
+                            .register(&TestFdSource, Interest::READABLE, Waker::noop().clone())
+                            .unwrap();
+                        let node = NodeId::new("exhausted-io-drop");
+                        let exhausted = cx.clone().with_logical_clock(
+                            LogicalClockMode::Vector { node: node.clone() }.build_handle(None),
+                        );
+                        let mut time = VectorClock::new();
+                        time.set(&node, u64::MAX - 1);
+                        let _ = exhausted.logical_receive(&LogicalTime::Vector(time));
+                        let result = {
+                            let _current = Cx::set_current(Some(exhausted));
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                let registration = registration;
+                                if already_unwinding {
+                                    panic!("unrelated panic while I/O is registered");
+                                }
+                                drop(registration);
+                            }))
+                        };
+                        let payload = result.expect_err("the original panic must propagate");
+                        if already_unwinding {
+                            assert_eq!(
+                                payload.downcast_ref::<&str>(),
+                                Some(&"unrelated panic while I/O is registered")
+                            );
+                        }
+                        assert!(driver.is_empty(), "unwinding must retire the local I/O slot");
+                        finished.store(true, Ordering::SeqCst);
+                    })
+                    .unwrap();
+                lab.scheduler.lock().schedule(task, 0);
+                lab.run_until_quiescent();
+                assert!(completed.load(Ordering::SeqCst));
+                assert!(lab.is_quiescent());
+                assert!(driver.is_empty());
+                assert_eq!(model.registration_count(), 0);
+                let events = lab.trace().snapshot();
+                let observed = records(&events);
+                assert_eq!(observed.len(), 1, "cleanup without a valid clock invents no evidence");
+                assert_eq!(observed[0].0.action, IoRegistrationAction::Register);
+                assert_eq!(observed[0].0.actor, task);
+            }
         }
     }
 

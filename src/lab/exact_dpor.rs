@@ -18,15 +18,17 @@
 //! # Instrumentation boundary
 //!
 //! Guidance uses typed resource footprints and task attribution. For synchronous
-//! timer registration and cancellation, the exact single-worker capture combines
-//! the validated dispatch with the producer's task-vector clock. Neither a timer
-//! id nor its deadline establishes ownership or cross-task happens-before.
+//! timer registration and cancellation, and I/O registration, rearm and local
+//! retirement, the exact single-worker capture combines the validated dispatch
+//! with the producer's task-vector clock. I/O lifecycle records additionally
+//! identify the exact task generation. Neither a resource id nor its deadline
+//! establishes ownership or cross-task happens-before.
 //! A plain `Cx::trace` message has no resource footprint. Channel or lock clock
 //! propagation alone does not describe the application's shared state accesses.
-//! External timer firing, I/O, monitor and link events remain outside this
-//! additional attribution. A cancellation event naming another task also cannot
-//! stand in for an effect performed by the current dispatch. External trace
-//! writers are outside the admitted single-worker workload model.
+//! External timer firing, I/O readiness/results, monitor and link events remain
+//! outside this additional attribution. A cancellation event naming another
+//! task also cannot stand in for an effect performed by the current dispatch.
+//! External trace writers are outside the admitted single-worker workload model.
 //!
 //! Checked obligations supply real built-in effects: reserve and settlement
 //! mutate both the obligation and the owning region's shared quota. This
@@ -189,7 +191,8 @@ pub enum ExactDporAnalysis {
     TraceLimit,
     /// The trace's event-pair count exceeds the caller's analysis bound.
     PairLimit,
-    /// Sequence order or causal poll/dispatch attribution was inconsistent.
+    /// Sequence order, a reserved lifecycle record, or causal dispatch attribution
+    /// was inconsistent.
     InvalidDispatchTrace,
 }
 
@@ -369,16 +372,88 @@ impl ExactDporExplorer {
     pub fn explore_until<F, P>(
         &self,
         factory: F,
-        mut should_stop: P,
+        should_stop: P,
     ) -> Result<ExactDporReport, ExactDporConfigError>
     where
         F: Fn(&mut LabRuntime),
         P: FnMut(&ExactDporRun) -> bool,
     {
+        self.explore_until_with_context(
+            || (LabRuntime::new_with_task_causality(self.config.clone()), ()),
+            |runtime, _| factory(runtime),
+            should_stop,
+        )
+    }
+
+    /// Explores with a fresh stateful readiness model attached to every run.
+    ///
+    /// The factory receives the runtime and its actual I/O backend. Configure
+    /// the same model mode and script in every invocation, keeping all mutable
+    /// workload state fresh. This admits one-shot rearming, edge activity and
+    /// scripted source failures while retaining task-level causal capture.
+    /// The model does not infer socket contents or instrument arbitrary memory.
+    ///
+    /// Complete dispatch receipts keep the existing format: they do not encode
+    /// the model mode or script. Reconstruct them with
+    /// [`LabRuntime::with_reactor_model_and_task_causality`] before using
+    /// [`LabRuntime::run_forced_schedule`]. A different I/O script is a different
+    /// workload even if its dispatch choices happen to match.
+    ///
+    /// # Errors
+    /// Uses the same pre-execution admission as [`Self::explore`].
+    pub fn explore_with_reactor_model<F>(
+        &self,
+        mode: crate::runtime::reactor_model::ReadinessMode,
+        factory: F,
+    ) -> Result<ExactDporReport, ExactDporConfigError>
+    where
+        F: Fn(&mut LabRuntime, &std::sync::Arc<crate::runtime::reactor_model::LabReactorModel>),
+    {
+        self.explore_until_with_reactor_model(mode, factory, |_| false)
+    }
+
+    /// Stops model-backed exploration after the caller's predicate accepts a run.
+    ///
+    /// This preserves [`Self::explore_until`]'s frontier and capture checks.
+    /// Each fresh runtime installs its model and causal policy before the
+    /// factory is called, so changing I/O models never requires replacing the
+    /// captured runtime. The factory must not replace or drive that runtime.
+    /// See [`Self::explore_with_reactor_model`] for replay requirements.
+    ///
+    /// # Errors
+    /// Uses the same pre-execution admission as [`Self::explore`].
+    pub fn explore_until_with_reactor_model<F, P>(
+        &self,
+        mode: crate::runtime::reactor_model::ReadinessMode,
+        factory: F,
+        should_stop: P,
+    ) -> Result<ExactDporReport, ExactDporConfigError>
+    where
+        F: Fn(&mut LabRuntime, &std::sync::Arc<crate::runtime::reactor_model::LabReactorModel>),
+        P: FnMut(&ExactDporRun) -> bool,
+    {
+        self.explore_until_with_context(
+            || LabRuntime::with_reactor_model_and_task_causality(self.config.clone(), mode),
+            factory,
+            should_stop,
+        )
+    }
+
+    fn explore_until_with_context<C, B, F, P>(
+        &self,
+        build: B,
+        factory: F,
+        mut should_stop: P,
+    ) -> Result<ExactDporReport, ExactDporConfigError>
+    where
+        B: Fn() -> (LabRuntime, C),
+        F: Fn(&mut LabRuntime, &C),
+        P: FnMut(&ExactDporRun) -> bool,
+    {
         self.validate()?;
-        let initial = LabRuntime::new_with_task_causality(self.config.clone());
+        let initial = build();
         let mut pending = VecDeque::from([Candidate {
-            prefix: initial.exact_schedule_empty_prefix(),
+            prefix: initial.0.exact_schedule_empty_prefix(),
             backtrack: None,
         }]);
         let mut first = Some(initial);
@@ -394,12 +469,10 @@ impl ExactDporExplorer {
             };
             frontier.decisions -= candidate.prefix.decisions.len();
             frontier.choices -= prefix_choices(&candidate.prefix);
-            let mut runtime = first
-                .take()
-                .unwrap_or_else(|| LabRuntime::new_with_task_causality(self.config.clone()));
+            let (mut runtime, context) = first.take().unwrap_or_else(&build);
             let causality = runtime.state.task_causality_runtime();
             let trace = runtime.trace().clone();
-            factory(&mut runtime);
+            factory(&mut runtime, &context);
             let replaced = causality.is_none()
                 || runtime.state.task_causality_runtime() != causality
                 || !runtime.trace().shares_storage_with(&trace);
@@ -502,11 +575,13 @@ impl ExactDporExplorer {
         let Some(dispatches) = attribute_events(&events, ranges, run) else {
             return ExactDporAnalysis::InvalidDispatchTrace;
         };
-        let timer_actors = timer_dispatch_actors(&events, &dispatches, run);
+        let Some(actors) = resource_dispatch_actors(&events, &dispatches, run) else {
+            return ExactDporAnalysis::InvalidDispatchTrace;
+        };
         // This detector compares pairs, rather than the cubic immediate-race
         // search. Both its trace/clock input and possible pair output have been
         // admitted before construction. No partial trace is analyzed.
-        let Some(detector) = RaceDetector::from_trace_with_timer_actors(&events, &timer_actors)
+        let Some(detector) = RaceDetector::from_trace_with_resource_actors(&events, &actors)
         else {
             return ExactDporAnalysis::InvalidDispatchTrace;
         };
@@ -624,44 +699,65 @@ fn scheduler_event(kind: TraceEventKind) -> bool {
     )
 }
 
-// Sleep's opt-in task-causal producer stamps these synchronous effects.
+// The opt-in timer and I/O producers stamp synchronous resource effects.
 // Combine that stamp with the validated single-worker dispatch and full arena
 // generation. Unstamped events and unrelated clock components provide no actor
 // evidence. Never assign firing/readiness, asynchronous delivery, or arbitrary
 // messages to a nearby dispatched task.
-fn timer_dispatch_actors(
+fn resource_dispatch_actors(
     events: &[TraceEvent],
     dispatches: &[Option<usize>],
     run: &ExactScheduleRun,
-) -> Vec<Option<TaskId>> {
+) -> Option<Vec<Option<TaskId>>> {
+    if events.len() != dispatches.len() {
+        return None;
+    }
     events
         .iter()
         .zip(dispatches)
-        .map(|(event, dispatch)| match (&event.kind, &event.data) {
-            (
-                TraceEventKind::TimerScheduled,
-                TraceData::Timer {
-                    deadline: Some(_),
-                    ..
-                },
-            )
-            | (
-                TraceEventKind::TimerCancelled,
-                TraceData::Timer { deadline: None, .. },
-            ) => {
+        .map(|(event, dispatch)| {
+            let registration = crate::trace::event::decode_io_registration_trace(event).ok()?;
+            let timer = matches!(
+                (&event.kind, &event.data),
+                (
+                    TraceEventKind::TimerScheduled,
+                    TraceData::Timer {
+                        deadline: Some(_),
+                        ..
+                    },
+                ) | (
+                    TraceEventKind::TimerCancelled,
+                    TraceData::Timer { deadline: None, .. },
+                )
+            );
+            if !timer && registration.is_none() {
+                return Some(None);
+            }
+            let actor = (|| {
                 let decision = (*dispatch)?;
                 let Some(LogicalTime::Vector(clock)) = &event.logical_time else {
                     return None;
                 };
-                let (index, generation) = run.execution.decisions[decision]
+                let (index, generation) = run
+                    .execution
+                    .decisions
+                    .get(decision)?
                     .selected()
                     .task()
                     .unpack();
                 let actor = TaskId::from_arena(crate::util::ArenaIndex::new(index, generation));
                 let component = NodeId::new(format!("lab-task:{:016x}", actor.as_u64()));
                 (clock.get(&component) != 0).then_some(actor)
+            })();
+            if let Some(registration) = registration {
+                // A producer record is a typed claim about a committed effect.
+                // Refuse analysis when it lacks the exact dispatch evidence;
+                // treating it as an ordinary annotation could hide a conflict.
+                if actor != Some(registration.actor) {
+                    return None;
+                }
             }
-            _ => None,
+            Some(actor)
         })
         .collect()
 }

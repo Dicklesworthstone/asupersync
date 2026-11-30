@@ -170,6 +170,116 @@ pub(crate) fn decode_obligation_handoff(
     Ok(Some(handoff))
 }
 
+/// Task-local changes to the owning driver's registration table. Retirement
+/// means removal from that table, not proof of successful backend cancellation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IoRegistrationAction {
+    Register,
+    Rearm,
+    Retire,
+}
+
+impl IoRegistrationAction {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Register => "register",
+            Self::Rearm => "rearm",
+            Self::Retire => "retire",
+        }
+    }
+}
+
+/// Private, versioned lifecycle evidence in the established UserTrace envelope.
+/// The actor and token retain their complete generations. Only task-causal lab
+/// operations on the current task's physical dispatcher produce these records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IoRegistrationTrace {
+    pub(crate) actor: TaskId,
+    pub(crate) token: u64,
+    pub(crate) interest: u8,
+    pub(crate) action: IoRegistrationAction,
+}
+
+const IO_REGISTRATION_TRACE_PREFIX: &str = "io_registration_v1 ";
+const MAX_IO_REGISTRATION_TRACE_BYTES: usize = 128;
+
+impl IoRegistrationTrace {
+    pub(crate) fn to_message(self) -> String {
+        let actor = self.actor.arena_index();
+        format!(
+            "{IO_REGISTRATION_TRACE_PREFIX}{}:{};{};{};{}",
+            actor.index(),
+            actor.generation(),
+            self.token,
+            self.action.as_str(),
+            self.interest,
+        )
+    }
+}
+
+/// Decode only the reserved registration namespace. This establishes bounded,
+/// canonical syntax; it does not establish that the actor ran the operation.
+/// Exact exploration additionally validates dispatch and task-vector evidence.
+pub(crate) fn decode_io_registration_trace(
+    event: &TraceEvent,
+) -> Result<Option<IoRegistrationTrace>, &'static str> {
+    let TraceData::Message(message) = &event.data else {
+        return Ok(None);
+    };
+    if !message.starts_with("io_registration_v") {
+        return Ok(None);
+    }
+    if event.kind != TraceEventKind::UserTrace || event.version != TRACE_EVENT_SCHEMA_VERSION {
+        return Err("I/O registration requires the supported UserTrace envelope");
+    }
+    if message.len() > MAX_IO_REGISTRATION_TRACE_BYTES {
+        return Err("I/O registration message exceeds 128 bytes");
+    }
+    let payload = message
+        .strip_prefix(IO_REGISTRATION_TRACE_PREFIX)
+        .ok_or("unsupported I/O registration message version")?;
+    let mut parts = payload.split(';');
+    let (index, generation) = parts
+        .next()
+        .and_then(|actor| actor.split_once(':'))
+        .ok_or("invalid I/O registration actor")?;
+    let index = index
+        .parse::<u32>()
+        .map_err(|_| "invalid I/O registration actor index")?;
+    let generation = generation
+        .parse::<u32>()
+        .map_err(|_| "invalid I/O registration actor generation")?;
+    let token = parts
+        .next()
+        .ok_or("missing I/O registration token")?
+        .parse::<u64>()
+        .map_err(|_| "invalid I/O registration token")?;
+    let action = match parts.next() {
+        Some("register") => IoRegistrationAction::Register,
+        Some("rearm") => IoRegistrationAction::Rearm,
+        Some("retire") => IoRegistrationAction::Retire,
+        _ => return Err("invalid I/O registration action"),
+    };
+    let interest = parts
+        .next()
+        .ok_or("missing I/O registration interest")?
+        .parse::<u8>()
+        .map_err(|_| "invalid I/O registration interest")?;
+    if parts.next().is_some() {
+        return Err("unexpected I/O registration fields");
+    }
+    let record = IoRegistrationTrace {
+        actor: TaskId::from_arena(crate::util::ArenaIndex::new(index, generation)),
+        token,
+        interest,
+        action,
+    };
+    if record.to_message() != *message {
+        return Err("noncanonical I/O registration fields");
+    }
+    Ok(Some(record))
+}
+
 /// Browser trace event category for deterministic diagnostics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "full-serialization", derive(Serialize, Deserialize))]

@@ -260,36 +260,44 @@ impl RaceDetector {
         Self::from_trace_with_actor_overrides(events, |_, _| None)
     }
 
-    /// Use execution witnesses for synchronous timer registration and cancellation.
+    /// Use execution witnesses for synchronous timer and I/O registration effects.
     ///
     /// The exact lab explorer supplies the task whose validated dispatch emitted
-    /// each admitted timer event. A timer id or its deadline alone never identifies
-    /// an actor. Missing actors stay unknown, and external firing/readiness events
-    /// cannot receive an override through this path.
+    /// each admitted event. An I/O lifecycle record must also name that exact
+    /// task generation. Resource identity alone never identifies an actor.
+    /// Missing actors stay unknown, and external firing/readiness events cannot
+    /// receive an override through this path.
     ///
     /// These actors establish only dispatch-local program order. Existing logical
     /// clocks remain the sole cross-task happens-before evidence: no clock is
-    /// synthesized from trace position, virtual time, or the timer resource.
-    pub(crate) fn from_trace_with_timer_actors(
+    /// synthesized from trace position, virtual time, or a shared resource.
+    pub(crate) fn from_trace_with_resource_actors(
         events: &[TraceEvent],
         actors: &[Option<TaskId>],
     ) -> Option<Self> {
         if events.len() != actors.len()
             || events.iter().zip(actors).any(|(event, actor)| {
-                actor.is_some()
-                    && !matches!(
-                        (&event.kind, &event.data),
-                        (
-                            TraceEventKind::TimerScheduled,
-                            TraceData::Timer {
-                                deadline: Some(_),
-                                ..
-                            }
-                        ) | (
-                            TraceEventKind::TimerCancelled,
-                            TraceData::Timer { deadline: None, .. }
-                        )
+                let Some(actor) = actor else {
+                    return false;
+                };
+                let timer = matches!(
+                    (&event.kind, &event.data),
+                    (
+                        TraceEventKind::TimerScheduled,
+                        TraceData::Timer {
+                            deadline: Some(_),
+                            ..
+                        }
+                    ) | (
+                        TraceEventKind::TimerCancelled,
+                        TraceData::Timer { deadline: None, .. }
                     )
+                );
+                let registration = super::event::decode_io_registration_trace(event)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|registration| registration.actor == *actor);
+                !timer && !registration
             })
         {
             return None;

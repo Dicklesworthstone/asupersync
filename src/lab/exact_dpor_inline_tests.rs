@@ -798,3 +798,572 @@ fn unclocked_timers_and_completion_events_do_not_gain_dispatch_authority() {
     assert_eq!(report.runs[0].analysis, ExactDporAnalysis::Analyzed);
     assert_eq!(report.statistics.queued, 0);
 }
+
+#[cfg(unix)]
+mod modeled_io {
+    use super::*;
+    use crate::runtime::IoRegistration;
+    use crate::runtime::reactor::{Interest, Reactor};
+    use crate::runtime::reactor_model::{LabReactorModel, ReadinessMode};
+    use crate::trace::distributed::VectorClock;
+    use crate::trace::event::{
+        IoRegistrationAction, IoRegistrationTrace, decode_io_registration_trace,
+    };
+    use std::future::Future;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    // Both tasks change the actual same registration's interest and installed
+    // waker. The ordinary mutex only protects Rust borrows; it contributes no
+    // task-causal handoff. Initial setup runs outside any task and supplies no
+    // lifecycle actor. The final task retires the shared registration.
+    fn install_rearm_competitors(
+        runtime: &mut LabRuntime,
+        model: &Arc<LabReactorModel>,
+        output: Arc<Mutex<Vec<u8>>>,
+    ) {
+        let driver = runtime.state.io_driver_handle().unwrap();
+        let registration = Arc::new(Mutex::new(Some(
+            driver
+                .register(&std::io::stdin(), Interest::READABLE, Waker::noop().clone())
+                .unwrap(),
+        )));
+        let region = runtime.state.create_root_region(Budget::INFINITE);
+        for label in 0..2_u8 {
+            let registration = Arc::clone(&registration);
+            let model = Arc::clone(model);
+            let output = Arc::clone(&output);
+            let (task, _join) = runtime
+                .state
+                .create_task(
+                    region,
+                    Budget::INFINITE,
+                    std::future::poll_fn(move |task_cx| {
+                        let interest = if label == 0 {
+                            Interest::READABLE
+                        } else {
+                            Interest::WRITABLE
+                        };
+                        let retired = {
+                            let mut shared = registration.lock();
+                            let registration = shared.as_mut().unwrap();
+                            assert!(registration.rearm(interest, task_cx.waker()).unwrap());
+                            assert_eq!(registration.interest(), interest);
+                            assert!(model.is_armed(registration.token()).unwrap());
+                            let mut output = output.lock();
+                            output.push(label);
+                            if output.len() == 2 {
+                                shared.take()
+                            } else {
+                                None
+                            }
+                        };
+                        // Retire inside the witnessed final dispatch, without
+                        // depending on when the scheduler destroys its future.
+                        drop(retired);
+                        Poll::Ready(())
+                    }),
+                )
+                .unwrap();
+            runtime.scheduler.lock().schedule(task, 0);
+        }
+    }
+
+    #[test]
+    fn shared_registration_rearm_guidance_reorders_real_io_and_replays() {
+        let config = LabConfig::new(2);
+        let observations = RefCell::new(Vec::new());
+        let captures = RefCell::new(Vec::new());
+        let models = RefCell::new(Vec::new());
+        let report = ExactDporExplorer::new(config.clone(), limits())
+            .explore_with_reactor_model(ReadinessMode::OneShot, |runtime, model| {
+                assert_eq!(model.registration_count(), 0);
+                let output = Arc::new(Mutex::new(Vec::new()));
+                install_rearm_competitors(runtime, model, Arc::clone(&output));
+                observations.borrow_mut().push(output);
+                captures.borrow_mut().push(runtime.trace().clone());
+                models.borrow_mut().push(Arc::clone(model));
+            })
+            .unwrap();
+
+        assert_eq!(report.termination, ExactDporTermination::GuidanceQueueEmpty);
+        assert_eq!(report.runs.len(), 2);
+        assert_eq!(report.statistics.queued, 1);
+        assert_eq!(*observations.borrow()[0].lock(), vec![0, 1]);
+        assert_eq!(*observations.borrow()[1].lock(), vec![1, 0]);
+        assert!(!Arc::ptr_eq(&models.borrow()[0], &models.borrow()[1]));
+        assert!(models.borrow().iter().all(|model| model.registration_count() == 0));
+        assert!(report.runs.iter().all(|run| {
+            run.analysis == ExactDporAnalysis::Analyzed
+                && run.execution.termination == ExactScheduleTermination::Quiescent
+                && run.execution.lab.lab_test_passed()
+        }));
+
+        let source = captures.borrow()[0].snapshot();
+        // The private record does not grant standalone trace analysis the
+        // sealed dispatch evidence required to authorize its actor.
+        assert!(RaceDetector::from_trace(&source).is_race_free());
+        let effects: Vec<_> = source
+            .iter()
+            .filter_map(|event| decode_io_registration_trace(event).unwrap())
+            .collect();
+        assert_eq!(
+            effects.iter().map(|effect| effect.action).collect::<Vec<_>>(),
+            vec![
+                IoRegistrationAction::Rearm,
+                IoRegistrationAction::Rearm,
+                IoRegistrationAction::Retire,
+            ]
+        );
+        assert!(effects.iter().all(|effect| effect.token == effects[0].token));
+        assert_ne!(effects[0].actor, effects[1].actor);
+        assert_eq!(effects[2].actor, effects[1].actor);
+
+        let alternative = &report.runs[1];
+        let witness = alternative.backtrack.as_ref().unwrap();
+        assert_eq!(witness.source_run, 0);
+        assert_eq!(witness.earlier_decision, 0);
+        assert_eq!(witness.later_decision, 1);
+        for sequence in [
+            witness.earlier_event_sequence,
+            witness.later_event_sequence,
+        ] {
+            let event = source.iter().find(|event| event.seq == sequence).unwrap();
+            assert!(decode_io_registration_trace(event).unwrap().is_some());
+            assert!(matches!(event.logical_time, Some(LogicalTime::Vector(_))));
+        }
+
+        let (mut replay, model) = LabRuntime::with_reactor_model_and_task_causality(
+            config,
+            ReadinessMode::OneShot,
+        );
+        let output = Arc::new(Mutex::new(Vec::new()));
+        install_rearm_competitors(&mut replay, &model, Arc::clone(&output));
+        let receipt = alternative.execution.schedule.as_ref().unwrap();
+        let replayed = replay
+            .run_forced_schedule(receipt, ForcedScheduleLimits::new(64, 256))
+            .unwrap();
+        assert_eq!(replayed.schedule_hash, receipt.terminal_schedule_hash());
+        assert_eq!(*output.lock(), vec![1, 0]);
+        assert_eq!(model.registration_count(), 0);
+        assert!(replay.report().lab_test_passed());
+    }
+
+    #[test]
+    fn distinct_live_io_tokens_do_not_generate_guidance() {
+        // Keep both registrations alive through analysis, so the test checks
+        // distinct live tokens rather than relying on slab reuse behavior.
+        let retained = RefCell::new(Vec::new());
+        let completed = Arc::new(AtomicUsize::new(0));
+        let captures = RefCell::new(Vec::new());
+        let report = ExactDporExplorer::new(LabConfig::new(2), limits())
+            .explore_with_reactor_model(ReadinessMode::OneShot, |runtime, _model| {
+                let driver = runtime.state.io_driver_handle().unwrap();
+                let region = runtime.state.create_root_region(Budget::INFINITE);
+                for _ in 0..2 {
+                    let registration = Arc::new(Mutex::new(
+                        driver
+                            .register(
+                                &std::io::stdin(),
+                                Interest::READABLE,
+                                Waker::noop().clone(),
+                            )
+                            .unwrap(),
+                    ));
+                    retained.borrow_mut().push(Arc::clone(&registration));
+                    let finished = Arc::clone(&completed);
+                    let (task, _join) = runtime
+                        .state
+                        .create_task(
+                            region,
+                            Budget::INFINITE,
+                            std::future::poll_fn(move |task_cx| {
+                                assert!(
+                                    registration
+                                        .lock()
+                                        .rearm(Interest::READABLE, task_cx.waker())
+                                        .unwrap()
+                                );
+                                finished.fetch_add(1, Ordering::SeqCst);
+                                Poll::Ready(())
+                            }),
+                        )
+                        .unwrap();
+                    runtime.scheduler.lock().schedule(task, 0);
+                }
+                captures.borrow_mut().push(runtime.trace().clone());
+            })
+            .unwrap();
+        assert_eq!(report.termination, ExactDporTermination::GuidanceQueueEmpty);
+        assert_eq!(report.runs.len(), 1);
+        assert_eq!(report.runs[0].analysis, ExactDporAnalysis::Analyzed);
+        assert_eq!(report.statistics.queued, 0);
+        assert_eq!(completed.load(Ordering::SeqCst), 2);
+        let events = captures.borrow()[0].snapshot();
+        let effects: Vec<_> = events
+            .iter()
+            .filter_map(|event| decode_io_registration_trace(event).unwrap())
+            .collect();
+        assert_eq!(effects.len(), 2);
+        assert!(effects.iter().all(|effect| effect.action == IoRegistrationAction::Rearm));
+        assert_ne!(effects[0].token, effects[1].token);
+        drop(retained);
+    }
+
+    #[test]
+    fn causal_oneshot_registration_handoff_does_not_generate_guidance() {
+        for receiver_first in [false, true] {
+            let parked = Arc::new(AtomicBool::new(false));
+            let captures = RefCell::new(Vec::new());
+            let report = ExactDporExplorer::new(LabConfig::new(2), limits())
+                .explore_with_reactor_model(ReadinessMode::OneShot, |runtime, _model| {
+                    let driver = runtime.state.io_driver_handle().unwrap();
+                    let producer_region = runtime.state.create_root_region(Budget::INFINITE);
+                    let consumer_region = runtime.state.create_root_region(Budget::INFINITE);
+                    let (tx, mut rx) = crate::channel::oneshot::channel();
+                    let parked = Arc::clone(&parked);
+                    let producer = async move {
+                        let cx = crate::Cx::current().unwrap();
+                        let registration = std::future::poll_fn(|task_cx| {
+                            Poll::Ready(
+                                driver
+                                    .register(
+                                        &std::io::stdin(),
+                                        Interest::READABLE,
+                                        task_cx.waker().clone(),
+                                    )
+                                    .unwrap(),
+                            )
+                        })
+                        .await;
+                        tx.send(&cx, registration).unwrap();
+                    };
+                    let consumer = async move {
+                        let cx = crate::Cx::current().unwrap();
+                        let mut receive = std::pin::pin!(rx.recv(&cx));
+                        let mut registration: IoRegistration =
+                            std::future::poll_fn(|task_cx| {
+                                let result = receive.as_mut().poll(task_cx);
+                                if result.is_pending() {
+                                    parked.store(true, Ordering::SeqCst);
+                                }
+                                result
+                            })
+                            .await
+                            .unwrap();
+                        std::future::poll_fn(|task_cx| {
+                            assert!(
+                                registration
+                                    .rearm(Interest::WRITABLE, task_cx.waker())
+                                    .unwrap()
+                            );
+                            Poll::Ready(())
+                        })
+                        .await;
+                        drop(registration);
+                    };
+                    let (first, second) = if receiver_first {
+                        let (consumer_task, _join) = runtime
+                            .state
+                            .create_task(consumer_region, Budget::INFINITE, consumer)
+                            .unwrap();
+                        let (producer_task, _join) = runtime
+                            .state
+                            .create_task(producer_region, Budget::INFINITE, producer)
+                            .unwrap();
+                        (consumer_task, producer_task)
+                    } else {
+                        let (producer_task, _join) = runtime
+                            .state
+                            .create_task(producer_region, Budget::INFINITE, producer)
+                            .unwrap();
+                        let (consumer_task, _join) = runtime
+                            .state
+                            .create_task(consumer_region, Budget::INFINITE, consumer)
+                            .unwrap();
+                        (producer_task, consumer_task)
+                    };
+                    runtime.scheduler.lock().schedule(first, 0);
+                    runtime.scheduler.lock().schedule(second, 0);
+                    captures.borrow_mut().push(runtime.trace().clone());
+                })
+                .unwrap();
+            assert_eq!(parked.load(Ordering::SeqCst), receiver_first);
+            assert_eq!(report.termination, ExactDporTermination::GuidanceQueueEmpty);
+            assert_eq!(report.runs.len(), 1);
+            assert_eq!(report.runs[0].analysis, ExactDporAnalysis::Analyzed);
+            assert_eq!(report.statistics.queued, 0);
+            assert!(report.runs[0].execution.lab.lab_test_passed());
+
+            let events = captures.borrow()[0].snapshot();
+            let effects: Vec<_> = events
+                .iter()
+                .filter_map(|event| {
+                    decode_io_registration_trace(event)
+                        .unwrap()
+                        .map(|effect| (event, effect))
+                })
+                .collect();
+            assert_eq!(effects.len(), 3);
+            assert_eq!(effects[0].1.action, IoRegistrationAction::Register);
+            assert_eq!(effects[1].1.action, IoRegistrationAction::Rearm);
+            assert_eq!(effects[2].1.action, IoRegistrationAction::Retire);
+            assert_eq!(effects[0].1.token, effects[1].1.token);
+            assert_ne!(effects[0].1.actor, effects[1].1.actor);
+            assert_eq!(effects[1].1.actor, effects[2].1.actor);
+            assert_eq!(
+                effects[0]
+                    .0
+                    .logical_time
+                    .as_ref()
+                    .unwrap()
+                    .causal_order(effects[1].0.logical_time.as_ref().unwrap()),
+                crate::trace::distributed::CausalOrder::Before
+            );
+        }
+    }
+
+    #[test]
+    fn real_external_readiness_keeps_no_dispatch_actor() {
+        let (mut runtime, model) = LabRuntime::with_reactor_model_and_task_causality(
+            LabConfig::new(2),
+            ReadinessMode::OneShot,
+        );
+        let driver = runtime.state.io_driver_handle().unwrap();
+        let polls = Arc::new(AtomicUsize::new(0));
+        let task_polls = Arc::clone(&polls);
+        let completed = Arc::new(AtomicBool::new(false));
+        let task_completed = Arc::clone(&completed);
+        let task_model = Arc::clone(&model);
+        let mut registration = None;
+        let region = runtime.state.create_root_region(Budget::INFINITE);
+        let (task, _join) = runtime
+            .state
+            .create_task(
+                region,
+                Budget::INFINITE,
+                std::future::poll_fn(move |task_cx| {
+                    task_polls.fetch_add(1, Ordering::SeqCst);
+                    if registration.is_none() {
+                        let guard = driver
+                            .register(
+                                &std::io::stdin(),
+                                Interest::READABLE,
+                                task_cx.waker().clone(),
+                            )
+                            .unwrap();
+                        task_model
+                            .schedule_ready(
+                                guard.token(),
+                                Interest::READABLE,
+                                Duration::from_secs(1),
+                            )
+                            .unwrap();
+                        registration = Some(guard);
+                        return Poll::Pending;
+                    }
+                    let guard = registration.take().unwrap();
+                    assert!(!task_model.is_armed(guard.token()).unwrap());
+                    assert_eq!(
+                        task_model.readiness(guard.token()).unwrap(),
+                        Interest::READABLE
+                    );
+                    task_model
+                        .clear_ready(guard.token(), Interest::READABLE)
+                        .unwrap();
+                    drop(guard);
+                    task_completed.store(true, Ordering::SeqCst);
+                    Poll::Ready(())
+                }),
+            )
+            .unwrap();
+        runtime.scheduler.lock().schedule(task, 0);
+        let prefix = runtime.exact_schedule_empty_prefix();
+        let (run, ranges) =
+            runtime.run_exact_schedule_prefix_with_trace(&prefix, limits().execution, true);
+        assert_eq!(run.termination, ExactScheduleTermination::Quiescent);
+        assert!(run.lab.lab_test_passed());
+        assert!(completed.load(Ordering::SeqCst));
+        assert_eq!(polls.load(Ordering::SeqCst), 2);
+        assert_eq!(runtime.now(), Time::from_secs(1));
+        assert_eq!(runtime.now(), model.now());
+        assert_eq!(model.registration_count(), 0);
+
+        let events = runtime.trace().snapshot();
+        let dispatches = attribute_events(&events, &ranges, &run).unwrap();
+        let actors = resource_dispatch_actors(&events, &dispatches, &run).unwrap();
+        let mut ready = 0;
+        let mut requested = 0;
+        let mut lifecycle = 0;
+        for (event, actor) in events.iter().zip(actors) {
+            match event.kind {
+                TraceEventKind::IoReady => {
+                    ready += 1;
+                    assert!(actor.is_none());
+                }
+                TraceEventKind::IoRequested => {
+                    requested += 1;
+                    assert!(actor.is_none());
+                }
+                _ => {}
+            }
+            if let Some(effect) = decode_io_registration_trace(event).unwrap() {
+                lifecycle += 1;
+                assert_eq!(actor, Some(task));
+                assert_eq!(effect.actor, task);
+            }
+        }
+        assert_eq!(ready, 1);
+        assert_eq!(requested, 1);
+        assert_eq!(lifecycle, 2);
+    }
+
+    #[test]
+    fn model_exploration_keeps_admission_stopping_and_capture_guards() {
+        let mut invalid = limits();
+        invalid.max_trace_events = 0;
+        assert_eq!(
+            ExactDporExplorer::new(LabConfig::new(2), invalid)
+                .explore_with_reactor_model(ReadinessMode::OneShot, |_, _| {
+                    panic!("factory called before admission")
+                })
+                .unwrap_err(),
+            ExactDporConfigError::ZeroLimit
+        );
+
+        let report = ExactDporExplorer::new(LabConfig::new(2), limits())
+            .explore_until_with_reactor_model(
+                ReadinessMode::OneShot,
+                |runtime, model| {
+                    install_rearm_competitors(runtime, model, Arc::new(Mutex::new(Vec::new())));
+                },
+                |_| true,
+            )
+            .unwrap();
+        assert_eq!(report.termination, ExactDporTermination::Stopped);
+        assert_eq!(report.runs.len(), 1);
+        assert_eq!(report.runs[0].analysis, ExactDporAnalysis::Analyzed);
+        assert_eq!(report.statistics.queued, 1);
+        assert_eq!(report.pending_prefixes.len(), 1);
+
+        let report = ExactDporExplorer::new(LabConfig::new(2), limits())
+            .explore_with_reactor_model(ReadinessMode::OneShot, |runtime, _model| {
+                *runtime = LabRuntime::with_reactor_model_and_task_causality(
+                    runtime.config().clone(),
+                    ReadinessMode::OneShot,
+                )
+                .0;
+            })
+            .unwrap();
+        assert_eq!(report.termination, ExactDporTermination::Incomplete);
+        assert_eq!(report.runs[0].analysis, ExactDporAnalysis::CaptureReplaced);
+        assert!(report.runs[0].execution.schedule.is_none());
+        assert_eq!(report.statistics.queued, 0);
+    }
+
+    #[test]
+    fn invalid_private_io_actor_evidence_refuses_analysis() {
+        for case in 0..7 {
+            let report = ExactDporExplorer::new(LabConfig::new(2), limits())
+                .explore(|runtime| {
+                    let region = runtime.state.create_root_region(Budget::INFINITE);
+                    let (task, _join) = runtime
+                        .state
+                        .create_task(region, Budget::INFINITE, async move {
+                            let cx = crate::Cx::current().unwrap();
+                            let actor = cx.task_id();
+                            let arena = actor.arena_index();
+                            let wrong_generation = TaskId::from_arena(crate::util::ArenaIndex::new(
+                                arena.index(),
+                                arena.generation().wrapping_add(1),
+                            ));
+                            let mut effect = IoRegistrationTrace {
+                                actor,
+                                token: 7,
+                                interest: Interest::READABLE.bits(),
+                                action: IoRegistrationAction::Rearm,
+                            };
+                            if case == 2 {
+                                effect.actor = wrong_generation;
+                            }
+                            let message = match case {
+                                0 => "io_registration_v1 malformed".to_owned(),
+                                1 => effect.to_message().replacen(
+                                    "io_registration_v1 ",
+                                    "io_registration_v2 ",
+                                    1,
+                                ),
+                                _ => effect.to_message(),
+                            };
+                            let clock = cx.logical_tick();
+                            cx.trace_buffer().unwrap().record_event(|seq| {
+                                let mut event = TraceEvent::user_trace(seq, Time::ZERO, message)
+                                    .with_logical_time(clock);
+                                match case {
+                                    3 => {
+                                        event.logical_time = Some(LogicalTime::Vector(
+                                            VectorClock::for_node(&NodeId::new(format!(
+                                                "lab-task:{:016x}",
+                                                wrong_generation.as_u64()
+                                            ))),
+                                        ));
+                                    }
+                                    4 => {
+                                        event.logical_time =
+                                            Some(LogicalTime::Vector(VectorClock::new()));
+                                    }
+                                    5 => event.logical_time = None,
+                                    6 => event.version = u32::MAX,
+                                    _ => {}
+                                }
+                                event
+                            });
+                        })
+                        .unwrap();
+                    runtime.scheduler.lock().schedule(task, 0);
+                })
+                .unwrap();
+            assert_eq!(report.termination, ExactDporTermination::Incomplete, "{case}");
+            assert_eq!(
+                report.runs[0].analysis,
+                ExactDporAnalysis::InvalidDispatchTrace,
+                "{case}"
+            );
+            assert_eq!(report.statistics.queued, 0);
+        }
+    }
+
+    #[test]
+    fn off_dispatch_private_io_actor_evidence_refuses_analysis() {
+        let report = ExactDporExplorer::new(LabConfig::new(2), limits())
+            .explore(|runtime| {
+                let region = runtime.state.create_root_region(Budget::INFINITE);
+                let (task, _join) = runtime
+                    .state
+                    .create_task(region, Budget::INFINITE, async {})
+                    .unwrap();
+                runtime.scheduler.lock().schedule(task, 0);
+                let effect = IoRegistrationTrace {
+                    actor: task,
+                    token: 7,
+                    interest: Interest::READABLE.bits(),
+                    action: IoRegistrationAction::Rearm,
+                };
+                let clock = LogicalTime::Vector(VectorClock::for_node(&NodeId::new(format!(
+                    "lab-task:{:016x}",
+                    task.as_u64()
+                ))));
+                runtime.trace().record_event(|seq| {
+                    TraceEvent::user_trace(seq, Time::ZERO, effect.to_message())
+                        .with_logical_time(clock)
+                });
+            })
+            .unwrap();
+        assert_eq!(report.termination, ExactDporTermination::Incomplete);
+        assert_eq!(
+            report.runs[0].analysis,
+            ExactDporAnalysis::InvalidDispatchTrace
+        );
+        assert_eq!(report.statistics.queued, 0);
+    }
+}
