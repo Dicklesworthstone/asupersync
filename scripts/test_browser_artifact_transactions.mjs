@@ -1731,3 +1731,384 @@ test("localstorage: broker claim requires cross-realm exclusion before updating 
   await assert.rejects(env.first.claimBrokerWork(work, 2), error => brokerError(error, "storage_failed"));
   assert.equal((await env.first.listPendingWork())[0].completionRevision, work.completionRevision);
 });
+
+
+// Optional storage policies are enforced by the actual SDK transaction paths.
+// These tests intentionally share hosts between independently evaluated SDK
+// realms: in-process promise queues alone cannot satisfy the quota contract.
+const policyOperations = ["get", "set", "delete", "list_keys", "clear_namespace"];
+function storagePolicy(backend, namespaces = ["policy"], operations = policyOperations, limits = {}) {
+  return {
+    authority: { allowedBackends: [backend], allowedNamespaces: namespaces, allowedOperations: operations },
+    limits,
+  };
+}
+function storagePolicyError(reason) {
+  return error => {
+    assert.equal(error.code, "ASUPERSYNC_BROWSER_STORAGE_POLICY_DENIED");
+    assert.equal(error.reason, reason);
+    return true;
+  };
+}
+function policyStorage(env, backend, policy, options = {}) {
+  return new env.api.BrowserStorage({ backend, globalObject: env.host, policy, ...options });
+}
+function enablePolicyLocks(env, backend) {
+  if (backend === "localstorage") env.host.navigator = { locks };
+}
+
+for (const backend of ["localstorage", "indexeddb"]) {
+  test(backend + ": storage policy denial precedes all host probes, including derived stores", async () => {
+    const { api } = await environment(backend);
+    const touched = [];
+    const host = {};
+    for (const name of ["indexedDB", "localStorage", "navigator", "window", "document"]) {
+      Object.defineProperty(host, name, { get() { touched.push(name); throw new Error("unexpected host access"); } });
+    }
+    const options = { backend, globalObject: host, policy: {} };
+    const direct = new api.BrowserStorage(options);
+    for (const operation of [
+      () => direct.get("policy", "key"), () => direct.set("policy", "key", [1]),
+      () => direct.delete("policy", "key"), () => direct.listKeys("policy"),
+      () => direct.clearNamespace("policy"),
+      () => new api.BrowserArtifactStore({ ...options, namespace: "policy" }).listArtifacts(),
+      () => new api.BrowserArtifactStore({ ...options, namespace: "policy" }).persistArtifact(custom("one")),
+      () => new api.BrowserServiceWorkerBrokerStore({ ...options, namespace: "policy" }).registerBroker(brokerRegistration()),
+    ]) await assert.rejects(operation(), storagePolicyError("backend_denied"));
+    const noNamespace = new api.BrowserStorage({
+      ...options, policy: storagePolicy(backend, [], ["get"]),
+    });
+    await assert.rejects(noNamespace.get("policy", "key"), storagePolicyError("namespace_denied"));
+    const noOperation = new api.BrowserStorage({
+      ...options, policy: storagePolicy(backend, ["policy"], []),
+    });
+    await assert.rejects(noOperation.get("policy", "key"), storagePolicyError("operation_denied"));
+    const permitted = new api.BrowserStorage({
+      ...options, policy: storagePolicy(backend),
+    });
+    for (const key of [undefined, null, "", "   ", 42, "\ud800"]) {
+      for (const operation of [
+        () => permitted.get("policy", key), () => permitted.set("policy", key, [1]),
+        () => permitted.delete("policy", key),
+      ]) await assert.rejects(operation(), TypeError);
+    }
+    assert.deepEqual(touched, []);
+  });
+
+  test(backend + ": storage policies snapshot grants, limits and the actual host target", async () => {
+    const env = await environment(backend);
+    enablePolicyLocks(env, backend);
+    const legacy = policyStorage(env, backend, undefined);
+    await legacy.set("policy", "key", [1, 2]);
+    const policy = storagePolicy(backend, ["policy"], ["get"], { maxValueBytes: 2 });
+    const restricted = policyStorage(env, backend, policy);
+    policy.authority.allowedOperations.push("set");
+    policy.authority.allowedNamespaces.push("other");
+    policy.authority.allowedBackends.push(backend === "indexeddb" ? "localstorage" : "indexeddb");
+    policy.limits.maxValueBytes = 100;
+    restricted.policy = storagePolicy(backend, ["*"]);
+    restricted.backend = backend === "indexeddb" ? "localstorage" : "indexeddb";
+    restricted.globalObject = { get indexedDB() { throw new Error("redirected host"); },
+      get localStorage() { throw new Error("redirected host"); } };
+    assert.deepEqual(Array.from(await restricted.get("policy", "key")), [1, 2]);
+    await assert.rejects(restricted.set("policy", "key", [3]), storagePolicyError("operation_denied"));
+    await assert.rejects(restricted.get("other", "key"), storagePolicyError("namespace_denied"));
+    await legacy.set("policy", "key", [1, 2, 3]);
+    await assert.rejects(restricted.get("policy", "key"), storagePolicyError("value_too_large"));
+    assert.deepEqual(Array.from(await legacy.get("policy", "key")), [1, 2, 3]);
+  });
+
+  test(backend + ": namespace selectors include their root and colon descendants only", async () => {
+    const env = await environment(backend);
+    enablePolicyLocks(env, backend);
+    const storage = policyStorage(env, backend, storagePolicy(backend, ["cache:*"]));
+    for (const namespace of ["cache", "cache:images", "cache:images:thumbs"]) {
+      await storage.set(namespace, "key", []);
+      assert.deepEqual(Array.from(await storage.listKeys(namespace)), ["key"]);
+    }
+    for (const namespace of ["cacheable", "cache-other", "other:cache"]) {
+      await assert.rejects(storage.get(namespace, "key"), storagePolicyError("namespace_denied"));
+    }
+  });
+
+  test(backend + ": shape bounds count UTF-8 and refuse oversized arrays before reading elements", async () => {
+    const env = await environment(backend);
+    enablePolicyLocks(env, backend);
+    const storage = policyStorage(env, backend, storagePolicy(backend, ["*"], policyOperations, {
+      maxNamespaceBytes: 4, maxKeyBytes: 4, maxValueBytes: 3,
+    }));
+    let elementReads = 0;
+    const oversized = new Array(4);
+    Object.defineProperty(oversized, 0, { get() { elementReads += 1; throw new Error("must not copy"); } });
+    await assert.rejects(storage.set("ok", "key", oversized), storagePolicyError("value_too_large"));
+    assert.equal(elementReads, 0);
+    await assert.rejects(storage.set("ééé", "key", [1]), storagePolicyError("namespace_too_large"));
+    await assert.rejects(storage.set("ok", "💾x", [1]), storagePolicyError("key_too_large"));
+    await storage.set("éé", "💾", [9, 8, 7]);
+    assert.deepEqual(Array.from(await storage.get("éé", "💾")), [9, 8, 7]);
+  });
+
+  test(backend + ": logical byte quotas charge namespace, key and value per entry and roll back overwrites", async () => {
+    const env = await environment(backend);
+    enablePolicyLocks(env, backend);
+    const storage = policyStorage(env, backend, storagePolicy(backend, ["é", "other"], policyOperations, {
+      maxBytesPerNamespace: 11, maxEntriesPerNamespace: 10,
+    }));
+    // UTF-8 namespace 2 + key 4 + value 5 = 11, exactly the quota.
+    await storage.set("é", "💾", [1, 2, 3, 4, 5]);
+    await assert.rejects(storage.set("é", "b", []), storagePolicyError("bytes_exceeded"));
+    assert.deepEqual(Array.from(await storage.listKeys("é")), ["💾"]);
+    await storage.set("é", "💾", [1, 2]);
+    await storage.set("é", "b", []); // (2 + 4 + 2) + (2 + 1 + 0) = 11.
+    await assert.rejects(storage.set("é", "💾", [9, 9, 9]), storagePolicyError("bytes_exceeded"));
+    assert.deepEqual(Array.from(await storage.get("é", "💾")), [1, 2]);
+    assert.deepEqual(Array.from(await storage.get("é", "b")), []);
+    await storage.set("other", "k", [1, 2, 3, 4, 5]); // Independent namespace budget.
+    assert.equal(await storage.delete("é", "b"), true);
+    await storage.set("é", "💾", [1, 2, 3, 4, 5]);
+  });
+
+  test(backend + ": set-only authority enforces entry quotas across independent SDK realms", async () => {
+    const env = await environment(backend);
+    enablePolicyLocks(env, backend);
+    const secondApi = await sdk(env.host);
+    const policy = storagePolicy(backend, ["policy"], ["set"], { maxEntriesPerNamespace: 1 });
+    const first = policyStorage(env, backend, policy);
+    const second = new secondApi.BrowserStorage({ backend, globalObject: env.host, policy });
+    const attempts = await Promise.allSettled([
+      first.set("policy", "one", [1]), second.set("policy", "two", [2]),
+    ]);
+    assert.equal(attempts.filter(result => result.status === "fulfilled").length, 1);
+    storagePolicyError("entries_exceeded")(attempts.find(result => result.status === "rejected").reason);
+    const observer = policyStorage(env, backend, undefined);
+    const keys = await observer.listKeys("policy");
+    assert.equal(keys.length, 1);
+    assert.deepEqual(Array.from(await observer.get("policy", keys[0])), keys[0] === "one" ? [1] : [2]);
+    await assert.rejects(first.get("policy", keys[0]), storagePolicyError("operation_denied"));
+    await first.set("policy", keys[0], [3]); // Replacement consumes no extra entry.
+    assert.deepEqual(Array.from(await observer.get("policy", keys[0])), [3]);
+  });
+
+  test(backend + ": delete and clear recover oversized namespaces without read or list authority", async () => {
+    const env = await environment(backend);
+    enablePolicyLocks(env, backend);
+    const legacy = policyStorage(env, backend, undefined);
+    await legacy.set("policy", "one", [1, 2, 3]);
+    await legacy.set("policy", "two", [4, 5, 6]);
+    const limits = { maxValueBytes: 0, maxEntriesPerNamespace: 0, maxBytesPerNamespace: 0 };
+    const deleter = policyStorage(env, backend, storagePolicy(backend, ["policy"], ["delete"], limits));
+    assert.equal(await deleter.delete("policy", "one"), true);
+    assert.equal(await deleter.delete("policy", "missing"), false);
+    const clearer = policyStorage(env, backend, storagePolicy(backend, ["policy"], ["clear_namespace"], limits));
+    assert.equal(await clearer.clearNamespace("policy"), 1);
+    assert.deepEqual(Array.from(await legacy.listKeys("policy")), []);
+  });
+
+  test(backend + ": artifact policy permits append with get/set but rolls back unauthorized eviction", async () => {
+    const env = await environment(backend);
+    enablePolicyLocks(env, backend);
+    const namespace = "policy-artifacts";
+    const policy = storagePolicy(backend, [namespace], ["get", "set"]);
+    const store = new env.api.BrowserArtifactStore({
+      backend, globalObject: env.host, namespace, policy, retention: { maxArtifacts: 1 },
+    });
+    await store.persistArtifact(custom("one"));
+    assert.deepEqual(ids(await store.listArtifacts()), ["one"]);
+    await assert.rejects(store.persistArtifact(custom("two")), storagePolicyError("operation_denied"));
+    assert.deepEqual(ids(await store.listArtifacts()), ["one"]);
+    assert.equal(bytesText((await store.exportArtifact("one")).bytes), "one");
+    const keys = await policyStorage(env, backend, undefined).listKeys(namespace);
+    assert.equal(keys.length, 2, "the rejected eviction must leave only the original index and payload");
+  });
+
+  test(backend + ": artifact metadata is charged and policy refusal cannot trigger corrupt-index recovery", async () => {
+    const env = await environment(backend);
+    enablePolicyLocks(env, backend);
+    const namespace = "policy-artifacts";
+    const options = { backend, globalObject: env.host, namespace };
+    const oneSlot = new env.api.BrowserArtifactStore({
+      ...options, policy: storagePolicy(backend, [namespace], policyOperations, { maxEntriesPerNamespace: 1 }),
+    });
+    await assert.rejects(oneSlot.persistArtifact(custom("one")), storagePolicyError("entries_exceeded"));
+    const observer = policyStorage(env, backend, undefined);
+    assert.deepEqual(Array.from(await observer.listKeys(namespace)), [], "payload and index abort together");
+    const legacy = new env.api.BrowserArtifactStore(options);
+    await legacy.persistArtifact(custom("one"));
+    const before = Array.from(await observer.listKeys(namespace));
+    const restricted = new env.api.BrowserArtifactStore({
+      ...options, policy: storagePolicy(backend, [namespace], policyOperations, { maxValueBytes: 1 }),
+    });
+    await assert.rejects(restricted.clearArtifacts(), storagePolicyError("value_too_large"));
+    assert.deepEqual(Array.from(await observer.listKeys(namespace)), before);
+    assert.deepEqual(ids(await legacy.listArtifacts()), ["one"]);
+  });
+
+  test(backend + ": replacing a derived store's public storage cannot widen its authority", async () => {
+    const env = await environment(backend);
+    enablePolicyLocks(env, backend);
+    const namespace = "policy-artifacts";
+    const policy = storagePolicy(backend, [namespace], ["get"]);
+    const store = new env.api.BrowserArtifactStore({ backend, globalObject: env.host, namespace, policy });
+    policy.authority.allowedOperations.push("set", "delete", "clear_namespace");
+    let redirectedHostAccesses = 0;
+    const alienHost = {};
+    for (const name of ["TextEncoder", "TextDecoder", "indexedDB", "localStorage"]) {
+      Object.defineProperty(alienHost, name, { get() { redirectedHostAccesses += 1; throw new Error("redirected host"); } });
+    }
+    store.storage = new env.api.BrowserStorage({ backend, globalObject: alienHost });
+    await assert.rejects(store.persistArtifact(custom("one")), storagePolicyError("operation_denied"));
+    assert.equal(redirectedHostAccesses, 0);
+    assert.deepEqual(Array.from(await policyStorage(env, backend, undefined).listKeys(namespace)), []);
+  });
+
+  test(backend + ": broker storage policy charges registration and atomically rejects work admission", async () => {
+    const env = await brokerEnvironment(backend);
+    if (backend === "localstorage") env.brokerHost.navigator = { locks };
+    const policy = storagePolicy(backend, ["broker-transactions"], policyOperations, { maxEntriesPerNamespace: 1 });
+    const limited = env.broker({ policy });
+    const registration = brokerRecord(await limited.readRegistration());
+    await assert.rejects(limited.persistBrokerWork(brokerWork()), storagePolicyError("entries_exceeded"));
+    assert.deepEqual(brokerRecord(await limited.readRegistration()), registration);
+    assert.equal((await env.first.listPendingWork()).length, 0);
+    const readonlyPolicy = storagePolicy(backend, ["broker-transactions"], ["get"]);
+    const observer = env.broker({ policy: readonlyPolicy });
+    readonlyPolicy.authority.allowedOperations.push("set");
+    observer.policy = storagePolicy(backend, ["*"]);
+    observer.backend = backend === "indexeddb" ? "localstorage" : "indexeddb";
+    observer.globalObject = { get indexedDB() { throw new Error("redirected broker host"); },
+      get localStorage() { throw new Error("redirected broker host"); },
+      get TextDecoder() { throw new Error("redirected broker codec"); } };
+    assert.deepEqual(brokerRecord(await observer.readRegistration()), registration);
+    await assert.rejects(observer.setLifecycleState("draining"), storagePolicyError("operation_denied"));
+    assert.deepEqual(brokerRecord(await env.first.readRegistration()), registration);
+  });
+
+  test(backend + ": authorized artifact eviction validates projected keys while reducing an overquota namespace", async () => {
+    const env = await environment(backend);
+    enablePolicyLocks(env, backend);
+    const namespace = "policy-artifacts";
+    const legacy = env.store({ maxArtifacts: 2 }, namespace);
+    await legacy.persistArtifact(custom("one"));
+    await legacy.persistArtifact(custom("two"));
+    assert.equal((await legacy.storage.listKeys(namespace)).length, 3);
+    const limited = new env.api.BrowserArtifactStore({
+      backend, globalObject: env.host, namespace, retention: { maxArtifacts: 1, quotaStrategy: "evict_oldest" },
+      policy: storagePolicy(backend, [namespace], policyOperations, { maxEntriesPerNamespace: 2 }),
+    });
+    const result = await limited.persistArtifact(custom("three"));
+    assert.deepEqual(Array.from(result.evictedArtifactIds).sort(), ["one", "two"]);
+    assert.deepEqual(ids(await limited.listArtifacts()), ["three"]);
+    assert.equal((await legacy.storage.listKeys(namespace)).length, 2);
+    assert.equal(bytesText((await limited.exportArtifact("three")).bytes), "three");
+  });
+
+  test(backend + ": policy usage refuses noncanonical stored-key aliases instead of skipping their bytes", async () => {
+    const env = await environment(backend);
+    enablePolicyLocks(env, backend);
+    const observer = policyStorage(env, backend, undefined);
+    await observer.set("policy", "a", [1]);
+    if (backend === "localstorage") {
+      const rawKey = [...env.values.keys()][0];
+      assert.ok(rawKey.endsWith(":YQ"));
+      env.values.set(rawKey.slice(0, -1) + "R", Buffer.from([7, 8, 9]).toString("base64url"));
+    } else {
+      const database = await new Promise((resolve, reject) => {
+        const request = env.host.indexedDB.open(observer.dbName, observer.version);
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      });
+      try {
+        await new Promise((resolve, reject) => {
+          const transaction = database.transaction(observer.storeName, "readwrite");
+          const store = transaction.objectStore(observer.storeName);
+          transaction.oncomplete = resolve;
+          transaction.onabort = () => reject(transaction.error);
+          const request = store.getAllKeys();
+          request.onsuccess = () => {
+            const rawKey = request.result[0];
+            assert.ok(rawKey.endsWith(":YQ"));
+            store.put(Uint8Array.of(7, 8, 9), rawKey.slice(0, -1) + "R");
+          };
+        });
+      } finally { database.close(); }
+    }
+    // Both YQ and YR decode to "a", but only YQ is canonical. Re-reading the
+    // canonical key twice would hide the alias's larger value from accounting.
+    const storage = policyStorage(env, backend, storagePolicy(backend, ["policy"], policyOperations, { maxValueBytes: 2 }));
+    await assert.rejects(storage.listKeys("policy"), storagePolicyError("invalid_stored_data"));
+    await assert.rejects(storage.set("policy", "b", [2]), storagePolicyError("invalid_stored_data"));
+    assert.equal(await observer.get("policy", "b"), null, "the failed usage scan must roll back the new value");
+    assert.deepEqual(Array.from(await observer.get("policy", "a")), [1]);
+    assert.equal(await storage.clearNamespace("policy"), 2, "raw-key cleanup remains available");
+  });
+}
+
+test("storage policy rejects unbounded or malformed configurations before host access", async () => {
+  const api = await sdk({});
+  let touched = 0;
+  const host = { get indexedDB() { touched += 1; throw new Error("unexpected host access"); } };
+  for (const value of [-1, 1.5, Infinity, NaN, Number.MAX_SAFE_INTEGER + 1, null]) {
+    assert.throws(() => new api.BrowserStorage({
+      globalObject: host, policy: storagePolicy("indexeddb", ["policy"], policyOperations, { maxValueBytes: value }),
+    }), TypeError);
+  }
+  for (const authority of [{ allowedOperations: ["unknown"] }, { allowedNamespaces: ["bad\ud800"] },
+    { allowedBackends: ["memory"] }, { allowedNamespaces: new Array(1025).fill("*") }]) {
+    assert.throws(() => new api.BrowserStorage({ globalObject: host, policy: { authority } }), TypeError);
+  }
+  assert.equal(touched, 0);
+});
+
+test("localstorage: policy mutation requires namespace Web Locks without publishing data", async () => {
+  const env = await environment("localstorage");
+  const storage = policyStorage(env, "localstorage", storagePolicy("localstorage"));
+  await assert.rejects(storage.set("policy", "key", [1]), storagePolicyError("coordination_unavailable"));
+  await assert.rejects(storage.clearNamespace("policy"), storagePolicyError("coordination_unavailable"));
+  assert.equal(env.values.size, 0);
+  assert.equal(await storage.get("policy", "key"), null, "readonly access does not require a Web Lock");
+});
+
+test("localstorage: policy output remains bounded if ambient keys appear after the count", async () => {
+  const env = await environment("localstorage");
+  const legacy = policyStorage(env, "localstorage", undefined);
+  await legacy.set("policy", "one", [1]);
+  await legacy.set("policy", "two", [2]);
+  const [first, second] = [...env.values.keys()];
+  const secondValue = env.values.get(second);
+  env.values.delete(second);
+  const originalKey = env.host.localStorage.key;
+  let keyCalls = 0, lengthCallsAfterCountKey = 0, injected = false;
+  env.host.localStorage.key = function (index) {
+    keyCalls += 1;
+    return originalKey.call(this, index);
+  };
+  Object.defineProperty(env.host.localStorage, "length", { configurable: true, get() {
+    const visibleLength = env.values.size;
+    if (!injected && keyCalls === 1 && ++lengthCallsAfterCountKey === 1) {
+      // count() has visited the first key. Return its old terminating length,
+      // then add a same-origin writer's second entry before collection starts.
+      env.values.set(second, secondValue);
+      injected = true;
+    }
+    return visibleLength;
+  } });
+  const storage = policyStorage(env, "localstorage", storagePolicy("localstorage", ["policy"], ["list_keys"], {
+    maxEntriesPerNamespace: 1,
+  }));
+  await assert.rejects(storage.listKeys("policy"), storagePolicyError("entries_exceeded"));
+  assert.equal(injected, true, "the fixture must insert after count's last observed entry");
+  assert.equal(env.values.has(first), true);
+  assert.equal(env.values.has(second), true);
+});
+
+test("localstorage: oversized stored values fail before base64 decoding", async () => {
+  const env = await environment("localstorage");
+  await policyStorage(env, "localstorage", undefined).set("policy", "key", [1, 2, 3, 4]);
+  let decoded = 0;
+  env.host.atob = () => { decoded += 1; throw new Error("oversized data must not be decoded"); };
+  const storage = policyStorage(env, "localstorage", storagePolicy("localstorage", ["policy"], ["get"], {
+    maxValueBytes: 3,
+  }));
+  await assert.rejects(storage.get("policy", "key"), storagePolicyError("value_too_large"));
+  assert.equal(decoded, 0);
+});

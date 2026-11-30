@@ -548,7 +548,54 @@ export interface BrowserIndexedDbBlockedProgress {
   version: number;
 }
 
+export interface BrowserStorageAuthority {
+  /** Missing or empty grants deny access when a policy is supplied. */
+  readonly allowedBackends?: readonly BrowserStorageBackend[];
+  /** Exact namespace, prefix:* (including prefix itself), or *. */
+  readonly allowedNamespaces?: readonly string[];
+  readonly allowedOperations?: readonly BrowserStorageOperation[];
+}
+
+export interface BrowserStoragePolicyLimits {
+  readonly maxNamespaceBytes: number;
+  readonly maxKeyBytes: number;
+  readonly maxValueBytes: number;
+  readonly maxEntriesPerNamespace: number;
+  /** UTF-8 namespace + UTF-8 key + value bytes, charged once per entry. */
+  readonly maxBytesPerNamespace: number;
+}
+
+export interface BrowserStoragePolicy {
+  readonly authority?: BrowserStorageAuthority;
+  readonly limits?: Partial<BrowserStoragePolicyLimits>;
+}
+
+export const BROWSER_STORAGE_POLICY_DEFAULTS: Readonly<BrowserStoragePolicyLimits> = Object.freeze({
+  maxNamespaceBytes: 128,
+  maxKeyBytes: 256,
+  maxValueBytes: 1_048_576,
+  maxEntriesPerNamespace: 10_000,
+  maxBytesPerNamespace: 5_242_880,
+});
+
+export type BrowserStoragePolicyFailureReason =
+  | "backend_denied" | "namespace_denied" | "operation_denied"
+  | "namespace_too_large" | "key_too_large" | "value_too_large"
+  | "entries_exceeded" | "bytes_exceeded" | "coordination_unavailable"
+  | "invalid_stored_data" | "transaction_finished";
+
+export class BrowserStoragePolicyError extends Error {
+  readonly code = "ASUPERSYNC_BROWSER_STORAGE_POLICY_DENIED";
+  constructor(readonly reason: BrowserStoragePolicyFailureReason) {
+    super("Browser storage policy denied the operation: " + reason + ".");
+    this.name = "BrowserStoragePolicyError";
+    BROWSER_STORAGE_POLICY_ERRORS.add(this);
+  }
+}
+
 export interface BrowserStorageOptions {
+  /** Omit to preserve legacy behavior. A supplied policy is snapshotted and defaults to deny. */
+  policy?: BrowserStoragePolicy;
   backend?: BrowserStorageBackend;
   dbName?: string;
   globalObject?: Record<string, unknown>;
@@ -9564,7 +9611,223 @@ export class WebTransportHandle {
   }
 }
 
+type BrowserStorageTarget = Pick<BrowserStorage,
+  "backend" | "globalObject" | "dbName" | "storeName" | "version" | "onIndexedDbBlocked">;
+type ResolvedBrowserStoragePolicy = Readonly<{
+  authority: Readonly<{
+    allowedBackends: readonly BrowserStorageBackend[];
+    allowedNamespaces: readonly string[];
+    allowedOperations: readonly BrowserStorageOperation[];
+  }>;
+  limits: Readonly<BrowserStoragePolicyLimits>;
+}>;
+type BrowserStoragePolicyBinding = Readonly<{
+  policy: ResolvedBrowserStoragePolicy;
+  target: Readonly<BrowserStorageTarget>;
+}>;
+const BROWSER_STORAGE_POLICY_BINDINGS = new WeakMap<object, BrowserStoragePolicyBinding>();
+const BROWSER_STORAGE_POLICY_ERRORS = new WeakSet<object>();
+const STORAGE_POLICY_CHAR_CODE = String.prototype.charCodeAt;
+const STORAGE_POLICY_TRIM = String.prototype.trim;
+
+function isBrowserStoragePolicyError(error: unknown): error is BrowserStoragePolicyError {
+  return error !== null && typeof error === "object" && BROWSER_STORAGE_POLICY_ERRORS.has(error);
+}
+
+function storagePolicyBytes(value: string): number {
+  if (typeof value !== "string") throw new TypeError("storage policy names must be strings");
+  let bytes = 0;
+  for (let index = 0; index < value.length; index += 1) {
+    const unit = Reflect.apply(STORAGE_POLICY_CHAR_CODE, value, [index]) as number;
+    if (unit < 0x80) bytes += 1;
+    else if (unit < 0x800) bytes += 2;
+    else if (unit >= 0xd800 && unit <= 0xdbff) {
+      const trailing = Reflect.apply(STORAGE_POLICY_CHAR_CODE, value, [++index]) as number;
+      if (!(trailing >= 0xdc00 && trailing <= 0xdfff)) throw new TypeError("storage policy names require well-formed UTF-16");
+      bytes += 4;
+    } else {
+      if (unit >= 0xdc00 && unit <= 0xdfff) throw new TypeError("storage policy names require well-formed UTF-16");
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+function storagePolicyName(value: string): string {
+  storagePolicyBytes(value);
+  const normalized = Reflect.apply(STORAGE_POLICY_TRIM, value, []) as string;
+  if (!normalized) throw new TypeError("storage policy names must not be empty");
+  return normalized;
+}
+
+function storagePolicyIncludes<T>(values: readonly T[], value: T): boolean {
+  for (let index = 0; index < values.length; index += 1) if (values[index] === value) return true;
+  return false;
+}
+
+function prepareBrowserStoragePolicy(policy: BrowserStoragePolicy | undefined): ResolvedBrowserStoragePolicy | undefined {
+  if (policy === undefined) return undefined;
+  if (!policy || typeof policy !== "object" || Array.isArray(policy)) throw new TypeError("storage policy must be an object");
+  const authority = policy.authority;
+  if (authority !== undefined && (!authority || typeof authority !== "object" || Array.isArray(authority))) {
+    throw new TypeError("storage policy authority must be an object");
+  }
+  const limits = policy.limits;
+  if (limits !== undefined && (!limits || typeof limits !== "object" || Array.isArray(limits))) {
+    throw new TypeError("storage policy limits must be an object");
+  }
+  const limit = (name: keyof BrowserStoragePolicyLimits, minimum: number): number => {
+    const supplied = limits?.[name];
+    const value = supplied === undefined ? BROWSER_STORAGE_POLICY_DEFAULTS[name] : supplied;
+    if (!Number.isSafeInteger(value) || value < minimum) throw new TypeError("storage policy " + name + " must be a finite safe integer");
+    return value;
+  };
+  const preparedLimits = Object.freeze({
+    maxNamespaceBytes: limit("maxNamespaceBytes", 1),
+    maxKeyBytes: limit("maxKeyBytes", 1),
+    maxValueBytes: limit("maxValueBytes", 0),
+    maxEntriesPerNamespace: limit("maxEntriesPerNamespace", 0),
+    maxBytesPerNamespace: limit("maxBytesPerNamespace", 0),
+  });
+  const grants = <T extends string>(raw: readonly T[] | undefined, accepts: (value: T) => boolean): readonly T[] => {
+    if (raw === undefined) return Object.freeze([]);
+    if (!Array.isArray(raw)) throw new TypeError("storage policy grants must be arrays");
+    const length = raw.length;
+    if (!Number.isSafeInteger(length) || length < 0 || length > 1024) throw new TypeError("storage policy grant lists must contain at most 1024 entries");
+    const copy: T[] = [];
+    for (let index = 0; index < length; index += 1) {
+      const value: T = raw[index]!;
+      if (typeof value !== "string" || !accepts(value)) throw new TypeError("invalid storage policy grant");
+      if (!storagePolicyIncludes(copy, value)) copy[copy.length] = value;
+    }
+    return Object.freeze(copy);
+  };
+  return Object.freeze({
+    authority: Object.freeze({
+      allowedBackends: grants(authority?.allowedBackends, value => value === "indexeddb" || value === "localstorage"),
+      allowedNamespaces: grants(authority?.allowedNamespaces, value =>
+        storagePolicyName(value) === value && storagePolicyBytes(value) <= preparedLimits.maxNamespaceBytes + 2),
+      allowedOperations: grants(authority?.allowedOperations, value =>
+        value === "get" || value === "set" || value === "delete" || value === "list_keys" || value === "clear_namespace"),
+    }),
+    limits: preparedLimits,
+  });
+}
+
+function bindBrowserStoragePolicy(owner: object, target: BrowserStorageTarget, policy: ResolvedBrowserStoragePolicy | undefined): void {
+  if (!policy) return;
+  const snapshot = Object.freeze({
+    backend: target.backend, globalObject: target.globalObject, dbName: target.dbName,
+    storeName: target.storeName, version: target.version, onIndexedDbBlocked: target.onIndexedDbBlocked,
+  });
+  const binding = Object.freeze({ policy, target: snapshot });
+  BROWSER_STORAGE_POLICY_BINDINGS.set(owner, binding);
+  BROWSER_STORAGE_POLICY_BINDINGS.set(snapshot, binding);
+}
+
+function storagePolicyTarget(owner: object, fallback: BrowserStorageTarget): BrowserStorageTarget {
+  return BROWSER_STORAGE_POLICY_BINDINGS.get(owner)?.target ?? fallback;
+}
+
+function authorizeBrowserStoragePolicy(
+  policy: ResolvedBrowserStoragePolicy,
+  backend: BrowserStorageBackend,
+  namespace: string,
+  operations: readonly BrowserStorageOperation[],
+  key?: string,
+): void {
+  if (!storagePolicyIncludes(policy.authority.allowedBackends, backend)) throw new BrowserStoragePolicyError("backend_denied");
+  let namespaceAllowed = false;
+  const selectors = policy.authority.allowedNamespaces;
+  for (let selectorIndex = 0; selectorIndex < selectors.length; selectorIndex += 1) {
+    const selector = selectors[selectorIndex]!;
+    if (selector === "*" || selector === namespace) { namespaceAllowed = true; break; }
+    if (selector.length >= 2 && selector[selector.length - 2] === ":" && selector[selector.length - 1] === "*") {
+      const length = selector.length - 2;
+      if (namespace.length < length || namespace.length > length && namespace[length] !== ":") continue;
+      let matches = true;
+      for (let index = 0; index < length; index += 1) if (namespace[index] !== selector[index]) { matches = false; break; }
+      if (matches) { namespaceAllowed = true; break; }
+    }
+  }
+  if (!namespaceAllowed) throw new BrowserStoragePolicyError("namespace_denied");
+  for (let index = 0; index < operations.length; index += 1) {
+    if (!storagePolicyIncludes(policy.authority.allowedOperations, operations[index]!)) throw new BrowserStoragePolicyError("operation_denied");
+  }
+  if (storagePolicyBytes(namespace) > policy.limits.maxNamespaceBytes) throw new BrowserStoragePolicyError("namespace_too_large");
+  if (key !== undefined && storagePolicyBytes(key) > policy.limits.maxKeyBytes) throw new BrowserStoragePolicyError("key_too_large");
+}
+
+function preflightBrowserStoragePolicy(owner: object, namespace: string, operations: readonly BrowserStorageOperation[]): void {
+  const binding = BROWSER_STORAGE_POLICY_BINDINGS.get(owner);
+  if (binding) authorizeBrowserStoragePolicy(binding.policy, binding.target.backend, storagePolicyName(namespace), operations);
+}
+
+function storagePolicyValueLength(value: BrowserStorageValue): number {
+  if (ARRAY_BUFFER_IS_VIEW(value)) return browserStorageViewParts(value).byteLength;
+  if (Array.isArray(value)) return value.length;
+  if (ARRAY_BUFFER_BYTE_LENGTH_GETTER) {
+    try { return Reflect.apply(ARRAY_BUFFER_BYTE_LENGTH_GETTER, value, []) as number; } catch { /* Reject below. */ }
+  }
+  throw new TypeError("browser storage requires byte values");
+}
+
+function checkStoragePolicyValue(policy: ResolvedBrowserStoragePolicy, value: BrowserStorageValue): number {
+  const length = storagePolicyValueLength(value);
+  if (!Number.isSafeInteger(length) || length < 0) throw new TypeError("browser storage requires a finite byte length");
+  if (length > policy.limits.maxValueBytes) throw new BrowserStoragePolicyError("value_too_large");
+  return length;
+}
+
+function snapshotStoragePolicyValue(
+  policy: ResolvedBrowserStoragePolicy, value: BrowserStorageValue, remainingBytes = Number.MAX_SAFE_INTEGER,
+): Uint8Array {
+  const length = checkStoragePolicyValue(policy, value);
+  if (length > remainingBytes) throw new BrowserStoragePolicyError("bytes_exceeded");
+  if (Array.isArray(value)) {
+    const bytes = new Uint8Array(length);
+    for (let index = 0; index < bytes.length; index += 1) {
+      const byte = value[index];
+      if (!Number.isInteger(byte) || byte! < 0 || byte! > 255) throw new TypeError("browser storage requires byte values");
+      bytes[index] = byte!;
+    }
+    return bytes;
+  }
+  const normalized = normalizeBrowserStorageValue(value);
+  checkStoragePolicyValue(policy, normalized);
+  if (normalized.byteLength > remainingBytes) throw new BrowserStoragePolicyError("bytes_exceeded");
+  return new Uint8Array(normalized);
+}
+
+function checkStoragePolicyEncodedValue(policy: ResolvedBrowserStoragePolicy | undefined, value: string): void {
+  if (!policy) return;
+  // BrowserStorage writes unpadded base64url. Refuse before padding, atob or a
+  // Uint8Array allocation; stored data may predate this handle's policy.
+  if (Math.floor(value.length * 3 / 4) > policy.limits.maxValueBytes) throw new BrowserStoragePolicyError("value_too_large");
+  if (value.length % 4 === 1 || !/^[A-Za-z0-9_-]*$/u.test(value)) throw new BrowserStoragePolicyError("invalid_stored_data");
+}
+
+function decodeStoragePolicyKey(
+  policy: ResolvedBrowserStoragePolicy | undefined, raw: unknown, prefix: string,
+  decode: (raw: string) => string | null,
+): string | null {
+  if (!policy) return typeof raw === "string" ? decode(raw) : null;
+  if (typeof raw !== "string" || raw.length - prefix.length > Math.ceil(policy.limits.maxKeyBytes * 4 / 3)) {
+    throw new BrowserStoragePolicyError("key_too_large");
+  }
+  const key = decode(raw);
+  if (key === null) throw new BrowserStoragePolicyError("invalid_stored_data");
+  if (storagePolicyBytes(key) > policy.limits.maxKeyBytes) throw new BrowserStoragePolicyError("key_too_large");
+  return key;
+}
+
+function checkStoragePolicyCount(policy: ResolvedBrowserStoragePolicy, count: number): void {
+  if (!Number.isSafeInteger(count) || count < 0) throw new BrowserStoragePolicyError("invalid_stored_data");
+  if (count > policy.limits.maxEntriesPerNamespace) throw new BrowserStoragePolicyError("entries_exceeded");
+}
+
 export class BrowserStorage {
+  readonly policy: BrowserStoragePolicy | undefined;
   readonly backend: BrowserStorageBackend;
   readonly dbName: string;
   readonly globalObject: Record<string, unknown> | undefined;
@@ -9573,19 +9836,24 @@ export class BrowserStorage {
   readonly version: number;
 
   constructor(options: BrowserStorageOptions = {}) {
+    const policy = prepareBrowserStoragePolicy(options.policy);
+    this.policy = policy;
     this.backend = options.backend ?? "indexeddb";
     this.dbName = options.dbName ?? DEFAULT_INDEXEDDB_NAME;
     this.globalObject = options.globalObject ?? defaultGlobalObject();
     this.onIndexedDbBlocked = options.onIndexedDbBlocked;
     this.storeName = options.storeName ?? DEFAULT_INDEXEDDB_STORE;
     this.version = options.version ?? DEFAULT_INDEXEDDB_VERSION;
+    bindBrowserStoragePolicy(this, this, policy);
   }
 
   diagnostics(): BrowserStorageSupportDiagnostics {
-    return detectBrowserStorageSupport(this.backend, this.globalObject);
+    const target = storagePolicyTarget(this, this);
+    return detectBrowserStorageSupport(target.backend, target.globalObject);
   }
 
   async get(namespace: string, key: string): Promise<Uint8Array | null> {
+    if (BROWSER_STORAGE_POLICY_BINDINGS.has(this)) return runBrowserStoragePolicyOperation<Uint8Array | null>(this, "get", namespace, key);
     const normalizedNamespace = normalizeBrowserStorageNamespace(namespace);
     const normalizedKey = normalizeBrowserStorageKey(key);
     assertBrowserStorageSupport(this.diagnostics());
@@ -9646,6 +9914,7 @@ export class BrowserStorage {
 
   /** Persist a snapshot of the value's visible bytes before waiting for storage. */
   async set(namespace: string, key: string, value: BrowserStorageValue): Promise<void> {
+    if (BROWSER_STORAGE_POLICY_BINDINGS.has(this)) return runBrowserStoragePolicyOperation<void>(this, "set", namespace, key, value);
     const normalizedNamespace = normalizeBrowserStorageNamespace(namespace);
     const normalizedKey = normalizeBrowserStorageKey(key);
     const normalizedValue = normalizeBrowserStorageValue(value);
@@ -9701,6 +9970,7 @@ export class BrowserStorage {
   }
 
   async delete(namespace: string, key: string): Promise<boolean> {
+    if (BROWSER_STORAGE_POLICY_BINDINGS.has(this)) return runBrowserStoragePolicyOperation<boolean>(this, "delete", namespace, key);
     const normalizedNamespace = normalizeBrowserStorageNamespace(namespace);
     const normalizedKey = normalizeBrowserStorageKey(key);
     assertBrowserStorageSupport(this.diagnostics());
@@ -9757,6 +10027,7 @@ export class BrowserStorage {
   }
 
   async listKeys(namespace: string): Promise<string[]> {
+    if (BROWSER_STORAGE_POLICY_BINDINGS.has(this)) return runBrowserStoragePolicyOperation<string[]>(this, "list_keys", namespace);
     const normalizedNamespace = normalizeBrowserStorageNamespace(namespace);
     assertBrowserStorageSupport(this.diagnostics());
 
@@ -9821,6 +10092,7 @@ export class BrowserStorage {
   }
 
   async clearNamespace(namespace: string): Promise<number> {
+    if (BROWSER_STORAGE_POLICY_BINDINGS.has(this)) return runBrowserStoragePolicyOperation<number>(this, "clear_namespace", namespace);
     const normalizedNamespace = normalizeBrowserStorageNamespace(namespace);
     assertBrowserStorageSupport(this.diagnostics());
 
@@ -10217,12 +10489,133 @@ interface BrowserStorageTransaction {
     consume: (bytes: Uint8Array | null) => void,
     invalidBytes?: (error: BrowserStorageValueDecodeError) => void,
   ): void;
+  /** Internal metadata operations do not grant payload-read authority. */
+  has(key: string, consume: (exists: boolean) => void): void;
+  count(consume: (count: number) => void): void;
   keys(consume: (keys: string[]) => void): void;
   set(key: string, bytes: Uint8Array): void;
   delete(key: string): void;
   clear(consume: (count: number) => void): void;
   /** Publish retained entries before non-atomic localStorage reclamation. */
   reclaimIndex(bytes: Uint8Array | null): void;
+}
+
+function executeBrowserStoragePolicyTransaction<T>(
+  policy: ResolvedBrowserStoragePolicy,
+  backend: BrowserStorageBackend,
+  namespace: string,
+  base: BrowserStorageTransaction,
+  execute: (transaction: BrowserStorageTransaction, finish: (value: T) => void) => void,
+  finish: (value: T) => void,
+): void {
+  let sealed = false, wroteValue = false;
+  const active = (): void => { if (sealed) throw new BrowserStoragePolicyError("transaction_finished"); };
+  const authorize = (operation: BrowserStorageOperation, key?: string): void => {
+    active();
+    authorizeBrowserStoragePolicy(policy, backend, namespace, [operation], key);
+  };
+  const view: BrowserStorageTransaction = {
+    crossRealmSerialized: base.crossRealmSerialized,
+    get(key, consume, invalidBytes) { authorize("get", key); base.get(key, consume, invalidBytes); },
+    has(key, consume) {
+      active();
+      if (storagePolicyBytes(key) > policy.limits.maxKeyBytes) throw new BrowserStoragePolicyError("key_too_large");
+      base.has(key, consume);
+    },
+    count(consume) { active(); base.count(consume); },
+    keys(consume) { authorize("list_keys"); base.keys(consume); },
+    set(key, bytes) {
+      authorize("set", key);
+      checkStoragePolicyValue(policy, bytes);
+      base.set(key, bytes);
+      wroteValue = true;
+    },
+    delete(key) { authorize("delete", key); base.delete(key); },
+    clear(consume) { authorize("clear_namespace"); base.clear(consume); },
+    reclaimIndex(bytes) {
+      authorize(bytes === null ? "delete" : "set", BROWSER_ARTIFACT_INDEX_KEY);
+      if (bytes !== null) checkStoragePolicyValue(policy, bytes);
+      base.reclaimIndex(bytes);
+    },
+  };
+  execute(view, (result) => {
+    active();
+    sealed = true;
+    // Removal remains a recovery path when older/ambient data exceeds policy.
+    if (!wroteValue) { finish(result); return; }
+    base.count((count) => {
+      checkStoragePolicyCount(policy, count);
+      base.keys((keys) => {
+        if (keys.length !== count) throw new BrowserStoragePolicyError("invalid_stored_data");
+        let index = 0, total = 0, walking = false, resume = false;
+        const namespaceBytes = storagePolicyBytes(namespace);
+        // localStorage callbacks are synchronous; use a trampoline rather than
+        // recursing once per key. IndexedDB queues the next read while active.
+        const advance = (): void => {
+          if (walking) { resume = true; return; }
+          walking = true;
+          do {
+            resume = false;
+            if (index === keys.length) { finish(result); break; }
+            const key = keys[index++]!;
+            base.get(key, (bytes) => {
+              if (bytes === null) throw new BrowserStoragePolicyError("invalid_stored_data");
+              const size = namespaceBytes + storagePolicyBytes(key) + bytes.byteLength;
+              if (size > policy.limits.maxBytesPerNamespace - total) throw new BrowserStoragePolicyError("bytes_exceeded");
+              total += size;
+              advance();
+            });
+          } while (resume);
+          walking = false;
+        };
+        advance();
+      });
+    });
+  });
+}
+
+async function runBrowserStoragePolicyOperation<T>(
+  owner: BrowserStorage, operation: BrowserStorageOperation,
+  namespaceInput: string, keyInput?: string, value?: BrowserStorageValue,
+): Promise<T> {
+  const binding = BROWSER_STORAGE_POLICY_BINDINGS.get(owner)!;
+  const { policy, target } = binding;
+  const namespace = storagePolicyName(namespaceInput);
+  const key = operation === "list_keys" || operation === "clear_namespace"
+    ? undefined : storagePolicyName(keyInput!);
+  authorizeBrowserStoragePolicy(policy, target.backend, namespace, [operation], key);
+  let bytes: Uint8Array | undefined;
+  if (operation === "set") {
+    const remaining = policy.limits.maxBytesPerNamespace - storagePolicyBytes(namespace) - storagePolicyBytes(key!);
+    bytes = snapshotStoragePolicyValue(policy, value!, remaining);
+  }
+  assertBrowserStorageSupport(detectBrowserStorageSupport(target.backend, target.globalObject));
+  try {
+    return await runBrowserStorageTransaction<T>(target, namespace,
+      operation === "get" || operation === "list_keys" ? "readonly" : "readwrite",
+      (transaction, finish) => {
+        if (operation === "get") transaction.get(key!, result => finish(result as T));
+        else if (operation === "set") { transaction.set(key!, bytes!); finish(undefined as T); }
+        else if (operation === "delete") transaction.has(key!, exists => { transaction.delete(key!); finish(exists as T); });
+        else if (operation === "list_keys") transaction.keys(result => finish(result as T));
+        else transaction.clear(result => finish(result as T));
+      }, false, [operation]);
+  } catch (error) {
+    if (isBrowserStoragePolicyError(error)) throw error;
+    throw createBrowserStorageOperationError(createBrowserStorageOperationDiagnostics(
+      target.backend, operation, namespace, key, errorMessage(error), target.globalObject,
+    ));
+  }
+}
+
+function artifactStoragePolicyOperations(_operation: BrowserArtifactOperation): readonly BrowserStorageOperation[] {
+  // Every artifact transaction first reads its index. Dynamic later operations
+  // are separately authorized by the view before their individual host calls.
+  return ["get"];
+}
+
+function brokerStoragePolicyOperations(operation: BrowserServiceWorkerBrokerOperation): readonly BrowserStorageOperation[] {
+  return operation === "clear_state" ? ["clear_namespace"] : ["get"];
 }
 
 class BrowserStorageValueDecodeError extends Error {
@@ -10241,6 +10634,7 @@ function consumeBrowserStorageValue(
   let bytes: Uint8Array | null;
   try { bytes = decode(); }
   catch (cause) {
+    if (isBrowserStoragePolicyError(cause)) throw cause;
     const error = new BrowserStorageValueDecodeError(key, cause);
     if (!invalidBytes) throw error;
     invalidBytes(error);
@@ -10252,12 +10646,24 @@ function consumeBrowserStorageValue(
 }
 
 async function runBrowserStorageTransaction<T>(
-  storage: Pick<BrowserStorage, "backend" | "globalObject" | "dbName" | "storeName" | "version" | "onIndexedDbBlocked">,
+  storage: BrowserStorageTarget,
   namespace: string,
   mode: "readonly" | "readwrite",
   execute: (transaction: BrowserStorageTransaction, finish: (value: T) => void) => void,
   requireCrossRealmLock = false,
+  requiredOperations: readonly BrowserStorageOperation[] = [],
 ): Promise<T> {
+  const binding = BROWSER_STORAGE_POLICY_BINDINGS.get(storage);
+  const policy = binding?.policy;
+  if (binding) {
+    storage = binding.target;
+    namespace = storagePolicyName(namespace);
+    authorizeBrowserStoragePolicy(binding.policy, storage.backend, namespace, requiredOperations);
+  }
+  const perform = (view: BrowserStorageTransaction, finish: (value: T) => void): void => {
+    if (policy) executeBrowserStoragePolicyTransaction(policy, storage.backend, namespace, view, execute, finish);
+    else execute(view, finish);
+  };
   // Callers validate their own host contract. In particular, a bounded broker
   // may use durable storage without admitting a service-worker direct runtime.
   if (storage.backend === "indexeddb") {
@@ -10295,18 +10701,34 @@ async function runBrowserStorageTransaction<T>(
             const request = store.get(key(value));
             request.onsuccess = () => guard(() => {
               const raw = request.result;
-              consumeBrowserStorageValue(value, () =>
-                raw === undefined || raw === null
-                  ? null : compactIndexedDbBytes(normalizeBrowserStorageValue(raw)),
-              consume, invalidBytes);
+              consumeBrowserStorageValue(value, () => {
+                if (raw === undefined || raw === null) return null;
+                if (policy) return snapshotStoragePolicyValue(policy, raw);
+                return compactIndexedDbBytes(normalizeBrowserStorageValue(raw));
+              }, consume, invalidBytes);
             });
           },
+          has(value, consume) {
+            const request = store.getKey(key(value));
+            request.onsuccess = () => guard(() => consume(request.result !== undefined));
+          },
+          count(consume) {
+            const request = store.count(indexedDbNamespaceRange(namespace, storage.globalObject));
+            request.onsuccess = () => guard(() => consume(request.result));
+          },
           keys(consume) {
-            const request = store.getAllKeys(indexedDbNamespaceRange(namespace, storage.globalObject));
-            request.onsuccess = () => guard(() => consume(request.result
-              .map((raw) => typeof raw === "string"
-                ? decodeIndexedDbStorageKey(raw, namespace, storage.globalObject) : null)
-              .filter((value): value is string => value !== null).sort()));
+            const collect = (): void => {
+              const request = store.getAllKeys(indexedDbNamespaceRange(namespace, storage.globalObject));
+              request.onsuccess = () => guard(() => {
+                const prefix = policy ? indexedDbNamespacePrefix(namespace, storage.globalObject) : "";
+                consume(request.result
+                  .map((raw) => decodeStoragePolicyKey(policy, raw, prefix,
+                    value => decodeIndexedDbStorageKey(value, namespace, storage.globalObject)))
+                  .filter((value): value is string => value !== null).sort());
+              });
+            };
+            if (policy) view.count(count => { checkStoragePolicyCount(policy, count); collect(); });
+            else collect();
           },
           set(value, bytes) { store.put(compactIndexedDbBytes(bytes), key(value)); },
           delete(value) { store.delete(key(value)); },
@@ -10321,7 +10743,7 @@ async function runBrowserStorageTransaction<T>(
         };
         // Callbacks queue their next requests while the transaction is active;
         // no unrelated promise or user work can let it auto-commit midway.
-        guard(() => execute(view, (value) => { result = value; hasResult = true; }));
+        guard(() => perform(view, (value) => { result = value; hasResult = true; }));
       });
     } finally { database.close(); }
   }
@@ -10347,22 +10769,45 @@ async function runBrowserStorageTransaction<T>(
         const raw = pending.has(encoded) ? pending.get(encoded)! : local.getItem(encoded);
         consumeBrowserStorageValue(value, () => {
           if (raw === null) return null;
+          checkStoragePolicyEncodedValue(policy, raw);
           const bytes = decodeBrowserStorageBytes(raw, storage.globalObject);
           if (bytes === null) throw new Error("invalid BrowserStorage value");
           return bytes;
         }, consume, invalidBytes);
       },
+      has(value, consume) {
+        const encoded = key(value);
+        consume((pending.has(encoded) ? pending.get(encoded) : local.getItem(encoded)) !== null);
+      },
+      count(consume) {
+        let count = 0;
+        for (let index = 0; index < local.length; index += 1) {
+          const raw = local.key(index);
+          if (raw?.startsWith(prefix) && !pending.has(raw)) count += 1;
+        }
+        for (const value of pending.values()) if (value !== null) count += 1;
+        consume(count);
+      },
       keys(consume) {
+        if (policy) view.count(count => checkStoragePolicyCount(policy, count));
         const rawKeys = new Set<string>();
         for (let index = 0; index < local.length; index += 1) {
           const raw = local.key(index);
-          if (raw?.startsWith(prefix)) rawKeys.add(raw);
+          // Collect projected keys directly so staged deletion can recover an
+          // oversized namespace without materializing the discarded entries.
+          if (raw?.startsWith(prefix) && !pending.has(raw)) {
+            rawKeys.add(raw);
+            if (policy) checkStoragePolicyCount(policy, rawKeys.size);
+          }
         }
         for (const [raw, value] of pending) {
-          if (value === null) rawKeys.delete(raw);
-          else rawKeys.add(raw);
+          if (value !== null) {
+            rawKeys.add(raw);
+            if (policy) checkStoragePolicyCount(policy, rawKeys.size);
+          }
         }
-        consume([...rawKeys].map((raw) => decodeLocalStorageKey(raw, namespace, storage.globalObject))
+        consume([...rawKeys].map((raw) => decodeStoragePolicyKey(policy, raw, prefix,
+          value => decodeLocalStorageKey(value, namespace, storage.globalObject)))
           .filter((value): value is string => value !== null).sort());
       },
       set(value, bytes) {
@@ -10391,7 +10836,7 @@ async function runBrowserStorageTransaction<T>(
       },
     };
     // There is deliberately no await between the first read and publication.
-    execute(view, (value) => { result = value; hasResult = true; });
+    perform(view, (value) => { result = value; hasResult = true; });
     if (!hasResult) throw new Error("localStorage storage transaction did not finish synchronously");
     if (reclamationIndex !== undefined && !pending.has(indexKey)) {
       throw new Error("artifact reclamation requires a final index update");
@@ -10461,6 +10906,7 @@ async function runBrowserStorageTransaction<T>(
       mode: mode === "readonly" ? "shared" : "exclusive",
     }, async () => run(true));
   }
+  if (policy && mode === "readwrite") throw new BrowserStoragePolicyError("coordination_unavailable");
   if (requireCrossRealmLock) throw new Error("claiming broker work in localStorage requires Web Locks");
   // Older hosts without Web Locks retain same-realm serialization only.
   // The staged index preserves readable references after each host mutation,
@@ -10476,6 +10922,8 @@ export class BrowserArtifactStore {
 
   constructor(options: BrowserArtifactStoreOptions = {}) {
     this.storage = new BrowserStorage(options);
+    const binding = BROWSER_STORAGE_POLICY_BINDINGS.get(this.storage);
+    if (binding) BROWSER_STORAGE_POLICY_BINDINGS.set(this, binding);
     this.namespace = normalizeBrowserStorageNamespace(
       options.namespace ?? DEFAULT_BROWSER_ARTIFACT_NAMESPACE,
     );
@@ -10483,7 +10931,9 @@ export class BrowserArtifactStore {
   }
 
   diagnostics(): BrowserStorageSupportDiagnostics {
-    return this.storage.diagnostics();
+    const target = storagePolicyTarget(this, this.storage);
+    return BROWSER_STORAGE_POLICY_BINDINGS.has(this)
+      ? detectBrowserStorageSupport(target.backend, target.globalObject) : this.storage.diagnostics();
   }
 
   retentionPolicy(): BrowserArtifactRetentionPolicy {
@@ -10498,7 +10948,7 @@ export class BrowserArtifactStore {
   ): BrowserArtifactOperationDiagnostics {
     const support = this.diagnostics();
     return {
-      backend: this.storage.backend,
+      backend: storagePolicyTarget(this, this.storage).backend,
       namespace: this.namespace,
       operation,
       artifactId,
@@ -10551,15 +11001,24 @@ export class BrowserArtifactStore {
     );
   }
 
+  private authorizePolicy(operation: BrowserArtifactOperation): void {
+    preflightBrowserStoragePolicy(this, this.namespace, artifactStoragePolicyOperations(operation));
+  }
+
   private async transaction<T>(
     operation: BrowserArtifactOperation,
     mode: "readonly" | "readwrite",
     execute: (transaction: BrowserStorageTransaction, finish: (value: T) => void) => void,
   ): Promise<T> {
+    this.authorizePolicy(operation);
+    const storage = storagePolicyTarget(this, this.storage);
     try {
-      assertBrowserStorageSupport(this.storage.diagnostics());
-      return await runBrowserStorageTransaction(this.storage, this.namespace, mode, execute);
+      assertBrowserStorageSupport(BROWSER_STORAGE_POLICY_BINDINGS.has(storage)
+        ? detectBrowserStorageSupport(storage.backend, storage.globalObject) : this.storage.diagnostics());
+      return await runBrowserStorageTransaction(storage, this.namespace, mode, execute, false,
+        artifactStoragePolicyOperations(operation));
     } catch (error) {
+      if (isBrowserStoragePolicyError(error)) throw error;
       if (typeof error === "object" && error !== null && "code" in error &&
           error.code === BROWSER_ARTIFACT_OPERATION_FAILED_CODE) throw error;
       throw this.operationError(
@@ -10578,7 +11037,7 @@ export class BrowserArtifactStore {
 
     try {
       const parsed = JSON.parse(
-        browserTextDecoder(this.storage.globalObject).decode(raw),
+        browserTextDecoder(storagePolicyTarget(this, this.storage).globalObject).decode(raw),
       ) as Partial<BrowserArtifactIndex>;
       if (
         parsed.schemaVersion !== BROWSER_ARTIFACT_INDEX_SCHEMA_VERSION ||
@@ -10609,7 +11068,7 @@ export class BrowserArtifactStore {
           throw new Error("browser artifact index counters must be nonnegative safe integers");
         }
         if (normalizeBrowserArtifactId(candidate.id) !== candidate.id ||
-            candidate.payloadKey !== `artifact:${candidate.sequence.toString().padStart(6, "0")}:${encodeBrowserStorageSegment(candidate.id, this.storage.globalObject)}` ||
+            candidate.payloadKey !== `artifact:${candidate.sequence.toString().padStart(6, "0")}:${encodeBrowserStorageSegment(candidate.id, storagePolicyTarget(this, this.storage).globalObject)}` ||
             ids.has(candidate.id) || sequences.has(candidate.sequence)) {
           throw new Error("browser artifact index contains aliased or noncanonical entries");
         }
@@ -10674,12 +11133,13 @@ export class BrowserArtifactStore {
       transaction.delete(BROWSER_ARTIFACT_INDEX_KEY);
       return;
     }
-    const payload = browserTextEncoder(this.storage.globalObject).encode(JSON.stringify(index));
+    const payload = browserTextEncoder(storagePolicyTarget(this, this.storage).globalObject).encode(JSON.stringify(index));
     if (beforeReclamation) transaction.reclaimIndex(payload);
     else transaction.set(BROWSER_ARTIFACT_INDEX_KEY, payload);
   }
 
   async listArtifacts(): Promise<BrowserArtifactRecord[]> {
+    this.authorizePolicy("list");
     return this.transaction("list", "readonly", (transaction, finish) => {
       transaction.get(BROWSER_ARTIFACT_INDEX_KEY, (raw) => {
         finish(this.readIndex(raw, "list").entries.map(stripBrowserArtifactRecord));
@@ -10690,13 +11150,14 @@ export class BrowserArtifactStore {
   async persistArtifact(
     request: BrowserArtifactPersistRequest,
   ): Promise<BrowserArtifactPersistResult> {
+    this.authorizePolicy("persist");
     const requestedId =
       request.id === undefined ? undefined : normalizeBrowserArtifactId(request.id);
     const format = detectBrowserArtifactFormat(request.value, request.format);
     let bytes: Uint8Array;
     try {
       // Own accepted bytes before waiting for the database or a cross-tab lock.
-      bytes = Uint8Array.from(normalizeBrowserArtifactBytes(request.value, format, this.storage.globalObject));
+      bytes = Uint8Array.from(normalizeBrowserArtifactBytes(request.value, format, storagePolicyTarget(this, this.storage).globalObject));
     } catch (error) {
       throw this.operationError("persist", "serialization_failed", errorMessage(error), request.id);
     }
@@ -10762,7 +11223,7 @@ export class BrowserArtifactStore {
       id = requestedId ?? `${kind}-${sequence.toString().padStart(6, "0")}`;
     } while (occupiedIds?.has(id));
     const filename = normalizeBrowserArtifactFilename(kind, id, format, requestedFilename);
-    const payloadKey = `artifact:${sequence.toString().padStart(6, "0")}:${encodeBrowserStorageSegment(id, this.storage.globalObject)}`;
+    const payloadKey = `artifact:${sequence.toString().padStart(6, "0")}:${encodeBrowserStorageSegment(id, storagePolicyTarget(this, this.storage).globalObject)}`;
 
     const existing = index.entries.find((entry) => entry.id === id);
     const retainedEntries = index.entries
@@ -10840,6 +11301,7 @@ export class BrowserArtifactStore {
     record: BrowserTraceRecord,
     options: Omit<BrowserArtifactPersistRequest, "kind" | "value"> = {},
   ): Promise<BrowserArtifactPersistResult> {
+    this.authorizePolicy("persist");
     return this.persistArtifact({
       ...options,
       kind: "trace",
@@ -10853,6 +11315,7 @@ export class BrowserArtifactStore {
     artifact: BrowserArtifactValue,
     options: Omit<BrowserArtifactPersistRequest, "kind" | "value"> = {},
   ): Promise<BrowserArtifactPersistResult> {
+    this.authorizePolicy("persist");
     return this.persistArtifact({
       ...options,
       kind: "crashpack",
@@ -10866,6 +11329,7 @@ export class BrowserArtifactStore {
     artifact: BrowserArtifactValue,
     options: Omit<BrowserArtifactPersistRequest, "kind" | "value"> = {},
   ): Promise<BrowserArtifactPersistResult> {
+    this.authorizePolicy("persist");
     return this.persistArtifact({
       ...options,
       kind: "evidence",
@@ -10893,6 +11357,7 @@ export class BrowserArtifactStore {
   }
 
   async exportArtifact(id: string): Promise<BrowserArtifactExport> {
+    this.authorizePolicy("export");
     const normalizedId = normalizeBrowserArtifactId(id);
     const { entry, bytes } = await this.transaction<{ entry: BrowserArtifactIndexEntry; bytes: Uint8Array }>(
       "export", "readonly", (transaction, finish) => {
@@ -10912,13 +11377,14 @@ export class BrowserArtifactStore {
     return {
       artifact: stripBrowserArtifactRecord(entry),
       bytes,
-      blob: createBrowserArtifactBlob(bytes, entry.contentType, this.storage.globalObject),
+      blob: createBrowserArtifactBlob(bytes, entry.contentType, storagePolicyTarget(this, this.storage).globalObject),
       contentType: entry.contentType,
       filename: entry.filename,
     };
   }
 
   async exportArchive(): Promise<BrowserArtifactArchiveExport> {
+    this.authorizePolicy("export_archive");
     const artifacts = await this.transaction<BrowserArtifactArchiveEntry[]>(
       "export_archive", "readonly", (transaction, finish) => {
         transaction.get(BROWSER_ARTIFACT_INDEX_KEY, (raw) => {
@@ -10931,7 +11397,7 @@ export class BrowserArtifactStore {
               const payload = this.validatePayload(bytes, entry, "export_archive");
               entries[offset] = {
                 artifact: stripBrowserArtifactRecord(entry),
-                payloadBase64: encodeBrowserStorageBytes(payload, this.storage.globalObject),
+                payloadBase64: encodeBrowserStorageBytes(payload, storagePolicyTarget(this, this.storage).globalObject),
               };
               remaining -= 1;
               if (remaining === 0) finish(entries);
@@ -10946,11 +11412,11 @@ export class BrowserArtifactStore {
       retention: this.retentionPolicy(),
       artifacts,
     };
-    const bytes = browserTextEncoder(this.storage.globalObject).encode(JSON.stringify(archive));
+    const bytes = browserTextEncoder(storagePolicyTarget(this, this.storage).globalObject).encode(JSON.stringify(archive));
     return {
       archive,
       bytes,
-      blob: createBrowserArtifactBlob(bytes, "application/json", this.storage.globalObject),
+      blob: createBrowserArtifactBlob(bytes, "application/json", storagePolicyTarget(this, this.storage).globalObject),
       contentType: "application/json",
       filename: `asupersync-browser-artifacts-${this.namespace}.json`,
     };
@@ -10965,6 +11431,7 @@ export class BrowserArtifactStore {
     archive: BrowserArtifactArchive | string | Uint8Array | ArrayBuffer,
     options: BrowserArtifactArchiveImportOptions = {},
   ): Promise<BrowserArtifactArchiveImportResult> {
+    this.authorizePolicy("import_archive");
     const conflict = options.conflict ?? "fail";
     let prepared: { artifact: BrowserArtifactRecord; bytes: Uint8Array }[];
     let importedBytes = 0;
@@ -10976,7 +11443,7 @@ export class BrowserArtifactStore {
       if (typeof archive === "string") {
         candidate = JSON.parse(archive);
       } else if (isBrowserBinaryValue(archive)) {
-        const ctor = browserStorageGlobals(this.storage.globalObject)?.TextDecoder ?? TextDecoder;
+        const ctor = browserStorageGlobals(storagePolicyTarget(this, this.storage).globalObject)?.TextDecoder ?? TextDecoder;
         candidate = JSON.parse(new ctor("utf-8", { fatal: true }).decode(
           normalizeBrowserStorageValue(archive),
         ));
@@ -11036,9 +11503,9 @@ export class BrowserArtifactStore {
             !/^[A-Za-z0-9_-]*$/u.test(encoded)) {
           throw new TypeError("browser artifact archive payload encoding or byte length is invalid");
         }
-        const bytes = decodeBrowserStorageBytes(encoded, this.storage.globalObject);
+        const bytes = decodeBrowserStorageBytes(encoded, storagePolicyTarget(this, this.storage).globalObject);
         if (bytes === null || bytes.byteLength !== record.byteLength ||
-            encodeBrowserStorageBytes(bytes, this.storage.globalObject) !== encoded) {
+            encodeBrowserStorageBytes(bytes, storagePolicyTarget(this, this.storage).globalObject) !== encoded) {
           throw new TypeError("browser artifact archive payload is not canonical Base64url");
         }
         ids.add(record.id);
@@ -11090,7 +11557,7 @@ export class BrowserArtifactStore {
         const imported = prepared.map(({ artifact }, offset): BrowserArtifactIndexEntry => {
           const sequence = index.nextSequence + offset + 1;
           return { ...artifact, sequence,
-            payloadKey: `artifact:${sequence.toString().padStart(6, "0")}:${encodeBrowserStorageSegment(artifact.id, this.storage.globalObject)}`,
+            payloadKey: `artifact:${sequence.toString().padStart(6, "0")}:${encodeBrowserStorageSegment(artifact.id, storagePolicyTarget(this, this.storage).globalObject)}`,
           };
         });
         const nextIndex: BrowserArtifactIndex = {
@@ -11120,6 +11587,7 @@ export class BrowserArtifactStore {
   }
 
   async deleteArtifact(id: string): Promise<boolean> {
+    this.authorizePolicy("delete");
     const normalizedId = normalizeBrowserArtifactId(id);
     return this.transaction("delete", "readwrite", (transaction, finish) => {
       transaction.get(BROWSER_ARTIFACT_INDEX_KEY, (raw) => {
@@ -11142,6 +11610,7 @@ export class BrowserArtifactStore {
   }
 
   async clearArtifacts(): Promise<number> {
+    this.authorizePolicy("clear");
     return this.transaction("clear", "readwrite", (transaction, finish) => {
       transaction.get(BROWSER_ARTIFACT_INDEX_KEY, (raw) => {
         let count: number;
@@ -11164,6 +11633,7 @@ export class BrowserArtifactStore {
   }
 
   async downloadArtifact(id: string): Promise<BrowserArtifactExport> {
+    this.authorizePolicy("download");
     const exported = await this.exportArtifact(id);
     if (this.diagnostics().runtimeContext !== "browser_main_thread") {
       throw this.downloadError(
@@ -11174,8 +11644,8 @@ export class BrowserArtifactStore {
     }
 
     const blob = exported.blob;
-    const urlApi = browserUrlLike(this.storage.globalObject);
-    const doc = browserDocumentLike(this.storage.globalObject);
+    const urlApi = browserUrlLike(storagePolicyTarget(this, this.storage).globalObject);
+    const doc = browserDocumentLike(storagePolicyTarget(this, this.storage).globalObject);
     if (!blob || !urlApi || !doc) {
       throw this.downloadError(
         "download",
@@ -11198,6 +11668,7 @@ export class BrowserArtifactStore {
   }
 
   async downloadArchive(): Promise<BrowserArtifactArchiveExport> {
+    this.authorizePolicy("download_archive");
     const exported = await this.exportArchive();
     if (this.diagnostics().runtimeContext !== "browser_main_thread") {
       throw this.downloadError(
@@ -11207,8 +11678,8 @@ export class BrowserArtifactStore {
     }
 
     const blob = exported.blob;
-    const urlApi = browserUrlLike(this.storage.globalObject);
-    const doc = browserDocumentLike(this.storage.globalObject);
+    const urlApi = browserUrlLike(storagePolicyTarget(this, this.storage).globalObject);
+    const doc = browserDocumentLike(storagePolicyTarget(this, this.storage).globalObject);
     if (!blob || !urlApi || !doc) {
       throw this.downloadError(
         "download_archive",
@@ -11565,6 +12036,7 @@ function parseBrowserServiceWorkerBrokerHandoffRecord(
 }
 
 export class BrowserServiceWorkerBrokerStore {
+  readonly policy: BrowserStoragePolicy | undefined;
   readonly allowBrowserMainThreadFallback: boolean;
   readonly allowDedicatedWorkerFallback: boolean;
   readonly backend: BrowserStorageBackend;
@@ -11577,6 +12049,8 @@ export class BrowserServiceWorkerBrokerStore {
   readonly version: number;
 
   constructor(options: BrowserServiceWorkerBrokerStoreOptions = {}) {
+    const policy = prepareBrowserStoragePolicy(options.policy);
+    this.policy = policy;
     this.allowBrowserMainThreadFallback = options.allowBrowserMainThreadFallback !== false;
     this.allowDedicatedWorkerFallback = options.allowDedicatedWorkerFallback !== false;
     this.backend = options.backend ?? "indexeddb";
@@ -11589,6 +12063,7 @@ export class BrowserServiceWorkerBrokerStore {
     this.onIndexedDbBlocked = options.onIndexedDbBlocked;
     this.storeName = options.storeName ?? DEFAULT_INDEXEDDB_STORE;
     this.version = options.version ?? DEFAULT_INDEXEDDB_VERSION;
+    bindBrowserStoragePolicy(this, this, policy);
   }
 
   diagnostics(
@@ -11601,8 +12076,8 @@ export class BrowserServiceWorkerBrokerStore {
       ...overrides,
       allowBrowserMainThreadFallback: this.allowBrowserMainThreadFallback,
       allowDedicatedWorkerFallback: this.allowDedicatedWorkerFallback,
-      backend: this.backend,
-      globalObject: this.globalObject,
+      backend: storagePolicyTarget(this, this).backend,
+      globalObject: storagePolicyTarget(this, this).globalObject,
     });
   }
 
@@ -11620,7 +12095,7 @@ export class BrowserServiceWorkerBrokerStore {
   ): BrowserServiceWorkerBrokerOperationDiagnostics {
     const support = this.diagnostics();
     return {
-      backend: this.backend,
+      backend: storagePolicyTarget(this, this).backend,
       namespace: this.namespace,
       operation,
       brokerWorkId,
@@ -11658,16 +12133,23 @@ export class BrowserServiceWorkerBrokerStore {
     );
   }
 
+  private authorizePolicy(operation: BrowserServiceWorkerBrokerOperation): void {
+    preflightBrowserStoragePolicy(this, this.namespace, brokerStoragePolicyOperations(operation));
+  }
+
   private async transaction<T>(
     operation: BrowserServiceWorkerBrokerOperation,
     mode: "readonly" | "readwrite",
     execute: (transaction: BrowserStorageTransaction, finish: (value: T) => void) => void,
     brokerWorkId?: string,
   ): Promise<T> {
+    this.authorizePolicy(operation);
     this.assertSupported();
     try {
-      return await runBrowserStorageTransaction(this, this.namespace, mode, execute, operation === "claim_work");
+      return await runBrowserStorageTransaction(this, this.namespace, mode, execute, operation === "claim_work",
+        brokerStoragePolicyOperations(operation));
     } catch (error) {
+      if (isBrowserStoragePolicyError(error)) throw error;
       if (this.isBrokerOperationError(error)) throw error;
       throw this.operationError(operation,
         error instanceof BrowserStorageValueDecodeError
@@ -11711,7 +12193,7 @@ export class BrowserServiceWorkerBrokerStore {
     try {
       const serialized = JSON.stringify(value);
       if (serialized === undefined) throw new TypeError("broker state must be JSON-serializable");
-      bytes = browserTextEncoder(this.globalObject).encode(serialized);
+      bytes = browserTextEncoder(storagePolicyTarget(this, this).globalObject).encode(serialized);
     } catch (error) {
       throw this.operationError(operation, "serialization_failed", errorMessage(error), brokerWorkId);
     }
@@ -11728,7 +12210,7 @@ export class BrowserServiceWorkerBrokerStore {
       throw this.operationError(operation, "service_worker_registration_scope_mismatch",
         "durable broker origin and registration scope must match the active service worker");
     }
-    if (registration.backend !== this.backend) {
+    if (registration.backend !== storagePolicyTarget(this, this).backend) {
       throw this.operationError(operation, "broker_restart_reconciliation_failed",
         "durable broker registration names a different storage backend");
     }
@@ -11898,7 +12380,7 @@ export class BrowserServiceWorkerBrokerStore {
     brokerWorkId?: string,
   ): T {
     try {
-      const candidate = JSON.parse(browserTextDecoder(this.globalObject).decode(raw));
+      const candidate = JSON.parse(browserTextDecoder(storagePolicyTarget(this, this).globalObject).decode(raw));
       return parser(candidate);
     } catch (error) {
       throw this.operationError(
@@ -11911,6 +12393,7 @@ export class BrowserServiceWorkerBrokerStore {
   }
 
   async readRegistration(): Promise<BrowserServiceWorkerBrokerRegistration | null> {
+    this.authorizePolicy("read_registration");
     return this.transaction("read_registration", "readonly", (transaction, finish) => {
       this.readRegistrationInTransaction(transaction, "read_registration", finish);
     });
@@ -11919,6 +12402,7 @@ export class BrowserServiceWorkerBrokerStore {
   async registerBroker(
     request: BrowserServiceWorkerBrokerRegistrationRequest,
   ): Promise<BrowserServiceWorkerBrokerRegistration> {
+    this.authorizePolicy("write_registration");
     const limit = request.maxPendingWork;
     if (limit !== undefined && !validBrokerPendingLimit(limit)) {
       throw this.operationError("write_registration", "serialization_failed",
@@ -11946,7 +12430,7 @@ export class BrowserServiceWorkerBrokerStore {
       fallbackTarget,
       fallbackLaneId: browserServiceWorkerBrokerFallbackLaneId(fallbackTarget),
       downgradeOrder: [...support.downgradeOrder],
-      backend: this.backend,
+      backend: storagePolicyTarget(this, this).backend,
       admission,
       capabilityManifestVersion,
       lifecycleState,
@@ -11987,6 +12471,7 @@ export class BrowserServiceWorkerBrokerStore {
   async setLifecycleState(
     lifecycleState: BrowserServiceWorkerBrokerLifecycleState,
   ): Promise<BrowserServiceWorkerBrokerRegistration | null> {
+    this.authorizePolicy("set_lifecycle");
     const state = normalizeBrowserServiceWorkerBrokerLifecycleState(lifecycleState);
     const now = this.snapshotTimestamp("set_lifecycle");
     return this.transaction("set_lifecycle", "readwrite", (transaction, finish) => {
@@ -12002,6 +12487,7 @@ export class BrowserServiceWorkerBrokerStore {
   }
 
   async clearRegistration(): Promise<boolean> {
+    this.authorizePolicy("clear_registration");
     return this.transaction("clear_registration", "readwrite", (transaction, finish) => {
       transaction.get(BROWSER_SERVICE_WORKER_BROKER_REGISTRATION_KEY, (raw) => {
         transaction.delete(BROWSER_SERVICE_WORKER_BROKER_REGISTRATION_KEY);
@@ -12014,6 +12500,7 @@ export class BrowserServiceWorkerBrokerStore {
   }
 
   async listPendingWork(): Promise<BrowserServiceWorkerBrokerDescriptor[]> {
+    this.authorizePolicy("list_work");
     const descriptors = await this.listRecords("list_work", BROWSER_SERVICE_WORKER_BROKER_WORK_PREFIX,
       parseBrowserServiceWorkerBrokerDescriptor);
     return descriptors.sort((left, right) => right.updatedAtMs - left.updatedAtMs);
@@ -12022,6 +12509,7 @@ export class BrowserServiceWorkerBrokerStore {
   async persistBrokerWork(
     request: BrowserServiceWorkerBrokerDescriptorRequest,
   ): Promise<BrowserServiceWorkerBrokerDescriptor> {
+    this.authorizePolicy("persist_work");
     const prepared = this.prepareWork(request, "persist_work");
     const { brokerWorkId } = prepared;
     const now = this.snapshotTimestamp("persist_work");
@@ -12080,7 +12568,7 @@ export class BrowserServiceWorkerBrokerStore {
   }
 
   private workRevision(operation: "persist_work" | "claim_work", id: string): string | undefined {
-    const crypto = this.globalObject?.crypto as Pick<Crypto, "randomUUID"> | undefined;
+    const crypto = storagePolicyTarget(this, this).globalObject?.crypto as Pick<Crypto, "randomUUID"> | undefined;
     const revision = crypto?.randomUUID?.();
     if (revision !== undefined && !isBrokerCompletionRevision(revision)) {
       throw this.operationError(operation, "serialization_failed",
@@ -12129,6 +12617,7 @@ export class BrowserServiceWorkerBrokerStore {
     receipt: BrowserServiceWorkerBrokerWorkReceipt,
     nextLeaseEpoch: number,
   ): Promise<BrowserServiceWorkerBrokerDescriptor | null> {
+    this.authorizePolicy("claim_work");
     return this.updateObservedWork("claim_work", receipt, (transaction, work) => {
       if (!Number.isSafeInteger(nextLeaseEpoch) || nextLeaseEpoch <= work.leaseEpoch) {
         throw this.operationError("claim_work", "broker_restart_reconciliation_failed",
@@ -12150,6 +12639,7 @@ export class BrowserServiceWorkerBrokerStore {
 
   /** Remove only the pending descriptor observed before executing the work. */
   async completeBrokerWork(receipt: BrowserServiceWorkerBrokerWorkReceipt): Promise<boolean> {
+    this.authorizePolicy("complete_work");
     return (await this.updateObservedWork("complete_work", receipt, (transaction, work) => {
       transaction.delete(`${BROWSER_SERVICE_WORKER_BROKER_WORK_PREFIX}${work.brokerWorkId}`);
       return true;
@@ -12157,6 +12647,7 @@ export class BrowserServiceWorkerBrokerStore {
   }
 
   async deleteBrokerWork(brokerWorkId: string): Promise<boolean> {
+    this.authorizePolicy("delete_work");
     const normalized = normalizeBrowserServiceWorkerBrokerString(
       brokerWorkId,
       "service-worker broker broker_work_id",
@@ -12173,6 +12664,7 @@ export class BrowserServiceWorkerBrokerStore {
   }
 
   async listDurableHandoffs(): Promise<BrowserServiceWorkerBrokerHandoffRecord[]> {
+    this.authorizePolicy("list_handoffs");
     const records = await this.listRecords("list_handoffs", BROWSER_SERVICE_WORKER_BROKER_HANDOFF_PREFIX,
       parseBrowserServiceWorkerBrokerHandoffRecord);
     return records.sort((left, right) => right.recordedAtMs - left.recordedAtMs);
@@ -12181,6 +12673,7 @@ export class BrowserServiceWorkerBrokerStore {
   async persistDurableHandoff(
     request: BrowserServiceWorkerBrokerHandoffRequest,
   ): Promise<BrowserServiceWorkerBrokerHandoffRecord> {
+    this.authorizePolicy("persist_handoff");
     const prepared = this.prepareWork(request, "persist_handoff");
     const { brokerWorkId } = prepared;
     const requestedTarget = request.targetLane;
@@ -12229,6 +12722,7 @@ export class BrowserServiceWorkerBrokerStore {
   }
 
   async clearBrokerState(): Promise<number> {
+    this.authorizePolicy("clear_state");
     return this.transaction("clear_state", "readwrite", (transaction, finish) => {
       transaction.clear(finish);
     });

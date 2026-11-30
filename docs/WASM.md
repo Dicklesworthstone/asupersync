@@ -391,7 +391,7 @@ cancellation, drain/finalize, replay, and durable recovery semantics.
 | Structured scopes, task lifecycle, four-valued outcomes | Direct-runtime supported | `packages/browser/src/index.ts`, `asupersync-browser-core` ABI exports | Core shipped Browser Edition surface |
 | Browser `fetch` | Direct-runtime supported | `packages/browser/src/index.ts`, `asupersync-browser-core/src/lib.rs` | Main-thread and dedicated-worker hosts are both wired |
 | Browser `WebSocket` | Direct-runtime supported | `asupersync-browser-core/src/lib.rs` | Shipped public JS/TS surface |
-| Browser-safe persistence via public Browser Edition APIs | Direct-runtime supported in `@asupersync/browser` | `src/io/browser_storage.rs`, `src/io/cap.rs`, `packages/browser/src/index.ts` | Public `BrowserStorage` now exposes backend selection, support detection, actionable diagnostics, and the artifact store builds on top of it rather than inventing ambient persistence |
+| Browser-safe persistence via public Browser Edition APIs | Direct-runtime supported in `@asupersync/browser` | `src/io/browser_storage.rs`, `src/io/cap.rs`, `packages/browser/src/index.ts` | Public `BrowserStorage` exposes backend selection, support detection, actionable diagnostics, and opt-in namespace/operation authority with enforced storage quotas; artifact and broker stores preserve the same policy |
 | `IndexedDB` durable storage | Direct-runtime supported in `@asupersync/browser` on browser main thread and dedicated workers | `src/io/cap.rs`, `src/io/browser_storage.rs`, `packages/browser/src/index.ts` | Rust `IndexedDbHostBackend` host backend is complete; the public JS/TS surface adds blocked-open/quota/transaction diagnostics |
 | `localStorage` host-backed storage substrate | Guarded package-level support in `@asupersync/browser` on browser main thread | `src/io/browser_storage.rs`, `packages/browser/src/index.ts` | Exposed as an explicit backend, but intentionally remains non-worker and less durable than IndexedDB |
 | Browser-hosted trace / crash / evidence artifacts | Direct-runtime supported through explicit `BrowserArtifactStore` export flows | `packages/browser/src/index.ts` | Persisted artifacts are opt-in, quota-bounded, retained through explicit policy, exportable via `exportArtifact()` / `exportArchive()`, and directly downloadable only on the browser main thread |
@@ -448,7 +448,7 @@ Follow-on beads should decide whether to ship, defer, or remove each one.
 | Surface | Rust evidence | Gap | Follow-on |
 |---|---|---|---|
 | Rust `AsyncRead`/`AsyncWrite` browser-core stream ABI | `src/io/browser_stream.rs` — maps WHATWG Streams to Asupersync `AsyncRead`/`AsyncWrite` with cancel semantics | Rust substrate-only; the public JS/TS wrappers are browser-native byte helpers and do not exercise a wasm ABI bridge | Tracked by follow-on proof/ABI beads before any stronger Rust bridge claim |
-| Storage policy/capability layer | `src/io/cap.rs` — `StorageConsistencyPolicy`, `StorageIoCap`, `StorageBackend` enum, policy validation for namespace/size/consistency | Complete but only used internally by host backends | Tracked by `asupersync-3ak5y` |
+| Rust storage consistency/redaction capability | `src/io/cap.rs` — `StorageConsistencyPolicy`, `StorageRedactionPolicy`, and `StorageIoCap` | Rust consistency/redaction configuration remains internal; public JS/TS authority and quota policy is available through `BrowserStorageOptions.policy` | Tracked by `asupersync-3ak5y` |
 
 ### Live contradictions (2026-03-15, bead asupersync-1tte9)
 
@@ -501,13 +501,15 @@ download helpers to browser main-thread DOM runtimes.
    and lock-release failures deterministic. These helpers do not claim Rust
    `AsyncRead`/`AsyncWrite` browser-core ABI support.
 
-4. **Storage policy layer: mature but still mostly internal.**
-   `src/io/cap.rs` has a complete `StorageConsistencyPolicy` with
-   `allowed_backends`, `max_key_len`, `max_value_len`, and
-   `namespace_pattern` validation. This is used internally by the host
-   backends and exposed indirectly through `BrowserStorage` diagnostics,
-   but is not yet surfaced as a first-class configurable public API.
-   **Follow-on:** part of `asupersync-3ak5y`.
+4. **Storage authority and quotas are configurable public package policy.**
+   `BrowserStorageOptions.policy` adds explicit backend, namespace, and
+   operation grants plus UTF-8 shape limits and enforced per-namespace write
+   quotas. `BrowserArtifactStore` and `BrowserServiceWorkerBrokerStore`
+   preserve those checks in their shared transaction paths. Policy omission
+   preserves the existing API behavior. Rust `StorageConsistencyPolicy` and
+   `StorageRedactionPolicy` are separate configuration surfaces and remain
+   internal; this does not claim a new Rust storage ABI bridge.
+   **Follow-on:** remaining Rust configuration work in `asupersync-3ak5y`.
 
 ### Contract test enforcement
 
@@ -783,6 +785,69 @@ Browser Edition artifacts are size-budgeted:
 | `core-min` | 650 KiB | 220 KiB |
 | `core-trace` | 900 KiB | 320 KiB |
 | `full-dev` | 1300 KiB | 480 KiB |
+
+### BrowserStorage authority and quotas
+
+Pass `policy` when constructing a storage handle to restrict the operations it
+can perform. Omitting `policy` preserves the existing unrestricted handle
+behavior. Supplying a policy grants nothing implicitly: backend, namespace,
+and operation grants must all authorize the request.
+
+```ts
+import { BrowserStorage } from "@asupersync/browser";
+
+const cache = new BrowserStorage({
+  backend: "indexeddb",
+  policy: {
+    authority: {
+      allowedBackends: ["indexeddb"],
+      allowedNamespaces: ["cache:*"],
+      allowedOperations: ["get", "set", "delete", "list_keys", "clear_namespace"],
+    },
+    limits: {
+      maxValueBytes: 32 * 1024,
+      maxEntriesPerNamespace: 128,
+      maxBytesPerNamespace: 256 * 1024,
+    },
+  },
+});
+
+await cache.set("cache:v1", "last-result", new Uint8Array([1, 2, 3]));
+const bytes = await cache.get("cache:v1", "last-result");
+```
+
+Namespace selectors are exact names, `prefix:*`, or `*`. A `cache:*` grant
+includes `cache` and its colon-delimited descendants, but not `cache-other`.
+Grants and limits are snapshotted at construction; later edits to the caller's
+arrays or policy object cannot widen a handle's authority. Policy checks apply
+before storage operations, including the shared transactions used by artifact
+and broker stores. A composite operation may perform authorized reads before
+reaching a mutation it is not allowed to make; that mutation is refused before
+its host request. Reads and listed keys also obey the configured shape limits.
+
+| Limit | Default with an explicit policy | Meaning |
+|---|---|---|
+| `maxNamespaceBytes` | `128` | UTF-8 bytes in the normalized namespace |
+| `maxKeyBytes` | `256` | UTF-8 bytes in a normalized key |
+| `maxValueBytes` | `1 MiB` | Bytes in one stored value |
+| `maxEntriesPerNamespace` | `10,000` | Entries in one namespace |
+| `maxBytesPerNamespace` | `5 MiB` | Sum of namespace UTF-8 bytes, key UTF-8 bytes, and value bytes for each entry |
+
+Aggregate limits count logical storage entries, including artifact/broker
+metadata. They are per namespace and do not measure browser database overhead,
+Base64 encoding overhead, or the browser's physical storage quota. Replacing a
+key accounts for its previous value. Direct `BrowserStorage.delete()` and
+`clearNamespace()` can recover an already over-quota namespace with the
+corresponding grant. Artifact deletion that rewrites a nonempty metadata index
+also undergoes final quota checks; deleting the last indexed artifact removes
+the index through the delete-only path.
+
+IndexedDB checks projected usage and commits writes in the same readwrite
+transaction. Policy-governed localStorage mutations require the namespace Web
+Lock used by the SDK; hosts without that lock support refuse the mutation.
+This coordinates cooperating SDK writers across tabs. It cannot confine other
+same-origin JavaScript that accesses browser storage directly or ignores the
+shared lock.
 
 ### BrowserArtifactStore defaults
 
