@@ -9,15 +9,17 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use asupersync::channel::oneshot;
-use asupersync::cx::{ChildRegionSpec, Cx, PolicyRegionReport};
+use asupersync::cx::{ChildRegionSpec, Cx, PolicyRegionReport, PolicyRegionSpawnError};
 use asupersync::error::Error;
-use asupersync::runtime::{RootDrainOutcome, Runtime, RuntimeBuilder, yield_now};
+use asupersync::runtime::{RootDrainOutcome, Runtime, RuntimeBuilder, SpawnError, yield_now};
 use asupersync::types::policy::{AggregateDecision, CollectAll, FailFast, Policy, PolicyAction};
 use asupersync::types::{CancelKind, CancelReason, Outcome};
+use std::cell::Cell;
 use std::future::{Future, poll_fn};
 use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::pin::pin;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::task::Poll;
@@ -86,6 +88,34 @@ struct Dropped(Arc<AtomicUsize>);
 impl Drop for Dropped {
     fn drop(&mut self) {
         self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+struct LocalState {
+    owner: std::thread::ThreadId,
+    value: Cell<u32>,
+    drops: Arc<AtomicUsize>,
+}
+
+impl LocalState {
+    fn new(drops: Arc<AtomicUsize>) -> Rc<Self> {
+        Rc::new(Self {
+            owner: std::thread::current().id(),
+            value: Cell::new(0),
+            drops,
+        })
+    }
+
+    fn touch(&self, value: u32) {
+        assert_eq!(std::thread::current().id(), self.owner);
+        self.value.set(value);
+    }
+}
+
+impl Drop for LocalState {
+    fn drop(&mut self) {
+        assert_eq!(std::thread::current().id(), self.owner);
+        self.drops.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -752,4 +782,233 @@ async fn escalation_cancels_parent(cx: Cx) {
 #[test]
 fn escalation_cancels_the_admitted_parent_and_preserves_owner_report() {
     native(escalation_cancels_parent);
+}
+
+#[derive(Clone)]
+struct CountedFailFast(Arc<AtomicUsize>);
+
+impl Policy for CountedFailFast {
+    type Error = Error;
+
+    fn on_child_outcome<T>(
+        &self,
+        child: asupersync::types::TaskId,
+        outcome: &Outcome<T, Error>,
+    ) -> PolicyAction {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        FailFast.on_child_outcome(child, outcome)
+    }
+
+    fn aggregate_outcomes<T>(&self, outcomes: &[Outcome<T, Error>]) -> AggregateDecision<Error> {
+        FailFast.aggregate_outcomes(outcomes)
+    }
+}
+
+async fn local_fail_fast_before_join(cx: Cx) {
+    // Exercise both local terminal paths (factory and future panic), local
+    // typed errors, and a movable member cancelling a parked local sibling.
+    for failure in 0..4 {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (ready, mut parked) = oneshot::channel();
+        let (cleaned, mut cleanup) = oneshot::channel();
+        let (failure_id, mut failed) = oneshot::channel();
+        let mut region = cx
+            .open_policy_region::<u32, _>(
+                ChildRegionSpec::inherit(),
+                CountedFailFast(Arc::clone(&calls)),
+                NonZeroUsize::new(2).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            region
+                .spawn_local({
+                    let local = LocalState::new(Arc::clone(&drops));
+                    move |child| async move {
+                        local.touch(1);
+                        let reason = parked_until_cancelled(&child, ready).await;
+                        yield_now().await;
+                        local.touch(101);
+                        cleaned.send_blocking(reason).unwrap();
+                        Outcome::Ok(local.value.get())
+                    }
+                })
+                .unwrap(),
+            0
+        );
+        let sibling = parked.recv(&cx).await.unwrap();
+        let index = if failure == 3 {
+            let member_drops = Arc::clone(&drops);
+            region.spawn(move |child| async move {
+                let _drop = Dropped(member_drops);
+                failure_id.send_blocking(child.task_id()).unwrap();
+                Outcome::Err(Error::internal("local policy failure"))
+            })
+        } else {
+            region.spawn_local({
+                let local = LocalState::new(Arc::clone(&drops));
+                move |child| {
+                    local.touch(2);
+                    failure_id.send_blocking(child.task_id()).unwrap();
+                    assert_ne!(failure, 1, "local factory panic");
+                    async move {
+                        yield_now().await;
+                        local.touch(3);
+                        assert_ne!(failure, 2, "local future panic");
+                        Outcome::Err(Error::internal("local policy failure"))
+                    }
+                }
+            })
+        };
+        assert_eq!(index.unwrap(), 1);
+
+        // Waiting here does not poll region.join. A member's policy must
+        // already have dispatched cancellation to the real local lane.
+        let reason = cleanup.recv(&cx).await.unwrap();
+        assert_eq!(reason.kind, CancelKind::FailFast);
+        assert!(sibling.is_cancel_requested());
+        assert!(!cx.is_cancel_requested());
+        let failed_task = failed.recv(&cx).await.unwrap();
+        assert!(matches!(
+            region.spawn_local(|_| async { Outcome::Ok(0) }),
+            Err(PolicyRegionSpawnError::Stopped)
+        ));
+
+        let report = region.join().await;
+        closed(&report);
+        assert_eq!(report.outcomes.len(), 2);
+        assert!(matches!(&report.outcomes[0], Outcome::Ok(101)));
+        if failure == 1 || failure == 2 {
+            let message = if failure == 1 {
+                "local factory panic"
+            } else {
+                "local future panic"
+            };
+            assert!(matches!(&report.outcomes[1], Outcome::Panicked(payload)
+                if payload.message().contains(message)));
+            assert!(matches!(&report.decision, Ok(AggregateDecision::Panicked {
+                first_panic_index: 1, ..
+            })));
+        } else {
+            assert!(matches!(&report.outcomes[1], Outcome::Err(error)
+                if error.message() == Some("local policy failure")));
+            assert!(matches!(&report.decision, Ok(AggregateDecision::FirstError(error))
+                if error.message() == Some("local policy failure")));
+        }
+        assert!(matches!(&report.first_action, Some((task, PolicyAction::CancelSiblings(_)))
+            if *task == failed_task));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+        assert!(!report.escalated);
+    }
+}
+
+#[test]
+fn local_members_stay_on_owner_thread_and_apply_fail_fast_before_join() {
+    native(local_fail_fast_before_join);
+}
+
+async fn local_collect_all_after_retirement(cx: Cx) {
+    let drops = Arc::new(AtomicUsize::new(0));
+    let (ready, mut parked) = oneshot::channel();
+    let (release, released) = oneshot::channel();
+    let (failure_id, mut failing) = oneshot::channel();
+    let (fail, mut allowed_to_fail) = oneshot::channel();
+    let mut region = cx
+        .open_policy_region::<u32, _>(
+            ChildRegionSpec::inherit(),
+            CollectAll,
+            NonZeroUsize::new(2).unwrap(),
+        )
+        .await
+        .unwrap();
+    region
+        .spawn_local({
+            let local = LocalState::new(Arc::clone(&drops));
+            move |child| async move {
+                local.touch(1);
+                parked_until_released(&child, ready, released).await;
+                local.touch(102);
+                Outcome::Ok(local.value.get())
+            }
+        })
+        .unwrap();
+    let sibling = parked.recv(&cx).await.unwrap();
+    region
+        .spawn_local({
+            let local = LocalState::new(Arc::clone(&drops));
+            move |child| async move {
+                local.touch(2);
+                failure_id.send_blocking(child.task_id()).unwrap();
+                allowed_to_fail.recv(&child).await.unwrap();
+                local.touch(3);
+                Outcome::Err(Error::internal("local collected failure"))
+            }
+        })
+        .unwrap();
+    let failed = failing.recv(&cx).await.unwrap();
+    let monitor = cx.monitor(failed).await.unwrap();
+    fail.send_blocking(()).unwrap();
+    assert_eq!(monitor.down(&cx).await.unwrap().monitored, failed);
+    assert!(!sibling.is_cancel_requested());
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        region.spawn_local(|_| async { Outcome::Ok(0) }),
+        Err(PolicyRegionSpawnError::AtCapacity { limit: 2 })
+    ));
+    release.send_blocking(()).unwrap();
+
+    let report = region.join().await;
+    closed(&report);
+    assert!(matches!(&report.outcomes[0], Outcome::Ok(102)));
+    assert!(matches!(&report.outcomes[1], Outcome::Err(error)
+        if error.message() == Some("local collected failure")));
+    assert!(matches!(&report.decision, Ok(AggregateDecision::FirstError(error))
+        if error.message() == Some("local collected failure")));
+    assert!(report.first_action.is_none());
+    assert_eq!(drops.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn local_collect_all_keeps_sibling_live_and_counts_completed_members_toward_capacity() {
+    native(local_collect_all_after_retirement);
+}
+
+async fn local_refusal_keeps_member_capacity(cx: Cx) {
+    let region = cx
+        .open_policy_region::<u32, _>(
+            ChildRegionSpec::inherit(),
+            CollectAll,
+            NonZeroUsize::new(1).unwrap(),
+        )
+        .await
+        .unwrap();
+    let mut region = std::thread::spawn(move || {
+        let mut region = region;
+        let factory_ran = Rc::new(Cell::new(false));
+        let ran = Rc::clone(&factory_ran);
+        assert!(matches!(
+            region.spawn_local(move |_| {
+                ran.set(true);
+                async { Outcome::Ok(0) }
+            }),
+            Err(PolicyRegionSpawnError::Spawn(SpawnError::LocalSchedulerUnavailable))
+        ));
+        assert!(!factory_ran.get());
+        assert!(region.is_empty());
+        region
+    })
+    .join()
+    .unwrap();
+    assert_eq!(region.spawn(|_| async { Outcome::Ok(103) }).unwrap(), 0);
+    let report = region.join().await;
+    closed(&report);
+    assert!(matches!(&report.outcomes[..], [Outcome::Ok(103)]));
+    assert!(matches!(&report.decision, Ok(AggregateDecision::AllOk)));
+}
+
+#[test]
+fn local_spawn_refuses_foreign_threads_without_invoking_factory_or_consuming_capacity() {
+    native(local_refusal_keeps_member_capacity);
 }

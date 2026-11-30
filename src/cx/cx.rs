@@ -6223,6 +6223,39 @@ where
         )
     }
 
+    /// Owner-pinned counterpart of `spawn_with_terminal_observer`. The
+    /// factory and future stay on the current runtime worker; the result and
+    /// policy observation retain the ordinary terminal-publication boundary.
+    pub(crate) fn spawn_local_with_terminal_observer<F, Fut, Observer>(
+        &self,
+        f: F,
+        observer: Observer,
+    ) -> Result<crate::runtime::TaskHandle<Fut::Output>, crate::runtime::state::SpawnError>
+    where
+        F: FnOnce(Cx<Caps>) -> Fut + 'static,
+        Fut: Future + 'static,
+        Fut::Output: Send + 'static,
+        Observer: crate::runtime::task_handle::SpawnTerminalObserver<Fut::Output>,
+    {
+        let gateway = self
+            .spawn_gateway_handle()
+            .ok_or(crate::runtime::state::SpawnError::RuntimeUnavailable)?;
+        let pending = self
+            .pending_spawn_counter_handle()
+            .ok_or(crate::runtime::state::SpawnError::RuntimeUnavailable)?;
+        self.spawn_local_via_lane_observed(
+            self.region_id(),
+            self.inherited_budget(),
+            self.capability_budget(),
+            &gateway,
+            &pending,
+            crate::runtime::task_handle::SpawnCompletionPolicy::PreserveAcknowledgedCancellationResult,
+            false,
+            f,
+            observer,
+        )
+    }
+
     /// Registers the current-thread driver's bookkeeping task with its exact
     /// inherited budget. Admission marks the caller as the poll-quota owner
     /// before any scheduler poll, so even a zero-quota root receives its task
@@ -6360,6 +6393,38 @@ where
         Fut: Future + 'static,
         Fut::Output: Send + 'static,
     {
+        self.spawn_local_via_lane_observed(
+            region,
+            budget,
+            capability_budget,
+            gateway,
+            pending,
+            completion_policy,
+            caller_owned_poll_quota,
+            f,
+            crate::runtime::task_handle::NoopSpawnTerminalObserver,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_local_via_lane_observed<F, Fut, Observer>(
+        &self,
+        region: RegionId,
+        budget: Budget,
+        capability_budget: crate::types::CapabilityBudget,
+        gateway: &Arc<crate::runtime::spawn_mailbox::SpawnGateway>,
+        pending: &Arc<crate::record::region::PendingSpawnCounter>,
+        completion_policy: crate::runtime::task_handle::SpawnCompletionPolicy,
+        caller_owned_poll_quota: bool,
+        f: F,
+        observer: Observer,
+    ) -> Result<crate::runtime::TaskHandle<Fut::Output>, crate::runtime::state::SpawnError>
+    where
+        F: FnOnce(Cx<Caps>) -> Fut + 'static,
+        Fut: Future + 'static,
+        Fut::Output: Send + 'static,
+        Observer: crate::runtime::task_handle::SpawnTerminalObserver<Fut::Output>,
+    {
         use crate::runtime::spawn_mailbox::{
             AdmittedTaskSlot, LocalSpawnFactoryFn, LocalSpawnRequest,
         };
@@ -6411,9 +6476,11 @@ where
         let factory_barrier = Arc::clone(&barrier);
         let factory: LocalSpawnFactoryFn = Box::new(move |admission_cx: Cx| {
             Box::pin(async move {
-                match (crate::cx::scope::CatchUnwind {
+                // Keep the admitted identity through factory construction and
+                // polling panics, as on the movable observed spawn path.
+                let task_id = admission_cx.task_id();
+                let polled = (crate::cx::scope::CatchUnwind {
                     inner: async move {
-                        let task_id = admission_cx.task_id();
                         let child: Cx<Caps> = admission_cx.overlay_parent_inheritance::<_, Caps>(
                             &parent,
                             task_id,
@@ -6432,9 +6499,17 @@ where
                         .await
                     },
                 })
-                .await
-                {
-                    Ok(observed) => {
+                .await;
+                let classified = match polled {
+                    Ok(observed) => observer.classify(observed),
+                    Err(payload) => Err(payload),
+                };
+                match classified {
+                    Ok(result) => {
+                        // Freeze cancellation attribution before policy code
+                        // can request sibling cancellation. No runtime or
+                        // result-sender lock is held across the observer.
+                        observer.on_terminal(task_id, &result);
                         if let Some(tx) = take_spawn_result_sender(&factory_tx) {
                             // Terminal result publication is bookkeeping, not
                             // cancellable task work. The user future may have
@@ -6442,20 +6517,16 @@ where
                             // observing this task's cancelled Cx; using that Cx
                             // again here would discard the value and collapse
                             // join into a misleading task-level cancellation.
-                            let result = observed.classify();
                             crate::runtime::task_handle::publish_terminal_result(tx, result);
                         }
                         crate::types::Outcome::Ok(())
                     }
                     Err(payload) => {
-                        let message = crate::cx::scope::payload_to_string(&payload);
-                        drop(payload);
-                        let panic_payload = crate::types::outcome::PanicPayload::new(message);
+                        let panic_payload = observer.panic_payload(payload);
+                        let result = Err(JoinError::Panicked(panic_payload.clone()));
+                        observer.on_terminal(task_id, &result);
                         if let Some(tx) = take_spawn_result_sender(&factory_tx) {
-                            crate::runtime::task_handle::publish_terminal_result(
-                                tx,
-                                Err(JoinError::Panicked(panic_payload.clone())),
-                            );
+                            crate::runtime::task_handle::publish_terminal_result(tx, result);
                         }
                         crate::types::Outcome::Panicked(panic_payload)
                     }

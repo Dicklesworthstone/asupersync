@@ -1,7 +1,8 @@
 //! Owned regions that apply typed child policies at terminal publication.
 //!
 //! `Scope<P>` remains the legacy marker-only surface. This opt-in owner keeps
-//! a real policy and applies it to members spawned through `PolicyRegion::spawn`,
+//! a real policy and applies it to members spawned through `PolicyRegion::spawn`
+//! or `PolicyRegion::spawn_local`,
 //! after the native spawn wrapper has frozen the member's outcome. A parked
 //! owner does not delay fail-fast: the member's completion requests cancellation.
 //!
@@ -254,7 +255,9 @@ fn contained_panic_payload(payload: Box<dyn Any + Send>) -> PanicPayload {
 ///
 /// Use `Cx::open_policy_region` to create one. A member's factory receives the
 /// admission-built child context with the opener's capability set and met
-/// budgets. Only movable `Send + 'static` members are supported here.
+/// budgets. `spawn` accepts movable `Send + 'static` members; `spawn_local`
+/// accepts `'static` factories and futures pinned to the calling native worker,
+/// including `!Send` state. Both keep `Send` results so the owner can move.
 ///
 /// Dropping the owner or its unpolled `join` future requests region close
 /// before retained values or errors are destroyed. Drop cannot wait; the
@@ -386,6 +389,65 @@ where
         F: FnOnce(Cx<Caps>) -> Fut + Send + 'static,
         Fut: Future<Output = Outcome<T, P::Error>> + Send + 'static,
     {
+        self.reserve_member()?;
+        let region = self
+            .region
+            .as_ref()
+            .expect("an unconsumed policy owner has its region");
+        let observer = MemberObserver {
+            shared: Arc::clone(&self.shared),
+        };
+        let handle = region
+            .cx()
+            .spawn_with_terminal_observer(f, observer)
+            .map_err(PolicyRegionSpawnError::Spawn)?;
+        let index = self.members.len();
+        self.members.push(handle);
+        Ok(index)
+    }
+
+    /// Spawn a typed member pinned to the calling native runtime worker.
+    ///
+    /// The factory and future may capture `Rc`, `RefCell`, or other `!Send`
+    /// state; they never leave that worker's local lane. They must still be
+    /// `'static`. Results and errors remain `Send`, so joining this owner does
+    /// not require staying on the member's worker. Local and movable members
+    /// share the same retained-member limit, spawn-order report, and policy.
+    ///
+    /// An error or panic invokes the policy at terminal publication, including
+    /// while the owner is parked before `join`. Cancellation acknowledgement,
+    /// asynchronous cleanup and the retirement barrier match `spawn`.
+    ///
+    /// # Errors
+    ///
+    /// In addition to the refusals documented by `spawn`, returns
+    /// `PolicyRegionSpawnError::Spawn(SpawnError::LocalSchedulerUnavailable)`
+    /// outside this region's native owner-worker lane, including LabRuntime
+    /// and blocking-pool threads. A synchronous refusal consumes no member slot
+    /// and never invokes the factory.
+    pub fn spawn_local<F, Fut>(&mut self, f: F) -> Result<usize, PolicyRegionSpawnError>
+    where
+        F: FnOnce(Cx<Caps>) -> Fut + 'static,
+        Fut: Future<Output = Outcome<T, P::Error>> + 'static,
+    {
+        self.reserve_member()?;
+        let region = self
+            .region
+            .as_ref()
+            .expect("an unconsumed policy owner has its region");
+        let observer = MemberObserver {
+            shared: Arc::clone(&self.shared),
+        };
+        let handle = region
+            .cx()
+            .spawn_local_with_terminal_observer(f, observer)
+            .map_err(PolicyRegionSpawnError::Spawn)?;
+        let index = self.members.len();
+        self.members.push(handle);
+        Ok(index)
+    }
+
+    fn reserve_member(&mut self) -> Result<(), PolicyRegionSpawnError> {
         if self.shared.stopped.load(Ordering::Acquire) {
             return Err(PolicyRegionSpawnError::Stopped);
         }
@@ -403,20 +465,7 @@ where
         self.outcomes
             .try_reserve(self.members.len() + 1)
             .map_err(|_| PolicyRegionSpawnError::Allocation)?;
-        let region = self
-            .region
-            .as_ref()
-            .expect("an unconsumed policy owner has its region");
-        let observer = MemberObserver {
-            shared: Arc::clone(&self.shared),
-        };
-        let handle = region
-            .cx()
-            .spawn_with_terminal_observer(f, observer)
-            .map_err(PolicyRegionSpawnError::Spawn)?;
-        let index = self.members.len();
-        self.members.push(handle);
-        Ok(index)
+        Ok(())
     }
 
     /// Drain every member, close the subtree, and aggregate exact typed results.

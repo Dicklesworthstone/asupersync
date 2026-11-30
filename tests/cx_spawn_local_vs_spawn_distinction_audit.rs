@@ -255,8 +255,30 @@ fn spawn_local_routes_through_owner_thread_lane() {
     // storage, and non-stealable scheduling.
     let source = read("src/cx/cx.rs");
 
-    let fn_marker = "fn spawn_local_via_lane<F, Fut>(";
-    let start = source.find(fn_marker).expect("spawn_local_via_lane fn");
+    let wrapper_marker = "fn spawn_local_via_lane<F, Fut>(";
+    let wrapper_start = source.find(wrapper_marker).expect("spawn_local_via_lane fn");
+    let wrapper_end = source[wrapper_start..]
+        .find("\n    }\n")
+        .map_or(source.len(), |offset| wrapper_start + offset);
+    let wrapper = &source[wrapper_start..wrapper_end];
+    assert!(
+        wrapper.contains("self.spawn_local_via_lane_observed(")
+            && wrapper.contains("NoopSpawnTerminalObserver"),
+        "ordinary local spawns must use the shared owner lane with no policy observer",
+    );
+    let policy_marker = "pub(crate) fn spawn_local_with_terminal_observer<F, Fut, Observer>(";
+    let policy_start = source.find(policy_marker).expect("policy-local spawn fn");
+    let policy_end = source[policy_start..]
+        .find("\n    }\n")
+        .map_or(source.len(), |offset| policy_start + offset);
+    assert!(
+        source[policy_start..policy_end].contains("self.spawn_local_via_lane_observed("),
+        "policy-local spawns must share ordinary local admission and thread ownership",
+    );
+    let fn_marker = "fn spawn_local_via_lane_observed<F, Fut, Observer>(";
+    let start = source
+        .find(fn_marker)
+        .expect("spawn_local_via_lane_observed fn");
     // Bound the window by the function's own closing brace rather than a
     // fixed byte count: the body grew past 7000 bytes with the retirement
     // barrier (929295c1f), which pushed the enqueue out of a fixed window
