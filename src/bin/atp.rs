@@ -382,7 +382,7 @@ struct SendArgs {
     /// Maximum transfer size in bytes.
     #[arg(long, default_value_t = DEFAULT_MAX_TRANSFER_BYTES)]
     max_bytes: u64,
-    /// Sender bandwidth cap in bytes per second (quic/auto only).
+    /// Sender bandwidth cap in bytes per second (tcp, quic, or auto).
     #[arg(long = "bwlimit", value_name = "BPS")]
     bwlimit_bps: Option<u64>,
     /// Compress bulk data (tcp and quic; rq never compresses). With `zstd` the
@@ -1450,12 +1450,12 @@ fn validate_requested_bwlimit_transport(
     bwlimit_bps: Option<u64>,
 ) -> Result<(), String> {
     let bwlimit_bps = normalize_bwlimit_bps(bwlimit_bps)?;
-    if bwlimit_bps.is_some() && matches!(requested, Transport::Tcp | Transport::Rq) {
-        return Err(format!(
-            "--bwlimit is currently wired only for --transport quic or auto; \
-             --transport {} would ignore the cap",
-            requested.cli_arg()
-        ));
+    if bwlimit_bps.is_some() && requested == Transport::Rq {
+        return Err(
+            "--bwlimit is currently wired for tcp, quic, or auto; \
+             --transport rq would ignore the cap"
+                .to_string(),
+        );
     }
     Ok(())
 }
@@ -4403,12 +4403,10 @@ fn send_to_addr_with_transport(
         args.compress,
     )?;
     let bwlimit_bps = normalize_bwlimit_bps(args.bwlimit_bps)?;
-    if bwlimit_bps.is_some() && transport != Transport::Quic {
-        return Err(SendTransportFailure::fatal(format!(
-            "--bwlimit is currently wired only for quic; {} fallback skipped \
-             to avoid ignoring the cap",
-            transport.cli_arg()
-        )));
+    if bwlimit_bps.is_some() && transport == Transport::Rq {
+        return Err(SendTransportFailure::transport_fallback(
+            "rq skipped: --bwlimit needs tcp or quic",
+        ));
     }
 
     let source = args.source.clone();
@@ -4419,7 +4417,9 @@ fn send_to_addr_with_transport(
         )),
         Transport::Tcp => {
             let cfg = tcp_config(args.max_bytes, !args.no_delta);
-            let options = SendOptions::new().with_compression(args.compress.mode());
+            let options = SendOptions::new()
+                .with_compression(args.compress.mode())
+                .with_bandwidth_limit(bwlimit_bps);
             print_compression_offer(args.compress);
             // Monotonic progress + ETA on stderr (stdout stays the JSON report).
             let start = std::time::Instant::now();
@@ -12264,7 +12264,7 @@ YuX2YYZ2gAU6aNU/up/PediXcN5u\n\
     }
 
     #[test]
-    fn bwlimit_rejects_zero_and_non_quic_concrete_transports() {
+    fn bwlimit_rejects_zero_and_unsupported_transports() {
         assert_eq!(normalize_bwlimit_bps(None), Ok(None));
         assert_eq!(
             normalize_bwlimit_bps(Some(256 * 1024)),
@@ -12277,11 +12277,11 @@ YuX2YYZ2gAU6aNU/up/PediXcN5u\n\
 
         assert!(validate_requested_bwlimit_transport(Transport::Quic, Some(1)).is_ok());
         assert!(validate_requested_bwlimit_transport(Transport::Auto, Some(1)).is_ok());
-        assert!(
-            validate_requested_bwlimit_transport(Transport::Tcp, Some(1))
-                .expect_err("tcp must not silently ignore bwlimit")
-                .contains("would ignore the cap")
-        );
+        assert!(validate_requested_bwlimit_transport(Transport::Tcp, Some(1)).is_ok());
+        for transport in [Transport::Tcp, Transport::Rq, Transport::Quic, Transport::Auto] {
+            assert!(validate_requested_bwlimit_transport(transport, Some(0)).is_err());
+            assert!(validate_requested_bwlimit_transport(transport, None).is_ok());
+        }
         assert!(
             validate_requested_bwlimit_transport(Transport::Rq, Some(1))
                 .expect_err("rq must not silently ignore bwlimit")
@@ -12291,22 +12291,28 @@ YuX2YYZ2gAU6aNU/up/PediXcN5u\n\
 
     #[test]
     fn send_parser_accepts_rsync_style_bwlimit_flag() {
-        let cli = Cli::parse_from([
-            "atp",
-            "send",
-            "./src",
-            "receiver.example:8472",
-            "--transport",
-            "quic",
-            "--bwlimit",
-            "262144",
-        ]);
+        for (flag, transport) in [
+            ("tcp", Transport::Tcp),
+            ("quic", Transport::Quic),
+            ("auto", Transport::Auto),
+        ] {
+            let cli = Cli::parse_from([
+                "atp",
+                "send",
+                "./src",
+                "receiver.example:8472",
+                "--transport",
+                flag,
+                "--bwlimit",
+                "262144",
+            ]);
 
-        let Command::Send(args) = cli.command else {
-            panic!("expected send command");
-        };
-        assert_eq!(args.transport, Transport::Quic);
-        assert_eq!(args.bwlimit_bps, Some(262_144));
+            let Command::Send(args) = cli.command else {
+                panic!("expected send command");
+            };
+            assert_eq!(args.transport, transport);
+            assert_eq!(args.bwlimit_bps, Some(262_144));
+        }
     }
 
     #[test]

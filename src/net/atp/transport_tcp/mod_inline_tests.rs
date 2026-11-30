@@ -1501,10 +1501,263 @@ fn a_hashing_task_stops_inside_a_large_file_and_the_next_resumes_it() {
 #[test]
 fn default_send_options_make_no_offer() {
     assert_eq!(SendOptions::default(), SendOptions::new());
+    assert_eq!(SendOptions::new().bwlimit_bps, None);
+    assert_eq!(
+        SendOptions::new().with_bandwidth_limit(Some(1_024)).bwlimit_bps,
+        Some(1_024)
+    );
     assert_eq!(
         codec::local_offer(SendOptions::new().compression, DEFAULT_CHUNK_SIZE),
         None
     );
+}
+
+
+mod bandwidth_tests {
+    use super::*;
+    use crate::time::{TimerDriverHandle, VirtualClock};
+    use crate::types::{Budget, RegionId, TaskId, Time};
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll, Waker};
+
+    #[derive(Default)]
+    struct WrittenData {
+        bytes: Vec<u8>,
+        writes: Vec<(Time, usize)>,
+    }
+
+    struct RecordingStream {
+        cx: Cx,
+        written: Arc<Mutex<WrittenData>>,
+        max_write: usize,
+    }
+
+    impl crate::io::AsyncRead for RecordingStream {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _task: &mut Context<'_>,
+            _buf: &mut crate::io::ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl crate::io::AsyncWrite for RecordingStream {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _task: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            let this = self.get_mut();
+            let count = bytes.len().min(this.max_write);
+            let mut written = this.written.lock().unwrap();
+            written.bytes.extend_from_slice(&bytes[..count]);
+            written.writes.push((this.cx.now(), count));
+            Poll::Ready(Ok(count))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _task: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _task: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn virtual_context() -> (Cx, Arc<VirtualClock>, TimerDriverHandle) {
+        let clock = Arc::new(VirtualClock::new());
+        let driver = TimerDriverHandle::with_virtual_clock(Arc::clone(&clock));
+        let cx = Cx::new_with_drivers(
+            RegionId::new_for_test(0, 1),
+            TaskId::new_for_test(0, 1),
+            Budget::INFINITE,
+            None,
+            None,
+            None,
+            Some(driver.clone()),
+            None,
+        );
+        (cx, clock, driver)
+    }
+
+    fn recording_transport(
+        cx: &Cx,
+        cap: Option<u64>,
+        max_write: usize,
+    ) -> (FrameTransport<RecordingStream>, Arc<Mutex<WrittenData>>) {
+        let written = Arc::new(Mutex::new(WrittenData::default()));
+        let mut transport = FrameTransport::new(RecordingStream {
+            cx: cx.clone(),
+            written: Arc::clone(&written),
+            max_write,
+        });
+        transport.bandwidth = BandwidthLimiter::new(cap).unwrap();
+        (transport, written)
+    }
+
+    fn assert_frames_paced(frames: &[Frame], max_write: usize) {
+        let (cx, clock, driver) = virtual_context();
+        let (mut transport, written) = recording_transport(&cx, Some(1_000), max_write);
+        let expected: Vec<u8> = frames
+            .iter()
+            .flat_map(|frame| frame.to_wire_bytes().unwrap())
+            .collect();
+        let mut send = Box::pin(async {
+            for frame in frames {
+                transport.send_data(&cx, frame).await?;
+            }
+            Ok::<(), TransportError>(())
+        });
+        let mut task = Context::from_waker(Waker::noop());
+        let mut completed = false;
+        // One byte costs one millisecond. This finite virtual-time bound also
+        // catches charging a compressed frame for its uncompressed file size.
+        for millis in 0..=u64::try_from(expected.len()).unwrap() + 1_000 {
+            clock.advance_to(Time::from_millis(millis));
+            let _ = driver.process_timers();
+            if let Poll::Ready(result) = send.as_mut().poll(&mut task) {
+                result.unwrap();
+                completed = true;
+                break;
+            }
+        }
+        assert!(completed, "paced writes must finish within their wire-byte budget");
+        drop(send);
+        assert_eq!(driver.pending_count(), 0);
+        let written = written.lock().unwrap();
+        assert_eq!(written.bytes, expected);
+        assert!(written.writes.len() >= frames.len());
+        let mut prior_bytes = 0_u128;
+        for &(at, count) in &written.writes {
+            assert!(count > 0 && count <= 100.min(max_write));
+            assert!(
+                u128::from(at.as_nanos()) * 1_000 >= prior_bytes * 1_000_000_000,
+                "a write bypassed debt from prior writes or a prior frame"
+            );
+            prior_bytes += count as u128;
+        }
+    }
+
+    #[test]
+    fn encoded_frames_share_one_cap_and_account_for_partial_writes() {
+        let frames = [
+            data_frame(0, 0, &[0x11; 256]).unwrap(),
+            data_frame(1, 0, &[0x22; 127]).unwrap(),
+        ];
+        for max_write in [usize::MAX, 37] {
+            assert_frames_paced(&frames, max_write);
+        }
+    }
+
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn compressed_data_is_charged_by_encoded_wire_size() {
+        let raw = vec![b'x'; 64 * 1024];
+        let offer = codec::local_offer(CompressionMode::Zstd, raw.len()).unwrap();
+        let accept = codec::negotiate(
+            &codec::local_decode_capability(MAX_COMPRESSED_CHUNK_RAW),
+            &offer,
+        )
+        .unwrap();
+        let (record, compressed) = codec::compress_chunk(&accept, &raw).unwrap();
+        assert!(compressed.len() < raw.len() / 4);
+        let frames = [
+            compressed_data_frame(0, 0, record, &compressed).unwrap(),
+            compressed_data_frame(0, raw.len() as u64, record, &compressed).unwrap(),
+        ];
+        assert_frames_paced(&frames, 37);
+    }
+
+    #[test]
+    fn cancellation_stops_a_parked_data_writer_before_more_bytes() {
+        let (cx, _clock, driver) = virtual_context();
+        let (mut transport, written) = recording_transport(&cx, Some(1_000), usize::MAX);
+        let frame = data_frame(0, 0, &[0x33; 256]).unwrap();
+        let mut send = Box::pin(transport.send_data(&cx, &frame));
+        let mut task = Context::from_waker(Waker::noop());
+        assert!(send.as_mut().poll(&mut task).is_pending());
+        assert_eq!(written.lock().unwrap().bytes.len(), 100);
+        cx.set_cancel_requested(true);
+        assert!(matches!(
+            send.as_mut().poll(&mut task),
+            Poll::Ready(Err(TransportError::Cancelled))
+        ));
+        drop(send);
+        assert_eq!(written.lock().unwrap().bytes.len(), 100);
+        assert_eq!(driver.pending_count(), 0);
+    }
+
+    #[test]
+    fn pacing_does_not_extend_the_existing_whole_frame_timeout() {
+        let (cx, clock, driver) = virtual_context();
+        let _current = Cx::set_current(Some(cx.clone()));
+        let (mut transport, written) = recording_transport(&cx, Some(1_000), usize::MAX);
+        let frame = data_frame(0, 0, &[0x44; 256]).unwrap();
+        let mut send = Box::pin(with_transport_timeout(
+            &cx,
+            Duration::from_millis(50),
+            "send data frame",
+            transport.send_data(&cx, &frame),
+        ));
+        let mut task = Context::from_waker(Waker::noop());
+        assert!(send.as_mut().poll(&mut task).is_pending());
+        clock.advance_to(Time::from_millis(50));
+        let _ = driver.process_timers();
+        assert!(matches!(
+            send.as_mut().poll(&mut task),
+            Poll::Ready(Err(TransportError::Timeout {
+                operation: "send data frame",
+                timeout,
+            })) if timeout == Duration::from_millis(50)
+        ));
+        drop(send);
+        assert_eq!(written.lock().unwrap().bytes.len(), 100);
+        assert_eq!(driver.pending_count(), 0);
+    }
+
+    #[test]
+    fn uncapped_data_and_control_frames_need_no_pacing_wait() {
+        let cx = Cx::for_testing();
+        let frame = data_frame(0, 0, &[0x55; 256]).unwrap();
+        let (mut transport, written) = recording_transport(&cx, None, usize::MAX);
+        let mut task = Context::from_waker(Waker::noop());
+        let mut send = Box::pin(transport.send_data(&cx, &frame));
+        assert!(matches!(send.as_mut().poll(&mut task), Poll::Ready(Ok(()))));
+        drop(send);
+        assert_eq!(written.lock().unwrap().bytes, frame.to_wire_bytes().unwrap());
+
+        transport.bandwidth = BandwidthLimiter::new(Some(1)).unwrap();
+        transport.bandwidth.record_send(cx.now(), 4_096);
+        let control = Frame::empty(FrameType::ObjectComplete).unwrap();
+        let mut send = Box::pin(transport.send(&control));
+        assert!(matches!(send.as_mut().poll(&mut task), Poll::Ready(Ok(()))));
+    }
+
+    #[test]
+    fn zero_bandwidth_limit_is_rejected_before_source_or_network_io() {
+        let cx = Cx::for_testing();
+        let result = futures_lite::future::block_on(send_path_with_options(
+            &cx,
+            "127.0.0.1:9".parse().unwrap(),
+            Path::new("bandwidth-validation-does-not-read-this-path"),
+            TransferConfig::default(),
+            "sender",
+            &FilterSet::new(),
+            SendOptions::new().with_bandwidth_limit(Some(0)),
+            |_, _| {},
+        ));
+        assert!(matches!(
+            result,
+            Err(TransportError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidInput
+        ));
+    }
 }
 
 /// Compression end to end over real TCP: the same compressible file
@@ -1521,14 +1774,16 @@ fn zstd_chunks_shrink_the_wire_and_commit_identical_bytes() {
     let zstd = transfer_with_options(
         &canonical_test_root("atp-tcp-zstd-on"),
         &payload,
-        SendOptions::new().with_compression(CompressionMode::Zstd),
+        SendOptions::new()
+            .with_compression(CompressionMode::Zstd)
+            .with_bandwidth_limit(Some(64 * 1024 * 1024)),
         None,
     );
     assert_delivered(&zstd, &payload, "zstd");
     let off = transfer_with_options(
         &canonical_test_root("atp-tcp-zstd-off"),
         &payload,
-        SendOptions::new(),
+        SendOptions::new().with_bandwidth_limit(Some(64 * 1024 * 1024)),
         None,
     );
     assert_delivered(&off, &payload, "off");
@@ -1747,9 +2002,14 @@ fn delta_chunks_are_compressed_and_commit_the_new_bytes() {
     for (label, options) in [
         (
             "atp-tcp-delta-zstd",
-            SendOptions::new().with_compression(CompressionMode::Zstd),
+            SendOptions::new()
+                .with_compression(CompressionMode::Zstd)
+                .with_bandwidth_limit(Some(64 * 1024 * 1024)),
         ),
-        ("atp-tcp-delta-raw", SendOptions::new()),
+        (
+            "atp-tcp-delta-raw",
+            SendOptions::new().with_bandwidth_limit(Some(64 * 1024 * 1024)),
+        ),
     ] {
         let root = canonical_test_root(label);
         let initial = transfer_with_options(&root, &first, options, None);

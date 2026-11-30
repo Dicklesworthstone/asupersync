@@ -58,6 +58,7 @@ use crate::atp::safety::{
 };
 #[cfg(not(windows))]
 use crate::net::atp::transport_common::apply_entry_metadata_sync;
+use crate::net::atp::transport_common::bandwidth::BandwidthLimiter;
 use crate::net::atp::transport_common::codec::{
     self, CodecAccept, CodecOffer, CompressionMode, DecodeCapability, EntryCompression,
 };
@@ -521,6 +522,8 @@ struct FrameTransport<S> {
     /// (br-asupersync-t1fblr.25).
     #[cfg_attr(not(feature = "zstd"), allow(dead_code))]
     compression_parallelism: usize,
+    /// One pacing budget shared by every data frame in this transfer.
+    bandwidth: BandwidthLimiter,
 }
 
 impl<S> FrameTransport<S>
@@ -543,6 +546,7 @@ where
             expected_merkle_v2: None,
             compression: CompressionMode::Off,
             compression_parallelism: codec::DEFAULT_COMPRESSION_PARALLELISM,
+            bandwidth: BandwidthLimiter::default(),
         }
     }
 
@@ -551,6 +555,42 @@ where
             .to_wire_bytes()
             .map_err(|e| TransportError::Frame(e.to_string()))?;
         self.stream.write_all(&bytes).await?;
+        self.stream.flush().await?;
+        Ok(())
+    }
+
+    /// Pace the encoded bytes, after compression and delta selection. The
+    /// caller retains the whole-frame timeout; deliberately slow transfers
+    /// need a timeout long enough for one complete frame on both peers.
+    async fn send_data(&mut self, cx: &Cx, frame: &Frame) -> Result<(), TransportError> {
+        if !self.bandwidth.is_enabled() {
+            return self.send(frame).await;
+        }
+        let bytes = frame
+            .to_wire_bytes()
+            .map_err(|e| TransportError::Frame(e.to_string()))?;
+        let quantum = self.bandwidth.write_quantum(bytes.len());
+        let mut offset = 0;
+        while offset < bytes.len() {
+            self.bandwidth.wait(cx).await.map_err(|error| {
+                if error.kind() == std::io::ErrorKind::Interrupted {
+                    TransportError::Cancelled
+                } else {
+                    TransportError::Io(error)
+                }
+            })?;
+            let end = offset + quantum.min(bytes.len() - offset);
+            let written = self.stream.write(&bytes[offset..end]).await?;
+            if written == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write a TCP data frame",
+                )
+                .into());
+            }
+            self.bandwidth.record_send(cx.now(), written);
+            offset += written;
+        }
         self.stream.flush().await?;
         Ok(())
     }
@@ -1214,7 +1254,7 @@ where
             cx,
             config.idle_timeout,
             "send data frame",
-            transport.send(&frame),
+            transport.send_data(cx, &frame),
         )
         .await?;
         offset = offset.saturating_add(n as u64);
@@ -1380,7 +1420,7 @@ where
         cx,
         config.idle_timeout,
         "send data frame",
-        transport.send(&frame),
+        transport.send_data(cx, &frame),
     )
     .await?;
     // Chunks leave in the order they were read, so this one belongs to the
@@ -2279,7 +2319,7 @@ where
             cx,
             config.idle_timeout,
             "send delta data frame",
-            transport.send(&frame),
+            transport.send_data(cx, &frame),
         )
         .await?;
         sent_bytes = sent_bytes.saturating_add(chunk.size_bytes);
@@ -3542,6 +3582,15 @@ pub struct SendOptions {
     /// [`codec::DEFAULT_COMPRESSION_PARALLELISM`]). It changes speed, never
     /// what [`CompressionMode::Zstd`] sends.
     pub compression_parallelism: usize,
+    /// Optional cap on encoded data-frame bytes per second. Compression and
+    /// delta selection reduce the charged bytes; frame headers are included.
+    /// Control frames are unpaced. One bounded socket write may be sent
+    /// immediately; idle time cannot accumulate credit for a later burst.
+    ///
+    /// `None` is unlimited. `Some(0)` is rejected before source or network I/O.
+    /// Whole-frame idle timeouts still apply: at low rates, configure both
+    /// peers' timeouts to allow a complete frame at the chosen rate.
+    pub bwlimit_bps: Option<u64>,
 }
 
 impl Default for SendOptions {
@@ -3551,12 +3600,13 @@ impl Default for SendOptions {
 }
 
 impl SendOptions {
-    /// The default options: no compression.
+    /// The default options: no compression and no bandwidth limit.
     #[must_use]
     pub const fn new() -> Self {
         Self {
             compression: CompressionMode::Off,
             compression_parallelism: codec::DEFAULT_COMPRESSION_PARALLELISM,
+            bwlimit_bps: None,
         }
     }
 
@@ -3572,6 +3622,14 @@ impl SendOptions {
     #[must_use]
     pub const fn with_compression_parallelism(mut self, chunks: usize) -> Self {
         self.compression_parallelism = chunks;
+        self
+    }
+
+    /// Cap encoded data bytes per second, or pass `None` for no cap.
+    /// A zero limit is rejected when the transfer starts.
+    #[must_use]
+    pub const fn with_bandwidth_limit(mut self, bytes_per_second: Option<u64>) -> Self {
+        self.bwlimit_bps = bytes_per_second;
         self
     }
 }
@@ -3821,6 +3879,7 @@ pub async fn send_path_with_options(
 ) -> Result<SendReport, TransportError> {
     cx.checkpoint().map_err(|_| TransportError::Cancelled)?;
     sender_validation::validate_config(&config)?;
+    let bandwidth = BandwidthLimiter::new(options.bwlimit_bps)?;
 
     let (root_name, is_directory, mut entries) =
         collect_entries_with_policy(source, &config.metadata_policy).await?;
@@ -3927,6 +3986,7 @@ pub async fn send_path_with_options(
             .await?;
     let peer = stream.peer_addr().unwrap_or(addr);
     let mut transport = FrameTransport::new(stream);
+    transport.bandwidth = bandwidth;
 
     // Optional capabilities ride in frame-header extensions. Old receivers
     // ignore these offers and receive the unchanged legacy manifest payload.
