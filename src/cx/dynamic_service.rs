@@ -1,8 +1,8 @@
 //! Bounded multi-client control of a region-owned dynamic supervisor.
 //!
 //! A real controller task owns the existing [`super::DynamicSupervisor`]. Clients can
-//! admit workers and await different children concurrently. A pending child
-//! drain never holds a client mutex or prevents another child from being polled.
+//! admit workers or controlled trees and await different children concurrently.
+//! A pending child drain never holds a client mutex or prevents another child from being polled.
 //! Region admission itself is serialized through the existing mint protocol.
 //!
 //! Request credit covers queued requests, pending waits and unclaimed start
@@ -22,13 +22,15 @@ use super::{
 };
 use crate::runtime::{JoinError, SpawnError, TaskHandle};
 use crate::supervision::{
-    ChildName, ManagedChildFactory, ManagedSupervisor, UnstartedManagedSupervisor,
+    ChildName, ManagedChildFactory, ManagedSupervisor, ManagedSupervisorControl,
+    UnstartedManagedSupervisor,
 };
 use crate::types::{CancelReason, RegionId, TaskId};
 use crate::sync::pl::Mutex;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::future::{Future, poll_fn};
+use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
@@ -251,6 +253,7 @@ impl<E> Completion<E> {
 enum Response<E> {
     Ready(RegionId),
     Started(DynamicChildId),
+    ControlledStarted(DynamicChildId, ManagedSupervisorControl),
     Completed(Arc<Completion<E>>),
 }
 
@@ -365,13 +368,14 @@ fn cancelled(cx: &Cx) -> DynamicControlError {
 
 enum Work<E> {
     Tree(UnstartedManagedSupervisor<E>),
+    ControlledTree(UnstartedManagedSupervisor<E>, NonZeroUsize),
     Worker(DynamicWorkerConfig, Box<dyn ManagedChildFactory<E>>),
 }
 
 impl<E> Work<E> {
     fn retire(self, panics: &mut ShutdownPanics) {
         match self {
-            Self::Tree(supervisor) => {
+            Self::Tree(supervisor) | Self::ControlledTree(supervisor, _) => {
                 supervisor.retire(|payload| panics.record(payload));
             }
             Self::Worker(config, factory) => panics.run(move || drop((config, factory))),
@@ -571,6 +575,36 @@ impl<E: Send + 'static> DynamicSupervisorClient<E> {
     ) -> impl Future<Output = Result<DynamicChildId, DynamicControlError>> {
         let supervisor = UnstartedManagedSupervisor::new(supervisor);
         async move { self.start(cx, name.into(), Work::Tree(supervisor)).await }
+    }
+    /// Submit a managed tree with a bounded capability to control its configured children.
+    ///
+    /// The returned control supports deferred activation, inspection, stop and restart.
+    /// Its mailbox has `pending_capacity` slots, independent of this service's request
+    /// ceiling. Generations still belong to the dynamic owner and use the tree's
+    /// existing restart policy. Neither this receipt nor activation asserts readiness.
+    ///
+    /// Abandonment before accepting the receipt stops and drains the entire admitted
+    /// tree before releasing its name and capacity, including an idle deferred tree.
+    /// After acceptance, use the dynamic identity to terminate the tree; retaining a
+    /// control cannot prevent service shutdown or address a later tree with the same name.
+    pub fn start_controlled_child(
+        &self,
+        cx: &Cx,
+        name: impl Into<ChildName>,
+        supervisor: ManagedSupervisor<E>,
+        pending_capacity: NonZeroUsize,
+    ) -> impl Future<
+        Output = Result<(DynamicChildId, ManagedSupervisorControl), DynamicControlError>,
+    > {
+        // Guard factories before constructing the future, including an unpolled drop.
+        let supervisor = UnstartedManagedSupervisor::new(supervisor);
+        async move {
+            let work = Work::ControlledTree(supervisor, pending_capacity);
+            match self.submit(cx, Operation::Start(name.into(), work))?.await? {
+                Response::ControlledStarted(id, control) => Ok((id, control)),
+                _ => unreachable!("request and response kinds are paired internally"),
+            }
+        }
     }
     /// Submit a retained worker factory using the existing managed restart engine.
     pub async fn start_worker(
@@ -931,7 +965,20 @@ async fn serve<E: Send + 'static>(
                     } else {
                         let result = match work {
                             Work::Tree(supervisor) => {
-                                owner.start_child_guarded(name.clone(), supervisor).await
+                                owner
+                                    .start_child_guarded(name.clone(), supervisor)
+                                    .await
+                                    .map(|id| (id, None))
+                            }
+                            Work::ControlledTree(supervisor, pending_capacity) => {
+                                owner
+                                    .start_controlled_child_guarded(
+                                        name.clone(),
+                                        supervisor,
+                                        pending_capacity,
+                                    )
+                                    .await
+                                    .map(|(id, control)| (id, Some(control)))
                             }
                             Work::Worker(config, factory) => {
                                 owner
@@ -939,13 +986,14 @@ async fn serve<E: Send + 'static>(
                                         factory.start(cx, generation)
                                     })
                                     .await
+                                    .map(|id| (id, None))
                             }
                         };
                         match result {
                             Err(error) => {
                                 request.finish(Err(DynamicControlError::Child(Arc::new(error))));
                             }
-                            Ok(id) => {
+                            Ok((id, control)) => {
                                 let stop = Arc::new(AtomicBool::new(false));
                                 shared.mailbox.lock().routes.insert(
                                     name.clone(),
@@ -970,7 +1018,11 @@ async fn serve<E: Send + 'static>(
                                         stop_sent: false,
                                     },
                                 );
-                                request.finish(Ok(Response::Started(id.clone())));
+                                let response = match control {
+                                    Some(control) => Response::ControlledStarted(id.clone(), control),
+                                    None => Response::Started(id.clone()),
+                                };
+                                request.finish(Ok(response));
                                 deliveries.push(Delivery { id, request });
                             }
                         }

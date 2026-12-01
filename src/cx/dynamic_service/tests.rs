@@ -12,6 +12,9 @@ use std::time::Duration;
 #[path = "unstarted_admission_tests.rs"]
 mod unstarted_admission_tests;
 
+#[path = "controlled_admission_tests.rs"]
+mod controlled_admission_tests;
+
 fn config() -> DynamicWorkerConfig {
     DynamicWorkerConfig::new(
         ManagedRestartMode::Temporary,
