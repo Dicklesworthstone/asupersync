@@ -176,6 +176,8 @@ impl WorkerReadiness {
     /// Wait for a currently Ready generation. Intermediate short-lived Ready
     /// states may be missed: this is a latest-state view, not an event history.
     /// Dropping/cancelling this borrowing wait unregisters it, not the worker.
+    /// The observer's deadline is driven by its own clock and obeys its
+    /// cancellation mask. Observer cancellation takes precedence over readiness.
     ///
     /// # Errors
     /// Returns observer cancellation, factory closure, or invalid generation use.
@@ -203,6 +205,14 @@ impl WorkerReadiness {
     async fn wait(&self, cx: &Cx, after: Option<u64>) -> Result<ReadyWorker, WorkerReadinessError> {
         let mut cancellation = Cancellation { cx, token: None };
         let mut notified = self.shared.changed.notified();
+        // Request contexts can supply an operation budget without having been
+        // admitted as tasks. Drive that deadline on the observer's own clock,
+        // independently of the worker or the polling task's budget.
+        let mut timer = cx
+            .budget()
+            .deadline
+            .filter(|deadline| *deadline > cx.now())
+            .map(|deadline| Box::pin(cx.sleep_until_on_clock(deadline)));
         poll_fn(|task| {
             cancellation.token = Some(cx.refresh_cancel_waker(cancellation.token, task.waker()));
             if cx.checkpoint().is_err() {
@@ -217,14 +227,27 @@ impl WorkerReadiness {
                 }
             }
             match self.try_ready() {
-                Err(error) => Poll::Ready(Err(error)),
+                Err(error) => return Poll::Ready(Err(error)),
                 Ok(Some(ready))
                     if after.is_none_or(|previous| ready.generation.number > previous) =>
                 {
-                    Poll::Ready(Ok(ready))
+                    return Poll::Ready(Ok(ready));
                 }
-                Ok(_) => Poll::Pending,
+                Ok(_) => {}
             }
+            if timer
+                .as_mut()
+                .is_some_and(|timer| timer.as_mut().poll_deadline(task).is_ready())
+            {
+                // Expiry can race the checkpoint above. Retire the timer even
+                // when masked, so subsequent polls park on unmasking or a
+                // readiness event instead of spinning on a ready timer.
+                timer = None;
+                if cx.checkpoint().is_err() {
+                    return Poll::Ready(Err(WorkerReadinessError::Cancelled));
+                }
+            }
+            Poll::Pending
         })
         .await
     }
