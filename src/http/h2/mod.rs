@@ -29,6 +29,7 @@ pub mod stream;
 #[cfg(not(target_arch = "wasm32"))]
 pub use client::{
     Http2Client, Http2ClientError, Http2ClientIo, Http2RequestBuilder, Http2Response,
+    Http2Session, Http2SessionConfig, Http2SessionDriver, Http2SessionRequestBuilder,
 };
 #[cfg(all(not(target_arch = "wasm32"), feature = "http2-streaming"))]
 pub use client::{

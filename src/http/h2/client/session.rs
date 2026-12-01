@@ -1,0 +1,819 @@
+//! Explicitly driven, bounded multiplexing over one HTTP/2 connection.
+//!
+//! The connection owner is separate from its request handles. There is no
+//! implicit task, connection replacement, or replay. This supplies the native
+//! client side of parity contract C14.3 and the request-isolation requirements
+//! of `br-asupersync-server-stack-hardening-eeexl1`.
+
+use super::*;
+use crate::channel::{mpsc, oneshot};
+use std::collections::{BTreeMap, VecDeque};
+use std::task::Context;
+
+/// Memory and concurrency admission for one multiplexed connection.
+#[derive(Debug, Clone, Copy)]
+pub struct Http2SessionConfig {
+    /// Maximum simultaneously open request streams. The peer's advertised
+    /// limit can reduce this, including to zero, without failing queued calls.
+    pub max_concurrent_streams: NonZeroUsize,
+    /// Maximum admitted requests, including requests waiting for peer credit,
+    /// active streams, and completed responses not yet observed by their caller.
+    /// Further callers wait in FIFO semaphore order before joining the queue.
+    pub max_admitted_requests: NonZeroUsize,
+}
+
+impl Default for Http2SessionConfig {
+    fn default() -> Self {
+        Self {
+            max_concurrent_streams: NonZeroUsize::new(16).expect("nonzero"),
+            max_admitted_requests: NonZeroUsize::new(32).expect("nonzero"),
+        }
+    }
+}
+
+impl Http2SessionConfig {
+    fn validate(self) -> Result<Self, Http2ClientError> {
+        if self.max_concurrent_streams > self.max_admitted_requests {
+            return Err(invalid("session stream limit exceeds its admission limit"));
+        }
+        if self.max_admitted_requests.get() > u32::MAX as usize {
+            return Err(invalid("session admission limit exceeds HTTP/2 stream space"));
+        }
+        Ok(self)
+    }
+}
+
+struct Shared {
+    admission: Arc<Semaphore>,
+    closed: Mutex<Option<Arc<Http2ClientError>>>,
+}
+
+impl Shared {
+    fn seal(&self, error: Http2ClientError) {
+        let error = Arc::new(error);
+        {
+            let mut closed = self.closed.lock();
+            if closed.is_none() {
+                *closed = Some(error);
+            }
+        }
+        // Closing a gate runs arbitrary wake callbacks; never do it under the
+        // status lock. It wakes capacity waiters even if the driver is dropped.
+        self.admission.close();
+    }
+
+    fn error(&self) -> Http2ClientError {
+        let reason = self.closed.lock().clone();
+        reason.map_or_else(closed_error, |error| copy_error(&error))
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.lock().is_some()
+    }
+}
+
+/// Clonable request handle for one origin and one explicitly driven transport.
+///
+/// Poll the paired [`Http2SessionDriver`] concurrently with requests, in a
+/// caller-owned task or combinator. Requests make no wire progress otherwise.
+/// All URLs must have the session's scheme, host, and port. Redirects, retries,
+/// reconnects, and cross-origin connection coalescing are not implicit.
+///
+/// Request timeout, body limits, and header validation come from the client.
+/// The session config supplies its own concurrency and admission limits; the
+/// legacy client's idle pool and independent-exchange admission are not used.
+/// The client's overhead-frame cap applies to the session's entire lifetime.
+///
+/// The admission count covers queued, active, and completed-but-unobserved
+/// calls. Each admits at most the configured request and response body limits
+/// plus bounded headers; caller-owned `Bytes` backing allocations and requests
+/// still waiting to be admitted are outside that retained-payload bound.
+#[derive(Clone)]
+pub struct Http2Session {
+    client: Http2Client,
+    origin: Origin,
+    sender: mpsc::Sender<PendingRequest>,
+    shared: Arc<Shared>,
+}
+
+impl fmt::Debug for Http2Session {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Http2Session")
+            .field("origin", &self.origin)
+            .field("closed", &self.is_closed())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Http2Session {
+    /// Prepare a bounded request to an absolute URL on this session's origin.
+    #[must_use]
+    pub fn request(&self, method: Method, url: impl Into<String>) -> Http2SessionRequestBuilder {
+        Http2SessionRequestBuilder {
+            session: self.clone(),
+            request: self.client.request(method, url),
+        }
+    }
+
+    /// Prepare a GET request to an absolute URL on this session's origin.
+    #[must_use]
+    pub fn get(&self, url: impl Into<String>) -> Http2SessionRequestBuilder {
+        self.request(Method::Get, url)
+    }
+
+    /// Prepare a POST request to an absolute URL on this session's origin.
+    #[must_use]
+    pub fn post(&self, url: impl Into<String>) -> Http2SessionRequestBuilder {
+        self.request(Method::Post, url)
+    }
+
+    /// Stop new admissions and drain calls already queued or active.
+    ///
+    /// The driver must continue being polled. Once admitted calls finish, it
+    /// flushes GOAWAY and shuts down the transport. Request deadlines and the
+    /// driver's owning Cx bound the drain. The client's timeout also bounds
+    /// final drain/shutdown once the driver observes closure. Dropping the
+    /// driver aborts it.
+    pub fn close(&self) {
+        self.shared.seal(closed_error());
+        self.sender.wake_receiver();
+    }
+
+    /// Whether new requests are refused. Admitted streams may still be draining.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.shared.is_closed() || self.sender.is_closed()
+    }
+}
+
+/// Buffered request on a shared HTTP/2 session.
+#[derive(Debug)]
+pub struct Http2SessionRequestBuilder {
+    session: Http2Session,
+    request: Http2RequestBuilder,
+}
+
+impl Http2SessionRequestBuilder {
+    /// Append a regular header, using the normal HTTP/2 client's validation.
+    #[must_use]
+    pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.request = self.request.header(name, value);
+        self
+    }
+
+    /// Set the buffered upload, subject to the client's request-body limit.
+    #[must_use]
+    pub fn body(mut self, body: impl Into<Bytes>) -> Self {
+        self.request = self.request.body(body);
+        self
+    }
+
+    /// Shorten the total timeout, including local and peer admission waits.
+    #[must_use]
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.request = self.request.timeout(timeout);
+        self
+    }
+
+    /// Admit and observe this request while the session driver runs concurrently.
+    ///
+    /// Before admission, cancellation produces no request frames. After
+    /// admission, the driver observes the request's deadline and cancellation
+    /// independently of caller polling. Dropping this future abandons its
+    /// result and wakes the driver to reset only this stream. Already-sent
+    /// effects cannot be recalled; requests are never replayed automatically.
+    pub async fn send(self, cx: &Cx) -> Result<Http2Response, Http2ClientError> {
+        let prepared = self.request.prepare()?;
+        if session_origin(&prepared.url) != self.session.origin {
+            return Err(invalid("request URL differs from the HTTP/2 session origin"));
+        }
+        if self.session.is_closed() {
+            return Err(self.session.shared.error());
+        }
+        let timeout = self.request.timeout
+            .unwrap_or(self.request.client.timeout)
+            .min(self.request.client.timeout);
+        let mut control = RequestControl::new(cx, timeout);
+        let acquire = crate::sync::semaphore::OwnedAcquireFuture::new_uncancelable(
+            Arc::clone(&self.session.shared.admission), 1,
+        );
+        let credit = control.drive(async {
+            acquire.await.map_err(|_| self.session.shared.error())
+        }).await?;
+        // Admission can invoke custom wakers. Recheck the owner before the
+        // synchronous queue commit; no await separates commit and observation.
+        poll_fn(|task| Poll::Ready(control.check(task))).await?;
+        if self.session.is_closed() {
+            return Err(self.session.shared.error());
+        }
+        let (sender, mut receiver) = oneshot::channel();
+        let pending = PendingRequest {
+            request: prepared,
+            body: self.request.body,
+            control,
+            sender,
+            credit,
+        };
+        self.session.sender.try_send(pending)
+            .map_err(|_| self.session.shared.error())?;
+        let completed = poll_fn(|task| receiver.poll_recv_uninterruptible(task))
+            .await
+            .map_err(|_| self.session.shared.error())?;
+        completed.result
+    }
+}
+
+struct PendingRequest {
+    request: PreparedRequest,
+    body: Bytes,
+    control: RequestControl,
+    sender: oneshot::Sender<Completed>,
+    credit: OwnedSemaphorePermit,
+}
+
+struct Completed {
+    result: Result<Http2Response, Http2ClientError>,
+    // A completed, unobserved response still occupies bounded admission.
+    _credit: OwnedSemaphorePermit,
+}
+
+impl PendingRequest {
+    fn stop(&mut self, task: &mut Context<'_>) -> Option<Http2ClientError> {
+        if self.sender.poll_closed(task).is_ready() {
+            return Some(Http2ClientError::Cancelled(CancelReason::user(
+                "HTTP/2 session request future dropped",
+            )));
+        }
+        self.control.check(task).err()
+    }
+
+    fn complete(self, result: Result<Http2Response, Http2ClientError>) {
+        let Self { sender, credit, .. } = self;
+        // Result publication must not be vetoed by the failed request's Cx.
+        let _ = sender.send_blocking(Completed { result, _credit: credit });
+    }
+}
+
+struct ActiveRequest {
+    pending: PendingRequest,
+    sent: usize,
+    response: ResponseState,
+}
+
+/// Connection owner for a multiplexed [`Http2Session`].
+///
+/// This future must be polled concurrently with requests. It finishes after
+/// all request handles are dropped or [`Http2Session::close`] seals admission,
+/// and the admitted calls and final transport shutdown complete. Peer GOAWAY
+/// drains accepted streams and refuses the others without replay. A fatal
+/// connection error completes every outstanding call with the same cause.
+///
+/// Dropping the driver closes admission, wakes request/capacity waiters, drops
+/// the transport, and fails outstanding calls. It does not perform async I/O
+/// from Drop or claim graceful shutdown. Cancelling the driver's owner Cx
+/// affects the entire session; cancelling a request Cx affects its calls,
+/// leaving calls with independent contexts and the transport alive.
+#[must_use = "the session and its requests progress only while the driver is polled"]
+pub struct Http2SessionDriver<T> {
+    conn: Option<Http2Conn<T>>,
+    control: Option<RequestControl>,
+    poller: Option<Cancellation>,
+    native: bool,
+    incoming: mpsc::Receiver<PendingRequest>,
+    pending: VecDeque<PendingRequest>,
+    active: BTreeMap<u32, ActiveRequest>,
+    shared: Arc<Shared>,
+    config: Http2SessionConfig,
+    response_limit: usize,
+    last_upload: u32,
+    incoming_closed: bool,
+    peer_goaway: Option<(u32, ErrorCode)>,
+    finishing: bool,
+    read_closed: bool,
+    drain_timeout: Duration,
+    drain_started: bool,
+}
+
+impl<T> fmt::Debug for Http2SessionDriver<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Http2SessionDriver")
+            .field("queued", &self.pending.len())
+            .field("active", &self.active.len())
+            .field("retired", &self.conn.is_none())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Http2Client {
+    /// Start a multiplexed session over a fresh caller-supplied transport.
+    ///
+    /// Setup writes the HTTP/2 preface within the client's timeout; the returned
+    /// driver sends SETTINGS and waits for the peer's settings before opening
+    /// streams. The URL fixes the session origin and is not dialed. Supplying
+    /// TLS makes the caller responsible for certificate and h2 ALPN checks.
+    /// Setup failure/cancellation drops the supplied transport. No task is spawned.
+    pub async fn session_on<T>(
+        &self,
+        cx: &Cx,
+        origin_url: impl Into<String>,
+        transport: T,
+        config: Http2SessionConfig,
+    ) -> Result<(Http2Session, Http2SessionDriver<T>), Http2ClientError>
+    where T: AsyncRead + AsyncWrite + Unpin,
+    {
+        let config = config.validate()?;
+        let prepared = self.get(origin_url).prepare()?;
+        let lifetime = RequestControl::new(cx, Duration::MAX);
+        let mut setup = RequestControl::new(cx, self.timeout);
+        let conn = setup.drive(Http2Conn::start(
+            transport, self.max_response_body, self.max_overhead_frames,
+        )).await?;
+        Ok(self.make_session(prepared.url, config, lifetime, conn, false))
+    }
+
+    /// Resolve, dial, and negotiate a native multiplexed session for one origin.
+    ///
+    /// Uses this client's DNS/Happy Eyeballs/TLS policy and verifies h2 ALPN.
+    /// One setup deadline covers resolution, connection, TLS, and the preface.
+    /// Later requests have their own total deadlines. The returned driver owns
+    /// the supplied Cx's cancellation and budget for the session lifetime.
+    pub async fn connect_session(
+        &self,
+        cx: &Cx,
+        origin_url: impl Into<String>,
+        config: Http2SessionConfig,
+    ) -> Result<(Http2Session, Http2SessionDriver<Http2ClientIo>), Http2ClientError> {
+        let config = config.validate()?;
+        let prepared = self.get(origin_url).prepare()?;
+        self.validate_native_target(cx, &prepared.url)?;
+        let lifetime = RequestControl::new(cx, Duration::MAX);
+        let mut setup = RequestControl::new(cx, self.timeout);
+        let conn = {
+            let mut operation = std::pin::pin!(cx.with_ambient(async {
+                let transport = self.connect_transport(cx, &prepared.url).await?;
+                Http2Conn::start(transport, self.max_response_body, self.max_overhead_frames).await
+            }));
+            setup.drive(poll_fn(|task| {
+                require_native_io(cx)?;
+                operation.as_mut().poll(task)
+            })).await?
+        };
+        Ok(self.make_session(prepared.url, config, lifetime, conn, true))
+    }
+
+    fn make_session<T>(
+        &self,
+        url: ParsedUrl,
+        config: Http2SessionConfig,
+        control: RequestControl,
+        mut conn: Http2Conn<T>,
+        native: bool,
+    ) -> (Http2Session, Http2SessionDriver<T>) {
+        conn.connection.set_malformed_header_isolation(true);
+        let shared = Arc::new(Shared {
+            admission: Arc::new(Semaphore::new(config.max_admitted_requests.get())),
+            closed: Mutex::new(None),
+        });
+        let (sender, incoming) = mpsc::channel(config.max_admitted_requests.get());
+        let handle = Http2Session {
+            client: self.clone(),
+            origin: session_origin(&url),
+            sender,
+            shared: Arc::clone(&shared),
+        };
+        let driver = Http2SessionDriver {
+            conn: Some(conn), control: Some(control), poller: None, native,
+            incoming, pending: VecDeque::new(), active: BTreeMap::new(), shared, config,
+            response_limit: self.max_response_body,
+            last_upload: 0, incoming_closed: false, peer_goaway: None, finishing: false, read_closed: false,
+            drain_timeout: self.timeout, drain_started: false,
+        };
+        (handle, driver)
+    }
+}
+
+impl<T> Http2SessionDriver<T> {
+    fn retire(&mut self, error: Http2ClientError) {
+        let _owner = self.control.as_ref().map(|control| control.caller.cx.clone().set_current_restricted());
+        self.conn = None;
+        self.shared.seal(copy_error(&error));
+        self.incoming.close();
+        while let Ok(pending) = self.incoming.try_recv() {
+            pending.complete(Err(copy_error(&error)));
+        }
+        for pending in self.pending.drain(..) {
+            pending.complete(Err(copy_error(&error)));
+        }
+        for (_, active) in std::mem::take(&mut self.active) {
+            active.pending.complete(Err(copy_error(&error)));
+        }
+        self.control = None;
+        self.poller = None;
+    }
+
+    fn check_owner(&mut self, task: &mut Context<'_>) -> Result<(), Http2ClientError> {
+        let control = self.control.as_mut().ok_or_else(closed_error)?;
+        if self.native {
+            require_native_io(&control.caller.cx)?;
+        }
+        let current = Cx::current().filter(|current| {
+            !Arc::ptr_eq(&current.inner, &control.caller.cx.inner)
+                && !control.ambient.as_ref().is_some_and(|guard| Arc::ptr_eq(&current.inner, &guard.cx.inner))
+        });
+        if let Some(current) = current {
+            if self.poller.as_ref().is_none_or(|guard| !Arc::ptr_eq(&guard.cx.inner, &current.inner)) {
+                self.poller = Some(Cancellation::new(current));
+            }
+        } else {
+            self.poller = None;
+        }
+        if let Some(poller) = &mut self.poller {
+            poller.register(task.waker());
+            poller.check()?;
+            if let Some(deadline) = poller.cx.budget().deadline {
+                let remaining = deadline.as_nanos().saturating_sub(budget_now(&poller.cx).as_nanos());
+                let deadline = control.now().saturating_add_nanos(remaining);
+                if deadline < control.deadline {
+                    control.deadline = deadline;
+                    control.sleep.reset(deadline);
+                }
+            }
+        }
+        control.check(task)
+    }
+
+    fn finish_stream(&mut self, id: u32, result: Result<Http2Response, Http2ClientError>, reset: bool) {
+        if let Some(active) = self.active.remove(&id) {
+            if reset && let Some(conn) = &mut self.conn {
+                // Active entries are published only after their first HEADERS
+                // entered Framed. Its partial prefix and any CONTINUATION
+                // finish before Connection emits this reset.
+                conn.connection.reset_stream(id, ErrorCode::Cancel);
+            }
+            active.pending.complete(result);
+        }
+    }
+
+    fn reap_cancelled(&mut self, task: &mut Context<'_>) -> bool {
+        let mut progress = false;
+        let mut index = 0;
+        while index < self.pending.len() {
+            if let Some(error) = self.pending[index].stop(task) {
+                if let Some(pending) = self.pending.remove(index) {
+                    pending.complete(Err(error));
+                }
+                progress = true;
+            } else {
+                index += 1;
+            }
+        }
+        let stopped: Vec<_> = self.active.iter_mut().filter_map(|(&id, active)| {
+            active.pending.stop(task).map(|error| (id, error))
+        }).collect();
+        for (id, error) in stopped {
+            self.finish_stream(id, Err(error), true);
+            progress = true;
+        }
+        progress
+    }
+
+    fn seal_input(&mut self) {
+        if self.shared.is_closed() {
+            self.incoming.close();
+            if !self.drain_started {
+                let control = self.control.as_mut().expect("live control");
+                let nanos = u64::try_from(self.drain_timeout.as_nanos()).unwrap_or(u64::MAX);
+                let deadline = control.now().saturating_add_nanos(nanos).min(control.deadline);
+                control.deadline = deadline;
+                control.sleep.reset(deadline);
+                self.drain_started = true;
+            }
+        }
+    }
+}
+
+impl<T> Http2SessionDriver<T>
+where T: AsyncRead + AsyncWrite + Unpin,
+{
+    fn receive(&mut self, frame: Frame, task: &mut Context<'_>) -> Result<(), Http2ClientError> {
+        let conn = self.conn.as_mut().ok_or_else(closed_error)?;
+        if is_overhead_frame(&frame, &conn.connection, &mut conn.settings_acked) {
+            if conn.overhead_frames >= conn.max_overhead_frames {
+                return Err(H2Error::connection(ErrorCode::EnhanceYourCalm,
+                    "HTTP/2 session overhead-frame limit exceeded").into());
+            }
+            conn.overhead_frames += 1;
+        }
+        let event = match conn.connection.process_frame(frame) {
+            Ok(event) => event,
+            Err(error) => {
+                if let Some(id) = error.stream_id {
+                    conn.connection.reset_stream(id, error.code);
+                    self.finish_stream(id, Err(error.into()), false);
+                    return Ok(());
+                }
+                return Err(error.into());
+            }
+        };
+        match event {
+            Some(ReceivedFrame::Headers { stream_id, headers, end_stream }) => {
+                self.response_frame(stream_id, task, |state| state.headers(headers, end_stream));
+            }
+            Some(ReceivedFrame::Data { stream_id, data, end_stream }) => {
+                self.response_frame(stream_id, task, |state| state.data(&data, end_stream));
+            }
+            Some(ReceivedFrame::Reset { stream_id, error_code }) => {
+                self.finish_stream(stream_id, Err(Http2ClientError::Reset(error_code)), false);
+            }
+            Some(ReceivedFrame::GoAway { last_stream_id, error_code, .. }) => {
+                let error = Http2ClientError::GoAway { last_stream_id, error_code };
+                if error_code != ErrorCode::NoError {
+                    return Err(error);
+                }
+                self.peer_goaway = Some((last_stream_id, error_code));
+                self.shared.seal(copy_error(&error));
+                self.incoming.close();
+                for pending in self.pending.drain(..) {
+                    pending.complete(Err(copy_error(&error)));
+                }
+                let excluded: Vec<_> = self.active.range((last_stream_id.saturating_add(1))..)
+                    .map(|(&id, _)| id).collect();
+                for id in excluded {
+                    self.finish_stream(id, Err(copy_error(&error)), false);
+                }
+            }
+            Some(_) => return Err(protocol("unexpected HTTP/2 session response event")),
+            None => {}
+        }
+        Ok(())
+    }
+
+    fn response_frame(
+        &mut self, id: u32, task: &mut Context<'_>,
+        apply: impl FnOnce(&mut ResponseState) -> Result<bool, Http2ClientError>,
+    ) {
+        let Some(active) = self.active.get_mut(&id) else {
+            // Connection validated this as a legal late frame for a retired
+            // stream. Its HPACK and flow-control bookkeeping already ran.
+            return;
+        };
+        let result = if let Some(error) = active.pending.stop(task) {
+            Err(error)
+        } else {
+            apply(&mut active.response)
+        };
+        match result {
+            Ok(false) => {}
+            Ok(true) => {
+                let active = self.active.remove(&id).expect("response stream retained");
+                let conn = self.conn.as_mut().expect("live session connection");
+                if active.sent < active.pending.body.len()
+                    || conn.connection.has_pending_frames_for_stream(id)
+                {
+                    // An early final response does not authorize continuing an
+                    // upload. Framed finishes any already-encoded frame before
+                    // the reset; Connection discards later queued stream DATA.
+                    conn.connection.reset_stream(id, ErrorCode::Cancel);
+                }
+                active.pending.complete(Ok(active.response.response));
+            }
+            Err(error) => self.finish_stream(id, Err(error), true),
+        }
+    }
+
+    fn poll_inner(&mut self, task: &mut Context<'_>) -> Poll<Result<(), Http2ClientError>> {
+        self.check_owner(task)?;
+        let owner = self.control.as_ref().expect("live control").caller.cx.clone();
+        self.seal_input();
+        let mut progress = self.reap_cancelled(task);
+        for _ in 0..POLL_STEPS {
+            self.seal_input();
+            self.check_owner(task)?;
+            if !self.incoming_closed {
+                match self.incoming.poll_recv(&owner, task) {
+                    Poll::Ready(Ok(mut pending)) => {
+                        progress = true;
+                        if let Some(error) = pending.stop(task) {
+                            pending.complete(Err(error));
+                        } else if let Some((last_stream_id, error_code)) = self.peer_goaway {
+                            pending.complete(Err(Http2ClientError::GoAway { last_stream_id, error_code }));
+                        } else {
+                            self.pending.push_back(pending);
+                        }
+                    }
+                    Poll::Ready(Err(mpsc::RecvError::Disconnected)) => {
+                        self.incoming_closed = true;
+                        self.shared.seal(closed_error());
+                    }
+                    Poll::Ready(Err(_)) => {
+                        self.check_owner(task)?;
+                        return Poll::Ready(Err(closed_error()));
+                    }
+                    Poll::Pending => {}
+                }
+            }
+
+            // Always service inbound frames while output or stream credit is
+            // blocked. This lets WINDOW_UPDATE, cancellations, and sibling
+            // responses progress independently of an upload.
+            let read = if self.read_closed {
+                Poll::Pending
+            } else {
+                let _owner = owner.clone().set_current_restricted();
+                Pin::new(&mut self.conn.as_mut().expect("live connection").wire).poll_next(task)
+            };
+            self.check_owner(task)?;
+            match read {
+                Poll::Ready(Some(Ok(frame))) => {
+                    progress = true;
+                    self.receive(frame, task)?;
+                }
+                Poll::Ready(Some(Err(error))) => {
+                    let conn = self.conn.as_mut().expect("live connection");
+                    return Poll::Ready(Err(conn.wire.get_mut().read_error.take()
+                        .map_or_else(|| error.into(), Http2ClientError::Io)));
+                }
+                Poll::Ready(None) => {
+                    if self.incoming_closed && self.pending.is_empty() && self.active.is_empty() {
+                        // A peer half-close is not the completion of our own
+                        // drain. Still flush queued framing and shut down the
+                        // write side before reporting graceful completion.
+                        self.read_closed = true;
+                        progress = true;
+                    } else {
+                        return Poll::Ready(Err(Http2ClientError::Io(io::Error::new(
+                            io::ErrorKind::UnexpectedEof, "HTTP/2 session peer closed before session drain",
+                        ))));
+                    }
+                }
+                Poll::Pending => {}
+            }
+            let conn = self.conn.as_mut().expect("live connection");
+            if !self.pending.is_empty()
+                && self.active.len() < self.config.max_concurrent_streams.get()
+                && self.active.len() < conn.connection.remote_settings().max_concurrent_streams as usize
+                && conn.connection.state() == ConnectionState::Open
+                && !conn.connection.has_pending_frames()
+            {
+                let ready = {
+                    let _owner = owner.clone().set_current_restricted();
+                    conn.wire.poll_ready(task)
+                };
+                self.check_owner(task)?;
+                match ready {
+                    Poll::Ready(Ok(())) => {
+                        let mut pending = self.pending.pop_front().expect("queued request");
+                        if let Some(error) = pending.stop(task) {
+                            pending.complete(Err(error));
+                        } else {
+                            let conn = self.conn.as_mut().expect("live connection");
+                            let headers = std::mem::take(&mut pending.request.headers);
+                            match conn.connection.open_stream(headers, pending.body.is_empty()) {
+                                Ok(id) => {
+                                    // Allocate and encode the initial field block
+                                    // in one synchronous step. Until this point
+                                    // cancellation owns no peer stream identifier.
+                                    // Unsent retired HEADERS cannot accumulate
+                                    // behind a permanently blocked transport.
+                                    let response = ResponseState::new(pending.request.head, self.response_limit);
+                                    self.active.insert(id, ActiveRequest { pending, sent: 0, response });
+                                    let frame = conn.connection.next_frame()
+                                        .ok_or_else(|| protocol("new session stream has no HEADERS"))?;
+                                    conn.wire.start_send(frame)?;
+                                }
+                                Err(error) => pending.complete(Err(error.into())),
+                            }
+                        }
+                        progress = true;
+                    }
+                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error.into())),
+                    Poll::Pending => {}
+                }
+            }
+
+            let conn = self.conn.as_mut().expect("live connection");
+            if !conn.connection.has_pending_frames() {
+                // Rotate the starting stream after every DATA chunk. A large
+                // always-ready upload cannot monopolize connection credit.
+                let next = self.active.range((self.last_upload.saturating_add(1))..)
+                    .chain(self.active.range(..=self.last_upload))
+                    .find_map(|(&id, active)| {
+                        let length = conn.connection.available_send_capacity(id)
+                            .min(DATA_CHUNK).min(active.pending.body.len() - active.sent);
+                        (length != 0).then_some((id, length))
+                    });
+                if let Some((id, length)) = next {
+                    let active = self.active.get_mut(&id).expect("upload stream");
+                    if let Some(error) = active.pending.stop(task) {
+                        self.finish_stream(id, Err(error), true);
+                    } else {
+                        let end = active.sent + length;
+                        conn.connection.send_data(id, active.pending.body.slice(active.sent..end),
+                            end == active.pending.body.len())?;
+                        active.sent = end;
+                        self.last_upload = id;
+                    }
+                    progress = true;
+                }
+            }
+            if self.incoming_closed && self.pending.is_empty() && self.active.is_empty() && !self.finishing {
+                self.conn.as_mut().expect("live connection").connection.goaway(ErrorCode::NoError, Bytes::new());
+                self.finishing = true;
+                progress = true;
+            }
+            let conn = self.conn.as_mut().expect("live connection");
+            let _owner = owner.clone().set_current_restricted();
+            if conn.connection.has_pending_frames() {
+                match conn.wire.poll_ready(task) {
+                    Poll::Ready(Ok(())) => {
+                        if let Some(frame) = conn.connection.next_frame() {
+                            conn.wire.start_send(frame)?;
+                            progress = true;
+                        }
+                    }
+                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error.into())),
+                    Poll::Pending => {}
+                }
+            }
+            let buffered = !conn.wire.write_buffer().is_empty();
+            let flushed = match conn.wire.poll_flush(task) {
+                Poll::Ready(Ok(())) => { progress |= buffered; true }
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error.into())),
+                Poll::Pending => false,
+            };
+            conn.connection.prune_closed_streams();
+            if self.finishing && flushed && !conn.connection.has_pending_frames() {
+                let shutdown = Pin::new(&mut conn.wire.get_mut().inner).poll_shutdown(task);
+                drop(_owner);
+                self.check_owner(task)?;
+                return shutdown.map_err(Http2ClientError::Io);
+            }
+            if !progress {
+                return Poll::Pending;
+            }
+            progress = false;
+        }
+        task.waker().wake_by_ref();
+        Poll::Pending
+    }
+}
+
+impl<T> Future for Http2SessionDriver<T>
+where T: AsyncRead + AsyncWrite + Unpin,
+{
+    type Output = Result<(), Http2ClientError>;
+
+    fn poll(self: Pin<&mut Self>, task: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        if this.conn.is_none() {
+            return Poll::Ready(Ok(()));
+        }
+        match this.poll_inner(task) {
+            Poll::Ready(result) => {
+                let reason = result.as_ref().err().map_or_else(closed_error, copy_error);
+                this.retire(reason);
+                Poll::Ready(result)
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl<T> Drop for Http2SessionDriver<T> {
+    fn drop(&mut self) {
+        if self.conn.is_some() {
+            self.retire(closed_error());
+        }
+    }
+}
+
+fn session_origin(url: &ParsedUrl) -> Origin {
+    (url.scheme == Scheme::Https, url.host.trim_matches(['[', ']']).to_ascii_lowercase(), url.port)
+}
+
+fn closed_error() -> Http2ClientError {
+    Http2ClientError::Io(io::Error::new(io::ErrorKind::BrokenPipe,
+        "HTTP/2 session admission or driver is closed"))
+}
+
+fn copy_error(error: &Http2ClientError) -> Http2ClientError {
+    match error {
+        Http2ClientError::InvalidRequest(message) => invalid(message.clone()),
+        Http2ClientError::MissingIoCapability => Http2ClientError::MissingIoCapability,
+        Http2ClientError::Io(error) => Http2ClientError::Io(io::Error::new(error.kind(), error.to_string())),
+        Http2ClientError::Tls(message) => Http2ClientError::Tls(message.clone()),
+        Http2ClientError::Protocol(error) => Http2ClientError::Protocol(H2Error {
+            code: error.code, message: error.message.clone(), stream_id: error.stream_id,
+        }),
+        Http2ClientError::Reset(code) => Http2ClientError::Reset(*code),
+        Http2ClientError::GoAway { last_stream_id, error_code } => Http2ClientError::GoAway {
+            last_stream_id: *last_stream_id, error_code: *error_code,
+        },
+        Http2ClientError::BodyTooLarge { request, limit } => Http2ClientError::BodyTooLarge { request: *request, limit: *limit },
+        Http2ClientError::DeadlineExceeded => Http2ClientError::DeadlineExceeded,
+        Http2ClientError::Cancelled(reason) => Http2ClientError::Cancelled(reason.clone()),
+    }
+}
+
+#[cfg(test)]
+mod tests;

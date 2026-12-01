@@ -1,6 +1,9 @@
 //! Bounded native HTTP/2 requests over an owned transport.
 //!
-//! Each request drives its connection in the calling task. No background task,
+//! Ordinary request methods drive an exchange-owned connection in the calling
+//! task. [`Http2Client::connect_session`] and [`Http2Client::session_on`] expose
+//! concurrent requests on one connection through a clonable [`Http2Session`]
+//! and an explicitly polled [`Http2SessionDriver`]. No background task,
 //! redirect, or retry is implicit. Cleartext URLs use HTTP/2 prior knowledge;
 //! HTTPS requires a caller-supplied TLS connector and `h2` ALPN. Both upload
 //! and download advance while the other direction is blocked by flow control.
@@ -49,6 +52,11 @@ use parking_lot::Mutex;
 
 use super::connection::{CLIENT_PREFACE, ReceivedFrame};
 use super::{Connection, ConnectionState, ErrorCode, Frame, FrameCodec, H2Error, Header, Settings};
+
+mod session;
+pub use session::{
+    Http2Session, Http2SessionConfig, Http2SessionDriver, Http2SessionRequestBuilder,
+};
 
 const DEFAULT_BODY_LIMIT: usize = 16 * 1024 * 1024;
 const HEADER_LIMIT: usize = 64 * 1024;

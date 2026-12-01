@@ -1,0 +1,396 @@
+use super::*;
+use crate::bytes::BytesMut;
+use crate::codec::Decoder;
+use crate::http::h2::frame::{GoAwayFrame, SettingsFrame};
+use crate::http::h2::Setting;
+use crate::io::ReadBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::Wake;
+
+#[derive(Default)]
+struct WakeCount(AtomicUsize);
+impl Wake for WakeCount {
+    fn wake(self: Arc<Self>) { self.0.fetch_add(1, Ordering::SeqCst); }
+    fn wake_by_ref(self: &Arc<Self>) { self.0.fetch_add(1, Ordering::SeqCst); }
+}
+
+#[derive(Default)]
+struct Wire {
+    incoming: BytesMut,
+    outgoing: BytesMut,
+    reader: Option<Waker>,
+    failure: Option<io::ErrorKind>,
+    eof: bool,
+    block_writes: bool,
+    block_shutdown: bool,
+    drops: usize,
+    shutdowns: usize,
+}
+
+struct TestIo(Arc<Mutex<Wire>>);
+impl AsyncRead for TestIo {
+    fn poll_read(self: Pin<&mut Self>, task: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let mut wire = self.0.lock();
+        if let Some(error) = wire.failure.take() { return Poll::Ready(Err(error.into())); }
+        if !wire.incoming.is_empty() {
+            let count = buf.remaining().min(wire.incoming.len());
+            buf.put_slice(&wire.incoming.split_to(count));
+            return Poll::Ready(Ok(()));
+        }
+        if wire.eof { return Poll::Ready(Ok(())); }
+        wire.reader = Some(task.waker().clone());
+        Poll::Pending
+    }
+}
+impl AsyncWrite for TestIo {
+    fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
+        if self.0.lock().block_writes { return Poll::Pending; }
+        self.0.lock().outgoing.extend_from_slice(bytes);
+        Poll::Ready(Ok(bytes.len()))
+    }
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> { Poll::Ready(Ok(())) }
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let mut wire = self.0.lock();
+        wire.shutdowns += 1;
+        if wire.block_shutdown { return Poll::Pending; }
+        Poll::Ready(Ok(()))
+    }
+}
+impl Drop for TestIo {
+    fn drop(&mut self) { self.0.lock().drops += 1; }
+}
+
+struct Peer {
+    wire: Arc<Mutex<Wire>>,
+    connection: Connection,
+    codec: FrameCodec,
+    received: BytesMut,
+    preface: bool,
+    events: Vec<ReceivedFrame>,
+}
+impl Peer {
+    fn new(max_streams: u32, window: u32) -> (Self, TestIo) {
+        let wire = Arc::new(Mutex::new(Wire::default()));
+        let mut connection = Connection::server(Settings {
+            max_concurrent_streams: max_streams, initial_window_size: window,
+            ..Settings::default()
+        });
+        connection.queue_initial_settings();
+        let mut peer = Self { wire: Arc::clone(&wire), connection, codec: FrameCodec::new(),
+            received: BytesMut::new(), preface: false, events: Vec::new() };
+        peer.flush();
+        (peer, TestIo(wire))
+    }
+    fn flush(&mut self) {
+        let mut bytes = BytesMut::new();
+        while let Some(frame) = self.connection.next_frame() { frame.encode(&mut bytes).unwrap(); }
+        self.inject(&bytes);
+    }
+    fn inject(&self, bytes: &[u8]) {
+        let wake = { let mut wire = self.wire.lock(); wire.incoming.extend_from_slice(bytes); wire.reader.take() };
+        if let Some(wake) = wake { wake.wake(); }
+    }
+    fn frame(&self, frame: Frame) {
+        let mut bytes = BytesMut::new(); frame.encode(&mut bytes).unwrap(); self.inject(&bytes);
+    }
+    fn collect(&mut self) {
+        self.received.extend_from_slice(&std::mem::take(&mut self.wire.lock().outgoing));
+        if !self.preface {
+            assert!(self.received.len() >= CLIENT_PREFACE.len());
+            assert_eq!(&self.received[..CLIENT_PREFACE.len()], CLIENT_PREFACE);
+            let _ = self.received.split_to(CLIENT_PREFACE.len()); self.preface = true;
+        }
+        while let Some(frame) = self.codec.decode(&mut self.received).unwrap() {
+            if let Some(event) = self.connection.process_frame(frame).unwrap() { self.events.push(event); }
+        }
+        self.flush();
+    }
+    fn streams(&self) -> Vec<u32> {
+        self.events.iter().filter_map(|event| match event {
+            ReceivedFrame::Headers { stream_id, .. } => Some(*stream_id), _ => None,
+        }).collect()
+    }
+    fn response(&mut self, id: u32, body: &[u8]) {
+        self.connection.send_headers(id, vec![Header::new(":status", "200")], body.is_empty()).unwrap();
+        if !body.is_empty() { self.connection.send_data(id, Bytes::copy_from_slice(body), true).unwrap(); }
+        self.flush();
+    }
+    fn reset(&self, id: u32) -> bool {
+        self.events.iter().any(|event| matches!(event, ReceivedFrame::Reset { stream_id, error_code: ErrorCode::Cancel } if *stream_id == id))
+    }
+}
+
+fn config(concurrent: usize, admitted: usize) -> Http2SessionConfig {
+    Http2SessionConfig { max_concurrent_streams: NonZeroUsize::new(concurrent).unwrap(),
+        max_admitted_requests: NonZeroUsize::new(admitted).unwrap() }
+}
+fn poll<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
+    future.poll(&mut Context::from_waker(Waker::noop()))
+}
+fn ready<F: Future>(future: F) -> F::Output {
+    let mut future = std::pin::pin!(future);
+    for _ in 0..128 { if let Poll::Ready(value) = poll(future.as_mut()) { return value; } }
+    panic!("ready operation parked");
+}
+fn turn(driver: &mut Pin<Box<Http2SessionDriver<TestIo>>>) {
+    assert!(poll(driver.as_mut()).is_pending());
+}
+fn start(client: &Http2Client, config: Http2SessionConfig, max_streams: u32, window: u32)
+    -> (Http2Session, Pin<Box<Http2SessionDriver<TestIo>>>, Peer) {
+    let (peer, io) = Peer::new(max_streams, window);
+    let (session, driver) = ready(client.session_on(&Cx::for_testing(), "http://example.test/", io, config)).unwrap();
+    (session, Box::pin(driver), peer)
+}
+
+#[test]
+fn multiplexes_out_of_order_responses_on_one_connection() {
+    let (session, mut driver, mut peer) = start(&Http2Client::new(), config(2, 2), 2, 65_535);
+    let first_cx = Cx::for_testing(); let second_cx = Cx::for_testing();
+    let mut first = Box::pin(session.get("http://example.test/first").send(&first_cx));
+    let clone = session.clone();
+    let mut second = Box::pin(clone.get("http://example.test/second").send(&second_cx));
+    assert!(poll(first.as_mut()).is_pending()); assert!(poll(second.as_mut()).is_pending());
+    turn(&mut driver); peer.collect();
+    assert_eq!(peer.streams(), vec![1, 3]);
+    peer.response(3, b"second"); peer.response(1, b"first"); turn(&mut driver);
+    assert_eq!(ready(second).unwrap().body.as_ref(), b"second");
+    assert_eq!(ready(first).unwrap().body.as_ref(), b"first");
+    session.close(); assert!(ready(driver).is_ok());
+    assert_eq!(peer.wire.lock().shutdowns, 1); assert_eq!(peer.wire.lock().drops, 1);
+}
+
+#[test]
+fn cancelled_and_dropped_requests_reset_only_their_stream() {
+    for cancel in [false, true] {
+        let (session, mut driver, mut peer) = start(&Http2Client::new(), config(2, 2), 2, 65_535);
+        let first_cx = Cx::for_testing(); let second_cx = Cx::for_testing();
+        let mut first = Box::pin(session.get("http://example.test/first").send(&first_cx));
+        let mut second = Box::pin(session.get("http://example.test/second").send(&second_cx));
+        assert!(poll(first.as_mut()).is_pending()); assert!(poll(second.as_mut()).is_pending());
+        let wake = Arc::new(WakeCount::default()); let waker = Waker::from(Arc::clone(&wake));
+        assert!(driver.as_mut().poll(&mut Context::from_waker(&waker)).is_pending()); peer.collect();
+        let before = wake.0.load(Ordering::SeqCst);
+        if cancel { first_cx.cancel_with_reason(CancelReason::user("stop first")); } else { drop(first); }
+        assert!(wake.0.load(Ordering::SeqCst) > before, "driver owns the cancellation/drop wake");
+        turn(&mut driver); peer.collect(); assert!(peer.reset(1));
+        peer.response(3, b"survives"); turn(&mut driver);
+        assert_eq!(ready(second).unwrap().body.as_ref(), b"survives");
+        assert!(!session.is_closed());
+    }
+}
+
+#[test]
+fn cancellation_never_resets_a_peer_idle_stream_behind_blocked_headers() {
+    for cancel_started in [false, true] {
+        let (session, mut driver, mut peer) = start(&Http2Client::new(), config(2, 2), 4, 65_535);
+        let first_cx = Cx::for_testing(); let second_cx = Cx::for_testing();
+        let mut first = Box::pin(session.get("http://example.test/first")
+            .header("x-large", "a".repeat(50_000)).send(&first_cx));
+        let mut second = Box::pin(session.get("http://example.test/second").send(&second_cx));
+        assert!(poll(first.as_mut()).is_pending()); assert!(poll(second.as_mut()).is_pending());
+        peer.wire.lock().block_writes = true;
+        turn(&mut driver);
+        assert!(driver.active.contains_key(&1));
+        assert!(!driver.active.contains_key(&3), "no stream is allocated behind Framed backpressure");
+        assert_eq!(driver.pending.len(), 1);
+        if cancel_started { first_cx.cancel_with_reason(CancelReason::user("cancel encoded headers")); }
+        else { second_cx.cancel_with_reason(CancelReason::user("cancel unencoded headers")); }
+        turn(&mut driver);
+        peer.wire.lock().block_writes = false;
+        turn(&mut driver);
+        // The actual server connection rejects RST_STREAM on a peer-idle
+        // stream and interleaving before a required CONTINUATION completes.
+        peer.collect();
+        if cancel_started {
+            assert!(peer.reset(1)); assert_eq!(peer.streams(), vec![1, 3]);
+            peer.response(3, b"survives"); turn(&mut driver);
+            assert!(ready(first).is_err()); assert!(ready(second).is_ok());
+        } else {
+            assert!(!peer.reset(3)); assert_eq!(peer.streams(), vec![1]);
+            peer.response(1, b"survives"); turn(&mut driver);
+            assert!(ready(first).is_ok()); assert!(ready(second).is_err());
+        }
+    }
+}
+
+#[test]
+fn local_and_peer_limits_queue_streams_and_zero_credit_can_recover() {
+    for (local, remote) in [(1, 2), (2, 1)] {
+        let (session, mut driver, mut peer) = start(&Http2Client::new(), config(local, 2), remote, 65_535);
+        let cx = Cx::for_testing();
+        let mut first = Box::pin(session.get("http://example.test/first").send(&cx));
+        let mut second = Box::pin(session.get("http://example.test/second").send(&cx));
+        assert!(poll(first.as_mut()).is_pending()); assert!(poll(second.as_mut()).is_pending());
+        turn(&mut driver); peer.collect(); assert_eq!(peer.streams(), vec![1]);
+        peer.response(1, b"done"); turn(&mut driver); peer.collect(); assert_eq!(peer.streams(), vec![1, 3]);
+        peer.response(3, b"done"); turn(&mut driver);
+        assert!(ready(first).is_ok()); assert!(ready(second).is_ok());
+    }
+    let (session, mut driver, mut peer) = start(&Http2Client::new(), config(1, 1), 0, 65_535);
+    let cx = Cx::for_testing(); let mut request = Box::pin(session.get("http://example.test/").send(&cx));
+    assert!(poll(request.as_mut()).is_pending()); turn(&mut driver); peer.collect(); assert!(peer.streams().is_empty());
+    // The raw settings update also updates the scripted server's local stream
+    // allowance, so it can accept the newly admitted request.
+    peer.connection = Connection::server(Settings::default());
+    peer.connection.process_frame(Frame::Settings(SettingsFrame::new(Vec::new()))).unwrap();
+    peer.frame(Frame::Settings(SettingsFrame::new(vec![Setting::MaxConcurrentStreams(1)])));
+    turn(&mut driver); peer.collect(); assert_eq!(peer.streams(), vec![1]);
+}
+
+#[test]
+fn unobserved_completed_response_retains_admission_credit() {
+    let (session, mut driver, mut peer) = start(&Http2Client::new(), config(1, 1), 4, 65_535);
+    let cx = Cx::for_testing();
+    let mut first = Box::pin(session.get("http://example.test/first").send(&cx));
+    let mut second = Box::pin(session.get("http://example.test/second").send(&cx));
+    assert!(poll(first.as_mut()).is_pending()); turn(&mut driver); peer.collect();
+    peer.response(1, b"retained"); turn(&mut driver);
+    assert_eq!(session.shared.admission.available_permits(), 0);
+    assert!(poll(second.as_mut()).is_pending()); turn(&mut driver); peer.collect(); assert_eq!(peer.streams(), vec![1]);
+    drop(first);
+    assert_eq!(session.shared.admission.available_permits(), 1);
+    assert!(poll(second.as_mut()).is_pending()); turn(&mut driver); peer.collect(); assert_eq!(peer.streams(), vec![1, 3]);
+}
+
+#[test]
+fn goaway_drains_accepted_stream_and_refuses_queued_or_excluded_calls() {
+    let (session, mut driver, mut peer) = start(&Http2Client::new(), config(2, 3), 4, 65_535);
+    let cx = Cx::for_testing();
+    let mut first = Box::pin(session.get("http://example.test/1").send(&cx));
+    let mut second = Box::pin(session.get("http://example.test/2").send(&cx));
+    let mut third = Box::pin(session.get("http://example.test/3").send(&cx));
+    assert!(poll(first.as_mut()).is_pending()); assert!(poll(second.as_mut()).is_pending()); assert!(poll(third.as_mut()).is_pending());
+    turn(&mut driver); peer.collect(); assert_eq!(peer.streams(), vec![1, 3]);
+    peer.frame(Frame::GoAway(GoAwayFrame { last_stream_id: 1, error_code: ErrorCode::NoError, debug_data: Bytes::new() }));
+    turn(&mut driver);
+    for result in [ready(second), ready(third)] { assert!(matches!(result, Err(Http2ClientError::GoAway { last_stream_id: 1, .. }))); }
+    assert!(session.is_closed());
+    assert!(matches!(ready(session.get("http://example.test/4").send(&cx)), Err(Http2ClientError::GoAway { .. })));
+    peer.response(1, b"accepted"); assert!(ready(driver).is_ok());
+    assert_eq!(ready(first).unwrap().body.as_ref(), b"accepted");
+}
+
+#[test]
+fn response_limit_and_malformed_response_are_stream_local() {
+    for malformed in [false, true] {
+        let (session, mut driver, mut peer) = start(&Http2Client::new().max_response_body(4), config(2, 2), 4, 65_535);
+        let cx = Cx::for_testing();
+        let mut first = Box::pin(session.get("http://example.test/1").send(&cx));
+        let mut second = Box::pin(session.get("http://example.test/2").send(&cx));
+        assert!(poll(first.as_mut()).is_pending()); assert!(poll(second.as_mut()).is_pending()); turn(&mut driver); peer.collect();
+        if malformed {
+            peer.connection.send_headers(1, vec![Header::new(":status", "099")], true).unwrap(); peer.flush();
+        } else { peer.response(1, b"excess"); }
+        peer.response(3, b"fine"); turn(&mut driver);
+        assert!(ready(first).is_err()); assert_eq!(ready(second).unwrap().body.as_ref(), b"fine");
+        assert!(!session.is_closed());
+    }
+}
+
+#[test]
+fn driver_drop_and_connection_failure_wake_all_waiters() {
+    for failure in [false, true] {
+        let (session, mut driver, mut peer) = start(&Http2Client::new(), config(1, 1), 4, 65_535);
+        let cx = Cx::for_testing();
+        let mut first = Box::pin(session.get("http://example.test/1").send(&cx));
+        let mut second = Box::pin(session.get("http://example.test/2").send(&cx));
+        assert!(poll(first.as_mut()).is_pending()); assert!(poll(second.as_mut()).is_pending());
+        turn(&mut driver); peer.collect();
+        if failure {
+            peer.wire.lock().failure = Some(io::ErrorKind::ConnectionReset);
+            assert!(matches!(poll(driver.as_mut()), Poll::Ready(Err(Http2ClientError::Io(_)))));
+        } else { drop(driver); }
+        assert!(matches!(ready(first), Err(Http2ClientError::Io(_))));
+        assert!(matches!(ready(second), Err(Http2ClientError::Io(_))));
+        assert!(session.is_closed()); assert_eq!(peer.wire.lock().drops, 1);
+    }
+    let (session, driver, peer) = start(&Http2Client::new(), config(1, 1), 4, 65_535);
+    let cx = Cx::for_testing(); let mut queued = Box::pin(session.get("http://example.test/").send(&cx));
+    assert!(poll(queued.as_mut()).is_pending()); drop(driver);
+    assert!(ready(queued).is_err()); assert_eq!(peer.wire.lock().drops, 1);
+}
+
+#[test]
+fn request_deadline_wakes_driver_without_repolling_the_request() {
+    use crate::types::{Budget, RegionId, TaskId};
+    let clock = Arc::new(crate::time::VirtualClock::starting_at(Time::ZERO));
+    let timer = TimerDriverHandle::with_virtual_clock(Arc::clone(&clock));
+    let timed_cx = Cx::new_with_drivers(
+        RegionId::new_for_test(0, 1), TaskId::new_for_test(86, 0), Budget::INFINITE,
+        None, None, None, Some(timer.clone()), None,
+    );
+    let (session, mut driver, mut peer) = start(&Http2Client::new(), config(2, 2), 4, 65_535);
+    let other_cx = Cx::for_testing();
+    let mut timed = Box::pin(session.get("http://example.test/timed")
+        .timeout(Duration::from_nanos(10)).send(&timed_cx));
+    let mut other = Box::pin(session.get("http://example.test/other").send(&other_cx));
+    assert!(poll(timed.as_mut()).is_pending()); assert!(poll(other.as_mut()).is_pending());
+    let wake = Arc::new(WakeCount::default()); let waker = Waker::from(Arc::clone(&wake));
+    assert!(driver.as_mut().poll(&mut Context::from_waker(&waker)).is_pending()); peer.collect();
+    let before = wake.0.load(Ordering::SeqCst);
+    clock.advance(10); timer.process_timers();
+    assert!(wake.0.load(Ordering::SeqCst) > before);
+    turn(&mut driver); peer.collect(); assert!(peer.reset(1));
+    assert!(matches!(ready(timed), Err(Http2ClientError::DeadlineExceeded)));
+    peer.response(3, b"still alive"); turn(&mut driver); assert!(ready(other).is_ok());
+}
+
+#[test]
+fn closing_session_bounds_a_parked_transport_shutdown() {
+    use crate::types::{Budget, RegionId, TaskId};
+    let clock = Arc::new(crate::time::VirtualClock::starting_at(Time::ZERO));
+    let timer = TimerDriverHandle::with_virtual_clock(Arc::clone(&clock));
+    let owner = Cx::new_with_drivers(
+        RegionId::new_for_test(0, 1), TaskId::new_for_test(87, 0), Budget::INFINITE,
+        None, None, None, Some(timer.clone()), None,
+    );
+    let (peer, io) = Peer::new(4, 65_535);
+    let (session, driver) = ready(Http2Client::new().timeout(Duration::from_nanos(10))
+        .session_on(&owner, "http://example.test/", io, config(1, 1))).unwrap();
+    let mut driver = Box::pin(driver);
+    peer.wire.lock().block_shutdown = true;
+    session.close();
+    let wake = Arc::new(WakeCount::default()); let waker = Waker::from(Arc::clone(&wake));
+    assert!(driver.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
+    assert!(peer.wire.lock().shutdowns > 0);
+    let before = wake.0.load(Ordering::SeqCst);
+    clock.advance(10); timer.process_timers();
+    assert!(wake.0.load(Ordering::SeqCst) > before);
+    assert!(matches!(poll(driver.as_mut()), Poll::Ready(Err(Http2ClientError::DeadlineExceeded))));
+    assert_eq!(peer.wire.lock().drops, 1);
+}
+
+#[test]
+fn uploads_share_flow_control_and_sibling_responses_progress() {
+    let (session, mut driver, mut peer) = start(&Http2Client::new(), config(2, 2), 4, 1024);
+    let cx = Cx::for_testing();
+    let mut upload = Box::pin(session.post("http://example.test/upload").body(vec![9; 100_000]).send(&cx));
+    let mut sibling = Box::pin(session.get("http://example.test/sibling").send(&cx));
+    assert!(poll(upload.as_mut()).is_pending()); assert!(poll(sibling.as_mut()).is_pending());
+    turn(&mut driver); peer.collect(); assert_eq!(peer.streams(), vec![1, 3]);
+    let received: usize = peer.events.iter().filter_map(|event| match event { ReceivedFrame::Data { stream_id: 1, data, .. } => Some(data.len()), _ => None }).sum();
+    assert!(received > 0 && received < 100_000);
+    peer.response(3, b"independent"); turn(&mut driver);
+    assert_eq!(ready(sibling).unwrap().body.as_ref(), b"independent");
+    for _ in 0..256 {
+        peer.collect(); turn(&mut driver);
+        if peer.events.iter().any(|event| matches!(event, ReceivedFrame::Data { stream_id: 1, end_stream: true, .. })) { break; }
+    }
+    peer.collect();
+    let received: usize = peer.events.iter().filter_map(|event| match event { ReceivedFrame::Data { stream_id: 1, data, .. } => Some(data.len()), _ => None }).sum();
+    assert_eq!(received, 100_000);
+    peer.response(1, b"uploaded"); turn(&mut driver); assert!(ready(upload).is_ok());
+}
+
+#[test]
+fn graceful_close_survives_last_handle_drop_and_refuses_other_origins() {
+    let (session, mut driver, mut peer) = start(&Http2Client::new(), config(1, 1), 4, 65_535);
+    let cx = Cx::for_testing();
+    assert!(matches!(ready(session.get("http://other.test/").send(&cx)), Err(Http2ClientError::InvalidRequest(_))));
+    let mut request = Box::pin(session.get("http://example.test/").send(&cx));
+    assert!(poll(request.as_mut()).is_pending());
+    session.close(); drop(session); turn(&mut driver); peer.collect(); assert_eq!(peer.streams(), vec![1]);
+    peer.response(1, b"drained"); assert!(ready(driver).is_ok()); assert!(ready(request).is_ok());
+    let (session, driver, peer) = start(&Http2Client::new(), config(1, 1), 4, 65_535);
+    drop(session); assert!(ready(driver).is_ok()); assert_eq!(peer.wire.lock().shutdowns, 1);
+}
