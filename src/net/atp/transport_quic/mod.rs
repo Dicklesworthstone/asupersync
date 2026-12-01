@@ -124,11 +124,12 @@ use crate::net::atp::transport_common::metadata::{
 use crate::net::atp::transport_common::metadata::{
     SymlinkTargetInfo, SymlinkTargetKind, SymlinkTargetSemantics,
 };
-use crate::net::atp::transport_common::streaming::collect_entries_with_policy;
+use crate::net::atp::transport_common::streaming::collect_entries_with_policy_filtered;
 use crate::net::atp::transport_common::{
-    DeltaChunkWire, DeltaManifestWire, EntryDigest, EntryMetadata, FileKind, MetadataApplyReport,
-    StreamingError, capture_directory_metadata_manifest, flat_merkle_root_from_digests,
-    flat_merkle_root_from_slices, hash_file_streaming, hex_encode, metadata_commitment,
+    DeltaChunkWire, DeltaManifestWire, EntryDigest, EntryMetadata, FileKind, FilterSet,
+    MetadataApplyReport, StreamingError, capture_directory_metadata_manifest_filtered,
+    flat_merkle_root_from_digests, flat_merkle_root_from_slices, hash_file_streaming, hex_encode,
+    metadata_commitment,
 };
 #[cfg(any(feature = "tls", test))]
 use crate::net::atp::transport_common::{DeltaObjectRequest, DeltaWireMode};
@@ -4987,11 +4988,22 @@ async fn prepare_source_manifest(
     source: &Path,
     config: &QuicConfig,
 ) -> Result<QuicPreparedSource, QuicTransportError> {
+    prepare_source_manifest_filtered(cx, source, config, &FilterSet::new()).await
+}
+
+async fn prepare_source_manifest_filtered(
+    cx: &Cx,
+    source: &Path,
+    config: &QuicConfig,
+    filter: &FilterSet,
+) -> Result<QuicPreparedSource, QuicTransportError> {
     config.validate()?;
     let (root_name, is_directory, source_entries) =
-        collect_entries_with_policy(source, &config.metadata_policy).await?;
+        collect_entries_with_policy_filtered(source, &config.metadata_policy, filter).await?;
     let directory_metadata = if is_directory {
-        let captured = capture_directory_metadata_manifest(source, &config.metadata_policy).await?;
+        let captured =
+            capture_directory_metadata_manifest_filtered(source, &config.metadata_policy, filter)
+                .await?;
         (!captured.is_empty()).then_some(captured)
     } else {
         None
@@ -12476,6 +12488,26 @@ pub async fn source_integrity_roots(
     ))
 }
 
+/// Compute the integrity roots of the same selected source that
+/// [`send_path_with_options_filtered`] transfers.
+///
+/// Rules match logical paths relative to a directory source, before packing or
+/// hardlink discovery. Excluded directories are never descended into. An
+/// excluded explicit file is an error; the root of a directory remains present.
+pub async fn source_integrity_roots_filtered(
+    cx: &Cx,
+    source: &Path,
+    config: &QuicConfig,
+    filter: &FilterSet,
+) -> Result<(String, Option<String>), QuicTransportError> {
+    cx.checkpoint().map_err(|_| QuicTransportError::Cancelled)?;
+    let prepared = prepare_source_manifest_filtered(cx, source, config, filter).await?;
+    Ok((
+        prepared.manifest.merkle_root_hex.clone(),
+        prepared.manifest.metadata_root_hex.clone(),
+    ))
+}
+
 /// Transfer the file or directory at `source` to `addr` over a real QUIC
 /// connection.
 ///
@@ -12560,6 +12592,41 @@ pub async fn send_path_with_options(
     send_path_outcome(cx, addr, source, config, peer_id, options, None)
         .await
         .map(|outcome| outcome.report)
+}
+
+/// [`send_path_with_options`] with ordered source-selection rules.
+///
+/// Selection precedes metadata capture, hardlink discovery, packing, hashing,
+/// size limits, and all delta/resume preparation. Patterns refer to logical
+/// source paths, never generated pack names. This does not delete excluded
+/// paths already present at the receiver.
+pub async fn send_path_with_options_filtered(
+    cx: &Cx,
+    addr: SocketAddr,
+    source: &Path,
+    config: QuicConfig,
+    peer_id: &str,
+    options: QuicSendOptions,
+    filter: &FilterSet,
+) -> Result<SendReport, QuicTransportError> {
+    send_path_with_options_and_limiter_report_filtered(
+        cx, addr, source, config, peer_id, options, filter,
+    )
+    .await
+    .map(|outcome| outcome.report)
+}
+
+/// [`send_path_with_options_filtered`] with sender limiter telemetry.
+pub async fn send_path_with_options_and_limiter_report_filtered(
+    cx: &Cx,
+    addr: SocketAddr,
+    source: &Path,
+    config: QuicConfig,
+    peer_id: &str,
+    options: QuicSendOptions,
+    filter: &FilterSet,
+) -> Result<QuicSendOutcome, QuicTransportError> {
+    send_path_outcome_filtered(cx, addr, source, config, peer_id, options, filter, None).await
 }
 
 /// A snapshot of raw source bytes admitted to a native reliable stream.
@@ -12651,12 +12718,36 @@ async fn send_path_outcome(
     options: QuicSendOptions,
     on_progress: QuicSendProgressObserver<'_>,
 ) -> Result<QuicSendOutcome, QuicTransportError> {
+    send_path_outcome_filtered(
+        cx,
+        addr,
+        source,
+        config,
+        peer_id,
+        options,
+        &FilterSet::new(),
+        on_progress,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_path_outcome_filtered(
+    cx: &Cx,
+    addr: SocketAddr,
+    source: &Path,
+    config: QuicConfig,
+    peer_id: &str,
+    options: QuicSendOptions,
+    filter: &FilterSet,
+    on_progress: QuicSendProgressObserver<'_>,
+) -> Result<QuicSendOutcome, QuicTransportError> {
     let work = async {
         cx.checkpoint().map_err(|_| QuicTransportError::Cancelled)?;
         options.validate(&config)?;
         config.validate()?;
         trace_config_summary(cx, "send_path", &config, peer_id, None);
-        let prepared = prepare_source_manifest(cx, source, &config).await?;
+        let prepared = prepare_source_manifest_filtered(cx, source, &config, filter).await?;
         let config = prepared.effective_config(&config);
         config.validate()?;
         trace_quic_initial_fanout_dispatch(cx, 0, &config, usize::MAX, &prepared.manifest)?;
@@ -12954,3 +13045,6 @@ where
 
 #[cfg(test)]
 include!("transport_quic_tests.rs");
+
+#[cfg(test)]
+mod source_filter_tests;
