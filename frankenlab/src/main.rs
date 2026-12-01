@@ -17,13 +17,17 @@ use asupersync::lab::ldfi::HittingSetBudget;
 use asupersync::lab::ldfi_trace::{
     LdfiReport, TraceLineageConfig, blind_chaos_single_fault_count, ldfi_report, support_graph_for,
 };
-use asupersync::lab::runtime::{ForcedScheduleDecodeLimits, ForcedScheduleLimits};
+use asupersync::lab::runtime::{
+    ForcedScheduleCandidateLimits, ForcedScheduleDecodeLimits, ForcedScheduleLimits,
+};
 use asupersync::lab::scenario::{Scenario, ScenarioLoadLimits};
 use asupersync::lab::scenario_runner::{
     ParticipantBindings, ScenarioCancellationLimits, ScenarioCancellationReport,
     ScenarioExplorationResult, ScenarioRunResult, ScenarioRunner, ScenarioRunnerError,
     ScenarioScheduleArtifact, ScenarioScheduleCheckpoint, ScenarioScheduleReport,
 };
+use asupersync::lab::schedule_minimizer::ScheduleMinimizerLimits;
+use asupersync::lab::schedule_minimizer::reproducer::{ReproducerLimits, ScheduleReproducer};
 use asupersync::runtime::RuntimeBuilder;
 use asupersync::trace::minimizer::LogicalMinimizerClock;
 use asupersync::trace::raptorq_journal_writer::{
@@ -78,7 +82,7 @@ enum Command {
     /// Test scenario cancellation at recorded scheduler poll boundaries
     Cancel(CancelArgs),
 
-    /// Minimize a failing scenario by shrinking its fault list
+    /// Minimize a failing scenario's faults or execute and shrink a saved schedule
     Minimize(MinimizeArgs),
 
     /// Run the built-in time-travel demo pipeline
@@ -120,6 +124,7 @@ struct ValidateArgs {
 }
 
 #[derive(Args, Debug)]
+#[command(group(clap::ArgGroup::new("recorded_replay").args(["schedule", "reproducer"])))]
 struct ReplayArgs {
     /// Path to the scenario YAML file
     scenario: PathBuf,
@@ -136,16 +141,22 @@ struct ReplayArgs {
     #[arg(long, value_name = "FILE")]
     schedule: Option<PathBuf>,
 
+    /// Re-execute the source and reduced choices saved by minimize --reproducer-out
+    ///
+    /// Both executions must reproduce the stored failure on fresh participants.
+    #[arg(long, value_name = "FILE")]
+    reproducer: Option<PathBuf>,
+
     /// Maximum task polls admitted from a saved schedule (default: 4096)
-    #[arg(long, requires = "schedule")]
+    #[arg(long, requires = "recorded_replay")]
     max_dispatches: Option<usize>,
 
-    /// Maximum steps for forced schedule replay (default: 100000)
-    #[arg(long, requires = "schedule")]
+    /// Maximum work for each forced replay execution (default: 100000)
+    #[arg(long, requires = "recorded_replay")]
     max_steps: Option<u64>,
 
     /// Maximum encoded and decoded schedule bytes (default: 67108864)
-    #[arg(long, requires = "schedule", value_name = "BYTES")]
+    #[arg(long, requires = "recorded_replay", value_name = "BYTES")]
     schedule_max_bytes: Option<usize>,
 }
 
@@ -277,13 +288,37 @@ struct MinimizeArgs {
     #[arg(long, action = ArgAction::SetTrue)]
     resolve_includes: bool,
 
-    /// Maximum scenario reruns or incident shrink steps; 0 means unlimited
+    /// Maximum reruns or shrink steps; 0 is unlimited only outside schedule mode
     #[arg(long, default_value_t = 128)]
     max_replays: usize,
 
-    /// Deterministic per-rerun scheduler-step cap for scenario minimization
+    /// Per-rerun step cap; schedule mode bounds steps plus time pumps (default: 100000)
     #[arg(long = "timeout", value_name = "STEPS")]
     timeout_steps: Option<u64>,
+
+    /// Shrink an exact saved schedule by freshly executing its retained choices
+    #[arg(long, requires = "reproducer_out", value_name = "FILE")]
+    schedule: Option<PathBuf>,
+
+    /// Save a verified source-and-subsequence recipe to a new file
+    #[arg(long, requires = "schedule", value_name = "FILE")]
+    reproducer_out: Option<PathBuf>,
+
+    /// Maximum source and retained dispatches in schedule mode (default: 4096)
+    #[arg(long, requires = "schedule")]
+    max_dispatches: Option<usize>,
+
+    /// Maximum schedule/reproducer encoded and decoded bytes (default: 67108864)
+    #[arg(long, requires = "schedule", value_name = "BYTES")]
+    schedule_max_bytes: Option<usize>,
+
+    /// Aggregate schedule replay work (default: max-replays times timeout)
+    #[arg(long, requires = "schedule")]
+    max_total_work: Option<u64>,
+
+    /// Fresh matching runs for each accepted schedule candidate (default: 2)
+    #[arg(long, requires = "schedule")]
+    confirmations: Option<usize>,
 }
 
 #[derive(Args, Debug)]
@@ -532,6 +567,51 @@ fn cmd_validate(args: ValidateArgs, json: bool) -> Result<(), String> {
 #[allow(clippy::needless_pass_by_value)]
 fn cmd_replay(args: ReplayArgs, json: bool) -> Result<(), String> {
     let scenario = load_scenario(&args.scenario, args.resolve_includes)?;
+    if let Some(path) = &args.reproducer {
+        let byte_limit = schedule_byte_limit(args.schedule_max_bytes)?;
+        let max_dispatches = args.max_dispatches.unwrap_or(4096);
+        let reproducer = read_schedule_reproducer(
+            path,
+            schedule_reproducer_limits(byte_limit, max_dispatches),
+        )?;
+        let report = ScenarioRunner::replay_schedule_reproducer(
+            &scenario,
+            &reproducer,
+            ForcedScheduleCandidateLimits::new(
+                max_dispatches,
+                max_dispatches,
+                args.max_steps.unwrap_or(100_000),
+            ),
+        )
+        .map_err(|error| error.to_string())?;
+        if json {
+            let mut output = report.to_json();
+            output["scenario"] = serde_json::json!(args.scenario.display().to_string());
+            output["scenario_id"] = serde_json::json!(scenario.id);
+            output["seed"] = serde_json::json!(reproducer.source().seed());
+            println!("{}", pretty_json_or(&output, "{}"));
+        } else {
+            println!(
+                "Minimized schedule replay: {} [FAIL] (seed={}, source dispatches={}, retained={})",
+                scenario.id,
+                reproducer.source().seed(),
+                reproducer.source().dispatches().len(),
+                report.execution.consumed_source_indices.len(),
+            );
+            println!("Source and candidate both reproduced the original failure");
+            for violation in &report.execution.lab.invariant_violations {
+                println!("  Invariant: {violation}");
+            }
+            for entry in report.oracle_report.entries.iter().filter(|entry| !entry.passed) {
+                println!(
+                    "  Oracle {}: {}",
+                    entry.invariant,
+                    entry.violation.as_deref().unwrap_or("failed"),
+                );
+            }
+        }
+        return Err("Minimized schedule replay reproduced a scenario failure".to_string());
+    }
     if let Some(path) = &args.schedule {
         let byte_limit = schedule_byte_limit(args.schedule_max_bytes)?;
         let max_dispatches = args.max_dispatches.unwrap_or(4096);
@@ -692,6 +772,12 @@ fn read_schedule_artifact(
     path: &Path,
     limits: ForcedScheduleDecodeLimits,
 ) -> Result<ScenarioScheduleArtifact, String> {
+    let bytes = read_schedule_bytes(path, limits.max_encoded_bytes)?;
+    ScenarioScheduleArtifact::from_canonical_bytes(&bytes, limits)
+        .map_err(|error| format!("Invalid schedule {}: {error}", path.display()))
+}
+
+fn read_schedule_bytes(path: &Path, max_encoded_bytes: usize) -> Result<Vec<u8>, String> {
     if !fs::metadata(path)
         .map_err(|error| format!("Cannot inspect schedule {}: {error}", path.display()))?
         .is_file()
@@ -706,7 +792,7 @@ fn read_schedule_artifact(
     if !metadata.is_file() {
         return Err(format!("Schedule {} must be a regular file", path.display()));
     }
-    let byte_limit = u64::try_from(limits.max_encoded_bytes)
+    let byte_limit = u64::try_from(max_encoded_bytes)
         .map_err(|_| "Schedule byte limit is not representable".to_string())?;
     let read_limit = byte_limit
         .checked_add(1)
@@ -718,11 +804,51 @@ fn read_schedule_artifact(
     file.take(read_limit)
         .read_to_end(&mut bytes)
         .map_err(|error| format!("Cannot read schedule {}: {error}", path.display()))?;
-    if bytes.len() > limits.max_encoded_bytes {
+    if bytes.len() > max_encoded_bytes {
         return Err(format!("Schedule {} exceeds its byte limit", path.display()));
     }
-    ScenarioScheduleArtifact::from_canonical_bytes(&bytes, limits)
-        .map_err(|error| format!("Invalid schedule {}: {error}", path.display()))
+    Ok(bytes)
+}
+
+fn schedule_reproducer_limits(bytes: usize, dispatches: usize) -> ReproducerLimits {
+    ReproducerLimits {
+        max_encoded_bytes: bytes,
+        max_source_dispatches: dispatches,
+        max_retained_dispatches: dispatches,
+        max_decoded_dispatch_bytes: bytes,
+    }
+}
+
+fn read_schedule_reproducer(
+    path: &Path,
+    limits: ReproducerLimits,
+) -> Result<ScheduleReproducer, String> {
+    let bytes = read_schedule_bytes(path, limits.max_encoded_bytes)?;
+    ScheduleReproducer::try_from_canonical_bytes(&bytes, limits)
+        .map_err(|error| format!("Invalid schedule reproducer {}: {error}", path.display()))
+}
+
+fn write_schedule_reproducer(
+    path: &Path,
+    reproducer: &ScheduleReproducer,
+    byte_limit: usize,
+) -> Result<(), String> {
+    let bytes = reproducer
+        .to_canonical_bytes(byte_limit)
+        .map_err(|error| format!("Cannot encode schedule reproducer: {error}"))?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|error| {
+            format!(
+                "Cannot create reproducer {}: {error}. Choose a new output path",
+                path.display()
+            )
+        })?;
+    file.write_all(&bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|error| format!("Cannot finish reproducer {}: {error}", path.display()))
 }
 
 fn write_schedule_artifact(
@@ -1513,6 +1639,10 @@ fn format_incident_minimize_result(report: &MinimizeIncidentReplayPackageReport)
 
 #[allow(clippy::needless_pass_by_value)]
 fn cmd_minimize(args: MinimizeArgs, json: bool) -> Result<(), String> {
+    if let Some(path) = &args.schedule {
+        let scenario = load_scenario(&args.scenario, args.resolve_includes)?;
+        return cmd_minimize_schedule(&args, json, &scenario, path);
+    }
     let input = load_minimize_input(&args.scenario, args.resolve_includes)?;
     match input {
         MinimizeInput::ScenarioYaml(scenario) => cmd_minimize_scenario(&args, json, &scenario),
@@ -1520,6 +1650,83 @@ fn cmd_minimize(args: MinimizeArgs, json: bool) -> Result<(), String> {
             cmd_minimize_incident_replay_package(&args, json, &package)
         }
     }
+}
+
+fn cmd_minimize_schedule(
+    args: &MinimizeArgs,
+    json: bool,
+    scenario: &Scenario,
+    source: &Path,
+) -> Result<(), String> {
+    let output = args
+        .reproducer_out
+        .as_ref()
+        .ok_or_else(|| "--schedule requires --reproducer-out".to_string())?;
+    if output.try_exists().map_err(|error| {
+        format!("Cannot inspect reproducer output {}: {error}", output.display())
+    })? {
+        return Err(format!(
+            "Reproducer output {} already exists; choose a new path",
+            output.display()
+        ));
+    }
+    let bytes = schedule_byte_limit(args.schedule_max_bytes)?;
+    let dispatches = args.max_dispatches.unwrap_or(4096);
+    let max_work = args.timeout_steps.unwrap_or(100_000);
+    let max_total_work = match args.max_total_work {
+        Some(work) => work,
+        None => u64::try_from(args.max_replays)
+            .ok()
+            .and_then(|attempts| attempts.checked_mul(max_work))
+            .ok_or_else(|| "Schedule minimization work budget overflow".to_string())?,
+    };
+    let artifact = read_schedule_artifact(
+        source,
+        ForcedScheduleDecodeLimits::new(bytes, dispatches, bytes),
+    )?;
+    let report = ScenarioRunner::minimize_schedule_artifact(
+        scenario,
+        &artifact,
+        ScheduleMinimizerLimits {
+            max_source_dispatches: dispatches,
+            max_attempts: args.max_replays,
+            max_work_per_attempt: max_work,
+            max_total_work,
+            confirmations: args.confirmations.unwrap_or(2),
+        },
+        schedule_reproducer_limits(bytes, dispatches),
+    )
+    .map_err(|error| error.to_string())?;
+    // Only a freshly confirmed result reaches this write. create_new also
+    // protects against an output appearing after the early path check.
+    write_schedule_reproducer(output, &report.reproducer, bytes)?;
+    if json {
+        let mut result = report.to_json();
+        result["scenario"] = serde_json::json!(args.scenario.display().to_string());
+        result["scenario_id"] = serde_json::json!(scenario.id);
+        result["seed"] = serde_json::json!(artifact.schedule().seed());
+        result["schedule"] = serde_json::json!(source.display().to_string());
+        result["reproducer"] = serde_json::json!(output.display().to_string());
+        println!("{}", pretty_json_or(&result, "{}"));
+    } else {
+        println!(
+            "Minimized schedule: {} -> {} dispatches",
+            artifact.schedule().dispatches().len(),
+            report.minimized.retained_source_indices().len(),
+        );
+        println!("Stop: {:?}", report.minimized.stop());
+        println!(
+            "Fresh executions: {} ({} charged work units)",
+            report.minimized.stats().attempts,
+            report.minimized.stats().charged_work,
+        );
+        println!(
+            "Verified still failing: yes ({} fresh candidate confirmations)",
+            report.minimized.confirmations(),
+        );
+        println!("Reproducer: {}", output.display());
+    }
+    Ok(())
 }
 
 fn cmd_minimize_scenario(
