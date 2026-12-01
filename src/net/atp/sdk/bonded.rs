@@ -46,8 +46,8 @@ use crate::net::atp::protocol::{
     RepairError, TransportError,
 };
 use crate::net::atp::transport_rq::{
-    self, BondedDonateReport, BondedReceiveReport, DEFAULT_REPAIR_OVERHEAD, DEFAULT_SYMBOL_SIZE,
-    DEFAULT_UDP_FANOUT, RqConfig, RqError,
+    self, BondedDonateReport, BondedReceiveReport, BondedSendOptions, DEFAULT_REPAIR_OVERHEAD,
+    DEFAULT_SYMBOL_SIZE, DEFAULT_UDP_FANOUT, RqConfig, RqError,
 };
 use crate::net::atp::transport_tcp::DEFAULT_MAX_TRANSFER_BYTES;
 use crate::runtime::{JoinError, TaskHandle};
@@ -110,6 +110,7 @@ pub struct BondedTransfer {
     max_block_size: u64,
     repair_overhead: f64,
     max_bytes: u64,
+    donor_bandwidth_limit: Option<u64>,
     accept_timeout: Duration,
     auth_key_hex: Option<String>,
     allow_unauthenticated_lab: bool,
@@ -130,6 +131,7 @@ impl BondedTransfer {
             max_block_size: DEFAULT_BONDED_MAX_BLOCK_SIZE,
             repair_overhead: DEFAULT_REPAIR_OVERHEAD,
             max_bytes: DEFAULT_MAX_TRANSFER_BYTES,
+            donor_bandwidth_limit: None,
             accept_timeout: Duration::from_secs(DEFAULT_BONDED_ACCEPT_TIMEOUT_SECS),
             auth_key_hex: None,
             allow_unauthenticated_lab: false,
@@ -234,6 +236,28 @@ impl BondedTransfer {
         self
     }
 
+    /// Limit this donor's encoded symbol bytes per second.
+    ///
+    /// The budget covers the initial spray and repair rounds across all of this
+    /// donor's UDP sockets, including symbol authentication and datagram headers.
+    /// Enrollment, feedback, and keepalives are not throttled. The transport
+    /// permits a bounded initial burst; it does not accumulate idle credit.
+    ///
+    /// Each donor has its own budget: `N` donors using the same limit can
+    /// collectively send up to `N * bytes_per_second`. A slow cap may require
+    /// longer receiver progress deadlines.
+    ///
+    /// `None` (the default) disables the cap and clears any previous limit.
+    /// `Some(0)` fails before authentication, source access, or socket creation.
+    /// This setting is donor-only: a receiver with any `Some` value fails with
+    /// [`ProtocolError::SessionStateMismatch`] in both [`Self::run`] and
+    /// [`Self::spawn`], before starting a task or accessing files or sockets.
+    #[must_use]
+    pub const fn donor_bandwidth_limit(mut self, bytes_per_second: Option<u64>) -> Self {
+        self.donor_bandwidth_limit = bytes_per_second;
+        self
+    }
+
     /// Donor enrollment accept + progress wait before failing closed.
     #[must_use]
     pub const fn accept_timeout(mut self, accept_timeout: Duration) -> Self {
@@ -244,6 +268,17 @@ impl BondedTransfer {
     /// Resolve the effective symbol size (explicit wins, else the RQ default).
     fn effective_symbol_size(&self) -> u16 {
         self.symbol_size.unwrap_or(DEFAULT_SYMBOL_SIZE)
+    }
+
+    /// Build donor pacing options before authentication or source access.
+    fn build_send_options(&self) -> Result<BondedSendOptions, RqError> {
+        if self.donor_bandwidth_limit == Some(0) {
+            return Err(RqError::Source(
+                "donor_bandwidth_limit must be greater than zero; use None for unlimited"
+                    .to_string(),
+            ));
+        }
+        Ok(BondedSendOptions::new().with_bandwidth_limit(self.donor_bandwidth_limit))
     }
 
     /// Build the transfer `RqConfig`, mirroring the CLI's `rq_config` posture
@@ -340,6 +375,12 @@ impl BondedTransfer {
     /// Threads `cx` straight into the transport, so a cancellation of `cx`
     /// unwinds the transfer cleanly (nothing is committed).
     pub async fn run(self, cx: &Cx) -> AtpOutcome<BondedReport> {
+        if matches!(self.leg, BondedLeg::Receive { .. }) && self.donor_bandwidth_limit.is_some() {
+            cx.trace(
+                "donor_bandwidth_limit is donor-only; configure each donor instead of the receiver",
+            );
+            return AtpOutcome::Err(AtpError::Protocol(ProtocolError::SessionStateMismatch));
+        }
         match &self.leg {
             BondedLeg::Receive { .. } => match self.run_receive(cx, None, None).await {
                 Ok(report) => AtpOutcome::Ok(BondedReport::Receive(report)),
@@ -368,6 +409,12 @@ impl BondedTransfer {
     pub fn spawn(self, cx: &Cx) -> AtpOutcome<BondedReceiveHandle> {
         if !matches!(self.leg, BondedLeg::Receive { .. }) {
             cx.trace("BondedTransfer::spawn is receiver-only; use run() for a donor leg");
+            return AtpOutcome::Err(AtpError::Protocol(ProtocolError::SessionStateMismatch));
+        }
+        if self.donor_bandwidth_limit.is_some() {
+            cx.trace(
+                "donor_bandwidth_limit is donor-only; configure each donor instead of the receiver",
+            );
             return AtpOutcome::Err(AtpError::Protocol(ProtocolError::SessionStateMismatch));
         }
         let (progress_tx, progress_rx) = mpsc::channel(BONDED_PROGRESS_CHANNEL_CAPACITY);
@@ -464,6 +511,7 @@ impl BondedTransfer {
                 "run_donate called on a non-donor bonded leg".to_string(),
             ));
         };
+        let options = self.build_send_options()?;
         let config = self.build_config()?;
         let auth_key_id = self.resolved_auth_key_id()?;
         let symbol_size = config.symbol_size;
@@ -479,7 +527,15 @@ impl BondedTransfer {
         )
         .await?;
         let source_root = bonded_source_root(source)?;
-        transport_rq::donate_bonded(cx, &descriptor, *control_addr, &source_root, config).await
+        transport_rq::donate_bonded_with_options(
+            cx,
+            &descriptor,
+            *control_addr,
+            &source_root,
+            config,
+            options,
+        )
+        .await
     }
 }
 

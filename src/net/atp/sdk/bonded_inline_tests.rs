@@ -278,6 +278,7 @@ fn bonded_transfer_defaults_match_cli() {
     assert_eq!(receive.listen.port(), DEFAULT_BONDED_CONTROL_PORT);
     assert!(receive.listen.ip().is_unspecified());
     assert_eq!(receive.expect_donors, 1);
+    assert_eq!(receive.donor_bandwidth_limit, None);
     assert_eq!(receive.peer_id, "atp-bond-receiver");
     assert_eq!(receive.max_block_size, DEFAULT_BONDED_MAX_BLOCK_SIZE);
     assert!(receive.symbol_size.is_none());
@@ -310,6 +311,138 @@ fn bonded_transfer_defaults_match_cli() {
         BondedTransfer::receive("/dst", "/src")
             .build_config()
             .is_err()
+    );
+}
+
+#[test]
+fn bonded_donor_bandwidth_limit_defaults_sets_and_clears() {
+    let donor = BondedTransfer::donate("/src", loopback_listen()).allow_unauthenticated_lab(true);
+    assert_eq!(
+        donor
+            .build_send_options()
+            .expect("default options")
+            .bandwidth_limit(),
+        None
+    );
+    for limit in [1, 65_536, u64::MAX] {
+        let capped = donor.clone().donor_bandwidth_limit(Some(limit));
+        assert_eq!(
+            capped
+                .build_send_options()
+                .expect("capped options")
+                .bandwidth_limit(),
+            Some(limit)
+        );
+        assert!(
+            capped.build_config().is_ok(),
+            "cap must preserve the explicit lab auth configuration"
+        );
+        assert_eq!(
+            capped
+                .donor_bandwidth_limit(None)
+                .build_send_options()
+                .expect("cleared options")
+                .bandwidth_limit(),
+            None
+        );
+    }
+    let zero = donor.donor_bandwidth_limit(Some(0));
+    let error = zero.build_send_options().expect_err("zero cap must fail");
+    assert!(
+        matches!(&error, RqError::Source(message) if message.contains("must be greater than zero")),
+        "zero cap must explain the invalid setting: {error}"
+    );
+    assert_eq!(
+        zero.donor_bandwidth_limit(None)
+            .build_send_options()
+            .expect("cleared zero cap")
+            .bandwidth_limit(),
+        None
+    );
+}
+
+#[test]
+fn bonded_donor_zero_bandwidth_fails_before_auth_and_source_access() {
+    let root = bonded_sdk_tmp("donor-bandwidth-validation");
+    let source = root.join("missing.bin");
+    let runtime = build_test_runtime();
+    runtime.block_on(runtime.handle().spawn(async move {
+        let cx = Cx::current().expect("donor bandwidth validation cx");
+        // No authentication or source exists. Zero must fail before either is
+        // examined; the other configurations must retain normal auth validation.
+        let donor = BondedTransfer::donate(source, loopback_listen());
+        let outcome = donor.clone().donor_bandwidth_limit(Some(0)).run(&cx).await;
+        assert!(
+            matches!(outcome, AtpOutcome::Err(AtpError::Disk(DiskError::IoError))),
+            "zero cap must use the existing source/configuration error mapping: {outcome:?}"
+        );
+        for limit in [None, Some(1), Some(u64::MAX)] {
+            let outcome = donor
+                .clone()
+                .donor_bandwidth_limit(Some(0))
+                .donor_bandwidth_limit(limit)
+                .run(&cx)
+                .await;
+            assert!(
+                matches!(
+                    outcome,
+                    AtpOutcome::Err(AtpError::Auth(AuthError::InvalidSignature))
+                ),
+                "valid or cleared cap must preserve authentication checks: {outcome:?}"
+            );
+        }
+    }));
+    assert!(
+        !root.exists(),
+        "invalid donor settings must not create files"
+    );
+}
+
+#[test]
+fn bonded_receiver_rejects_donor_bandwidth_before_run_or_spawn() {
+    let root = bonded_sdk_tmp("receiver-bandwidth-validation");
+    let source = root.join("missing.bin");
+    let destination = root.join("destination");
+    let runtime = build_test_runtime();
+    runtime.block_on(runtime.handle().spawn(async move {
+        let cx = Cx::current().expect("receiver bandwidth validation cx");
+        for limit in [0, 1, u64::MAX] {
+            let receiver =
+                BondedTransfer::receive(&destination, &source).donor_bandwidth_limit(Some(limit));
+            let run = receiver.clone().run(&cx).await;
+            assert!(
+                matches!(
+                    run,
+                    AtpOutcome::Err(AtpError::Protocol(ProtocolError::SessionStateMismatch))
+                ),
+                "receiver must reject a donor cap before auth or source access: {run:?}"
+            );
+            let spawn = receiver.spawn(&cx);
+            assert!(
+                matches!(
+                    &spawn,
+                    AtpOutcome::Err(AtpError::Protocol(ProtocolError::SessionStateMismatch))
+                ),
+                "receiver must reject a donor cap before spawning: {}",
+                outcome_label(&spawn)
+            );
+        }
+        let cleared = BondedTransfer::receive(destination, source)
+            .donor_bandwidth_limit(Some(1))
+            .donor_bandwidth_limit(None)
+            .run(&cx)
+            .await;
+        assert!(
+            matches!(
+                cleared,
+                AtpOutcome::Err(AtpError::Auth(AuthError::InvalidSignature))
+            ),
+            "clearing a receiver cap must restore normal authentication checks: {cleared:?}"
+        );
+    }));
+    assert!(
+        !root.exists(),
+        "rejected receiver cap must not create the destination"
     );
 }
 
