@@ -19,6 +19,7 @@
 use super::{
     CancelWakerToken, Cx, DynamicChildCompletion, DynamicChildId, DynamicChildState,
     DynamicSupervisorConfig, DynamicSupervisorError, DynamicSupervisorReport, DynamicWorkerConfig,
+    SharedRestartConfig,
 };
 use crate::runtime::{JoinError, SpawnError, TaskHandle};
 use crate::supervision::{
@@ -739,6 +740,36 @@ impl Cx {
         &self,
         config: DynamicServiceConfig,
     ) -> Result<DynamicServiceHandle<E>, DynamicControlError> {
+        self.spawn_dynamic_supervisor_service_inner(config, None)
+    }
+
+    /// Submit a dynamic service with one restart allowance shared by all its trees.
+    ///
+    /// Automatic recovery and explicit managed-child restart commands consume the
+    /// same root-wide window in addition to each tree's local policy. Reaping a
+    /// child and reusing its name never resets that history. Initial admissions
+    /// consume child capacity but do not consume restart slots.
+    ///
+    /// A shared refusal seals the dynamic root and cancels every admitted tree;
+    /// it does not cancel the caller or close the service's control plane. Clients
+    /// can still take retained child completions; further work cannot be admitted.
+    /// The service handle continues to own explicit shutdown.
+    /// Every service receives its own restart domain, even when configurations
+    /// are cloned. Request and child ceilings behave as in
+    /// [`Self::spawn_dynamic_supervisor_service`].
+    pub fn spawn_dynamic_supervisor_service_with_shared_restarts<E: Send + 'static>(
+        &self,
+        config: DynamicServiceConfig,
+        restarts: SharedRestartConfig,
+    ) -> Result<DynamicServiceHandle<E>, DynamicControlError> {
+        self.spawn_dynamic_supervisor_service_inner(config, Some(restarts))
+    }
+
+    fn spawn_dynamic_supervisor_service_inner<E: Send + 'static>(
+        &self,
+        config: DynamicServiceConfig,
+        restarts: Option<SharedRestartConfig>,
+    ) -> Result<DynamicServiceHandle<E>, DynamicControlError> {
         if config.max_requests == 0 {
             return Err(DynamicControlError::Configuration);
         }
@@ -767,7 +798,7 @@ impl Cx {
                 // that panic until accepted children drain and their real shutdown
                 // report is published; the task still terminates as Panicked.
                 let mut panics = ShutdownPanics::new();
-                let result = serve(&cx, config, &_lifetime.0, &mut panics).await;
+                let result = serve(&cx, config, restarts, &_lifetime.0, &mut panics).await;
                 _lifetime.0.close_with_panics(&mut panics);
                 *publication.lock() = Some(result);
             })
@@ -796,16 +827,21 @@ struct Delivery<E> {
 async fn serve<E: Send + 'static>(
     cx: &Cx,
     config: DynamicServiceConfig,
+    restarts: Option<SharedRestartConfig>,
     shared: &Arc<Shared<E>>,
     panics: &mut ShutdownPanics,
 ) -> Result<DynamicSupervisorReport<E>, Arc<DynamicSupervisorError>> {
     if shared.signal.stopping.load(Ordering::Acquire) {
         return Err(Arc::new(DynamicSupervisorError::Closing));
     }
-    let mut owner = cx
-        .open_dynamic_supervisor::<E>(config.supervisor)
-        .await
-        .map_err(Arc::new)?;
+    let mut owner = match restarts {
+        Some(restarts) => {
+            cx.open_dynamic_supervisor_with_shared_restarts::<E>(config.supervisor, restarts)
+                .await
+        }
+        None => cx.open_dynamic_supervisor::<E>(config.supervisor).await,
+    }
+    .map_err(Arc::new)?;
     let mut cancel = CancelRegistration { cx, token: None };
     let mut records: BTreeMap<ChildName, Record<E>> = BTreeMap::new();
     let mut deliveries: Vec<Delivery<E>> = Vec::new();
