@@ -722,3 +722,136 @@ fn unsupported_compression_is_terminal_and_never_replays_an_acknowledged_http_re
         no_more_connections(&peer.join().unwrap());
     });
 }
+
+#[test]
+fn async_http_admission_preserves_bodies_on_cancel_deadline_and_dropped_wait() {
+    use crate::types::CancelKind;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::Wake;
+
+    struct WakeCount(AtomicUsize);
+    impl Wake for WakeCount {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let queue = producer("127.0.0.1:4318".parse().unwrap());
+    for _ in 0..OTLP_EXPORT_QUEUE_MAX_BATCHES {
+        queue.enqueue_encoded(OtlpSignal::Metrics, vec![0]).unwrap();
+    }
+    let before = queue.queue_stats();
+    for reason in [None, Some(CancelKind::User), Some(CancelKind::Deadline)] {
+        let cx = Cx::for_testing();
+        let mut requests = vec![vec![1, 2, 3], vec![4, 5]];
+        let pointers: Vec<_> = requests.iter().map(Vec::as_ptr).collect();
+        let wakes = Arc::new(WakeCount(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&wakes));
+        let mut context = Context::from_waker(&waker);
+        let mut waiting =
+            Box::pin(queue.enqueue_encoded_with_receipt_wait(&cx, OtlpSignal::Logs, &mut requests));
+        assert!(waiting.as_mut().poll(&mut context).is_pending());
+        assert_eq!(queue.queue.available.waiter_count(), 1);
+        if let Some(reason) = reason {
+            cx.cancel_with(reason, Some("cancel parked OTLP producer"));
+            assert!(wakes.0.load(Ordering::SeqCst) > 0);
+            let Poll::Ready(Err(error)) = waiting.as_mut().poll(&mut context) else {
+                panic!("explicit producer cancellation must finish the admission wait");
+            };
+            let code = if reason == CancelKind::Deadline {
+                "otlp.queue.deadline_exceeded"
+            } else {
+                "otlp.queue.cancelled"
+            };
+            assert!(error.to_string().contains(code), "{error}");
+        }
+        drop(waiting);
+        assert_eq!(requests, vec![vec![1, 2, 3], vec![4, 5]]);
+        assert_eq!(
+            requests.iter().map(Vec::as_ptr).collect::<Vec<_>>(),
+            pointers
+        );
+        assert_eq!(queue.queue.available.waiter_count(), 0);
+        assert_eq!(queue.queue_stats(), before);
+    }
+
+    let cx = Cx::for_testing();
+    cx.cancel_with(CancelKind::User, None);
+    let mut requests = Vec::new();
+    let mut waiting =
+        Box::pin(queue.enqueue_encoded_with_receipt_wait(&cx, OtlpSignal::Logs, &mut requests));
+    let Poll::Ready(Ok(mut receipt)) = waiting
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+    else {
+        panic!("an empty collection must complete immediately");
+    };
+    assert!(matches!(
+        Pin::new(&mut receipt).poll(&mut Context::from_waker(Waker::noop())),
+        Poll::Ready(Ok(_)),
+    ));
+    assert_eq!(queue.queue_stats(), before);
+}
+
+#[test]
+fn async_http_admission_deadline_wakes_without_a_cancellation_request() {
+    use crate::time::{TimerDriverHandle, VirtualClock};
+    use crate::types::{Budget, RegionId, TaskId, Time};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::Wake;
+
+    struct WakeCount(AtomicUsize);
+    impl Wake for WakeCount {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let clock = Arc::new(VirtualClock::new());
+    let timer = TimerDriverHandle::with_virtual_clock(Arc::clone(&clock));
+    let deadline = Time::from_millis(10);
+    let cx = Cx::new_with_drivers(
+        RegionId::new_for_test(0, 1),
+        TaskId::new_for_test(0, 0),
+        Budget::INFINITE.with_deadline(deadline),
+        None,
+        None,
+        None,
+        Some(timer.clone()),
+        None,
+    );
+    let queue = producer("127.0.0.1:4318".parse().unwrap());
+    for _ in 0..OTLP_EXPORT_QUEUE_MAX_BATCHES {
+        queue.enqueue_encoded(OtlpSignal::Metrics, vec![0]).unwrap();
+    }
+    let before = queue.queue_stats();
+    let mut requests = vec![vec![1, 2, 3]];
+    let wakes = Arc::new(WakeCount(AtomicUsize::new(0)));
+    let waker = Waker::from(Arc::clone(&wakes));
+    let mut context = Context::from_waker(&waker);
+    let mut waiting = Box::pin(queue.enqueue_encoded_with_receipt_wait(
+        &cx,
+        OtlpSignal::Traces,
+        &mut requests,
+    ));
+    assert!(waiting.as_mut().poll(&mut context).is_pending());
+    assert_eq!(timer.pending_count(), 1);
+    assert_eq!(queue.queue.available.waiter_count(), 1);
+    assert!(!cx.is_cancel_requested());
+    clock.advance_to(deadline);
+    assert_eq!(timer.process_timers(), 1);
+    assert!(wakes.0.load(Ordering::SeqCst) > 0);
+    assert!(!cx.is_cancel_requested());
+    let Poll::Ready(Err(error)) = waiting.as_mut().poll(&mut context) else {
+        panic!("the owner deadline must end admission without a queue transition");
+    };
+    assert!(error.to_string().contains("otlp.queue.deadline_exceeded"));
+    drop(waiting);
+    assert_eq!(requests, vec![vec![1, 2, 3]]);
+    assert_eq!(timer.pending_count(), 0);
+    assert_eq!(queue.queue.available.waiter_count(), 0);
+    assert!(cx.inner.read().cancel_waker_registrations.is_empty());
+    assert_eq!(queue.queue_stats(), before);
+}

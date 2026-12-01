@@ -61,6 +61,7 @@ pub struct OtlpExportQueueStats {
 pub(super) struct ExportQueue {
     state: Mutex<QueueState>,
     ready: crate::sync::Notify,
+    available: crate::sync::Notify,
     retired: crate::sync::pl::Condvar,
 }
 
@@ -165,7 +166,129 @@ struct Batch {
     completion: Option<CompletionToken>,
 }
 
+/// Admission costs remain fixed while a producer waits with borrowed bodies.
+struct EncodedAdmission {
+    count: usize,
+    configuration_bytes: usize,
+    receipt_bytes: usize,
+    bytes: usize,
+    receipt_queue: Option<std::sync::Weak<ExportQueue>>,
+}
+
+impl EncodedAdmission {
+    fn new(
+        destination: &Destination,
+        requests: &[Vec<u8>],
+        receipt_queue: Option<std::sync::Weak<ExportQueue>>,
+    ) -> Result<Self, ExportError> {
+        let count = requests.len();
+        if count > OTLP_EXPORT_QUEUE_MAX_BATCHES {
+            return Err(queue_full());
+        }
+        let configuration_bytes = destination.configuration_bytes()?;
+        let receipt_bytes = if receipt_queue.is_some() {
+            receipt::RESERVED_BYTES_PER_BATCH
+                .checked_mul(count)
+                .ok_or_else(queue_full)?
+        } else {
+            0
+        };
+        let mut bytes = configuration_bytes
+            .checked_mul(count)
+            .and_then(|bytes| bytes.checked_add(receipt_bytes))
+            .ok_or_else(queue_full)?;
+        // A collection that cannot fit an empty queue must fail immediately,
+        // rather than waiting for a capacity change that cannot help it.
+        add_bytes(&mut bytes, 0)?;
+        for request in requests {
+            destination.validate_request_size(request.len())?;
+            // Spare backing allocation also consumes the retained-byte budget.
+            add_bytes(&mut bytes, request.capacity())?;
+        }
+        Ok(Self {
+            count,
+            configuration_bytes,
+            receipt_bytes,
+            bytes,
+            receipt_queue,
+        })
+    }
+
+    /// `None` means temporary capacity pressure; all errors are terminal for
+    /// this admission attempt. Neither case consumes a caller-owned body.
+    fn try_admit(
+        &self,
+        queue: &ExportQueue,
+        destination: &Destination,
+        signal: OtlpGrpcSignal,
+        requests: &mut Vec<Vec<u8>>,
+    ) -> Result<Option<(usize, Option<OtlpGrpcQueueReceipt>)>, ExportError> {
+        let mut state = queue.state.lock();
+        if state.sealed {
+            return Err(ExportError::new("otlp.queue.closed"));
+        }
+        let retained_batches = state
+            .stats
+            .retained_batches
+            .checked_add(self.count)
+            .ok_or_else(queue_full)?;
+        let retained_bytes = state
+            .stats
+            .retained_bytes
+            .checked_add(self.bytes)
+            .ok_or_else(queue_full)?;
+        if retained_batches > OTLP_EXPORT_QUEUE_MAX_BATCHES
+            || retained_bytes > OTLP_EXPORT_QUEUE_MAX_BYTES
+        {
+            return Ok(None);
+        }
+        state
+            .pending
+            .try_reserve(self.count)
+            .map_err(|_| ExportError::new("otlp.queue.allocation_failed"))?;
+        let registration = self
+            .receipt_queue
+            .as_ref()
+            .map(|queue| ReceiptRegistration::new(self.count, queue.clone(), self.receipt_bytes));
+        // The complete collection and its receipt are admitted under one
+        // lock. No body leaves the caller before every capacity check passes.
+        for (index, request) in requests.drain(..).enumerate() {
+            let bytes = request.capacity() + self.configuration_bytes;
+            state.pending.push_back(Batch {
+                payload: Payload::Encoded {
+                    signal,
+                    body: request,
+                },
+                destination: destination.clone(),
+                bytes,
+                completion: registration
+                    .as_ref()
+                    .map(|registration| registration.token(index)),
+            });
+        }
+        state.stats.retained_batches = retained_batches;
+        state.stats.retained_bytes = retained_bytes;
+        state.stats.queued_batches = state.pending.len();
+        drop(state);
+        queue.ready.notify_one();
+        Ok(Some((
+            self.count,
+            registration.map(ReceiptRegistration::into_receipt),
+        )))
+    }
+}
+
 impl ExportQueue {
+    fn notify_admission(&self) {
+        // Admission wakers are user code. Their panics must not interrupt
+        // payload/receipt retirement or prevent a managed owner from sealing.
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.available.notify_waiters();
+        })) {
+            std::mem::forget(payload);
+        }
+    }
+
     pub(super) fn check_flushed(&self) -> Result<(), ExportError> {
         let state = self.state.lock();
         if state.stats.retained_batches != 0 || state.stats.retained_bytes != 0 {
@@ -270,77 +393,75 @@ impl ExportQueue {
         &self,
         destination: Destination,
         signal: OtlpGrpcSignal,
-        requests: Vec<Vec<u8>>,
+        mut requests: Vec<Vec<u8>>,
         receipt_queue: Option<std::sync::Weak<Self>>,
     ) -> Result<(usize, Option<OtlpGrpcQueueReceipt>), ExportError> {
-        let count = requests.len();
-        if count == 0 {
+        if requests.is_empty() {
             return Ok((0, receipt_queue.map(|_| OtlpGrpcQueueReceipt::empty())));
         }
-        if count > OTLP_EXPORT_QUEUE_MAX_BATCHES {
-            return Err(queue_full());
+        EncodedAdmission::new(&destination, &requests, receipt_queue)?
+            .try_admit(self, &destination, signal, &mut requests)?
+            .ok_or_else(queue_full)
+    }
+
+    async fn admit_encoded_with_receipt_wait(
+        self: &Arc<Self>,
+        cx: &crate::Cx,
+        destination: Destination,
+        signal: OtlpGrpcSignal,
+        requests: &mut Vec<Vec<u8>>,
+    ) -> Result<OtlpGrpcQueueReceipt, ExportError> {
+        use std::future::{Future, poll_fn};
+        use std::pin::{Pin, pin};
+        use std::task::Poll;
+
+        if requests.is_empty() {
+            return Ok(OtlpGrpcQueueReceipt::empty());
         }
-        let configuration_bytes = destination.configuration_bytes()?;
-        let receipt_bytes = if receipt_queue.is_some() {
-            receipt::RESERVED_BYTES_PER_BATCH
-                .checked_mul(count)
-                .ok_or_else(queue_full)?
-        } else {
-            0
-        };
-        let mut bytes = configuration_bytes
-            .checked_mul(count)
-            .and_then(|bytes| bytes.checked_add(receipt_bytes))
-            .ok_or_else(queue_full)?;
-        for request in &requests {
-            destination.validate_request_size(request.len())?;
-            // Raw producers may supply a tiny Vec with a large allocation.
-            // Retained capacity, not merely its visible length, consumes credit.
-            add_bytes(&mut bytes, request.capacity())?;
+        let admission = EncodedAdmission::new(&destination, requests, Some(Arc::downgrade(self)))?;
+        let mut cancel = OtlpCancelWakerGuard::new(cx);
+        let mut deadline = cx.budget().deadline.map(|deadline| {
+            cx.timer_driver().map_or_else(
+                || crate::time::sleep_until(deadline),
+                |driver| crate::time::Sleep::with_timer_driver(deadline, driver),
+            )
+        });
+        loop {
+            let mut available = pin!(self.available.notified());
+            let admitted = poll_fn(|task| {
+                cancel.refresh(task.waker());
+                if cx.checkpoint().is_err() {
+                    let code = if cx
+                        .cancel_reason()
+                        .is_some_and(|reason| reason.kind == crate::types::CancelKind::Deadline)
+                    {
+                        "otlp.queue.deadline_exceeded"
+                    } else {
+                        "otlp.queue.cancelled"
+                    };
+                    return Poll::Ready(Err(ExportError::new(code)));
+                }
+                if let Some(deadline) = deadline.as_mut()
+                    && Pin::new(deadline).poll_deadline(task).is_ready()
+                {
+                    return Poll::Ready(Err(ExportError::new("otlp.queue.deadline_exceeded")));
+                }
+                // Register before inspecting capacity. Retirement or closure
+                // racing the check either wakes us or is seen by try_admit.
+                let notified = available.as_mut().poll(task).is_ready();
+                match admission.try_admit(self, &destination, signal, requests) {
+                    Ok(None) if !notified => Poll::Pending,
+                    result => Poll::Ready(result),
+                }
+            })
+            .await?;
+            if let Some((_, receipt)) = admitted {
+                return Ok(receipt.expect("acknowledged admission creates its receipt"));
+            }
+            // Another producer may consume the released capacity first.
+            // Re-arm the notification before attempting admission again.
+            crate::runtime::yield_now().await;
         }
-        let mut state = self.state.lock();
-        if state.sealed {
-            return Err(ExportError::new("otlp.queue.closed"));
-        }
-        let retained_batches = state
-            .stats
-            .retained_batches
-            .checked_add(count)
-            .ok_or_else(queue_full)?;
-        let retained_bytes = state
-            .stats
-            .retained_bytes
-            .checked_add(bytes)
-            .ok_or_else(queue_full)?;
-        if retained_batches > OTLP_EXPORT_QUEUE_MAX_BATCHES
-            || retained_bytes > OTLP_EXPORT_QUEUE_MAX_BYTES
-        {
-            return Err(queue_full());
-        }
-        let registration =
-            receipt_queue.map(|queue| ReceiptRegistration::new(count, queue, receipt_bytes));
-        // One collection is one admission decision. Publishing a prefix here
-        // would make a capacity retry duplicate the earlier accepted spans.
-        for (index, request) in requests.into_iter().enumerate() {
-            let bytes = request.capacity() + configuration_bytes;
-            state.pending.push_back(Batch {
-                payload: Payload::Encoded {
-                    signal,
-                    body: request,
-                },
-                destination: destination.clone(),
-                bytes,
-                completion: registration
-                    .as_ref()
-                    .map(|registration| registration.token(index)),
-            });
-        }
-        state.stats.retained_batches = retained_batches;
-        state.stats.retained_bytes = retained_bytes;
-        state.stats.queued_batches = state.pending.len();
-        drop(state);
-        self.ready.notify_one();
-        Ok((count, registration.map(ReceiptRegistration::into_receipt)))
     }
 
     async fn flush_prefix(&self, cx: &crate::Cx, timestamp: u64) -> Result<usize, ExportError> {
@@ -530,6 +651,7 @@ impl Drop for Delivery<'_> {
         self.queue.retired.notify_all();
         // Publish only after the payload and its admission credit retire.
         drop(completion);
+        self.queue.notify_admission();
     }
 }
 

@@ -105,3 +105,68 @@ fn explicit_owner_cancellation_wakes_an_actually_parked_empty_consumer() {
     ));
     assert!(!worker.is_cancel_requested());
 }
+
+#[test]
+fn managed_drain_abort_and_exit_wake_parked_producers_before_admission() {
+    use super::super::{Destination, OTLP_EXPORT_QUEUE_MAX_BATCHES, OtlpGrpcSignal};
+    use std::sync::atomic::AtomicUsize;
+    use std::task::{Wake, Waker};
+
+    struct WakeCount(AtomicUsize);
+    impl Wake for WakeCount {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    for stop in 0..4 {
+        let exporter = OtlpHttpExporter::new("http://127.0.0.1:4318/v1/metrics");
+        let mut metrics = crate::observability::otel::MetricsSnapshot::new();
+        metrics.add_counter("requests", Vec::new(), 1);
+        for _ in 0..OTLP_EXPORT_QUEUE_MAX_BATCHES {
+            exporter.enqueue_metrics(&metrics).unwrap();
+        }
+        {
+            let mut state = exporter.export_queue.state.lock();
+            state.managed = true;
+            state.stats.consumer_active = true;
+        }
+        let shared = Arc::new(Shared {
+            queue: Arc::clone(&exporter.export_queue),
+            lifecycle: AtomicU8::new(if stop == 3 { STARTING } else { ACTIVE }),
+            outcome: Mutex::new(None),
+        });
+        let cx = Cx::for_testing();
+        let mut requests = vec![vec![1, 2, 3]];
+        let wakes = Arc::new(WakeCount(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&wakes));
+        let mut context = Context::from_waker(&waker);
+        let mut waiting = Box::pin(exporter.export_queue.admit_encoded_with_receipt_wait(
+            &cx,
+            Destination::http(&exporter),
+            OtlpGrpcSignal::Metrics,
+            &mut requests,
+        ));
+        assert!(waiting.as_mut().poll(&mut context).is_pending());
+        assert_eq!(exporter.export_queue.available.waiter_count(), 1);
+        match stop {
+            0 => shared.request(false),
+            1 => shared.request(true),
+            _ => {
+                drop(ExitGuard(Arc::clone(&shared)));
+                if stop == 3 {
+                    assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
+                    shared.activate();
+                }
+            }
+        }
+        assert!(wakes.0.load(Ordering::SeqCst) > 0);
+        let Poll::Ready(Err(error)) = waiting.as_mut().poll(&mut context) else {
+            panic!("every managed seal must wake and refuse waiting producers");
+        };
+        assert!(error.to_string().contains("otlp.queue.closed"));
+        drop(waiting);
+        assert_eq!(requests, vec![vec![1, 2, 3]]);
+        assert_eq!(exporter.export_queue.available.waiter_count(), 0);
+    }
+}

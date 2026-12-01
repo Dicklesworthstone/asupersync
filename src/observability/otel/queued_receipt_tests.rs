@@ -511,3 +511,171 @@ fn a_consumer_claim_does_not_authorize_sdk_admission_before_submission_commits()
             .contains("otlp.queue.closed")
     );
 }
+
+#[test]
+fn async_admission_waits_for_receipt_credit_after_the_last_payload_retires() {
+    let queue = Arc::new(ExportQueue::default());
+    let mut previous = admit(&queue, 1);
+    let mut delivery = queue.take().unwrap();
+    acknowledge(&mut delivery, 0, "accepted");
+    let completion = delivery.batch.as_mut().unwrap().completion.take().unwrap();
+    drop(delivery);
+    assert_eq!(queue.state.lock().stats.retained_batches, 0);
+    assert_eq!(
+        queue.state.lock().stats.retained_bytes,
+        RESERVED_BYTES_PER_BATCH
+    );
+
+    let exporter = transport();
+    let capacity =
+        OTLP_EXPORT_QUEUE_MAX_BYTES - exporter.configuration_bytes() - RESERVED_BYTES_PER_BATCH;
+    let mut requests = vec![Vec::with_capacity(capacity)];
+    let cx = crate::Cx::for_testing();
+    let wakes = Arc::new(WakeCount::default());
+    let waker = Waker::from(Arc::clone(&wakes));
+    let mut context = Context::from_waker(&waker);
+    let mut waiting = Box::pin(queue.admit_encoded_with_receipt_wait(
+        &cx,
+        destination(exporter),
+        OtlpGrpcSignal::Metrics,
+        &mut requests,
+    ));
+    assert!(waiting.as_mut().poll(&mut context).is_pending());
+    assert_eq!(queue.available.waiter_count(), 1);
+    assert!(poll(&mut previous).is_pending());
+    drop(completion);
+    assert!(wakes.0.load(Ordering::SeqCst) > 0);
+    let Poll::Ready(Ok(receipt)) = waiting.as_mut().poll(&mut context) else {
+        panic!("retiring the last receipt token must release admission capacity");
+    };
+    drop(waiting);
+    assert!(requests.is_empty());
+    assert_eq!(queue.available.waiter_count(), 0);
+    assert_eq!(queue.state.lock().stats.retained_batches, 1);
+    assert_eq!(
+        queue.state.lock().stats.retained_bytes,
+        OTLP_EXPORT_QUEUE_MAX_BYTES
+    );
+    assert!(matches!(poll(&mut previous), Poll::Ready(Ok(_))));
+    drop(receipt);
+}
+
+#[test]
+fn impossible_async_collections_fail_without_waiting_or_consuming_bodies() {
+    let queue = Arc::new(ExportQueue::default());
+    let cx = crate::Cx::for_testing();
+    for mut requests in [
+        vec![Vec::new(); OTLP_EXPORT_QUEUE_MAX_BATCHES + 1],
+        vec![Vec::with_capacity(OTLP_EXPORT_QUEUE_MAX_BYTES)],
+        vec![vec![1], vec![0; 4 * 1024 * 1024 + 1]],
+    ] {
+        let pointers: Vec<_> = requests.iter().map(Vec::as_ptr).collect();
+        let lengths: Vec<_> = requests.iter().map(Vec::len).collect();
+        let capacities: Vec<_> = requests.iter().map(Vec::capacity).collect();
+        let mut waiting = Box::pin(queue.admit_encoded_with_receipt_wait(
+            &cx,
+            destination(transport()),
+            OtlpGrpcSignal::Logs,
+            &mut requests,
+        ));
+        assert!(matches!(
+            waiting
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(Err(_)),
+        ));
+        drop(waiting);
+        assert_eq!(
+            requests.iter().map(Vec::as_ptr).collect::<Vec<_>>(),
+            pointers
+        );
+        assert_eq!(requests.iter().map(Vec::len).collect::<Vec<_>>(), lengths);
+        assert_eq!(
+            requests.iter().map(Vec::capacity).collect::<Vec<_>>(),
+            capacities
+        );
+        assert_eq!(queue.available.waiter_count(), 0);
+        assert_eq!(queue.state.lock().stats, Default::default());
+    }
+}
+
+#[test]
+fn capacity_broadcast_allows_a_fitting_waiter_to_progress_without_partial_admission() {
+    let queue = Arc::new(ExportQueue::default());
+    let previous = admit(&queue, OTLP_EXPORT_QUEUE_MAX_BATCHES);
+    let cx = crate::Cx::for_testing();
+    let mut larger = vec![vec![70], vec![71]];
+    let mut smaller = vec![vec![80]];
+    let large_wakes = Arc::new(WakeCount::default());
+    let small_wakes = Arc::new(WakeCount::default());
+    let large_waker = Waker::from(Arc::clone(&large_wakes));
+    let small_waker = Waker::from(Arc::clone(&small_wakes));
+    let mut large_context = Context::from_waker(&large_waker);
+    let mut small_context = Context::from_waker(&small_waker);
+    let mut large_wait = Box::pin(queue.admit_encoded_with_receipt_wait(
+        &cx,
+        destination(transport()),
+        OtlpGrpcSignal::Metrics,
+        &mut larger,
+    ));
+    let mut small_wait = Box::pin(queue.admit_encoded_with_receipt_wait(
+        &cx,
+        destination(transport()),
+        OtlpGrpcSignal::Logs,
+        &mut smaller,
+    ));
+    assert!(large_wait.as_mut().poll(&mut large_context).is_pending());
+    assert!(small_wait.as_mut().poll(&mut small_context).is_pending());
+    assert_eq!(queue.available.waiter_count(), 2);
+    drop(queue.take().unwrap());
+    assert!(large_wakes.0.load(Ordering::SeqCst) > 0);
+    assert!(small_wakes.0.load(Ordering::SeqCst) > 0);
+    assert!(large_wait.as_mut().poll(&mut large_context).is_pending());
+    let Poll::Ready(Ok(small_receipt)) = small_wait.as_mut().poll(&mut small_context) else {
+        panic!("a waiting collection fitting the released credit must progress");
+    };
+    drop(small_wait);
+    assert!(smaller.is_empty());
+    assert_eq!(
+        queue.state.lock().stats.retained_batches,
+        OTLP_EXPORT_QUEUE_MAX_BATCHES
+    );
+    drop(large_wait);
+    assert_eq!(larger, vec![vec![70], vec![71]]);
+    assert_eq!(queue.available.waiter_count(), 0);
+    drop(small_receipt);
+    drop(previous);
+}
+
+#[test]
+fn sdk_shutdown_wakes_parked_admission_and_preserves_its_input() {
+    let queue = Arc::new(ExportQueue::default());
+    let previous = admit(&queue, OTLP_EXPORT_QUEUE_MAX_BATCHES);
+    let cx = crate::Cx::for_testing();
+    let mut requests = vec![vec![1, 2, 3]];
+    let wakes = Arc::new(WakeCount::default());
+    let waker = Waker::from(Arc::clone(&wakes));
+    let mut context = Context::from_waker(&waker);
+    let mut waiting = Box::pin(queue.admit_encoded_with_receipt_wait(
+        &cx,
+        destination(transport()),
+        OtlpGrpcSignal::Traces,
+        &mut requests,
+    ));
+    assert!(waiting.as_mut().poll(&mut context).is_pending());
+    assert_eq!(queue.available.waiter_count(), 1);
+    assert!(queue.wait_flushed_blocking(Duration::ZERO, true).is_err());
+    assert!(wakes.0.load(Ordering::SeqCst) > 0);
+    let Poll::Ready(Err(error)) = waiting.as_mut().poll(&mut context) else {
+        panic!("sealed queue must refuse a parked producer");
+    };
+    assert!(error.to_string().contains("otlp.queue.closed"));
+    drop(waiting);
+    assert_eq!(requests, vec![vec![1, 2, 3]]);
+    assert_eq!(queue.available.waiter_count(), 0);
+    assert_eq!(
+        queue.state.lock().stats.retained_batches,
+        OTLP_EXPORT_QUEUE_MAX_BATCHES
+    );
+    drop(previous);
+}

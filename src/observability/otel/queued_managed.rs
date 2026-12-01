@@ -8,8 +8,8 @@ use crate::cx::{ChildRegion, ChildRegionError, ChildRegionSpec, Cx};
 use crate::record::region::RegionCloseOutcome;
 use crate::record::task::TaskOutcome;
 use crate::runtime::{JoinError, SpawnError, TaskHandle};
-use crate::types::{CancelKind, CancelReason, PanicPayload, RegionId, TaskId};
 use crate::sync::pl::Mutex;
+use crate::types::{CancelKind, CancelReason, PanicPayload, RegionId, TaskId};
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -130,6 +130,7 @@ impl Shared {
             state.stats.queued_batches = 0;
             std::mem::take(&mut state.pending)
         };
+        self.queue.notify_admission();
         let count = pending.len();
         let bytes: usize = pending.iter().map(|batch| batch.bytes).sum();
         let completions: Vec<_> = pending
@@ -162,6 +163,7 @@ impl Shared {
         state.sealed = true;
         state.aborted |= abort;
         drop(state);
+        self.queue.notify_admission();
         self.queue.ready.notify_one();
     }
 

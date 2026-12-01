@@ -267,6 +267,7 @@ impl Drop for CompletionToken {
             state.stats.retained_bytes -= self.completion.reserved_bytes;
             drop(state);
             queue.retired.notify_all();
+            queue.notify_admission();
         }
         let waiter = {
             let mut state = self.completion.state.lock();
@@ -315,6 +316,7 @@ impl ExportQueue {
         if shutdown {
             state.sealed = true;
             drop(state);
+            self.notify_admission();
             self.ready.notify_one();
             state = self.state.lock();
         }

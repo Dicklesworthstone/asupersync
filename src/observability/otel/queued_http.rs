@@ -136,6 +136,32 @@ impl QueuedOtlpHttpExporter {
             .admit_encoded_with_receipt(self.destination(signal), signal, requests)
     }
 
+    /// Wait for capacity and atomically admit a complete encoded collection.
+    ///
+    /// Bodies remain in `requests` until successful admission empties it.
+    /// Cancellation, deadline, closure, validation failure, and dropping this
+    /// wait preserve the caller's collection. The returned receipt observes
+    /// collector delivery; dropping it leaves accepted work owned by the queue.
+    /// Empty input returns an immediately ready receipt without checking capacity.
+    ///
+    /// In-flight work and receipt reservations retain their byte/batch credit
+    /// until retirement. Collections exceeding the empty queue's limits fail
+    /// immediately. Waiting allocations remain caller-owned and add to the
+    /// queue's memory bound. Drive a consumer concurrently to release capacity.
+    ///
+    /// Capacity goes to the first polled producer whose whole collection fits.
+    /// Concurrent synchronous admissions may overtake waiting producers.
+    pub async fn enqueue_encoded_with_receipt_wait(
+        &self,
+        cx: &Cx,
+        signal: OtlpSignal,
+        requests: &mut Vec<Vec<u8>>,
+    ) -> Result<OtlpQueueReceipt, ExportError> {
+        self.queue
+            .admit_encoded_with_receipt_wait(cx, self.destination(signal), signal, requests)
+            .await
+    }
+
     pub(in crate::observability::otel) fn ensure_managed_active(&self) -> Result<(), ExportError> {
         self.queue.ensure_managed_active()
     }

@@ -128,6 +128,40 @@ impl QueuedOtlpGrpcExporter {
         )
     }
 
+    /// Wait for capacity and atomically admit a complete encoded collection.
+    ///
+    /// The bodies remain in `requests` while waiting. Cancellation, deadline,
+    /// closure, validation failure, or dropping this wait preserves every body
+    /// for the caller. Success empties `requests` and returns the collection's
+    /// delivery receipt. Dropping that receipt leaves admitted work in the queue.
+    /// Empty input returns an immediately ready receipt without checking capacity.
+    ///
+    /// In-flight requests and receipt reservations keep their byte/batch credit
+    /// until retirement. A collection exceeding the empty queue's limits fails
+    /// immediately. Waiting allocations remain caller-owned and are additional
+    /// to the queue's memory bound. The caller must drive a consumer concurrently.
+    ///
+    /// Capacity goes to the first polled producer whose whole collection fits.
+    /// Concurrent synchronous admissions may overtake waiting producers.
+    pub async fn enqueue_encoded_with_receipt_wait(
+        &self,
+        cx: &Cx,
+        signal: OtlpGrpcSignal,
+        requests: &mut Vec<Vec<u8>>,
+    ) -> Result<OtlpGrpcQueueReceipt, ExportError> {
+        self.queue
+            .admit_encoded_with_receipt_wait(
+                cx,
+                Destination::Grpc {
+                    exporter: Arc::clone(&self.transport),
+                    retry_policy: self.retry_policy,
+                },
+                signal,
+                requests,
+            )
+            .await
+    }
+
     pub(in crate::observability::otel) fn ensure_managed_active(&self) -> Result<(), ExportError> {
         self.queue.ensure_managed_active()
     }

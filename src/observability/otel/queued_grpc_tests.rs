@@ -773,3 +773,83 @@ fn http_owned_metrics_and_structured_logs_share_atomic_encoded_admission() {
         assert_eq!(config.endpoint, "http://127.0.0.1:4318/custom-logs");
     }
 }
+
+#[test]
+fn async_admission_keeps_the_whole_collection_until_inflight_capacity_retires() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Wake, Waker};
+
+    struct WakeCount(AtomicUsize);
+    impl Wake for WakeCount {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let mut construct = Box::pin(producer("127.0.0.1:4317".parse().unwrap()));
+    let Poll::Ready(queue) = construct
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+    else {
+        panic!("queue construction performs no network I/O");
+    };
+    let cx = Cx::for_testing();
+    for index in 0..OTLP_EXPORT_QUEUE_MAX_BATCHES {
+        queue
+            .enqueue_encoded(OtlpGrpcSignal::Metrics, vec![u8::try_from(index).unwrap()])
+            .unwrap();
+    }
+    let _consumer = queue.queue.consumer().unwrap();
+    let inflight = queue.queue.take().unwrap();
+    let wakes = Arc::new(WakeCount(AtomicUsize::new(0)));
+    let waker = Waker::from(Arc::clone(&wakes));
+    let mut context = Context::from_waker(&waker);
+    let mut requests = vec![vec![70, 71], vec![72, 73]];
+    let mut waiting = Box::pin(queue.enqueue_encoded_with_receipt_wait(
+        &cx,
+        OtlpGrpcSignal::Traces,
+        &mut requests,
+    ));
+    assert!(waiting.as_mut().poll(&mut context).is_pending());
+    assert_eq!(queue.queue.available.waiter_count(), 1);
+    assert_eq!(
+        queue.queue_stats().queue.retained_batches,
+        OTLP_EXPORT_QUEUE_MAX_BATCHES
+    );
+    drop(inflight);
+    assert!(wakes.0.load(Ordering::SeqCst) > 0);
+    assert!(waiting.as_mut().poll(&mut context).is_pending());
+    assert_eq!(
+        queue.queue_stats().queue.retained_batches,
+        OTLP_EXPORT_QUEUE_MAX_BATCHES - 1,
+        "one free slot cannot admit a prefix of a two-request collection",
+    );
+    drop(queue.queue.take().unwrap());
+    let Poll::Ready(Ok(receipt)) = waiting.as_mut().poll(&mut context) else {
+        panic!("the full collection must enter after both required slots retire");
+    };
+    drop(waiting);
+    assert!(requests.is_empty());
+    assert_eq!(queue.queue.available.waiter_count(), 0);
+    assert_eq!(
+        queue.queue_stats().queue.retained_batches,
+        OTLP_EXPORT_QUEUE_MAX_BATCHES
+    );
+    let state = queue.queue.state.lock();
+    let bodies: Vec<_> = state
+        .pending
+        .iter()
+        .rev()
+        .take(2)
+        .map(|batch| {
+            let Payload::Encoded { signal, body } = &batch.payload else {
+                panic!("raw admission retains encoded bodies");
+            };
+            assert_eq!(*signal, OtlpGrpcSignal::Traces);
+            body.as_slice()
+        })
+        .collect();
+    assert_eq!(bodies, vec![&[72, 73][..], &[70, 71][..]]);
+    drop(state);
+    drop(receipt);
+}
