@@ -44,6 +44,9 @@
 //! # }
 //! ```
 
+mod delivery;
+pub use delivery::{EvidenceDeliveryError, VerifiedEvidenceDelivery};
+
 use super::file::{TraceFileError, TraceReader};
 use super::replay::{ReplayEvent, TraceMetadata};
 use super::replayer::{Breakpoint, DivergenceError, EventSource, ReplayMode};

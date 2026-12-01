@@ -120,6 +120,15 @@ impl VerifiedReplayCheckpoint {
         self.total_events
     }
 
+    /// SHA-256 identity of the complete canonical trace, shared by all positions.
+    ///
+    /// Pair this digest with an event's absolute sequence number to identify
+    /// the same event across delivery retries and equivalent trace containers.
+    #[must_use]
+    pub const fn content_digest(&self) -> [u8; 32] {
+        self.content_digest
+    }
+
     /// Encode a versioned, fixed-size checkpoint without allocation.
     #[must_use]
     pub fn to_bytes(&self) -> [u8; CHECKPOINT_LEN] {
@@ -192,6 +201,14 @@ impl VerifiedReplayPrefixCheckpoint {
     #[must_use]
     pub const fn total_events(&self) -> u64 {
         self.checkpoint.total_events()
+    }
+
+    /// SHA-256 identity of the complete canonical trace, shared by all positions.
+    ///
+    /// This yields the same digest as [`VerifiedReplayCheckpoint::content_digest`].
+    #[must_use]
+    pub const fn content_digest(&self) -> [u8; 32] {
+        self.checkpoint.content_digest()
     }
 
     /// Encode exactly one `ASUPRC02` checkpoint without allocation.

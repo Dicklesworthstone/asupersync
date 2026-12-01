@@ -237,9 +237,10 @@ pub use scoring::{
 };
 #[cfg(feature = "full-runtime")]
 pub use streaming::{
-    EvidenceOverflowPolicy, EvidenceSinkDecision, ReplayCheckpoint, ReplayProgress,
-    StreamingReplayError, StreamingReplayResult, StreamingReplayer, TraceEvidenceChunk,
-    TraceEvidenceSink, TraceEvidenceStreamConfig, TraceEvidenceStreamStats, TraceEvidenceStreamer,
+    EvidenceDeliveryError, EvidenceOverflowPolicy, EvidenceSinkDecision, ReplayCheckpoint,
+    ReplayProgress, StreamingReplayError, StreamingReplayResult, StreamingReplayer,
+    TraceEvidenceChunk, TraceEvidenceSink, TraceEvidenceStreamConfig, TraceEvidenceStreamStats,
+    TraceEvidenceStreamer, VerifiedEvidenceDelivery,
 };
 pub use tla_export::{TlaExporter, TlaModule, TlaStateSnapshot};
 #[cfg(feature = "full-runtime")]

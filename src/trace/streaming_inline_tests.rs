@@ -1004,3 +1004,209 @@ fn oversized_evidence_preserves_the_prefix_and_splits_sequence_gaps() {
     assert_eq!(actual, 4 + rmp_serde::to_vec(&large).unwrap().len());
     assert!(scratch.len() <= 1);
 }
+
+#[test]
+fn verified_evidence_delivery_restarts_from_sink_acceptance_after_read_ahead() {
+    use crate::trace::{TraceReadLimits, VerifiedEvidenceDelivery, VerifiedTraceReader};
+    use std::num::NonZeroUsize;
+
+    let temp = NamedTempFile::new().unwrap();
+    let events = sample_events(9);
+    write_trace(temp.path(), &TraceMetadata::new(15), &events).unwrap();
+    let limits = TraceReadLimits::new(9, 4096);
+    let reader = VerifiedTraceReader::open(temp.path(), limits).unwrap();
+    let frame = 4 + rmp_serde::to_vec(&events[0]).unwrap().len();
+    let capacity = NonZeroUsize::new(frame * 2 + 1).unwrap();
+    let mut delivery = VerifiedEvidenceDelivery::new(reader, capacity).unwrap();
+    let mut sink = CapturingEvidenceSink::with_backpressure_after_chunks(1);
+    assert_eq!(
+        delivery.send_next(&mut sink).unwrap(),
+        Some(EvidenceSinkDecision::Accepted)
+    );
+    let saved = delivery.checkpoint();
+    assert_eq!(saved.position(), 2);
+    assert_eq!(
+        delivery.send_next(&mut sink).unwrap(),
+        Some(EvidenceSinkDecision::Backpressured)
+    );
+    assert_eq!(delivery.checkpoint(), saved);
+    assert_eq!(
+        delivery.send_next(&mut ClosingEvidenceSink::default()).unwrap(),
+        Some(EvidenceSinkDecision::Closed)
+    );
+    assert_eq!(delivery.checkpoint(), saved);
+    drop(delivery);
+
+    // The same accepted prefix cannot authorize a different unread suffix.
+    let other = NamedTempFile::new().unwrap();
+    let mut changed = events.clone();
+    *changed.last_mut().unwrap() = ReplayEvent::RngValue { value: 17 };
+    write_trace(other.path(), &TraceMetadata::new(15), &changed).unwrap();
+    let saved =
+        crate::trace::VerifiedReplayPrefixCheckpoint::from_bytes(&saved.to_bytes()).unwrap();
+    assert!(matches!(
+        VerifiedTraceReader::resume_with_prefix(other.path(), saved, limits),
+        Err(crate::trace::VerifiedTraceError::CheckpointMismatch)
+    ));
+
+    let reader = VerifiedTraceReader::resume_with_prefix(temp.path(), saved, limits).unwrap();
+    let mut delivery = VerifiedEvidenceDelivery::new(reader, capacity).unwrap();
+    sink.backpressure_after_chunks = None;
+    while let Some(decision) = delivery.send_next(&mut sink).unwrap() {
+        assert_eq!(decision, EvidenceSinkDecision::Accepted);
+    }
+    assert_eq!(sink.decoded_ticks(), (0..9).collect::<Vec<_>>());
+    let ranges: Vec<_> = sink
+        .chunks
+        .iter()
+        .map(|(start, count, _)| (*start, *count))
+        .collect();
+    assert_eq!(ranges, [(0, 2), (2, 2), (4, 2), (6, 2), (8, 1)]);
+    assert_eq!(delivery.checkpoint().position(), 9);
+    assert!(delivery.send_next(&mut sink).unwrap().is_none());
+}
+
+#[test]
+fn verified_evidence_sink_errors_retry_identical_bytes_and_oversize_preserves_checkpoint() {
+    use crate::trace::{
+        EvidenceDeliveryError, TraceReadLimits, VerifiedEvidenceDelivery, VerifiedTraceReader,
+    };
+    use std::num::NonZeroUsize;
+
+    struct FailingSink(Vec<u8>);
+    impl TraceEvidenceSink for FailingSink {
+        fn push_trace_evidence(
+            &mut self,
+            chunk: TraceEvidenceChunk<'_>,
+        ) -> StreamingReplayResult<EvidenceSinkDecision> {
+            self.0 = chunk.payload.to_vec();
+            Err(io::Error::other("sink offline").into())
+        }
+    }
+    let temp = NamedTempFile::new().unwrap();
+    let mut events = sample_events(1);
+    events.push(ReplayEvent::TaskScheduled {
+        task: CompactTaskId(u64::MAX),
+        at_tick: u64::MAX,
+    });
+    write_trace(temp.path(), &TraceMetadata::new(15), &events).unwrap();
+    let limits = TraceReadLimits::new(2, 4096);
+    let reader = VerifiedTraceReader::open(temp.path(), limits).unwrap();
+    let max = 5 + rmp_serde::to_vec(&events[0]).unwrap().len();
+    let mut delivery =
+        VerifiedEvidenceDelivery::new(reader, NonZeroUsize::new(max).unwrap()).unwrap();
+    let mut failing = FailingSink(Vec::new());
+    assert!(matches!(
+        delivery.send_next(&mut failing),
+        Err(EvidenceDeliveryError::Stream(StreamingReplayError::Io(_)))
+    ));
+    assert_eq!(delivery.checkpoint().position(), 0);
+    let mut sink = CapturingEvidenceSink::default();
+    assert_eq!(
+        delivery.send_next(&mut sink).unwrap(),
+        Some(EvidenceSinkDecision::Accepted)
+    );
+    assert_eq!(sink.chunks[0].2, failing.0);
+    assert_eq!(delivery.checkpoint().position(), 1);
+    assert!(matches!(
+        delivery.send_next(&mut sink),
+        Err(EvidenceDeliveryError::Stream(
+            StreamingReplayError::EvidenceRecordTooLarge { .. }
+        ))
+    ));
+    assert!(matches!(
+        delivery.send_next(&mut sink),
+        Err(EvidenceDeliveryError::PreparationFailed)
+    ));
+    assert_eq!(sink.chunks.len(), 1);
+    let reader =
+        VerifiedTraceReader::resume_with_prefix(temp.path(), delivery.checkpoint(), limits).unwrap();
+    let mut delivery =
+        VerifiedEvidenceDelivery::new(reader, NonZeroUsize::new(4096).unwrap()).unwrap();
+    assert_eq!(
+        delivery.send_next(&mut sink).unwrap(),
+        Some(EvidenceSinkDecision::Accepted)
+    );
+    assert_eq!(sink.decoded_ticks(), [0, u64::MAX]);
+}
+
+// A sink can persist a whole chunk and lose its reply. Restoring the old
+// checkpoint with a different chunk limit must still identify every redelivery.
+#[test]
+fn verified_evidence_restart_deduplicates_overlapping_chunks_by_record() {
+    use crate::trace::{TraceReadLimits, VerifiedEvidenceDelivery, VerifiedTraceReader};
+    use std::collections::BTreeMap;
+    use std::num::NonZeroUsize;
+
+    struct DurableSink {
+        trace: [u8; 32],
+        records: BTreeMap<([u8; 32], u64), Vec<u8>>,
+        duplicates: usize,
+        lose_reply: bool,
+    }
+
+    impl TraceEvidenceSink for DurableSink {
+        fn push_trace_evidence(
+            &mut self,
+            chunk: TraceEvidenceChunk<'_>,
+        ) -> StreamingReplayResult<EvidenceSinkDecision> {
+            let mut bytes = chunk.payload;
+            for offset in 0..chunk.records {
+                let (len, rest) = bytes.split_at(4);
+                let len = u32::from_le_bytes(len.try_into().unwrap()) as usize;
+                let (record, rest) = rest.split_at(len);
+                let key = (self.trace, chunk.first_sequence + offset);
+                if let Some(existing) = self.records.get(&key) {
+                    assert_eq!(existing.as_slice(), record);
+                    self.duplicates += 1;
+                } else {
+                    self.records.insert(key, record.to_vec());
+                }
+                bytes = rest;
+            }
+            assert!(bytes.is_empty());
+            if std::mem::take(&mut self.lose_reply) {
+                return Err(io::Error::other("lost acknowledgement").into());
+            }
+            Ok(EvidenceSinkDecision::Accepted)
+        }
+    }
+
+    let temp = NamedTempFile::new().unwrap();
+    let events = sample_events(7);
+    write_trace(temp.path(), &TraceMetadata::new(15), &events).unwrap();
+    let limits = TraceReadLimits::new(7, 4096);
+    let reader = VerifiedTraceReader::open(temp.path(), limits).unwrap();
+    let trace = reader.checkpoint().unwrap().content_digest();
+    let frame = 4 + rmp_serde::to_vec(&events[0]).unwrap().len();
+    let mut delivery =
+        VerifiedEvidenceDelivery::new(reader, NonZeroUsize::new(frame * 2).unwrap()).unwrap();
+    let saved = delivery.checkpoint();
+    assert_eq!(trace, saved.content_digest());
+    let mut sink = DurableSink {
+        trace,
+        records: BTreeMap::new(),
+        duplicates: 0,
+        lose_reply: true,
+    };
+    assert!(delivery.send_next(&mut sink).is_err());
+    assert_eq!(saved, delivery.checkpoint());
+    assert_eq!(sink.records.len(), 2);
+    drop(delivery);
+
+    let reader = VerifiedTraceReader::resume_with_prefix(temp.path(), saved, limits).unwrap();
+    let mut delivery =
+        VerifiedEvidenceDelivery::new(reader, NonZeroUsize::new(frame * 3).unwrap()).unwrap();
+    while let Some(decision) = delivery.send_next(&mut sink).unwrap() {
+        assert_eq!(decision, EvidenceSinkDecision::Accepted);
+    }
+    assert_eq!(sink.duplicates, 2);
+    assert_eq!(sink.records.len(), events.len());
+    for (index, event) in events.iter().enumerate() {
+        assert_eq!(
+            rmp_serde::from_slice::<ReplayEvent>(&sink.records[&(trace, index as u64)]).unwrap(),
+            *event
+        );
+    }
+    assert_eq!(delivery.checkpoint().content_digest(), trace);
+}
