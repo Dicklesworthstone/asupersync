@@ -560,3 +560,144 @@ fn resolved_cli_enforces_byte_limits_without_changing_legacy_input_policy() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("max_file_bytes"));
 }
+
+#[test]
+fn minimized_schedule_round_trips_real_failure_across_fresh_cli_processes() {
+    let dir = directory("schedule_shrinking");
+    let path = write(
+        &dir,
+        "failure.yaml",
+        "id: shrink-cli\nlab: {worker_count: 1}\nchaos: {preset: off}\noracles: [quiescence]\nparticipants:\n  - name: sender\n    role: sender\n    properties: {messages: 1}\n  - name: receiver\n    role: receiver\n    properties: {capacity: 1}\n  - name: owner\n    role: supervisor\n    properties: {max_restarts: 0}\n  - name: child\n    role: worker\n    properties: {fail_times: 1}\n",
+    );
+    let mut found = None;
+    // Find a source with a redundant pending receiver poll without fixing the
+    // test to one RNG mapping. Every command runs in a separate process.
+    for seed in 1..=64 {
+        let seed_text = seed.to_string();
+        let schedule = dir.join(format!("source-{seed}.schedule"));
+        let reproducer = dir.join(format!("reduced-{seed}.reproducer"));
+        let explored = run("explore", &path, false, &[
+            "--exact", "--seed", &seed_text, "--max-runs", "1",
+            "--schedule-out", schedule.to_str().unwrap(),
+        ]);
+        assert!(!explored.status.success(), "the real restart budget must fail");
+        let source: Value = serde_json::from_slice(&explored.stdout).unwrap();
+        assert_eq!(source["runs"][0]["complete_receipt"], true);
+        let minimized = successful_json(&run("minimize", &path, false, &[
+            "--schedule", schedule.to_str().unwrap(),
+            "--reproducer-out", reproducer.to_str().unwrap(),
+            "--max-replays", "256", "--timeout", "1024",
+        ]));
+        assert_eq!(minimized["verified_still_failing"], true);
+        assert_eq!(minimized["confirmations"], 2);
+        if minimized["removed_dispatches"].as_u64().unwrap() > 0 {
+            found = Some((schedule, reproducer, source, minimized));
+            break;
+        }
+    }
+    let (schedule, reproducer, source, minimized) =
+        found.expect("bounded seed sweep must find a removable real channel poll");
+    let source_bytes = fs::read(&schedule).unwrap();
+    let recipe_bytes = fs::read(&reproducer).unwrap();
+    assert_eq!(minimized["schema"], "scenario-schedule-minimization-v1");
+    assert!(minimized["attempts"].as_u64().unwrap() <= 256);
+    assert!(minimized["charged_work"].as_u64().unwrap() <= 256 * 1024);
+
+    let replayed = run("replay", &path, false, &[
+        "--reproducer", reproducer.to_str().unwrap(),
+    ]);
+    assert!(!replayed.status.success(), "reproduction remains a failing test");
+    let replay: Value = serde_json::from_slice(&replayed.stdout).unwrap();
+    assert_eq!(replay["schema"], "scenario-schedule-reproducer-replay-v1");
+    assert_eq!(replay["verified_still_failing"], true);
+    assert_eq!(replay["passed"], false);
+    assert_eq!(replay["failure_key"], minimized["failure_key"]);
+    assert_eq!(replay["retained_source_indices"], minimized["retained_source_indices"]);
+    assert_eq!(replay["source"]["schedule_hash"], source["runs"][0]["schedule_hash"]);
+    assert_eq!(replay["lab"]["invariants"], replay["source"]["lab"]["invariants"]);
+    assert!(!replay["lab"]["invariants"].as_array().unwrap().is_empty());
+    assert_eq!(replay["lab"]["quiescent"], true);
+    assert!(String::from_utf8_lossy(&replayed.stderr).contains("reproduced a scenario failure"));
+
+    let again = dir.join("deterministic.reproducer");
+    let repeated = successful_json(&run("minimize", &path, false, &[
+        "--schedule", schedule.to_str().unwrap(),
+        "--reproducer-out", again.to_str().unwrap(),
+        "--max-replays", "256", "--timeout", "1024",
+    ]));
+    assert_eq!(fs::read(&again).unwrap(), recipe_bytes);
+    assert_eq!(repeated["attempts"], minimized["attempts"]);
+    assert_eq!(repeated["charged_work"], minimized["charged_work"]);
+    assert_eq!(fs::read(&schedule).unwrap(), source_bytes);
+
+    let unchanged = dir.join("bounded.reproducer");
+    let bounded = successful_json(&run("minimize", &path, false, &[
+        "--schedule", schedule.to_str().unwrap(),
+        "--reproducer-out", unchanged.to_str().unwrap(),
+        "--max-replays", "3", "--timeout", "1024",
+    ]));
+    assert_eq!(bounded["stop"], "attempt_limit");
+    assert_eq!(bounded["attempts"], 3);
+    assert_eq!(bounded["removed_dispatches"], 0);
+    assert_eq!(bounded["verified_still_failing"], true);
+
+    let overwrite = run("minimize", &path, false, &[
+        "--schedule", schedule.to_str().unwrap(),
+        "--reproducer-out", reproducer.to_str().unwrap(),
+    ]);
+    assert!(!overwrite.status.success());
+    assert!(String::from_utf8_lossy(&overwrite.stderr).contains("already exists"));
+    assert_eq!(fs::read(&reproducer).unwrap(), recipe_bytes);
+
+    let changed = write(&dir, "changed.yaml", &fs::read_to_string(&path).unwrap().replace("messages: 1", "messages: 2"));
+    let mismatch = run("replay", &changed, false, &["--reproducer", reproducer.to_str().unwrap()]);
+    assert!(!mismatch.status.success());
+    assert!(mismatch.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&mismatch.stderr).contains("workload identity mismatch"));
+
+    for args in [
+        vec!["--reproducer", reproducer.to_str().unwrap(), "--max-steps", "0"],
+        vec!["--reproducer", reproducer.to_str().unwrap(), "--schedule-max-bytes", "1"],
+        vec!["--reproducer", reproducer.to_str().unwrap(), "--schedule", schedule.to_str().unwrap()],
+    ] {
+        let refused = run("replay", &path, false, &args);
+        assert!(!refused.status.success());
+        assert!(refused.stdout.is_empty(), "rejected input must not print a verified result");
+    }
+    let corrupt_path = dir.join("corrupt.reproducer");
+    let mut corrupt = recipe_bytes;
+    corrupt[60] ^= 1;
+    fs::write(&corrupt_path, corrupt).unwrap();
+    let refused = run("replay", &path, false, &["--reproducer", corrupt_path.to_str().unwrap()]);
+    assert!(!refused.status.success());
+    assert!(refused.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("checksum"));
+}
+
+#[test]
+fn schedule_minimization_refuses_passing_sources_and_unbounded_mode() {
+    let dir = directory("shrink_admission");
+    let path = write(
+        &dir,
+        "passing.yaml",
+        "id: passing-receiver\nlab: {worker_count: 1}\nchaos: {preset: off}\nparticipants:\n  - name: receiver\n    role: receiver\n",
+    );
+    let schedule = dir.join("passing.schedule");
+    successful_json(&run("explore", &path, false, &[
+        "--exact", "--schedule-out", schedule.to_str().unwrap(),
+    ]));
+    for extra in [vec![], vec!["--max-replays", "0"], vec!["--max-total-work", "1"]] {
+        let output = dir.join(format!("refused-{}.reproducer", extra.join("-")));
+        let mut arguments = vec![
+            "--schedule", schedule.to_str().unwrap(),
+            "--reproducer-out", output.to_str().unwrap(),
+        ];
+        arguments.extend(extra);
+        let refused = run("minimize", &path, false, &arguments);
+        assert!(!refused.status.success());
+        assert!(refused.stdout.is_empty());
+        assert!(!output.exists(), "an unverified result must not create an artifact");
+    }
+    assert!(!run("minimize", &path, false, &["--schedule", schedule.to_str().unwrap()]).status.success());
+    assert!(!run("minimize", &path, false, &["--reproducer-out", "unused"]).status.success());
+}
