@@ -13,6 +13,9 @@
 //! - **Readiness**: `wait_ready` on a handle or reference observes completed
 //!   initialization without consuming the actor's join. Supervised instances
 //!   have distinct generations; `wait_ready_after` observes a later instance.
+//! - **Managed generation ownership**: `Cx::spawn_managed_actor` gives each
+//!   replacement its own region and drains old descendants and finalizers
+//!   before invoking the next factory, while retaining a stable mailbox.
 //!
 //! # Example
 //!
@@ -2357,6 +2360,567 @@ where
                 }
             }
         }
+    }
+}
+
+
+// ============================================================================
+// Managed actors: one owned region per restart generation
+// ============================================================================
+
+/// Explicit mailbox and lifecycle limits for [`Cx::spawn_managed_actor`].
+#[derive(Debug, Clone)]
+pub struct ManagedActorConfig {
+    /// The stable bounded mailbox shared by successive actor instances.
+    pub mailbox_capacity: usize,
+    /// Existing restart intensity, backoff, escalation and storm policy.
+    /// There is one child, so sibling restart strategies select only that actor.
+    pub supervision: crate::supervision::SupervisionConfig,
+    /// Generation drain budget; this does not force-drop arbitrary futures.
+    pub shutdown_budget: crate::types::Budget,
+    /// Optional controller-region budget, met with the parent's envelope.
+    pub budget: Option<crate::types::Budget>,
+}
+
+impl ManagedActorConfig {
+    /// Select a mailbox, restart policy and explicit generation cleanup budget.
+    #[must_use]
+    pub fn new(
+        mailbox_capacity: usize,
+        supervision: crate::supervision::SupervisionConfig,
+        shutdown_budget: crate::types::Budget,
+    ) -> Self {
+        Self {
+            mailbox_capacity,
+            supervision,
+            shutdown_budget,
+            budget: None,
+        }
+    }
+
+    /// Tighten the managed supervisor's region budget.
+    #[must_use]
+    pub const fn with_budget(mut self, budget: crate::types::Budget) -> Self {
+        self.budget = Some(budget);
+        self
+    }
+}
+
+/// Immediate refusal before a managed actor controller is submitted.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum ManagedActorSpawnError {
+    /// A stable mailbox must contain at least one slot.
+    InvalidMailboxCapacity,
+    /// The existing managed supervisor rejected its configuration.
+    Configuration(crate::supervision::ManagedSupervisorBindError),
+    /// The caller could not submit the actual controller task.
+    Spawn(SpawnError),
+}
+
+impl std::fmt::Display for ManagedActorSpawnError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidMailboxCapacity => f.write_str("managed actor mailbox capacity is zero"),
+            Self::Configuration(error) => write!(f, "managed actor configuration: {error:?}"),
+            Self::Spawn(error) => write!(f, "managed actor controller submission: {error:?}"),
+        }
+    }
+}
+
+impl std::error::Error for ManagedActorSpawnError {}
+
+/// Actor state and independent controller/region outcomes after terminal join.
+///
+/// A returned actor is not evidence of successful cleanup. Inspect the managed
+/// report's child task, generation-region and cleanup outcomes, as well as
+/// `task_outcome`. A failed close never establishes quiescence.
+#[derive(Debug)]
+#[must_use = "inspect actor, supervisor and controller outcomes separately"]
+pub struct ManagedActorReport<A: Actor> {
+    /// Latest actor-loop result. None means no actor instance completed a run.
+    /// A factory panic is retained as Panicked, even if stop suppresses a later
+    /// generation before its factory is invoked.
+    pub actor: Option<Result<A, JoinError>>,
+    /// Full bounded managed report, including actual generation identities.
+    pub supervision: crate::supervision::ManagedSupervisorReport<()>,
+    /// The controller task's own terminal classification and retirement.
+    pub task_outcome: Result<(), JoinError>,
+}
+
+struct ManagedActorShared<A: Actor> {
+    sender: mpsc::Sender<A::Message>,
+    state: Arc<ActorStateCell>,
+    latest: parking_lot::Mutex<Option<Result<A, JoinError>>>,
+    active: crate::sync::atomic::AtomicBool,
+    stop_requested: crate::sync::atomic::AtomicBool,
+}
+
+impl<A: Actor> ManagedActorShared<A> {
+    fn wake_controller(&self) {
+        let waiter = self.state.stop_waker.lock().take();
+        CancelWakeEffects::new(waiter.into_iter().collect()).dispatch();
+    }
+
+    fn stop_needs_controller_cancel(&self) -> bool {
+        self.stop_requested.load(Ordering::Acquire)
+            && !self.active.load(Ordering::Acquire)
+            && !self.latest.lock().as_ref().is_some_and(Result::is_ok)
+    }
+
+    fn publish(&self, result: Result<A, JoinError>) {
+        let previous = self.latest.lock().replace(result);
+        // An actor or user capture must never be destroyed under the slot lock.
+        drop(previous);
+    }
+}
+
+struct ManagedActorSlot<A: Actor, F> {
+    factory: Option<F>,
+    cell: Option<ActorCell<A::Message>>,
+    generation: Option<crate::supervision::ManagedGeneration>,
+    retired: bool,
+}
+
+struct ManagedActorOwner<A: Actor, F> {
+    shared: Arc<ManagedActorShared<A>>,
+    slot: parking_lot::Mutex<ManagedActorSlot<A, F>>,
+}
+
+impl<A: Actor, F> ManagedActorOwner<A, F> {
+    fn retire(&self) {
+        let (cell, factory) = {
+            let mut slot = self.slot.lock();
+            slot.retired = true;
+            (slot.cell.take(), slot.factory.take())
+        };
+        let effects = self.shared.state.request_stop();
+        contain_disposal(|| {
+            dispatch_actor_shutdown_wakes(effects, || {
+                self.shared.state.close_sender(&self.shared.sender);
+            });
+        });
+        self.shared.state.store(ActorState::Stopped);
+        self.shared.state.notify_readiness();
+        contain_disposal(|| drop(cell));
+        // The managed retired-hook boundary classifies a factory-drop panic.
+        // Drop's fallback below contains it when no controller can report it.
+        drop(factory);
+    }
+
+    fn begin(
+        self: &Arc<Self>,
+        cx: &Cx,
+        generation: crate::supervision::ManagedGeneration,
+    ) -> Result<ManagedActorGeneration<A, F>, crate::types::PanicPayload> {
+        let (factory, cell) = {
+            let mut slot = self.slot.lock();
+            if slot.retired
+                || slot.factory.is_none()
+                || slot.cell.is_none()
+                || generation.task != cx.task_id()
+                || generation.region != cx.region_id()
+                || slot
+                    .generation
+                    .is_some_and(|previous| generation.number <= previous.number)
+            {
+                return Err(crate::types::PanicPayload::new(
+                    "invalid or overlapping managed actor generation",
+                ));
+            }
+            slot.generation = Some(generation);
+            self.shared.active.store(true, Ordering::Release);
+            (slot.factory.take(), slot.cell.take())
+        };
+        Ok(ManagedActorGeneration {
+            owner: Arc::clone(self),
+            factory,
+            cell,
+        })
+    }
+}
+
+// Returning the receiver is synchronous ownership bookkeeping. The existing
+// managed controller still joins the actual task and closes its whole region
+// before it may invoke the next factory.
+struct ManagedActorGeneration<A: Actor, F> {
+    owner: Arc<ManagedActorOwner<A, F>>,
+    factory: Option<F>,
+    cell: Option<ActorCell<A::Message>>,
+}
+
+impl<A: Actor, F> Drop for ManagedActorGeneration<A, F> {
+    fn drop(&mut self) {
+        let retired = {
+            let mut slot = self.owner.slot.lock();
+            if slot.retired {
+                true
+            } else {
+                slot.factory = self.factory.take();
+                slot.cell = self.cell.take();
+                false
+            }
+        };
+        self.owner.shared.active.store(false, Ordering::Release);
+        self.owner.shared.wake_controller();
+        if retired {
+            contain_disposal(|| drop(self.cell.take()));
+            contain_disposal(|| drop(self.factory.take()));
+        }
+    }
+}
+
+struct ManagedActorFactory<A: Actor, F>(Arc<ManagedActorOwner<A, F>>);
+
+impl<A: Actor, F> Drop for ManagedActorFactory<A, F> {
+    fn drop(&mut self) {
+        // Also closes admission if controller submission is denied or its
+        // future is abandoned before the managed retirement hook can run.
+        contain_disposal(|| self.0.retire());
+    }
+}
+
+impl<A, F> crate::supervision::ManagedChildFactory<()> for ManagedActorFactory<A, F>
+where
+    A: Actor,
+    F: FnMut() -> A + Send + 'static,
+{
+    fn start(
+        &self,
+        cx: Cx,
+        generation: crate::supervision::ManagedGeneration,
+    ) -> crate::supervision::ManagedChildFuture<()> {
+        let owner = Arc::clone(&self.0);
+        Box::pin(async move {
+            if cx.checkpoint().is_err() {
+                return Outcome::Cancelled(
+                    cx.cancel_reason()
+                        .unwrap_or_else(crate::types::CancelReason::shutdown),
+                );
+            }
+            if matches!(owner.shared.state.load(), ActorState::Stopping | ActorState::Stopped) {
+                return Outcome::Cancelled(crate::types::CancelReason::user(
+                    "managed actor stopped before generation",
+                ));
+            }
+            let mut generation = match owner.begin(&cx, generation) {
+                Ok(generation) => generation,
+                Err(panic) => return Outcome::Panicked(panic),
+            };
+            owner
+                .shared
+                .state
+                .compare_and_swap(ActorState::Running, ActorState::Created);
+            // A stop racing admission must not revive the mailbox or invoke
+            // another factory after the stop was observed.
+            if matches!(owner.shared.state.load(), ActorState::Stopping | ActorState::Stopped) {
+                return Outcome::Cancelled(crate::types::CancelReason::user(
+                    "managed actor stopped before generation",
+                ));
+            }
+            let result = crate::cx::scope::CatchUnwind {
+                inner: async {
+                    let actor = generation.factory.as_mut().expect("generation owns factory")();
+                    run_actor_loop(
+                        actor,
+                        cx,
+                        generation.cell.as_mut().expect("generation owns mailbox"),
+                    )
+                    .await
+                },
+            }
+            .await;
+            match result {
+                Ok(actor) => {
+                    owner.shared.publish(Ok(actor));
+                    Outcome::Ok(())
+                }
+                Err(payload) => {
+                    let panic = actor_panic_payload(payload);
+                    owner
+                        .shared
+                        .publish(Err(JoinError::Panicked(panic.clone())));
+                    Outcome::Panicked(panic)
+                }
+            }
+        })
+    }
+
+    fn retired(&self) {
+        self.0.retire();
+    }
+}
+
+struct ManagedActorStopRegistration(Arc<ActorStateCell>);
+
+impl Drop for ManagedActorStopRegistration {
+    fn drop(&mut self) {
+        let waiter = self.0.stop_waker.lock().take();
+        CancelWakeEffects::new(waiter.into_iter().collect()).retire_without_dispatch();
+    }
+}
+
+/// Owns a stable actor mailbox and an executing managed supervisor.
+///
+/// Each actor instance has its own task and descendant region. A replacement
+/// starts only after the previous task, descendants and finalizers retire.
+/// The mailbox survives a restart, but the message whose handler panicked has
+/// been consumed and is never replayed.
+///
+/// Dropping this owner requests controller cancellation; it cannot synchronously
+/// prove subtree quiescence. Retain it and join for the full cleanup report.
+/// Dropping a borrowing join leaves the owner and its report resumable.
+#[must_use = "stop or abort the actor, then join its managed lifecycle"]
+pub struct ManagedActorHandle<A: Actor> {
+    actor_id: ActorId,
+    task: crate::runtime::TaskHandle<()>,
+    shared: Arc<ManagedActorShared<A>>,
+    report: Arc<parking_lot::Mutex<Option<crate::supervision::ManagedSupervisorReport<()>>>>,
+    completed: bool,
+}
+
+impl<A: Actor> std::fmt::Debug for ManagedActorHandle<A> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ManagedActorHandle")
+            .field("actor_id", &self.actor_id)
+            .field("controller", &self.task.task_id())
+            .field("readiness", &self.shared.state.readiness())
+            .field("completed", &self.completed)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<A: Actor> ManagedActorHandle<A> {
+    /// Stable mailbox reference. Its actor identity names this service's
+    /// controller; the report records the real task ID of each actor generation.
+    #[must_use]
+    pub fn sender(&self) -> ActorRef<A::Message> {
+        ActorRef {
+            actor_id: self.actor_id,
+            sender: self.shared.sender.clone(),
+            state: Arc::clone(&self.shared.state),
+        }
+    }
+
+    /// The controller's canonical task ID after admission.
+    #[must_use]
+    pub fn task_id(&self) -> TaskId {
+        self.task.task_id()
+    }
+
+    /// Latest initialization snapshot; readiness is not a quiescence receipt.
+    #[must_use]
+    pub fn readiness(&self) -> ActorReadiness {
+        self.shared.state.readiness()
+    }
+
+    /// Gracefully finish the active instance and its accepted mailbox tail.
+    ///
+    /// During a gap or restart backoff, wake the controller and suppress another
+    /// factory. Once the actor returns, the managed owner cancels/drains its
+    /// descendants and runs finalizers before reporting or replacing it.
+    pub fn stop(&self) {
+        self.shared.stop_requested.store(true, Ordering::Release);
+        let effects = self.shared.state.request_stop();
+        dispatch_actor_shutdown_wakes(effects, || {
+            self.shared.state.close_sender(&self.shared.sender);
+        });
+    }
+
+    /// Cancel the controller and its complete actor subtree, sealing admission.
+    /// Pending protocol cleanup remains owned until the actual managed drain.
+    pub fn abort(&self) {
+        self.shared.stop_requested.store(true, Ordering::Release);
+        let mut effects = self.shared.state.request_stop();
+        effects.merge(prepare_actor_abort(
+            &std::sync::Weak::new(),
+            Some(&self.task),
+            "managed actor aborted",
+        ));
+        dispatch_actor_shutdown_wakes(effects, || {
+            self.shared.state.close_sender(&self.shared.sender);
+        });
+    }
+
+    /// Whether the controller has retired; inspect join for cleanup success.
+    #[must_use]
+    pub fn is_finished(&self) -> bool {
+        self.completed || self.task.is_finished()
+    }
+
+    /// Await controller retirement and return all independent lifecycle outcomes.
+    ///
+    /// The supplied context does not cancel this wait. Dropping the borrowing
+    /// future removes its task waiter without aborting the controller; a later
+    /// join returns the same owned report. Use `abort` for explicit shutdown.
+    pub async fn join(&mut self, cx: &Cx) -> Result<ManagedActorReport<A>, JoinError> {
+        if self.completed {
+            return Err(JoinError::PolledAfterCompletion);
+        }
+        let task_outcome = {
+            let mut join = self.task.join(cx);
+            join.defuse_drop_abort();
+            join.await
+        };
+        self.completed = true;
+        let report = self.report.lock().take();
+        if let Some(supervision) = report {
+            let actor = self.shared.latest.lock().take();
+            return Ok(ManagedActorReport {
+                actor,
+                supervision,
+                task_outcome,
+            });
+        }
+        Err(task_outcome.err().unwrap_or_else(|| {
+            JoinError::Panicked(crate::types::PanicPayload::new(
+                "managed actor controller omitted its report",
+            ))
+        }))
+    }
+}
+
+impl<A: Actor> Drop for ManagedActorHandle<A> {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Cx {
+    /// Spawn an actor with a separate owned region for every restart generation.
+    ///
+    /// This is additive to `spawn_supervised_actor`, whose instances share one
+    /// task context. Here the existing managed supervisor exclusively owns
+    /// restart/backoff, generation cancellation, descendant drain, finalizers,
+    /// cleanup refusal and escalation. The factory and actor need Send, not Sync.
+    /// The stable bounded mailbox retains the unprocessed tail across a crash.
+    ///
+    /// A successful or cancelled actor instance stops; a panic is restartable
+    /// under `config.supervision`. Failed generation cleanup always forbids a
+    /// replacement, independently of restart-budget policy. Factories are never
+    /// called on the submitting task's stack. Admission is not readiness: use the
+    /// returned sender's `wait_ready` or `wait_ready_after`.
+    ///
+    /// ```ignore
+    /// let config = ManagedActorConfig::new(
+    ///     32, SupervisionConfig::default(), Budget::MINIMAL,
+    /// );
+    /// let mut actor = cx.spawn_managed_actor(Counter::new, config)?;
+    /// let sender = actor.sender();
+    /// sender.wait_ready(&cx).await?;
+    /// sender.send(&cx, 5).await?;
+    /// actor.stop();
+    /// let report = actor.join(&cx).await?;
+    /// // Inspect report.supervision and report.task_outcome before using actor state.
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Zero mailbox capacity, invalid managed configuration, or immediate task
+    /// submission refusal are returned before any actor factory is invoked.
+    /// Later admission and cleanup failures are retained in the join report.
+    pub fn spawn_managed_actor<A, F>(
+        &self,
+        factory: F,
+        config: ManagedActorConfig,
+    ) -> Result<ManagedActorHandle<A>, ManagedActorSpawnError>
+    where
+        A: Actor,
+        F: FnMut() -> A + Send + 'static,
+    {
+        use crate::supervision::{
+            ChildSpec, ManagedChildBinding, ManagedRestartMode, ManagedSupervisorBindError,
+            SupervisorBuilder,
+        };
+
+        // The private legacy topology slot must never invent a successful task.
+        fn managed_only(
+            _scope: &crate::cx::Scope<'static, crate::types::policy::FailFast>,
+            _state: &mut crate::runtime::state::RuntimeState,
+            _cx: &Cx,
+        ) -> Result<TaskId, SpawnError> {
+            Err(SpawnError::RuntimeUnavailable)
+        }
+
+        if config.mailbox_capacity == 0 {
+            return Err(ManagedActorSpawnError::InvalidMailboxCapacity);
+        }
+        let mut builder = SupervisorBuilder::new("managed_actor")
+            .with_restart_policy(config.supervision.restart_policy)
+            .child(
+                ChildSpec::new("actor", managed_only)
+                    .with_shutdown_budget(config.shutdown_budget),
+            );
+        if let Some(budget) = config.budget {
+            builder = builder.with_budget(budget);
+        }
+        let compiled = builder.compile().map_err(|error| {
+            ManagedActorSpawnError::Configuration(ManagedSupervisorBindError::Topology(error))
+        })?;
+        let (sender, mailbox) = mpsc::channel(config.mailbox_capacity);
+        let state = Arc::new(ActorStateCell::new(ActorState::Created));
+        let shared = Arc::new(ManagedActorShared {
+            sender,
+            state: Arc::clone(&state),
+            latest: parking_lot::Mutex::new(None),
+            active: crate::sync::atomic::AtomicBool::new(false),
+            stop_requested: crate::sync::atomic::AtomicBool::new(false),
+        });
+        let owner = Arc::new(ManagedActorOwner {
+            shared: Arc::clone(&shared),
+            slot: parking_lot::Mutex::new(ManagedActorSlot {
+                factory: Some(factory),
+                cell: Some(ActorCell { mailbox, state }),
+                generation: None,
+                retired: false,
+            }),
+        });
+        let managed = compiled
+            .bind_managed(
+                vec![ManagedChildBinding::new(
+                    "actor",
+                    ManagedRestartMode::Transient,
+                    ManagedActorFactory(owner),
+                )],
+                config.supervision,
+            )
+            .map_err(ManagedActorSpawnError::Configuration)?;
+        let report = Arc::new(parking_lot::Mutex::new(None));
+        let report_for_task = Arc::clone(&report);
+        let shared_for_task = Arc::clone(&shared);
+        let task = self
+            .spawn(move |cx| async move {
+                let _registration =
+                    ManagedActorStopRegistration(Arc::clone(&shared_for_task.state));
+                let mut run: Pin<
+                    Box<
+                        dyn Future<Output = crate::supervision::ManagedSupervisorReport<()>>
+                            + Send
+                            + '_,
+                    >,
+                > = Box::pin(managed.run(&cx));
+                let completed = std::future::poll_fn(|task| {
+                    shared_for_task.state.register_stop_waker(task.waker());
+                    if shared_for_task.stop_needs_controller_cancel()
+                        && !cx.is_cancel_requested()
+                    {
+                        cx.cancel_with_reason(crate::types::CancelReason::user(
+                            "managed actor stopped between generations",
+                        ));
+                    }
+                    run.as_mut().poll(task)
+                })
+                .await;
+                *report_for_task.lock() = Some(completed);
+            })
+            .map_err(ManagedActorSpawnError::Spawn)?;
+        Ok(ManagedActorHandle {
+            actor_id: ActorId::from_task(task.task_id()),
+            task,
+            shared,
+            report,
+            completed: false,
+        })
     }
 }
 

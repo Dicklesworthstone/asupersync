@@ -4008,3 +4008,582 @@ mod observed_join {
         }
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+mod managed_actor {
+    use super::*;
+    use crate::channel::oneshot;
+    use crate::cx::ChildRegionSpec;
+    use crate::runtime::TaskHandle;
+    use crate::supervision::{BackoffStrategy, SupervisionConfig};
+    use crate::sync::atomic::{AtomicBool, AtomicUsize};
+    use crate::types::{CancelKind, CancelReason};
+    use std::cell::Cell;
+    use std::future::poll_fn;
+
+    type Setup = Box<
+        dyn FnOnce(Cx) -> Pin<Box<dyn Future<Output = Vec<TaskHandle<()>>> + Send>> + Send,
+    >;
+    type Hook = Box<dyn FnOnce(Cx) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
+
+    #[derive(Debug)]
+    enum Message {
+        Add(u64),
+        Crash,
+    }
+
+    struct Probe {
+        generation: usize,
+        count: Cell<u64>,
+        handled: Arc<parking_lot::Mutex<Vec<(usize, u64)>>>,
+        setup: Option<Setup>,
+        stop: Option<Hook>,
+        children: Vec<TaskHandle<()>>,
+    }
+
+    impl std::fmt::Debug for Probe {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("Probe")
+                .field("generation", &self.generation)
+                .field("count", &self.count.get())
+                .finish_non_exhaustive()
+        }
+    }
+
+    impl Probe {
+        fn new(
+            generation: usize,
+            handled: Arc<parking_lot::Mutex<Vec<(usize, u64)>>>,
+        ) -> Self {
+            Self {
+                generation,
+                count: Cell::new(0),
+                handled,
+                setup: None,
+                stop: None,
+                children: Vec::new(),
+            }
+        }
+    }
+
+    impl Actor for Probe {
+        type Message = Message;
+
+        fn on_start(&mut self, cx: &Cx) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            let setup = self.setup.take();
+            let cx = cx.clone();
+            Box::pin(async move {
+                if let Some(setup) = setup {
+                    self.children = setup(cx).await;
+                }
+            })
+        }
+
+        fn handle(
+            &mut self,
+            _cx: &Cx,
+            message: Message,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            match message {
+                Message::Add(value) => {
+                    self.count.set(self.count.get() + value);
+                    self.handled.lock().push((self.generation, value));
+                }
+                Message::Crash => panic!("managed actor handler panic"),
+            }
+            Box::pin(async {})
+        }
+
+        fn on_stop(&mut self, cx: &Cx) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            let stop = self.stop.take();
+            let cx = cx.clone();
+            Box::pin(async move {
+                if let Some(stop) = stop {
+                    stop(cx).await;
+                }
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct Descendant {
+        parked: AtomicBool,
+        cancelled: AtomicBool,
+        retired: AtomicBool,
+        reason: parking_lot::Mutex<Option<CancelReason>>,
+    }
+
+    fn parked_descendant(
+        cx: &Cx,
+        mut release: oneshot::Receiver<()>,
+        state: Arc<Descendant>,
+    ) -> TaskHandle<()> {
+        let (keep_alive, mut receiver) = mpsc::channel::<()>(1);
+        cx.spawn(move |cx| async move {
+            let _keep_alive = keep_alive;
+            let mut receive = Box::pin(receiver.recv(&cx));
+            poll_fn(|task| {
+                assert!(receive.as_mut().poll(task).is_pending());
+                state.parked.store(true, Ordering::Release);
+                Poll::Ready(())
+            })
+            .await;
+            assert_eq!(receive.await, Err(mpsc::RecvError::Cancelled));
+            *state.reason.lock() = Some(cx.cancel_reason().expect("actual descendant cancellation"));
+            state.cancelled.store(true, Ordering::Release);
+            release.recv_uninterruptible().await.unwrap();
+            state.retired.store(true, Ordering::Release);
+        })
+        .unwrap()
+    }
+
+    fn config(restarts: u32) -> ManagedActorConfig {
+        ManagedActorConfig::new(
+            4,
+            SupervisionConfig::new(restarts, Duration::from_secs(60))
+                .with_backoff(BackoffStrategy::None),
+            Budget::INFINITE,
+        )
+    }
+
+    fn runtime(multi: bool) -> crate::runtime::Runtime {
+        if multi {
+            crate::runtime::RuntimeBuilder::new()
+                .worker_threads(2)
+                .build()
+                .unwrap()
+        } else {
+            crate::runtime::RuntimeBuilder::current_thread()
+                .build()
+                .unwrap()
+        }
+    }
+
+    async fn register_finalizer(cx: &Cx, finalizer: impl FnOnce() + Send + 'static) {
+        use crate::runtime::spawn_mailbox::{RegionCommand, RegisterRegionFinalizer};
+
+        let (send, mut receive) = oneshot::channel();
+        let request = RegisterRegionFinalizer::new(cx.region_id(), finalizer, send);
+        cx.spawn_gateway_handle()
+            .unwrap()
+            .enqueue_region_command(RegionCommand::RegisterFinalizer(request))
+            .unwrap();
+        receive.recv_uninterruptible().await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn replacement_waits_for_descendant_and_finalizer_retirement_and_keeps_mailbox() {
+        for multi in [false, true] {
+            std::thread::scope(|threads| {
+                let runtime = runtime(multi);
+                let starts = Arc::new(AtomicUsize::new(0));
+                let descendant = Arc::new(Descendant::default());
+                let finalizer_entered = Arc::new(AtomicBool::new(false));
+                let finalizer_retired = Arc::new(AtomicBool::new(false));
+                let (entered, entered_rx) = std::sync::mpsc::channel();
+                let (release_finalizer, finalizer_gate) = std::sync::mpsc::channel();
+
+                // A separate witness can release a synchronous finalizer even
+                // when it is running on the sole current-thread runtime worker.
+                // The handshake establishes the blocked state without a sleep.
+                let witness_starts = Arc::clone(&starts);
+                let witness_descendant = Arc::clone(&descendant);
+                let witness = threads.spawn(move || {
+                    let reached = entered_rx.recv_timeout(Duration::from_secs(30));
+                    let factories = witness_starts.load(Ordering::Acquire);
+                    let child_retired = witness_descendant.retired.load(Ordering::Acquire);
+                    let released = release_finalizer.send(());
+                    reached.expect("actual generation finalizer entered");
+                    released.expect("release the held finalizer");
+                    assert_eq!(factories, 1, "replacement cannot overlap an old finalizer");
+                    assert!(child_retired, "descendant retires before generation finalization");
+                });
+
+                runtime.block_on(async move {
+                    let root = Cx::current().unwrap();
+                    let parent = root.open_child_region(ChildRegionSpec::inherit()).await.unwrap();
+                    let handled = Arc::new(parking_lot::Mutex::new(Vec::new()));
+                    let (child_release, child_gate) = oneshot::channel();
+                    let (started, mut started_rx) = oneshot::channel();
+                    let setup_child = Arc::clone(&descendant);
+                    let setup_entered = Arc::clone(&finalizer_entered);
+                    let setup_retired = Arc::clone(&finalizer_retired);
+                    let mut setup: Option<Setup> = Some(Box::new(move |cx| {
+                        Box::pin(async move {
+                            register_finalizer(&cx, move || {
+                                setup_entered.store(true, Ordering::Release);
+                                entered.send(()).unwrap();
+                                finalizer_gate.recv_timeout(Duration::from_secs(30))
+                                    .expect("witness releases actual finalizer");
+                                setup_retired.store(true, Ordering::Release);
+                            }).await;
+                            let child = parked_descendant(&cx, child_gate, setup_child);
+                            started.send_blocking(cx).unwrap();
+                            vec![child]
+                        })
+                    }));
+                    let factories = Arc::clone(&starts);
+                    let old_child = Arc::clone(&descendant);
+                    let old_finalizer = Arc::clone(&finalizer_retired);
+                    let records = Arc::clone(&handled);
+                    // A non-Sync factory and non-Sync actor remain supported.
+                    let attempt = Cell::new(0usize);
+                    let mut handle = parent.cx().spawn_managed_actor(move || {
+                        attempt.set(attempt.get() + 1);
+                        let generation = attempt.get();
+                        if generation > 1 {
+                            assert!(old_child.retired.load(Ordering::Acquire));
+                            assert!(old_finalizer.load(Ordering::Acquire));
+                        }
+                        factories.fetch_add(1, Ordering::AcqRel);
+                        let mut actor = Probe::new(generation, Arc::clone(&records));
+                        actor.setup = setup.take();
+                        actor
+                    }, config(2)).unwrap();
+                    let sender = handle.sender();
+                    assert!(readiness_yield_until(|| started_rx.is_ready()).await);
+                    let first_cx = started_rx.recv(&root).await.unwrap();
+                    assert_ne!(first_cx.region_id(), parent.region_id());
+                    assert_ne!(first_cx.task_id(), handle.task_id());
+                    assert!(readiness_yield_until(|| descendant.parked.load(Ordering::Acquire)).await);
+                    assert!(readiness_yield_until(|| sender.readiness().phase == ActorReadinessPhase::Ready).await);
+                    let first = sender.readiness();
+                    sender.try_send(Message::Crash).unwrap();
+                    assert!(readiness_yield_until(|| descendant.cancelled.load(Ordering::Acquire)).await);
+                    assert_eq!(starts.load(Ordering::Acquire), 1);
+                    assert_eq!(sender.readiness().phase, ActorReadinessPhase::Starting);
+                    assert!(!sender.is_closed());
+                    assert!(!finalizer_entered.load(Ordering::Acquire));
+                    sender.try_send(Message::Add(7)).unwrap();
+
+                    let mut join = Box::pin(handle.join(&root));
+                    poll_fn(|task| {
+                        assert!(join.as_mut().poll(task).is_pending());
+                        Poll::Ready(())
+                    }).await;
+                    drop(join);
+                    child_release.send_blocking(()).unwrap();
+                    assert!(readiness_yield_until(|| finalizer_retired.load(Ordering::Acquire)).await);
+                    assert!(finalizer_entered.load(Ordering::Acquire));
+                    assert!(descendant.retired.load(Ordering::Acquire));
+                    assert!(readiness_yield_until(|| {
+                        let ready = sender.readiness();
+                        ready.phase == ActorReadinessPhase::Ready && ready.generation > first.generation
+                    }).await);
+                    let ready = sender.wait_ready_after(&root, first.generation).await.unwrap();
+                    assert_eq!(ready.generation, 2);
+                    assert!(readiness_yield_until(|| handled.lock().len() == 1).await);
+                    handle.stop();
+                    assert!(readiness_yield_until(|| handle.is_finished()).await);
+                    let report = handle.join(&root).await.unwrap();
+                    assert!(report.task_outcome.is_ok());
+                    assert!(matches!(report.supervision.outcome, Outcome::Ok(())));
+                    assert_eq!(report.supervision.started, 2);
+                    assert_eq!(report.supervision.joined, 2);
+                    assert_eq!(report.supervision.restart_batches, 1);
+                    assert_eq!(report.supervision.children.len(), 1);
+                    let final_generation = report.supervision.children[0].generation;
+                    assert_eq!(final_generation.number, 2);
+                    assert_ne!(final_generation.region, first_cx.region_id());
+                    assert_ne!(final_generation.task, first_cx.task_id());
+                    assert!(report.supervision.children[0].region_outcome.is_some());
+                    assert!(report.supervision.region_outcome.is_some());
+                    assert_eq!(&*handled.lock(), &[(2, 7)]);
+                    let actor = report.actor.unwrap().unwrap();
+                    assert_eq!(actor.count.get(), 7);
+                    assert_eq!(actor.generation, 2);
+                    assert!(sender.is_closed());
+                    assert_eq!(sender.readiness().phase, ActorReadinessPhase::Stopped);
+                    assert!(matches!(handle.join(&root).await, Err(JoinError::PolledAfterCompletion)));
+                    parent.close().await.unwrap();
+                });
+                witness.join().unwrap();
+            });
+        }
+    }
+
+    #[test]
+    fn factory_panic_exhaustion_preserves_the_actor_error_and_managed_report() {
+        for multi in [false, true] {
+            let runtime = runtime(multi);
+            runtime.block_on(async {
+                let root = Cx::current().unwrap();
+                let parent = root.open_child_region(ChildRegionSpec::inherit()).await.unwrap();
+                let starts = Arc::new(AtomicUsize::new(0));
+                let observed = Arc::clone(&starts);
+                let mut handle = parent.cx().spawn_managed_actor(move || -> Probe {
+                    observed.fetch_add(1, Ordering::AcqRel);
+                    panic!("managed actor factory panic");
+                }, config(1)).unwrap();
+                let sender = handle.sender();
+                assert!(readiness_yield_until(|| handle.is_finished()).await);
+                let report = handle.join(&root).await.unwrap();
+                assert_eq!(starts.load(Ordering::Acquire), 2);
+                assert_eq!(report.supervision.started, 2);
+                assert_eq!(report.supervision.joined, 2);
+                assert_eq!(report.supervision.restart_batches, 1);
+                assert!(matches!(report.supervision.outcome, Outcome::Ok(())),
+                    "Stop policy exhausts this child without inventing a supervisor error");
+                assert!(matches!(
+                    report.supervision.children[0].outcome,
+                    Outcome::Panicked(ref panic) if panic.message() == "managed actor factory panic"
+                ));
+                assert!(matches!(
+                    report.actor,
+                    Some(Err(JoinError::Panicked(ref panic))) if panic.message() == "managed actor factory panic"
+                ));
+                assert!(report.task_outcome.is_ok());
+                assert!(sender.is_closed());
+                assert_eq!(sender.readiness().phase, ActorReadinessPhase::Stopped);
+                parent.close().await.unwrap();
+            });
+        }
+    }
+
+    #[test]
+    fn stop_before_start_and_during_backoff_never_invokes_another_factory() {
+        let runtime = runtime(false);
+        runtime.block_on(async {
+            let root = Cx::current().unwrap();
+            let parent = root.open_child_region(ChildRegionSpec::inherit()).await.unwrap();
+            let aborted_starts = Arc::new(AtomicUsize::new(0));
+            let aborted_factory = Arc::clone(&aborted_starts);
+            let mut aborted = parent.cx().spawn_managed_actor(move || {
+                aborted_factory.fetch_add(1, Ordering::AcqRel);
+                Probe::new(1, Arc::new(parking_lot::Mutex::new(Vec::new())))
+            }, config(1)).unwrap();
+            let aborted_sender = aborted.sender();
+            aborted.abort();
+            assert!(readiness_yield_until(|| aborted.is_finished()).await);
+            let aborted_report = aborted.join(&root).await.unwrap();
+            assert!(matches!(
+                aborted_report.task_outcome,
+                Err(JoinError::Cancelled(ref reason))
+                    if reason.message.as_deref() == Some("managed actor aborted")
+            ));
+            assert!(matches!(
+                aborted_report.supervision.outcome,
+                Outcome::Cancelled(ref reason)
+                    if reason.message.as_deref() == Some("managed actor aborted")
+            ));
+            assert_eq!(aborted_report.supervision.started, 0);
+            assert!(aborted_report.actor.is_none());
+            assert_eq!(aborted_starts.load(Ordering::Acquire), 0);
+            assert!(aborted_sender.is_closed());
+            assert_eq!(aborted_sender.readiness().phase, ActorReadinessPhase::Stopped);
+
+            let starts = Arc::new(AtomicUsize::new(0));
+            let factory_count = Arc::clone(&starts);
+            let mut before = parent.cx().spawn_managed_actor(move || {
+                factory_count.fetch_add(1, Ordering::AcqRel);
+                Probe::new(1, Arc::new(parking_lot::Mutex::new(Vec::new())))
+            }, config(1)).unwrap();
+            let sender = before.sender();
+            before.stop();
+            assert!(readiness_yield_until(|| before.is_finished()).await);
+            let report = before.join(&root).await.unwrap();
+            assert_eq!(starts.load(Ordering::Acquire), 0);
+            assert_eq!(report.supervision.started, 0);
+            assert!(report.actor.is_none());
+            assert!(matches!(report.supervision.outcome, Outcome::Cancelled(_)));
+            assert!(sender.is_closed());
+
+            let driver = root.timer_driver().expect("native timer driver");
+            let timers_before = driver.pending_count();
+            let mut backoff = config(4);
+            backoff.supervision.backoff = BackoffStrategy::Fixed(Duration::from_secs(3600));
+            let starts = Arc::new(AtomicUsize::new(0));
+            let factories = Arc::clone(&starts);
+            let mut handle = parent.cx().spawn_managed_actor(move || -> Probe {
+                factories.fetch_add(1, Ordering::AcqRel);
+                panic!("backoff actor factory panic");
+            }, backoff).unwrap();
+            let sender = handle.sender();
+            assert!(readiness_yield_until(|| {
+                starts.load(Ordering::Acquire) == 1
+                    && !handle.shared.active.load(Ordering::Acquire)
+                    && handle.shared.latest.lock().is_some()
+                    && driver.pending_count() > timers_before
+                    && driver.next_deadline().is_some_and(|deadline| {
+                        deadline > driver.now().saturating_add_nanos(1_800_000_000_000)
+                    })
+            }).await);
+            // The real hour-long timer is registered after generation drain.
+            // Only stop can wake this otherwise idle controller in the test.
+            assert!(!handle.is_finished());
+            handle.stop();
+            assert!(readiness_yield_until(|| handle.is_finished()).await,
+                "stop must wake an otherwise idle managed backoff");
+            let report = handle.join(&root).await.unwrap();
+            assert_eq!(starts.load(Ordering::Acquire), 1);
+            assert_eq!(report.supervision.started, 1);
+            assert_eq!(report.supervision.joined, 1);
+            assert_eq!(driver.pending_count(), timers_before, "backoff timer retired");
+            assert!(matches!(report.supervision.outcome, Outcome::Cancelled(_)));
+            assert!(matches!(
+                report.actor,
+                Some(Err(JoinError::Panicked(ref panic))) if panic.message() == "backoff actor factory panic"
+            ));
+            assert!(sender.is_closed());
+            parent.close().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn abort_and_parent_cancel_wait_for_parked_descendant_cleanup() {
+        for multi in [false, true] {
+            for cancel_parent in [false, true] {
+                let runtime = runtime(multi);
+                runtime.block_on(async {
+                    let root = Cx::current().unwrap();
+                    let parent = root.open_child_region(ChildRegionSpec::inherit()).await.unwrap();
+                    let descendant = Arc::new(Descendant::default());
+                    let child_state = Arc::clone(&descendant);
+                    let (release, gate) = oneshot::channel();
+                    let stopped = Arc::new(AtomicBool::new(false));
+                    let stopped_by_actor = Arc::clone(&stopped);
+                    let mut setup: Option<Setup> = Some(Box::new(move |cx| {
+                        Box::pin(async move {
+                            vec![parked_descendant(&cx, gate, child_state)]
+                        })
+                    }));
+                    let mut stop: Option<Hook> = Some(Box::new(move |cx| {
+                        Box::pin(async move {
+                            assert!(cx.checkpoint().is_ok(), "on_stop is masked cleanup");
+                            stopped_by_actor.store(true, Ordering::Release);
+                        })
+                    }));
+                    let starts = Arc::new(AtomicUsize::new(0));
+                    let factory_starts = Arc::clone(&starts);
+                    let mut handle = parent.cx().spawn_managed_actor(move || {
+                        factory_starts.fetch_add(1, Ordering::AcqRel);
+                        let mut actor = Probe::new(1, Arc::new(parking_lot::Mutex::new(Vec::new())));
+                        actor.setup = setup.take();
+                        actor.stop = stop.take();
+                        actor
+                    }, config(4)).unwrap();
+                    let sender = handle.sender();
+                    assert!(readiness_yield_until(|| descendant.parked.load(Ordering::Acquire)).await);
+                    assert!(readiness_yield_until(|| sender.readiness().phase == ActorReadinessPhase::Ready).await);
+                    if cancel_parent {
+                        parent.cancel(CancelReason::user("cancel managed actor parent")).unwrap();
+                    } else {
+                        handle.abort();
+                    }
+                    assert!(readiness_yield_until(|| descendant.cancelled.load(Ordering::Acquire)).await);
+                    assert!(readiness_yield_until(|| stopped.load(Ordering::Acquire)).await);
+                    assert_eq!(starts.load(Ordering::Acquire), 1);
+                    assert!(!handle.is_finished());
+                    assert_eq!(descendant.reason.lock().as_ref().unwrap().kind, CancelKind::User);
+                    let mut join = Box::pin(handle.join(&root));
+                    poll_fn(|task| {
+                        assert!(join.as_mut().poll(task).is_pending());
+                        Poll::Ready(())
+                    }).await;
+                    drop(join);
+                    assert!(!descendant.retired.load(Ordering::Acquire));
+                    release.send_blocking(()).unwrap();
+                    assert!(readiness_yield_until(|| handle.is_finished()).await);
+                    let report = handle.join(&root).await.unwrap();
+                    assert!(descendant.retired.load(Ordering::Acquire));
+                    assert!(matches!(
+                        report.supervision.outcome,
+                        Outcome::Cancelled(ref reason) if reason.kind == CancelKind::User
+                    ));
+                    assert_eq!(report.supervision.started, 1);
+                    assert_eq!(report.supervision.joined, 1);
+                    assert_eq!(report.supervision.restart_batches, 0);
+                    assert!(report.supervision.children[0].region_outcome.is_some());
+                    assert!(report.supervision.region_outcome.is_some());
+                    assert!(matches!(report.actor, Some(Ok(_))),
+                        "successful actor cleanup remains separate from controller cancellation");
+                    assert!(sender.is_closed());
+                    parent.close().await.unwrap();
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn failed_finalizer_prevents_replacement_and_does_not_erase_actor_panic() {
+        for multi in [false, true] {
+            let runtime = runtime(multi);
+            runtime.block_on(async {
+                let root = Cx::current().unwrap();
+                let parent = root.open_child_region(ChildRegionSpec::inherit()).await.unwrap();
+                let finalizer_ran = Arc::new(AtomicBool::new(false));
+                let cleanup_ran = Arc::clone(&finalizer_ran);
+                let mut setup: Option<Setup> = Some(Box::new(move |cx| {
+                    Box::pin(async move {
+                        register_finalizer(&cx, move || {
+                            cleanup_ran.store(true, Ordering::Release);
+                            panic!("managed actor finalizer panic");
+                        }).await;
+                        Vec::new()
+                    })
+                }));
+                let starts = Arc::new(AtomicUsize::new(0));
+                let factories = Arc::clone(&starts);
+                let mut handle = parent.cx().spawn_managed_actor(move || {
+                    let generation = factories.fetch_add(1, Ordering::AcqRel) + 1;
+                    let mut actor = Probe::new(generation, Arc::new(parking_lot::Mutex::new(Vec::new())));
+                    actor.setup = setup.take();
+                    actor
+                }, config(5)).unwrap();
+                let sender = handle.sender();
+                assert!(readiness_yield_until(|| sender.readiness().phase == ActorReadinessPhase::Ready).await);
+                sender.try_send(Message::Crash).unwrap();
+                assert!(readiness_yield_until(|| handle.is_finished()).await);
+                let report = handle.join(&root).await.unwrap();
+                assert!(finalizer_ran.load(Ordering::Acquire));
+                assert_eq!(starts.load(Ordering::Acquire), 1);
+                assert_eq!(report.supervision.started, 1);
+                assert_eq!(report.supervision.joined, 1);
+                assert_eq!(report.supervision.restart_batches, 0);
+                assert!(matches!(
+                    report.supervision.outcome,
+                    Outcome::Panicked(ref panic) if panic.message() == "managed actor finalizer panic"
+                ));
+                assert!(report.supervision.children[0].cleanup_outcome.is_some());
+                assert!(matches!(
+                    report.actor,
+                    Some(Err(JoinError::Panicked(ref panic))) if panic.message() == "managed actor handler panic"
+                ));
+                assert!(sender.is_closed());
+                parent.close().await.unwrap();
+            });
+        }
+    }
+
+    #[test]
+    fn invalid_configuration_and_detached_submission_do_not_invoke_factories() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let make = || {
+            let calls = Arc::clone(&calls);
+            move || {
+                calls.fetch_add(1, Ordering::AcqRel);
+                Probe::new(1, Arc::new(parking_lot::Mutex::new(Vec::new())))
+            }
+        };
+        let cx = Cx::for_testing();
+        let mut zero = config(1);
+        zero.mailbox_capacity = 0;
+        assert!(matches!(
+            cx.spawn_managed_actor(make(), zero),
+            Err(ManagedActorSpawnError::InvalidMailboxCapacity)
+        ));
+        let mut invalid = config(1);
+        invalid.supervision.storm_threshold = Some(f64::NAN);
+        assert!(matches!(
+            cx.spawn_managed_actor(make(), invalid),
+            Err(ManagedActorSpawnError::Configuration(
+                crate::supervision::ManagedSupervisorBindError::InvalidStormThreshold
+            ))
+        ));
+        assert!(matches!(
+            cx.spawn_managed_actor(make(), config(1)),
+            Err(ManagedActorSpawnError::Spawn(SpawnError::RuntimeUnavailable))
+        ));
+        assert_eq!(calls.load(Ordering::Acquire), 0);
+    }
+}
