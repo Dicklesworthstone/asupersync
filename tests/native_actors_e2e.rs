@@ -12,7 +12,9 @@ use asupersync::Cx;
 use asupersync::actor::Actor;
 use asupersync::channel::oneshot;
 use asupersync::cx::ChildRegionSpec;
-use asupersync::gen_server::{CallError, GenServer, GenServerHandle, Reply, SystemMsg};
+use asupersync::gen_server::{
+    CallError, CallReceiptError, GenServer, GenServerHandle, Reply, ReplyOutcome, SystemMsg,
+};
 use asupersync::monitor::{DownNotification, DownReason, WatchError};
 use asupersync::observability::Diagnostics;
 use asupersync::runtime::{JoinError, Runtime, RuntimeBuilder, yield_now};
@@ -206,6 +208,294 @@ impl GenServer for Probe {
     fn on_stop(&mut self, _cx: &Cx) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         self.stopped = true;
         Box::pin(async {})
+    }
+}
+
+/// A receipt observes one accepted effect. Its reply is held behind an actual
+/// channel wait so dropping or cancelling the observer cannot self-wake it.
+#[derive(Debug)]
+enum ReceiptRequest {
+    Add {
+        amount: u64,
+        entered: oneshot::Sender<()>,
+        release: oneshot::Receiver<()>,
+    },
+    AbortReply,
+    Panic,
+}
+
+#[derive(Debug, Default)]
+struct ReceiptProbe {
+    total: u64,
+    calls: usize,
+    caller_gone: usize,
+    stopped: bool,
+}
+
+impl GenServer for ReceiptProbe {
+    type Call = ReceiptRequest;
+    type Reply = u64;
+    type Cast = ();
+    type Info = SystemMsg;
+
+    fn handle_call(
+        &mut self,
+        cx: &Cx,
+        request: Self::Call,
+        reply: Reply<u64>,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        let cx = cx.clone();
+        Box::pin(async move {
+            self.calls += 1;
+            match request {
+                ReceiptRequest::Add {
+                    amount,
+                    entered,
+                    mut release,
+                } => {
+                    self.total += amount;
+                    let _ = entered.send_blocking(());
+                    if release.recv(&cx).await.is_ok() {
+                        if matches!(reply.send(self.total), ReplyOutcome::CallerGone) {
+                            self.caller_gone += 1;
+                        }
+                    } else {
+                        let _ = reply.abort();
+                    }
+                }
+                ReceiptRequest::AbortReply => {
+                    let _ = reply.abort();
+                }
+                ReceiptRequest::Panic => panic!("retained call handler panic"),
+            }
+        })
+    }
+
+    fn on_stop(&mut self, _cx: &Cx) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        self.stopped = true;
+        Box::pin(async {})
+    }
+}
+
+#[test]
+fn retained_native_call_resumes_after_a_dropped_observation_without_repeating_the_effect() {
+    for (flavor, rt) in runtimes() {
+        let final_state = in_child_region(&rt, |cx| async move {
+            let mut server = cx.spawn_gen_server(ReceiptProbe::default(), 1).unwrap();
+            let (entered, mut entered_rx) = oneshot::channel();
+            let (release_tx, release) = oneshot::channel();
+            let mut receipt = server
+                .begin_call(
+                    &cx,
+                    ReceiptRequest::Add {
+                        amount: 41,
+                        entered,
+                        release,
+                    },
+                )
+                .await
+                .expect("admit the call once");
+            assert!(yield_until(|| entered_rx.is_ready()).await);
+            entered_rx.recv(&cx).await.unwrap();
+            // The server has performed the effect and is blocked on release.
+            let mut wait = Box::pin(receipt.wait(&cx));
+            poll_fn(|task| {
+                assert!(wait.as_mut().poll(task).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            drop(wait);
+            assert!(!receipt.is_finished());
+            release_tx.send_blocking(()).unwrap();
+            assert!(yield_until(|| receipt.is_finished()).await);
+            assert_eq!(receipt.wait(&cx).await.unwrap(), 41);
+            assert!(matches!(
+                receipt.try_recv(),
+                Err(CallReceiptError::Consumed)
+            ));
+            server.stop();
+            server.join(&cx).await.unwrap()
+        });
+        assert_eq!(final_state.total, 41, "{flavor}");
+        assert_eq!(final_state.calls, 1, "{flavor}");
+        assert_eq!(final_state.caller_gone, 0, "{flavor}");
+        assert!(final_state.stopped, "{flavor}");
+    }
+}
+
+#[test]
+fn retained_native_call_survives_a_parked_observers_cancellation() {
+    for (flavor, rt) in runtimes() {
+        let final_state = in_child_region(&rt, |cx| async move {
+            let mut server = cx.spawn_gen_server(ReceiptProbe::default(), 1).unwrap();
+            let (entered, mut entered_rx) = oneshot::channel();
+            let (release_tx, release) = oneshot::channel();
+            let mut receipt = server
+                .server_ref()
+                .begin_call(
+                    &cx,
+                    ReceiptRequest::Add {
+                        amount: 23,
+                        entered,
+                        release,
+                    },
+                )
+                .await
+                .expect("admit through the cloneable reference");
+            assert!(yield_until(|| entered_rx.is_ready()).await);
+            entered_rx.recv(&cx).await.unwrap();
+            let (parked_tx, mut parked_rx) = oneshot::channel();
+            let (returned_tx, mut returned_rx) = oneshot::channel();
+            let mut observer = cx
+                .spawn(move |observer_cx| async move {
+                    let mut wait = Box::pin(receipt.wait(&observer_cx));
+                    // Register the actual task's waker before publishing the
+                    // Cx. The subsequent await has no source of progress until
+                    // cancellation wakes it; the server still holds its reply.
+                    poll_fn(|task| {
+                        assert!(wait.as_mut().poll(task).is_pending());
+                        std::task::Poll::Ready(())
+                    })
+                    .await;
+                    parked_tx.send_blocking(observer_cx.clone()).unwrap();
+                    let result = wait.as_mut().await;
+                    drop(wait);
+                    let Err(CallReceiptError::Cancelled(reason)) = result else {
+                        panic!("only observer cancellation can finish this wait: {result:?}");
+                    };
+                    returned_tx.send_blocking((reason, receipt)).unwrap();
+                })
+                .unwrap();
+            assert!(yield_until(|| parked_rx.is_ready()).await);
+            let observer_cx = parked_rx.recv(&cx).await.unwrap();
+            observer_cx.cancel_with(CancelKind::User, Some("pause observation"));
+            assert!(
+                yield_until(|| returned_rx.is_ready()).await,
+                "cancellation must wake the parked receipt observer"
+            );
+            let (reason, mut receipt) = returned_rx.recv(&cx).await.unwrap();
+            assert_eq!(reason.kind, CancelKind::User);
+            observer.join(&cx).await.unwrap();
+            assert!(matches!(receipt.try_recv(), Ok(None)));
+            release_tx.send_blocking(()).unwrap();
+            assert!(yield_until(|| receipt.is_finished()).await);
+            assert_eq!(receipt.wait(&cx).await.unwrap(), 23);
+            server.stop();
+            server.join(&cx).await.unwrap()
+        });
+        assert_eq!(final_state.total, 23, "{flavor}");
+        assert_eq!(final_state.calls, 1, "{flavor}");
+        assert_eq!(final_state.caller_gone, 0, "{flavor}");
+        assert!(final_state.stopped, "{flavor}");
+    }
+}
+
+#[test]
+fn dropping_a_native_call_receipt_leaves_the_accepted_effect_running() {
+    for (flavor, rt) in runtimes() {
+        let final_state = in_child_region(&rt, |cx| async move {
+            let mut server = cx.spawn_gen_server(ReceiptProbe::default(), 1).unwrap();
+            let (entered, mut entered_rx) = oneshot::channel();
+            let (release_tx, release) = oneshot::channel();
+            let receipt = server
+                .begin_call(
+                    &cx,
+                    ReceiptRequest::Add {
+                        amount: 19,
+                        entered,
+                        release,
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(yield_until(|| entered_rx.is_ready()).await);
+            entered_rx.recv(&cx).await.unwrap();
+            drop(receipt);
+            release_tx.send_blocking(()).unwrap();
+            // A following request witnesses completion of the original handler.
+            let mut completed = server
+                .begin_call(&cx, ReceiptRequest::AbortReply)
+                .await
+                .unwrap();
+            assert!(yield_until(|| completed.is_finished()).await);
+            assert!(matches!(
+                completed.wait(&cx).await,
+                Err(CallReceiptError::NoReply)
+            ));
+            server.stop();
+            server.join(&cx).await.unwrap()
+        });
+        assert_eq!(final_state.total, 19, "{flavor}");
+        assert_eq!(
+            final_state.calls, 2,
+            "{flavor}: one effect and its completion witness"
+        );
+        assert_eq!(final_state.caller_gone, 1, "{flavor}");
+        assert!(final_state.stopped, "{flavor}");
+    }
+}
+
+#[test]
+fn retained_native_call_no_reply_preserves_the_servers_terminal_outcome() {
+    for (flavor, rt) in runtimes() {
+        in_child_region(&rt, move |cx| async move {
+            let mut server = cx.spawn_gen_server(ReceiptProbe::default(), 1).unwrap();
+            let mut aborted = server
+                .begin_call(&cx, ReceiptRequest::AbortReply)
+                .await
+                .unwrap();
+            assert!(yield_until(|| aborted.is_finished()).await, "{flavor}");
+            assert!(matches!(
+                aborted.wait(&cx).await,
+                Err(CallReceiptError::NoReply)
+            ));
+            assert!(matches!(
+                aborted.try_recv(),
+                Err(CallReceiptError::Consumed)
+            ));
+            let mut panicked = server.begin_call(&cx, ReceiptRequest::Panic).await.unwrap();
+            assert!(yield_until(|| panicked.is_finished()).await, "{flavor}");
+            assert!(matches!(
+                panicked.wait(&cx).await,
+                Err(CallReceiptError::NoReply)
+            ));
+            match server.join(&cx).await {
+                Err(JoinError::Panicked(payload)) => {
+                    assert_eq!(payload.message(), "retained call handler panic", "{flavor}");
+                }
+                other => panic!("{flavor}: original server panic must survive: {other:?}"),
+            }
+
+            let mut server = cx.spawn_gen_server(ReceiptProbe::default(), 1).unwrap();
+            let (entered, mut entered_rx) = oneshot::channel();
+            let (_release_tx, release) = oneshot::channel();
+            let mut cancelled = server
+                .begin_call(
+                    &cx,
+                    ReceiptRequest::Add {
+                        amount: 7,
+                        entered,
+                        release,
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(yield_until(|| entered_rx.is_ready()).await, "{flavor}");
+            entered_rx.recv(&cx).await.unwrap();
+            server.abort();
+            assert!(yield_until(|| cancelled.is_finished()).await, "{flavor}");
+            assert!(matches!(
+                cancelled.wait(&cx).await,
+                Err(CallReceiptError::NoReply)
+            ));
+            let state = server
+                .join(&cx)
+                .await
+                .expect("server cancellation keeps its final state");
+            assert_eq!(state.total, 7, "{flavor}");
+            assert_eq!(state.calls, 1, "{flavor}");
+            assert!(state.stopped, "{flavor}");
+        });
     }
 }
 

@@ -194,6 +194,152 @@ fn gen_server_handle_and_join_future_keep_their_auto_traits() {
     fn assert_send_sync_unpin<T: Send + Sync + Unpin>() {}
     assert_send_sync_unpin::<GenServerHandle<Counter>>();
     assert_send_sync_unpin::<GenServerJoinFuture<'static, Counter>>();
+    assert_send_sync_unpin::<CallReceipt<u64>>();
+}
+
+fn retained_call_reference(
+    capacity: usize,
+) -> (GenServerRef<Counter>, mpsc::Receiver<Envelope<Counter>>) {
+    let (sender, mailbox) = mpsc::channel(capacity);
+    (
+        GenServerRef {
+            actor_id: ActorId::from_task(TaskId::new_for_test(1, 0)),
+            sender,
+            state: Arc::new(GenServerStateCell::new(ActorState::Running)),
+            overflow_policy: CastOverflowPolicy::Reject,
+            evicted_count: Arc::new(AtomicU64::new(0)),
+        },
+        mailbox,
+    )
+}
+
+#[test]
+fn retained_call_wait_drop_and_cancellation_preserve_the_original_reply() {
+    struct CountWake(AtomicUsize);
+    impl std::task::Wake for CountWake {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let cx = tracked_reply_test_cx();
+    let (server, mut mailbox) = retained_call_reference(1);
+    let mut admission = Box::pin(server.begin_call(&cx, CounterCall::Add(41)));
+    let Poll::Ready(Ok(mut receipt)) = admission
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+    else {
+        panic!("available mailbox capacity admits the call without executing it");
+    };
+    drop(admission);
+    assert_eq!(mailbox.len(), 1);
+    assert!(!receipt.is_finished());
+    assert!(matches!(receipt.try_recv(), Ok(None)));
+
+    let wakes = Arc::new(CountWake(AtomicUsize::new(0)));
+    let waker = Waker::from(Arc::clone(&wakes));
+    let mut context = Context::from_waker(&waker);
+    let mut first_wait = Box::pin(receipt.wait(&cx));
+    assert!(first_wait.as_mut().poll(&mut context).is_pending());
+    assert_eq!(cx.inner.read().cancel_waker_registrations.len(), 1);
+    drop(first_wait);
+    assert!(cx.inner.read().cancel_waker_registrations.is_empty());
+
+    let mut cancelled_wait = Box::pin(receipt.wait(&cx));
+    assert!(cancelled_wait.as_mut().poll(&mut context).is_pending());
+    cx.cancel_with(CancelKind::User, Some("stop observing this call"));
+    assert!(wakes.0.load(Ordering::SeqCst) > 0);
+    let Poll::Ready(Err(CallReceiptError::Cancelled(reason))) =
+        cancelled_wait.as_mut().poll(&mut context)
+    else {
+        panic!("a parked observer must see its own cancellation");
+    };
+    assert_eq!(reason.kind, CancelKind::User);
+    drop(cancelled_wait);
+    assert!(cx.inner.read().cancel_waker_registrations.is_empty());
+    assert_eq!(mailbox.len(), 1, "observation never resubmits the call");
+
+    let mut counter = Counter { count: 0 };
+    let server_cx = tracked_reply_test_cx();
+    let envelope = mailbox.try_recv().expect("the one admitted request");
+    futures_lite::future::block_on(dispatch_envelope(&mut counter, &server_cx, envelope));
+    assert_eq!(counter.count, 41);
+    assert_eq!(mailbox.len(), 0);
+    assert!(receipt.is_finished());
+    // The existing oneshot contract gives a buffered reply precedence over
+    // cancellation, even when observation resumes with this cancelled Cx.
+    assert_eq!(
+        futures_lite::future::block_on(receipt.wait(&cx)).unwrap(),
+        41
+    );
+    assert!(matches!(
+        receipt.try_recv(),
+        Err(CallReceiptError::Consumed)
+    ));
+    assert!(matches!(
+        futures_lite::future::block_on(receipt.wait(&server_cx)),
+        Err(CallReceiptError::Consumed)
+    ));
+}
+
+#[test]
+fn retained_call_pending_admission_cancel_or_drop_never_enqueues() {
+    for cancel in [false, true] {
+        let cx = tracked_reply_test_cx();
+        let (server, mut mailbox) = retained_call_reference(1);
+        server.try_cast(CounterCast::Reset).unwrap();
+        let mut admission = Box::pin(server.begin_call(&cx, CounterCall::Add(99)));
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(admission.as_mut().poll(&mut context).is_pending());
+        if cancel {
+            cx.cancel_with(CancelKind::User, Some("cancel mailbox admission"));
+            assert!(matches!(
+                admission.as_mut().poll(&mut context),
+                Poll::Ready(Err(CallError::Cancelled(_)))
+            ));
+        }
+        drop(admission);
+        assert_eq!(mailbox.len(), 1);
+        assert!(matches!(mailbox.try_recv(), Ok(Envelope::Cast { .. })));
+        assert!(matches!(mailbox.try_recv(), Err(mpsc::RecvError::Empty)));
+        assert!(cx.inner.read().cancel_waker_registrations.is_empty());
+        // No pending permit retains the only slot after the observer leaves.
+        server.try_cast(CounterCast::Reset).unwrap();
+        assert!(matches!(mailbox.try_recv(), Ok(Envelope::Cast { .. })));
+    }
+}
+
+#[test]
+fn retained_call_terminal_abort_and_abandoned_receipt_resolve_reply_obligations() {
+    let cx = tracked_reply_test_cx();
+    let (server, mut mailbox) = retained_call_reference(1);
+    let mut receipt =
+        futures_lite::future::block_on(server.begin_call(&cx, CounterCall::Get)).unwrap();
+    let Envelope::Call { reply_permit, .. } = mailbox.try_recv().unwrap() else {
+        panic!("expected admitted call");
+    };
+    let _aborted = reply_permit.abort();
+    assert!(receipt.is_finished());
+    assert!(matches!(receipt.try_recv(), Err(CallReceiptError::NoReply)));
+    assert!(matches!(
+        receipt.try_recv(),
+        Err(CallReceiptError::Consumed)
+    ));
+
+    let receipt = futures_lite::future::block_on(server.begin_call(&cx, CounterCall::Get)).unwrap();
+    let Envelope::Call { reply_permit, .. } = mailbox.try_recv().unwrap() else {
+        panic!("expected second admitted call");
+    };
+    assert!(!reply_permit.is_closed());
+    drop(receipt);
+    assert!(reply_permit.is_closed());
+    assert!(matches!(
+        Reply::new(&cx, reply_permit).send(17),
+        ReplyOutcome::CallerGone
+    ));
 }
 
 struct FairnessProbeServer {

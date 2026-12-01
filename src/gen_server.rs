@@ -13,6 +13,12 @@
 //! runtime. They build on the same two-phase mailbox and supervision infrastructure
 //! as plain actors.
 //!
+//! [`GenServerHandle::begin_call`] and [`GenServerRef::begin_call`] separate
+//! request admission from reply observation. They return an owned
+//! [`CallReceipt`]: dropping or cancelling its borrowing wait keeps the reply
+//! available for a later wait, without submitting the request again. Dropping
+//! the receipt abandons the reply but does not cancel accepted server work.
+//!
 //! # Callers must run in a non-root region
 //!
 //! A call reserves its reply permit as an obligation token scoped to the
@@ -20,7 +26,7 @@
 //! (`[ASUP-E103]`: they would hide leaks and break quiescence). `block_on`'s
 //! root task and every `RuntimeHandle::spawn` task run in the root region, as
 //! does a `LabRuntime` task created directly under `create_root_region`.
-//! [`GenServerHandle::call`] and [`GenServerRef::call`] therefore refuse such
+//! `call` and `begin_call` on both handles and references therefore refuse such
 //! callers with [`CallError::Cancelled`] whose reason message starts with
 //! `[ASUP-E103]`, instead of panicking inside the token layer
 //! (asupersync-0ex6x0); issue calls from a child region (a `Scope` region or
@@ -1152,6 +1158,150 @@ impl std::fmt::Display for CallError {
 
 impl std::error::Error for CallError {}
 
+/// Failure while observing an already admitted GenServer call.
+///
+/// Unlike [`CallError`], this describes only reply observation. A cancelled
+/// wait leaves its [`CallReceipt`] usable and does not cancel the server's work.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum CallReceiptError {
+    /// The server resolved or dropped its reply obligation without a reply.
+    NoReply,
+    /// This observation was cancelled before a terminal reply was available.
+    /// The receipt retains its receiver and may be awaited again.
+    Cancelled(CancelReason),
+    /// A prior observation already consumed the reply or terminal no-reply result.
+    Consumed,
+}
+
+impl std::fmt::Display for CallReceiptError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoReply => write!(f, "GenServer did not reply"),
+            Self::Cancelled(reason) => write!(f, "GenServer reply wait cancelled: {reason}"),
+            Self::Consumed => write!(f, "GenServer call receipt already consumed"),
+        }
+    }
+}
+
+impl std::error::Error for CallReceiptError {}
+
+/// Owns the single reply to an admitted GenServer request.
+///
+/// Created by [`GenServerHandle::begin_call`] or [`GenServerRef::begin_call`].
+/// The request has entered the server's mailbox before this receipt is returned.
+/// Observing it never sends another request. A borrowing [`wait`](Self::wait)
+/// can be dropped or cancelled without losing the receiver, including when a
+/// selection or timeout drops only that wait.
+///
+/// Dropping the receipt closes the reply receiver. Accepted server work remains
+/// under the server's own context; a later [`Reply::send`] observes
+/// [`ReplyOutcome::CallerGone`] and aborts the tracked reply obligation cleanly.
+/// The server must still send or explicitly abort its reply. The receipt does
+/// not own the server's task and does not replace its join or region close.
+///
+/// A buffered reply remains allocated until observed or this receipt is dropped.
+/// Limit retained receipts when issuing concurrent calls: mailbox capacity
+/// bounds queued requests, not replies retained by callers.
+#[must_use = "retain the call receipt to observe its reply without resubmitting the request"]
+pub struct CallReceipt<R> {
+    receiver: oneshot::Receiver<R>,
+    consumed: bool,
+}
+
+impl<R> std::fmt::Debug for CallReceipt<R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CallReceipt")
+            .field("finished", &self.is_finished())
+            .field("consumed", &self.consumed)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<R> CallReceipt<R> {
+    /// Whether a reply or terminal no-reply result is available, or has already
+    /// been consumed. This does not imply the server has stopped.
+    #[must_use]
+    pub fn is_finished(&self) -> bool {
+        self.consumed || self.receiver.is_ready() || self.receiver.is_closed()
+    }
+
+    /// Observes a terminal reply without waiting or consulting cancellation.
+    ///
+    /// `Ok(None)` retains a pending receipt. A reply or [`CallReceiptError::NoReply`]
+    /// consumes its terminal result exactly once.
+    ///
+    /// # Errors
+    /// Returns [`CallReceiptError::NoReply`] if the reply channel closed without
+    /// a value, or [`CallReceiptError::Consumed`] after terminal observation.
+    pub fn try_recv(&mut self) -> Result<Option<R>, CallReceiptError> {
+        if self.consumed {
+            return Err(CallReceiptError::Consumed);
+        }
+        match self.receiver.try_recv() {
+            Ok(value) => {
+                self.consumed = true;
+                Ok(Some(value))
+            }
+            Err(oneshot::TryRecvError::Empty) => Ok(None),
+            Err(oneshot::TryRecvError::Closed) => {
+                self.consumed = true;
+                Err(CallReceiptError::NoReply)
+            }
+        }
+    }
+
+    /// Waits for this call's reply while borrowing its observation ownership.
+    ///
+    /// Dropping the wait or returning [`CallReceiptError::Cancelled`] retains
+    /// the receiver for a later observation. No request is resent and the
+    /// server's context is never cancelled. As with [`oneshot::Receiver::recv`],
+    /// an available reply or terminal channel closure takes precedence over
+    /// observation cancellation. Only a returned terminal result is consumed.
+    ///
+    /// # Errors
+    /// Returns [`CallReceiptError::Cancelled`] for a cancelled observation,
+    /// [`CallReceiptError::NoReply`] for a closed reply channel, or
+    /// [`CallReceiptError::Consumed`] after terminal observation.
+    pub async fn wait(&mut self, cx: &Cx) -> Result<R, CallReceiptError> {
+        if self.consumed {
+            return Err(CallReceiptError::Consumed);
+        }
+        match self.receiver.recv(cx).await {
+            Ok(value) => {
+                self.consumed = true;
+                Ok(value)
+            }
+            Err(oneshot::RecvError::Closed) => {
+                self.consumed = true;
+                cx.trace("gen_server::call_no_reply");
+                Err(CallReceiptError::NoReply)
+            }
+            Err(oneshot::RecvError::Cancelled) => {
+                cx.trace("gen_server::call_reply_cancelled");
+                let reason = cx
+                    .cancel_reason()
+                    .unwrap_or_else(crate::types::CancelReason::parent_cancelled);
+                Err(CallReceiptError::Cancelled(reason))
+            }
+            Err(oneshot::RecvError::PolledAfterCompletion) => {
+                unreachable!("a call receipt wait creates a fresh reply receive future")
+            }
+        }
+    }
+
+    /// Keeps the established call API's errors and abandonment behavior.
+    async fn wait_once(mut self, cx: &Cx) -> Result<R, CallError> {
+        self.wait(cx).await.map_err(|error| match error {
+            CallReceiptError::NoReply => CallError::NoReply,
+            CallReceiptError::Cancelled(reason) => CallError::Cancelled(reason),
+            CallReceiptError::Consumed => {
+                unreachable!("a fresh admitted call receipt has not been observed")
+            }
+        })
+    }
+}
+
 /// asupersync-0ex6x0: reason message carried by the [`CallError::Cancelled`]
 /// a root-region caller receives.
 const ROOT_REGION_CALL_REJECTED: &str = "[ASUP-E103] GenServer call issued from a root-region task: the reply obligation must be \
@@ -1174,6 +1324,87 @@ fn reject_root_region_caller(cx: &Cx) -> Option<CallError> {
     Some(CallError::Cancelled(CancelReason::user(
         ROOT_REGION_CALL_REJECTED,
     )))
+}
+
+/// Performs the one admission shared by retained and one-shot call observation.
+/// Every suspension is before publication, so dropping a pending admission
+/// cannot leave a submitted request without its returned receipt.
+async fn admit_call<S: GenServer>(
+    sender: &mpsc::Sender<Envelope<S>>,
+    state: &GenServerStateCell,
+    cx: &Cx,
+    request: S::Call,
+) -> Result<CallReceipt<S::Reply>, CallError> {
+    if cx.checkpoint().is_err() {
+        cx.trace("gen_server::call_rejected_cancelled");
+        let reason = cx
+            .cancel_reason()
+            .unwrap_or_else(crate::types::CancelReason::parent_cancelled);
+        return Err(CallError::Cancelled(reason));
+    }
+
+    if matches!(state.load(), ActorState::Stopping | ActorState::Stopped) {
+        cx.trace("gen_server::call_rejected_stopped");
+        return Err(CallError::ServerStopped);
+    }
+
+    if let Some(rejected) = reject_root_region_caller(cx) {
+        return Err(rejected);
+    }
+
+    let send_permit = match sender.reserve(cx).await {
+        Ok(permit) => permit,
+        Err(error) => {
+            if matches!(error, mpsc::SendError::Cancelled(())) {
+                cx.trace("gen_server::call_send_cancelled");
+                let reason = cx
+                    .cancel_reason()
+                    .unwrap_or_else(crate::types::CancelReason::parent_cancelled);
+                return Err(CallError::Cancelled(reason));
+            }
+            cx.trace("gen_server::call_send_failed");
+            return Err(CallError::ServerStopped);
+        }
+    };
+
+    let (reply_tx, receiver) = session::tracked_oneshot::<S::Reply>();
+    // Reservation checks cancellation again after mailbox admission. A
+    // refused call never publishes the request or leaves an armed reply token.
+    let reply_permit = match reply_tx.reserve(cx) {
+        Ok(permit) => permit,
+        Err(_) => {
+            cx.trace("gen_server::call_reply_reserve_cancelled");
+            let reason = cx
+                .cancel_reason()
+                .unwrap_or_else(crate::types::CancelReason::parent_cancelled);
+            return Err(CallError::Cancelled(reason));
+        }
+    };
+    let envelope = Envelope::Call {
+        request,
+        reply_permit,
+    };
+
+    // Recover the envelope on disconnection so its linear reply obligation
+    // can be aborted explicitly. No await follows successful publication.
+    if let Err(error) = send_permit.try_send(envelope) {
+        let envelope = match error {
+            mpsc::SendError::Disconnected(value)
+            | mpsc::SendError::Full(value)
+            | mpsc::SendError::Cancelled(value) => value,
+        };
+        if let Envelope::Call { reply_permit, .. } = envelope {
+            let _aborted = reply_permit.abort();
+        }
+        cx.trace("gen_server::call_send_failed");
+        return Err(CallError::ServerStopped);
+    }
+
+    cx.trace("gen_server::call_enqueued");
+    Ok(CallReceipt {
+        receiver,
+        consumed: false,
+    })
 }
 
 /// Error returned when a cast fails.
@@ -1245,6 +1476,9 @@ impl<S: GenServer> GenServerHandle<S> {
     /// if the server drops the reply without sending, the obligation token
     /// panics rather than silently losing the reply.
     ///
+    /// Dropping this call abandons its reply. Use [`begin_call`](Self::begin_call)
+    /// to retain an admitted call's reply across interrupted observation waits.
+    ///
     /// # Errors
     ///
     /// [`CallError::ServerStopped`] when the server is stopping or its
@@ -1253,99 +1487,30 @@ impl<S: GenServer> GenServerHandle<S> {
     /// caller runs in the root region (the reason message starts with
     /// `[ASUP-E103]`; see the module docs).
     pub async fn call(&self, cx: &Cx, request: S::Call) -> Result<S::Reply, CallError> {
-        if cx.checkpoint().is_err() {
-            cx.trace("gen_server::call_rejected_cancelled");
-            let reason = cx
-                .cancel_reason()
-                .unwrap_or_else(crate::types::CancelReason::parent_cancelled);
-            return Err(CallError::Cancelled(reason));
-        }
+        self.begin_call(cx, request).await?.wait_once(cx).await
+    }
 
-        if matches!(
-            self.state.load(),
-            ActorState::Stopping | ActorState::Stopped
-        ) {
-            cx.trace("gen_server::call_rejected_stopped");
-            return Err(CallError::ServerStopped);
-        }
-
-        if let Some(rejected) = reject_root_region_caller(cx) {
-            return Err(rejected);
-        }
-
-        let send_permit = match self.sender.reserve(cx).await {
-            Ok(p) => p,
-            Err(e) => {
-                let was_cancelled = matches!(e, mpsc::SendError::Cancelled(()));
-                if was_cancelled {
-                    cx.trace("gen_server::call_send_cancelled");
-                    let reason = cx
-                        .cancel_reason()
-                        .unwrap_or_else(crate::types::CancelReason::parent_cancelled);
-                    return Err(CallError::Cancelled(reason));
-                }
-                cx.trace("gen_server::call_send_failed");
-                return Err(CallError::ServerStopped);
-            }
-        };
-
-        let (reply_tx, mut reply_rx) = session::tracked_oneshot::<S::Reply>();
-        // br-asupersync-4taf1b: reply_tx.reserve now propagates a cancelled-Cx
-        // error. If we observe one here we map it to CallError::Cancelled so
-        // the caller sees the cancel rather than racing to commit a permit
-        // into a region that is already draining.
-        let reply_permit: session::TrackedOneshotPermit<S::Reply> = match reply_tx.reserve(cx) {
-            Ok(p) => p,
-            Err(_) => {
-                cx.trace("gen_server::call_reply_reserve_cancelled");
-                let reason = cx
-                    .cancel_reason()
-                    .unwrap_or_else(crate::types::CancelReason::parent_cancelled);
-                return Err(CallError::Cancelled(reason));
-            }
-        };
-        let envelope: Envelope<S> = Envelope::Call {
-            request,
-            reply_permit,
-        };
-
-        // Use try_send so that if the receiver was dropped between reserve()
-        // and now, we can extract the envelope and explicitly abort the
-        // reply_permit obligation.  Calling SendPermit::send would silently
-        // discard the value on disconnection, dropping the still-armed
-        // obligation token and panicking.
-        if let Err(e) = send_permit.try_send(envelope) {
-            let envelope = match e {
-                mpsc::SendError::Disconnected(v)
-                | mpsc::SendError::Full(v)
-                | mpsc::SendError::Cancelled(v) => v,
-            };
-            if let Envelope::Call { reply_permit, .. } = envelope {
-                let _aborted = session::TrackedOneshotPermit::abort(reply_permit);
-            }
-            cx.trace("gen_server::call_send_failed");
-            return Err(CallError::ServerStopped);
-        }
-
-        cx.trace("gen_server::call_enqueued");
-
-        match reply_rx.recv(cx).await {
-            Ok(v) => Ok(v),
-            Err(oneshot::RecvError::Closed) => {
-                cx.trace("gen_server::call_no_reply");
-                Err(CallError::NoReply)
-            }
-            Err(oneshot::RecvError::Cancelled) => {
-                cx.trace("gen_server::call_reply_cancelled");
-                let reason = cx
-                    .cancel_reason()
-                    .unwrap_or_else(crate::types::CancelReason::parent_cancelled);
-                Err(CallError::Cancelled(reason))
-            }
-            Err(oneshot::RecvError::PolledAfterCompletion) => {
-                unreachable!("GenServer call awaits a fresh reply oneshot recv future")
-            }
-        }
+    /// Admits a call and returns its owned reply receipt without waiting for
+    /// the server to execute it.
+    ///
+    /// Waits only for bounded mailbox capacity. Cancellation or dropping this
+    /// admission while it is pending enqueues no request. Once admitted, the
+    /// receipt retains reply observation independently of the caller's context;
+    /// cancelling or dropping a borrowing [`CallReceipt::wait`] does not cancel
+    /// server work or resubmit the request. The server's normal lifecycle still
+    /// determines whether it handles or aborts a queued call.
+    ///
+    /// # Errors
+    /// Returns [`CallError::ServerStopped`] if admission is closed, or
+    /// [`CallError::Cancelled`] if admission is cancelled or the caller is in
+    /// the root region (the same `[ASUP-E103]` refusal as [`call`](Self::call)).
+    /// An error from admission means the request was not enqueued.
+    pub async fn begin_call(
+        &self,
+        cx: &Cx,
+        request: S::Call,
+    ) -> Result<CallReceipt<S::Reply>, CallError> {
+        admit_call(&self.sender, &self.state, cx, request).await
     }
 
     /// Send a cast (fire-and-forget) to the server.
@@ -1713,105 +1878,35 @@ impl<S: GenServer> GenServerRef<S> {
 
     /// Send a call to the server.
     ///
+    /// Dropping this call abandons its reply. Use [`begin_call`](Self::begin_call)
+    /// for reply observation that can be resumed after a wait is interrupted.
+    ///
     /// # Errors
     ///
     /// Same contract as [`GenServerHandle::call`]: a caller running in the
     /// root region is refused with [`CallError::Cancelled`] whose reason
     /// message starts with `[ASUP-E103]` (see the module docs).
     pub async fn call(&self, cx: &Cx, request: S::Call) -> Result<S::Reply, CallError> {
-        if cx.checkpoint().is_err() {
-            cx.trace("gen_server::call_rejected_cancelled");
-            let reason = cx
-                .cancel_reason()
-                .unwrap_or_else(crate::types::CancelReason::parent_cancelled);
-            return Err(CallError::Cancelled(reason));
-        }
+        self.begin_call(cx, request).await?.wait_once(cx).await
+    }
 
-        if matches!(
-            self.state.load(),
-            ActorState::Stopping | ActorState::Stopped
-        ) {
-            cx.trace("gen_server::call_rejected_stopped");
-            return Err(CallError::ServerStopped);
-        }
-
-        if let Some(rejected) = reject_root_region_caller(cx) {
-            return Err(rejected);
-        }
-
-        let send_permit = match self.sender.reserve(cx).await {
-            Ok(p) => p,
-            Err(e) => {
-                let was_cancelled = matches!(e, mpsc::SendError::Cancelled(()));
-                if was_cancelled {
-                    cx.trace("gen_server::call_send_cancelled");
-                    let reason = cx
-                        .cancel_reason()
-                        .unwrap_or_else(crate::types::CancelReason::parent_cancelled);
-                    return Err(CallError::Cancelled(reason));
-                }
-                cx.trace("gen_server::call_send_failed");
-                return Err(CallError::ServerStopped);
-            }
-        };
-
-        let (reply_tx, mut reply_rx) = session::tracked_oneshot::<S::Reply>();
-        // br-asupersync-4taf1b: reply_tx.reserve now propagates a cancelled-Cx
-        // error. If we observe one here we map it to CallError::Cancelled so
-        // the caller sees the cancel rather than racing to commit a permit
-        // into a region that is already draining.
-        let reply_permit: session::TrackedOneshotPermit<S::Reply> = match reply_tx.reserve(cx) {
-            Ok(p) => p,
-            Err(_) => {
-                cx.trace("gen_server::call_reply_reserve_cancelled");
-                let reason = cx
-                    .cancel_reason()
-                    .unwrap_or_else(crate::types::CancelReason::parent_cancelled);
-                return Err(CallError::Cancelled(reason));
-            }
-        };
-        let envelope: Envelope<S> = Envelope::Call {
-            request,
-            reply_permit,
-        };
-
-        // Use try_send so that if the receiver was dropped between reserve()
-        // and now, we can extract the envelope and explicitly abort the
-        // reply_permit obligation.  Calling SendPermit::send would silently
-        // discard the value on disconnection, dropping the still-armed
-        // obligation token and panicking.
-        if let Err(e) = send_permit.try_send(envelope) {
-            let envelope = match e {
-                mpsc::SendError::Disconnected(v)
-                | mpsc::SendError::Full(v)
-                | mpsc::SendError::Cancelled(v) => v,
-            };
-            if let Envelope::Call { reply_permit, .. } = envelope {
-                let _aborted = session::TrackedOneshotPermit::abort(reply_permit);
-            }
-            cx.trace("gen_server::call_send_failed");
-            return Err(CallError::ServerStopped);
-        }
-
-        cx.trace("gen_server::call_enqueued");
-
-        match reply_rx.recv(cx).await {
-            Ok(v) => Ok(v),
-            Err(oneshot::RecvError::Closed) => {
-                cx.trace("gen_server::call_no_reply");
-                Err(CallError::NoReply)
-            }
-            Err(oneshot::RecvError::Cancelled) => {
-                cx.trace("gen_server::call_reply_cancelled");
-                let reason = cx
-                    .cancel_reason()
-                    .unwrap_or_else(crate::types::CancelReason::parent_cancelled);
-                Err(CallError::Cancelled(reason))
-            }
-            Err(oneshot::RecvError::PolledAfterCompletion) => {
-                unreachable!("GenServerRef::call awaits a fresh reply oneshot recv future")
-            }
-        }
+    /// Admits a call and returns a receipt that retains its one reply across
+    /// interrupted observation waits.
+    ///
+    /// The admission, cancellation, ownership, and root-region requirements
+    /// are identical to [`GenServerHandle::begin_call`]. Dropping this pending
+    /// admission enqueues nothing; dropping a returned receipt abandons reply
+    /// observation without cancelling accepted server work.
+    ///
+    /// # Errors
+    /// Returns the pre-admission failures documented by
+    /// [`GenServerHandle::begin_call`]. No error from admission enqueues a request.
+    pub async fn begin_call(
+        &self,
+        cx: &Cx,
+        request: S::Call,
+    ) -> Result<CallReceipt<S::Reply>, CallError> {
+        admit_call(&self.sender, &self.state, cx, request).await
     }
 
     /// Send a cast to the server.
