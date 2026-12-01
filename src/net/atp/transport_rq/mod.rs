@@ -8161,6 +8161,8 @@ struct EntryDecoder {
     source_streaming: bool,
     source_blocks: Vec<SourceBlockProgress>,
     pending_decodes: Vec<PendingDecode>,
+    /// Allocated only for an active cached source stream, then reused until
+    /// entry completion. Manifest entries alone must not reserve payload memory.
     source_write_buffer: Vec<u8>,
     source_write_buffer_offset: Option<u64>,
     /// Incremental SHA-256 + content-id over the control-source-stream bytes,
@@ -8457,6 +8459,72 @@ fn new_udp_entry_decode_state(
             ))
         })?;
     Ok((Some(pipeline), source_streaming, source_blocks))
+}
+
+/// Construct receive state without reserving a source-write buffer for every
+/// manifest entry. Ordinary and bonded receives share this allocation policy.
+#[allow(clippy::too_many_arguments)]
+fn new_receive_entry_decoder(
+    e: &ManifestEntry,
+    manifest: &TransferManifest,
+    staging_dir: &Path,
+    single_file_fragment_staging: Option<&Path>,
+    symbol_size: u16,
+    receiver_max_block_size: usize,
+    wire_max_block_size: u64,
+    config: &RqConfig,
+    symbol_auth: Option<&SecurityContext>,
+    source_streaming: bool,
+    control_source_stream: bool,
+) -> Result<EntryDecoder, RqError> {
+    let object_id = entry_object_id(&manifest.transfer_id, e.index);
+    let (staging_path, staging_write_offset, staging_file_len, staging_shared) =
+        receive_staging_layout_for_entry(e, staging_dir, single_file_fragment_staging);
+    let (pipeline, entry_source_streaming, source_blocks) = if control_source_stream {
+        (None, false, Vec::new())
+    } else {
+        new_udp_entry_decode_state(
+            e,
+            object_id,
+            symbol_size,
+            receiver_max_block_size,
+            wire_max_block_size,
+            config,
+            symbol_auth,
+            source_streaming,
+        )?
+    };
+    Ok(EntryDecoder {
+        index: e.index,
+        object_id,
+        size: e.size,
+        pipeline,
+        complete: e.size == 0,
+        staging_path: staging_path.clone(),
+        staging_write_offset,
+        staging_file_len,
+        staging_shared,
+        staging_created: false,
+        staging_file: None,
+        staging_cursor: None,
+        staging_unflushed_bytes: 0,
+        cache_staging_file: should_cache_entry_staging_file(
+            e.size,
+            manifest.entries.len(),
+            e.members.len(),
+        ),
+        bytes_written: 0,
+        max_block_size: receiver_max_block_size,
+        source_streaming: entry_source_streaming,
+        source_blocks,
+        pending_decodes: Vec::new(),
+        inc: control_source_stream.then(|| {
+            crate::net::atp::transport_common::StagedEntryReceive::new(staging_path)
+        }),
+        inc_digest: None,
+        source_write_buffer: Vec::new(),
+        source_write_buffer_offset: None,
+    })
 }
 
 #[cfg(test)]
@@ -12509,62 +12577,19 @@ pub async fn receive_connection_with_options(
         .entries
         .iter()
         .map(|e| {
-            let object_id = entry_object_id(&manifest.transfer_id, e.index);
-            let (staging_path, staging_write_offset, staging_file_len, staging_shared) =
-                receive_staging_layout_for_entry(
-                    e,
-                    &staging_dir,
-                    single_file_fragment_staging.as_deref(),
-                );
-            let (pipeline, entry_source_streaming, source_blocks) = if control_source_stream {
-                (None, false, Vec::new())
-            } else {
-                new_udp_entry_decode_state(
-                    e,
-                    object_id,
-                    symbol_size,
-                    receiver_max_block_size,
-                    hello.max_block_size,
-                    &config,
-                    symbol_auth.as_ref(),
-                    source_streaming,
-                )?
-            };
-            Ok(EntryDecoder {
-                index: e.index,
-                object_id,
-                size: e.size,
-                pipeline,
-                complete: e.size == 0,
-                staging_path: staging_path.clone(),
-                staging_write_offset,
-                staging_file_len,
-                staging_shared,
-                staging_created: false,
-                staging_file: None,
-                staging_cursor: None,
-                staging_unflushed_bytes: 0,
-                cache_staging_file: should_cache_entry_staging_file(
-                    e.size,
-                    manifest.entries.len(),
-                    e.members.len(),
-                ),
-                bytes_written: 0,
-                max_block_size: receiver_max_block_size,
-                source_streaming: entry_source_streaming,
-                source_blocks,
-                pending_decodes: Vec::new(),
-                inc: control_source_stream.then(|| {
-                    crate::net::atp::transport_common::StagedEntryReceive::new(staging_path)
-                }),
-                inc_digest: None,
-                source_write_buffer: if control_source_stream {
-                    Vec::new()
-                } else {
-                    Vec::with_capacity(RQ_SOURCE_STAGE_BUFFER_BYTES)
-                },
-                source_write_buffer_offset: None,
-            })
+            new_receive_entry_decoder(
+                e,
+                &manifest,
+                &staging_dir,
+                single_file_fragment_staging.as_deref(),
+                symbol_size,
+                receiver_max_block_size,
+                hello.max_block_size,
+                &config,
+                symbol_auth.as_ref(),
+                source_streaming,
+                control_source_stream,
+            )
         })
         .collect::<Result<Vec<_>, RqError>>()?;
 
@@ -14248,6 +14273,11 @@ async fn close_cached_entry_staging_file(dec: &mut EntryDecoder) -> Result<(), R
     }
     dec.staging_cursor = None;
     dec.staging_unflushed_bytes = 0;
+    if dec.complete {
+        // Active entries keep their allocation across rounds and repair gaps.
+        // Completed entries cannot accept more source symbols and need no cache.
+        dec.source_write_buffer = Vec::new();
+    }
     Ok(())
 }
 
@@ -14378,6 +14408,19 @@ async fn write_source_staging_range(
         return write_entry_staging_range_unbuffered(dec, offset, data).await;
     }
 
+    if dec.source_write_buffer.capacity() < RQ_SOURCE_STAGE_BUFFER_BYTES {
+        // Only cached entries reach this path, and the cache policy admits at
+        // most 128 entries per manifest. Reserve the full coalescing window on
+        // first use so active streams do not repeatedly grow their buffers.
+        dec.source_write_buffer
+            .try_reserve_exact(RQ_SOURCE_STAGE_BUFFER_BYTES - dec.source_write_buffer.len())
+            .map_err(|error| {
+                RqError::Coding(format!(
+                    "entry {} could not allocate source staging buffer: {error}",
+                    dec.index
+                ))
+            })?;
+    }
     if dec.source_write_buffer.is_empty() {
         dec.source_write_buffer_offset = Some(offset);
     }

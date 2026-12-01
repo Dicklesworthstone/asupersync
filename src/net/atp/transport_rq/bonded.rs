@@ -2752,7 +2752,7 @@ fn bonded_need_entry(
 /// Build one bonded per-entry decoder, isomorphic to the single-source UDP
 /// receive path's decoder construction (`receive_connection`).
 #[allow(clippy::too_many_arguments)]
-fn new_bonded_entry_decoder(
+pub(super) fn new_bonded_entry_decoder(
     e: &ManifestEntry,
     manifest: &TransferManifest,
     staging_dir: &Path,
@@ -2764,48 +2764,19 @@ fn new_bonded_entry_decoder(
     symbol_auth: Option<&SecurityContext>,
     source_streaming: bool,
 ) -> Result<EntryDecoder, RqError> {
-    let object_id = entry_object_id(&manifest.transfer_id, e.index);
-    let (staging_path, staging_write_offset, staging_file_len, staging_shared) =
-        receive_staging_layout_for_entry(e, staging_dir, single_file_fragment_staging);
-    let (pipeline, entry_source_streaming, source_blocks) = new_udp_entry_decode_state(
+    new_receive_entry_decoder(
         e,
-        object_id,
+        manifest,
+        staging_dir,
+        single_file_fragment_staging,
         symbol_size,
         receiver_max_block_size,
         wire_max_block_size,
         config,
         symbol_auth,
         source_streaming,
-    )?;
-    Ok(EntryDecoder {
-        index: e.index,
-        object_id,
-        size: e.size,
-        pipeline,
-        complete: e.size == 0,
-        staging_path,
-        staging_write_offset,
-        staging_file_len,
-        staging_shared,
-        staging_created: false,
-        staging_file: None,
-        staging_cursor: None,
-        staging_unflushed_bytes: 0,
-        cache_staging_file: should_cache_entry_staging_file(
-            e.size,
-            manifest.entries.len(),
-            e.members.len(),
-        ),
-        bytes_written: 0,
-        max_block_size: receiver_max_block_size,
-        source_streaming: entry_source_streaming,
-        source_blocks,
-        pending_decodes: Vec::new(),
-        inc: None,
-        inc_digest: None,
-        source_write_buffer: Vec::with_capacity(RQ_SOURCE_STAGE_BUFFER_BYTES),
-        source_write_buffer_offset: None,
-    })
+        false,
+    )
 }
 
 fn select_bonded_receiver_udp_path(

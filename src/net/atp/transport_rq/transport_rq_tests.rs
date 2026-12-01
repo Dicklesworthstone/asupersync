@@ -11841,6 +11841,341 @@ fn verify_and_commit_rejects_packed_object_with_wrong_member_sha() {
     assert!(!dest.path().join("payload/b.txt").exists());
 }
 
+const RQ_STAGING_BUFFER_TEST_SYMBOL_SIZE: u16 = 4096;
+
+fn rq_staging_buffer_test_manifest(count: usize, size: u64, packed: bool) -> TransferManifest {
+    TransferManifest {
+        transfer_id: "rqstagingbuffer".to_string(),
+        root_name: "payload".to_string(),
+        is_directory: true,
+        total_bytes: u64::try_from(count).expect("test count fits") * size,
+        merkle_root_hex: "ab".repeat(32),
+        metadata: None,
+        delta_manifest: None,
+        entries: (0..count)
+            .map(|index| ManifestEntry {
+                index: u32::try_from(index).expect("test index fits"),
+                rel_path: format!("entry{index}"),
+                size,
+                sha256_hex: "ab".repeat(32),
+                members: if packed {
+                    (0..2)
+                        .map(|member| PackedMember {
+                            rel_path: format!("member{index}_{member}"),
+                            offset: member * (size / 2),
+                            len: size / 2,
+                            sha256_hex: "ab".repeat(32),
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                },
+                fragment: None,
+            })
+            .collect(),
+    }
+}
+
+fn rq_staging_buffer_test_decoder(
+    entry: &ManifestEntry,
+    manifest: &TransferManifest,
+    staging_dir: &Path,
+    bonded: bool,
+) -> EntryDecoder {
+    let config = RqConfig::default();
+    let block_size = RQ_SOURCE_STAGE_BUFFER_BYTES;
+    let wire_block_size = u64::try_from(block_size).expect("test block size fits");
+    if bonded {
+        super::bonded::new_bonded_entry_decoder(
+            entry,
+            manifest,
+            staging_dir,
+            None,
+            RQ_STAGING_BUFFER_TEST_SYMBOL_SIZE,
+            block_size,
+            wire_block_size,
+            &config,
+            None,
+            true,
+        )
+    } else {
+        new_receive_entry_decoder(
+            entry,
+            manifest,
+            staging_dir,
+            None,
+            RQ_STAGING_BUFFER_TEST_SYMBOL_SIZE,
+            block_size,
+            wire_block_size,
+            &config,
+            None,
+            true,
+            false,
+        )
+    }
+    .expect("production receive constructor")
+}
+
+/// br-asupersync-w9yojl: valid, tiny manifest entries must not each reserve a
+/// 256 KiB source-write buffer before any payload arrives.
+#[test]
+fn rq_staging_buffers_are_bounded_for_ordinary_and_bonded_manifests() {
+    let limit = ENTRY_STAGING_FILE_CACHE_MAX_ENTRIES;
+    for (count, size, packed, cached) in [
+        (limit + 1, 0, false, false),
+        (limit + 1, 8192, false, false),
+        (limit + 1, 8192, true, false),
+        (limit + 1, ENTRY_STAGING_FILE_CACHE_MIN_BYTES, false, false),
+        (limit, ENTRY_STAGING_FILE_CACHE_MIN_BYTES, false, true),
+        (limit, 8192, true, true),
+        (1, 8192, false, false),
+    ] {
+        let manifest = rq_staging_buffer_test_manifest(count, size, packed);
+        validate_manifest(&manifest, &RqConfig::default()).expect("admissible manifest");
+        assert!(
+            serde_json::to_vec(&manifest).expect("manifest JSON").len()
+                < usize::try_from(MAX_FRAME_SIZE).expect("frame limit fits")
+        );
+        for bonded in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let mut decoders: Vec<_> = manifest
+                .entries
+                .iter()
+                .map(|entry| rq_staging_buffer_test_decoder(entry, &manifest, dir.path(), bonded))
+                .collect();
+            assert!(decoders.iter().all(|decoder| {
+                decoder.cache_staging_file == cached
+                    && decoder.source_write_buffer.capacity() == 0
+            }));
+            if size == 0 {
+                continue;
+            }
+            let payload = vec![0x31; usize::from(RQ_STAGING_BUFFER_TEST_SYMBOL_SIZE)];
+            for decoder in &mut decoders {
+                let source = ParsedDatagram {
+                    entry: decoder.index,
+                    sbn: 0,
+                    esi: 0,
+                    kind: SymbolKind::Source,
+                    auth_tag: None,
+                    payload_len: payload.len(),
+                    header_len: 0,
+                };
+                assert!(
+                    futures_lite::future::block_on(persist_source_symbol(
+                        decoder,
+                        &source,
+                        &payload,
+                        RQ_STAGING_BUFFER_TEST_SYMBOL_SIZE,
+                    ))
+                    .expect("persist first source symbol")
+                );
+                assert_eq!(
+                    decoder.source_write_buffer.capacity(),
+                    if cached {
+                        RQ_SOURCE_STAGE_BUFFER_BYTES
+                    } else {
+                        0
+                    }
+                );
+            }
+            assert!(
+                decoders
+                    .iter()
+                    .map(|decoder| decoder.source_write_buffer.capacity())
+                    .sum::<usize>()
+                    <= limit * RQ_SOURCE_STAGE_BUFFER_BYTES
+            );
+        }
+    }
+}
+
+#[test]
+fn rq_staging_buffers_reuse_active_capacity_and_release_after_mixed_completion() {
+    let symbol_size = RQ_STAGING_BUFFER_TEST_SYMBOL_SIZE;
+    let block_size = RQ_SOURCE_STAGE_BUFFER_BYTES;
+    let manifest = rq_staging_buffer_test_manifest(1, ENTRY_STAGING_FILE_CACHE_MIN_BYTES, false);
+    let source_payload = vec![0x31; usize::from(symbol_size)];
+    for bonded in [false, true] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut decoder =
+            rq_staging_buffer_test_decoder(&manifest.entries[0], &manifest, dir.path(), bonded);
+        let source = ParsedDatagram {
+            entry: 0,
+            sbn: 0,
+            esi: 0,
+            kind: SymbolKind::Source,
+            auth_tag: None,
+            payload_len: source_payload.len(),
+            header_len: 0,
+        };
+        assert_eq!(decoder.source_write_buffer.capacity(), 0);
+        for esi in 0..block_size / usize::from(symbol_size) {
+            let packet = ParsedDatagram {
+                esi: u32::try_from(esi).expect("test ESI fits"),
+                ..source
+            };
+            assert!(
+                futures_lite::future::block_on(persist_source_symbol(
+                    &mut decoder,
+                    &packet,
+                    &source_payload,
+                    symbol_size,
+                ))
+                .expect("persist first source block")
+            );
+            assert_eq!(decoder.source_write_buffer.capacity(), block_size);
+        }
+        assert!(!decoder.complete);
+        assert!(decoder.source_write_buffer.is_empty());
+        let allocation = decoder.source_write_buffer.as_ptr();
+        futures_lite::future::block_on(flush_cached_entry_staging_file(&mut decoder))
+            .expect("round-boundary flush");
+        assert_eq!(decoder.source_write_buffer.as_ptr(), allocation);
+        assert!(decoder.staging_file.is_some());
+
+        // A hole forces the first run to disk, retaining the same allocation.
+        for esi in [0, 2] {
+            let packet = ParsedDatagram {
+                sbn: 1,
+                esi,
+                ..source
+            };
+            assert!(
+                futures_lite::future::block_on(persist_source_symbol(
+                    &mut decoder,
+                    &packet,
+                    &source_payload,
+                    symbol_size,
+                ))
+                .expect("persist source around a hole")
+            );
+            assert_eq!(decoder.source_write_buffer.as_ptr(), allocation);
+        }
+        assert_eq!(decoder.source_write_buffer.len(), source_payload.len());
+        assert_eq!(
+            decoder.source_write_buffer_offset,
+            Some(block_size as u64 + 2 * u64::from(symbol_size))
+        );
+
+        // Buffer a different block. Decoding block 1 must first flush that
+        // pending source data at block 2's offset, without dropping the cache.
+        let pending = ParsedDatagram { sbn: 2, ..source };
+        let pending_payload = vec![0x61; usize::from(symbol_size)];
+        assert!(
+            futures_lite::future::block_on(persist_source_symbol(
+                &mut decoder,
+                &pending,
+                &pending_payload,
+                symbol_size,
+            ))
+            .expect("persist pending source")
+        );
+        futures_lite::future::block_on(persist_decoded_block(
+            &mut decoder,
+            1,
+            &vec![0x51; block_size],
+        ))
+        .expect("repair source hole");
+        assert_eq!(decoder.source_write_buffer.as_ptr(), allocation);
+        futures_lite::future::block_on(flush_cached_entry_staging_file(&mut decoder))
+            .expect("flush repaired block");
+        let staged = std::fs::read(&decoder.staging_path).expect("read mixed staging");
+        assert!(staged[..block_size].iter().all(|byte| *byte == 0x31));
+        assert_eq!(
+            &staged[2 * block_size..2 * block_size + pending_payload.len()],
+            pending_payload.as_slice()
+        );
+        for (sbn, byte) in [(2, 0x61), (3, 0x71)] {
+            futures_lite::future::block_on(persist_decoded_block(
+                &mut decoder,
+                sbn,
+                &vec![byte; block_size],
+            ))
+            .expect("finish mixed source and repair receive");
+        }
+        assert!(decoder.complete);
+        assert_eq!(decoder.bytes_written, manifest.total_bytes);
+        assert!(decoder.staging_file.is_none());
+        assert!(decoder.source_write_buffer.is_empty());
+        assert_eq!(decoder.source_write_buffer.capacity(), 0);
+        assert_eq!(decoder.source_write_buffer_offset, None);
+
+        let completed = std::fs::read(&decoder.staging_path).expect("read completed staging");
+        for (block, byte) in completed.chunks(block_size).zip([0x31, 0x51, 0x61, 0x71]) {
+            assert!(block.iter().all(|actual| *actual == byte));
+        }
+        for kind in [SymbolKind::Source, SymbolKind::Repair] {
+            let late = ParsedDatagram {
+                sbn: 3,
+                kind,
+                ..source
+            };
+            assert!(
+                !futures_lite::future::block_on(feed_symbol(
+                    &mut decoder,
+                    &late,
+                    &source_payload,
+                    symbol_size,
+                    None,
+                ))
+                .expect("late source or repair is ignored")
+            );
+            assert_eq!(decoder.source_write_buffer.capacity(), 0);
+        }
+        assert_eq!(
+            std::fs::read(&decoder.staging_path).expect("read after late symbols"),
+            completed
+        );
+    }
+}
+
+#[test]
+fn rq_staging_buffers_bypass_direct_writes_and_control_source_streams() {
+    let manifest = rq_staging_buffer_test_manifest(1, ENTRY_STAGING_FILE_CACHE_MIN_BYTES, false);
+    let data = vec![0x91; RQ_SOURCE_STAGE_BUFFER_BYTES];
+    for bonded in [false, true] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut decoder =
+            rq_staging_buffer_test_decoder(&manifest.entries[0], &manifest, dir.path(), bonded);
+        futures_lite::future::block_on(write_source_staging_range(&mut decoder, 0, &data))
+            .expect("direct full-window write");
+        assert!(decoder.cache_staging_file);
+        assert_eq!(decoder.source_write_buffer.capacity(), 0);
+        assert_eq!(decoder.source_write_buffer_offset, None);
+        futures_lite::future::block_on(close_cached_entry_staging_file(&mut decoder))
+            .expect("close direct write");
+        assert_eq!(
+            &std::fs::read(&decoder.staging_path).expect("read direct write")[..data.len()],
+            data.as_slice()
+        );
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut decoder = new_receive_entry_decoder(
+        &manifest.entries[0],
+        &manifest,
+        dir.path(),
+        None,
+        RQ_STAGING_BUFFER_TEST_SYMBOL_SIZE,
+        RQ_SOURCE_STAGE_BUFFER_BYTES,
+        RQ_SOURCE_STAGE_BUFFER_BYTES as u64,
+        &RqConfig::default(),
+        None,
+        true,
+        true,
+    )
+    .expect("control-source constructor");
+    assert!(decoder.pipeline.is_none());
+    assert!(!decoder.source_streaming);
+    assert!(decoder.source_blocks.is_empty());
+    assert!(decoder.inc.is_some());
+    futures_lite::future::block_on(write_entry_staging_range(&mut decoder, 0, &data))
+        .expect("control-source staging write");
+    assert_eq!(decoder.source_write_buffer.capacity(), 0);
+    assert_eq!(decoder.source_write_buffer_offset, None);
+}
+
 #[test]
 fn peer_geometry_is_checked_before_it_sizes_receive_state() {
     // Zero sizes can never be received.
