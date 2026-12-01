@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use crate::atp::object::MetadataPolicy;
 use crate::atp::safety::validate_portable_path_component;
 
+use super::filter::FilterSet;
 use super::metadata::{PathLinkKind, classify_path_link_sync};
 use super::source_io;
 use super::streaming::{SourceEntry, StreamingError};
@@ -35,6 +36,9 @@ struct DirectoryScan {
     inner: Option<ReadDir>,
     children: Vec<Child>,
     preserve_symlinks: bool,
+    prefix: String,
+    filter: FilterSet,
+    has_entries: bool,
 }
 
 fn source_error(path: &Path, error: impl std::fmt::Display) -> StreamingError {
@@ -59,6 +63,9 @@ impl DirectoryScan {
             inner: Some(inner),
             children: Vec::new(),
             preserve_symlinks,
+            prefix: String::new(),
+            filter: FilterSet::new(),
+            has_entries: false,
         })
     }
 
@@ -75,7 +82,25 @@ impl DirectoryScan {
                 break;
             };
             let entry = entry.map_err(|e| source_error(&self.dir, e))?;
+            self.has_entries = true;
             let path = entry.path();
+            if !self.filter.is_empty() {
+                // Match names before portable validation and link inspection.
+                // An excluded subtree may contain unreadable or non-portable
+                // entries; none of them should be inspected by this transfer.
+                let raw_name = entry.file_name();
+                let name = raw_name.to_string_lossy();
+                let rel_path = if self.prefix.is_empty() {
+                    name.into_owned()
+                } else {
+                    format!("{}/{name}", self.prefix)
+                };
+                let file_type = entry.file_type().map_err(|e| source_error(&path, e))?;
+                let is_dir = file_type.is_dir() && !file_type.is_symlink();
+                if !self.filter.is_included(&rel_path, is_dir) {
+                    continue;
+                }
+            }
             let link_kind = classify_path_link_sync(&path).map_err(|e| source_error(&path, e))?;
             let name = entry
                 .file_name()
@@ -122,16 +147,48 @@ async fn read_children(dir: &Path, preserve_symlinks: bool) -> Result<Vec<Child>
     Ok(scan.children)
 }
 
+async fn read_children_filtered(
+    dir: &Path,
+    prefix: &str,
+    preserve_symlinks: bool,
+    filter: &FilterSet,
+) -> Result<(Vec<Child>, bool), StreamingError> {
+    if filter.is_empty() {
+        let children = read_children(dir, preserve_symlinks).await?;
+        let physically_empty = children.is_empty();
+        return Ok((children, physically_empty));
+    }
+    let owned_dir = dir.to_path_buf();
+    let prefix = prefix.to_string();
+    let filter = filter.clone();
+    let mut scan = source_io::run(dir, "fs", move || {
+        Ok(DirectoryScan::open(owned_dir, preserve_symlinks)
+            .map(|mut scan| {
+                scan.prefix = prefix;
+                scan.filter = filter;
+                scan
+            })
+            .and_then(DirectoryScan::advance))
+    })
+    .await??;
+    while scan.inner.is_some() {
+        scan = source_io::run(dir, "fs", move || Ok(scan.advance())).await??;
+    }
+    Ok((scan.children, !scan.has_entries))
+}
+
 pub(super) async fn collect_dir(
     dir: &Path,
     prefix: String,
     policy: &MetadataPolicy,
+    filter: &FilterSet,
     out: &mut Vec<SourceEntry>,
 ) -> Result<(), StreamingError> {
     let mut pending = vec![(dir.to_path_buf(), prefix)];
     while let Some((dir, prefix)) = pending.pop() {
-        let children = read_children(&dir, policy.preserve_symlinks).await?;
-        if children.is_empty() && !prefix.is_empty() {
+        let (children, physically_empty) =
+            read_children_filtered(&dir, &prefix, policy.preserve_symlinks, filter).await?;
+        if physically_empty && !prefix.is_empty() {
             out.push(SourceEntry {
                 rel_path: prefix,
                 abs_path: dir,

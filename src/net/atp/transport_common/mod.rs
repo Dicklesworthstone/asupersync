@@ -37,7 +37,7 @@ pub use metadata::{
     FileKind, MetadataApplyReport, SimilaritySignature, ZeroScanDecision, ZeroScanEntry,
     ZeroScanFingerprint, ZeroScanHashReason, ZeroScanPlan, ZeroScanPolicy, ZeroScanPrefilter,
     apply_entry_metadata, apply_entry_metadata_sync, capture_directory_metadata_manifest,
-    metadata_commitment, read_entry_metadata,
+    capture_directory_metadata_manifest_filtered, metadata_commitment, read_entry_metadata,
 };
 pub use mirror::{
     MirrorEntryKind, MirrorError, MirrorExtra, MirrorPolicy, MirrorReport, mirror_dest,
@@ -53,9 +53,11 @@ pub use multisource::{
 };
 pub use progress::{
     PlanEntry, PlanError, ProgressSnapshot, TransferPlan, TransferProgress, plan_transfer,
+    plan_transfer_filtered,
 };
 pub use streaming::{
     EntryDigest, SourceEntry, StagedEntryReceive, StreamingError, collect_entries,
-    flat_merkle_root_from_digests, flat_merkle_root_from_slices, flat_merkle_root_v2_from_digests,
+    collect_entries_with_policy_filtered, flat_merkle_root_from_digests,
+    flat_merkle_root_from_slices, flat_merkle_root_v2_from_digests,
     flat_merkle_root_v2_from_slices, hash_file_streaming, hex_encode,
 };

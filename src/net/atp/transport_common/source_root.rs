@@ -11,6 +11,7 @@ use std::path::Path;
 use crate::atp::object::MetadataPolicy;
 use crate::atp::safety::validate_portable_path_component;
 
+use super::filter::FilterSet;
 use super::metadata::{PathLinkKind, classify_path_link_sync};
 use super::source_io;
 use super::source_walk::collect_dir;
@@ -60,6 +61,7 @@ fn inspect_root(root: &Path, preserve_symlinks: bool) -> Result<(String, bool), 
 pub(super) async fn collect_entries_with_policy(
     root: &Path,
     policy: &MetadataPolicy,
+    filter: &FilterSet,
 ) -> Result<(String, bool, Vec<SourceEntry>), StreamingError> {
     let owned_root = root.to_path_buf();
     let preserve_symlinks = policy.preserve_symlinks;
@@ -72,10 +74,16 @@ pub(super) async fn collect_entries_with_policy(
     .await??;
     let entries = if is_directory {
         let mut entries = Vec::new();
-        collect_dir(root, String::new(), policy, &mut entries).await?;
+        collect_dir(root, String::new(), policy, filter, &mut entries).await?;
         entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
         entries
     } else {
+        if !filter.is_included(&name, false) {
+            return Err(source_error(
+                root,
+                "single-file source is excluded by filters",
+            ));
+        }
         vec![SourceEntry {
             rel_path: name.clone(),
             abs_path: root.to_path_buf(),

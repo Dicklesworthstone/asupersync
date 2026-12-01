@@ -38,6 +38,7 @@ use crate::atp::object::MetadataPolicy;
 use crate::atp::safety::validate_portable_path_component;
 use crate::util::entropy::{EntropySource, OsEntropy};
 
+use super::filter::FilterSet;
 use super::streaming::{StreamingError, hex_encode};
 
 #[cfg(any(windows, test))]
@@ -2377,16 +2378,40 @@ pub async fn capture_directory_metadata_manifest(
     root: &Path,
     policy: &MetadataPolicy,
 ) -> Result<DirectoryMetadataManifest, StreamingError> {
+    capture_directory_metadata_manifest_filtered(root, policy, &FilterSet::new()).await
+}
+
+/// Capture directory metadata for the source topology selected by `filter`.
+///
+/// The root's metadata is always preserved. Excluded directories are pruned
+/// before descent, and excluded children are skipped before portable-name
+/// validation. Non-root entries describe only strict ancestors of selected
+/// leaves; physical empty directories carry their own leaf metadata instead.
+/// Directories whose contents are all excluded do not become phantom entries.
+///
+/// # Errors
+///
+/// Returns the same errors as [`capture_directory_metadata_manifest`] for
+/// selected paths. Excluded subtrees need not be readable or portable.
+pub async fn capture_directory_metadata_manifest_filtered(
+    root: &Path,
+    policy: &MetadataPolicy,
+    filter: &FilterSet,
+) -> Result<DirectoryMetadataManifest, StreamingError> {
     refuse_if_blocking_forbidden()?;
     let root = root.to_path_buf();
     let policy = policy.clone();
-    crate::runtime::spawn_blocking(move || capture_directory_metadata_manifest_sync(&root, &policy))
-        .await
+    let filter = filter.clone();
+    crate::runtime::spawn_blocking(move || {
+        capture_directory_metadata_manifest_sync(&root, &policy, &filter)
+    })
+    .await
 }
 
 fn capture_directory_metadata_manifest_sync(
     root: &Path,
     policy: &MetadataPolicy,
+    filter: &FilterSet,
 ) -> Result<DirectoryMetadataManifest, StreamingError> {
     let root_frame = open_directory_metadata_walk_frame(root.to_path_buf(), String::new())?;
     let root_metadata = read_entry_metadata_sync(root, policy)?;
@@ -2400,7 +2425,7 @@ fn capture_directory_metadata_manifest_sync(
         root: metadata_has_fidelity_fields(&root_metadata).then_some(root_metadata),
         entries: Vec::new(),
     };
-    capture_directory_metadata_children_sync(root_frame, policy, &mut manifest.entries)?;
+    capture_directory_metadata_children_sync(root_frame, policy, filter, &mut manifest.entries)?;
     manifest
         .entries
         .sort_by(|left, right| left.rel_path.cmp(&right.rel_path));
@@ -2509,9 +2534,11 @@ fn open_directory_metadata_walk_frame(
 fn capture_directory_metadata_children_sync(
     root_frame: DirectoryMetadataWalkFrame,
     policy: &MetadataPolicy,
+    filter: &FilterSet,
     out: &mut Vec<DirectoryMetadataEntry>,
 ) -> Result<(), StreamingError> {
     let mut stack = vec![root_frame];
+    let mut represented_directories = BTreeSet::new();
     while let Some(frame) = stack.last_mut() {
         if frame.next_child == frame.children.len() {
             stack.pop();
@@ -2520,6 +2547,22 @@ fn capture_directory_metadata_children_sync(
         let child = &frame.children[frame.next_child];
         frame.next_child += 1;
         let path = child.path();
+        if !filter.is_empty() {
+            let raw_name = child.file_name();
+            let name = raw_name.to_string_lossy();
+            let rel_path = if frame.rel_path.is_empty() {
+                name.into_owned()
+            } else {
+                format!("{}/{name}", frame.rel_path)
+            };
+            let file_type = child
+                .file_type()
+                .map_err(|error| StreamingError::new(format!("{}: {error}", path.display())))?;
+            let is_dir = file_type.is_dir() && !file_type.is_symlink();
+            if !filter.is_included(&rel_path, is_dir) {
+                continue;
+            }
+        }
         let name = child.file_name().into_string().map_err(|_| {
             StreamingError::new(format!(
                 "{}: source directory name is not valid Unicode",
@@ -2532,11 +2575,21 @@ fn capture_directory_metadata_children_sync(
                 path.display()
             ))
         })?;
+        let rel_path = if frame.rel_path.is_empty() {
+            name
+        } else {
+            format!("{}/{name}", frame.rel_path)
+        };
         match classify_path_link_sync(&path)
             .map_err(|error| StreamingError::new(format!("{}: {error}", path.display())))?
         {
             PathLinkKind::NotLink => {}
-            PathLinkKind::Symlink(_) => continue,
+            PathLinkKind::Symlink(_) => {
+                if !filter.is_empty() {
+                    record_directory_metadata_ancestors(&rel_path, &mut represented_directories);
+                }
+                continue;
+            }
             PathLinkKind::UnsupportedReparse => {
                 return Err(StreamingError::new(format!(
                     "{}: unsupported Windows reparse point",
@@ -2549,13 +2602,11 @@ fn capture_directory_metadata_children_sync(
             .map_err(|error| StreamingError::new(format!("{}: {error}", path.display())))?
             .is_dir()
         {
+            if !filter.is_empty() {
+                record_directory_metadata_ancestors(&rel_path, &mut represented_directories);
+            }
             continue;
         }
-        let rel_path = if frame.rel_path.is_empty() {
-            name
-        } else {
-            format!("{}/{name}", frame.rel_path)
-        };
         let child_frame = open_directory_metadata_walk_frame(path.clone(), rel_path.clone())?;
         // Empty directories already travel as explicit zero-content entries;
         // only otherwise-implicit non-empty directories belong here.
@@ -2564,10 +2615,23 @@ fn capture_directory_metadata_children_sync(
             if metadata_has_fidelity_fields(&metadata) {
                 out.push(DirectoryMetadataEntry { rel_path, metadata });
             }
+        } else if !filter.is_empty() {
+            record_directory_metadata_ancestors(&rel_path, &mut represented_directories);
         }
         stack.push(child_frame);
     }
+    if !filter.is_empty() {
+        out.retain(|entry| represented_directories.contains(&entry.rel_path));
+    }
     Ok(())
+}
+
+fn record_directory_metadata_ancestors(path: &str, directories: &mut BTreeSet<String>) {
+    let mut current = path;
+    while let Some((parent, _)) = current.rsplit_once('/') {
+        directories.insert(parent.to_string());
+        current = parent;
+    }
 }
 
 /// Synchronous core of [`read_entry_metadata`].

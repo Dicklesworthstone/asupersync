@@ -1,5 +1,29 @@
 use super::*;
 
+#[test]
+fn filtered_single_file_refuses_before_connecting() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("private.txt");
+    std::fs::write(&source, b"must never be sent").unwrap();
+    let filter = FilterSet::with_rules(vec![
+        crate::net::atp::transport_common::FilterRule::exclude("private.txt"),
+    ]);
+    let outcome = futures_lite::future::block_on(send_path_with_options(
+        &Cx::for_testing(),
+        "127.0.0.1:0".parse().unwrap(),
+        &source,
+        TransferConfig::default(),
+        "sender",
+        &filter,
+        SendOptions::new(),
+        |_, _| {},
+    ));
+    assert!(
+        matches!(outcome, Err(TransportError::Source(message)) if message.contains("single-file source is excluded")),
+        "an excluded single-file source must fail before reaching the unusable peer"
+    );
+}
+
 /// Test scratch dir whose path has no symlinked ancestors.
 ///
 /// macOS `$TMPDIR` lives under `/var`, and `/var -> /private/var` is an

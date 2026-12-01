@@ -352,7 +352,26 @@ pub async fn collect_entries_with_policy(
     root: &Path,
     policy: &MetadataPolicy,
 ) -> Result<(String, bool, Vec<SourceEntry>), StreamingError> {
-    super::source_root::collect_entries_with_policy(root, policy).await
+    collect_entries_with_policy_filtered(root, policy, &super::FilterSet::new()).await
+}
+
+/// Discover selected source entries, pruning excluded directories before descent.
+///
+/// Patterns match paths relative to a directory source, or the basename of a
+/// single-file source. Filtering precedes portable-name validation of child
+/// entries, metadata capture, and content reads. Selected physical empty
+/// directories remain entries; directories emptied only by exclusions do not.
+///
+/// # Errors
+///
+/// Returns the same source errors as [`collect_entries_with_policy`] for selected
+/// paths, or an error when an explicitly named single-file source is excluded.
+pub async fn collect_entries_with_policy_filtered(
+    root: &Path,
+    policy: &MetadataPolicy,
+    filter: &super::FilterSet,
+) -> Result<(String, bool, Vec<SourceEntry>), StreamingError> {
+    super::source_root::collect_entries_with_policy(root, policy, filter).await
 }
 
 /// Stream a file off disk, computing its size, content id, and plain SHA-256

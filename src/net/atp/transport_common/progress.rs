@@ -25,10 +25,11 @@ use sha2::{Digest, Sha256};
 use crate::atp::object::{ContentId, MetadataPolicy, ObjectId};
 use crate::cx::Cx;
 
+use super::filter::FilterSet;
 use super::metadata::{FileKind, HardlinkIdentity, inode_key_if_regular, read_entry_metadata};
 use super::streaming::{
-    EntryDigest, StreamingError, collect_entries_with_policy, flat_merkle_root_from_digests,
-    hash_file_streaming, hex_encode,
+    EntryDigest, StreamingError, collect_entries_with_policy_filtered,
+    flat_merkle_root_from_digests, hash_file_streaming, hex_encode,
 };
 
 /// One file in a [`TransferPlan`].
@@ -101,10 +102,39 @@ pub async fn plan_transfer(
     metadata_policy: &MetadataPolicy,
     preserve_hardlinks: bool,
 ) -> Result<TransferPlan, PlanError> {
+    plan_transfer_filtered(
+        cx,
+        source,
+        chunk_size,
+        metadata_policy,
+        preserve_hardlinks,
+        &FilterSet::new(),
+    )
+    .await
+}
+
+/// Compute a dry-run plan for only the source entries selected by `filter`.
+///
+/// Excluded subtrees are not entered, and excluded files are never opened for
+/// content. The selected set determines sizes, hardlink primaries, hashes, and
+/// the merkle root. An empty filter is identical to [`plan_transfer`].
+///
+/// # Errors
+///
+/// Returns [`PlanError::Source`] for invalid selected paths or an excluded
+/// single-file source, and [`PlanError::Cancelled`] when `cx` is cancelled.
+pub async fn plan_transfer_filtered(
+    cx: &Cx,
+    source: &Path,
+    chunk_size: usize,
+    metadata_policy: &MetadataPolicy,
+    preserve_hardlinks: bool,
+    filter: &FilterSet,
+) -> Result<TransferPlan, PlanError> {
     cx.checkpoint().map_err(|_| PlanError::Cancelled)?;
 
     let (root_name, is_directory, entries) =
-        collect_entries_with_policy(source, metadata_policy).await?;
+        collect_entries_with_policy_filtered(source, metadata_policy, filter).await?;
 
     let mut read_buf = vec![0u8; chunk_size.max(1)];
     let mut digests: Vec<EntryDigest> = Vec::with_capacity(entries.len());

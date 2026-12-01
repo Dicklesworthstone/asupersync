@@ -79,14 +79,16 @@ use crate::net::atp::transport_common::metadata::{
 use crate::net::atp::transport_common::metadata::{
     SyncedStagedFile, sync_staged_regular_file_sync,
 };
-use crate::net::atp::transport_common::streaming::collect_entries_with_policy;
+use crate::net::atp::transport_common::streaming::{
+    collect_entries_with_policy, collect_entries_with_policy_filtered,
+};
 use crate::net::atp::transport_common::{
     DeltaChunkWire, DeltaManifestWire, DeltaObjectRequest, DeltaWireMode,
     DirectoryMetadataManifest, EntryDigest, EntryMetadata, FileKind, FilterSet,
     MetadataApplyReport, MirrorError, MirrorPolicy, SourceEntry, StagedEntryReceive,
     StreamingError, apply_entry_metadata, capture_directory_metadata_manifest,
-    flat_merkle_root_from_digests, hash_file_streaming, hex_encode, metadata_commitment,
-    mirror_dest, read_entry_metadata,
+    capture_directory_metadata_manifest_filtered, flat_merkle_root_from_digests,
+    hash_file_streaming, hex_encode, metadata_commitment, mirror_dest, read_entry_metadata,
 };
 // Owned-graph merkle helpers (`build_flat_graph`, `flat_merkle_root_from_slices`)
 // are now test-only differential oracles for the streaming digest path, so their
@@ -3881,16 +3883,14 @@ pub async fn send_path_with_options(
     sender_validation::validate_config(&config)?;
     let bandwidth = BandwidthLimiter::new(options.bwlimit_bps)?;
 
-    let (root_name, is_directory, mut entries) =
-        collect_entries_with_policy(source, &config.metadata_policy).await?;
-    if !filter.is_empty() {
-        entries.retain(|entry| filter.is_path_included(&entry.rel_path));
-    }
+    let (root_name, is_directory, entries) =
+        collect_entries_with_policy_filtered(source, &config.metadata_policy, filter).await?;
     let represented_directories =
         strict_ancestor_paths(entries.iter().map(|entry| entry.rel_path.as_str()));
     let directory_metadata = if is_directory {
         let mut directory_metadata =
-            capture_directory_metadata_manifest(source, &config.metadata_policy).await?;
+            capture_directory_metadata_manifest_filtered(source, &config.metadata_policy, filter)
+                .await?;
         directory_metadata
             .entries
             .retain(|directory| represented_directories.contains(&directory.rel_path));
