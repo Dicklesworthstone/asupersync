@@ -6382,3 +6382,544 @@ fn gen_server_trapping_link_delivers_the_exit_and_keeps_the_server_running() {
         "gen_server_trapping_link_delivers_the_exit_and_keeps_the_server_running"
     );
 }
+
+// Readiness is an observation of initialization, independent of result ownership.
+mod readiness {
+    use super::*;
+    use crate::sync::atomic::AtomicBool;
+
+    #[derive(Debug, Default)]
+    struct Probe {
+        start: Option<oneshot::Receiver<()>>,
+        stop: Option<oneshot::Receiver<()>>,
+        entered_start: Arc<AtomicBool>,
+        entered_stop: Arc<AtomicBool>,
+        initialized: bool,
+        handled: usize,
+        panic_start: bool,
+        panic_stop: bool,
+    }
+
+    impl GenServer for Probe {
+        type Call = ();
+        type Reply = usize;
+        type Cast = u8;
+        type Info = SystemMsg;
+
+        fn on_start(&mut self, cx: &Cx) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            let cx = cx.clone();
+            Box::pin(async move {
+                self.entered_start.store(true, Ordering::Release);
+                if let Some(mut start) = self.start.take() {
+                    if start.recv(&cx).await.is_err() {
+                        return;
+                    }
+                }
+                assert!(!self.panic_start, "readiness startup panic");
+                self.initialized = true;
+            })
+        }
+
+        fn handle_call(
+            &mut self,
+            _cx: &Cx,
+            _request: (),
+            reply: Reply<usize>,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            let _ = reply.send(self.handled);
+            Box::pin(async {})
+        }
+
+        fn handle_cast(
+            &mut self,
+            _cx: &Cx,
+            message: u8,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            assert!(self.initialized, "messages must follow initialization");
+            assert_eq!(message, 0, "readiness handler panic");
+            self.handled += 1;
+            Box::pin(async {})
+        }
+
+        fn on_stop(&mut self, cx: &Cx) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            let cx = cx.clone();
+            Box::pin(async move {
+                self.entered_stop.store(true, Ordering::Release);
+                if let Some(mut stop) = self.stop.take() {
+                    let _ = stop.recv(&cx).await;
+                }
+                assert!(!self.panic_stop, "readiness cleanup panic");
+            })
+        }
+    }
+
+    fn spawn_probe(
+        server: Probe,
+    ) -> (
+        RuntimeState,
+        GenServerHandle<Probe>,
+        crate::runtime::stored_task::StoredTask,
+    ) {
+        let mut state = RuntimeState::new();
+        let root = state.create_root_region(Budget::INFINITE);
+        let scope = crate::cx::Scope::<FailFast>::new(root, Budget::INFINITE);
+        let (handle, stored) = scope
+            .spawn_gen_server(&mut state, &Cx::for_testing(), server, 4)
+            .unwrap();
+        (state, handle, stored)
+    }
+
+    #[test]
+    fn waits_for_initialization_and_clears_before_cleanup_finishes() {
+        let observer = Cx::for_testing();
+        let (start_tx, start) = oneshot::channel();
+        let (stop_tx, stop) = oneshot::channel();
+        let server = Probe {
+            start: Some(start),
+            stop: Some(stop),
+            ..Probe::default()
+        };
+        let entered_start = Arc::clone(&server.entered_start);
+        let entered_stop = Arc::clone(&server.entered_stop);
+        let (_state, mut handle, mut stored) = spawn_probe(server);
+        let reference = handle.server_ref();
+        let server_cx: Cx = Cx::from_inner(handle.inner.upgrade().unwrap());
+        let mut task = Context::from_waker(Waker::noop());
+        let mut dropped = Box::pin(handle.wait_ready(&observer));
+
+        assert!(dropped.as_mut().poll(&mut task).is_pending());
+        assert_eq!(reference.readiness(), GenServerReadiness::Starting);
+        assert!(stored.poll(&mut task).is_pending());
+        assert!(entered_start.load(Ordering::Acquire));
+        assert_eq!(reference.state.load(), ActorState::Running);
+        assert_eq!(reference.readiness(), GenServerReadiness::Starting);
+        drop(dropped);
+        assert!(observer.inner.read().cancel_waker_registrations.is_empty());
+        assert!(!server_cx.is_cancel_requested());
+
+        let mut ready = Box::pin(reference.wait_ready(&observer));
+        assert!(ready.as_mut().poll(&mut task).is_pending());
+        start_tx.send_blocking(()).unwrap();
+        assert!(stored.poll(&mut task).is_pending());
+        assert!(matches!(ready.as_mut().poll(&mut task), Poll::Ready(Ok(()))));
+        drop(ready);
+        assert_eq!(handle.readiness(), GenServerReadiness::Ready);
+        handle.try_cast(0).unwrap();
+        handle.stop();
+        assert_eq!(reference.readiness(), GenServerReadiness::Stopped);
+        assert!(matches!(
+            futures_lite::future::block_on(reference.wait_ready(&observer)),
+            Err(GenServerReadyError::Stopped)
+        ));
+        assert!(stored.poll(&mut task).is_pending());
+        assert!(entered_stop.load(Ordering::Acquire), "cleanup remains in flight");
+        assert!(!handle.is_finished());
+        stop_tx.send_blocking(()).unwrap();
+        assert!(matches!(stored.poll(&mut task), Poll::Ready(Outcome::Ok(()))));
+        let server = futures_lite::future::block_on(handle.join(&observer)).unwrap();
+        assert!(server.initialized);
+        assert_eq!(server.handled, 1);
+        assert!(observer.inner.read().cancel_waker_registrations.is_empty());
+    }
+
+    #[test]
+    fn observers_cancel_independently_and_preserve_ready_result_precedence() {
+        let (_state, mut handle, mut stored) = spawn_probe(Probe::default());
+        let reference = handle.server_ref();
+        let observer = Cx::for_testing();
+        let mut task = Context::from_waker(Waker::noop());
+        let mut first = Box::pin(reference.wait_ready(&observer));
+        let mut second = Box::pin(reference.wait_ready(&observer));
+        assert!(first.as_mut().poll(&mut task).is_pending());
+        assert!(second.as_mut().poll(&mut task).is_pending());
+        assert_eq!(observer.inner.read().cancel_waker_registrations.len(), 2);
+        drop(first);
+        assert_eq!(observer.inner.read().cancel_waker_registrations.len(), 1);
+        observer.cancel_with(CancelKind::User, Some("stop observing GenServer startup"));
+        let Poll::Ready(Err(GenServerReadyError::Cancelled(reason))) =
+            second.as_mut().poll(&mut task)
+        else {
+            panic!("the parked observer must receive its own cancellation");
+        };
+        assert_eq!(reason, observer.cancel_reason().unwrap());
+        drop(second);
+        assert!(observer.inner.read().cancel_waker_registrations.is_empty());
+        assert!(reference.is_alive());
+        assert_eq!(reference.readiness(), GenServerReadiness::Starting);
+
+        assert!(stored.poll(&mut task).is_pending());
+        assert!(futures_lite::future::block_on(handle.wait_ready(&observer)).is_ok());
+        handle.stop();
+        assert!(stored.poll(&mut task).is_ready());
+        let server = futures_lite::future::block_on(handle.join(&observer)).unwrap();
+        assert!(server.initialized, "cancelling observation leaves the server intact");
+    }
+
+    #[test]
+    fn startup_panic_is_repeatably_observable_without_consuming_join() {
+        let (_state, mut handle, mut stored) = spawn_probe(Probe {
+            panic_start: true,
+            ..Probe::default()
+        });
+        let observer = Cx::for_testing();
+        let reference = handle.server_ref();
+        let mut task = Context::from_waker(Waker::noop());
+        let mut wait = Box::pin(reference.wait_ready(&observer));
+        assert!(wait.as_mut().poll(&mut task).is_pending());
+        assert!(matches!(stored.poll(&mut task), Poll::Ready(Outcome::Panicked(_))));
+        assert_eq!(handle.readiness(), GenServerReadiness::Failed);
+        let Poll::Ready(Err(GenServerReadyError::Panicked(panic))) = wait.as_mut().poll(&mut task)
+        else {
+            panic!("initialization panic must wake the existing observer");
+        };
+        assert_eq!(panic.message(), "readiness startup panic");
+        drop(wait);
+        observer.cancel_with(CancelKind::User, Some("cancel after startup failed"));
+        let Err(GenServerReadyError::Panicked(panic)) =
+            futures_lite::future::block_on(handle.wait_ready(&observer))
+        else {
+            panic!("the durable startup failure wins over observer cancellation");
+        };
+        assert_eq!(panic.message(), "readiness startup panic");
+        let Err(JoinError::Panicked(panic)) =
+            futures_lite::future::block_on(handle.join(&observer))
+        else {
+            panic!("readiness must preserve the original panic for join");
+        };
+        assert_eq!(panic.message(), "readiness startup panic");
+    }
+
+    #[test]
+    fn handler_panic_after_readiness_is_not_an_initialization_failure() {
+        let (_state, mut handle, mut stored) = spawn_probe(Probe::default());
+        let observer = Cx::for_testing();
+        let mut task = Context::from_waker(Waker::noop());
+        assert!(stored.poll(&mut task).is_pending());
+        assert!(futures_lite::future::block_on(handle.wait_ready(&observer)).is_ok());
+        handle.try_cast(1).unwrap();
+        assert!(matches!(stored.poll(&mut task), Poll::Ready(Outcome::Panicked(_))));
+        assert_eq!(handle.readiness(), GenServerReadiness::Stopped);
+        assert!(matches!(
+            futures_lite::future::block_on(handle.wait_ready(&observer)),
+            Err(GenServerReadyError::Stopped)
+        ));
+        let Err(JoinError::Panicked(panic)) =
+            futures_lite::future::block_on(handle.join(&observer))
+        else {
+            panic!("the handler panic remains available through join");
+        };
+        assert!(panic.message().contains("readiness handler panic"));
+    }
+
+    #[test]
+    fn cleanup_panic_after_skipped_or_completed_init_is_not_a_startup_failure() {
+        for initialized in [false, true] {
+            let (_state, mut handle, mut stored) = spawn_probe(Probe {
+                panic_stop: true,
+                ..Probe::default()
+            });
+            let observer = Cx::for_testing();
+            let mut task = Context::from_waker(Waker::noop());
+            if initialized {
+                assert!(stored.poll(&mut task).is_pending());
+                assert_eq!(handle.readiness(), GenServerReadiness::Ready);
+            }
+            handle.stop();
+            assert!(matches!(stored.poll(&mut task), Poll::Ready(Outcome::Panicked(_))));
+            assert_eq!(handle.readiness(), GenServerReadiness::Stopped);
+            assert!(matches!(
+                futures_lite::future::block_on(handle.wait_ready(&observer)),
+                Err(GenServerReadyError::Stopped)
+            ));
+            let Err(JoinError::Panicked(panic)) =
+                futures_lite::future::block_on(handle.join(&observer))
+            else {
+                panic!("cleanup failure must remain available through join");
+            };
+            assert_eq!(panic.message(), "readiness cleanup panic");
+        }
+    }
+
+    #[test]
+    fn prestop_and_preabort_never_publish_ready_even_when_buffered_work_needs_init() {
+        for route in 0..3 {
+            let (_state, mut handle, mut stored) = spawn_probe(Probe::default());
+            let observer = Cx::for_testing();
+            if route == 1 {
+                handle.try_cast(0).unwrap();
+            }
+            if route == 2 {
+                handle.abort();
+            } else {
+                handle.stop();
+            }
+            assert_eq!(handle.readiness(), GenServerReadiness::Stopped);
+            let mut task = Context::from_waker(Waker::noop());
+            assert!(matches!(stored.poll(&mut task), Poll::Ready(Outcome::Ok(()))));
+            assert!(matches!(
+                futures_lite::future::block_on(handle.wait_ready(&observer)),
+                Err(GenServerReadyError::Stopped)
+            ));
+            let server = futures_lite::future::block_on(handle.join(&observer)).unwrap();
+            assert_eq!(server.initialized, route == 1);
+            assert_eq!(server.handled, usize::from(route == 1));
+            assert!(server.entered_stop.load(Ordering::Acquire));
+        }
+    }
+
+    #[test]
+    fn cancellation_while_initializing_wakes_observer_and_preserves_cleanup_result() {
+        let (_start_tx, start) = oneshot::channel();
+        let (_state, mut handle, mut stored) = spawn_probe(Probe {
+            start: Some(start),
+            ..Probe::default()
+        });
+        let observer = Cx::for_testing();
+        let reference = handle.server_ref();
+        let mut task = Context::from_waker(Waker::noop());
+        assert!(stored.poll(&mut task).is_pending());
+        let mut wait = Box::pin(reference.wait_ready(&observer));
+        assert!(wait.as_mut().poll(&mut task).is_pending());
+        let server_cx: Cx = Cx::from_inner(handle.inner.upgrade().unwrap());
+        server_cx.cancel_with(CancelKind::User, Some("cancel during initialization"));
+        assert!(matches!(stored.poll(&mut task), Poll::Ready(Outcome::Ok(()))));
+        assert!(matches!(
+            wait.as_mut().poll(&mut task),
+            Poll::Ready(Err(GenServerReadyError::Stopped))
+        ));
+        drop(wait);
+        let server = futures_lite::future::block_on(handle.join(&observer)).unwrap();
+        assert!(!server.initialized);
+        assert!(server.entered_stop.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn dropped_unpolled_task_seals_inputs_before_waking_all_observers() {
+        struct SealWake {
+            sender: mpsc::Sender<Envelope<Probe>>,
+            system: Arc<SystemLane<Probe>>,
+            count: Arc<AtomicUsize>,
+            panic_on_wake: bool,
+        }
+        impl std::task::Wake for SealWake {
+            fn wake(self: Arc<Self>) {
+                self.wake_by_ref();
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                assert!(self.sender.is_closed(), "mailbox must already be sealed");
+                assert!(self.system.inner.lock().closed, "system lane must already be sealed");
+                self.count.fetch_add(1, Ordering::SeqCst);
+                assert!(!self.panic_on_wake, "planted GenServer readiness wake panic");
+            }
+        }
+
+        let (_state, mut handle, stored) = spawn_probe(Probe::default());
+        let reference = handle.server_ref();
+        let observer = Cx::for_testing();
+        let count = Arc::new(AtomicUsize::new(0));
+        let panic_waker = Waker::from(Arc::new(SealWake {
+            sender: handle.sender.clone(),
+            system: Arc::clone(&handle.system),
+            count: Arc::clone(&count),
+            panic_on_wake: true,
+        }));
+        let good_waker = Waker::from(Arc::new(SealWake {
+            sender: handle.sender.clone(),
+            system: Arc::clone(&handle.system),
+            count: Arc::clone(&count),
+            panic_on_wake: false,
+        }));
+        let mut first = Box::pin(reference.wait_ready(&observer));
+        let mut second = Box::pin(reference.wait_ready(&observer));
+        assert!(first.as_mut().poll(&mut Context::from_waker(&panic_waker)).is_pending());
+        assert!(second.as_mut().poll(&mut Context::from_waker(&good_waker)).is_pending());
+        drop(stored);
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        assert_eq!(reference.readiness(), GenServerReadiness::Stopped);
+        let mut task = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            first.as_mut().poll(&mut task),
+            Poll::Ready(Err(GenServerReadyError::Stopped))
+        ));
+        assert!(matches!(
+            second.as_mut().poll(&mut task),
+            Poll::Ready(Err(GenServerReadyError::Stopped))
+        ));
+        drop((first, second));
+        assert!(observer.inner.read().cancel_waker_registrations.is_empty());
+        assert!(matches!(
+            futures_lite::future::block_on(handle.join(&observer)),
+            Err(JoinError::Cancelled(_))
+        ));
+    }
+
+    #[test]
+    fn observer_deadline_uses_its_own_clock_and_masked_expiry_does_not_spin() {
+        struct CountWake(Arc<AtomicUsize>);
+        impl std::task::Wake for CountWake {
+            fn wake(self: Arc<Self>) {
+                self.wake_by_ref();
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        for masked in [false, true] {
+            let (_state, handle, stored) = spawn_probe(Probe::default());
+            let clock = Arc::new(crate::time::VirtualClock::new());
+            let timer = crate::time::TimerDriverHandle::with_virtual_clock(Arc::clone(&clock));
+            let observer = Cx::new_with_drivers(
+                RegionId::new_for_test(4, 0),
+                TaskId::new_for_test(4, 0),
+                Budget {
+                    deadline: Some(Time::from_nanos(5_000_000)),
+                    ..Budget::INFINITE
+                },
+                None,
+                None,
+                None,
+                Some(timer.clone()),
+                None,
+            );
+            let wakes = Arc::new(AtomicUsize::new(0));
+            let waker = Waker::from(Arc::new(CountWake(Arc::clone(&wakes))));
+            let mut task = Context::from_waker(&waker);
+            let mut wait = Box::pin(handle.wait_ready(&observer));
+            assert!(wait.as_mut().poll(&mut task).is_pending());
+            clock.advance(5_000_000);
+            assert_eq!(timer.process_timers(), 1);
+            assert!(wakes.load(Ordering::SeqCst) > 0);
+            if masked {
+                observer.masked(|| {
+                    assert!(wait.as_mut().poll(&mut task).is_pending());
+                    let previous = wakes.load(Ordering::SeqCst);
+                    for _ in 0..3 {
+                        assert!(wait.as_mut().poll(&mut task).is_pending());
+                    }
+                    assert_eq!(wakes.load(Ordering::SeqCst), previous);
+                });
+            }
+            let Poll::Ready(Err(GenServerReadyError::Cancelled(reason))) =
+                wait.as_mut().poll(&mut task)
+            else {
+                panic!("deadline must wake the observer without an explicit cancel request");
+            };
+            assert_eq!(reason.kind, CancelKind::Deadline);
+            drop(wait);
+            assert!(observer.inner.read().cancel_waker_registrations.is_empty());
+            assert_eq!(handle.readiness(), GenServerReadiness::Starting);
+            assert!(!handle.sender.is_closed(), "observer expiry cannot stop the server");
+            drop(stored);
+        }
+    }
+
+    async fn yield_until(mut predicate: impl FnMut() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while std::time::Instant::now() < deadline {
+            if predicate() {
+                return true;
+            }
+            crate::runtime::yield_now().await;
+        }
+        predicate()
+    }
+
+    #[test]
+    fn native_parked_observer_cancels_while_the_server_still_initializes() {
+        let runtimes = [
+            crate::runtime::RuntimeBuilder::current_thread().build().unwrap(),
+            crate::runtime::RuntimeBuilder::new().worker_threads(2).build().unwrap(),
+        ];
+        for runtime in runtimes {
+            runtime.block_on(async {
+                let root = Cx::current().unwrap();
+                let child = root.open_child_region(crate::cx::ChildRegionSpec::inherit()).await.unwrap();
+                let (start_tx, start) = oneshot::channel();
+                let server = Probe { start: Some(start), ..Probe::default() };
+                let entered_start = Arc::clone(&server.entered_start);
+                let mut handle = child.cx().spawn_gen_server(server, 2).unwrap();
+                assert!(yield_until(|| entered_start.load(Ordering::Acquire)).await);
+                assert_eq!(handle.readiness(), GenServerReadiness::Starting);
+                let reference = handle.server_ref();
+                let (parked_tx, mut parked_rx) = oneshot::channel();
+                let (done_tx, mut done_rx) = oneshot::channel();
+                let mut observer = child.cx().spawn(move |cx| async move {
+                    let mut wait = Box::pin(reference.wait_ready(&cx));
+                    std::future::poll_fn(|task| {
+                        assert!(wait.as_mut().poll(task).is_pending());
+                        Poll::Ready(())
+                    }).await;
+                    parked_tx.send_blocking(cx.clone()).unwrap();
+                    done_tx.send_blocking(wait.await).unwrap();
+                }).unwrap();
+                assert!(yield_until(|| parked_rx.is_ready()).await);
+                let observer_cx = parked_rx.recv(&root).await.unwrap();
+                observer_cx.cancel_with(CancelKind::User, Some("stop observing startup"));
+                assert!(yield_until(|| done_rx.is_ready()).await, "cancel must wake a parked observer");
+                let Err(GenServerReadyError::Cancelled(reason)) = done_rx.recv(&root).await.unwrap() else {
+                    panic!("observation must cancel while initialization remains blocked");
+                };
+                assert_eq!(reason, observer_cx.cancel_reason().unwrap());
+                assert!(yield_until(|| observer.is_finished()).await);
+                observer.join(&root).await.unwrap();
+                assert_eq!(handle.readiness(), GenServerReadiness::Starting);
+
+                start_tx.send_blocking(()).unwrap();
+                assert!(yield_until(|| handle.readiness() == GenServerReadiness::Ready).await);
+                handle.wait_ready(&root).await.unwrap();
+                handle.try_cast(0).unwrap();
+                handle.stop();
+                assert!(yield_until(|| handle.is_finished()).await);
+                let server = handle.join(&root).await.unwrap();
+                assert!(server.initialized);
+                assert_eq!(server.handled, 1);
+                assert!(server.entered_stop.load(Ordering::Acquire));
+                child.close().await.unwrap();
+            });
+        }
+    }
+
+    #[test]
+    fn native_startup_panic_wakes_observer_and_remains_available_to_join() {
+        let runtime = crate::runtime::RuntimeBuilder::new().worker_threads(2).build().unwrap();
+        runtime.block_on(async {
+            let root = Cx::current().unwrap();
+            let child = root.open_child_region(crate::cx::ChildRegionSpec::inherit()).await.unwrap();
+            let (start_tx, start) = oneshot::channel();
+            let server = Probe { start: Some(start), panic_start: true, ..Probe::default() };
+            let entered_start = Arc::clone(&server.entered_start);
+            let mut handle = child.cx().spawn_gen_server(server, 2).unwrap();
+            assert!(yield_until(|| entered_start.load(Ordering::Acquire)).await);
+            let reference = handle.server_ref();
+            let (parked_tx, mut parked_rx) = oneshot::channel();
+            let (done_tx, mut done_rx) = oneshot::channel();
+            let mut observer = child.cx().spawn(move |cx| async move {
+                let mut ready = Box::pin(reference.wait_ready(&cx));
+                std::future::poll_fn(|task| {
+                    assert!(ready.as_mut().poll(task).is_pending());
+                    Poll::Ready(())
+                }).await;
+                parked_tx.send_blocking(()).unwrap();
+                done_tx.send_blocking(ready.await).unwrap();
+            }).unwrap();
+            assert!(yield_until(|| parked_rx.is_ready()).await);
+            parked_rx.recv(&root).await.unwrap();
+            start_tx.send_blocking(()).unwrap();
+            assert!(yield_until(|| done_rx.is_ready()).await, "startup panic must wake a parked observer");
+            let Err(GenServerReadyError::Panicked(panic)) = done_rx.recv(&root).await.unwrap() else {
+                panic!("native initialization failure must wake readiness observation");
+            };
+            assert_eq!(panic.message(), "readiness startup panic");
+            assert!(yield_until(|| observer.is_finished()).await);
+            observer.join(&root).await.unwrap();
+            assert_eq!(handle.readiness(), GenServerReadiness::Failed);
+            assert!(yield_until(|| handle.is_finished()).await);
+            let Err(JoinError::Panicked(panic)) = handle.join(&root).await else {
+                panic!("the startup panic must also remain available to join");
+            };
+            assert_eq!(panic.message(), "readiness startup panic");
+            child.close().await.unwrap();
+        });
+    }
+}
