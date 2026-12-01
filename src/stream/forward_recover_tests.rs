@@ -69,6 +69,36 @@ fn recoverable_empty_source_does_not_wait_for_channel_capacity() {
     assert_eq!(drain(&mut receiver), vec![99]);
 }
 
+#[test]
+fn recoverable_receiver_cancelled_during_source_poll_preserves_queued_item() {
+    let cx = Cx::for_testing();
+    let (producer, input) = mpsc::channel(1);
+    producer.try_send(42).unwrap();
+    let (sender, mut output) = mpsc::channel(1);
+    let sink = into_sink(sender);
+
+    // Publish cancellation after Next's entry checkpoint, immediately before
+    // the receiver polls the same Cx and maps cancellation to EOF.
+    let before_receive = iter(std::iter::from_fn(|| {
+        cx.cancel_fast(CancelKind::User);
+        None
+    }));
+    let mut source = before_receive.chain(crate::stream::ReceiverStream::new(cx.clone(), input));
+    let mut pending = None;
+    let mut run = Box::pin(sink.send_all_recoverable(&cx, &mut source, &mut pending));
+
+    assert!(matches!(
+        poll_once(run.as_mut()),
+        Poll::Ready(Err(mpsc::CheckedSendError::Channel(SendError::Cancelled(
+            ()
+        ))))
+    ));
+    drop(run);
+    assert_eq!(pending, None);
+    assert!(drain(&mut output).is_empty());
+    assert_eq!(source.into_inner().1.into_inner().try_recv(), Ok(42));
+}
+
 struct Idle(Arc<AtomicUsize>);
 
 impl Stream for Idle {

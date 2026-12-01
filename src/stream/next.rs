@@ -42,6 +42,9 @@ impl<'a, S: ?Sized> Next<'a, S> {
     /// observed before polling the source returns an error without consuming an
     /// item. If the source returns an item while concurrently requesting
     /// cancellation, the item wins: it is returned rather than discarded.
+    /// If the source ends while cancellation is visible, the wait returns the
+    /// checkpoint error. This distinguishes a cancelled channel receiver's
+    /// end-of-stream signal from a normally exhausted source.
     ///
     /// Dropping the returned future removes only its cancellation registration
     /// and releases the source borrow. It cannot undo internal source effects
@@ -77,6 +80,9 @@ impl<'a, S: ?Sized> Next<'a, S> {
             match Pin::new(&mut self).poll(task) {
                 Poll::Ready(item) => {
                     cancellation.clear();
+                    if item.is_none() && cx.is_cancel_requested() {
+                        cx.checkpoint()?;
+                    }
                     Poll::Ready(Ok(item))
                 }
                 Poll::Pending => {

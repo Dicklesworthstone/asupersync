@@ -191,6 +191,20 @@ fn with_cx_honors_checkpoint_masking() {
 }
 
 #[test]
+fn with_cx_masked_request_during_eof_keeps_normal_completion() {
+    let cx = Cx::for_testing();
+    let mut source = iter(std::iter::from_fn(|| {
+        cx.cancel_fast(CancelKind::User);
+        None::<u8>
+    }));
+    let mut wait = Box::pin(source.next().with_cx(&cx));
+    let (_, waker) = counter();
+    let masked = cx.masked(|| wait.as_mut().poll(&mut Context::from_waker(&waker)));
+    assert!(matches!(masked, Poll::Ready(Ok(None))));
+    assert!(cx.is_cancel_requested());
+}
+
+#[test]
 fn with_cx_ready_and_eof_do_not_leave_cancel_wakers() {
     let cx = Cx::for_testing();
     let mut source = iter([11]);
