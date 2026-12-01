@@ -1163,6 +1163,399 @@ fn a_cancelled_reset_and_return_discards_the_connection() {
     crate::test_complete!("a_cancelled_reset_and_return_discards_the_connection");
 }
 
+mod async_shutdown_tests {
+    use super::*;
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+
+    fn assert_drained(stats: DbPoolStats) {
+        assert_eq!(
+            (stats.total, stats.active, stats.idle, stats.pending_waiters),
+            (0, 0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn shutdown_waits_for_borrowers_and_parked_acquisition_cleanup() {
+        for client in [false, true] {
+            let pool = Arc::new(AsyncDbPool::new(
+                AsyncTestManager::new(),
+                DbPoolConfig::with_max_size(1).max_connections_per_client(Some(1)),
+            ));
+            let cx = Cx::for_testing();
+            let connection = block_on(pool.get(&cx)).expect("initial checkout");
+            let mut acquisition = Box::pin(async {
+                if client {
+                    pool.get_for_client_outcome(&cx, "waiting").await
+                } else {
+                    pool.get_outcome(&cx).await
+                }
+            });
+            let mut task = Context::from_waker(Waker::noop());
+            assert!(acquisition.as_mut().poll(&mut task).is_pending());
+            assert_eq!(pool.stats().pending_waiters, 1);
+
+            let observer = Cx::for_testing();
+            let wake = PoolWakeProbe::new(&pool, false);
+            let waker = Waker::from(Arc::clone(&wake));
+            let mut observer_task = Context::from_waker(&waker);
+            let mut shutdown = Box::pin(pool.close_and_wait(&observer));
+            assert!(shutdown.as_mut().poll(&mut observer_task).is_pending());
+            assert!(pool.is_closed());
+            assert!(matches!(block_on(pool.get(&cx)), Err(DbPoolError::Closed)));
+            connection.return_to_pool();
+            // Inventory is empty, but the previously parked caller still
+            // owns its acquisition state until it observes closure or drops.
+            assert_eq!(pool.stats().total, 0);
+            assert!(shutdown.as_mut().poll(&mut observer_task).is_pending());
+            assert_eq!(wake.wakes.load(Ordering::SeqCst), 0);
+            drop(acquisition);
+            wake.assert_woken_unlocked();
+            match shutdown.as_mut().poll(&mut observer_task) {
+                Poll::Ready(Outcome::Ok(stats)) => assert_drained(stats),
+                other => panic!("retired pool must complete: {other:?}"),
+            }
+            assert!(pool.inner.lock().client_connections.is_empty());
+            assert!(observer.inner.read().cancel_waker_registrations.is_empty());
+            assert_eq!(pool.manager.disconnects.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn shutdown_waits_for_pending_connect_validation_and_reset_owners() {
+        for validating in [false, true] {
+            let pool = AsyncDbPool::new(
+                ControlledAsyncPoolManager::new(Outcome::Ok(())),
+                DbPoolConfig::with_max_size(1).max_connections_per_client(Some(1)),
+            );
+            let cx = Cx::for_testing();
+            if validating {
+                block_on(pool.get(&cx)).expect("seed idle").return_to_pool();
+                pool.manager.pause_validation.store(true, Ordering::SeqCst);
+            } else {
+                pool.manager.pause_connect.store(true, Ordering::SeqCst);
+            }
+            let mut acquisition = Box::pin(pool.get_for_client_outcome(&cx, "client"));
+            let mut task = Context::from_waker(Waker::noop());
+            assert!(acquisition.as_mut().poll(&mut task).is_pending());
+            let observer = Cx::for_testing();
+            let mut shutdown = Box::pin(pool.close_and_wait(&observer));
+            assert!(shutdown.as_mut().poll(&mut task).is_pending());
+            drop(acquisition);
+            match shutdown.as_mut().poll(&mut task) {
+                Poll::Ready(Outcome::Ok(stats)) => assert_drained(stats),
+                other => panic!("dropped manager future must retire: {other:?}"),
+            }
+            assert!(pool.inner.lock().client_connections.is_empty());
+            assert_eq!(
+                pool.manager.disconnects.load(Ordering::SeqCst),
+                usize::from(validating)
+            );
+        }
+
+        let pool = AsyncDbPool::new(
+            ResettingAsyncManager::new(true, true, true),
+            DbPoolConfig::with_max_size(1),
+        );
+        let cx = Cx::for_testing();
+        let connection = block_on(pool.get(&cx)).expect("checkout to reset");
+        let mut reset = Box::pin(connection.reset_and_return(&cx));
+        let mut task = Context::from_waker(Waker::noop());
+        assert!(reset.as_mut().poll(&mut task).is_pending());
+        let observer = Cx::for_testing();
+        let mut shutdown = Box::pin(pool.close_and_wait(&observer));
+        assert!(shutdown.as_mut().poll(&mut task).is_pending());
+        drop(reset);
+        match shutdown.as_mut().poll(&mut task) {
+            Poll::Ready(Outcome::Ok(stats)) => assert_drained(stats),
+            other => panic!("dropped reset must retire: {other:?}"),
+        }
+        assert_eq!(pool.manager.disconnects.load(Ordering::SeqCst), 1);
+        assert_eq!(pool.manager.release_checks.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn shutdown_waits_for_acquisition_retry_backoff_with_no_reserved_connection() {
+        for owner_clock in [false, true] {
+            let pool = AsyncDbPool::with_manager(AsyncTestManager::always_failing());
+            let owner = Cx::for_testing();
+            let observer = Cx::for_testing();
+            let policy = RetryPolicy::fixed_delay(Duration::from_secs(1), 3);
+            let mut acquisition = Box::pin(async {
+                if owner_clock {
+                    pool.get_with_retry_and_deadline_outcome(
+                        &owner,
+                        &policy,
+                        owner.now() + Duration::from_secs(30),
+                    )
+                    .await
+                } else {
+                    pool.get_with_retry_outcome(&owner, &policy).await
+                }
+            });
+            let mut task = Context::from_waker(Waker::noop());
+            assert!(acquisition.as_mut().poll(&mut task).is_pending());
+            assert_eq!(pool.stats().total, 0, "failed attempt refunded its slot");
+            let mut shutdown = Box::pin(pool.close_and_wait(&observer));
+            assert!(shutdown.as_mut().poll(&mut task).is_pending());
+            drop(acquisition);
+            match shutdown.as_mut().poll(&mut task) {
+                Poll::Ready(Outcome::Ok(stats)) => assert_drained(stats),
+                other => panic!("retry future retirement must complete shutdown: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn cancelled_or_dropped_observers_leave_shutdown_resumable() {
+        for cancel in [false, true] {
+            let pool = AsyncDbPool::with_manager(AsyncTestManager::new());
+            let owner = Cx::for_testing();
+            let connection = block_on(pool.get(&owner)).expect("held checkout");
+            let observer = Cx::for_testing();
+            let mut shutdown = Box::pin(pool.close_and_wait(&observer));
+            let mut task = Context::from_waker(Waker::noop());
+            assert!(shutdown.as_mut().poll(&mut task).is_pending());
+            if cancel {
+                let reason = attributed_pool_cancel_reason();
+                observer.cancel_with_reason(reason.clone());
+                match shutdown.as_mut().poll(&mut task) {
+                    Poll::Ready(Outcome::Cancelled(actual)) => assert_eq!(actual, reason),
+                    other => panic!("observer cancellation must be retained: {other:?}"),
+                }
+            }
+            drop(shutdown);
+            assert!(observer.inner.read().cancel_waker_registrations.is_empty());
+            assert!(pool.is_closed());
+            assert_eq!(connection.id, 1);
+            assert!(
+                owner.checkpoint().is_ok(),
+                "observation cannot cancel a borrower"
+            );
+            assert_eq!(pool.manager.disconnects.load(Ordering::SeqCst), 0);
+            drop(connection);
+            let resumed = Cx::for_testing();
+            match block_on(pool.close_and_wait(&resumed)) {
+                Outcome::Ok(stats) => assert_drained(stats),
+                other => panic!("fresh observer resumes shutdown: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn all_shutdown_observers_wake_after_the_last_owner_even_if_one_waker_panics() {
+        let pool = Arc::new(AsyncDbPool::with_manager(AsyncTestManager::new()));
+        let owner = Cx::for_testing();
+        let connection = block_on(pool.get(&owner)).expect("held checkout");
+        let first_cx = Cx::for_testing();
+        let second_cx = Cx::for_testing();
+        let first_wake = PoolWakeProbe::new(&pool, true);
+        let second_wake = PoolWakeProbe::new(&pool, false);
+        let first_waker = Waker::from(Arc::clone(&first_wake));
+        let second_waker = Waker::from(Arc::clone(&second_wake));
+        let mut first_task = Context::from_waker(&first_waker);
+        let mut second_task = Context::from_waker(&second_waker);
+        let mut first = Box::pin(pool.close_and_wait(&first_cx));
+        let mut second = Box::pin(pool.close_and_wait(&second_cx));
+        assert!(first.as_mut().poll(&mut first_task).is_pending());
+        assert!(second.as_mut().poll(&mut second_task).is_pending());
+        for _ in 0..3 {
+            assert!(first.as_mut().poll(&mut first_task).is_pending());
+            assert!(second.as_mut().poll(&mut second_task).is_pending());
+        }
+        assert_eq!(first_wake.wakes.load(Ordering::SeqCst), 0);
+        assert_eq!(second_wake.wakes.load(Ordering::SeqCst), 0);
+        drop(connection);
+        first_wake.assert_woken_unlocked();
+        second_wake.assert_woken_unlocked();
+        assert!(matches!(
+            first.as_mut().poll(&mut first_task),
+            Poll::Ready(Outcome::Ok(_))
+        ));
+        assert!(matches!(
+            second.as_mut().poll(&mut second_task),
+            Poll::Ready(Outcome::Ok(_))
+        ));
+    }
+
+    struct BlockingDisconnectManager {
+        entered: std::sync::mpsc::SyncSender<()>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+        panic_after_release: bool,
+    }
+
+    impl AsyncConnectionManager for BlockingDisconnectManager {
+        type Connection = ();
+        type Error = TestError;
+
+        async fn connect(&self, _cx: &Cx) -> Outcome<(), TestError> {
+            Outcome::Ok(())
+        }
+
+        async fn is_valid(&self, _cx: &Cx, _conn: &mut ()) -> bool {
+            true
+        }
+
+        fn disconnect(&self, _conn: ()) {
+            self.entered.send(()).expect("disconnect witness");
+            self.release.lock().recv().expect("disconnect release");
+            assert!(!self.panic_after_release, "disconnect unwind witness");
+        }
+    }
+
+    #[test]
+    fn zero_inventory_cannot_publish_shutdown_before_disconnect_returns() {
+        for panic_after_release in [false, true] {
+            let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+            let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+            let pool = Arc::new(AsyncDbPool::with_manager(BlockingDisconnectManager {
+                entered: entered_tx,
+                release: Mutex::new(release_rx),
+                panic_after_release,
+            }));
+            let owner = Cx::for_testing();
+            block_on(pool.get(&owner))
+                .expect("seed idle")
+                .return_to_pool();
+            let closing_pool = Arc::clone(&pool);
+            let closing = std::thread::spawn(move || closing_pool.close());
+            let entered = entered_rx.recv_timeout(Duration::from_secs(5));
+            let observer = Cx::for_testing();
+            let mut shutdown = Box::pin(pool.close_and_wait(&observer));
+            let mut task = Context::from_waker(Waker::noop());
+            // Record observations before releasing the callback, but always
+            // release and join before an assertion can unwind the test.
+            let inventory = pool.stats().total;
+            let pending = shutdown.as_mut().poll(&mut task).is_pending();
+            release_tx.send(()).expect("allow disconnect to finish");
+            closing.join().expect("safe close catches disconnect panic");
+            assert!(entered.is_ok(), "disconnect must be running");
+            assert_eq!(inventory, 0);
+            assert!(pending, "inventory refund is not cleanup completion");
+            match shutdown.as_mut().poll(&mut task) {
+                Poll::Ready(Outcome::Ok(stats)) => {
+                    assert_eq!(
+                        stats.total_disconnect_failures,
+                        u64::from(panic_after_release)
+                    );
+                    assert_drained(stats);
+                }
+                other => panic!("callback retirement completes shutdown: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn observer_deadline_and_masking_preserve_pool_owners() {
+        use crate::time::{TimerDriverHandle, VirtualClock};
+        use crate::types::{CancelKind, RegionId, TaskId};
+
+        let pool = AsyncDbPool::with_manager(AsyncTestManager::new());
+        let owner = Cx::for_testing();
+        let connection = block_on(pool.get(&owner)).expect("held checkout");
+        let clock = Arc::new(VirtualClock::new());
+        let driver = TimerDriverHandle::with_virtual_clock(Arc::clone(&clock));
+        let observer = Cx::new_with_drivers(
+            RegionId::new_for_test(0, 1),
+            TaskId::new_for_test(0, 0),
+            Budget::new().with_deadline(Time::from_millis(10)),
+            None,
+            None,
+            None,
+            Some(driver.clone()),
+            None,
+        );
+        let mut shutdown = Box::pin(pool.close_and_wait(&observer));
+        let mut task = Context::from_waker(Waker::noop());
+        assert!(shutdown.as_mut().poll(&mut task).is_pending());
+        observer.masked(|| {
+            clock.advance_to(Time::from_millis(10));
+            assert_eq!(driver.process_timers(), 1);
+            for _ in 0..3 {
+                assert!(shutdown.as_mut().poll(&mut task).is_pending());
+                assert!(driver.is_empty(), "expired masked deadline must not spin");
+            }
+        });
+        match shutdown.as_mut().poll(&mut task) {
+            Poll::Ready(Outcome::Cancelled(reason)) => {
+                assert_eq!(reason.kind, CancelKind::Deadline)
+            }
+            other => panic!("unmasked observer must see its deadline: {other:?}"),
+        }
+        assert!(owner.checkpoint().is_ok());
+        assert_eq!(pool.stats().active, 1);
+        assert!(observer.inner.read().cancel_waker_registrations.is_empty());
+        drop(connection);
+        assert!(matches!(
+            block_on(pool.close_and_wait(&owner)),
+            Outcome::Ok(_)
+        ));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn native_runtime_shutdown_observer_parks_until_a_borrower_returns() {
+        for workers in [1, 2] {
+            let builder = if workers == 1 {
+                crate::runtime::RuntimeBuilder::current_thread()
+            } else {
+                crate::runtime::RuntimeBuilder::new().worker_threads(workers)
+            };
+            let runtime = builder.build().expect("native runtime");
+            runtime.block_on(runtime.handle().spawn(async {
+                let cx: Cx = Cx::current().expect("native task context");
+                let pool = Arc::new(AsyncDbPool::with_manager(AsyncTestManager::new()));
+                let holder = pool.get(&cx).await.expect("borrower");
+                let parked = Arc::new(AtomicBool::new(false));
+                let child_parked = Arc::clone(&parked);
+                let child_pool = Arc::clone(&pool);
+                let mut waiter = cx
+                    .spawn(move |child_cx| async move {
+                        let mut shutdown = std::pin::pin!(child_pool.close_and_wait(&child_cx));
+                        std::future::poll_fn(|task| {
+                            let result = shutdown.as_mut().poll(task);
+                            if result.is_pending() {
+                                child_parked.store(true, Ordering::Release);
+                            }
+                            result
+                        })
+                        .await
+                    })
+                    .expect("spawn shutdown observer");
+                for _ in 0..512 {
+                    if parked.load(Ordering::Acquire) {
+                        break;
+                    }
+                    yield_now().await;
+                }
+                let reached_pending = parked.load(Ordering::Acquire);
+                holder.return_to_pool();
+                let joined =
+                    crate::time::timeout(cx.now(), Duration::from_secs(2), waiter.join(&cx)).await;
+                if joined.is_err() {
+                    waiter.abort();
+                    let _ = waiter.join(&cx).await;
+                }
+                assert!(
+                    reached_pending,
+                    "shutdown must actually park before release"
+                );
+                match joined {
+                    Ok(Ok(Outcome::Ok(stats))) => assert_drained(stats),
+                    other => panic!("last borrower must wake native observer: {other:?}"),
+                }
+                assert_eq!(pool.manager.disconnects.load(Ordering::SeqCst), 1);
+            }));
+            let drain = runtime.shutdown_drained(Duration::from_secs(5));
+            assert_eq!(drain.outcome, crate::runtime::RootDrainOutcome::Quiescent);
+            assert_eq!(drain.live_tasks, 0);
+            assert_eq!(drain.live_regions, 0);
+            assert_eq!(drain.pending_obligations, 0);
+            assert!(runtime.is_quiescent());
+        }
+    }
+}
+
 #[test]
 fn async_pool_outcome_preserves_manager_terminals_without_retry() {
     init_test("async_pool_outcome_preserves_manager_terminals_without_retry");
@@ -1425,7 +1818,9 @@ fn sync_close_during_manager_callback_refuses_checkout_and_retires_reservations(
                     .validate_on_checkout(true),
             ));
             if reuse {
-                pool.get().expect("seed the idle connection").return_to_pool();
+                pool.get()
+                    .expect("seed the idle connection")
+                    .return_to_pool();
             }
             assert!(pool.manager.pool.set(Arc::downgrade(&pool)).is_ok());
             let result = if client_checkout {

@@ -1962,6 +1962,39 @@ pub struct AsyncDbPool<M: AsyncConnectionManager> {
     /// sizing. A shrink only blocks new creates / waiter admission; live
     /// connections drain naturally.
     live_max_size: AtomicUsize,
+    /// Owners still executing acquisition, checkout, or close cleanup. Pool
+    /// inventory alone cannot witness drain: it is refunded before disconnect
+    /// callbacks return, and does not include parked acquisition futures.
+    activity: AtomicUsize,
+    drained: crate::sync::Notify,
+}
+
+/// Holds shutdown open until the owner's futures and callbacks have retired.
+/// Declare this before other acquisition locals, and keep it as the last field
+/// of a checkout, so its notification runs after their cleanup, even on unwind.
+struct AsyncPoolActivity<'a, M: AsyncConnectionManager> {
+    pool: &'a AsyncDbPool<M>,
+}
+
+impl<'a, M: AsyncConnectionManager> AsyncPoolActivity<'a, M> {
+    fn new(pool: &'a AsyncDbPool<M>) -> Self {
+        pool.activity.fetch_add(1, Ordering::AcqRel);
+        Self { pool }
+    }
+}
+
+impl<M: AsyncConnectionManager> Drop for AsyncPoolActivity<'_, M> {
+    fn drop(&mut self) {
+        if self.pool.activity.fetch_sub(1, Ordering::AcqRel) == 1 {
+            // Notify runs outside the inventory lock. As with acquisition
+            // wakes, a panicking observer must not interrupt owner cleanup.
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.pool.drained.notify_waiters();
+            })) {
+                std::mem::forget(payload);
+            }
+        }
+    }
 }
 
 /// Async pool ownership counterpart of `ValidationGuard`. Its retirement
@@ -2109,6 +2142,8 @@ impl<M: AsyncConnectionManager> AsyncDbPool<M> {
             }),
             stats: PoolStatCounters::default(),
             live_max_size,
+            activity: AtomicUsize::new(0),
+            drained: crate::sync::Notify::new(),
         }
     }
 
@@ -2563,6 +2598,9 @@ impl<M: AsyncConnectionManager> AsyncDbPool<M> {
         use std::future::poll_fn;
         use std::task::Poll;
 
+        // Covers the outer deadline/cancellation registrations and any retry
+        // backoff between individual connection attempts.
+        let _activity = AsyncPoolActivity::new(self);
         let mut acquisition = std::pin::pin!(acquisition);
         let mut cancellation = AsyncAcquireCancellation { cx, token: None };
         loop {
@@ -2637,6 +2675,7 @@ impl<M: AsyncConnectionManager> AsyncDbPool<M> {
         cx: &Cx,
         owner_clock: bool,
     ) -> Result<AsyncPooledConnection<'_, M>, AsyncAcquireFailure<M::Error>> {
+        let _activity = AsyncPoolActivity::new(self);
         trace_async_pool_event(cx, "acquire", "start", "anonymous");
         let wait_deadline = cx.now() + self.config.connection_timeout;
         let mut waiter_guard = AsyncWaiterGuard {
@@ -2899,6 +2938,7 @@ impl<M: AsyncConnectionManager> AsyncDbPool<M> {
         client_id: &str,
         owner_clock: bool,
     ) -> Result<AsyncPooledConnection<'_, M>, AsyncAcquireFailure<M::Error>> {
+        let _activity = AsyncPoolActivity::new(self);
         trace_async_pool_event(cx, "acquire", "start", "client");
         // If client quotas are disabled, delegate to regular get()
         if !self.config.enforce_client_quotas {
@@ -3315,6 +3355,7 @@ impl<M: AsyncConnectionManager> AsyncDbPool<M> {
         cx: &Cx,
         policy: &RetryPolicy,
     ) -> Result<AsyncPooledConnection<'_, M>, AsyncAcquireFailure<M::Error>> {
+        let _activity = AsyncPoolActivity::new(self);
         let deadline = crate::time::wall_now() + self.config.connection_timeout;
         let mut attempt = 0u32;
 
@@ -3409,6 +3450,7 @@ impl<M: AsyncConnectionManager> AsyncDbPool<M> {
             created_at,
             client_id: quota_guard.client_id.take(),
             release_verdict: None,
+            _activity: AsyncPoolActivity::new(self),
         })
     }
 
@@ -3481,8 +3523,11 @@ impl<M: AsyncConnectionManager> AsyncDbPool<M> {
         self.manager.disconnect(conn);
     }
 
-    /// Close the pool, preventing new acquisitions.
+    /// Close the pool, preventing new acquisitions and disconnecting idle
+    /// connections. Use [`Self::close_and_wait`] to also wait for outstanding
+    /// borrowers, acquisition futures, and their cleanup to retire.
     pub fn close(&self) {
+        let _activity = AsyncPoolActivity::new(self);
         let mut inner = self.inner.lock();
         inner.closed = true;
         let idle: Vec<_> = inner.idle.drain(..).collect();
@@ -3512,6 +3557,72 @@ impl<M: AsyncConnectionManager> AsyncDbPool<M> {
                 failed_disconnects,
                 "disconnect failures during async pool close"
             );
+        }
+    }
+
+    /// Close the pool and wait for its outstanding local owners to retire.
+    ///
+    /// Admission is sealed on the first poll. Completion includes checked-out
+    /// connections, polled acquisition futures (including pending connect and
+    /// validation), asynchronous reset-on-return, and synchronous disconnect
+    /// callbacks. The returned statistics are cumulative; disconnect failures
+    /// remain visible in [`DbPoolStats::total_disconnect_failures`]. Completion
+    /// witnesses local cleanup, not successful remote database shutdown.
+    ///
+    /// This does not revoke a borrow or cancel its owner's work. Callers must
+    /// continue polling or drop outstanding acquisition/reset futures and
+    /// release their checkouts. In particular, do not await this while keeping
+    /// a checkout that only the same task can release.
+    ///
+    /// Cancellation and the context's deadline bound observation only. They
+    /// leave the pool closed and preserve outstanding owners. Dropping this
+    /// future has the same effect after its first poll; another call can resume
+    /// the wait with a fresh context. Synchronous manager callbacks cannot be
+    /// interrupted by the observation deadline. Multiple observers may wait.
+    pub async fn close_and_wait(&self, cx: &Cx) -> Outcome<DbPoolStats, std::convert::Infallible> {
+        use std::future::{Future, poll_fn};
+        use std::task::Poll;
+
+        self.close();
+        let mut cancellation = AsyncAcquireCancellation { cx, token: None };
+        loop {
+            let mut drained = std::pin::pin!(self.drained.notified());
+            // Once an owner deadline expires under a cancellation mask, park
+            // on activity or unmasking instead of spinning on a ready timer.
+            let mut timer = cx
+                .budget()
+                .deadline
+                .filter(|deadline| *deadline > cx.now())
+                .map(|deadline| Box::pin(cx.sleep_until_on_clock(deadline)));
+            let result = poll_fn(|task| {
+                cancellation.token =
+                    Some(cx.refresh_cancel_waker(cancellation.token, task.waker()));
+                // Subscribe before observing the count, so the last owner
+                // cannot retire between the observation and registration.
+                let notified = drained.as_mut().poll(task).is_ready();
+                if cx.checkpoint().is_err() {
+                    return Poll::Ready(Some(Outcome::Cancelled(
+                        cx.cancel_reason().unwrap_or_else(|| {
+                            CancelReason::user("database pool drain observation cancelled")
+                        }),
+                    )));
+                }
+                if self.activity.load(Ordering::Acquire) == 0 {
+                    return Poll::Ready(Some(Outcome::Ok(self.stats())));
+                }
+                if notified
+                    || timer
+                        .as_mut()
+                        .is_some_and(|timer| timer.as_mut().poll_deadline(task).is_ready())
+                {
+                    return Poll::Ready(None);
+                }
+                Poll::Pending
+            })
+            .await;
+            if let Some(result) = result {
+                return result;
+            }
         }
     }
 
@@ -3588,6 +3699,9 @@ pub struct AsyncPooledConnection<'a, M: AsyncConnectionManager> {
     // calling release_check again. Some(false) while the reset is in flight,
     // so a cancelled reset discards the connection.
     release_verdict: Option<bool>,
+    // Must retire after Drop's release/reset/disconnect callbacks, including
+    // unwinding callbacks whose inventory was already refunded.
+    _activity: AsyncPoolActivity<'a, M>,
 }
 
 impl<M: AsyncConnectionManager> AsyncPooledConnection<'_, M> {
