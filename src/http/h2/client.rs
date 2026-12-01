@@ -1935,7 +1935,9 @@ mod streaming {
     /// response byte limit still applies, without collecting those bytes.
     ///
     /// Draining to EOF can return a healthy native connection to the client's
-    /// opt-in pool, after the upload reaches EOF and all queued writes flush.
+    /// opt-in pool, after the upload reaches EOF and all request writes flush.
+    /// A completed response never waits for an unfinished upload or transport
+    /// flush: its connection is retired instead, preserving the response.
     /// Dropping an unfinished body closes its connection before dropping the
     /// producer. Cancellation and the original total deadline also close it;
     /// no background task continues reading or draining.
@@ -1952,6 +1954,7 @@ mod streaming {
         request_headers: Option<Vec<Header>>,
         stream_id: Option<u32>,
         credit_due: u32,
+        outbound_flushed: bool,
         response_done: bool,
         done: bool,
         poisoned: bool,
@@ -2287,6 +2290,7 @@ mod streaming {
                 request_headers: Some(request.headers),
                 stream_id: None,
                 credit_due: 0,
+                outbound_flushed: false,
                 response_done: false,
                 done: false,
                 poisoned: false,
@@ -2544,11 +2548,28 @@ mod streaming {
                     }
                 }
 
-                // A completed response is authoritative even if the upload
-                // producer is parked. Never await its EOF after an early
-                // rejection, and never pool that half-finished connection.
-                if self.response_done && self.upload.as_ref().is_some_and(|upload| !upload.eof) {
-                    self.retire(false);
+                // END_STREAM makes the validated response authoritative. An
+                // EOF producer may still have its final DATA or HEADERS in
+                // Connection/Framed, or a buffered transport may be waiting to
+                // flush bytes it accepted. Do not let any of those writes hide
+                // a complete response behind Pending or a late BrokenPipe.
+                if self.response_done {
+                    let reuse = self.outbound_flushed
+                        && self.upload.as_ref().is_some_and(|upload| upload.eof)
+                        && self.conn.as_ref().is_some_and(|conn| {
+                            conn.wire.write_buffer().is_empty()
+                                && self.stream_id.is_some_and(|id| {
+                                    !conn.connection.has_pending_frames_for_stream(id)
+                                })
+                        });
+                    if reuse && self.credit_due != 0 {
+                        if let (Some(conn), Some(id)) = (&mut self.conn, self.stream_id) {
+                            conn.connection
+                                .release_stream_receive_capacity(id, self.credit_due)?;
+                        }
+                        self.credit_due = 0;
+                    }
+                    self.retire(reuse);
                     return Poll::Ready(Ok(delivery));
                 }
                 if head_only && self.response.response.status != 0 {
@@ -2599,29 +2620,8 @@ mod streaming {
                         Poll::Pending => {}
                     }
                 }
-                let (wrote, flushed) = self.poll_outbound(task)?;
+                let (wrote, _) = self.poll_outbound(task)?;
                 progress |= wrote;
-                if self.response_done && flushed {
-                    let conn = self
-                        .conn
-                        .as_ref()
-                        .ok_or_else(|| protocol("missing streaming connection"))?;
-                    if !conn.connection.has_pending_frames() && conn.wire.write_buffer().is_empty()
-                    {
-                        if self.credit_due != 0 {
-                            if let Some(id) = self.stream_id {
-                                self.conn
-                                    .as_mut()
-                                    .expect("connection checked above")
-                                    .connection
-                                    .release_stream_receive_capacity(id, self.credit_due)?;
-                            }
-                            self.credit_due = 0;
-                        }
-                        self.retire(true);
-                        return Poll::Ready(Ok(delivery));
-                    }
-                }
                 if delivery.is_some() {
                     return Poll::Ready(Ok(delivery));
                 }
@@ -2766,7 +2766,9 @@ mod streaming {
                 }
             }
             let buffered = !conn.wire.write_buffer().is_empty();
-            match conn.wire.poll_flush(task) {
+            let flushed = conn.wire.poll_flush(task);
+            self.outbound_flushed = matches!(&flushed, Poll::Ready(Ok(())));
+            match flushed {
                 Poll::Ready(Ok(())) => Ok((progress || buffered, true)),
                 Poll::Ready(Err(error)) => Err(error.into()),
                 Poll::Pending => Ok((progress, false)),

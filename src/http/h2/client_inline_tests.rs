@@ -1532,10 +1532,327 @@ fn a_zero_budget_connection_without_overhead_is_reused() {
 #[cfg(feature = "http2-streaming")]
 mod streaming_authority {
     use super::*;
-    use crate::bytes::BytesCursor;
+    use crate::bytes::{Buf, BytesCursor};
     use crate::cx::cap::CapMask;
-    use crate::http::body::{Body, Frame as BodyFrame, SizeHint};
+    use crate::http::body::{Body, Frame as BodyFrame, HeaderMap, HeaderName, HeaderValue, SizeHint};
     use crate::types::{Budget, RegionId, TaskId};
+
+    #[derive(Clone, Copy)]
+    enum CompletionFlushFailure {
+        None,
+        BeforeResponse,
+        AfterResponse,
+    }
+
+    #[derive(Default)]
+    struct CompletionObservation {
+        final_frame_kind: Option<u8>,
+        final_write_seen: bool,
+        final_flush_finished: bool,
+        failed_flushes: usize,
+        retired: usize,
+    }
+
+    struct CompletionTransport {
+        inner: EarlyResponseTransport,
+        failure: CompletionFlushFailure,
+        observed: Arc<Mutex<CompletionObservation>>,
+    }
+
+    impl AsyncRead for CompletionTransport {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            task: &mut Context<'_>,
+            buf: &mut crate::io::ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.get_mut().inner).poll_read(task, buf)
+        }
+    }
+
+    impl AsyncWrite for CompletionTransport {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            task: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let this = self.get_mut();
+            if bytes.len() >= 9 && matches!(bytes[3], 0 | 1) && bytes[4] & 1 != 0 {
+                this.observed.lock().final_frame_kind = Some(bytes[3]);
+            }
+            Pin::new(&mut this.inner).poll_write(task, bytes)
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, task: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let this = self.get_mut();
+            if this.inner.final_write_seen {
+                let fail = match this.failure {
+                    CompletionFlushFailure::None => false,
+                    CompletionFlushFailure::BeforeResponse => true,
+                    CompletionFlushFailure::AfterResponse => {
+                        // The final response is available only after the final
+                        // request frame was written. Keep its flush parked until
+                        // that response reaches the client's frame decoder.
+                        if !this.inner.response.is_empty() {
+                            return Poll::Pending;
+                        }
+                        true
+                    }
+                };
+                if fail {
+                    this.observed.lock().failed_flushes += 1;
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "completion fixture flush failed",
+                    )));
+                }
+            }
+            Pin::new(&mut this.inner).poll_flush(task)
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, task: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.get_mut().inner).poll_shutdown(task)
+        }
+    }
+
+    impl Drop for CompletionTransport {
+        fn drop(&mut self) {
+            let mut observed = self.observed.lock();
+            observed.final_write_seen = self.inner.final_write_seen;
+            observed.final_flush_finished = self.inner.final_flush_finished;
+            observed.retired += 1;
+        }
+    }
+
+    fn completion_transport(
+        mode: FinalRequestWrite,
+        failure: CompletionFlushFailure,
+        trailers: bool,
+    ) -> (CompletionTransport, Arc<Mutex<CompletionObservation>>) {
+        use crate::http::h2::frame::{DataFrame, HeadersFrame, SettingsFrame};
+
+        let mut encoder = crate::http::h2::hpack::Encoder::new();
+        let mut headers = crate::bytes::BytesMut::new();
+        encoder.encode(
+            &[
+                Header::new(":status", "413"),
+                Header::new("content-length", "6"),
+            ],
+            &mut headers,
+        );
+        let mut frames = vec![
+            Frame::Headers(HeadersFrame::new(1, headers.freeze(), false, true)),
+            Frame::Data(DataFrame::new(1, Bytes::from_static(b"denied"), !trailers)),
+        ];
+        if trailers {
+            let mut fields = crate::bytes::BytesMut::new();
+            encoder.encode(&[Header::new("x-completion", "complete")], &mut fields);
+            frames.push(Frame::Headers(HeadersFrame::new(
+                1,
+                fields.freeze(),
+                true,
+                true,
+            )));
+        }
+        let observed = Arc::new(Mutex::new(CompletionObservation::default()));
+        (
+            CompletionTransport {
+                inner: EarlyResponseTransport {
+                    incoming: server_frames([Frame::Settings(SettingsFrame::new(vec![]))]),
+                    response: server_frames(frames),
+                    mode,
+                    final_write_seen: false,
+                    final_flush_finished: false,
+                },
+                failure,
+                observed: observed.clone(),
+            },
+            observed,
+        )
+    }
+
+    fn drain_completed_response<B>(
+        mut response: Http2StreamingResponse<CompletionTransport, B>,
+        trailers: bool,
+    ) where
+        B: Body,
+        B::Error: fmt::Display,
+    {
+        assert_eq!(response.status, 413);
+        let mut bytes = Vec::new();
+        let mut saw_trailers = false;
+        while let Some(frame) =
+            complete(poll_fn(|task| Pin::new(&mut response.body).poll_frame(task)))
+        {
+            match frame.expect("a complete response must survive an unfinished upload") {
+                BodyFrame::Data(mut data) => {
+                    assert!(!saw_trailers, "DATA must precede trailers");
+                    let length = data.remaining();
+                    bytes.extend_from_slice(&data.copy_to_bytes(length));
+                }
+                BodyFrame::Trailers(fields) => {
+                    assert!(!saw_trailers, "one terminal trailer block");
+                    assert_eq!(
+                        fields
+                            .get(&HeaderName::from_string("x-completion"))
+                            .and_then(|value| value.to_str().ok()),
+                        Some("complete")
+                    );
+                    saw_trailers = true;
+                }
+            }
+        }
+        assert_eq!(bytes, b"denied");
+        assert_eq!(saw_trailers, trailers);
+        assert!(response.body.is_end_stream());
+        let mut task = Context::from_waker(Waker::noop());
+        assert!(
+            matches!(
+                Pin::new(&mut response.body).poll_frame(&mut task),
+                Poll::Ready(None)
+            ),
+            "the terminal body remains fused"
+        );
+    }
+
+    #[test]
+    fn streaming_client_finishes_when_final_request_write_or_flush_is_parked() {
+        for mode in [
+            FinalRequestWrite::Partial,
+            FinalRequestWrite::PendingFlush,
+            FinalRequestWrite::Complete,
+        ] {
+            for trailers in [false, true] {
+                let owner = Cx::for_testing();
+                let _current = Cx::set_current(Some(owner.clone()));
+                let (transport, observed) =
+                    completion_transport(mode, CompletionFlushFailure::None, trailers);
+                let response = complete(
+                    Http2Client::new()
+                        .post("http://localhost/upload")
+                        .body(Bytes::from_static(b"upload"))
+                        .send_streaming_on(&owner, transport),
+                )
+                .expect("the peer has returned final response headers");
+                drain_completed_response(response, trailers);
+                let observed = observed.lock();
+                assert!(observed.final_write_seen, "the upload reached END_STREAM");
+                assert_eq!(observed.final_frame_kind, Some(0), "final request DATA");
+                assert_eq!(
+                    observed.final_flush_finished,
+                    matches!(mode, FinalRequestWrite::Complete)
+                );
+                assert_eq!(observed.retired, 1, "no unfinished transport is retained");
+                assert_eq!(observed.failed_flushes, 0);
+                assert!(owner.inner.read().cancel_waker_registrations.is_empty());
+            }
+        }
+    }
+
+    struct TrailerUpload(bool);
+
+    impl Body for TrailerUpload {
+        type Data = BytesCursor;
+        type Error = io::Error;
+
+        fn poll_frame(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<Option<Result<BodyFrame<Self::Data>, Self::Error>>> {
+            if std::mem::replace(&mut self.get_mut().0, true) {
+                return Poll::Ready(None);
+            }
+            let mut trailers = HeaderMap::new();
+            trailers.append(
+                HeaderName::from_string("x-upload-complete"),
+                HeaderValue::from_string("yes".to_owned()),
+            );
+            Poll::Ready(Some(Ok(BodyFrame::Trailers(trailers))))
+        }
+
+        fn size_hint(&self) -> SizeHint {
+            SizeHint::with_exact(0)
+        }
+    }
+
+    #[test]
+    fn streaming_client_preserves_response_trailers_after_partial_request_trailers() {
+        for mode in [FinalRequestWrite::Partial, FinalRequestWrite::PendingFlush] {
+            let owner = Cx::for_testing();
+            let _current = Cx::set_current(Some(owner.clone()));
+            let (transport, observed) =
+                completion_transport(mode, CompletionFlushFailure::None, true);
+            let response = complete(
+                Http2Client::new()
+                    .post("http://localhost/upload")
+                    .send_with_body_on(&owner, transport, TrailerUpload(false)),
+            )
+            .expect("the final request HEADERS write precedes the response");
+            drain_completed_response(response, true);
+            let observed = observed.lock();
+            assert!(observed.final_write_seen);
+            assert_eq!(observed.final_frame_kind, Some(1), "final request HEADERS");
+            assert!(!observed.final_flush_finished);
+            assert_eq!(observed.retired, 1);
+            assert!(owner.inner.read().cancel_waker_registrations.is_empty());
+        }
+    }
+
+    #[test]
+    fn streaming_client_keeps_completed_response_before_a_late_flush_error() {
+        let owner = Cx::for_testing();
+        let _current = Cx::set_current(Some(owner.clone()));
+        let (transport, observed) = completion_transport(
+            FinalRequestWrite::PendingFlush,
+            CompletionFlushFailure::AfterResponse,
+            false,
+        );
+        let response = complete(
+            Http2Client::new()
+                .post("http://localhost/upload")
+                .send_streaming_on(&owner, transport),
+        )
+        .expect("response headers precede the late flush failure");
+        drain_completed_response(response, false);
+        let observed = observed.lock();
+        assert!(observed.final_write_seen);
+        assert!(!observed.final_flush_finished);
+        assert_eq!(observed.retired, 1);
+        assert_eq!(
+            observed.failed_flushes, 0,
+            "the terminal response must stop outbound polling before BrokenPipe"
+        );
+        assert!(owner.inner.read().cancel_waker_registrations.is_empty());
+    }
+
+    #[test]
+    fn streaming_client_reports_a_flush_error_before_response_completion() {
+        let owner = Cx::for_testing();
+        let _current = Cx::set_current(Some(owner.clone()));
+        let (transport, observed) = completion_transport(
+            FinalRequestWrite::Complete,
+            CompletionFlushFailure::BeforeResponse,
+            false,
+        );
+        let error = complete(
+            Http2Client::new()
+                .post("http://localhost/upload")
+                .send_streaming_on(&owner, transport),
+        )
+        .expect_err("a write failure before a response remains an error");
+        match error {
+            Http2ClientError::Io(error) => {
+                assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+                assert_eq!(error.to_string(), "completion fixture flush failed");
+            }
+            other => panic!("the pre-response flush failure must remain an I/O error: {other:?}"),
+        }
+        let observed = observed.lock();
+        assert!(observed.final_write_seen);
+        assert!(!observed.final_flush_finished);
+        assert_eq!(observed.failed_flushes, 1);
+        assert_eq!(observed.retired, 1);
+        assert!(owner.inner.read().cancel_waker_registrations.is_empty());
+    }
 
     type Events = Arc<Mutex<Vec<(&'static str, CapMask)>>>;
 
