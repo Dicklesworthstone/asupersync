@@ -16,6 +16,7 @@ use crate::distributed::{HasSchema, SchemaDescriptor};
 use crate::remote::durable::{
     DurableRemoteComputation, DurableRemoteError, DurableRemoteJournal, DurableRemoteJournalStatus,
     DurableRemoteLimits, DurableRemotePendingCursor, DurableRemotePendingPage,
+    DurableRemoteRecoveryReport,
 };
 use crate::remote::{IdempotencyKey, NodeId, RemoteOutcome};
 use crate::security::AuthKey;
@@ -24,6 +25,7 @@ use sha2::{Digest, Sha256};
 use std::fmt;
 use std::fs::File;
 use std::future::Future;
+use std::io;
 use std::marker::PhantomData;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -176,6 +178,9 @@ impl<T> FencedContinuationReport<T> {
 /// concurrent preparation of the same snapshot cannot run a second factory
 /// through this authority. A crashed, abandoned or ambiguously completed attempt
 /// remains `InDoubt` after reopen. It is never retried automatically.
+/// [`Self::reconcile`] can persist only an independently established structural
+/// completion; [`Self::recover_tail`] repairs an incomplete authenticated journal
+/// without resolving any uncertain work or releasing its admission fence.
 ///
 /// Terminal tombstones NEVER expire. The journal uses its existing format and a
 /// private fixed logical clock; callers cannot advance that clock, release a
@@ -345,6 +350,108 @@ impl<W: RestorableWorkload> FencedContinuationAuthority<W> {
         scan_limit: usize,
     ) -> Result<DurableRemotePendingPage, DurableRemoteError> {
         self.journal.pending_page(cursor, scan_limit)
+    }
+
+    /// Persist an independently established completion of an existing claim.
+    ///
+    /// This is an explicit local operator capability, never automatic recovery
+    /// or permission to rerun a workload. The source identity and exact canonical
+    /// state digest must match an authenticated reservation in this workload's
+    /// journal BEFORE `resolve` runs. Obtain them from trusted application
+    /// records; a pending scan exposes only a digest of the whole claim input.
+    /// Missing, conflicting or actively owned claims refuse without a callback.
+    /// A saved terminal replays its original receipt without calling `resolve`.
+    /// No application state decoder, membership admission or factory is invoked.
+    ///
+    /// Before returning `Some(completion)`, independently fence or drain the
+    /// original continuation and establish ALL conditions of that exact
+    /// [`FencedContinuationCompletion`] variant. For example, retain the actual
+    /// membership report when the attempt completed but its terminal write
+    /// failed. `Committed` requires its original checked membership commit and
+    /// successful child/cleanup; `NotCommitted` still requires established child
+    /// closure. `AdmissionRefused` requires refusal before child admission.
+    /// Process death, lease expiry, a known external effect or a rollback alone
+    /// does not establish these structural outcomes. Return `None` when the
+    /// original completion remains unknown; the permanent claim stays in doubt.
+    /// The caller-supplied resolver is trusted evidence, not verification by
+    /// this adapter or proof that the source process has stopped.
+    ///
+    /// Reconciliation exclusively owns all invocation slots and the journal,
+    /// including while awaiting the resolver. It starts no detached task. The
+    /// resolver must bound its own work, cooperate with the supplied context,
+    /// and release any resources on drop. Panic, abandonment, unknown evidence
+    /// or cancellation observed before terminal-job admission leaves the fence
+    /// intact. After the blocking pool claims a terminal write, persistence is
+    /// a drained commit boundary that may succeed despite later cancellation.
+    /// Success means the receipt synced; it never recreates an application output.
+    /// Reconciliation does not free capacity, expire a tombstone, advance the
+    /// private journal clock, or grant authority in another journal.
+    pub async fn reconcile<F, Fut>(
+        &self,
+        cx: &Cx,
+        source: SnapshotIdentity,
+        state_digest: [u8; 32],
+        resolve: F,
+    ) -> Result<FencedContinuationReceipt, FencedContinuationError>
+    where
+        F: FnOnce(Cx) -> Fut + Send + 'static,
+        Fut: Future<Output = Option<FencedContinuationCompletion>> + Send + 'static,
+    {
+        let (key, input) = request(source, state_digest);
+        let outcome = self
+            .journal
+            .reconcile_local(cx, NodeId::new(LOCAL_PEER), key, input, move |cx| async move {
+                let completion = resolve(cx.clone()).await;
+                // A resolver may observe cancellation and still return a
+                // value. It is not an established terminal publication yet.
+                if cx.checkpoint().is_err() {
+                    return Err(DurableRemoteError::Unavailable);
+                }
+                Ok(completion.map(encode))
+            })
+            .await?;
+        Ok(FencedContinuationReceipt {
+            source,
+            state_digest,
+            completion: decode(outcome)?,
+        })
+    }
+
+    /// Restore append access after reopening an authenticated incomplete tail.
+    ///
+    /// Reuses [`DurableRemoteJournal::recover_tail`] and its bounded copy,
+    /// re-authentication, exclusive file locks and drained blocking worker. The
+    /// authority must be `ReadOnlyTail`; a poisoned owner must first be dropped
+    /// and reopened, and a complete corrupt record is never repaired this way.
+    /// All pending claims and permanent terminal tombstones survive unchanged.
+    /// No resolver, workload, journal clock sample, expiry or new claim is executed.
+    ///
+    /// Supply a distinct empty regular read/write file. After it is completely
+    /// authenticated and synced, `publish` must atomically replace the journal's
+    /// authoritative path and sync the directory linkage before returning.
+    /// Both files stay exclusively locked through publication. The adapter
+    /// acquires no path authority and never truncates or deletes a file itself.
+    /// Preparation failure leaves the source untouched. Publication failure or
+    /// panic poisons the owner because the path may already have changed;
+    /// reopen the authoritative path before further recovery.
+    ///
+    /// Active invocations, resolvers or queued/running disk jobs refuse `Busy`.
+    /// Cancellation before the worker claims recovery leaves both files
+    /// unchanged. Once claimed, dropping or cancelling the waiter cannot release
+    /// its journal/file ownership until the actual publication worker retires.
+    /// A successful publication survives late cancellation. This repairs only
+    /// storage: unresolved effects still require independent evidence through
+    /// [`Self::reconcile`], and recovery grants no execution permission for them.
+    pub async fn recover_tail<P>(
+        &self,
+        cx: &Cx,
+        replacement: File,
+        publish: P,
+    ) -> Result<DurableRemoteRecoveryReport, FencedContinuationError>
+    where
+        P: FnOnce() -> io::Result<()> + Send + 'static,
+    {
+        Ok(self.journal.recover_tail(cx, replacement, publish).await?)
     }
 
     async fn run<F, Fut>(

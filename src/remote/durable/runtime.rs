@@ -12,6 +12,8 @@ use crate::remote::{
     IdempotencyKey, NodeId, RemoteComputationInvocation, RemoteComputationRegistry, RemoteError,
     RemoteOutcome,
 };
+use crate::runtime::JoinError;
+use crate::runtime::spawn_blocking::DrainedBlockingHandle;
 use crate::sync::{OwnedSemaphorePermit, Semaphore};
 use parking_lot::Mutex;
 use std::fmt;
@@ -583,13 +585,53 @@ impl DurableRemoteComputation {
         Fut: Future<Output = Result<Option<RemoteOutcome>, E>> + Send + 'static,
         E: Send + 'static,
     {
+        self.reconcile_request(cx, invocation, resolve).await
+    }
+
+    /// Share exact-claim recovery with trusted in-crate compositions. This is
+    /// not a remote invocation and cannot create an execution reservation.
+    /// Resolver refusal preserves the original pending fence.
+    #[cfg(feature = "tls")]
+    pub(crate) async fn reconcile_local<F, Fut>(
+        self: &Arc<Self>,
+        cx: &Cx,
+        peer: NodeId,
+        key: IdempotencyKey,
+        input: Vec<u8>,
+        resolve: F,
+    ) -> Result<RemoteOutcome, DurableRemoteError>
+    where
+        F: FnOnce(Cx) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<Option<RemoteOutcome>, DurableRemoteError>> + Send + 'static,
+    {
+        self.reconcile_request(cx, LocalJournalRequest { peer, key, input }, move |cx, _| {
+            resolve(cx)
+        })
+        .await?
+    }
+
+    async fn reconcile_request<R, F, Fut, E>(
+        self: &Arc<Self>,
+        cx: &Cx,
+        invocation: R,
+        resolve: F,
+    ) -> Result<Result<RemoteOutcome, E>, DurableRemoteError>
+    where
+        R: JournalRequest,
+        F: FnOnce(Cx, R) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<Option<RemoteOutcome>, E>> + Send + 'static,
+        E: Send + 'static,
+    {
         if cx.checkpoint().is_err() || cx.blocking_pool_handle().is_none() {
             return Err(DurableRemoteError::Unavailable);
         }
-        if invocation.request().computation.as_str() != self.computation {
+        if invocation
+            .computation()
+            .is_some_and(|name| name != self.computation)
+        {
             return Err(DurableRemoteError::Configuration);
         }
-        if invocation.request().input.len() > self.limits.max_input_bytes {
+        if invocation.input().len() > self.limits.max_input_bytes {
             return Err(DurableRemoteError::Limit);
         }
         let mut job = self.take_journal()?;
@@ -600,9 +642,9 @@ impl DurableRemoteComputation {
                 }
                 let now = (job.owner.clock)();
                 let decision = job.journal_mut().prepare_reconciliation(
-                    invocation.peer_node(),
-                    invocation.request().idempotency_key,
-                    invocation.request().input.data(),
+                    invocation.peer(),
+                    invocation.key(),
+                    invocation.input(),
                     now,
                 )?;
                 Ok((job, invocation, decision))
@@ -636,8 +678,7 @@ impl DurableRemoteComputation {
                     .complete_reconciliation(permit, outcome, now)
             })
             .map_err(|_| DurableRemoteError::Unavailable)?;
-        let result = completion
-            .join()
+        let result = join_recovery_job(&mut completion, cx)
             .await
             .map_err(|_| DurableRemoteError::Unavailable)?;
         if cx.is_cancel_requested() {
@@ -734,8 +775,7 @@ impl DurableRemoteComputation {
                 })
             })
             .map_err(|_| DurableRemoteError::Unavailable)?;
-        let result = recovery
-            .join()
+        let result = join_recovery_job(&mut recovery, cx)
             .await
             .map_err(|_| DurableRemoteError::Unavailable)?;
         if cx.is_cancel_requested() {
@@ -768,6 +808,24 @@ impl DurableRemoteComputation {
             mutation_permit: None,
             invocation_permit,
         })
+    }
+}
+
+// Caller cancellation must reach a queued worker after it has been spawned.
+// The cancellable wait closes that worker's claim gate; the second join still
+// waits for actual retirement and preserves a claimed write's exact result.
+// An already retired cancelled job may have consumed its result in the first
+// wait, in which case preserve that original cancellation error.
+async fn join_recovery_job<T: Send>(
+    job: &mut DrainedBlockingHandle<T>,
+    cx: &Cx,
+) -> Result<T, JoinError> {
+    match job.join_cancellable(cx).await {
+        Err(error @ JoinError::Cancelled(_)) => match job.join().await {
+            Err(JoinError::PolledAfterCompletion) => Err(error),
+            result => result,
+        },
+        result => result,
     }
 }
 
