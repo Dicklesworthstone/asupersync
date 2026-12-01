@@ -161,7 +161,8 @@ pub use kafka::{
 };
 pub use kafka_consumer::{
     AutoOffsetReset, ConsumerConfig as KafkaConsumerConfig, ConsumerRecord as KafkaConsumerRecord,
-    IsolationLevel, KafkaConsumer, KafkaRebalanceProtocol, RebalanceStats as KafkaRebalanceStats,
+    IsolationLevel, KafkaConsumer, KafkaPartitionControlReport, KafkaPartitionControlResult,
+    KafkaRebalanceProtocol, RebalanceStats as KafkaRebalanceStats,
     TopicPartitionOffset,
 };
 #[cfg(feature = "messaging-fabric")]

@@ -58,7 +58,9 @@ use std::task::Poll;
 use std::time::Duration;
 
 mod owned;
+mod pause;
 pub use owned::{KafkaConsumerHandle, KafkaConsumerLease};
+pub use pause::{KafkaPartitionControlReport, KafkaPartitionControlResult};
 
 #[cfg(feature = "kafka")]
 use rdkafka::{
@@ -867,6 +869,7 @@ const MAX_BROKER_POLL_SLICE: Duration = Duration::from_millis(50);
 struct BrokerConsumerContext {
     cooperative: bool,
     counters: Arc<RebalanceCounters>,
+    state: Weak<Mutex<ConsumerState>>,
 }
 
 /// Live counters behind [`RebalanceStats`], shared by the consumer and its
@@ -981,6 +984,15 @@ impl ConsumerContext for BrokerConsumerContext {
                 base_consumer.unassign()
             }
         };
+        if let Some(state) = self.state.upgrade() {
+            pause::observe_native_rebalance(
+                &mut state.lock(),
+                self.cooperative,
+                err,
+                tpl,
+                result.is_ok(),
+            );
+        }
         // Errors here are reported to the caller through the next poll
         // (librdkafka queues them); there is no channel back from a callback.
         let _ = result;
@@ -1045,6 +1057,8 @@ struct BrokerOperations {
     after_commit_native: Mutex<Option<BufferedRecordHook>>,
     #[cfg(test)]
     after_subscribe_native: Mutex<Option<BufferedRecordHook>>,
+    #[cfg(test)]
+    after_partition_control_native: Mutex<Option<BufferedRecordHook>>,
 }
 
 #[cfg(all(test, feature = "kafka"))]
@@ -1254,6 +1268,7 @@ fn record_transient_error(
 
 #[derive(Debug, Default)]
 struct ConsumerState {
+    pauses: pause::PauseState,
     last_transient_error: Option<TransientConsumerError>,
     subscribed_topics: BTreeSet<String>,
     assigned_partitions: BTreeSet<(String, i32)>,
@@ -1658,6 +1673,9 @@ fn apply_broker_snapshot(state: &mut ConsumerState, mut snapshot: BrokerSnapshot
             .collect();
     }
 
+    state
+        .pauses
+        .retain_assignments(&snapshot.assigned_partitions);
     state.assigned_partitions = snapshot.assigned_partitions;
     state
         .positions
@@ -1773,6 +1791,13 @@ fn publish_broker_rebalance(
         .difference(&snapshot.assigned_partitions)
         .cloned()
         .collect();
+    state.pauses.rebase_after_rebalance(
+        &snapshot.assigned_partitions,
+        &state.positions,
+        &snapshot.positions,
+        attempted_positions,
+        completed_positions,
+    );
     state.assigned_partitions = snapshot.assigned_partitions;
     state.positions = snapshot.positions;
     state.rebalance_generation = state.rebalance_generation.saturating_add(1);
@@ -1788,6 +1813,7 @@ impl KafkaConsumer {
     /// Create a new Kafka consumer.
     pub fn new(config: ConsumerConfig) -> Result<Self, KafkaError> {
         config.validate()?;
+        let state = Arc::new(Mutex::new(ConsumerState::default()));
         #[cfg(feature = "kafka")]
         let consumer = if cfg!(not(test)) || config.force_real_kafka {
             let client_config = build_consumer_config(&config);
@@ -1800,6 +1826,7 @@ impl KafkaConsumer {
                     BrokerConsumerContext {
                         cooperative,
                         counters: Arc::clone(&counters),
+                        state: Arc::downgrade(&state),
                     },
                 )
                 .map_err(map_consumer_error)?;
@@ -1820,7 +1847,7 @@ impl KafkaConsumer {
             .map(|_| Arc::new(BrokerOperations::default()));
         Ok(Self {
             config,
-            state: Arc::new(Mutex::new(ConsumerState::default())),
+            state,
             closed: Arc::new(AtomicBool::new(false)),
             state_notify: Notify::new(),
             #[cfg(feature = "kafka")]
@@ -1970,15 +1997,18 @@ impl KafkaConsumer {
                     // this job holds the operation lease. A concurrent waiter
                     // may only consume the existing outcome after this check.
                     let buffered = buffered_outcome.lock();
-                    let _state = state.lock();
+                    let state = state.lock();
                     if closed.load(Ordering::Acquire) {
                         return Err(KafkaError::Config("consumer is closed".to_string()));
                     }
-                    if let Some(Ok(outcome)) = buffered.as_ref()
-                        && outcome.record.as_ref().is_some_and(|record| {
-                            subscription_may_include_topic(&topics, &record.topic)
+                    let retained_matches = buffered.as_ref().is_some_and(|result| {
+                        result.as_ref().is_ok_and(|outcome| {
+                            outcome.record.as_ref().is_some_and(|record| {
+                                subscription_may_include_topic(&topics, &record.topic)
+                            })
                         })
-                    {
+                    });
+                    if retained_matches || state.pauses.has_matching_record(&topics) {
                         return Err(KafkaError::Config(
                             "poll the retained record before resubscribing to a potentially matching topic"
                                 .to_string(),
@@ -2014,6 +2044,7 @@ impl KafkaConsumer {
                 }
                 let resubscribed = !state.subscribed_topics.is_empty();
                 state.subscribed_topics = topics;
+                state.pauses.clear();
                 state.assigned_partitions.clear();
                 state.positions.clear();
                 if resubscribed {
@@ -2038,6 +2069,7 @@ impl KafkaConsumer {
         }
         let resubscribed = !state.subscribed_topics.is_empty();
         state.subscribed_topics = normalized;
+        state.pauses.clear();
         #[cfg(all(not(feature = "kafka"), any(test, feature = "test-internals")))]
         {
             state.assigned_partitions = state
@@ -2280,6 +2312,14 @@ impl KafkaConsumer {
                         .expect("release the native-rebalance witness");
                 }
                 let observed = capture_broker_snapshot(&consumer);
+                let paused = state.lock().pauses.partitions.clone();
+                let reapply = match &observed {
+                    Ok(snapshot) => {
+                        pause::reapply_after_rebalance(&consumer, &paused, snapshot)
+                    }
+                    Err(_) => Ok(()),
+                };
+                let operation = operation.and(reapply);
                 // Keep publication inside the same native serialization lease:
                 // a dropped async receipt cannot strand stale wrapper state.
                 let mut buffered = buffered_outcome.lock();
@@ -2303,12 +2343,14 @@ impl KafkaConsumer {
         if self.closed.load(Ordering::Acquire) {
             return Err(KafkaError::Config("consumer is closed".to_string()));
         }
+        state.pauses.retain_assignments(&next_assignments);
         state.assigned_partitions = next_assignments;
         let retained_assignments = state.assigned_partitions.clone();
         state
             .positions
             .retain(|key, _| retained_assignments.contains(key));
         for (partition, offset) in normalized {
+            state.pauses.remove_record(&partition);
             state.positions.insert(partition, offset);
         }
         state.rebalance_generation = state.rebalance_generation.saturating_add(1);
@@ -2398,7 +2440,7 @@ impl KafkaConsumer {
                         // Neither guard crosses an await or tracing callback.
                         let mut buffered = self.buffered_outcome.lock();
                         buffered.take().map(|result| {
-                            result.map(|mut outcome| {
+                            result.and_then(|mut outcome| {
                                 #[cfg(test)]
                                 let hook = broker_ops.after_buffered_take.lock().take();
                                 #[cfg(test)]
@@ -2410,9 +2452,6 @@ impl KafkaConsumer {
                                 }
                                 let mut state = self.state.lock();
                                 apply_broker_snapshot(&mut state, outcome.snapshot);
-                                let announce = outcome.transient_error.and_then(|code| {
-                                    record_transient_error(&mut state, code, now_fn())
-                                });
                                 // br-asupersync-yis4hl: never deliver a record
                                 // whose captured native assignment revoked it.
                                 if outcome.record.as_ref().is_some_and(|record| {
@@ -2423,7 +2462,54 @@ impl KafkaConsumer {
                                 }) {
                                     outcome.record = None;
                                 }
-                                (outcome.record, announce)
+                                if outcome.record.as_ref().is_some_and(|record| {
+                                    state
+                                        .pauses
+                                        .partitions
+                                        .contains(&(record.topic.clone(), record.partition))
+                                }) {
+                                    let record = outcome.record.take().expect("checked above");
+                                    if let Err(record) = state.pauses.retain_record(record) {
+                                        // Keep the original single-result slot if an
+                                        // unexpected native delivery cannot fit. Never
+                                        // overwrite or acknowledge a hidden record.
+                                        *buffered = Some(Ok(BrokerPollOutcome {
+                                            record: Some(record),
+                                            snapshot: BrokerSnapshot {
+                                                assigned_partitions: state
+                                                    .assigned_partitions
+                                                    .clone(),
+                                                positions: state.positions.clone(),
+                                            },
+                                            transient_error: outcome.transient_error,
+                                        }));
+                                        return Err(pause::capacity_error());
+                                    }
+                                }
+                                // An unexpected second delivery may have stayed
+                                // in the single-result slot on capacity failure.
+                                // After resume, deliver its older retained peer
+                                // first while keeping this newer result owned.
+                                let older = outcome.record.as_ref().and_then(|record| {
+                                    state.pauses.take_ready_record_for(&(
+                                        record.topic.clone(),
+                                        record.partition,
+                                    ))
+                                });
+                                if let Some(older) = older {
+                                    *buffered = Some(Ok(BrokerPollOutcome {
+                                        record: outcome.record.replace(older),
+                                        snapshot: BrokerSnapshot {
+                                            assigned_partitions: state.assigned_partitions.clone(),
+                                            positions: state.positions.clone(),
+                                        },
+                                        transient_error: None,
+                                    }));
+                                }
+                                let announce = outcome.transient_error.and_then(|code| {
+                                    record_transient_error(&mut state, code, now_fn())
+                                });
+                                Ok((outcome.record, announce))
                             })
                         })
                     };
@@ -2446,6 +2532,15 @@ impl KafkaConsumer {
                         continue;
                     }
 
+                    {
+                        let mut state = self.state.lock();
+                        if self.closed.load(Ordering::Acquire) {
+                            return Err(KafkaError::Config("consumer is closed".to_string()));
+                        }
+                        if let Some(record) = state.pauses.take_ready_record() {
+                            return Ok(Some(record));
+                        }
+                    }
                     if !first_iteration && now >= deadline {
                         return Ok(None);
                     }
@@ -2462,6 +2557,7 @@ impl KafkaConsumer {
                         let consumer = consumer.clone();
                         let broker_ops = Arc::clone(&broker_ops);
                         let buffered_outcome = Arc::clone(&self.buffered_outcome);
+                        let state = Arc::clone(&self.state);
                         move || -> Result<(), KafkaError> {
                             let _guard = broker_ops.lock();
                             // The broker thread of a poll whose future was
@@ -2471,6 +2567,11 @@ impl KafkaConsumer {
                             // (and stored under auto-commit): leave it for the
                             // caller (br-asupersync-pm29wb).
                             if buffered_outcome.lock().is_some() {
+                                return Ok(());
+                            }
+                            // A resume may have released a retained record while
+                            // this job waited. Deliver it before fetching again.
+                            if state.lock().pauses.has_ready_record() {
                                 return Ok(());
                             }
                             let mut transient_error: Option<&'static str> = None;
@@ -2957,6 +3058,7 @@ impl KafkaConsumer {
                 validate_native_offset_generation(&state, &closed, generation)?;
                 validate_offset_assignment(&state, &key)?;
                 rebase_buffered_after_seek(&mut buffered, &key.0, key.1, offset);
+                state.pauses.remove_record(&key);
                 state.positions.insert(key, offset);
                 Ok(())
             })
@@ -2969,6 +3071,9 @@ impl KafkaConsumer {
         if self.closed.load(Ordering::Acquire) {
             return Err(KafkaError::Config("consumer is closed".to_string()));
         }
+        state
+            .pauses
+            .remove_record(&(tpo.topic.clone(), tpo.partition));
         state
             .positions
             .insert((tpo.topic.clone(), tpo.partition), tpo.offset);
@@ -2983,6 +3088,8 @@ impl KafkaConsumer {
         cx.checkpoint().map_err(|_| KafkaError::Cancelled)?;
         let was_closed = self.closed.swap(true, Ordering::AcqRel);
         if !was_closed {
+            // Close owns retirement even if its async waiter is abandoned.
+            self.state.lock().pauses.clear();
             #[cfg(feature = "kafka")]
             if let Some((consumer, broker_ops)) = self.broker_backend() {
                 // The consumer is already marked closed, so a refusal here skips only the native group leave.
@@ -3165,6 +3272,9 @@ impl KafkaConsumer {
         for step in 0..assignments.len() {
             let index = (start + step) % assignments.len();
             let (topic, partition) = &assignments[index];
+            if state.pauses.partitions.contains(&(topic.clone(), *partition)) {
+                continue;
+            }
             let offset =
                 Self::current_position_for_partition(&self.config, &mut state, topic, *partition)?;
             if let Some(record) = deterministic_broker_fetch(topic, *partition, offset) {
