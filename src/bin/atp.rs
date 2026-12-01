@@ -766,6 +766,10 @@ struct BondDonateArgs {
     /// Maximum transfer size in bytes.
     #[arg(long, default_value_t = DEFAULT_MAX_TRANSFER_BYTES)]
     max_bytes: u64,
+    /// Limit this donor's encoded symbol bytes per second, including repairs,
+    /// over UDP or the control stream. Other donors have independent limits.
+    #[arg(long = "bwlimit", value_name = "BYTES_PER_SEC")]
+    bwlimit_bps: Option<u64>,
     /// Worker threads for the local runtime.
     #[arg(long, default_value_t = 4)]
     workers: usize,
@@ -929,6 +933,11 @@ struct BondPullArgs {
     /// Maximum transfer size in bytes.
     #[arg(long, default_value_t = DEFAULT_MAX_TRANSFER_BYTES)]
     max_bytes: u64,
+    /// Limit each donor's encoded symbol bytes per second, including repairs.
+    /// Applies to direct UDP and SSH control streams. The aggregate can
+    /// reach the donor count times this limit. Omit for unlimited sends.
+    #[arg(long = "bwlimit", value_name = "BYTES_PER_SEC")]
+    bwlimit_bps: Option<u64>,
     /// Worker threads for the local runtime.
     #[arg(long, default_value_t = 4)]
     workers: usize,
@@ -2505,7 +2514,7 @@ fn enforce_transfer_size(label: &str, total_bytes: u64, max_bytes: u64) -> Resul
 
 /// Run one donor leg of a bonded multi-donor transfer (z01bbr Phase F, donor
 /// side): derive the shared descriptor from the LOCAL source bytes, then run
-/// the full [`transport_rq::donate_bonded`] control loop — enroll on the
+/// the full [`transport_rq::donate_bonded_with_options`] control loop — enroll on the
 /// receiver's TCP control plane (which assigns this donor's index/count and
 /// UDP endpoints), spray the assigned fountain slice, and serve aggregated
 /// NeedMore feedback until the receiver broadcasts its commit receipt.
@@ -2515,6 +2524,7 @@ fn enforce_transfer_size(label: &str, total_bytes: u64, max_bytes: u64) -> Resul
 /// is sent, so a donor whose copy has drifted refuses instead of poisoning
 /// the bonded fountain.
 fn run_bond_donate(mut args: BondDonateArgs) -> Result<(), String> {
+    let bwlimit_bps = normalize_bwlimit_bps(args.bwlimit_bps)?;
     let stdin = std::io::stdin();
     let rq_auth = resolve_rq_auth_choice_with_stdin(
         args.rq_auth_key_hex.take().map(SecretString::from_string),
@@ -2563,22 +2573,26 @@ fn run_bond_donate(mut args: BondDonateArgs) -> Result<(), String> {
         runtime
             .block_on(runtime.handle().spawn(async move {
                 let cx = Cx::current().expect("bond donor cx");
+                let options =
+                    transport_rq::BondedSendOptions::new().with_bandwidth_limit(bwlimit_bps);
                 if symbols_over_control {
-                    transport_rq::donate_bonded_over_control(
+                    transport_rq::donate_bonded_over_control_with_options(
                         &cx,
                         &descriptor,
                         control_addr,
                         &source_root,
                         config,
+                        options,
                     )
                     .await
                 } else {
-                    transport_rq::donate_bonded(
+                    transport_rq::donate_bonded_with_options(
                         &cx,
                         &descriptor,
                         control_addr,
                         &source_root,
                         config,
+                        options,
                     )
                     .await
                 }
@@ -3014,6 +3028,10 @@ fn bond_pull_donor_argv(
         "--repair-overhead".to_string(),
         args.repair_overhead.to_string(),
     ];
+    if let Some(bwlimit_bps) = args.bwlimit_bps {
+        argv.push("--bwlimit".to_string());
+        argv.push(bwlimit_bps.to_string());
+    }
     // Forward --symbol-size only when set explicitly: every leg resolves the
     // same rq default (1400), mirroring the `atp send` SSH bootstrap.
     if let Some(symbol_size) = args.symbol_size {
@@ -3460,6 +3478,7 @@ fn bond_pull_preflight_timeout(args: &BondPullArgs, donors: u32) -> Option<Durat
 /// IN-PROCESS, then SSH-launch one `bond-donate` leg per donor host dialing
 /// the explicit control address, and wait for the fail-closed commit.
 fn run_bond_pull(mut args: BondPullArgs) -> Result<(), String> {
+    args.bwlimit_bps = normalize_bwlimit_bps(args.bwlimit_bps)?;
     validate_receiver_sparse_platform(args.sparse_files)?;
     if args.transport != BondDialPreference::Ip {
         // Validate before shell/descriptor probes too: lab mode must not turn
@@ -12298,6 +12317,84 @@ YuX2YYZ2gAU6aNU/up/PediXcN5u\n\
     }
 
     #[test]
+    fn bonded_bwlimit_parses_per_donor_limits_and_defaults_to_unlimited() {
+        for limit in [None, Some(1), Some(262_144), Some(u64::MAX)] {
+            let limit_arg = limit.map(|value| value.to_string());
+            for mut argv in [
+                vec![
+                    "atp",
+                    "bond-donate",
+                    "payload.bin",
+                    "--to",
+                    "127.0.0.1:8473",
+                ],
+                vec![
+                    "atp",
+                    "bond-pull",
+                    "payload.bin",
+                    "inbox",
+                    "--donors",
+                    "h1,h2",
+                ],
+            ] {
+                if let Some(value) = limit_arg.as_deref() {
+                    argv.extend(["--bwlimit", value]);
+                }
+                let parsed = Cli::try_parse_from(argv).expect("parse bonded limit");
+                let actual = match parsed.command {
+                    Command::BondDonate(args) => args.bwlimit_bps,
+                    Command::BondPull(args) => args.bwlimit_bps,
+                    _ => panic!("expected bonded sender command"),
+                };
+                assert_eq!(actual, limit);
+            }
+        }
+    }
+
+    #[test]
+    fn bonded_bwlimit_zero_is_rejected_before_auth_source_or_remote_work() {
+        let parsed = Cli::try_parse_from([
+            "atp",
+            "bond-donate",
+            "missing-source.bin",
+            "--to",
+            "invalid-address",
+            "--rq-auth-key-hex",
+            "invalid-key",
+            "--bwlimit",
+            "0",
+        ])
+        .expect("parse zero donor limit");
+        let Command::BondDonate(donor) = parsed.command else {
+            panic!("expected bond-donate");
+        };
+        assert_eq!(
+            run_bond_donate(donor).unwrap_err(),
+            "--bwlimit must be greater than 0"
+        );
+
+        let parsed = Cli::try_parse_from([
+            "atp",
+            "bond-pull",
+            "missing-source.bin",
+            "missing-destination",
+            "--donors",
+            "donor@example.invalid",
+            "--ssh-option=-N",
+            "--bwlimit",
+            "0",
+        ])
+        .expect("parse zero pull limit");
+        let Command::BondPull(pull) = parsed.command else {
+            panic!("expected bond-pull");
+        };
+        assert_eq!(
+            run_bond_pull(pull).unwrap_err(),
+            "--bwlimit must be greater than 0"
+        );
+    }
+
+    #[test]
     fn compress_is_refused_where_it_would_be_ignored() {
         let transports = [
             Transport::Tcp,
@@ -14807,6 +14904,7 @@ YuX2YYZ2gAU6aNU/up/PediXcN5u\n\
             descriptor_timeout_secs: 300,
             peer_id: "atp-bond-pull".to_string(),
             max_bytes: DEFAULT_MAX_TRANSFER_BYTES,
+            bwlimit_bps: None,
             workers: 4,
             accept_timeout_secs: DEFAULT_RECV_ACCEPT_TIMEOUT_SECS,
             symbol_size: None,
@@ -14872,6 +14970,7 @@ YuX2YYZ2gAU6aNU/up/PediXcN5u\n\
         args.symbol_size = Some(1200);
         args.max_block_size = MaxBlockSizeArg::Bytes(128 * 1024);
         args.remote_atp = "/usr/local/bin/atp".to_string();
+        args.bwlimit_bps = Some(262_144);
 
         let donor = bond_pull_donor_argv(&args, control, false);
         assert_eq!(
@@ -14890,6 +14989,8 @@ YuX2YYZ2gAU6aNU/up/PediXcN5u\n\
                 (128 * 1024).to_string(),
                 "--repair-overhead".to_string(),
                 DEFAULT_REPAIR_OVERHEAD.to_string(),
+                "--bwlimit".to_string(),
+                "262144".to_string(),
                 "--symbol-size".to_string(),
                 "1200".to_string(),
                 "--rq-allow-unauthenticated-lab".to_string(),
@@ -14920,6 +15021,7 @@ YuX2YYZ2gAU6aNU/up/PediXcN5u\n\
         authed.rq_allow_unauthenticated_lab = false;
         let default_donor = bond_pull_donor_argv(&authed, control, false);
         assert!(!default_donor.contains(&"--symbol-size".to_string()));
+        assert!(!default_donor.contains(&"--bwlimit".to_string()));
         assert!(
             !default_donor.contains(&"--rq-allow-unauthenticated-lab".to_string()),
             "authenticated pull must not downgrade its donors"
@@ -14930,6 +15032,56 @@ YuX2YYZ2gAU6aNU/up/PediXcN5u\n\
                 .any(|arg| arg.contains("--rq-auth-key-hex")),
             "the auth key travels through protected SSH stdin, never argv"
         );
+    }
+
+    #[test]
+    fn bonded_bwlimit_reaches_authenticated_udp_and_stream_donors_on_both_shells() {
+        let control: SocketAddr = "127.0.0.1:8473".parse().unwrap();
+        let mut args = bond_pull_test_args(Some(control), control);
+        args.bwlimit_bps = Some(262_144);
+        args.rq_allow_unauthenticated_lab = false;
+        let key = auth_key_from_hex(VALID_KEY_HEX).expect("valid key");
+
+        for symbols_over_control in [false, true] {
+            let argv = bond_pull_donor_argv(&args, control, symbols_over_control);
+            let parsed = Cli::try_parse_from(argv.iter().map(String::as_str))
+                .expect("remote donor parses forwarded flags");
+            let Command::BondDonate(donor) = parsed.command else {
+                panic!("expected bond-donate");
+            };
+            assert_eq!(donor.bwlimit_bps, args.bwlimit_bps);
+            assert_eq!(donor.symbols_over_control, symbols_over_control);
+            assert!(!donor.rq_allow_unauthenticated_lab);
+
+            for shell in [RemoteShell::Posix, RemoteShell::Powershell] {
+                let mut command = ssh_base_command(&[], "donor@example.invalid");
+                let remote = configure_remote_command(&mut command, &[], shell, &argv, Some(&key))
+                    .expect("encode authenticated donor command");
+                let body = match shell {
+                    RemoteShell::Posix => {
+                        assert!(remote.contains("'--bwlimit' '262144'"));
+                        assert!(remote.contains("'--rq-auth-key-stdin'"));
+                        remote
+                    }
+                    RemoteShell::Powershell => {
+                        let encoded = remote.split_whitespace().last().unwrap();
+                        let bytes = STANDARD.decode(encoded).expect("PowerShell payload");
+                        let units = bytes
+                            .chunks_exact(2)
+                            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                            .collect::<Vec<_>>();
+                        let script = String::from_utf16(&units).expect("PowerShell script");
+                        for expected in ["--bwlimit", "262144", "--rq-auth-key-stdin"] {
+                            assert!(script.contains(&STANDARD.encode(expected.as_bytes())));
+                        }
+                        script
+                    }
+                    RemoteShell::Auto => unreachable!("test uses resolved shells"),
+                };
+                assert!(!body.contains(VALID_KEY_HEX));
+                assert!(!body.contains(&STANDARD.encode(VALID_KEY_HEX.as_bytes())));
+            }
+        }
     }
 
     /// `--transport` parses all four dial preferences and defaults to `auto`.
