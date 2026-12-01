@@ -11,6 +11,7 @@ use crate::sync::Notify;
 use crate::types::{CancelKind, CancelReason, RegionId};
 use std::future::{Future, poll_fn};
 use std::num::NonZeroUsize;
+use std::ops::ControlFlow;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -439,6 +440,161 @@ fn bounded_join_native_source_panic_cancels_descendants_before_joining_held_body
 #[test]
 fn bounded_stream_join_native_source_panic_closes_subtree_before_ordinary_child_join() {
     native(|owner| source_panic_closes_subtree_before_ordinary_descendant_join(owner, true));
+}
+
+#[test]
+fn controlled_visitor_native_output_disconnect_stops_source_and_drains_owned_subtrees() {
+    native(|owner| async move {
+        let seen = Arc::new(Witness::default());
+        let delivering = Arc::new(Witness::default());
+        let finalized = Arc::new(AtomicUsize::new(0));
+        let pulls = Arc::new(AtomicUsize::new(0));
+        let (sender, mut receiver) = mpsc::channel(1);
+        let (release, cleanup) = oneshot::channel();
+        let first_seen = Arc::clone(&seen);
+        let first_finalized = Arc::clone(&finalized);
+        let second_seen = Arc::clone(&seen);
+        let child_sender = sender.clone();
+        let factories: Vec<RaceFactory<u64>> = vec![
+            Box::new(move |branch| {
+                Box::pin(async move {
+                    register_finalizer(&branch, move || {
+                        first_finalized.fetch_add(1, Ordering::Release);
+                    })
+                    .await;
+                    first_seen
+                        .wait(|state| state.parked.load(Ordering::Acquire))
+                        .await;
+                    11
+                })
+            }),
+            Box::new(move |branch| {
+                Box::pin(async move {
+                    let nested = branch
+                        .open_child_region(ChildRegionSpec::inherit())
+                        .await
+                        .unwrap();
+                    let child_seen = Arc::clone(&second_seen);
+                    let mut child = nested
+                        .cx()
+                        .spawn(move |child| {
+                            held_descendant(child, child_sender, child_seen, cleanup)
+                        })
+                        .unwrap();
+                    // Only cancellation of the entire private subtree releases
+                    // this ordinary join of a child retaining a checked permit.
+                    let reason = child.join(&branch).await.unwrap();
+                    assert_eq!(reason.kind, CancelKind::ParentCancelled);
+                    assert!(branch.checkpoint().is_err());
+                    drop(nested);
+                    22
+                })
+            }),
+        ];
+        let mut prefix = factories.into_iter();
+        let source_pulls = Arc::clone(&pulls);
+        let source = crate::stream::iter(std::iter::from_fn(move || {
+            source_pulls.fetch_add(1, Ordering::SeqCst);
+            Some(
+                prefix
+                    .next()
+                    .expect("consumer stop must fence the unpulled tail"),
+            )
+        }));
+        let (output, output_receive) = mpsc::channel(1);
+        output.try_send(99usize).unwrap();
+        let mut joining = std::pin::pin!(owner.visit_scoped_receipts_bounded(
+            NonZeroUsize::new(2).unwrap(),
+            source,
+            |receipt| {
+                assert_eq!(
+                    receipt.index, 0,
+                    "stopped consumer must not be called again"
+                );
+                assert_closed(&receipt, 0, owner.region_id());
+                let output = &output;
+                let owner = &owner;
+                let delivering = Arc::clone(&delivering);
+                async move {
+                    let mut send = std::pin::pin!(output.send(owner, receipt.index));
+                    let result = poll_fn(|task| {
+                        let progress = send.as_mut().poll(task);
+                        if progress.is_pending() {
+                            delivering.note(&delivering.parked);
+                        }
+                        progress
+                    })
+                    .await;
+                    drop(receipt);
+                    match result {
+                        Ok(()) => ControlFlow::Continue(()),
+                        Err(error) => ControlFlow::Break(error),
+                    }
+                }
+            },
+        ));
+        let mut output_pending =
+            std::pin::pin!(delivering.wait(|state| state.parked.load(Ordering::Acquire)));
+        poll_fn(|task| {
+            assert!(joining.as_mut().poll(task).is_pending());
+            output_pending.as_mut().poll(task)
+        })
+        .await;
+        assert_eq!(pulls.load(Ordering::Acquire), 2);
+        assert_eq!(finalized.load(Ordering::Acquire), 1);
+        assert!(!seen.cleaning.load(Ordering::Acquire));
+        drop(output_receive);
+
+        let mut cleaning =
+            std::pin::pin!(seen.wait(|state| state.cleaning.load(Ordering::Acquire)));
+        poll_fn(|task| {
+            assert!(joining.as_mut().poll(task).is_pending());
+            cleaning.as_mut().poll(task)
+        })
+        .await;
+        assert_eq!(pulls.load(Ordering::Acquire), 2);
+        assert!(!seen.retired.load(Ordering::Acquire));
+        assert!(!owner.is_cancel_requested());
+        assert_eq!(
+            sender
+                .telemetry_snapshot(0x6a_03)
+                .reserved_uncommitted_obligations,
+            1
+        );
+        release.send_blocking(()).unwrap();
+
+        let report = joining.await.unwrap();
+        assert!(matches!(
+            report.summary.stop,
+            ScopedJoinBoundedStop::VisitorStopped
+        ));
+        assert!(matches!(
+            report.consumer_stop,
+            Some(mpsc::SendError::Disconnected(0))
+        ));
+        assert_eq!(report.summary.pulled, 2);
+        assert!(!report.summary.input_exhausted);
+        assert!(
+            report.summary.input_panic.is_none() && report.summary.owner_cancellation.is_none()
+        );
+        assert_eq!(report.delivered, 1);
+        assert_eq!(report.undelivered.len(), 1);
+        let remaining = &report.undelivered[0];
+        assert!(matches!(remaining.task, ScopedJoinTask::Joined(Ok(()))));
+        assert_closed(remaining, 1, owner.region_id());
+        assert_eq!(pulls.load(Ordering::Acquire), 2);
+        assert!(
+            seen.finished.load(Ordering::Acquire) && seen.retired.load(Ordering::Acquire)
+        );
+        assert_eq!(
+            sender
+                .telemetry_snapshot(0x6a_03)
+                .reserved_uncommitted_obligations,
+            0
+        );
+        assert_eq!(receiver.try_recv(), Err(mpsc::RecvError::Empty));
+        assert!(!owner.is_cancel_requested());
+    });
 }
 
 struct PendingFactoryStream {

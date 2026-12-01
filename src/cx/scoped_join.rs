@@ -14,6 +14,7 @@ use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::{Future, poll_fn};
 use std::num::NonZeroUsize;
+use std::ops::ControlFlow;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -63,7 +64,7 @@ pub type ScopedJoinClose = ScopedTimeoutClose;
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct ScopedJoinAttempt<T> {
-    /// Zero-based input position; reports preserve input order.
+    /// Zero-based source position; collecting reports preserve input order.
     pub index: usize,
     /// Actual task result, including values returned after cancellation acknowledgement.
     pub task: ScopedJoinTask<T>,
@@ -95,6 +96,9 @@ pub enum ScopedJoinBoundedStop {
     /// The source returned `None` and every submitted factory ran and joined.
     /// Task and subtree cleanup failures remain independent receipt facts.
     Completed,
+    /// A controlled receipt visitor selected its typed stop value before
+    /// another stop. That value is retained in [`ScopedJoinVisitReport`].
+    VisitorStopped,
     /// The explicit owner requested cancellation before ordinary work ended.
     Cancelled(CancelReason),
     /// The stream has supplied `usize::MAX` inputs. Further receipts could no
@@ -148,7 +152,7 @@ pub struct ScopedJoinBoundedReport<T> {
 pub struct ScopedJoinBoundedSummary {
     /// Reason ordinary work stopped; subsequent cleanup cannot rewrite it.
     pub stop: ScopedJoinBoundedStop,
-    /// Number of inputs pulled, each delivered to the visitor before return.
+    /// Number of inputs pulled before admission stopped.
     pub pulled: usize,
     /// Whether the source actually returned EOF.
     pub input_exhausted: bool,
@@ -158,6 +162,33 @@ pub struct ScopedJoinBoundedSummary {
     pub max_active: usize,
     /// Owner cancellation observed before return, including during cleanup.
     pub owner_cancellation: Option<CancelReason>,
+}
+
+/// Typed consumer decision and independent cleanup evidence for a bounded visit.
+///
+/// A consumer's decision and subtree cleanup are independent facts. A selected
+/// value is retained even if owner cancellation, input retirement, or subtree
+/// cleanup fails afterward. Inspect the summary and every undelivered receipt;
+/// a consumer stop does not certify successful task or cleanup outcomes.
+#[derive(Debug)]
+#[non_exhaustive]
+#[must_use = "inspect the consumer stop, summary, and undelivered cleanup receipts"]
+pub struct ScopedJoinVisitReport<B> {
+    /// Admission, source-retirement, and owner-cancellation evidence.
+    /// An earlier stop is not replaced by a later consumer decision.
+    pub summary: ScopedJoinBoundedSummary,
+    /// The first [`ControlFlow::Break`] value, if the visitor selected one.
+    pub consumer_stop: Option<B>,
+    /// Visitor futures that completed, including the one selecting a stop.
+    pub delivered: usize,
+    /// Receipts never passed to the visitor after its stop. Successful task
+    /// values are dropped and replaced with `()`, while task errors, private
+    /// region identities, and complete close results remain unchanged.
+    ///
+    /// This contains at most `limit - 1` entries, in observed completion order.
+    /// On normal return, `delivered + undelivered.len() == summary.pulled`.
+    /// Already delivered receipts remain the visitor's responsibility.
+    pub undelivered: Vec<ScopedJoinAttempt<()>>,
 }
 
 /// A heterogeneous pair with the same ownership contract as the dynamic join.
@@ -492,7 +523,10 @@ trait BoundedJoinReceipts<T> {
     fn pending_deliveries(&self) -> usize {
         0
     }
-    fn poll_deliveries(&mut self, _task: &mut Context<'_>, _remaining: &mut usize) {}
+    /// True only when a delivery newly selects a consumer stop.
+    fn poll_deliveries(&mut self, _task: &mut Context<'_>, _remaining: &mut usize) -> bool {
+        false
+    }
     fn discard_deliveries(
         &mut self,
         _panic: &mut Option<Box<dyn Any + Send>>,
@@ -545,18 +579,109 @@ impl<T, V: FnMut(ScopedJoinAttempt<T>)> BoundedJoinReceipts<T> for VisitReceipt<
 
 /// Queued and currently delivering receipts retain admission credit until the
 /// callback completes. Closing siblings still progress while delivery is parked.
-struct VisitReceiptAsync<T, V, Fut> {
+struct VisitReceiptAsync<T, V, Fut, D> {
     visit: V,
     ready: VecDeque<ScopedJoinAttempt<T>>,
     active: Option<Pin<Box<Fut>>>,
+    delivery: D,
 }
 
-impl<T, V, Fut> BoundedJoinReceipts<T> for VisitReceiptAsync<T, V, Fut>
+/// Controls delivery without changing admission, subtree close, or cancellation.
+trait ReceiptDelivery<T> {
+    type Output;
+    type Report;
+    fn completed(&mut self, output: Self::Output) -> bool;
+    fn stopped(&self) -> bool {
+        false
+    }
+    fn discard(&mut self, receipt: ScopedJoinAttempt<T>) {
+        drop(receipt);
+    }
+    fn finish(self, summary: ScopedJoinBoundedSummary) -> Self::Report;
+}
+
+struct DeliverAllReceipts;
+
+impl<T> ReceiptDelivery<T> for DeliverAllReceipts {
+    type Output = ();
+    type Report = ScopedJoinBoundedSummary;
+
+    fn completed(&mut self, (): ()) -> bool {
+        false
+    }
+
+    fn finish(self, summary: ScopedJoinBoundedSummary) -> Self::Report {
+        summary
+    }
+}
+
+struct ControlledReceiptDelivery<B> {
+    consumer_stop: Option<B>,
+    delivered: usize,
+    undelivered: Vec<ScopedJoinAttempt<()>>,
+}
+
+impl<T, B> ReceiptDelivery<T> for ControlledReceiptDelivery<B> {
+    type Output = ControlFlow<B>;
+    type Report = ScopedJoinVisitReport<B>;
+
+    fn completed(&mut self, output: Self::Output) -> bool {
+        self.delivered += 1;
+        if let ControlFlow::Break(value) = output {
+            self.consumer_stop = Some(value);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn stopped(&self) -> bool {
+        self.consumer_stop.is_some()
+    }
+
+    fn discard(&mut self, receipt: ScopedJoinAttempt<T>) {
+        let ScopedJoinAttempt {
+            index,
+            task,
+            region_id,
+            close,
+        } = receipt;
+        let (task, value) = match task {
+            ScopedJoinTask::NotStarted => (ScopedJoinTask::NotStarted, None),
+            ScopedJoinTask::SubmissionFailed(error) => {
+                (ScopedJoinTask::SubmissionFailed(error), None)
+            }
+            ScopedJoinTask::Joined(Err(error)) => (ScopedJoinTask::Joined(Err(error)), None),
+            ScopedJoinTask::Joined(Ok(value)) => (ScopedJoinTask::Joined(Ok(())), Some(value)),
+        };
+        self.undelivered.push(ScopedJoinAttempt {
+            index,
+            task,
+            region_id,
+            close,
+        });
+        // Retire only this value under the shared polling quantum, after the
+        // complete cancellation fanout. A destructor panic still drains peers.
+        drop(value);
+    }
+
+    fn finish(self, summary: ScopedJoinBoundedSummary) -> Self::Report {
+        ScopedJoinVisitReport {
+            summary,
+            consumer_stop: self.consumer_stop,
+            delivered: self.delivered,
+            undelivered: self.undelivered,
+        }
+    }
+}
+
+impl<T, V, Fut, D> BoundedJoinReceipts<T> for VisitReceiptAsync<T, V, Fut, D>
 where
     V: FnMut(ScopedJoinAttempt<T>) -> Fut,
-    Fut: Future<Output = ()>,
+    Fut: Future<Output = D::Output>,
+    D: ReceiptDelivery<T>,
 {
-    type Report = ScopedJoinBoundedSummary;
+    type Report = D::Report;
 
     fn opened(&mut self, _index: usize) {}
 
@@ -568,29 +693,43 @@ where
         self.ready.len() + usize::from(self.active.is_some())
     }
 
-    fn poll_deliveries(&mut self, task: &mut Context<'_>, remaining: &mut usize) {
+    fn poll_deliveries(&mut self, task: &mut Context<'_>, remaining: &mut usize) -> bool {
+        if self.delivery.stopped() {
+            while *remaining > 0 {
+                let Some(receipt) = self.ready.pop_front() else {
+                    break;
+                };
+                *remaining -= 1;
+                self.delivery.discard(receipt);
+            }
+            return false;
+        }
         while *remaining > 0 {
             if self.active.is_none() {
                 let Some(receipt) = self.ready.pop_front() else {
-                    return;
+                    return false;
                 };
                 self.active = Some(Box::pin((self.visit)(receipt)));
             }
             *remaining -= 1;
-            if self
+            let Poll::Ready(output) = self
                 .active
                 .as_mut()
                 .expect("active delivery")
                 .as_mut()
                 .poll(task)
-                .is_pending()
-            {
-                return;
-            }
+            else {
+                return false;
+            };
+            let stopped = self.delivery.completed(output);
             // Retire completed futures before releasing their admission credit.
             // A destructor panic is handled by the same subtree-drain boundary.
             drop(self.active.take());
+            if stopped {
+                return true;
+            }
         }
+        false
     }
 
     fn discard_deliveries(
@@ -616,7 +755,7 @@ where
     }
 
     fn finish(self, summary: ScopedJoinBoundedSummary) -> Self::Report {
-        summary
+        self.delivery.finish(summary)
     }
 }
 
@@ -1111,6 +1250,89 @@ where
                 visit,
                 ready: VecDeque::new(),
                 active: None,
+                delivery: DeliverAllReceipts,
+            },
+        )
+    }
+
+    /// Visit fully closed subtree receipts until an async consumer chooses to stop.
+    ///
+    /// Each visitor returns `ControlFlow::Continue(())` to accept another
+    /// receipt or [`ControlFlow::Break`] with a typed result. A stop fences the
+    /// source before its next poll and requests cancellation of every remaining
+    /// subtree, without cancelling this context. No later visitor is invoked.
+    /// All admitted tasks, descendants, obligations and finalizers are drained
+    /// before return. The selected value survives later cancellation and cleanup
+    /// failures, which remain visible independently in the returned report.
+    ///
+    /// Shares [`Self::for_each_scoped_receipt_async_bounded`]'s completion order,
+    /// typed child authority, async backpressure, and cooperative polling. The
+    /// limit counts active subtrees, queued receipts, and the active visitor.
+    /// After a consumer stop, undelivered task values are dropped in bounded
+    /// polling steps; their task errors and complete close receipts are retained
+    /// as [`ScopedJoinAttempt<()>`]. There are at most `limit - 1` such receipts.
+    /// The caller must inspect both delivered and undelivered cleanup evidence.
+    /// Values retained by the visitor or its stop value are outside this bound.
+    ///
+    /// Owner cancellation or another admission/source stop does not interrupt
+    /// an active visitor: it may finish cleanup and still select a typed value.
+    /// That decision cannot replace an earlier stop in the summary. Without a
+    /// consumer stop, all pulled receipts are delivered as in the unconditional
+    /// API. An uncooperative visitor or subtree can delay return indefinitely.
+    /// Panics in visitor construction, polling, retirement, or discarded values
+    /// cancel and drain all subtrees before resuming the original unwind.
+    /// Dropping the operation requests close before dropping retained delivery
+    /// state; the runtime remains responsible for asynchronous drain.
+    ///
+    /// The source, visitor, and selected value may borrow caller state and need
+    /// not be `Send` or `Unpin`. The ordinary bounded join preflight rules apply.
+    ///
+    /// ```no_run
+    /// # async fn example(cx: &asupersync::Cx) {
+    /// use std::{num::NonZeroUsize, ops::ControlFlow};
+    /// use asupersync::{cx::ScopedJoinTask, stream::iter};
+    /// let source = iter((0..).map(|n| move |_child| async move { n }));
+    /// let report = cx.visit_scoped_receipts_bounded(
+    ///     NonZeroUsize::new(4).unwrap(), source, |receipt| async move {
+    ///         match receipt.task {
+    ///             ScopedJoinTask::Joined(Ok(42)) => ControlFlow::Break(42),
+    ///             _ => ControlFlow::Continue(()),
+    ///         }
+    ///     },
+    /// ).await.expect("runtime available");
+    /// assert_eq!(report.consumer_stop, Some(42));
+    /// assert!(!cx.is_cancel_requested());
+    /// # }
+    /// ```
+    pub fn visit_scoped_receipts_bounded<T, S, F, Fut, V, VisitFut, B>(
+        &self,
+        limit: NonZeroUsize,
+        factories: S,
+        visit: V,
+    ) -> impl Future<Output = Result<ScopedJoinVisitReport<B>, ScopedJoinError>>
+    + use<Caps, T, S, F, Fut, V, VisitFut, B>
+    where
+        Caps: cap::CapSetRuntimeMask,
+        S: Stream<Item = F>,
+        F: FnOnce(Cx<Caps>) -> Fut + Send + 'static,
+        Fut: Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+        V: FnMut(ScopedJoinAttempt<T>) -> VisitFut,
+        VisitFut: Future<Output = ControlFlow<B>>,
+    {
+        self.join_scoped_source_bounded(
+            limit,
+            factories,
+            |factories| StreamJoinSource(Box::pin(factories)),
+            VisitReceiptAsync {
+                visit,
+                ready: VecDeque::new(),
+                active: None,
+                delivery: ControlledReceiptDelivery {
+                    consumer_stop: None,
+                    delivered: 0,
+                    undelivered: Vec::new(),
+                },
             },
         )
     }
@@ -1257,11 +1479,22 @@ where
                 }
 
                 if cancel.is_none() && visitor_panic.is_none() {
-                    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+                    match catch_unwind(AssertUnwindSafe(|| {
                         receipts.poll_deliveries(task, &mut remaining)
                     })) {
-                        visitor_panic = Some(payload);
-                        cancel = Some(BoundedJoinCancel::new(CancelReason::fail_fast()));
+                        Ok(true) => {
+                            stop.get_or_insert(ScopedJoinBoundedStop::VisitorStopped);
+                            cancel = Some(BoundedJoinCancel::new(
+                                owner_cancellation.clone().unwrap_or_else(|| {
+                                    CancelReason::user("bounded scoped receipt visitor stopped")
+                                }),
+                            ));
+                        }
+                        Ok(false) => {}
+                        Err(payload) => {
+                            visitor_panic = Some(payload);
+                            cancel = Some(BoundedJoinCancel::new(CancelReason::fail_fast()));
+                        }
                     }
                     observe_bounded_owner(&owner, &mut owner_cancellation, &mut stop, &mut cancel);
                 }

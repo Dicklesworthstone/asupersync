@@ -1661,3 +1661,333 @@ fn async_visitor_drop_follows_subtree_close_requests() {
     assert_eq!(lab.state.live_task_count(), 1);
     finish(&mut lab, root, gate);
 }
+
+#[test]
+fn controlled_visitor_stops_infinite_input_and_retires_queued_values_in_bounded_turns() {
+    const WINDOW: usize = 130;
+    struct SourceRetired(Arc<AtomicBool>);
+    impl Drop for SourceRetired {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    struct Value {
+        index: usize,
+        delivered: Arc<AtomicUsize>,
+        retired: Arc<AtomicBool>,
+        drops: Arc<AtomicUsize>,
+    }
+    impl Drop for Value {
+        fn drop(&mut self) {
+            if self.index != self.delivered.load(Ordering::SeqCst) {
+                assert!(self.retired.load(Ordering::SeqCst));
+            }
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    struct Decision<'a> {
+        note: &'a str,
+        local: Rc<Cell<usize>>,
+        _pinned: PhantomPinned,
+    }
+
+    let (mut lab, owner, root, gate) = fixture(0x5C_B113);
+    let pulls = Arc::new(AtomicUsize::new(0));
+    let drops = Arc::new(AtomicUsize::new(0));
+    let retired = Arc::new(AtomicBool::new(false));
+    let selected = Arc::new(AtomicUsize::new(usize::MAX));
+    let retirement = SourceRetired(Arc::clone(&retired));
+    let values_retired = Arc::clone(&retired);
+    let values_dropped = Arc::clone(&drops);
+    let values_selected = Arc::clone(&selected);
+    let source = crate::stream::iter(Counted {
+        inner: (0..).map(move |index| {
+            let _keep_source_alive = &retirement;
+            let value = Value {
+                index,
+                delivered: Arc::clone(&values_selected),
+                retired: Arc::clone(&values_retired),
+                drops: Arc::clone(&values_dropped),
+            };
+            move |_body: Cx| async move { value }
+        }),
+        next_calls: Arc::clone(&pulls),
+    });
+    let delivery = Gate::default();
+    let entered = Cell::new(0);
+    let note = String::from("borrowed, non-Send, pinned consumer decision");
+    let local = Rc::new(Cell::new(0));
+    let mut group = Box::pin(owner.visit_scoped_receipts_bounded(
+        limit(WINDOW),
+        source,
+        |receipt| {
+            entered.set(entered.get() + 1);
+            selected.store(receipt.index, Ordering::SeqCst);
+            let release = delivery.clone();
+            let note = note.as_str();
+            let local = Rc::clone(&local);
+            async move {
+                release.await;
+                drop(receipt);
+                ControlFlow::Break(Decision {
+                    note,
+                    local,
+                    _pinned: PhantomPinned,
+                })
+            }
+        },
+    ));
+    let scheduled = Arc::new(Scheduled::default());
+    scheduled.queued.store(true, Ordering::SeqCst);
+    park_scheduled(&mut lab, group.as_mut(), &scheduled);
+    assert_eq!(pulls.load(Ordering::SeqCst), WINDOW);
+    assert_eq!(entered.get(), 1);
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    assert_eq!(lab.state.live_task_count(), 1);
+    assert!(!retired.load(Ordering::SeqCst));
+
+    delivery.release();
+    let mut report = None;
+    let mut disposal_yielded = false;
+    for _ in 0..2_048 {
+        let before = drops.load(Ordering::SeqCst);
+        let progress = poll_scheduled(group.as_mut(), &scheduled);
+        let after = drops.load(Ordering::SeqCst);
+        assert!(after - before <= BOUNDED_JOIN_QUANTUM);
+        match progress {
+            Poll::Ready(Ok(value)) => {
+                report = Some(value);
+                break;
+            }
+            Poll::Ready(Err(error)) => panic!("unexpected refusal: {error}"),
+            Poll::Pending => {
+                disposal_yielded |= after > 1 && after < WINDOW;
+                lab.run_until_idle();
+            }
+        }
+    }
+    let report = report.expect("consumer stop drains its bounded window");
+    assert!(disposal_yielded, "large undelivered values retire cooperatively");
+    assert!(matches!(
+        report.summary.stop,
+        ScopedJoinBoundedStop::VisitorStopped
+    ));
+    assert_eq!(report.summary.pulled, WINDOW);
+    assert!(!report.summary.input_exhausted);
+    assert!(report.summary.input_panic.is_none());
+    assert!(report.summary.owner_cancellation.is_none());
+    assert_eq!(report.delivered, 1);
+    assert_eq!(report.undelivered.len(), WINDOW - 1);
+    let decision = report.consumer_stop.unwrap();
+    assert_eq!(decision.note, note);
+    decision.local.set(17);
+    assert_eq!(local.get(), 17);
+    for receipt in &report.undelivered {
+        assert!(matches!(receipt.task, ScopedJoinTask::Joined(Ok(()))));
+        assert_closed(&lab, receipt);
+    }
+    assert_eq!(pulls.load(Ordering::SeqCst), WINDOW);
+    assert_eq!(drops.load(Ordering::SeqCst), WINDOW);
+    assert_eq!(entered.get(), 1);
+    assert!(retired.load(Ordering::SeqCst));
+    assert!(!owner.is_cancel_requested());
+    drop(group);
+    finish(&mut lab, root, gate);
+}
+
+#[test]
+fn controlled_visitor_preserves_typed_stop_through_late_owner_cancel_and_cleanup_panic() {
+    let (mut lab, owner, root, gate) = fixture(0x5C_B114);
+    let first = Gate::default();
+    let cleanup = Gate::default();
+    let regions = Arc::new(Mutex::new(vec![None; 2]));
+    let ids = Arc::clone(&regions);
+    let first_body = first.clone();
+    let pulls = Arc::new(AtomicUsize::new(0));
+    let source = crate::stream::iter(Counted {
+        inner: (0..).map(move |index| {
+            let ids = Arc::clone(&ids);
+            let first = first_body.clone();
+            move |body: Cx| async move {
+                ids.lock()[index] = Some(body.region_id());
+                if index == 0 {
+                    first.await;
+                } else {
+                    body.cancelled().await;
+                    assert!(body.checkpoint().is_err());
+                }
+                index
+            }
+        }),
+        next_calls: Arc::clone(&pulls),
+    });
+    let mut group = Box::pin(
+        owner.visit_scoped_receipts_bounded(limit(2), source, |receipt| {
+            assert_eq!(receipt.index, 0);
+            assert!(matches!(receipt.task, ScopedJoinTask::Joined(Ok(0))));
+            async { ControlFlow::Break(String::from("downstream rejected output")) }
+        }),
+    );
+    let scheduled = Arc::new(Scheduled::default());
+    scheduled.queued.store(true, Ordering::SeqCst);
+    park_scheduled(&mut lab, group.as_mut(), &scheduled);
+    let second_region = regions.lock()[1].expect("second body parked");
+    let release = cleanup.clone();
+    assert!(
+        lab.state
+            .register_async_finalizer(second_region, async move {
+                release.await;
+                panic!("controlled visitor subtree cleanup failed");
+            })
+    );
+    first.release();
+    lab.run_until_idle();
+    park_scheduled(&mut lab, group.as_mut(), &scheduled);
+    assert!(cleanup.0.polls.load(Ordering::SeqCst) > 0);
+    assert!(
+        !owner.is_cancel_requested(),
+        "visitor stop must not cancel its owner"
+    );
+    assert_eq!(pulls.load(Ordering::SeqCst), 2);
+    assert!(lab.state.region(second_region).is_some());
+
+    let reason = CancelReason::user("late owner cancellation during selected stop cleanup");
+    owner.cancel_with_reason(reason.clone());
+    cleanup.release();
+    lab.run_until_idle();
+    let report = complete(&mut lab, group.as_mut());
+    assert!(matches!(
+        report.summary.stop,
+        ScopedJoinBoundedStop::VisitorStopped
+    ));
+    assert_eq!(
+        report.consumer_stop.as_deref(),
+        Some("downstream rejected output")
+    );
+    assert_eq!(report.summary.owner_cancellation, Some(reason));
+    assert_eq!(report.summary.pulled, 2);
+    assert_eq!(report.delivered, 1);
+    assert_eq!(report.undelivered.len(), 1);
+    let receipt = &report.undelivered[0];
+    assert_eq!(receipt.index, 1);
+    assert!(matches!(receipt.task, ScopedJoinTask::Joined(Ok(()))));
+    assert_closed(&lab, receipt);
+    let close = receipt.close.as_ref().unwrap().as_ref().unwrap();
+    assert!(matches!(
+        close.cleanup_outcome,
+        Some(crate::types::Outcome::Panicked(_))
+    ));
+    assert!(
+        format!("{:?}", close.cleanup_outcome)
+            .contains("controlled visitor subtree cleanup failed")
+    );
+    assert_eq!(pulls.load(Ordering::SeqCst), 2);
+    drop(group);
+    finish(&mut lab, root, gate);
+}
+
+#[test]
+fn controlled_visitor_continue_preserves_all_receipts_and_empty_input_semantics() {
+    for total in [0, 1, 8] {
+        let (mut lab, owner, root, gate) = fixture(0x5C_B115 + total as u64);
+        let mut indices = Vec::new();
+        let source =
+            crate::stream::iter((0..total).map(|index| move |_body: Cx| async move { index }));
+        let mut group =
+            Box::pin(
+                owner.visit_scoped_receipts_bounded(limit(3), source, |receipt| {
+                    indices.push(receipt.index);
+                    std::future::ready(ControlFlow::<std::convert::Infallible>::Continue(()))
+                }),
+            );
+        let report = complete(&mut lab, group.as_mut());
+        assert!(matches!(
+            report.summary.stop,
+            ScopedJoinBoundedStop::Completed
+        ));
+        assert!(report.summary.input_exhausted);
+        assert_eq!((report.delivered, report.summary.pulled), (total, total));
+        assert!(report.consumer_stop.is_none() && report.undelivered.is_empty());
+        assert!(!owner.is_cancel_requested());
+        drop(group);
+        indices.sort_unstable();
+        assert_eq!(indices, (0..total).collect::<Vec<_>>());
+        finish(&mut lab, root, gate);
+    }
+}
+
+#[test]
+fn controlled_visitor_keeps_its_decision_when_source_retirement_panics_and_cancels_owner() {
+    struct StopSource {
+        next: usize,
+        pulls: Arc<AtomicUsize>,
+        owner: Cx,
+    }
+    impl Stream for StopSource {
+        type Item = RaceFactory<usize>;
+
+        fn poll_next(
+            mut self: Pin<&mut Self>,
+            _task: &mut Context<'_>,
+        ) -> Poll<Option<Self::Item>> {
+            self.pulls.fetch_add(1, Ordering::SeqCst);
+            let index = self.next;
+            self.next += 1;
+            Poll::Ready(Some(Box::new(move |_| Box::pin(async move { index }))))
+        }
+    }
+    impl Drop for StopSource {
+        fn drop(&mut self) {
+            self.owner
+                .cancel_with_reason(CancelReason::user("source retirement cancellation"));
+            panic!("controlled source retirement failed");
+        }
+    }
+
+    let (mut lab, owner, root, gate) = fixture(0x5C_B119);
+    let pulls = Arc::new(AtomicUsize::new(0));
+    let delivery = Gate::default();
+    let source = StopSource {
+        next: 0,
+        pulls: Arc::clone(&pulls),
+        owner: owner.clone(),
+    };
+    let mut group = Box::pin(
+        owner.visit_scoped_receipts_bounded(limit(2), source, |_receipt| {
+            let release = delivery.clone();
+            async move {
+                release.await;
+                ControlFlow::Break("selected before source destruction")
+            }
+        }),
+    );
+    let scheduled = Arc::new(Scheduled::default());
+    scheduled.queued.store(true, Ordering::SeqCst);
+    park_scheduled(&mut lab, group.as_mut(), &scheduled);
+    delivery.release();
+    let report = complete(&mut lab, group.as_mut());
+    assert!(matches!(
+        report.summary.stop,
+        ScopedJoinBoundedStop::VisitorStopped
+    ));
+    assert_eq!(
+        report.consumer_stop,
+        Some("selected before source destruction")
+    );
+    assert!(report.summary.owner_cancellation.is_some());
+    assert!(
+        format!("{:?}", report.summary.input_panic).contains("controlled source retirement failed")
+    );
+    assert_eq!(
+        (
+            report.summary.pulled,
+            report.delivered,
+            report.undelivered.len()
+        ),
+        (2, 1, 1)
+    );
+    assert_eq!(pulls.load(Ordering::SeqCst), 2);
+    assert_closed(&lab, &report.undelivered[0]);
+    drop(group);
+    finish(&mut lab, root, gate);
+}
