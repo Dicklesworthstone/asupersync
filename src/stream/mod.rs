@@ -28,6 +28,7 @@
 //!
 //! ## Selection
 //! - [`Take`]: Limits stream to n items
+//! - [`TakeUntil`]: Ends a stream when an independent stop future resolves
 //! - [`TakeWhile`]: Limits stream while predicate is true
 //! - [`Skip`]: Skips n items
 //! - [`SkipWhile`]: Skips while predicate is true
@@ -177,6 +178,7 @@ mod skip;
 mod stream;
 mod stream_map;
 mod take;
+mod take_until;
 mod then;
 mod throttle;
 mod timeout;
@@ -217,6 +219,7 @@ pub use skip::{Skip, SkipWhile};
 pub use stream::Stream;
 pub use stream_map::StreamMap;
 pub use take::{Take, TakeWhile};
+pub use take_until::TakeUntil;
 pub use then::Then;
 pub use throttle::Throttle;
 pub use timeout::{StreamTimeoutError, Timeout};
@@ -528,6 +531,28 @@ pub trait StreamExt: Stream {
         Self: Sized,
     {
         Take::new(self, n)
+    }
+
+    /// Takes items until `stop` resolves, including while the source is idle.
+    ///
+    /// A ready stop wins a tie and leaves the source available for recovery
+    /// with [`TakeUntil::into_inner`]. Pin an async block or other address-
+    /// sensitive input before passing it to this allocation-free adapter.
+    ///
+    /// ```
+    /// use asupersync::{Cx, stream::{Stream, StreamExt}};
+    /// use std::pin::pin;
+    ///
+    /// async fn count_until_shutdown(cx: &Cx, events: impl Stream + Unpin) -> usize {
+    ///     events.take_until(pin!(cx.cancelled())).count().await
+    /// }
+    /// ```
+    fn take_until<F>(self, stop: F) -> TakeUntil<Self, F>
+    where
+        Self: Sized + Unpin,
+        F: Future + Unpin,
+    {
+        TakeUntil::new(self, stop)
     }
 
     /// Takes items while the predicate is true.
