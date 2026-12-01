@@ -736,3 +736,311 @@ fn health_restricted_poll_keeps_same_poll_poller_cancellation_visible_before_pub
     assert!(!cx.is_cancel_requested());
     assert!(runtime.shutdown_timeout(Duration::from_secs(1)));
 }
+
+#[test]
+fn continuous_health_follows_probe_backoff_and_skips_missed_ticks() {
+    let (_runtime, clock, cx) = fixture();
+    let calls = Arc::new(Mutex::new(HashMap::<usize, usize>::new()));
+    let observed = calls.clone();
+    let health = AsyncHealthDiscovery::new(&cx, Source::new(vec![1, 2]), policy(),
+        move |_: Cx, key: usize, _: HealthProbeKind| {
+            let mut calls = observed.lock();
+            let count = calls.entry(key).or_default();
+            *count += 1;
+            ready(if key == 2 && *count <= 2 { ProbeOutcome::Unhealthy } else { ProbeOutcome::Healthy })
+        },
+    ).unwrap();
+    let timer = cx.timer_driver().unwrap();
+    let wake = Arc::new(CountWake::default());
+    let waker = Waker::from(wake.clone());
+    let mut task = Context::from_waker(&waker);
+    let mut runner = Box::pin(health.run(&cx, Duration::from_secs(30)));
+    fn assert_send<T: Send>(_: &T) {}
+    assert_send(&runner);
+    assert!(runner.as_mut().poll(&mut task).is_pending());
+    assert_eq!(health.endpoints(), vec![1]);
+    assert_eq!(timer.next_deadline(), Some(Time::from_secs(12)));
+    for (seconds, next_deadline) in [(2, 16), (4, 20)] {
+        wake.0.store(0, Ordering::SeqCst);
+        clock.advance(seconds * 1_000_000_000);
+        assert!(timer.process_timers() > 0);
+        assert!(wake.0.load(Ordering::SeqCst) > 0, "due probe did not wake its owner");
+        assert!(runner.as_mut().poll(&mut task).is_pending());
+        assert!(runner.as_mut().poll(&mut task).is_pending());
+        assert_eq!(timer.next_deadline(), Some(Time::from_secs(next_deadline)));
+    }
+    assert_eq!(health.endpoints(), vec![1, 2]);
+    assert_eq!(*calls.lock(), HashMap::from([(1, 1), (2, 3)]));
+    clock.advance(200_000_000_000);
+    assert!(timer.process_timers() > 0);
+    assert!(runner.as_mut().poll(&mut task).is_pending());
+    assert!(runner.as_mut().poll(&mut task).is_pending());
+    assert_eq!(*calls.lock(), HashMap::from([(1, 2), (2, 4)]), "missed intervals were replayed");
+    assert_eq!(timer.next_deadline(), Some(Time::from_secs(226)));
+    drop(runner);
+    assert_eq!(timer.pending_count(), 0);
+    assert_eq!(health.invalidated.waiter_count(), 0);
+    assert_eq!(health.running.available_permits(), 1);
+}
+
+#[test]
+fn continuous_health_polls_empty_topology_and_withdraws_removed_endpoints() {
+    let (_runtime, clock, cx) = fixture();
+    let source = Source::new(Vec::new());
+    let health = AsyncHealthDiscovery::new(&cx, source.clone(), policy(),
+        |_: Cx, _: usize, _: HealthProbeKind| ready(ProbeOutcome::Healthy),
+    ).unwrap();
+    let timer = cx.timer_driver().unwrap();
+    let mut task = Context::from_waker(Waker::noop());
+    let mut runner = Box::pin(health.run(&cx, Duration::from_secs(5)));
+    assert!(runner.as_mut().poll(&mut task).is_pending());
+    assert_eq!(timer.next_deadline(), Some(Time::from_secs(15)));
+    let polls = source.polls.load(Ordering::SeqCst);
+    source.replace(vec![1]);
+    clock.advance(4_000_000_000);
+    assert!(runner.as_mut().poll(&mut task).is_pending());
+    assert_eq!(source.polls.load(Ordering::SeqCst), polls);
+    clock.advance(1_000_000_000);
+    assert!(timer.process_timers() > 0);
+    assert!(runner.as_mut().poll(&mut task).is_pending());
+    assert!(runner.as_mut().poll(&mut task).is_pending());
+    assert_eq!(health.poll_discover().unwrap(), vec![Change::Insert(1)]);
+    assert_eq!(timer.next_deadline(), Some(Time::from_secs(20)));
+    source.replace(Vec::new());
+    clock.advance(5_000_000_000);
+    assert!(timer.process_timers() > 0);
+    assert!(runner.as_mut().poll(&mut task).is_pending());
+    assert!(runner.as_mut().poll(&mut task).is_pending());
+    assert_eq!(health.poll_discover().unwrap(), vec![Change::Remove(1)]);
+    assert!(health.endpoint_health(&1).is_none());
+    drop(runner);
+    assert_eq!(timer.pending_count(), 0);
+}
+
+#[test]
+fn continuous_health_retains_invalidation_during_an_empty_topology_round() {
+    struct UpdatingSource {
+        source: Source,
+        reads: AtomicUsize,
+        update: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
+    }
+
+    impl Discover for UpdatingSource {
+        type Key = usize;
+        type Error = std::io::Error;
+
+        fn poll_discover(&self) -> Result<Vec<Change<usize>>, Self::Error> {
+            self.source.poll_discover()
+        }
+
+        fn endpoints(&self) -> Vec<usize> {
+            let snapshot = self.source.endpoints();
+            if self.reads.fetch_add(1, Ordering::SeqCst) == 1 {
+                let update = self.update.lock().clone().unwrap();
+                update();
+            }
+            snapshot
+        }
+    }
+
+    let (_runtime, _clock, cx) = fixture();
+    let source = Source::new(Vec::new());
+    let update = Arc::new(Mutex::new(None));
+    let health = Arc::new(AsyncHealthDiscovery::new(&cx,
+        UpdatingSource { source: source.clone(), reads: AtomicUsize::new(0), update: update.clone() },
+        policy(), |_: Cx, _: usize, _: HealthProbeKind| ready(ProbeOutcome::Healthy),
+    ).unwrap());
+    let weak = Arc::downgrade(&health);
+    let changed = source.clone();
+    *update.lock() = Some(Arc::new(move || {
+        changed.replace(vec![1]);
+        weak.upgrade().unwrap().invalidate();
+    }));
+    let mut runner = Box::pin(health.run(&cx, Duration::from_secs(60)));
+    let mut task = Context::from_waker(Waker::noop());
+    assert!(runner.as_mut().poll(&mut task).is_pending());
+    assert!(health.endpoints().is_empty(), "first accepted snapshot was not empty");
+    assert_eq!(source.endpoints(), vec![1], "invalidation did not occur during the round");
+    assert!(runner.as_mut().poll(&mut task).is_pending());
+    assert_eq!(health.endpoints(), vec![1], "invalidation was lost until the next topology tick");
+    drop(runner);
+    assert_eq!(cx.timer_driver().unwrap().pending_count(), 0);
+    assert_eq!(health.invalidated.waiter_count(), 0);
+}
+
+#[test]
+fn continuous_health_source_failure_releases_runner_and_retains_last_snapshot() {
+    let (_runtime, _clock, cx) = fixture();
+    let source = Source::new(vec![1]);
+    let health = AsyncHealthDiscovery::new(&cx, source.clone(), policy(),
+        |_: Cx, _: usize, _: HealthProbeKind| ready(ProbeOutcome::Healthy),
+    ).unwrap();
+    let wake = Arc::new(CountWake::default());
+    let waker = Waker::from(wake.clone());
+    let mut task = Context::from_waker(&waker);
+    let mut runner = Box::pin(health.run(&cx, Duration::from_secs(60)));
+    assert!(runner.as_mut().poll(&mut task).is_pending());
+    assert_eq!(health.endpoints(), vec![1]);
+    source.state.lock().fail = true;
+    wake.0.store(0, Ordering::SeqCst);
+    health.invalidate();
+    assert!(wake.0.load(Ordering::SeqCst) > 0, "idle runner did not observe invalidation");
+    assert!(runner.as_mut().poll(&mut task).is_pending());
+    assert!(matches!(runner.as_mut().poll(&mut task), Poll::Ready(Err(AsyncHealthDiscoveryError::Discover(_)))));
+    drop(runner);
+    assert_eq!(health.endpoints(), vec![1]);
+    assert_eq!(health.endpoint_health(&1).unwrap().probe_count, 1);
+    assert_eq!(health.running.available_permits(), 1);
+    assert_eq!(health.refreshing.available_permits(), 1);
+    assert_eq!(cx.timer_driver().unwrap().pending_count(), 0);
+    source.state.lock().fail = false;
+    let mut resumed = Box::pin(health.run(&cx, Duration::from_secs(60)));
+    assert!(resumed.as_mut().poll(&mut task).is_pending());
+    assert_eq!(health.endpoint_health(&1).unwrap().probe_count, 2);
+    drop(resumed);
+}
+
+#[test]
+fn continuous_health_runner_admission_cancellation_and_drop_release_owned_work() {
+    let (_runtime, _clock, cx) = fixture();
+    let gates = Arc::new(Gates::default());
+    let health = AsyncHealthDiscovery::new(&cx, Source::new(vec![1, 2]), policy(), GateProbe(gates.clone())).unwrap();
+    assert!(matches!(immediate(health.run(&cx, Duration::ZERO)), Err(AsyncHealthDiscoveryError::InvalidConfig(_))));
+    let mut task = Context::from_waker(Waker::noop());
+    let mut first = Box::pin(health.run(&cx, Duration::from_secs(5)));
+    assert!(first.as_mut().poll(&mut task).is_pending());
+    assert_eq!(gates.active.load(Ordering::SeqCst), 2);
+    let queued_cx = context(&cx, cx.timer_driver().unwrap(), 192, Budget::INFINITE);
+    let mut queued = Box::pin(health.run(&queued_cx, Duration::from_secs(5)));
+    assert!(queued.as_mut().poll(&mut task).is_pending());
+    assert_eq!(gates.started.load(Ordering::SeqCst), 2, "second runner bypassed admission");
+    queued_cx.cancel_with_reason(CancelReason::user("queued runner cancelled"));
+    assert!(matches!(queued.as_mut().poll(&mut task), Poll::Ready(Err(AsyncHealthDiscoveryError::Cancelled))));
+    drop(queued);
+    assert_eq!(gates.active.load(Ordering::SeqCst), 2);
+    drop(first);
+    assert_eq!(gates.active.load(Ordering::SeqCst), 0);
+    assert_eq!(gates.dropped.load(Ordering::SeqCst), 2);
+    assert_eq!(health.running.available_permits(), 1);
+    assert_eq!(health.refreshing.available_permits(), 1);
+    assert_eq!(cx.timer_driver().unwrap().pending_count(), 0);
+    let mut next = Box::pin(health.run(&cx, Duration::from_secs(5)));
+    assert!(next.as_mut().poll(&mut task).is_pending());
+    assert_eq!(gates.started.load(Ordering::SeqCst), 4);
+    drop(next);
+    assert_eq!(gates.active.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn continuous_health_retains_capabilities_and_poller_cancellation_while_idle() {
+    use crate::cx::cap::{CapSet, CapSetRuntimeMask};
+    type IoTime = CapSet<false, true, false, true, false>;
+
+    for same_inner in [false, true] {
+        let (_runtime, _clock, cx) = fixture();
+        let ambient = if same_inner { cx.clone() } else {
+            context(&cx, cx.timer_driver().unwrap(), 193, Budget::INFINITE)
+        };
+        let poller = context(&cx, cx.timer_driver().unwrap(), 194, Budget::INFINITE);
+        let health = AsyncHealthDiscovery::new(&cx, Source::new(vec![1]), policy(),
+            |probe_cx: Cx, _: usize, _: HealthProbeKind| {
+                assert_eq!(probe_cx.runtime_mask, IoTime::MASK);
+                assert_eq!(Cx::current().unwrap().runtime_mask, IoTime::MASK);
+                ready(ProbeOutcome::Healthy)
+            },
+        ).unwrap();
+        let wake = Arc::new(CountWake::default());
+        let waker = Waker::from(wake.clone());
+        let mut task = Context::from_waker(&waker);
+        let mut runner = Box::pin(health.run(&cx, Duration::from_secs(60)));
+        {
+            let _initial = ambient.restrict::<IoTime>().set_current_restricted();
+            assert!(runner.as_mut().poll(&mut task).is_pending());
+        }
+        {
+            let _later = poller.clone().set_current_restricted();
+            assert!(runner.as_mut().poll(&mut task).is_pending());
+            health.invalidate();
+            assert!(runner.as_mut().poll(&mut task).is_pending());
+            assert!(runner.as_mut().poll(&mut task).is_pending());
+            assert_eq!(health.endpoint_health(&1).unwrap().probe_count, 2);
+            assert_eq!(Cx::current().unwrap().runtime_mask, CapMask::all());
+            wake.0.store(0, Ordering::SeqCst);
+            poller.cancel_with_reason(CancelReason::user("poller stopped while readiness was idle"));
+            assert!(wake.0.load(Ordering::SeqCst) > 0);
+            assert!(matches!(runner.as_mut().poll(&mut task), Poll::Ready(Err(AsyncHealthDiscoveryError::Cancelled))));
+            assert_eq!(Cx::current().unwrap().runtime_mask, CapMask::all());
+        }
+        drop(runner);
+        assert!(!cx.is_cancel_requested());
+        assert_eq!(health.endpoint_health(&1).unwrap().probe_count, 2);
+        assert_eq!(cx.timer_driver().unwrap().pending_count(), 0);
+        assert_eq!(health.invalidated.waiter_count(), 0);
+    }
+}
+
+#[test]
+fn continuous_health_idle_deadline_wakes_without_a_probe_or_topology_tick() {
+    let (_runtime, clock, native) = fixture();
+    let cx = context(&native, native.timer_driver().unwrap(), 195,
+        Budget::INFINITE.with_deadline(Time::from_secs(12)));
+    let health = AsyncHealthDiscovery::new(&cx, Source::new(vec![1]), policy(),
+        |_: Cx, _: usize, _: HealthProbeKind| ready(ProbeOutcome::Healthy),
+    ).unwrap();
+    let wake = Arc::new(CountWake::default());
+    let waker = Waker::from(wake.clone());
+    let mut task = Context::from_waker(&waker);
+    let mut runner = Box::pin(health.run(&cx, Duration::from_secs(60)));
+    assert!(runner.as_mut().poll(&mut task).is_pending());
+    assert_eq!(health.endpoint_health(&1).unwrap().next_probe_at, Some(Time::from_secs(20)));
+    wake.0.store(0, Ordering::SeqCst);
+    clock.advance(2_000_000_000);
+    assert!(cx.timer_driver().unwrap().process_timers() > 0);
+    assert!(wake.0.load(Ordering::SeqCst) > 0);
+    assert!(matches!(runner.as_mut().poll(&mut task), Poll::Ready(Err(AsyncHealthDiscoveryError::Cancelled))));
+    drop(runner);
+    assert_eq!(health.endpoint_health(&1).unwrap().probe_count, 1);
+    assert_eq!(cx.timer_driver().unwrap().pending_count(), 0);
+    assert_eq!(health.running.available_permits(), 1);
+}
+
+#[test]
+fn native_continuous_health_updates_routes_and_drains_on_both_runtime_flavors() {
+    for workers in [1, 2] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let runtime = runtime(workers);
+        runtime.block_on(async {
+            let native = Cx::current().unwrap();
+            let timer = native.timer_driver().unwrap();
+            let deadline = timer.now() + Duration::from_secs(5);
+            let cx = context(&native, timer, 196, Budget::INFINITE.with_deadline(deadline));
+            let health = AsyncHealthDiscovery::new(&cx, StaticList::new(vec![endpoint]), policy(), TcpHealthProbe).unwrap();
+            let balancer = LoadBalancer::empty(RoundRobin::new());
+            let mut listener = Some(listener);
+            let mut runner = std::pin::pin!(health.run(&cx, Duration::from_secs(60)));
+            poll_fn(|task| {
+                assert!(runner.as_mut().poll(task).is_pending(), "readiness ended before the network transition");
+                if listener.is_some() && !health.endpoints().is_empty() {
+                    balancer.update_from_discover(&health).unwrap();
+                    assert_eq!(balancer.len(), 1);
+                    drop(listener.take());
+                    health.invalidate();
+                }
+                if health.endpoint_health(&endpoint).is_some_and(|entry| entry.probe_count == 2) {
+                    assert_eq!(health.endpoint_health(&endpoint).unwrap().status, EndpointHealthStatus::Unhealthy);
+                    balancer.update_from_discover(&health).unwrap();
+                    assert!(balancer.is_empty());
+                    cx.cancel_with_reason(CancelReason::user("readiness owner complete"));
+                    assert!(matches!(runner.as_mut().poll(task), Poll::Ready(Err(AsyncHealthDiscoveryError::Cancelled))));
+                    return Poll::Ready(());
+                }
+                Poll::Pending
+            }).await;
+            assert_eq!(health.running.available_permits(), 1);
+            assert_eq!(health.refreshing.available_permits(), 1);
+            assert_eq!(health.invalidated.waiter_count(), 0);
+        });
+        assert!(runtime.shutdown_timeout(Duration::from_secs(1)));
+    }
+}

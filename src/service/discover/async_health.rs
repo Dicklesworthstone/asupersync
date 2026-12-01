@@ -7,7 +7,7 @@ use super::{
 use crate::channel::OwnedCancelRegistration;
 use crate::cx::{Cx, cap::CapMask};
 use crate::net::tcp::TcpStream;
-use crate::sync::{AcquireError, Semaphore};
+use crate::sync::{AcquireError, Notify, Semaphore};
 use crate::time::{Sleep, TimerDriverHandle};
 use crate::types::Time;
 use parking_lot::Mutex;
@@ -246,7 +246,7 @@ impl<K: Clone + Eq + std::hash::Hash> HealthState<K> {
 
 /// Active-health filtering whose asynchronous probes belong to the caller.
 ///
-/// Call [`Self::refresh`] from an existing task. Cached [`Discover`] operations
+/// Call [`Self::refresh`] or await [`Self::run`] from an existing task. Cached [`Discover`] operations
 /// never call the source, execute a probe, or wait for the active refresh. Use a
 /// cached source such as [`super::AsyncDnsServiceDiscovery`] to keep the source's
 /// own synchronous `poll_discover` from blocking a runtime worker.
@@ -272,6 +272,8 @@ pub struct AsyncHealthDiscovery<D: Discover, P> {
     probe: P,
     clock: TimerDriverHandle,
     refreshing: Semaphore,
+    running: Semaphore,
+    invalidated: Notify,
     state: Mutex<HealthState<D::Key>>,
 }
 
@@ -309,6 +311,8 @@ impl<D: Discover, P: AsyncHealthProbe<D::Key>> AsyncHealthDiscovery<D, P> {
             probe,
             clock,
             refreshing: Semaphore::new(1),
+            running: Semaphore::new(1),
+            invalidated: Notify::new(),
             state: Mutex::new(HealthState::default()),
         })
     }
@@ -341,12 +345,113 @@ impl<D: Discover, P: AsyncHealthProbe<D::Key>> AsyncHealthDiscovery<D, P> {
     /// Make all known endpoints due and invalidate any in-flight probe results.
     ///
     /// Previously accepted health remains visible until the next result. An
-    /// invalidation during refresh survives that round's completion.
+    /// invalidation during refresh survives that round's completion. An idle
+    /// [`Self::run`] wakes immediately to start the next refresh.
     pub fn invalidate(&self) {
-        for entry in self.state.lock().entries.values_mut() {
-            entry.identity = Arc::new(());
-            entry.probe.next_probe_at = None;
+        {
+            for entry in self.state.lock().entries.values_mut() {
+                entry.identity = Arc::new(());
+                entry.probe.next_probe_at = None;
+            }
         }
+        // Wakers may reenter discovery; never invoke them under the state lock.
+        self.invalidated.notify_waiters();
+    }
+
+    /// Continuously refresh readiness in the task polling this future.
+    ///
+    /// Refresh immediately, then wait until the earliest endpoint probe is due
+    /// or `topology_interval` has elapsed since the previous round completed.
+    /// The latter bounds how long a newly discovered endpoint waits for its
+    /// first check, including when the topology is empty. Failed probes retain
+    /// their configured exponential backoff; missed ticks are not replayed.
+    /// [`Self::invalidate`] interrupts the wait without losing a concurrent
+    /// invalidation. Source implementations with their own async refresh, such
+    /// as DNS discovery, still require that refresh to be driven separately.
+    ///
+    /// Exactly one continuous runner is admitted at a time. Additional runners
+    /// wait with cancellation support; manual [`Self::refresh`] calls remain
+    /// available and share the existing one-round admission gate. Every round
+    /// is bounded by the health policy, and immediately due rounds yield to the
+    /// executor instead of spinning in one poll.
+    ///
+    /// This future creates no task. Await it in an owned task or scope. It runs
+    /// until an owner cancels/expires or a refresh fails, returning that error.
+    /// Topology and probe-result publication retain [`Self::refresh`]'s
+    /// semantics, including topology accepted before a later round failure.
+    /// Dropping it releases
+    /// its timers, waiters, probes and admission permits. The caller, original
+    /// ambient owner and current polling task keep the same authority and
+    /// cancellation guarantees as [`Self::refresh`], including while idle.
+    pub async fn run(
+        &self,
+        cx: &Cx,
+        topology_interval: Duration,
+    ) -> Result<(), AsyncHealthDiscoveryError<D::Error>> {
+        if topology_interval.is_zero() {
+            return Err(AsyncHealthDiscoveryError::InvalidConfig(
+                "topology polling interval must be positive",
+            ));
+        }
+        let mut owner = RefreshOwner::new(cx);
+        let operation = async {
+            let _runner = self.running.acquire(cx, 1).await
+                .map_err(AsyncHealthDiscoveryError::Acquire)?;
+            loop {
+                // Capture even a broadcast during an empty-topology refresh:
+                // no endpoint deadline could otherwise retain that invalidation.
+                let mut invalidated = std::pin::pin!(self.invalidated.notified());
+                invalidated.as_mut().enable();
+                self.refresh(cx).await?;
+                let now = self.clock.now();
+                let topology_deadline = now + topology_interval;
+                if topology_deadline <= now {
+                    return Err(AsyncHealthDiscoveryError::InvalidConfig(
+                        "topology polling interval exceeds the remaining clock range",
+                    ));
+                }
+                let deadline = self.state.lock().entries.values()
+                    .map(|entry| entry.probe.next_probe_at.unwrap_or(now))
+                    .fold(topology_deadline, Time::min);
+                let mut sleep = Sleep::with_timer_driver(deadline, self.clock.clone());
+                let mut ready = false;
+                poll_fn(|task| {
+                    if ready {
+                        return Poll::Ready(());
+                    }
+                    if invalidated.as_mut().poll(task).is_ready()
+                        || Pin::new(&mut sleep).poll_deadline(task).is_ready()
+                    {
+                        // At most one completed round per poll even when an
+                        // invalidation or an overdue probe makes this ready now.
+                        ready = true;
+                        task.waker().wake_by_ref();
+                    }
+                    Poll::Pending
+                }).await;
+            }
+        };
+        let mut operation = std::pin::pin!(operation);
+        poll_fn(|task| {
+            owner.check(task)?;
+            self.check_drivers(cx)?;
+            owner.with_poll_authority(|| operation.as_mut().poll(task))
+        }).await
+    }
+
+    fn check_drivers(&self, cx: &Cx) -> Result<(), AsyncHealthDiscoveryError<D::Error>> {
+        let timer = cx.timer_driver().ok_or(AsyncHealthDiscoveryError::Authority(
+            "an authorized timer driver is required",
+        ))?;
+        if !timer.ptr_eq(&self.clock) {
+            return Err(AsyncHealthDiscoveryError::Authority(
+                "refresh must use the original timer driver",
+            ));
+        }
+        if cx.io_driver_handle().is_none() {
+            return Err(AsyncHealthDiscoveryError::Authority("a native I/O driver is required"));
+        }
+        Ok(())
     }
 
     fn topology(&self) -> Result<(Vec<D::Key>, Vec<Change<D::Key>>), AsyncHealthDiscoveryError<D::Error>> {
@@ -471,17 +576,7 @@ impl<D: Discover, P: AsyncHealthProbe<D::Key>> AsyncHealthDiscovery<D, P> {
         let mut operation = std::pin::pin!(operation);
         poll_fn(|task| {
             owner.check(task)?;
-            let timer = cx.timer_driver().ok_or(AsyncHealthDiscoveryError::Authority(
-                "an authorized timer driver is required",
-            ))?;
-            if !timer.ptr_eq(&self.clock) {
-                return Poll::Ready(Err(AsyncHealthDiscoveryError::Authority(
-                    "refresh must use the original timer driver",
-                )));
-            }
-            if cx.io_driver_handle().is_none() {
-                return Poll::Ready(Err(AsyncHealthDiscoveryError::Authority("a native I/O driver is required")));
-            }
+            self.check_drivers(cx)?;
             owner.with_poll_authority(|| operation.as_mut().poll(task))
         }).await
     }
