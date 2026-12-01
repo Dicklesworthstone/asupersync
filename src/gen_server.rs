@@ -19,6 +19,12 @@
 //! available for a later wait, without submitting the request again. Dropping
 //! the receipt abandons the reply but does not cancel accepted server work.
 //!
+//! [`GenServerHandle::wait_ready`] and [`GenServerRef::wait_ready`] observe
+//! completed initialization without sending a request or consuming the join.
+//! Admission alone is not readiness. Cancelling or dropping a readiness wait
+//! affects only that observation; the server and its terminal result remain
+//! owned by their existing handles and region.
+//!
 //! # Callers must run in a non-root region
 //!
 //! A call reserves its reply permit as an obligation token scoped to the
@@ -856,6 +862,7 @@ struct GenServerCell<S: GenServer> {
 
 impl<S: GenServer> GenServerCell<S> {
     fn close_inputs(&mut self) {
+        let _notify = GenServerReadinessNotification(&self.state);
         // A rejected sender's waker can panic after the channel has closed.
         contain_disposal(|| self.mailbox.close());
         contain_disposal(|| self.mailbox.clear_recv_waker());
@@ -1015,12 +1022,113 @@ impl<S: GenServer> SystemLane<S> {
 #[derive(Debug)]
 struct GenServerStateCell {
     state: AtomicU8,
+    initialization: parking_lot::Mutex<GenServerInitialization>,
+    readiness_changed: crate::sync::Notify,
+}
+
+#[derive(Debug, Default)]
+struct GenServerInitialization {
+    finished: bool,
+    ready: bool,
+    panic: Option<crate::types::PanicPayload>,
 }
 
 impl GenServerStateCell {
     fn new(state: ActorState) -> Self {
         Self {
             state: AtomicU8::new(encode_actor_state(state)),
+            initialization: parking_lot::Mutex::new(GenServerInitialization::default()),
+            readiness_changed: crate::sync::Notify::new(),
+        }
+    }
+
+    fn readiness(&self) -> GenServerReadiness {
+        let initialization = self.initialization.lock();
+        if initialization.panic.is_some() {
+            GenServerReadiness::Failed
+        } else {
+            match self.load() {
+                ActorState::Stopping | ActorState::Stopped => GenServerReadiness::Stopped,
+                ActorState::Running if initialization.ready => GenServerReadiness::Ready,
+                ActorState::Created | ActorState::Running => GenServerReadiness::Starting,
+            }
+        }
+    }
+
+    fn notify_readiness(&self) {
+        // An observer's wake callback is not server work. Isolate its panic
+        // after Notify has woken the other observers, as the actor path does.
+        contain_disposal(|| self.readiness_changed.notify_waiters());
+    }
+
+    fn finish_initialization(&self) {
+        self.initialization.lock().finished = true;
+    }
+
+    fn mark_ready(&self) {
+        self.initialization.lock().ready = true;
+        self.notify_readiness();
+    }
+
+    fn record_startup_panic(&self, panic: &crate::types::PanicPayload) {
+        let mut initialization = self.initialization.lock();
+        if !initialization.finished && initialization.panic.is_none() {
+            initialization.panic = Some(panic.clone());
+        }
+    }
+
+    async fn wait_ready(&self, cx: &Cx) -> Result<(), GenServerReadyError> {
+        use std::task::Poll;
+
+        let mut cancellation = crate::channel::OwnedCancelRegistration::new(cx.clone());
+        loop {
+            let mut changed = std::pin::pin!(self.readiness_changed.notified());
+            // Do not spin on an expired timer while cancellation is masked.
+            // The cancel registration wakes us when the observer unmasks.
+            let mut timer = cx
+                .budget()
+                .deadline
+                .filter(|deadline| *deadline > cx.now())
+                .map(|deadline| Box::pin(cx.sleep_until_on_clock(deadline)));
+            let result = std::future::poll_fn(|task| {
+                cancellation.refresh(task.waker());
+                // Register before sampling state so neither successful init
+                // nor a terminal transition can fall between check and park.
+                let notified = changed.as_mut().poll(task).is_ready();
+                {
+                    let initialization = self.initialization.lock();
+                    if let Some(panic) = &initialization.panic {
+                        return Poll::Ready(Some(Err(GenServerReadyError::Panicked(panic.clone()))));
+                    }
+                    match self.load() {
+                        ActorState::Stopping | ActorState::Stopped => {
+                            return Poll::Ready(Some(Err(GenServerReadyError::Stopped)));
+                        }
+                        ActorState::Running if initialization.ready => {
+                            return Poll::Ready(Some(Ok(())));
+                        }
+                        ActorState::Created | ActorState::Running => {}
+                    }
+                }
+                if cx.checkpoint().is_err() {
+                    let reason = cx
+                        .cancel_reason()
+                        .unwrap_or_else(CancelReason::parent_cancelled);
+                    return Poll::Ready(Some(Err(GenServerReadyError::Cancelled(reason))));
+                }
+                if notified
+                    || timer
+                        .as_mut()
+                        .is_some_and(|timer| timer.as_mut().poll_deadline(task).is_ready())
+                {
+                    return Poll::Ready(None);
+                }
+                Poll::Pending
+            })
+            .await;
+            if let Some(result) = result {
+                return result;
+            }
         }
     }
 
@@ -1075,6 +1183,15 @@ impl GenServerStateCell {
     }
 }
 
+/// Notify after the mailbox is sealed, including when its wake callback panics.
+struct GenServerReadinessNotification<'a>(&'a GenServerStateCell);
+
+impl Drop for GenServerReadinessNotification<'_> {
+    fn drop(&mut self) {
+        self.0.notify_readiness();
+    }
+}
+
 const fn encode_actor_state(state: ActorState) -> u8 {
     match state {
         ActorState::Created => 0,
@@ -1096,6 +1213,51 @@ const fn decode_actor_state(value: u8) -> ActorState {
 // ============================================================================
 // GenServerHandle: external handle for calls and casts
 // ============================================================================
+
+/// Current initialization availability of a GenServer instance.
+///
+/// This is a snapshot, not a lifetime lease or a shutdown receipt. A ready
+/// instance can stop immediately afterwards; [`GenServerHandle::join`] retains
+/// the actual final state or error and remains the retirement barrier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum GenServerReadiness {
+    /// Admission or [`GenServer::on_start`] has not completed.
+    Starting,
+    /// Initialization completed and the server has not begun stopping.
+    Ready,
+    /// Startup panicked before initialization completed. The panic is available
+    /// from [`GenServerHandle::wait_ready`] as well as the unchanged join.
+    Failed,
+    /// Readiness is unavailable, including during stop or cancellation cleanup.
+    /// This also covers admission refusal and teardown before the first poll.
+    Stopped,
+}
+
+/// Failure while observing GenServer initialization.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum GenServerReadyError {
+    /// The server is stopping or stopped. Its join retains the actual outcome.
+    Stopped,
+    /// Startup panicked before initialization completed. Observing this copy
+    /// does not consume the panic retained by the join.
+    Panicked(crate::types::PanicPayload),
+    /// Only this observer was cancelled; the server and other observers continue.
+    Cancelled(CancelReason),
+}
+
+impl std::fmt::Display for GenServerReadyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Stopped => f.write_str("GenServer readiness is permanently unavailable"),
+            Self::Panicked(panic) => write!(f, "GenServer initialization panicked: {panic}"),
+            Self::Cancelled(reason) => write!(f, "GenServer readiness observation cancelled: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for GenServerReadyError {}
 
 /// Handle to a running GenServer.
 ///
@@ -1696,6 +1858,30 @@ impl<S: GenServer> GenServerHandle<S> {
                     .is_none_or(crate::runtime::TaskHandle::is_finished))
     }
 
+    /// Snapshot initialization progress without consuming the server's join.
+    #[must_use]
+    pub fn readiness(&self) -> GenServerReadiness {
+        self.state.readiness()
+    }
+
+    /// Wait for completed initialization without sending a request or joining.
+    ///
+    /// Available readiness or a terminal startup state takes precedence over
+    /// observer cancellation. While pending, the caller's cancellation and
+    /// deadline are acknowledged through its own `Cx`, including masking.
+    /// Cancelling or dropping this wait does not stop the server, consume its
+    /// join, or affect other observers. Successful observation is not a lease:
+    /// the server can stop immediately afterwards.
+    ///
+    /// # Errors
+    ///
+    /// Reports startup panic, unavailable readiness after stop or admission
+    /// refusal, or cancellation of this observation. Join retains the exact
+    /// terminal server outcome in all cases.
+    pub async fn wait_ready(&self, cx: &Cx) -> Result<(), GenServerReadyError> {
+        self.state.wait_ready(cx).await
+    }
+
     /// Signals the server to stop gracefully.
     ///
     /// Seals both input queues and wakes senders waiting for capacity. The
@@ -1703,6 +1889,7 @@ impl<S: GenServer> GenServerHandle<S> {
     /// wait for shutdown.
     pub fn stop(&self) {
         self.state.request_stop();
+        let _notify = GenServerReadinessNotification(&self.state);
         self.system.seal_has_pending();
         self.sender.close_receiver();
     }
@@ -1713,6 +1900,7 @@ impl<S: GenServer> GenServerHandle<S> {
     /// to exit at the next cancellation check point.
     pub fn abort(&self) {
         self.state.request_stop();
+        let _notify = GenServerReadinessNotification(&self.state);
         let effects = prepare_actor_abort(&self.inner, self.task.as_ref(), "server aborted");
         dispatch_actor_shutdown_wakes(effects, || self.sender.close_receiver());
     }
@@ -1766,6 +1954,7 @@ impl<S: GenServer> GenServerJoinFuture<'_, S> {
 
     fn abort(&self) {
         self.state.request_stop();
+        let _notify = GenServerReadinessNotification(&self.state);
         let effects = prepare_actor_abort(&self.cx_inner, self.task.as_deref(), "server aborted");
         dispatch_actor_shutdown_wakes(effects, || self.sender.close_receiver());
     }
@@ -2053,6 +2242,25 @@ impl<S: GenServer> GenServerRef<S> {
         self.state.load() != ActorState::Stopped
     }
 
+    /// Snapshot initialization progress for this server instance.
+    #[must_use]
+    pub fn readiness(&self) -> GenServerReadiness {
+        self.state.readiness()
+    }
+
+    /// Observe successful initialization without acquiring or consuming a join.
+    ///
+    /// Cancellation, deadline, and terminal precedence match
+    /// [`GenServerHandle::wait_ready`]. References may wait independently;
+    /// dropping one observation cannot stop the server or cancel another.
+    ///
+    /// # Errors
+    ///
+    /// Reports startup panic, unavailable readiness, or observer cancellation.
+    pub async fn wait_ready(&self, cx: &Cx) -> Result<(), GenServerReadyError> {
+        self.state.wait_ready(cx).await
+    }
+
     /// Returns the server's actor ID.
     #[inline]
     #[must_use]
@@ -2236,13 +2444,18 @@ async fn run_gen_server_loop<S: GenServer>(
     cell.state.start_running();
 
     // Phase 1: Initialization
-    if cx.checkpoint().is_err() || !cell.needs_initialization() {
+    let mut initialized = if cx.checkpoint().is_err() || !cell.needs_initialization() {
         cx.trace("gen_server::init_skipped_cancelled");
+        false
     } else {
         cx.trace("gen_server::init");
         let _budget = PhaseBudgetGuard::enter(&cx, server.on_start_budget(), true);
         server.on_start(&cx).await;
-    }
+        true
+    };
+    // Once this phase ends, later handler or cleanup panics are not startup
+    // failures, including when initialization was skipped during shutdown.
+    cell.state.finish_initialization();
 
     // Phase 2: Message loop with fairness yielding
     // br-asupersync-foa8ir: Add periodic yielding to prevent mailbox starvation
@@ -2253,6 +2466,16 @@ async fn run_gen_server_loop<S: GenServer>(
         if cx.checkpoint().is_err() {
             cx.trace("gen_server::cancel_requested");
             break;
+        }
+
+        if initialized {
+            initialized = false;
+            // Use the existing post-init checkpoint after the phase budget has
+            // been restored. A hook completing under pending cancellation does
+            // not make this instance ready, even when cancellation is masked.
+            if !cx.is_cancel_requested() {
+                cell.state.mark_ready();
+            }
         }
 
         let recv_result = std::future::poll_fn(|task_cx| {
@@ -2578,6 +2801,7 @@ fn publish_server_final<S: GenServer>(
     server_final: S,
 ) {
     state.store(ActorState::Stopped);
+    state.notify_readiness();
     let _ = result_tx.send_blocking(Ok(server_final));
 }
 
@@ -2591,10 +2815,11 @@ fn publish_server_panic<S: GenServer>(
 ) -> crate::types::PanicPayload {
     // Preserve the handler panic and resolve queued callers even when
     // another buffered payload panics from its destructor.
-    cell.discard_pending();
     let panic_payload =
         crate::types::PanicPayload::new(crate::cx::scope::payload_to_string(payload));
+    state.record_startup_panic(&panic_payload);
     state.store(ActorState::Stopped);
+    cell.discard_pending();
     let _ = result_tx.send_blocking(Err(JoinError::Panicked(panic_payload.clone())));
     panic_payload
 }
