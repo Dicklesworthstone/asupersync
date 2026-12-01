@@ -460,7 +460,19 @@ impl PlanDag {
         policy: RewritePolicy,
         rule: RewriteRule,
     ) -> Option<RewriteStep> {
-        if !policy.permits(rule) {
+        let node = self.node(id)?;
+        let matches_target = match rule {
+            RewriteRule::JoinAssoc | RewriteRule::JoinCommute => {
+                matches!(node, PlanNode::Join { .. })
+            }
+            RewriteRule::RaceAssoc | RewriteRule::RaceCommute | RewriteRule::DedupRaceJoin => {
+                matches!(node, PlanNode::Race { .. })
+            }
+            RewriteRule::TimeoutMin => matches!(node, PlanNode::Timeout { .. }),
+        };
+        // Leaves and unrelated operators cannot match. Avoid copying the
+        // entire plan arena just to rediscover that for each offered rule.
+        if !matches_target || !policy.permits(rule) {
             return None;
         }
         let mut scratch = (*self).clone();
@@ -470,7 +482,8 @@ impl PlanDag {
         {
             return None;
         }
-        self.apply_rule_unchecked(id, policy, rule)
+        *self = scratch;
+        Some(step)
     }
 
     pub(super) fn apply_rule_unchecked(

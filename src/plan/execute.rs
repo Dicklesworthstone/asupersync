@@ -1101,7 +1101,9 @@ where
         (
             &original_dag,
             false,
-            Some(format!("rewrite certificate failed replay ({error:?}); ran original")),
+            Some(format!(
+                "rewrite certificate failed replay ({error:?}); ran original"
+            )),
         )
     } else if leaves_conserved(&rewritten_dag, &leaf_pid_to_idx) {
         (&rewritten_dag, true, None)
