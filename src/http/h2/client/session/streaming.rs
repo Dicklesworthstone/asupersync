@@ -3,6 +3,128 @@
 use super::*;
 use crate::bytes::BytesCursor;
 use crate::http::body::{Body, Frame as BodyFrame, HeaderMap, HeaderName, HeaderValue, SizeHint};
+use crate::bytes::Buf;
+use super::super::streaming::{SourceOwner, request_trailers};
+
+/// Type erasure keeps the shared session independent of each producer's type.
+/// The implementation owns a pinned producer and one unpinned DATA buffer.
+pub(super) trait UploadSource: Send {
+    fn poll_upload(
+        &mut self, task: &mut Context<'_>, capacity: usize,
+    ) -> Poll<Result<UploadStep, Http2ClientError>>;
+    fn is_done(&self) -> bool;
+}
+
+pub(super) struct SessionUpload<B: Body> {
+    source: SourceOwner<B>,
+    data: Option<(Box<B::Data>, usize)>,
+    produced: u64,
+    expected: Option<u64>,
+    limit: usize,
+    header_bytes: usize,
+    trailers: Option<Vec<Header>>,
+    saw_trailers: bool,
+    eof: bool,
+}
+
+impl<B: Body> SessionUpload<B> {
+    pub(super) fn new(
+        source: SourceOwner<B>, expected: Option<u64>, limit: usize, header_bytes: usize,
+    ) -> Self {
+        Self {
+            source, data: None, produced: 0, expected, limit, header_bytes,
+            trailers: None, saw_trailers: false, eof: false,
+        }
+    }
+}
+
+impl<B> UploadSource for SessionUpload<B>
+where
+    B: Body + Send,
+    B::Data: Send,
+    B::Error: fmt::Display,
+{
+    fn poll_upload(
+        &mut self, task: &mut Context<'_>, capacity: usize,
+    ) -> Poll<Result<UploadStep, Http2ClientError>> {
+        let _owner = self.source.owner.clone().set_current_restricted();
+        if self.eof { return Poll::Ready(Ok(UploadStep::Finished)); }
+        if let Some((data, remaining)) = self.data.as_mut() {
+            if capacity == 0 { return Poll::Pending; }
+            if data.remaining() != *remaining || data.chunk().is_empty() {
+                return Poll::Ready(Err(invalid(
+                    "request body buffer violated its remaining/chunk contract",
+                )));
+            }
+            let length = capacity.min(*remaining).min(data.chunk().len());
+            let bytes = data.copy_to_bytes(length);
+            *remaining -= length;
+            if bytes.len() != length || data.remaining() != *remaining {
+                return Poll::Ready(Err(invalid(
+                    "request body buffer did not advance by the emitted length",
+                )));
+            }
+            if *remaining == 0 { self.data = None; }
+            return Poll::Ready(Ok(UploadStep::Data(bytes, false)));
+        }
+        match self.source.poll_frame(task) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Some(Err(error))) => Poll::Ready(Err(Http2ClientError::Io(
+                io::Error::other(format!("HTTP/2 request body failed: {error}")),
+            ))),
+            Poll::Ready(Some(Ok(BodyFrame::Data(data)))) => {
+                // Store before calling buffer methods: even a malformed or
+                // panicking buffer is destroyed under its request owner.
+                self.data = Some((Box::new(data), 0));
+                if self.saw_trailers {
+                    return Poll::Ready(Err(invalid("request DATA follows trailers")));
+                }
+                let (data, remaining) = self.data.as_mut().expect("stored above");
+                let length = data.remaining() as u64;
+                if length > (self.limit as u64).saturating_sub(self.produced) {
+                    return Poll::Ready(Err(Http2ClientError::BodyTooLarge {
+                        request: true, limit: self.limit,
+                    }));
+                }
+                if self.expected.is_some_and(|expected| length > expected.saturating_sub(self.produced)) {
+                    return Poll::Ready(Err(invalid("request body exceeds content-length")));
+                }
+                self.produced += length;
+                *remaining = length as usize;
+                if length == 0 { self.data = None; }
+                Poll::Ready(Ok(UploadStep::Progress))
+            }
+            Poll::Ready(Some(Ok(BodyFrame::Trailers(trailers)))) => {
+                if self.saw_trailers {
+                    return Poll::Ready(Err(invalid("multiple request trailer frames")));
+                }
+                self.trailers = Some(request_trailers(trailers, self.header_bytes)?);
+                self.saw_trailers = true;
+                Poll::Ready(Ok(UploadStep::Progress))
+            }
+            Poll::Ready(None) => {
+                if self.expected.is_some_and(|expected| expected != self.produced) {
+                    return Poll::Ready(Err(invalid("request body ends before content-length")));
+                }
+                self.eof = true;
+                Poll::Ready(Ok(self.trailers.take().map_or_else(
+                    || UploadStep::Data(Bytes::new(), true), UploadStep::Trailers,
+                )))
+            }
+        }
+    }
+
+    fn is_done(&self) -> bool { self.eof }
+}
+
+impl<B: Body> Drop for SessionUpload<B> {
+    fn drop(&mut self) {
+        let _owner = self.source.owner.clone().set_current_restricted();
+        drop(self.data.take());
+        // SourceOwner scopes producer destruction separately, including when
+        // an outstanding user buffer panics during its own destruction.
+    }
+}
 
 /// Final response headers and an independently consumed session response body.
 ///

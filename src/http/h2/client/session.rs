@@ -153,7 +153,7 @@ impl Http2Session {
     }
 }
 
-/// Buffered upload on a shared HTTP/2 session, with buffered or streamed response delivery.
+/// Request on a shared HTTP/2 session, with buffered or streamed body delivery.
 #[derive(Debug)]
 pub struct Http2SessionRequestBuilder {
     session: Http2Session,
@@ -202,14 +202,67 @@ impl Http2SessionRequestBuilder {
     /// deadline and cancellation remain active until its response ends.
     #[cfg(feature = "http2-streaming")]
     pub async fn send_streaming(self, cx: &Cx) -> Result<Http2SessionStreamingResponse, Http2ClientError> {
-        let completed = self.send_response(cx, ResponseMode::Streaming).await?;
-        let response = completed.result?;
-        let body = completed.body.ok_or_else(|| protocol("streaming response has no body owner"))?;
-        Ok(Http2SessionStreamingResponse { status: response.status, headers: response.headers, body })
+        self.send_response(cx, ResponseMode::Streaming).await?.into_streaming()
     }
 
-    async fn send_response(self, cx: &Cx, mode: ResponseMode) -> Result<Completed, Http2ClientError> {
+    /// Stream an owned upload and receive response headers before its body ends.
+    ///
+    /// The session driver polls the producer under the request's restricted
+    /// context. It retains at most one producer DATA frame and emits bounded
+    /// chunks as the peer grants stream and connection credit. A parked
+    /// producer or exhausted stream window does not block sibling requests.
+    /// Caller-owned producer buffers remain outside the session's allocation
+    /// bound; the configured total request-body limit is still enforced.
+    ///
+    /// An exact size hint supplies Content-Length. Explicit lengths are checked
+    /// against actual DATA and EOF, and one final trailer frame is supported.
+    /// The producer need not be Unpin, but it and its buffers must be Send and
+    /// 'static because the independently owned driver consumes them. The
+    /// producer is never retried. A nonempty buffered body is rejected.
+    ///
+    /// Producer polling, buffer access, and destruction retain the request
+    /// owner's context, including when this future is dropped before polling.
+    /// Producer errors reset only this stream. A panic propagates through the
+    /// driver; a driver resumed after a panic retires the entire connection.
+    #[cfg(feature = "http2-streaming")]
+    pub fn send_with_body<B>(
+        self,
+        cx: &Cx,
+        source: B,
+    ) -> impl Future<Output = Result<Http2SessionStreamingResponse, Http2ClientError>> + use<B>
+    where
+        B: crate::http::body::Body + Send + 'static,
+        B::Data: Send + 'static,
+        B::Error: fmt::Display,
+    {
+        let source = super::streaming::SourceOwner::new(cx, source);
+        let cx = cx.clone();
+        async move {
+            if !self.request.body.is_empty() {
+                return Err(invalid("streaming request also has a buffered body"));
+            }
+            let prepared = self.request.prepare_for_length(source.size_hint().exact())?;
+            let upload = streaming::SessionUpload::new(
+                source,
+                prepared.content_length,
+                self.request.client.max_request_body,
+                header_size(&prepared.headers),
+            );
+            self.send_prepared(
+                &cx, ResponseMode::Streaming, prepared, RequestBody::Streaming(Box::new(upload)),
+            ).await?.into_streaming()
+        }
+    }
+
+    async fn send_response(mut self, cx: &Cx, mode: ResponseMode) -> Result<Completed, Http2ClientError> {
         let prepared = self.request.prepare()?;
+        let body = RequestBody::Buffered(std::mem::take(&mut self.request.body));
+        self.send_prepared(cx, mode, prepared, body).await
+    }
+
+    async fn send_prepared(
+        self, cx: &Cx, mode: ResponseMode, prepared: PreparedRequest, body: RequestBody,
+    ) -> Result<Completed, Http2ClientError> {
         if session_origin(&prepared.url) != self.session.origin {
             return Err(invalid("request URL differs from the HTTP/2 session origin"));
         }
@@ -235,7 +288,7 @@ impl Http2SessionRequestBuilder {
         let (sender, mut receiver) = oneshot::channel();
         let mut pending = PendingRequest {
             request: prepared,
-            body: self.request.body,
+            body,
             control,
             sender: Some(sender),
             credit: Some(credit),
@@ -258,9 +311,56 @@ enum ResponseMode {
     Streaming,
 }
 
+enum RequestBody {
+    Buffered(Bytes),
+    #[cfg(feature = "http2-streaming")]
+    Streaming(Box<dyn streaming::UploadSource>),
+}
+
+enum UploadStep {
+    Data(Bytes, bool),
+    #[cfg(feature = "http2-streaming")]
+    Trailers(Vec<Header>),
+    #[cfg(feature = "http2-streaming")]
+    Progress,
+    Finished,
+}
+
+impl RequestBody {
+    fn initially_empty(&self) -> bool {
+        matches!(self, Self::Buffered(bytes) if bytes.is_empty())
+    }
+
+    fn complete(&self, sent: usize) -> bool {
+        match self {
+            Self::Buffered(bytes) => sent == bytes.len(),
+            #[cfg(feature = "http2-streaming")]
+            Self::Streaming(source) => source.is_done(),
+        }
+    }
+
+    fn poll_upload(
+        &mut self, _task: &mut Context<'_>, sent: &mut usize, capacity: usize,
+    ) -> Poll<Result<UploadStep, Http2ClientError>> {
+        match self {
+            Self::Buffered(bytes) => {
+                let length = capacity.min(DATA_CHUNK).min(bytes.len() - *sent);
+                if *sent == bytes.len() { return Poll::Ready(Ok(UploadStep::Finished)); }
+                if length == 0 { return Poll::Pending; }
+                let end = *sent + length;
+                let data = bytes.slice(*sent..end);
+                *sent = end;
+                Poll::Ready(Ok(UploadStep::Data(data, end == bytes.len())))
+            }
+            #[cfg(feature = "http2-streaming")]
+            Self::Streaming(source) => source.poll_upload(_task, capacity.min(DATA_CHUNK)),
+        }
+    }
+}
+
 struct PendingRequest {
     request: PreparedRequest,
-    body: Bytes,
+    body: RequestBody,
     control: RequestControl,
     sender: Option<oneshot::Sender<Completed>>,
     credit: Option<OwnedSemaphorePermit>,
@@ -276,6 +376,15 @@ struct Completed {
     body: Option<Http2SessionBody>,
     #[cfg(feature = "http2-streaming")]
     _streaming_credit: Option<Arc<StreamingState>>,
+}
+
+#[cfg(feature = "http2-streaming")]
+impl Completed {
+    fn into_streaming(self) -> Result<Http2SessionStreamingResponse, Http2ClientError> {
+        let response = self.result?;
+        let body = self.body.ok_or_else(|| protocol("streaming response has no body owner"))?;
+        Ok(Http2SessionStreamingResponse { status: response.status, headers: response.headers, body })
+    }
 }
 
 impl PendingRequest {
@@ -306,24 +415,20 @@ impl PendingRequest {
         self.control.check(task).err()
     }
 
-    fn complete(self, result: Result<Http2Response, Http2ClientError>) {
+    fn complete(mut self, result: Result<Http2Response, Http2ClientError>) {
         #[cfg(feature = "http2-streaming")]
-        if let Some(streaming) = &self.streaming {
+        let streaming = self.streaming.take();
+        #[cfg(feature = "http2-streaming")]
+        if let Some(streaming) = &streaming {
             streaming.finish(match &result {
                 Ok(response) => Ok(response.trailers.clone()),
                 Err(error) => Err(copy_error(error)),
             });
         }
-        let Self {
-            sender, credit,
-            #[cfg(feature = "http2-streaming")]
-            streaming,
-            ..
-        } = self;
         // Result publication must not be vetoed by the failed request's Cx.
-        if let Some(sender) = sender {
+        if let Some(sender) = self.sender.take() {
             let _ = sender.send_blocking(Completed {
-                result, _credit: credit,
+                result, _credit: self.credit.take(),
                 #[cfg(feature = "http2-streaming")]
                 body: None,
                 #[cfg(feature = "http2-streaming")]
@@ -345,6 +450,18 @@ impl PendingRequest {
         let _ = sender.send_blocking(Completed {
             result: Ok(head), _credit: None, body: Some(body), _streaming_credit: None,
         });
+    }
+}
+
+#[cfg(feature = "http2-streaming")]
+impl Drop for PendingRequest {
+    fn drop(&mut self) {
+        // A producer destructor can panic while the driver drains its other
+        // requests. Publish a terminal body error before any producer field
+        // is destroyed, even for entries retired only by unwinding a drain.
+        if let Some(streaming) = &self.streaming {
+            streaming.finish(Err(closed_error()));
+        }
     }
 }
 
@@ -403,6 +520,7 @@ pub struct Http2SessionDriver<T> {
     config: Http2SessionConfig,
     response_limit: usize,
     last_upload: u32,
+    poisoned: bool,
     incoming_closed: bool,
     peer_goaway: Option<(u32, ErrorCode)>,
     finishing: bool,
@@ -502,7 +620,7 @@ impl Http2Client {
             conn: Some(conn), control: Some(control), poller: None, native,
             incoming, pending: VecDeque::new(), active: BTreeMap::new(), shared, config,
             response_limit: self.max_response_body,
-            last_upload: 0, incoming_closed: false, peer_goaway: None, finishing: false, read_closed: false,
+            last_upload: 0, poisoned: false, incoming_closed: false, peer_goaway: None, finishing: false, read_closed: false,
             drain_timeout: self.timeout, drain_started: false,
         };
         (handle, driver)
@@ -627,6 +745,57 @@ impl<T> Http2SessionDriver<T> {
 impl<T> Http2SessionDriver<T>
 where T: AsyncRead + AsyncWrite + Unpin,
 {
+    fn poll_uploads(&mut self, task: &mut Context<'_>) -> Result<bool, Http2ClientError> {
+        let conn = self.conn.as_ref().ok_or_else(closed_error)?;
+        if conn.connection.has_pending_frames() || !conn.wire.write_buffer().is_empty() {
+            return Ok(false);
+        }
+        // Visit each stream at most once without allocating a temporary list.
+        // A Pending producer must not hide another stream's ready upload.
+        let mut cursor = self.last_upload;
+        for _ in 0..self.active.len() {
+            let Some(id) = self.active.range((cursor.saturating_add(1))..)
+                .chain(self.active.range(..=cursor)).next().map(|(&id, _)| id)
+            else { break; };
+            cursor = id;
+            let active = self.active.get_mut(&id).expect("upload stream");
+            if active.pending.body.complete(active.sent) { continue; }
+            if let Some(error) = active.pending.stop(task) {
+                self.finish_stream(id, Err(error), true);
+                self.last_upload = id;
+                return Ok(true);
+            }
+            let capacity = self.conn.as_ref().expect("live connection")
+                .connection.available_send_capacity(id);
+            let step = active.pending.body.poll_upload(task, &mut active.sent, capacity);
+            // Producer callbacks can request cancellation or advance a virtual
+            // clock. No newly produced bytes may enter framing after that.
+            if let Some(error) = active.pending.stop(task) {
+                self.finish_stream(id, Err(error), true);
+                self.last_upload = id;
+                return Ok(true);
+            }
+            match step {
+                Poll::Pending | Poll::Ready(Ok(UploadStep::Finished)) => continue,
+                Poll::Ready(Err(error)) => self.finish_stream(id, Err(error), true),
+                Poll::Ready(Ok(UploadStep::Data(data, end))) => {
+                    self.conn.as_mut().expect("live connection")
+                        .connection.send_data(id, data, end)?;
+                }
+                #[cfg(feature = "http2-streaming")]
+                Poll::Ready(Ok(UploadStep::Trailers(headers))) => {
+                    self.conn.as_mut().expect("live connection")
+                        .connection.send_headers(id, headers, true)?;
+                }
+                #[cfg(feature = "http2-streaming")]
+                Poll::Ready(Ok(UploadStep::Progress)) => {}
+            }
+            self.last_upload = id;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     fn receive(&mut self, frame: Frame, task: &mut Context<'_>) -> Result<(), Http2ClientError> {
         let conn = self.conn.as_mut().ok_or_else(closed_error)?;
         if is_overhead_frame(&frame, &conn.connection, &mut conn.settings_acked) {
@@ -716,7 +885,7 @@ where T: AsyncRead + AsyncWrite + Unpin,
             Ok(true) => {
                 let active = self.active.remove(&id).expect("response stream retained");
                 let conn = self.conn.as_mut().expect("live session connection");
-                if active.sent < active.pending.body.len()
+                if !active.pending.body.complete(active.sent)
                     || conn.connection.has_pending_frames_for_stream(id)
                 {
                     // An early final response does not authorize continuing an
@@ -817,7 +986,7 @@ where T: AsyncRead + AsyncWrite + Unpin,
                         } else {
                             let conn = self.conn.as_mut().expect("live connection");
                             let headers = std::mem::take(&mut pending.request.headers);
-                            match conn.connection.open_stream(headers, pending.body.is_empty()) {
+                            match conn.connection.open_stream(headers, pending.body.initially_empty()) {
                                 Ok(id) => {
                                     // Allocate and encode the initial field block
                                     // in one synchronous step. Until this point
@@ -840,31 +1009,7 @@ where T: AsyncRead + AsyncWrite + Unpin,
                 }
             }
 
-            let conn = self.conn.as_mut().expect("live connection");
-            if !conn.connection.has_pending_frames() {
-                // Rotate the starting stream after every DATA chunk. A large
-                // always-ready upload cannot monopolize connection credit.
-                let next = self.active.range((self.last_upload.saturating_add(1))..)
-                    .chain(self.active.range(..=self.last_upload))
-                    .find_map(|(&id, active)| {
-                        let length = conn.connection.available_send_capacity(id)
-                            .min(DATA_CHUNK).min(active.pending.body.len() - active.sent);
-                        (length != 0).then_some((id, length))
-                    });
-                if let Some((id, length)) = next {
-                    let active = self.active.get_mut(&id).expect("upload stream");
-                    if let Some(error) = active.pending.stop(task) {
-                        self.finish_stream(id, Err(error), true);
-                    } else {
-                        let end = active.sent + length;
-                        conn.connection.send_data(id, active.pending.body.slice(active.sent..end),
-                            end == active.pending.body.len())?;
-                        active.sent = end;
-                        self.last_upload = id;
-                    }
-                    progress = true;
-                }
-            }
+            progress |= self.poll_uploads(task)?;
             if self.incoming_closed && self.pending.is_empty() && self.active.is_empty() && !self.finishing {
                 self.conn.as_mut().expect("live connection").connection.goaway(ErrorCode::NoError, Bytes::new());
                 self.finishing = true;
@@ -917,7 +1062,14 @@ where T: AsyncRead + AsyncWrite + Unpin,
         if this.conn.is_none() {
             return Poll::Ready(Ok(()));
         }
-        match this.poll_inner(task) {
+        if std::mem::replace(&mut this.poisoned, true) {
+            let error = protocol("HTTP/2 session driver resumed after a panic");
+            this.retire(copy_error(&error));
+            return Poll::Ready(Err(error));
+        }
+        let result = this.poll_inner(task);
+        this.poisoned = false;
+        match result {
             Poll::Ready(result) => {
                 let reason = result.as_ref().err().map_or_else(closed_error, copy_error);
                 this.retire(reason);

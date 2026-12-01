@@ -2002,25 +2002,25 @@ mod streaming {
 
     /// Retain the explicit authority even if a send future is dropped before
     /// its first poll. Producer destruction must not inherit the dropping task.
-    struct SourceOwner<B> {
-        owner: Cx,
+    pub(super) struct SourceOwner<B> {
+        pub(super) owner: Cx,
         source: Option<Pin<Box<B>>>,
     }
 
     impl<B: Body> SourceOwner<B> {
-        fn new(owner: &Cx, source: B) -> Self {
+        pub(super) fn new(owner: &Cx, source: B) -> Self {
             Self {
                 owner: owner.clone(),
                 source: Some(Box::pin(source)),
             }
         }
 
-        fn size_hint(&self) -> SizeHint {
+        pub(super) fn size_hint(&self) -> SizeHint {
             let _ambient = self.owner.clone().set_current_restricted();
             self.source.as_ref().expect("live producer").size_hint()
         }
 
-        fn poll_frame(
+        pub(super) fn poll_frame(
             &mut self,
             task: &mut Context<'_>,
         ) -> Poll<Option<Result<BodyFrame<B::Data>, B::Error>>> {
@@ -2786,7 +2786,7 @@ mod streaming {
         }
     }
 
-    fn request_trailers(
+    pub(super) fn request_trailers(
         trailers: HeaderMap,
         mut size: usize,
     ) -> Result<Vec<Header>, Http2ClientError> {

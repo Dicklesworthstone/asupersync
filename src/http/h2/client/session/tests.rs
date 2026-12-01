@@ -591,4 +591,264 @@ mod streaming {
         assert!(matches!(next(&mut response.body), Poll::Ready(Some(Err(Http2ClientError::DeadlineExceeded)))));
         assert!(!session.is_closed());
     }
+
+    #[derive(Default)]
+    struct ProducerState {
+        frames: VecDeque<Result<BodyFrame<BytesCursor>, io::Error>>,
+        eof: bool,
+        panic: bool,
+        panic_on_drop: bool,
+        polls: usize,
+        drops: usize,
+        wake: Option<Waker>,
+    }
+
+    struct Producer {
+        state: Arc<Mutex<ProducerState>>,
+        owner: crate::types::TaskId,
+        exact: Option<u64>,
+        _pinned: std::marker::PhantomPinned,
+    }
+
+    impl Producer {
+        fn new(cx: &Cx, exact: Option<u64>) -> (Self, Arc<Mutex<ProducerState>>) {
+            let state = Arc::new(Mutex::new(ProducerState::default()));
+            (Self { state: Arc::clone(&state), owner: cx.task_id(), exact,
+                _pinned: std::marker::PhantomPinned }, state)
+        }
+    }
+
+    impl Body for Producer {
+        type Data = BytesCursor;
+        type Error = io::Error;
+
+        fn poll_frame(self: Pin<&mut Self>, task: &mut Context<'_>)
+            -> Poll<Option<Result<BodyFrame<Self::Data>, Self::Error>>> {
+            let this = self.as_ref().get_ref();
+            assert_eq!(Cx::current().unwrap().task_id(), this.owner);
+            let mut state = this.state.lock();
+            state.polls += 1;
+            assert!(!state.panic, "producer panic sentinel");
+            if let Some(frame) = state.frames.pop_front() { return Poll::Ready(Some(frame)); }
+            if state.eof { return Poll::Ready(None); }
+            state.wake = Some(task.waker().clone());
+            Poll::Pending
+        }
+
+        fn size_hint(&self) -> crate::http::body::SizeHint {
+            assert_eq!(Cx::current().unwrap().task_id(), self.owner);
+            self.exact.map_or_else(crate::http::body::SizeHint::new,
+                crate::http::body::SizeHint::with_exact)
+        }
+    }
+
+    impl Drop for Producer {
+        fn drop(&mut self) {
+            assert_eq!(Cx::current().unwrap().task_id(), self.owner);
+            let panic = {
+                let mut state = self.state.lock(); state.drops += 1; state.panic_on_drop
+            };
+            assert!(!panic, "producer destruction panic sentinel");
+        }
+    }
+
+    fn upload_data(bytes: &'static [u8]) -> Result<BodyFrame<BytesCursor>, io::Error> {
+        Ok(BodyFrame::Data(BytesCursor::new(Bytes::from_static(bytes))))
+    }
+
+    fn upload_trailers() -> Result<BodyFrame<BytesCursor>, io::Error> {
+        let mut fields = crate::http::body::HeaderMap::new();
+        fields.append(HeaderName::from_string("x-upload-done"),
+            crate::http::body::HeaderValue::from_string("yes".to_owned()));
+        Ok(BodyFrame::Trailers(fields))
+    }
+
+    fn offer(state: &Arc<Mutex<ProducerState>>, frames: Vec<Result<BodyFrame<BytesCursor>, io::Error>>, eof: bool) {
+        let wake = {
+            let mut state = state.lock();
+            state.frames.extend(frames); state.eof = eof; state.wake.take()
+        };
+        if let Some(wake) = wake { wake.wake(); }
+    }
+
+    fn uploaded(peer: &Peer, id: u32) -> Vec<u8> {
+        peer.events.iter().filter_map(|event| match event {
+            ReceivedFrame::Data { stream_id, data, .. } if *stream_id == id => Some(data.as_ref()),
+            _ => None,
+        }).flatten().copied().collect()
+    }
+
+    #[test]
+    fn streaming_upload_parks_independently_then_sends_data_and_trailers() {
+        let (session, mut driver, mut peer) = start(&Http2Client::new(), config(2, 2), 4, 65_535);
+        let cx = Cx::for_testing();
+        let (source, state) = Producer::new(&cx, Some(3));
+        let mut request = Box::pin(session.post("http://example.test/upload").send_with_body(&cx, source));
+        let mut sibling = Box::pin(session.get("http://example.test/sibling").send(&cx));
+        assert!(poll(request.as_mut()).is_pending()); assert!(poll(sibling.as_mut()).is_pending());
+        turn(&mut driver); peer.collect();
+        assert!(state.lock().polls > 0); assert!(uploaded(&peer, 1).is_empty());
+        assert!(peer.events.iter().any(|event| matches!(event,
+            ReceivedFrame::Headers { stream_id: 1, headers, end_stream: false }
+                if headers.iter().any(|header| header.name == "content-length" && header.value == "3"))));
+        headers(&mut peer, 1); peer.response(3, b"sibling"); turn(&mut driver);
+        let mut response = ready(request).unwrap();
+        assert_eq!(ready(sibling).unwrap().body.as_ref(), b"sibling");
+        assert!(next(&mut response.body).is_pending());
+        offer(&state, vec![upload_data(b"abc"), upload_trailers()], true);
+        turn(&mut driver); peer.collect();
+        assert_eq!(uploaded(&peer, 1), b"abc");
+        assert!(peer.events.iter().any(|event| matches!(event,
+            ReceivedFrame::Headers { stream_id: 1, headers, end_stream: true }
+                if headers.iter().any(|header| header.name == "x-upload-done" && header.value == "yes"))));
+        peer.connection.send_data(1, Bytes::from_static(b"done"), true).unwrap(); peer.flush(); turn(&mut driver);
+        assert_eq!(data(&mut response.body), b"done"); assert!(matches!(next(&mut response.body), Poll::Ready(None)));
+        assert_eq!(state.lock().drops, 1);
+        session.close(); assert!(ready(driver).is_ok());
+    }
+
+    #[test]
+    fn streaming_upload_retains_one_frame_while_its_window_is_exhausted() {
+        let (session, mut driver, mut peer) = start(&Http2Client::new(), config(2, 2), 4, 2);
+        let cx = Cx::for_testing();
+        let (source, state) = Producer::new(&cx, None);
+        let mut request = Box::pin(session.post("http://example.test/upload").send_with_body(&cx, source));
+        let mut sibling = Box::pin(session.get("http://example.test/sibling").send(&cx));
+        assert!(poll(request.as_mut()).is_pending()); assert!(poll(sibling.as_mut()).is_pending());
+        turn(&mut driver); peer.collect();
+        peer.connection.defer_stream_receive_window(1).unwrap();
+        offer(&state, vec![upload_data(b"abc"), upload_data(b"def")], true);
+        turn(&mut driver); peer.collect();
+        assert_eq!(uploaded(&peer, 1), b"ab");
+        assert_eq!(state.lock().frames.len(), 1, "do not poll the next DATA while retaining the first");
+        peer.response(3, b"ok"); turn(&mut driver);
+        assert_eq!(ready(sibling).unwrap().body.as_ref(), b"ok");
+        for expected in [b"abcd".as_slice(), b"abcdef".as_slice()] {
+            peer.connection.release_stream_receive_capacity(1, 2).unwrap(); peer.flush();
+            turn(&mut driver); peer.collect(); assert_eq!(uploaded(&peer, 1), expected);
+        }
+        assert!(peer.events.iter().any(|event| matches!(event,
+            ReceivedFrame::Data { stream_id: 1, data, end_stream: true } if data.is_empty())));
+        peer.response(1, b"ok"); turn(&mut driver);
+        let mut response = ready(request).unwrap(); assert_eq!(data(&mut response.body), b"ok");
+        assert!(matches!(next(&mut response.body), Poll::Ready(None)));
+        session.close(); assert!(ready(driver).is_ok());
+    }
+
+    #[test]
+    fn streaming_upload_errors_reset_only_the_failed_stream() {
+        for case in 0..6 {
+            let (session, mut driver, mut peer) = start(&Http2Client::new().max_request_body(4), config(2, 2), 4, 65_535);
+            let cx = Cx::for_testing();
+            let (source, state) = Producer::new(&cx, None);
+            let mut builder = session.post("http://example.test/upload");
+            if case == 1 { builder = builder.header("content-length", "3"); }
+            if case == 2 { builder = builder.header("content-length", "1"); }
+            let frames = match case {
+                0 => vec![upload_data(b"12345")],
+                1 | 2 => vec![upload_data(b"ab")],
+                3 => vec![upload_trailers(), upload_data(b"a")],
+                4 => vec![upload_trailers(), upload_trailers()],
+                _ => vec![Err(io::Error::other("source failed"))],
+            };
+            offer(&state, frames, true);
+            let mut request = Box::pin(builder.send_with_body(&cx, source));
+            let mut sibling = Box::pin(session.get("http://example.test/sibling").send(&cx));
+            assert!(poll(request.as_mut()).is_pending()); assert!(poll(sibling.as_mut()).is_pending());
+            turn(&mut driver); peer.collect();
+            match ready(request) {
+                Err(Http2ClientError::BodyTooLarge { request: true, limit: 4 }) if case == 0 => {}
+                Err(Http2ClientError::InvalidRequest(message)) if case == 1 => assert!(message.contains("ends before content-length")),
+                Err(Http2ClientError::InvalidRequest(message)) if case == 2 => assert!(message.contains("exceeds content-length")),
+                Err(Http2ClientError::InvalidRequest(message)) if case == 3 => assert!(message.contains("DATA follows trailers")),
+                Err(Http2ClientError::InvalidRequest(message)) if case == 4 => assert!(message.contains("multiple request trailer")),
+                Err(Http2ClientError::Io(error)) if case == 5 => assert!(error.to_string().contains("source failed")),
+                other => panic!("unexpected upload result for case {case}: {other:?}"),
+            }
+            assert!(peer.reset(1)); assert_eq!(state.lock().drops, 1); assert!(!session.is_closed());
+            peer.response(3, b"survives"); turn(&mut driver);
+            assert_eq!(ready(sibling).unwrap().body.as_ref(), b"survives");
+            session.close(); assert!(ready(driver).is_ok());
+        }
+    }
+
+    #[test]
+    fn streaming_upload_is_retired_on_cancel_drop_and_early_final_response() {
+        for action in 0..3 {
+            let (session, mut driver, mut peer) = start(&Http2Client::new(), config(2, 2), 4, 65_535);
+            let cx = Cx::for_testing(); let other = Cx::for_testing();
+            let (source, state) = Producer::new(&cx, None);
+            let mut request = Box::pin(session.post("http://example.test/upload").send_with_body(&cx, source));
+            let mut sibling = Box::pin(session.get("http://example.test/sibling").send(&other));
+            assert!(poll(request.as_mut()).is_pending()); assert!(poll(sibling.as_mut()).is_pending());
+            turn(&mut driver); peer.collect(); assert!(state.lock().polls > 0);
+            let mut request = Some(request);
+            if action == 0 { cx.cancel_with_reason(CancelReason::user("stop producer")); }
+            if action == 1 { drop(request.take()); }
+            if action == 2 { peer.response(1, b"early"); }
+            turn(&mut driver); peer.collect();
+            assert!(peer.reset(1)); assert_eq!(state.lock().drops, 1);
+            if let Some(request) = request {
+                if action == 0 { assert!(matches!(ready(request), Err(Http2ClientError::Cancelled(_)))); }
+                else {
+                    let mut response = ready(request).unwrap(); assert_eq!(data(&mut response.body), b"early");
+                    assert!(matches!(next(&mut response.body), Poll::Ready(None)));
+                }
+            }
+            peer.response(3, b"survives"); turn(&mut driver);
+            assert_eq!(ready(sibling).unwrap().body.as_ref(), b"survives");
+            assert!(!session.is_closed()); session.close(); assert!(ready(driver).is_ok());
+        }
+    }
+
+    #[test]
+    fn streaming_upload_preflight_and_unpolled_drop_keep_producer_authority() {
+        use crate::types::{Budget, RegionId, TaskId};
+        let cx = Cx::new_with_drivers(RegionId::new_for_test(0, 1), TaskId::new_for_test(99, 0),
+            Budget::INFINITE, None, None, None, None, None);
+        let (session, driver, peer) = start(&Http2Client::new().max_request_body(4), config(1, 1), 4, 65_535);
+        let initial_bytes = peer.wire.lock().outgoing.len();
+        for action in 0..3 {
+            let (source, state) = Producer::new(&cx, if action == 1 { Some(5) } else { None });
+            let mut builder = session.post("http://example.test/upload");
+            if action == 2 { builder = builder.body(Bytes::from_static(b"buffered")); }
+            let request = builder.send_with_body(&cx, source);
+            if action == 0 { drop(request); }
+            else if action == 1 { assert!(matches!(ready(request), Err(Http2ClientError::BodyTooLarge { request: true, limit: 4 }))); }
+            else { assert!(matches!(ready(request), Err(Http2ClientError::InvalidRequest(_)))); }
+            assert_eq!(state.lock().polls, 0); assert_eq!(state.lock().drops, 1);
+        }
+        assert_eq!(peer.wire.lock().outgoing.len(), initial_bytes, "preflight never enqueues a stream");
+        session.close(); assert!(ready(driver).is_ok());
+    }
+
+    #[test]
+    fn streaming_upload_panic_cannot_resume_a_partially_advanced_driver() {
+        let (session, mut driver, peer) = start(&Http2Client::new(), config(1, 1), 4, 65_535);
+        let cx = Cx::for_testing(); let (source, state) = Producer::new(&cx, None);
+        state.lock().panic = true;
+        let mut request = Box::pin(session.post("http://example.test/upload").send_with_body(&cx, source));
+        assert!(poll(request.as_mut()).is_pending());
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| turn(&mut driver))).is_err());
+        assert!(matches!(ready(driver), Err(Http2ClientError::Protocol(_))));
+        assert!(matches!(ready(request), Err(Http2ClientError::Protocol(_))));
+        assert!(session.is_closed()); assert_eq!(state.lock().drops, 1); assert_eq!(peer.wire.lock().drops, 1);
+    }
+
+    #[test]
+    fn streaming_upload_destructor_panic_cannot_strand_sibling_response_bodies() {
+        let (session, mut driver, mut peer) = start(&Http2Client::new(), config(2, 2), 4, 65_535);
+        let cx = Cx::for_testing(); let (source, state) = Producer::new(&cx, None);
+        let mut first = Box::pin(session.post("http://example.test/upload").send_with_body(&cx, source));
+        let mut second = Box::pin(session.get("http://example.test/sibling").send_streaming(&cx));
+        assert!(poll(first.as_mut()).is_pending()); assert!(poll(second.as_mut()).is_pending());
+        turn(&mut driver); peer.collect(); headers(&mut peer, 1); headers(&mut peer, 3); turn(&mut driver);
+        let mut first = ready(first).unwrap(); let mut second = ready(second).unwrap();
+        assert!(next(&mut first.body).is_pending()); assert!(next(&mut second.body).is_pending());
+        state.lock().panic_on_drop = true;
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(driver))).is_err());
+        assert!(matches!(next(&mut first.body), Poll::Ready(Some(Err(Http2ClientError::Io(_))))));
+        assert!(matches!(next(&mut second.body), Poll::Ready(Some(Err(Http2ClientError::Io(_))))));
+        assert!(session.is_closed()); assert_eq!(peer.wire.lock().drops, 1);
+    }
 }
