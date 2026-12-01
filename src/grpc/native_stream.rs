@@ -575,6 +575,9 @@ pub struct NativeServerStream<IO, C> {
     // Set once a write fails because the peer closed the connection; the
     // stream then only reads (see write_failed).
     write_failure: Option<Status>,
+    // A terminal read error belongs after the bytes returned by that read.
+    // The transport retires immediately, but buffered messages/trailers survive.
+    read_failure: Option<Status>,
     body: BytesMut,
     response: ResponseHead,
     body_limit: usize,
@@ -803,6 +806,7 @@ where
             outbound: BytesMut::from(CLIENT_PREFACE),
             outbound_flushed: false,
             write_failure: None,
+            read_failure: None,
             body: BytesMut::new(),
             response: ResponseHead::new(config.max_metadata_bytes, config.accept_gzip),
             body_limit,
@@ -829,7 +833,7 @@ where
     /// discard its liveness deadline and is refused. Setup timeouts remain
     /// independent. No work progresses while this owner is unpolled.
     pub fn with_keepalive(mut self, config: NativeStreamKeepalive) -> Result<Self, Status> {
-        if self.keepalive.is_some() || self.final_status.is_some() {
+        if self.keepalive.is_some() || self.final_status.is_some() || self.read_failure.is_some() {
             return Err(Status::failed_precondition(
                 "native gRPC keepalive requires a live owner without a probe policy",
             ));
@@ -988,6 +992,12 @@ where
                     Poll::Ready(Err(read)) => return Err(read),
                     Poll::Pending => break,
                 }
+                if self.read_failure.is_some() {
+                    // A failed read can still supply DATA and terminal trailers.
+                    // Let the ordinary message loop drain them before deciding
+                    // the call's outcome; it also enforces the body bound.
+                    return Ok(());
+                }
                 if recover_ack {
                     self.gate_deadline(task)?;
                     let keepalive = self.keepalive.as_ref().expect("recovering probe");
@@ -1050,10 +1060,11 @@ where
             if self.response.initial.is_some() || self.response.ended {
                 return Poll::Ready(Ok(()));
             }
-            if self
-                .connection
-                .as_ref()
-                .is_some_and(|connection| connection.state() != ConnectionState::Handshaking)
+            if self.read_failure.is_none()
+                && self
+                    .connection
+                    .as_ref()
+                    .is_some_and(|connection| connection.state() != ConnectionState::Handshaking)
             {
                 // The peer's SETTINGS are in. Flow-blocked request DATA does
                 // not hold setup: it moves once the server grants credit.
@@ -1151,7 +1162,7 @@ where
         // to finish before looking for the peer's response. Both peers may be
         // waiting for the other direction to drain. The write cursor remains
         // in `outbound`, including across a dropped headers()/message() wait.
-        if self.write_failure.is_none() {
+        if self.write_failure.is_none() && self.read_failure.is_none() {
             match self.poll_outbound(task) {
                 Poll::Ready(Ok(())) => self.unflushed_read_frames = 0,
                 // The peer closed the connection: read what it sent first.
@@ -1166,6 +1177,7 @@ where
             }
         }
         for _ in 0..POLL_STEPS {
+            self.gate_deadline(task)?;
             match self.frames.decode(&mut self.inbound) {
                 Ok(Some(frame)) => {
                     self.unflushed_read_frames += 1;
@@ -1191,27 +1203,49 @@ where
                     ))));
                 }
             }
+            if let Some(error) = &self.read_failure {
+                return Poll::Ready(Err(error.clone()));
+            }
             let mut bytes = [0_u8; FRAME_BYTES];
+            let offered = bytes.len();
+            let start = bytes.as_ptr();
             let mut read = ReadBuf::new(&mut bytes);
-            match Pin::new(self.io.as_mut().expect("live transport")).poll_read(task, &mut read) {
-                Poll::Ready(Ok(())) => {
-                    if read.filled().is_empty() {
-                        return Poll::Ready(Err(self.write_failure.clone().unwrap_or_else(|| {
-                            Status::unavailable("HTTP/2 EOF before terminal gRPC status")
-                        })));
-                    }
-                    if self.inbound.len().saturating_add(read.filled().len()) > 2 * FRAME_BYTES {
-                        return Poll::Ready(Err(Status::resource_exhausted(
-                            "native HTTP/2 input buffer bound exceeded",
-                        )));
-                    }
-                    self.inbound.extend_from_slice(read.filled());
+            let result =
+                Pin::new(self.io.as_mut().expect("live transport")).poll_read(task, &mut read);
+            // A transport callback can cancel the owner or exhaust its deadline.
+            // Do not publish a value or retry an Interrupted read afterward.
+            self.gate_deadline(task)?;
+            if !crate::io::transfer_session::filled_in_place(read.filled(), start, offered) {
+                return Poll::Ready(Err(Status::internal(
+                    "transport replaced the HTTP/2 response read buffer",
+                )));
+            }
+            let received = read.filled();
+            if self.inbound.len().saturating_add(received.len()) > 2 * FRAME_BYTES {
+                return Poll::Ready(Err(Status::resource_exhausted(
+                    "native HTTP/2 input buffer bound exceeded",
+                )));
+            }
+            // ReadBuf records consumed bytes independently of readiness/error.
+            // Preserve the prefix before interpreting the transport result.
+            self.inbound.extend_from_slice(received);
+            match result {
+                Poll::Ready(Ok(())) if received.is_empty() => {
+                    self.read_failed(Status::unavailable(
+                        "HTTP/2 EOF before terminal gRPC status",
+                    ));
+                    return Poll::Ready(Ok(()));
                 }
+                Poll::Ready(Err(error)) if error.kind() == std::io::ErrorKind::Interrupted => {}
                 Poll::Ready(Err(error)) => {
                     let status = self.transport_status(error);
-                    return Poll::Ready(Err(self.write_failure.clone().unwrap_or(status)));
+                    self.read_failed(status);
+                    // Yield to the caller's decoder before exposing the error.
+                    // Read-ahead may already have accumulated complete messages.
+                    return Poll::Ready(Ok(()));
                 }
-                Poll::Pending => return Poll::Pending,
+                Poll::Pending if received.is_empty() => return Poll::Pending,
+                Poll::Pending | Poll::Ready(Ok(())) => {}
             }
         }
         task.waker().wake_by_ref();
@@ -1220,6 +1254,9 @@ where
 
     fn poll_outbound(&mut self, task: &mut Context<'_>) -> Poll<Result<(), Status>> {
         self.outbound_flushed = false;
+        if let Some(failure) = &self.read_failure {
+            return Poll::Ready(Err(failure.clone()));
+        }
         if let Some(failure) = &self.write_failure {
             return Poll::Ready(Err(failure.clone()));
         }
@@ -1368,6 +1405,14 @@ where
         check_cancellation(&self.cx)
             .err()
             .unwrap_or_else(|| io_status(error))
+    }
+
+    fn read_failed(&mut self, status: Status) {
+        self.read_failure = Some(self.write_failure.clone().unwrap_or(status));
+        self.outbound_flushed = false;
+        self.outbound = BytesMut::new();
+        self.keepalive = None;
+        self.io = None;
     }
 
     // A server that ended the call and closed the connection (a draining

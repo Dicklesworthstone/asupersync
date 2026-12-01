@@ -166,6 +166,7 @@ where
         !self.request_pending
             && !self.request_closed
             && self.inner.final_status.is_none()
+            && self.inner.read_failure.is_none()
             && !self.inner.response.ended
     }
 
@@ -356,7 +357,7 @@ where
                 let status = inner.finish(status);
                 return Poll::Ready(if ok { None } else { Some(Err(status)) });
             }
-            if self.request_pending {
+            if self.request_pending && inner.read_failure.is_none() {
                 match inner.poll_outbound(task) {
                     // The peer closed the connection: read what it sent below.
                     Poll::Ready(Err(_)) if inner.write_failure.is_some() => {}
@@ -383,6 +384,7 @@ where
                                 // the next poll. Stop before another DATA
                                 // frame could pass the retention bound.
                                 if inner.response.ended
+                                    || inner.read_failure.is_some()
                                     || inner.body.len().saturating_add(FRAME_BYTES)
                                         > inner.body_limit
                                 {
@@ -397,7 +399,7 @@ where
                                 }
                             }
                             self.request_pending = false;
-                            if inner.response.ended {
+                            if inner.response.ended || inner.read_failure.is_some() {
                                 // The peer ended the call: report its
                                 // messages and status, not a send boundary
                                 // the next queue_message cannot use.
@@ -419,6 +421,7 @@ where
                     // the peer waits for our next message. Publish that send
                     // boundary now instead of depending on another read wake.
                     if self.request_pending
+                        && inner.read_failure.is_none()
                         && inner.outbound_flushed
                         && !inner
                             .connection
