@@ -51,7 +51,10 @@ mod balance;
 #[cfg(not(target_arch = "wasm32"))]
 mod legacy_native;
 #[cfg(not(target_arch = "wasm32"))]
-pub use balance::{BalancedChannel, BalancedGrpcClient, MAX_BALANCED_ENDPOINTS};
+pub use balance::{
+    BalancedChannel, BalancedGrpcClient, DiscoveredChannel, DiscoveredGrpcClient,
+    GrpcDiscoveryError, GrpcDiscoveryUpdate, MAX_BALANCED_ENDPOINTS,
+};
 #[cfg(not(target_arch = "wasm32"))]
 mod proxy;
 #[cfg(not(target_arch = "wasm32"))]

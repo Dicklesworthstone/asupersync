@@ -382,10 +382,13 @@ impl<D: Discover, P: AsyncHealthProbe<D::Key>> AsyncHealthDiscovery<D, P> {
                 self.topology()?
             };
             check_owners(cx, ambient.as_ref())?;
+            // Custom clocks and checkpoint evidence can call application code.
+            // Finish those callbacks before acquiring the health-state lock.
+            let now = self.clock.now();
+            check_owners(cx, ambient.as_ref())?;
             let mut due = {
                 let mut state = self.state.lock();
                 state.reconcile(topology, changes);
-                let now = self.clock.now();
                 state.order.iter().filter_map(|key| {
                     let entry = state.entries.get(key)?;
                     entry.probe.should_probe(now).then(|| (key.clone(), entry.identity.clone()))
@@ -464,9 +467,7 @@ impl<D: Discover, P: AsyncHealthProbe<D::Key>> AsyncHealthDiscovery<D, P> {
             };
             check_owners(cx, ambient.as_ref())?;
             let mut state = self.state.lock();
-            check_owners(cx, ambient.as_ref())?;
             state.reconcile(topology, changes);
-            check_owners(cx, ambient.as_ref())?;
             for (key, identity, outcome, finished, _) in completed {
                 if let Some(entry) = state.entries.get_mut(&key)
                     .filter(|entry| Arc::ptr_eq(&entry.identity, &identity))

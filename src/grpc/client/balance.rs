@@ -20,6 +20,12 @@ use super::super::status::Status;
 use super::super::streaming::{Request, Response};
 use super::{Channel, ClientInterceptor, GrpcClient, channel_target_is_loopback, lock_unpoisoned};
 
+#[path = "discovery.rs"]
+mod discovery;
+pub use discovery::{
+    DiscoveredChannel, DiscoveredGrpcClient, GrpcDiscoveryError, GrpcDiscoveryUpdate,
+};
+
 /// Maximum endpoints accepted by one [`BalancedChannel`].
 ///
 /// The bound limits the synchronous scan when endpoints are unavailable. It

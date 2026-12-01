@@ -160,6 +160,108 @@ impl AsyncHealthProbe<usize> for GateProbe {
 }
 
 #[test]
+fn refresh_clock_and_evidence_callbacks_can_inspect_cached_health() {
+    use crate::time::{TimeSource, TimerDriver};
+
+    struct InspectingClock {
+        inspect: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+        clock_calls: AtomicUsize,
+        #[cfg(feature = "full-runtime")]
+        evidence_calls: AtomicUsize,
+    }
+
+    impl InspectingClock {
+        fn inspect(&self) {
+            let inspect = self.inspect.lock().clone();
+            if let Some(inspect) = inspect { inspect(); }
+        }
+    }
+
+    impl fmt::Debug for InspectingClock {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("InspectingClock").finish_non_exhaustive()
+        }
+    }
+
+    impl TimeSource for InspectingClock {
+        fn now(&self) -> Time {
+            self.inspect();
+            self.clock_calls.fetch_add(1, Ordering::SeqCst);
+            Time::from_secs(10)
+        }
+    }
+
+    #[cfg(feature = "full-runtime")]
+    impl crate::evidence_sink::EvidenceSink for InspectingClock {
+        fn emit(&self, _entry: &franken_evidence::EvidenceLedger) {
+            self.inspect();
+            self.evidence_calls.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn next_evidence_ts(&self) -> u64 {
+            self.inspect();
+            1
+        }
+    }
+
+    let runtime = runtime(1);
+    let native = runtime.request_cx_with_budget(Budget::INFINITE);
+    let clock = Arc::new(InspectingClock {
+        inspect: Mutex::new(None),
+        clock_calls: AtomicUsize::new(0),
+        #[cfg(feature = "full-runtime")]
+        evidence_calls: AtomicUsize::new(0),
+    });
+    let timer = TimerDriverHandle::new(Arc::new(TimerDriver::with_clock(clock.clone())));
+    let cx = context(&native, timer.clone(), 90, Budget::INFINITE.with_deadline(Time::from_secs(20)));
+    #[cfg(feature = "full-runtime")]
+    let cx = cx.with_evidence_sink(Some(clock.clone()));
+    let source = Source::new(vec![1]);
+    let gates = Arc::new(Gates::default());
+    let health = Arc::new(AsyncHealthDiscovery::new(
+        &cx, source.clone(), policy(), GateProbe(gates.clone()),
+    ).unwrap());
+    let weak = Arc::downgrade(&health);
+    *clock.inspect.lock() = Some(Arc::new(move || {
+        if let Some(health) = weak.upgrade() {
+            // Fail without hanging if either the due-time read or a final
+            // checkpoint invokes application code under the publication lock.
+            assert!(health.state.try_lock().is_some(), "callback under health-state lock");
+            let _ = health.endpoints();
+            let _ = health.endpoint_health(&1);
+        }
+    }));
+    for key in [1, 2] {
+        source.replace(vec![key]);
+        gates.complete(key, ProbeOutcome::Healthy);
+        let before = clock.clock_calls.load(Ordering::SeqCst);
+        let report = immediate(health.refresh(&cx)).unwrap();
+        assert_eq!(report.probed, 1);
+        assert_eq!(report.healthy, 1);
+        assert_eq!(health.endpoints(), vec![key]);
+        assert_eq!(health.endpoint_health(&key).unwrap().next_probe_at, Some(Time::from_secs(20)));
+        assert!(clock.clock_calls.load(Ordering::SeqCst) > before);
+    }
+    assert_eq!(source.polls.load(Ordering::SeqCst), 4);
+
+    health.invalidate();
+    gates.results.lock().clear();
+    let mut refresh = Box::pin(health.refresh(&cx));
+    let mut task = Context::from_waker(Waker::noop());
+    assert!(refresh.as_mut().poll(&mut task).is_pending());
+    cx.cancel_with_reason(CancelReason::user("stop inspected refresh"));
+    assert!(matches!(refresh.as_mut().poll(&mut task), Poll::Ready(Err(AsyncHealthDiscoveryError::Cancelled))));
+    drop(refresh);
+    #[cfg(feature = "full-runtime")]
+    assert!(clock.evidence_calls.load(Ordering::SeqCst) > 0);
+    assert_eq!(health.endpoints(), vec![2]);
+    assert_eq!(health.endpoint_health(&2).unwrap().probe_count, 1);
+    assert_eq!(gates.active.load(Ordering::SeqCst), 0);
+    assert_eq!(health.refreshing.available_permits(), 1);
+    assert_eq!(timer.pending_count(), 0);
+}
+
+#[test]
 fn cached_reads_do_not_probe_and_completion_drives_health_backoff() {
     let (_runtime, clock, cx) = fixture();
     let source = Source::new(vec![1]);

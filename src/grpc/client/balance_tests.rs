@@ -26,6 +26,9 @@ const WATCHDOG: Duration = Duration::from_secs(10);
 const PATH: &str = "/test.Balanced/Echo";
 type CallResult = Result<Response<Bytes>, Status>;
 
+#[path = "discovery_tests.rs"]
+mod discovery_tests;
+
 // Deliberately neither Clone nor Sync: each call receives one owned codec.
 struct NonCloneCodec {
     encoded: Arc<AtomicUsize>,
