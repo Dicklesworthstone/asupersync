@@ -1912,3 +1912,120 @@ test("completed task mapping and late cancellation leave unrelated same-scope wo
   unwrap(await bounded(stopping));
   unwrap(await scope.closeAsync());
 });
+
+test("task quorum selects affirmative votes in observation order and drains surplus work", async (t) => {
+  const votes = [deferred(), deferred(), deferred()];
+  const surplus = parkedGroupBranch();
+  const { runtime, snapshot } = await fixture(t, {
+    beforeCleanup() {
+      for (const vote of votes) vote.resolve({ accepted: false });
+      surplus.cleanup.resolve();
+    },
+  });
+  const scope = unwrap(runtime.enterScope("quorum"));
+  const group = unwrap(scope.quorumTasks(2, [...votes.map(v => () => v.promise), surplus.work]));
+  await bounded(surplus.entered.promise);
+  const value = { outcome: "err", failure: "ordinary vote value" };
+  votes[1].resolve({ accepted: false });
+  votes[2].resolve({ accepted: true, value });
+  await nextTurn();
+  assert.equal(snapshot().tasks.total, 2);
+  votes[0].resolve({ accepted: true, value: undefined });
+  await bounded(surplus.aborted.promise);
+  let settled = false;
+  void group.completed.then(() => { settled = true; });
+  await nextTurn();
+  assert.equal(settled, false);
+  assert.equal(snapshot().tasks.total, 1);
+  surplus.cleanup.resolve();
+  const report = unwrap(await bounded(group.completed));
+  assert.equal(report.status, "satisfied");
+  assert.equal(report.required, 2);
+  assert.deepEqual(Array.from(report.votes, vote => vote.index), [2, 0]);
+  assert.strictEqual(report.votes[0].value, value);
+  assert.strictEqual(report.votes[1].value, undefined);
+  assert.ok(Object.isFrozen(report) && Object.isFrozen(report.votes) && report.votes.every(Object.isFrozen));
+  assert.equal(snapshot().tasks.total, 0);
+  unwrap(await scope.closeAsync());
+});
+
+test("task quorum detects impossibility early and preserves partial progress", async (t) => {
+  const surplus = parkedGroupBranch();
+  const { runtime, snapshot } = await fixture(t, { beforeCleanup: () => surplus.cleanup.resolve() });
+  const scope = unwrap(runtime.enterScope("quorum-insufficient"));
+  const group = unwrap(scope.quorumTasks(3, [
+    () => ({ accepted: true, value: 0 }),
+    () => ({ accepted: false }),
+    () => ({ accepted: false }),
+    surplus.work,
+  ]));
+  await bounded(surplus.aborted.promise);
+  assert.equal(snapshot().tasks.total, 1);
+  surplus.cleanup.resolve();
+  const report = unwrap(await bounded(group.completed));
+  assert.equal(report.status, "insufficient");
+  assert.deepEqual(Array.from(report.votes, vote => [vote.index, vote.value]), [[0, 0]]);
+  assert.equal(snapshot().tasks.total, 0);
+  unwrap(await scope.closeAsync());
+});
+
+test("task quorum validates bounds before admission and surfaces malformed or panicking branches", async (t) => {
+  let admissions = 0;
+  const { runtime, snapshot } = await fixture(t, { spawnInterceptor() { admissions += 1; } });
+  const scope = unwrap(runtime.enterScope("quorum-failures"));
+  const work = [() => ({ accepted: true, value: 1 })];
+  for (const threshold of [0, -1, NaN, 1.5, 2, 65]) assert.equal(scope.quorumTasks(threshold, work).outcome, "err");
+  assert.equal(scope.quorumTasks(1, []).outcome, "err");
+  const excess = new Array(65);
+  let reads = 0;
+  Object.defineProperty(excess, 0, { get() { reads += 1; } });
+  assert.equal(scope.quorumTasks(1, excess).outcome, "err");
+  assert.equal(admissions, 0);
+  assert.equal(reads, 0);
+
+  for (const malformed of [null, true, {}, { accepted: 1 }, { accepted: true }]) {
+    const group = unwrap(scope.quorumTasks(1, [() => malformed]));
+    assert.equal((await bounded(group.completed)).failure.code, "decode_failure");
+  }
+  const panics = unwrap(scope.quorumTasks(1, [() => { throw new Error("branch panicked"); }]));
+  assert.equal((await bounded(panics.completed)).outcome, "panicked");
+  assert.equal(snapshot().tasks.total, 0);
+  unwrap(await scope.closeAsync());
+});
+
+test("cancellation while a quorum is draining still waits for its losing callbacks", async (t) => {
+  const loser = parkedGroupBranch(), selected = deferred();
+  const { runtime, snapshot } = await fixture(t, { beforeCleanup() {
+    selected.resolve({ accepted: false });
+    loser.cleanup.resolve();
+  } });
+  const scope = unwrap(runtime.enterScope("cancel-draining-quorum"));
+  const quorum = unwrap(scope.quorumTasks(1, [() => selected.promise, loser.work]));
+  await bounded(loser.entered.promise);
+  selected.resolve({ accepted: true, value: 17 });
+  await bounded(loser.aborted.promise);
+  const closing = scope.closeAsync();
+  await nextTurn();
+  assert.equal(snapshot().tasks.total, 1);
+  loser.cleanup.resolve();
+  unwrap(await bounded(closing));
+  assert.equal((await bounded(quorum.completed)).outcome, "cancelled");
+  assert.equal(snapshot().tasks.total, 0);
+});
+
+test("quorum partial admission rolls back the admitted prefix before callback entry", async (t) => {
+  let calls = 0;
+  const refusal = { outcome: "err", failure: {
+    code: "capability_denied", recoverability: "transient", message: "quorum capacity",
+  } };
+  const { runtime, snapshot } = await fixture(t, {
+    spawnInterceptor(request) { if (request.label === "partial-quorum:2") return refusal; },
+  });
+  const scope = unwrap(runtime.enterScope("partial-quorum"));
+  const run = () => { calls += 1; return { accepted: true, value: 1 }; };
+  const group = unwrap(scope.quorumTasks(1, [run, run, run, run], { label: "partial-quorum" }));
+  assert.strictEqual(await bounded(group.completed), refusal);
+  assert.equal(calls, 0);
+  assert.equal(snapshot().tasks.total, 0);
+  unwrap(await scope.closeAsync());
+});

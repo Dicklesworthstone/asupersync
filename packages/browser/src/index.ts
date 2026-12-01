@@ -261,6 +261,18 @@ export interface BrowserTaskRaceWinner<T> {
   readonly value: T;
 }
 
+/** A branch may decline to contribute a value without failing its task. */
+export type BrowserTaskVote<T> =
+  | { readonly accepted: true; readonly value: T }
+  | { readonly accepted: false };
+
+export interface BrowserTaskQuorumResult<T> {
+  readonly status: "satisfied" | "insufficient";
+  readonly required: number;
+  /** Accepted votes observed before selection stopped, in observed order. */
+  readonly votes: readonly { readonly index: number; readonly value: T }[];
+}
+
 export type BrowserScopeBodyCompletion<T = unknown> =
   | { readonly kind: "returned"; readonly outcome: BrowserOutcome<T> }
   | { readonly kind: "threw"; readonly error: unknown };
@@ -7341,26 +7353,27 @@ function startBrowserOperation<T>(
   return OutcomeFactory.ok(Object.freeze({ completed, cancel: () => owner.stop("operation_cancel") }));
 }
 
-function startBrowserTaskGroup<T>(
+interface BrowserTaskGroupSelection<T, R> {
+  kind: "race" | "join" | "quorum";
+  /** Minimum number of inputs for this operation. */
+  minimum: number;
+  /** Observe a successful task. Return true to stop and drain the group. */
+  observe(index: number, value: T, remaining: number): boolean;
+  result(): R;
+}
+
+function startBrowserTaskGroup<T, R>(
   scope: CoreRegionHandle, version: AbiVersion | null,
-  work: readonly BrowserTaskWork<T>[], label: string | undefined, join: true,
-): BrowserOutcome<BrowserOperationHandle<readonly T[]>>;
-function startBrowserTaskGroup<T>(
-  scope: CoreRegionHandle, version: AbiVersion | null,
-  work: readonly BrowserTaskWork<T>[], label: string | undefined, join: false,
-): BrowserOutcome<BrowserOperationHandle<BrowserTaskRaceWinner<T>>>;
-function startBrowserTaskGroup<T>(
-  scope: CoreRegionHandle, version: AbiVersion | null,
-  work: readonly BrowserTaskWork<T>[], label: string | undefined, join: boolean,
-): BrowserOutcome<BrowserOperationHandle<readonly T[] | BrowserTaskRaceWinner<T>>> {
+  work: readonly BrowserTaskWork<T>[], label: string | undefined,
+  selection: BrowserTaskGroupSelection<T, R>,
+): BrowserOutcome<BrowserOperationHandle<R>> {
   type Failure = Exclude<BrowserOutcome<never>, { outcome: "ok" }>;
-  type Selection = readonly T[] | BrowserTaskRaceWinner<T>;
   const callbacks: BrowserTaskWork<T>[] = [];
   try {
     if (!Array.isArray(work)) throw new TypeError();
     const count = work.length;
     // Bound the snapshot before touching any caller-controlled array element.
-    if (!Number.isInteger(count) || count < (join ? 0 : 1) || count > 64
+    if (!Number.isInteger(count) || count < selection.minimum || count > 64
         || (label !== undefined && typeof label !== "string")) throw new TypeError();
     for (let index = 0; index < count; index += 1) {
       const callback = work[index];
@@ -7369,7 +7382,7 @@ function startBrowserTaskGroup<T>(
     }
   } catch {
     return OutcomeFactory.err("compatibility_rejected", "permanent",
-      "Task groups require an array of " + (join ? "0" : "1") + "..64 functions and an optional string label.");
+      "Task groups require an array of " + selection.minimum + "..64 functions and an optional string label.");
   }
   const scopeKey = browserWebTransportStateKey(scope);
   if (!browserMessageScopeIsTracked(scopeKey) || browserOwnerIsClosing(scopeKey)) {
@@ -7377,7 +7390,7 @@ function startBrowserTaskGroup<T>(
   }
   if (callbacks.length === 0) {
     return OutcomeFactory.ok(Object.freeze({
-      completed: Promise.resolve(OutcomeFactory.ok(Object.freeze([]) as readonly T[])),
+      completed: Promise.resolve(OutcomeFactory.ok(selection.result())),
       cancel: () => Promise.resolve(OutcomeFactory.ok(undefined)),
     }));
   }
@@ -7393,13 +7406,13 @@ function startBrowserTaskGroup<T>(
   const rank = (outcome: Failure) => outcome.outcome === "panicked" ? 3
     : outcome.outcome === "cancelled" ? 2 : 1;
   let failure: Failure | null = null;
-  let winner: BrowserTaskRaceWinner<T> | null = null;
+  let remaining = callbacks.length;
   let stopping = false;
   let finished = false;
   let published = false;
   let attempt: Promise<BrowserOutcome<void>> | null = null;
-  let publish!: (outcome: BrowserOutcome<Selection>) => void;
-  const completed = new Promise<BrowserOutcome<Selection>>(resolve => { publish = resolve; });
+  let publish!: (outcome: BrowserOutcome<R>) => void;
+  const completed = new Promise<BrowserOutcome<R>>(resolve => { publish = resolve; });
   const internalFailure = () => OutcomeFactory.err("internal_failure", "unknown",
     "Browser task group completion or retirement failed.") as Failure;
   const observeFailure = (outcome: Failure) => {
@@ -7459,18 +7472,7 @@ function startBrowserTaskGroup<T>(
           BROWSER_OPERATIONS.delete(owner);
         }
         if (!published) {
-          let result: BrowserOutcome<Selection>;
-          if (failure !== null) result = failure;
-          else if (join) {
-            const values: T[] = [];
-            for (const outcome of outcomes) {
-              if (outcome.outcome === "ok") values.push(outcome.value);
-            }
-            result = values.length === callbacks.length
-              ? OutcomeFactory.ok(Object.freeze(values)) : internalFailure();
-          } else {
-            result = winner === null ? internalFailure() : OutcomeFactory.ok(winner);
-          }
+          const result = failure ?? OutcomeFactory.ok(selection.result());
           published = true;
           publish(result);
         }
@@ -7508,7 +7510,7 @@ function startBrowserTaskGroup<T>(
   try {
     for (let index = 0; index < callbacks.length && !stopping; index += 1) {
       const admitted = startBrowserOperation(scope, version, callbacks[index]!,
-        (label ?? (join ? "browser-task-join" : "browser-task-race")) + ":" + index);
+        (label ?? ("browser-task-" + selection.kind)) + ":" + index);
       if (admitted.outcome !== "ok") {
         observeFailure(admitted);
         // Abort before deferred callback entry, then expose rollback through
@@ -7527,11 +7529,16 @@ function startBrowserTaskGroup<T>(
       void member.terminal.then(outcome => {
         observeMember(member, outcome);
         if (stopping) return;
-        if (!join && outcome.outcome === "ok") {
-          winner = Object.freeze({ index, value: outcome.value });
+        remaining -= 1;
+        if (outcome.outcome !== "ok") {
+          void retire();
+          return;
         }
-        if (!join || outcome.outcome !== "ok"
-            || members.every(candidate => candidate.outcome !== undefined)) {
+        try {
+          if (selection.observe(index, outcome.value, remaining)) void retire();
+        } catch {
+          observeFailure(OutcomeFactory.err("decode_failure", "permanent",
+            "Browser task quorum branch returned an invalid vote.") as Failure);
           void retire();
         }
       });
@@ -7542,7 +7549,7 @@ function startBrowserTaskGroup<T>(
   }
   return OutcomeFactory.ok(Object.freeze({
     completed,
-    cancel: () => owner.stop(join ? "task_join_cancel" : "task_race_cancel"),
+    cancel: () => owner.stop("task_" + selection.kind + "_cancel"),
   }));
 }
 
@@ -8831,7 +8838,15 @@ export class RegionHandle {
     try {
       const scope = snapshotRegionHandle(this.core);
       const version = snapshotOwnerCloseVersion(options.consumerVersion ?? this.consumerVersion);
-      return startBrowserTaskGroup(scope, version, work, options.label, false);
+      let winner!: BrowserTaskRaceWinner<T>;
+      return startBrowserTaskGroup(scope, version, work, options.label, {
+        kind: "race", minimum: 1,
+        observe(index, value) {
+          winner = Object.freeze({ index, value });
+          return true;
+        },
+        result: () => winner,
+      });
     } catch (error) { return ownerCloseFailure("race_tasks", error); }
   }
 
@@ -8851,8 +8866,61 @@ export class RegionHandle {
     try {
       const scope = snapshotRegionHandle(this.core);
       const version = snapshotOwnerCloseVersion(options.consumerVersion ?? this.consumerVersion);
-      return startBrowserTaskGroup(scope, version, work, options.label, true);
+      const values: T[] = [];
+      return startBrowserTaskGroup(scope, version, work, options.label, {
+        kind: "join", minimum: 0,
+        observe(index, value, remaining) {
+          values[index] = value;
+          return remaining === 0;
+        },
+        result: () => Object.freeze(values),
+      });
     } catch (error) { return ownerCloseFailure("join_tasks", error); }
+  }
+
+  /**
+   * Collect exactly `required` affirmative votes from 1..64 independent
+   * region-owned tasks. A branch returns `{ accepted: true, value }` or
+   * `{ accepted: false }`. Declining a vote is ordinary application data.
+   * Selection stops as soon as the threshold is reached or too few candidates
+   * remain. The report retains indexed votes in observation order, including
+   * partial progress when the threshold became impossible.
+   *
+   * Like raceTasks, every surplus task is cancelled and its returned promise
+   * and cleanup are joined before delivery. Late votes do not change the
+   * selection. Panics, owner cancellation and refused retirement propagate.
+   * A malformed vote observed during selection fails the operation.
+   */
+  quorumTasks<T>(
+    required: number,
+    work: readonly BrowserTaskWork<BrowserTaskVote<T>>[],
+    options: BrowserScopeOptions = {},
+  ): BrowserOutcome<BrowserOperationHandle<BrowserTaskQuorumResult<T>>> {
+    const lane = this.runtime?.laneAvailabilityOutcome("collect a quorum of region-owned browser operations");
+    if (lane) return lane;
+    if (!Number.isInteger(required) || required < 1 || required > 64) {
+      return OutcomeFactory.err("compatibility_rejected", "permanent", "Task quorum requires an integer threshold from 1 through 64.");
+    }
+    try {
+      const scope = snapshotRegionHandle(this.core);
+      const version = snapshotOwnerCloseVersion(options.consumerVersion ?? this.consumerVersion);
+      const votes: { readonly index: number; readonly value: T }[] = [];
+      return startBrowserTaskGroup(scope, version, work, options.label, {
+        kind: "quorum", minimum: required,
+        observe(index, vote, remaining) {
+          const accepted = vote.accepted;
+          if (accepted === true) {
+            if (!("value" in vote)) throw new TypeError();
+            votes.push(Object.freeze({ index, value: vote.value }));
+          } else if (accepted !== false) throw new TypeError();
+          return votes.length === required || votes.length + remaining < required;
+        },
+        result: () => Object.freeze({
+          status: votes.length === required ? "satisfied" : "insufficient",
+          required, votes: Object.freeze(votes),
+        }),
+      });
+    } catch (error) { return ownerCloseFailure("quorum_tasks", error); }
   }
 
   /**
