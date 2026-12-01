@@ -44,8 +44,15 @@ use std::task::{Context, Poll};
 /// metadata retain the server's own limits.
 pub const MAX_HEALTH_RPC_REQUEST_BYTES: usize = 4096;
 
-const CHECK_PATH: &str = "/grpc.health.v1.Health/Check";
+pub(crate) const CHECK_PATH: &str = "/grpc.health.v1.Health/Check";
 const WATCH_PATH: &str = "/grpc.health.v1.Health/Watch";
+
+// The native readiness probe uses these same wire types as the server. Its
+// decoder accepts bounded protobuf extensions without accepting unknown status
+// values as readiness. The transport applies this limit before buffering a
+// complete response; the decoder independently protects direct callers.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const MAX_HEALTH_RPC_RESPONSE_BYTES: usize = 4096;
 
 // Private wire types preserve the established public health message structs.
 // An enum's int32 representation is identical on the protobuf wire.
@@ -204,6 +211,35 @@ fn encode_response(response: HealthCheckResponse) -> Bytes {
         }
         .encode_to_vec(),
     )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn encode_check_request(service: &str) -> Result<Bytes, Status> {
+    if service.len() > MAX_SERVICE_NAME_LEN {
+        return Err(Status::invalid_argument(
+            "health service name exceeds its byte limit",
+        ));
+    }
+    Ok(Bytes::from(
+        WireRequest {
+            service: service.to_owned(),
+        }
+        .encode_to_vec(),
+    ))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn decode_check_response(bytes: &Bytes) -> Result<HealthCheckResponse, Status> {
+    if bytes.len() > MAX_HEALTH_RPC_RESPONSE_BYTES {
+        return Err(Status::resource_exhausted(
+            "health response exceeds its byte limit",
+        ));
+    }
+    let decoded = WireResponse::decode(bytes.as_ref())
+        .map_err(|_| Status::data_loss("invalid health response protobuf"))?;
+    let status = super::health::ServingStatus::from_i32(decoded.status)
+        .ok_or_else(|| Status::data_loss("unknown health response status"))?;
+    Ok(HealthCheckResponse::new(status))
 }
 
 impl NamedService for HealthRpcService {

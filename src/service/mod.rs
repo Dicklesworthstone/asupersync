@@ -49,7 +49,7 @@ pub use discover::{
     not(target_arch = "wasm32"),
     any(not(feature = "slim-runtime-profile"), feature = "service-protocols")
 ))]
-pub use discover::{HttpHealthProbe, HttpHealthProbeError};
+pub use discover::{GrpcHealthProbe, HttpHealthProbe, HttpHealthProbeError};
 pub use discover::{
     ActiveHealthConfig, ActiveHealthDiscovery, ActiveHealthDiscoveryError, Change, Discover,
     DnsDiscoveryConfig, DnsDiscoveryError, DnsServiceDiscovery, EndpointHealth,

@@ -47,6 +47,16 @@ mod http_health;
     any(not(feature = "slim-runtime-profile"), feature = "service-protocols")
 ))]
 pub use http_health::{HttpHealthProbe, HttpHealthProbeError};
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(not(feature = "slim-runtime-profile"), feature = "service-protocols")
+))]
+mod grpc_health;
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(not(feature = "slim-runtime-profile"), feature = "service-protocols")
+))]
+pub use grpc_health::GrpcHealthProbe;
 
 use crate::types::Time;
 use parking_lot::{Condvar, Mutex};
