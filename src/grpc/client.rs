@@ -2748,11 +2748,22 @@ impl NativeH2Conn {
             }
             let io = &mut self.io;
             let read = std::future::poll_fn(|task| {
+                let start = chunk.as_ptr();
+                let offered = chunk.len();
                 let mut buf = ReadBuf::new(&mut chunk);
-                match Pin::new(&mut *io).poll_read(task, &mut buf) {
-                    Poll::Ready(Ok(())) => Poll::Ready(Some(Ok(buf.filled().len()))),
+                let result = Pin::new(&mut *io).poll_read(task, &mut buf);
+                if !crate::io::transfer_session::filled_in_place(buf.filled(), start, offered) {
+                    return Poll::Ready(Some(Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "transport replaced the pooled HTTP/2 read buffer",
+                    ))));
+                }
+                match result {
                     Poll::Ready(Err(error)) => Poll::Ready(Some(Err(error))),
-                    Poll::Pending => Poll::Ready(None),
+                    Poll::Pending if buf.filled().is_empty() => Poll::Ready(None),
+                    Poll::Ready(Ok(())) | Poll::Pending => {
+                        Poll::Ready(Some(Ok(buf.filled().len())))
+                    }
                 }
             })
             .await;

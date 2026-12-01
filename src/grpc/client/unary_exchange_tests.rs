@@ -60,6 +60,7 @@ struct Evidence {
     write_polls: usize,
     flush_polls: usize,
     read_polls: usize,
+    response_read_polls: usize,
     blocked_writes: usize,
     successful_flushes: usize,
     drops: usize,
@@ -71,9 +72,13 @@ struct ScriptIo {
     idle_frames: BytesMut,
     replies: VecDeque<(u32, BytesMut)>,
     upload_fault: Fault,
+    read_pending: bool,
+    read_error: Option<std::io::ErrorKind>,
+    max_read: usize,
     flush_fault: Fault,
     idle_write_fault: Fault,
     idle_flush_fault: Fault,
+    idle_read_pending: bool,
     // The complete request HEADERS are accepted before this prefix of DATA
     // and the configured upload fault. The response is therefore causal.
     partial_data_prefix: usize,
@@ -94,9 +99,13 @@ impl ScriptIo {
             idle_frames: BytesMut::new(),
             replies: replies.into(),
             upload_fault: Fault::None,
+            read_pending: false,
+            read_error: None,
+            max_read: usize::MAX,
             flush_fault: Fault::None,
             idle_write_fault: Fault::None,
             idle_flush_fault: Fault::None,
+            idle_read_pending: false,
             partial_data_prefix: 0,
             max_write: usize::MAX,
             alternate_pending: false,
@@ -140,8 +149,13 @@ impl AsyncRead for ScriptIo {
         if !self.idle_frames.is_empty() {
             let length = buffer.remaining().min(self.idle_frames.len());
             buffer.put_slice(&self.idle_frames.split_to(length));
-            return Poll::Ready(Ok(()));
+            return if self.idle_read_pending {
+                Poll::Pending
+            } else {
+                Poll::Ready(Ok(()))
+            };
         }
+        let max_read = self.max_read;
         let Some((stream_id, reply)) = self.replies.front_mut() else {
             return Poll::Pending;
         };
@@ -150,17 +164,24 @@ impl AsyncRead for ScriptIo {
         if *stream_id > last {
             return Poll::Pending;
         }
-        let length = buffer.remaining().min(reply.len());
+        let length = buffer.remaining().min(reply.len()).min(max_read);
         buffer.put_slice(&reply.split_to(length));
         let ended = reply.is_empty();
         self.response_started = true;
+        lock_unpoisoned(&self.evidence).response_read_polls += 1;
         if ended {
             self.replies.pop_front();
             if let Some(owner) = self.cancel_on_last_read.take() {
                 owner.cancel_with(CancelKind::User, Some("cancel during final response read"));
             }
         }
-        Poll::Ready(Ok(()))
+        if let Some(kind) = self.read_error {
+            Poll::Ready(Err(std::io::Error::new(kind, "unary response read failed")))
+        } else if self.read_pending {
+            Poll::Pending
+        } else {
+            Poll::Ready(Ok(()))
+        }
     }
 }
 
@@ -907,4 +928,146 @@ fn cancellation_during_idle_control_output_does_not_redial() {
         }));
         assert!(runtime.shutdown_timeout(WATCHDOG));
     }
+}
+
+#[test]
+fn response_progress_survives_pending_and_interrupted_reads() {
+    for workers in [1, 2] {
+        let runtime = runtime(workers);
+        runtime.block_on(Box::pin(async {
+            let owner = Cx::current().unwrap();
+            for balanced in [false, true] {
+                for interrupted in [false, true] {
+                    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                    let channel = channel(&listener, 1024, None).await;
+                    let payload = vec![73; 128];
+                    let mut io = ScriptIo::new(vec![(1, response(1, &payload, 1, false))]);
+                    io.max_read = 7;
+                    io.read_pending = !interrupted;
+                    io.read_error = interrupted.then_some(std::io::ErrorKind::Interrupted);
+                    io.require_request_end = true;
+                    let evidence = seed(&channel, io);
+                    let reply = finish_scripted(call(
+                        channel.clone(),
+                        &owner,
+                        balanced,
+                        Bytes::from_static(b"one mutation"),
+                    ))
+                    .unwrap();
+                    assert_eq!(reply.get_ref().as_ref(), payload.as_slice());
+                    assert!(lock_unpoisoned(&evidence).response_read_polls > POLL_STEPS);
+                    assert_eq!(
+                        complete_requests(&lock_unpoisoned(&evidence).written),
+                        vec![(1, framed(b"one mutation"))]
+                    );
+                    assert_eq!(pool_len(&channel), 1);
+                    no_dial(&listener);
+                }
+            }
+        }));
+        assert!(runtime.shutdown_timeout(WATCHDOG));
+    }
+}
+
+#[test]
+fn terminal_response_precedes_same_read_failure_but_retires_connection() {
+    let runtime = runtime(1);
+    runtime.block_on(Box::pin(async {
+        let owner = Cx::current().unwrap();
+        for balanced in [false, true] {
+            for rejected in [false, true] {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let channel = channel(&listener, 1024, None).await;
+                let wire = if rejected {
+                    rejection(1)
+                } else {
+                    response(1, b"committed", 16_384, false)
+                };
+                let mut io = ScriptIo::new(vec![(1, wire)]);
+                io.read_error = Some(std::io::ErrorKind::ConnectionReset);
+                io.require_request_end = true;
+                let evidence = seed(&channel, io);
+                let reply = finish_scripted(call(
+                    channel.clone(),
+                    &owner,
+                    balanced,
+                    Bytes::from_static(b"mutation"),
+                ));
+                if rejected {
+                    let status = reply.unwrap_err();
+                    assert_eq!(status.code(), Code::PermissionDenied);
+                    assert_eq!(status.message(), "operation rejected");
+                } else {
+                    assert_eq!(reply.unwrap().get_ref().as_ref(), b"committed");
+                }
+                assert_eq!(lock_unpoisoned(&evidence).response_read_polls, 1);
+                assert_eq!(lock_unpoisoned(&evidence).drops, 1);
+                assert_eq!(pool_len(&channel), 0);
+                no_dial(&listener);
+            }
+        }
+    }));
+    assert!(runtime.shutdown_timeout(WATCHDOG));
+}
+
+#[test]
+fn incomplete_response_read_failure_is_terminal_without_another_read_or_retry() {
+    let runtime = runtime(1);
+    runtime.block_on(Box::pin(async {
+        let owner = Cx::current().unwrap();
+        for balanced in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let channel = channel(&listener, 1024, None).await;
+            let mut io = ScriptIo::new(vec![(1, response(1, b"committed", 16_384, false))]);
+            io.max_read = 1;
+            io.read_error = Some(std::io::ErrorKind::ConnectionReset);
+            io.require_request_end = true;
+            let evidence = seed(&channel, io);
+            let status = finish_scripted(call(
+                channel.clone(),
+                &owner,
+                balanced,
+                Bytes::from_static(b"mutation"),
+            ))
+            .unwrap_err();
+            assert_eq!(status.code(), Code::Unavailable);
+            assert!(status.message().contains("unary response read failed"));
+            assert_eq!(lock_unpoisoned(&evidence).response_read_polls, 1);
+            assert_eq!(lock_unpoisoned(&evidence).drops, 1);
+            assert_eq!(pool_len(&channel), 0);
+            no_dial(&listener);
+        }
+    }));
+    assert!(runtime.shutdown_timeout(WATCHDOG));
+}
+
+#[test]
+fn pooled_control_read_progress_is_processed_before_admitting_the_next_call() {
+    let runtime = runtime(1);
+    runtime.block_on(Box::pin(async {
+        let owner = Cx::current().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let channel = channel(&listener, 1024, None).await;
+        let mut io = ScriptIo::new(vec![(1, response(1, b"response", 16_384, false))]);
+        idle_ping(&mut io);
+        io.idle_read_pending = true;
+        let evidence = seed(&channel, io);
+        let reply = finish_scripted(call(
+            channel.clone(),
+            &owner,
+            false,
+            Bytes::from_static(b"request"),
+        ))
+        .unwrap();
+        assert_eq!(reply.get_ref().as_ref(), b"response");
+        let mut accepted = BytesMut::from(lock_unpoisoned(&evidence).written.as_slice());
+        let Some(Frame::Ping(ping)) = FrameCodec::new().decode(&mut accepted).unwrap() else {
+            panic!("the idle PING must be answered before opening the next stream");
+        };
+        assert!(ping.ack);
+        assert_eq!(ping.opaque_data, *b"idlepool");
+        assert_eq!(pool_len(&channel), 1);
+        no_dial(&listener);
+    }));
+    assert!(runtime.shutdown_timeout(WATCHDOG));
 }

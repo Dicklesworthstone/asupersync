@@ -43,11 +43,14 @@ pub(super) async fn run(
     if let Some(cancel) = &cancel {
         check_cancellation(cancel.cx()).map_err(UnaryFailure::processed)?;
     }
-    let stream_id = conn.connection.open_stream(headers, false).map_err(|error| {
-        UnaryFailure::unprocessed(Status::unavailable(format!(
-            "open HTTP/2 request stream: {error}"
-        )))
-    })?;
+    let stream_id = conn
+        .connection
+        .open_stream(headers, false)
+        .map_err(|error| {
+            UnaryFailure::unprocessed(Status::unavailable(format!(
+                "open HTTP/2 request stream: {error}"
+            )))
+        })?;
     conn.connection
         .send_data(stream_id, request_body, true)
         .map_err(|error| {
@@ -62,6 +65,7 @@ pub(super) async fn run(
         outbound: BytesMut::new(),
         flushed: false,
         write_failure: None,
+        read_failure: None,
         cancel,
     };
     poll_fn(|task| pump.poll(task)).await
@@ -76,6 +80,9 @@ struct Pump<'a> {
     outbound: BytesMut,
     flushed: bool,
     write_failure: Option<Status>,
+    // Keep a terminal read failure behind the bytes returned by that read.
+    // A complete peer response remains authoritative, but the connection retires.
+    read_failure: Option<Status>,
     cancel: Option<OwnedCancelRegistration>,
 }
 
@@ -93,7 +100,7 @@ impl Pump<'_> {
         }
         for _ in 0..POLL_STEPS {
             self.check_cancel()?;
-            if self.write_failure.is_none() {
+            if self.write_failure.is_none() && self.read_failure.is_none() {
                 // Ready writes get a bounded head start. A blocked write or
                 // flush must still allow inbound frames in this same poll.
                 if let Poll::Ready(Err(status)) = self.poll_outbound(task)
@@ -149,37 +156,45 @@ impl Pump<'_> {
                     }
                 }
                 Ok(None) => {
+                    if let Some(status) = self.read_failure.clone() {
+                        return Poll::Ready(Err(self.read_failed(status)));
+                    }
                     let mut bytes = [0_u8; FRAME_BYTES];
+                    let offered = bytes.len();
+                    let start = bytes.as_ptr();
                     let mut read = ReadBuf::new(&mut bytes);
                     let result = Pin::new(&mut self.conn.io).poll_read(task, &mut read);
                     // A transport callback can cancel the owner on its final
                     // successful poll. Do not publish or retry afterward.
                     self.check_cancel()?;
+                    if !crate::io::transfer_session::filled_in_place(read.filled(), start, offered)
+                    {
+                        return Poll::Ready(Err(UnaryFailure::processed(Status::internal(
+                            "transport replaced the HTTP/2 response read buffer",
+                        ))));
+                    }
+                    let received = read.filled();
+                    if self.conn.inbound.len().saturating_add(received.len()) > 2 * FRAME_BYTES {
+                        return Poll::Ready(Err(UnaryFailure::processed(
+                            Status::resource_exhausted("native HTTP/2 input buffer bound exceeded"),
+                        )));
+                    }
+                    // AsyncRead exposes progress through ReadBuf independently
+                    // of readiness or failure. Never discard a consumed prefix.
+                    self.conn.inbound.extend_from_slice(received);
                     match result {
-                        Poll::Ready(Ok(())) if !read.filled().is_empty() => {
-                            if self.conn.inbound.len().saturating_add(read.filled().len())
-                                > 2 * FRAME_BYTES
-                            {
-                                return Poll::Ready(Err(UnaryFailure::processed(
-                                    Status::resource_exhausted(
-                                        "native HTTP/2 input buffer bound exceeded",
-                                    ),
-                                )));
-                            }
-                            self.conn.inbound.extend_from_slice(read.filled());
-                        }
-                        Poll::Ready(Ok(())) => {
+                        Poll::Ready(Ok(())) if received.is_empty() => {
                             return Poll::Ready(Err(self.read_failed(Status::unavailable(
                                 "HTTP/2 peer closed before the unary gRPC response completed",
                             ))));
                         }
+                        Poll::Ready(Err(error))
+                            if error.kind() == std::io::ErrorKind::Interrupted => {}
                         Poll::Ready(Err(error)) => {
-                            return Poll::Ready(Err(self.read_failed(transport_status(
-                                "read HTTP/2 response",
-                                error,
-                            ))));
+                            self.read_failure =
+                                Some(transport_status("read HTTP/2 response", error));
                         }
-                        Poll::Pending => {
+                        Poll::Pending if received.is_empty() => {
                             // A failed writer cannot make further progress.
                             // Drain any already available peer response first,
                             // then report the original ambiguous I/O failure.
@@ -188,6 +203,7 @@ impl Pump<'_> {
                                 None => Poll::Pending,
                             };
                         }
+                        Poll::Pending | Poll::Ready(Ok(())) => {}
                     }
                 }
                 Err(error) => {
@@ -265,8 +281,12 @@ impl Pump<'_> {
     fn complete(&mut self, task: &mut Context<'_>) -> Poll<Result<Completion, UnaryFailure>> {
         self.check_cancel()?;
         if self.write_failure.is_none()
+            && self.read_failure.is_none()
             && self.outbound.is_empty()
-            && !self.conn.connection.has_pending_frames_for_stream(self.stream_id)
+            && !self
+                .conn
+                .connection
+                .has_pending_frames_for_stream(self.stream_id)
         {
             // The request is fully emitted. Give terminal-triggered control
             // frames one bounded opportunity to flush, never wait for them.
@@ -275,6 +295,7 @@ impl Pump<'_> {
         }
         self.check_cancel()?;
         let reusable = self.write_failure.is_none()
+            && self.read_failure.is_none()
             && self.flushed
             && self.outbound.is_empty()
             && !self.conn.connection.has_pending_frames();
