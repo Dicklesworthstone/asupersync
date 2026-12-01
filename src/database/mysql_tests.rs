@@ -7362,13 +7362,14 @@ mod tests {
     #[test]
     fn test_auth_switch_rejects_downgrade_without_explicit_opt_in() {
         let opts = MySqlConnectOptions::parse("mysql://user:pass@localhost/db").unwrap();
-        let err =
-            validate_auth_plugin_switch("caching_sha2_password", "mysql_native_password", &opts)
+        for initial_plugin in ["caching_sha2_password", "sha256_password"] {
+            let err = validate_auth_plugin_switch(initial_plugin, "mysql_native_password", &opts)
                 .unwrap_err();
-        assert!(
-            matches!(err, MySqlError::UnsupportedAuthPlugin(ref msg) if msg.contains("auth switch downgrade")),
-            "unexpected downgrade error: {err:?}"
-        );
+            assert!(
+                matches!(err, MySqlError::UnsupportedAuthPlugin(ref msg) if msg.contains("auth switch downgrade")),
+                "unexpected downgrade error: {err:?}"
+            );
+        }
     }
 
     #[test]
@@ -7382,6 +7383,7 @@ mod tests {
         // `insecure_legacy_mysql_native_password` inside `handle_auth_switch`.
         validate_auth_plugin_switch("caching_sha2_password", "mysql_native_password", &opts)
             .unwrap();
+        validate_auth_plugin_switch("sha256_password", "mysql_native_password", &opts).unwrap();
     }
 
     /// Known-answer vectors shared by the native-password tests. Derived
@@ -7475,51 +7477,418 @@ mod tests {
     }
 
     #[test]
-    fn test_send_handshake_response_rejects_sha256_password_plugin() {
-        let mut conn = make_test_connection();
-        let options = MySqlConnectOptions::parse("mysql://user:pass@localhost/db").unwrap();
-        let handshake = Handshake {
-            server_version: "8.0.0-test".to_string(),
-            connection_id: 1,
-            auth_plugin_data: b"01234567890123456789".to_vec(),
-            capabilities: capability::CLIENT_PROTOCOL_41
-                | capability::CLIENT_SECURE_CONNECTION
-                | capability::CLIENT_PLUGIN_AUTH,
-            charset: 45,
-            status_flags: 0,
-            auth_plugin_name: "sha256_password".to_string(),
-        };
-
-        let err = run(conn.send_handshake_response(&options, &handshake)).unwrap_err();
+    fn test_initial_sha256_password_rejects_plaintext_transport() {
+        let (mut conn, mut peer) = make_test_connection_with_peer();
+        let mut options = MySqlConnectOptions::parse("mysql://user:secret@localhost/db").unwrap();
+        // The option cannot authorize cleartext without a completed TLS upgrade.
+        options.ssl_mode = SslMode::Required;
+        let handshake = native_kat_handshake("sha256_password", NATIVE_KAT_HANDSHAKE_NONCE);
+        let error = run(conn.send_handshake_response(&options, &handshake)).unwrap_err();
         assert!(
-            matches!(err, MySqlError::UnsupportedAuthPlugin(ref plugin) if plugin == "sha256_password"),
-            "unexpected plugin error: {err:?}"
+            matches!(error, MySqlError::UnsupportedAuthPlugin(ref plugin) if plugin == "sha256_password")
+        );
+        assert!(!format!("{error:?}").contains("secret"));
+        assert_eq!(conn.inner.sequence, 0);
+        peer.set_nonblocking(true).unwrap();
+        assert!(
+            matches!(peer.read(&mut [0]), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
         );
     }
 
     #[test]
-    fn test_auth_switch_rejects_sha256_password_plugin() {
-        let mut conn = make_test_connection();
-        let options = MySqlConnectOptions::parse("mysql://user:pass@localhost/db").unwrap();
-        let handshake = Handshake {
-            server_version: "8.0.0-test".to_string(),
-            connection_id: 1,
-            auth_plugin_data: b"01234567890123456789".to_vec(),
-            capabilities: capability::CLIENT_PROTOCOL_41
-                | capability::CLIENT_SECURE_CONNECTION
-                | capability::CLIENT_PLUGIN_AUTH,
-            charset: 45,
-            status_flags: 0,
-            auth_plugin_name: "caching_sha2_password".to_string(),
-        };
+    fn test_switched_sha256_password_rejects_plaintext_transport() {
+        let (mut conn, mut peer) = make_test_connection_with_peer();
+        let options = MySqlConnectOptions::parse("mysql://user:secret@localhost/db").unwrap();
+        let handshake = native_kat_handshake("caching_sha2_password", NATIVE_KAT_HANDSHAKE_NONCE);
         let mut auth_switch = b"sha256_password\0".to_vec();
-        auth_switch.extend_from_slice(b"01234567890123456789\0");
-
-        let err = run(conn.handle_auth_switch(&auth_switch, &options, &handshake)).unwrap_err();
+        auth_switch.extend_from_slice(NATIVE_KAT_SWITCH_NONCE);
+        auth_switch.push(0);
+        let error = run(conn.handle_auth_switch(&auth_switch, &options, &handshake)).unwrap_err();
         assert!(
-            matches!(err, MySqlError::UnsupportedAuthPlugin(ref plugin) if plugin == "sha256_password"),
-            "unexpected plugin error: {err:?}"
+            matches!(error, MySqlError::UnsupportedAuthPlugin(ref plugin) if plugin == "sha256_password")
         );
+        assert!(!format!("{error:?}").contains("secret"));
+        assert_eq!(conn.inner.sequence, 0);
+        peer.set_nonblocking(true).unwrap();
+        assert!(
+            matches!(peer.read(&mut [0]), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn sha256_password_requires_tls_even_over_a_unix_socket() {
+        let (socket, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut conn = make_test_connection();
+        conn.inner.stream =
+            MySqlStream::Unix(crate::net::unix::UnixStream::from_std(socket).unwrap());
+        let options = MySqlConnectOptions::parse("mysql://user:secret@localhost/db").unwrap();
+        let handshake = native_kat_handshake("sha256_password", NATIVE_KAT_HANDSHAKE_NONCE);
+        let error = run(conn.send_handshake_response(&options, &handshake)).unwrap_err();
+        assert!(
+            matches!(error, MySqlError::UnsupportedAuthPlugin(ref plugin) if plugin == "sha256_password")
+        );
+        assert!(!format!("{error:?}").contains("secret"));
+        peer.set_nonblocking(true).unwrap();
+        assert!(
+            matches!(peer.read(&mut [0]), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+        );
+    }
+
+    #[test]
+    fn auth_password_packet_rejects_nul_and_oversized_combined_payload() {
+        let error = match cleartext_auth_packet(0, &[], "private\0suffix", &[]) {
+            Err(error) => error,
+            Ok(_) => panic!("interior NUL must not silently truncate a password"),
+        };
+        assert!(matches!(error, MySqlError::InvalidParameter(_)));
+        assert!(!format!("{error:?}").contains("private"));
+        let prefix = vec![0; MAX_PACKET_SIZE as usize - 8];
+        assert!(matches!(
+            cleartext_auth_packet(0, &prefix, "password", &[]),
+            Err(MySqlError::InvalidParameter(_))
+        ));
+    }
+
+    // asupersync-bi2462.112: existing sha256_password accounts can authenticate
+    // over verified TLS without the separate non-TLS RSA exchange.
+    #[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
+    mod sha256_tls_auth {
+        use super::*;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+
+        const CERT: &[u8] = include_bytes!("../../tests/fixtures/tls/admission_peer.crt");
+        const KEY: &[u8] = include_bytes!("../../tests/fixtures/tls/admission_peer.key");
+        type Peer = rustls::StreamOwned<rustls::ServerConnection, std::net::TcpStream>;
+
+        fn connector() -> TlsConnector {
+            let mut roots = rustls::RootCertStore::empty();
+            roots
+                .add(CertificateDer::from_pem_slice(CERT).unwrap())
+                .unwrap();
+            TlsConnector::new(
+                rustls::ClientConfig::builder()
+                    .with_root_certificates(roots)
+                    .with_no_client_auth(),
+            )
+        }
+
+        fn tls_peer(socket: &mut std::net::TcpStream, plugin: &str, lenenc: bool) -> Peer {
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            socket
+                .set_write_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut capabilities = capability::CLIENT_PROTOCOL_41
+                | capability::CLIENT_SECURE_CONNECTION
+                | capability::CLIENT_PLUGIN_AUTH
+                | capability::CLIENT_CONNECT_WITH_DB
+                | capability::CLIENT_TRANSACTIONS
+                | capability::CLIENT_SSL;
+            if lenenc {
+                capabilities |= capability::CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA;
+            }
+            socket
+                .write_all(&handshake_packet_bytes_with_auth(capabilities, 1, plugin))
+                .unwrap();
+            let (sequence, request) = read_native_kat_peer_packet(socket);
+            assert_eq!(sequence, 1);
+            assert_eq!(request.len(), 32, "only SSLRequest may precede TLS");
+            let flags = u32::from_le_bytes(request[..4].try_into().unwrap());
+            assert_ne!(flags & capability::CLIENT_SSL, 0);
+            assert_eq!(
+                flags & capability::CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA != 0,
+                lenenc
+            );
+            let config = rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![CertificateDer::from_pem_slice(CERT).unwrap()],
+                    PrivateKeyDer::from_pem_slice(KEY).unwrap(),
+                )
+                .unwrap();
+            rustls::StreamOwned::new(
+                rustls::ServerConnection::new(Arc::new(config)).unwrap(),
+                socket.try_clone().unwrap(),
+            )
+        }
+
+        fn eof(peer: &mut Peer) {
+            match peer.read(&mut [0]) {
+                Ok(0) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::UnexpectedEof
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::ConnectionAborted
+                    ) => {}
+                other => panic!("authentication must end without another packet: {other:?}"),
+            }
+        }
+
+        fn options(peer: &PoolResetPeer, password: String) -> MySqlConnectOptions {
+            let mut options = peer.options(Some("sha256_db"));
+            options.host = "localhost".to_string();
+            options.password = Some(SecretString::new(password));
+            options.ssl_mode = SslMode::Required;
+            options.connect_timeout = Some(Duration::from_secs(3));
+            options
+        }
+
+        fn native_journey(
+            workers: usize,
+            journey: impl std::future::Future<Output = ()> + Send + 'static,
+        ) {
+            let runtime = pool_reset_runtime(workers);
+            runtime.block_on(runtime.handle().spawn(async move {
+                let cx = Cx::current().expect("native authentication task");
+                crate::time::timeout(cx.now(), Duration::from_secs(10), journey)
+                    .await
+                    .expect("bounded authentication journey");
+            }));
+            assert_pool_reset_drained(&runtime);
+        }
+
+        fn receive_password(
+            socket: &mut std::net::TcpStream,
+            password: &str,
+            switched: bool,
+            lenenc: bool,
+        ) -> (Peer, u8) {
+            let plugin = if switched {
+                "caching_sha2_password"
+            } else {
+                "sha256_password"
+            };
+            let mut peer = tls_peer(socket, plugin, lenenc);
+            let (sequence, response) = read_native_kat_peer_packet(&mut peer);
+            assert_eq!(sequence, 2);
+            assert_eq!(peer.conn.server_name(), Some("localhost"));
+            let flags = u32::from_le_bytes(response[..4].try_into().unwrap());
+            assert_ne!(flags & capability::CLIENT_SSL, 0);
+            assert_eq!(
+                flags & capability::CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA != 0,
+                lenenc
+            );
+            let mut reader = PacketReader::new(&response[32..]);
+            assert_eq!(reader.read_null_terminated().unwrap(), "user");
+            let length = if lenenc {
+                reader.read_lenenc_int().unwrap() as usize
+            } else {
+                usize::from(reader.read_byte().unwrap())
+            };
+            let auth = reader.read_bytes(length).unwrap();
+            assert_eq!(reader.read_null_terminated().unwrap(), "sha256_db");
+            assert_eq!(reader.read_null_terminated().unwrap(), plugin);
+            assert_eq!(reader.remaining(), 0);
+            if switched {
+                assert_eq!(
+                    auth,
+                    caching_sha2_auth(password, b"12345678abcdefgh1234").unwrap()
+                );
+                let mut switch = b"\xFEsha256_password\0".to_vec();
+                switch.extend_from_slice(NATIVE_KAT_SWITCH_NONCE);
+                switch.push(0);
+                write_response_packet(&mut peer, 3, switch);
+                let (sequence, response) = read_native_kat_peer_packet(&mut peer);
+                assert_eq!(sequence, 4);
+                assert_eq!(response.len(), password.len() + 1);
+                assert_eq!(&response[..password.len()], password.as_bytes());
+                assert_eq!(response.last(), Some(&0));
+                (peer, 5)
+            } else {
+                assert_eq!(auth.len(), password.len() + 1);
+                assert_eq!(&auth[..password.len()], password.as_bytes());
+                assert_eq!(auth.last(), Some(&0));
+                (peer, 3)
+            }
+        }
+
+        #[test]
+        fn sha256_tls_initial_and_switch_authenticate_and_reuse_the_connection() {
+            for workers in [1, 2] {
+                for (switched, lenenc, password) in [
+                    (false, false, String::new()),
+                    (false, false, "p".repeat(254)),
+                    (false, true, "sëcret".repeat(50)),
+                    (true, true, "switch-secret".to_string()),
+                ] {
+                    let peer_password = password.clone();
+                    let peer = PoolResetPeer::start(move |socket| {
+                        let (mut peer, sequence) =
+                            receive_password(socket, &peer_password, switched, lenenc);
+                        write_response_packet(&mut peer, sequence, ok_packet_payload(0, 2));
+                        pool_reset_peer_command(&mut peer, command::COM_PING, &[]);
+                        write_response_packet(&mut peer, 1, ok_packet_payload(0, 2));
+                        eof(&mut peer);
+                    });
+                    let options = options(&peer, password);
+                    native_journey(workers, async move {
+                        let cx = Cx::current().unwrap();
+                        let mut connection = MySqlConnection::connect_with_tls_connector(
+                            &cx,
+                            options,
+                            connector(),
+                        )
+                        .await
+                        .unwrap();
+                        assert!(connection.is_tls());
+                        assert_eq!(connection.inner.status_flags, 2);
+                        connection.ping(&cx).await.unwrap();
+                    });
+                    peer.finish();
+                }
+            }
+        }
+
+        #[test]
+        fn sha256_tls_rejects_malformed_final_packets_and_caching_only_statuses() {
+            for switched in [false, true] {
+                for reply in [
+                    vec![],
+                    vec![0x00],
+                    vec![0xFF],
+                    vec![0x01, 0x03],
+                    vec![0x01, 0x04],
+                ] {
+                    let peer = PoolResetPeer::start(move |socket| {
+                        let (mut peer, sequence) =
+                            receive_password(socket, "private-password", switched, true);
+                        write_response_packet(&mut peer, sequence, reply);
+                        eof(&mut peer);
+                    });
+                    let options = options(&peer, "private-password".to_string());
+                    native_journey(1, async move {
+                        let cx = Cx::current().unwrap();
+                        let error = match MySqlConnection::connect_with_tls_connector(
+                            &cx,
+                            options,
+                            connector(),
+                        )
+                        .await
+                        {
+                            Outcome::Err(error) => error,
+                            _ => panic!("malformed or wrong-plugin authentication reply must fail"),
+                        };
+                        assert!(matches!(error, MySqlError::Protocol(_)));
+                        assert!(!format!("{error:?}").contains("private-password"));
+                    });
+                    peer.finish();
+                }
+            }
+        }
+
+        #[test]
+        fn sha256_tls_preserves_server_authentication_errors() {
+            for switched in [false, true] {
+                let peer = PoolResetPeer::start(move |socket| {
+                    let (mut peer, sequence) =
+                        receive_password(socket, "private-password", switched, true);
+                    write_response_packet(
+                        &mut peer,
+                        sequence,
+                        error_packet_payload(1045, "28000", "Access denied"),
+                    );
+                    eof(&mut peer);
+                });
+                let options = options(&peer, "private-password".to_string());
+                native_journey(1, async move {
+                    let cx = Cx::current().unwrap();
+                    let error = match MySqlConnection::connect_with_tls_connector(
+                        &cx,
+                        options,
+                        connector(),
+                    )
+                    .await
+                    {
+                        Outcome::Err(error) => error,
+                        _ => panic!("server authentication failure must reach the caller"),
+                    };
+                    assert!(
+                        matches!(error, MySqlError::Server { code: 1045, ref sql_state, .. }
+                            if sql_state == "28000")
+                    );
+                    assert!(!format!("{error:?}").contains("private-password"));
+                });
+                peer.finish();
+            }
+        }
+
+        #[test]
+        fn sha256_tls_rejects_invalid_passwords_before_writing_authentication() {
+            for (switched, lenenc, password) in [
+                (false, false, "p".repeat(255)),
+                (false, true, "private\0suffix".to_string()),
+                (true, true, "private\0suffix".to_string()),
+            ] {
+                let peer = PoolResetPeer::start(move |socket| {
+                    let plugin = if switched {
+                        "caching_sha2_password"
+                    } else {
+                        "sha256_password"
+                    };
+                    let mut peer = tls_peer(socket, plugin, lenenc);
+                    if switched {
+                        assert_eq!(read_native_kat_peer_packet(&mut peer).0, 2);
+                        let mut switch = b"\xFEsha256_password\0".to_vec();
+                        switch.extend_from_slice(NATIVE_KAT_SWITCH_NONCE);
+                        switch.push(0);
+                        write_response_packet(&mut peer, 3, switch);
+                    }
+                    eof(&mut peer);
+                });
+                let options = options(&peer, password);
+                native_journey(1, async move {
+                    let cx = Cx::current().unwrap();
+                    let error = match MySqlConnection::connect_with_tls_connector(
+                        &cx,
+                        options,
+                        connector(),
+                    )
+                    .await
+                    {
+                        Outcome::Err(error) => error,
+                        _ => panic!("invalid authentication password must fail before output"),
+                    };
+                    assert!(matches!(error, MySqlError::InvalidParameter(_)));
+                    assert!(!format!("{error:?}").contains("private"));
+                });
+                peer.finish();
+            }
+        }
+
+        #[test]
+        fn sha256_tls_rejects_malformed_switch_challenges_without_sending_password() {
+            for nonce in [NATIVE_KAT_SWITCH_NONCE.to_vec(), b"short\0".to_vec()] {
+                let peer = PoolResetPeer::start(move |socket| {
+                    let mut peer = tls_peer(socket, "caching_sha2_password", true);
+                    assert_eq!(read_native_kat_peer_packet(&mut peer).0, 2);
+                    let mut switch = b"\xFEsha256_password\0".to_vec();
+                    switch.extend_from_slice(&nonce);
+                    write_response_packet(&mut peer, 3, switch);
+                    eof(&mut peer);
+                });
+                let options = options(&peer, "private-password".to_string());
+                native_journey(1, async move {
+                    let cx = Cx::current().unwrap();
+                    let error = match MySqlConnection::connect_with_tls_connector(
+                        &cx,
+                        options,
+                        connector(),
+                    )
+                    .await
+                    {
+                        Outcome::Err(error) => error,
+                        _ => panic!("malformed challenge must fail before cleartext authentication"),
+                    };
+                    assert!(matches!(error, MySqlError::Protocol(_)));
+                    assert!(!format!("{error:?}").contains("private-password"));
+                });
+                peer.finish();
+            }
+        }
     }
 
     #[test]
@@ -8016,6 +8385,14 @@ mod tests {
     }
 
     fn handshake_packet_bytes_with_id(capabilities: u32, connection_id: u32) -> Vec<u8> {
+        handshake_packet_bytes_with_auth(capabilities, connection_id, "caching_sha2_password")
+    }
+
+    fn handshake_packet_bytes_with_auth(
+        capabilities: u32,
+        connection_id: u32,
+        plugin: &str,
+    ) -> Vec<u8> {
         let mut payload = Vec::new();
         payload.push(10); // protocol version
         payload.extend_from_slice(b"8.0.0-test");
@@ -8034,7 +8411,7 @@ mod tests {
             payload.push(0);
         }
         if capabilities & capability::CLIENT_PLUGIN_AUTH != 0 {
-            payload.extend_from_slice(b"caching_sha2_password");
+            payload.extend_from_slice(plugin.as_bytes());
             payload.push(0);
         }
 
