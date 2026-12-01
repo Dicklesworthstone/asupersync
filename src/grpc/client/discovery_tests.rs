@@ -612,6 +612,245 @@ fn final_factory_poll_cannot_publish_after_cancelling_ambient_or_later_owner() {
 }
 
 #[test]
+fn refresh_callbacks_intersect_caller_initial_ambient_and_each_poller() {
+    use crate::cx::cap::{CapSet, CapSetRuntimeMask};
+
+    type CallerCaps = CapSet<true, true, true, true, false>;
+    type InitialCaps = CapSet<false, true, true, true, true>;
+    type LaterCaps = CapSet<true, true, false, true, true>;
+    type InitialEffective = CapSet<false, true, true, true, false>;
+    type IoTime = CapSet<false, true, false, true, false>;
+
+    struct InspectingSource<F>(F);
+
+    impl<F: Fn()> Discover for InspectingSource<F> {
+        type Key = u16;
+        type Error = Infallible;
+
+        fn poll_discover(&self) -> Result<Vec<Change<u16>>, Infallible> {
+            (self.0)();
+            Ok(Vec::new())
+        }
+
+        fn endpoints(&self) -> Vec<u16> {
+            (self.0)();
+            vec![1]
+        }
+    }
+
+    for same_inner in [false, true] {
+        let runtime = runtime(1);
+        let wide = runtime.request_cx_with_budget(Budget::INFINITE);
+        let caller = {
+            let _restricted = wide.restrict::<CallerCaps>().set_current_restricted();
+            Cx::current().unwrap()
+        };
+        let initial = if same_inner {
+            wide.clone()
+        } else {
+            runtime.request_cx_with_budget(Budget::INFINITE)
+        };
+        let later = runtime.request_cx_with_budget(Budget::INFINITE);
+        assert_eq!(Arc::ptr_eq(&caller.inner, &initial.inner), same_inner);
+        runtime.block_on(Box::pin(async {
+            let prepared = lazy_channel(1).await.unwrap();
+            let set = DiscoveredChannel::new();
+            let source_calls = AtomicUsize::new(0);
+            let factory_calls = AtomicUsize::new(0);
+            let factory_polls = Arc::new(AtomicUsize::new(0));
+            let source = InspectingSource(|| {
+                let current = Cx::current().unwrap();
+                assert_eq!(current.task_id(), caller.task_id());
+                assert_eq!(current.runtime_mask, InitialEffective::MASK);
+                source_calls.fetch_add(1, Ordering::SeqCst);
+            });
+            let mut refresh = Box::pin(assert_send(set.refresh_from_discover(&caller, &source, |_| {
+                let current = Cx::current().unwrap();
+                assert_eq!(current.task_id(), caller.task_id());
+                assert_eq!(current.runtime_mask, InitialEffective::MASK);
+                factory_calls.fetch_add(1, Ordering::SeqCst);
+                let factory_polls = Arc::clone(&factory_polls);
+                let prepared = prepared.clone();
+                let task_id = caller.task_id();
+                poll_fn(move |_| {
+                    let poll = factory_polls.fetch_add(1, Ordering::SeqCst);
+                    let current = Cx::current().unwrap();
+                    assert_eq!(current.task_id(), task_id);
+                    assert_eq!(
+                        current.runtime_mask,
+                        if poll == 1 { IoTime::MASK } else { InitialEffective::MASK },
+                    );
+                    if poll < 2 { Poll::Pending } else { Poll::Ready(Ok(prepared.clone())) }
+                })
+            })));
+            let mut task = Context::from_waker(Waker::noop());
+            let outside = Cx::current().unwrap().capabilities();
+            {
+                let _initial = initial.restrict::<InitialCaps>().set_current_restricted();
+                assert!(refresh.as_mut().poll(&mut task).is_pending());
+                assert_eq!(Cx::current().unwrap().runtime_mask, InitialCaps::MASK);
+            }
+            assert_eq!(Cx::current().unwrap().capabilities(), outside);
+            assert_eq!(source_calls.load(Ordering::SeqCst), 2);
+            assert_eq!(factory_calls.load(Ordering::SeqCst), 1);
+            assert!(set.is_empty());
+            {
+                let _later = later.restrict::<LaterCaps>().set_current_restricted();
+                assert!(refresh.as_mut().poll(&mut task).is_pending());
+                assert_eq!(Cx::current().unwrap().runtime_mask, LaterCaps::MASK);
+            }
+            assert!(set.is_empty());
+            {
+                // The same polling owner widens its own view on a later poll.
+                // Initial authority stays retained; its temporary prior view
+                // must not become a permanent extra restriction.
+                let _later = later.clone().set_current_restricted();
+                let Poll::Ready(Ok(update)) = refresh.as_mut().poll(&mut task) else {
+                    panic!("third factory poll did not publish its complete snapshot");
+                };
+                assert_eq!(update.endpoint_count, 1);
+                assert_eq!(Cx::current().unwrap().runtime_mask, crate::cx::cap::CapMask::all());
+            }
+            assert_eq!(Cx::current().unwrap().capabilities(), outside);
+            assert_eq!(factory_polls.load(Ordering::SeqCst), 3);
+            assert_eq!(set.endpoints(), vec![1]);
+        }));
+        assert!(runtime.shutdown_timeout(WATCHDOG));
+    }
+}
+
+#[test]
+fn refresh_clock_and_checkpoint_callbacks_retain_initial_authority() {
+    use crate::cx::cap::{CapMask, CapSet, CapSetRuntimeMask};
+    use crate::time::{TimeSource, TimerDriver};
+    use crate::types::{RegionId, TaskId};
+
+    type IoTime = CapSet<false, true, false, true, false>;
+
+    #[derive(Debug)]
+    struct InspectingClock {
+        expected: Mutex<Option<CapMask>>,
+        clocks: AtomicUsize,
+        #[cfg(feature = "full-runtime")]
+        evidence: AtomicUsize,
+    }
+
+    impl InspectingClock {
+        fn inspect(&self) {
+            if let Some(expected) = *lock_unpoisoned(&self.expected) {
+                let current = Cx::current().expect("refresh callback retains an owner");
+                assert_eq!(current.runtime_mask, expected);
+                let capabilities = current.capabilities();
+                assert!(capabilities.io && capabilities.time);
+                assert!(!capabilities.spawn && !capabilities.remote && !capabilities.entropy);
+            }
+        }
+    }
+
+    impl TimeSource for InspectingClock {
+        fn now(&self) -> Time {
+            self.inspect();
+            self.clocks.fetch_add(1, Ordering::SeqCst);
+            Time::from_secs(10)
+        }
+    }
+
+    #[cfg(feature = "full-runtime")]
+    impl crate::evidence_sink::EvidenceSink for InspectingClock {
+        fn emit(&self, _entry: &franken_evidence::EvidenceLedger) {
+            self.inspect();
+            self.evidence.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn next_evidence_ts(&self) -> u64 {
+            self.inspect();
+            1
+        }
+    }
+
+    for cancel in [false, true] {
+        let runtime = runtime(1);
+        let native = runtime.request_cx_with_budget(Budget::INFINITE);
+        let clock = Arc::new(InspectingClock {
+            expected: Mutex::new(None),
+            clocks: AtomicUsize::new(0),
+            #[cfg(feature = "full-runtime")]
+            evidence: AtomicUsize::new(0),
+        });
+        let driver = TimerDriverHandle::new(Arc::new(TimerDriver::with_clock(clock.clone())));
+        let context = |task| Cx::new_with_drivers(
+            RegionId::new_for_test(0, 1),
+            TaskId::new_for_test(task, 0),
+            Budget::INFINITE.with_deadline(Time::from_secs(20)),
+            None,
+            native.io_driver_handle(),
+            None,
+            Some(driver.clone()),
+            None,
+        );
+        let caller = context(120);
+        #[cfg(feature = "full-runtime")]
+        let caller = caller.with_evidence_sink(Some(clock.clone()));
+        let initial = context(121);
+        let later = context(122);
+        runtime.block_on(Box::pin(async {
+            let prepared = lazy_channel(1).await.unwrap();
+            let set = DiscoveredChannel::new();
+            let source = Source::new(vec![1_u16]);
+            let factory_polls = Arc::new(AtomicUsize::new(0));
+            let mut refresh = Box::pin(set.refresh_from_discover(&caller, &source, |_| {
+                let factory_polls = Arc::clone(&factory_polls);
+                let prepared = prepared.clone();
+                let caller = caller.clone();
+                poll_fn(move |_| {
+                    assert_eq!(Cx::current().unwrap().runtime_mask, IoTime::MASK);
+                    if factory_polls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        Poll::Pending
+                    } else {
+                        if cancel {
+                            caller.cancel_with(CancelKind::User, Some("factory stopped refresh"));
+                        }
+                        Poll::Ready(Ok(prepared.clone()))
+                    }
+                })
+            }));
+            let mut task = Context::from_waker(Waker::noop());
+            *lock_unpoisoned(&clock.expected) = Some(IoTime::MASK);
+            let before = clock.clocks.load(Ordering::SeqCst);
+            {
+                let _initial = initial.restrict::<IoTime>().set_current_restricted();
+                assert!(refresh.as_mut().poll(&mut task).is_pending());
+            }
+            assert!(clock.clocks.load(Ordering::SeqCst) > before);
+            assert!(driver.pending_count() > 0, "parked refresh owns its deadline wake");
+            let before = clock.clocks.load(Ordering::SeqCst);
+            let result = {
+                let _later = later.clone().set_current_restricted();
+                let Poll::Ready(result) = refresh.as_mut().poll(&mut task) else {
+                    panic!("second factory poll did not finish the refresh");
+                };
+                assert_eq!(Cx::current().unwrap().runtime_mask, CapMask::all());
+                result
+            };
+            *lock_unpoisoned(&clock.expected) = None;
+            assert!(clock.clocks.load(Ordering::SeqCst) > before);
+            if cancel {
+                assert_eq!(error_code(result.unwrap_err()), Code::Cancelled);
+                assert!(set.is_empty());
+                #[cfg(feature = "full-runtime")]
+                assert!(clock.evidence.load(Ordering::SeqCst) > 0);
+            } else {
+                assert_eq!(result.unwrap().endpoint_count, 1);
+                assert_eq!(set.endpoints(), vec![1]);
+            }
+            drop(refresh);
+            assert_eq!(driver.pending_count(), 0);
+        }));
+        assert!(runtime.shutdown_timeout(WATCHDOG));
+    }
+}
+
+#[test]
 fn native_streaming_owners_survive_empty_discovery_and_client_drop() {
     let runtime = runtime(1);
     let first = TcpListener::bind("127.0.0.1:0").unwrap();

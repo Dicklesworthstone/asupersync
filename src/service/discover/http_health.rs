@@ -269,10 +269,7 @@ impl AsyncHealthProbe<SocketAddr> for HttpHealthProbe {
                 if owner.check::<Infallible>(task).is_err() {
                     return Poll::Ready(ProbeOutcome::Unhealthy);
                 }
-                let result = {
-                    let _current = cx.clone().set_current_restricted();
-                    exchange.as_mut().poll(task)
-                };
+                let result = owner.with_authority(|| exchange.as_mut().poll(task));
                 if owner.check::<Infallible>(task).is_err() {
                     return Poll::Ready(ProbeOutcome::Unhealthy);
                 }

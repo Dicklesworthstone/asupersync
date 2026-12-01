@@ -170,9 +170,8 @@ where
             let result = async {
                 // This immediate phase has its own owner check after invoking
                 // application code. A cancelling factory cannot open a socket.
-                let builder = owned(&cx, &mut owner, async { (self.factory)(endpoint) }).await?;
+                let builder = owned(&mut owner, async { (self.factory)(endpoint) }).await?;
                 let channel = owned(
-                    &cx,
                     &mut owner,
                     builder
                         .max_send_message_size(MAX_HEALTH_RPC_REQUEST_BYTES)
@@ -184,7 +183,6 @@ where
                 let channel = BalancedChannel::new(vec![channel]).ok()?;
                 let client = BalancedGrpcClient::new(channel);
                 let response = owned(
-                    &cx,
                     &mut owner,
                     client.unary(
                         &cx,
@@ -194,7 +192,7 @@ where
                 )
                 .await?
                 .ok()?;
-                let response = owned(&cx, &mut owner, async {
+                let response = owned(&mut owner, async {
                     decode_check_response(response.get_ref())
                 })
                 .await?
@@ -216,7 +214,6 @@ where
 // run after Ready because a factory, timer or I/O callback may cancel an owner
 // or consume its deadline in the same poll.
 async fn owned<T>(
-    cx: &Cx,
     owner: &mut RefreshOwner,
     future: impl Future<Output = T>,
 ) -> Option<T> {
@@ -225,10 +222,7 @@ async fn owned<T>(
         if owner.check::<Infallible>(task).is_err() {
             return Poll::Ready(None);
         }
-        let result = {
-            let _current = cx.clone().set_current_restricted();
-            future.as_mut().poll(task)
-        };
+        let result = owner.with_authority(|| future.as_mut().poll(task));
         if owner.check::<Infallible>(task).is_err() {
             return Poll::Ready(None);
         }

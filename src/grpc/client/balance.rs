@@ -370,7 +370,14 @@ impl<C: Codec> BalancedGrpcClient<C> {
 async fn with_context<T>(cx: &Cx, future: impl Future<Output = T>) -> T {
     let mut future = pin!(future);
     poll_fn(|task| {
-        let _current = cx.clone().set_current_restricted();
+        // Keep the call's identity, cancellation and drivers while respecting
+        // the capabilities of whoever is polling it. Installing a context
+        // replaces the ambient frame; it does not intersect earlier frames.
+        let mut current = cx.clone();
+        if let Some(ambient) = Cx::current() {
+            current.runtime_mask = current.runtime_mask.intersect(ambient.runtime_mask);
+        }
+        let _current = current.set_current_restricted();
         future.as_mut().poll(task)
     })
     .await

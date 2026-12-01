@@ -381,6 +381,52 @@ fn http_readiness_direct_probe_deadline_wakes_parked_response() {
     assert!(runtime.shutdown_timeout(Duration::from_secs(1)));
 }
 
+#[test]
+fn http_probe_clock_callbacks_retain_initial_capabilities_during_native_io() {
+    use crate::cx::cap::{CapMask, CapSet, CapSetRuntimeMask};
+    use crate::time::{TimeSource, TimerDriver};
+    type IoTime = CapSet<false, true, false, true, false>;
+
+    #[derive(Debug, Default)]
+    struct InspectClock(parking_lot::Mutex<Vec<Option<CapMask>>>);
+
+    impl TimeSource for InspectClock {
+        fn now(&self) -> Time {
+            self.0.lock().push(Cx::current().map(|cx| cx.runtime_mask));
+            Time::from_secs(10)
+        }
+    }
+
+    for same_inner in [false, true] {
+        let (address, server) = peer(vec![b"HTTP/1.1 204 No Content\r\n\r\n".to_vec()]);
+        let runtime = runtime(1);
+        runtime.block_on(within(async {
+            let native = Cx::current().unwrap();
+            let clock = Arc::new(InspectClock::default());
+            let timer = TimerDriverHandle::new(Arc::new(TimerDriver::with_clock(clock.clone())));
+            let cx = context(&native, 906, timer.clone(), Budget::INFINITE.with_deadline(Time::from_secs(20)));
+            let ambient = if same_inner {
+                cx.clone()
+            } else {
+                context(&native, 907, timer, Budget::INFINITE)
+            };
+            let probe = HttpHealthProbe::new("ready.local").unwrap();
+            let pending = {
+                let _initial = ambient.restrict::<IoTime>().set_current_restricted();
+                probe.probe(cx, address, HealthProbeKind::http("/ready"))
+            };
+            clock.0.lock().clear();
+            assert_eq!(pending.await, ProbeOutcome::Healthy);
+            assert_eq!(Cx::current().unwrap().runtime_mask, CapMask::all());
+            let observed = clock.0.lock();
+            assert!(!observed.is_empty(), "deadline checkpoints did not consult the clock");
+            assert!(observed.iter().all(|mask| *mask == Some(IoTime::MASK)), "clock callback authority widened: {observed:?}");
+        }));
+        assert_eq!(server.join().unwrap().len(), 1);
+        assert!(runtime.shutdown_timeout(Duration::from_secs(1)));
+    }
+}
+
 #[cfg(feature = "tls")]
 #[test]
 fn https_readiness_preserves_certificate_name_sni_host_and_h1_alpn() {

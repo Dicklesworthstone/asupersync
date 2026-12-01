@@ -6,6 +6,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use crate::channel::OwnedCancelRegistration;
+use crate::cx::cap::CapMask;
 use crate::grpc::Metadata;
 use crate::service::Discover;
 use crate::sync::Notify;
@@ -315,10 +316,13 @@ impl<K: Clone + Eq + Hash + fmt::Debug> DiscoveredChannel<K> {
         };
         let mut operation = pin!(operation);
         poll_fn(|task| {
-            // Observe the real polling owner before source/factory code installs
-            // the explicit restricted context. Each owner keeps its own clock.
-            owner.check(task).map_err(GrpcDiscoveryError::Status)?;
-            operation.as_mut().poll(task)
+            // Preserve the real polling owner's identity so a same-poll
+            // cancellation remains visible after a factory returns. Its
+            // narrowed view also bounds deadline and checkpoint callbacks.
+            with_refresh_poll_context(cx, ambient.as_ref(), || {
+                owner.check(task).map_err(GrpcDiscoveryError::Status)?;
+                operation.as_mut().poll(task)
+            })
         })
         .await
     }
@@ -459,15 +463,32 @@ impl<K: fmt::Debug> fmt::Debug for DiscoveredChannel<K> {
     }
 }
 
+fn refresh_authority(cx: &Cx, ambient: Option<&Cx>, current: Option<&Cx>) -> CapMask {
+    cx.runtime_mask
+        .intersect(ambient.map_or(CapMask::all(), |owner| owner.runtime_mask))
+        .intersect(current.map_or(CapMask::all(), |owner| owner.runtime_mask))
+}
+
+fn with_refresh_poll_context<T>(cx: &Cx, ambient: Option<&Cx>, callback: impl FnOnce() -> T) -> T {
+    let current = Cx::current();
+    let mask = refresh_authority(cx, ambient, current.as_ref());
+    let mut polling = current.unwrap_or_else(|| cx.clone());
+    polling.runtime_mask = mask;
+    let _current = polling.set_current_restricted();
+    callback()
+}
+
 fn with_refresh_context<T>(cx: &Cx, ambient: Option<&Cx>, callback: impl FnOnce() -> T) -> T {
-    let _ambient = ambient.map(|owner| owner.clone().set_current_restricted());
-    let _current = cx.clone().set_current_restricted();
+    // Installing another Cx does not intersect the surrounding TLS frame.
+    // Compute the authority before switching identity to the explicit owner.
+    let mut installed = cx.clone();
+    installed.runtime_mask = refresh_authority(cx, ambient, Cx::current().as_ref());
+    let _current = installed.set_current_restricted();
     callback()
 }
 
 fn check_refresh_context(cx: &Cx) -> Result<(), Status> {
-    let _current = cx.clone().set_current_restricted();
-    check_cancellation(cx)
+    with_refresh_context(cx, None, || check_cancellation(cx))
 }
 
 fn check_refresh_owners(cx: &Cx, ambient: Option<&Cx>) -> Result<(), Status> {
@@ -496,15 +517,18 @@ impl RefreshContext {
     }
 
     fn check(&mut self, task: &mut Context<'_>) -> Result<(), Status> {
-        self.cancellation.refresh(task.waker());
-        if self
-            .deadline
-            .as_mut()
-            .is_some_and(|deadline| Pin::new(deadline).poll_deadline(task).is_ready())
-        {
-            self.deadline = None;
-        }
-        check_refresh_context(self.cancellation.cx())
+        let cx = self.cancellation.cx().clone();
+        with_refresh_context(&cx, None, || {
+            self.cancellation.refresh(task.waker());
+            if self
+                .deadline
+                .as_mut()
+                .is_some_and(|deadline| Pin::new(deadline).poll_deadline(task).is_ready())
+            {
+                self.deadline = None;
+            }
+            check_cancellation(&cx)
+        })
     }
 }
 
@@ -519,7 +543,10 @@ impl RefreshOwner {
         Self {
             caller: RefreshContext::new(cx.clone()),
             ambient: Cx::current()
-                .filter(|current| !Arc::ptr_eq(&current.inner, &cx.inner))
+                .filter(|current| {
+                    !Arc::ptr_eq(&current.inner, &cx.inner)
+                        || current.runtime_mask != cx.runtime_mask
+                })
                 .map(RefreshContext::new),
             poller: None,
         }
@@ -539,6 +566,7 @@ impl RefreshOwner {
         if let Some(current) = current {
             if self.poller.as_ref().is_none_or(|poller| {
                 !Arc::ptr_eq(&current.inner, &poller.cancellation.cx().inner)
+                    || current.runtime_mask != poller.cancellation.cx().runtime_mask
             }) {
                 self.poller = Some(RefreshContext::new(current));
             }

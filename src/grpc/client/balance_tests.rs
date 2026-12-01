@@ -938,6 +938,91 @@ fn poll_under_foreign<F: Future>(
 }
 
 #[test]
+fn unary_callbacks_preserve_polling_capabilities_with_explicit_caller_identity() {
+    use crate::cx::cap::{CapSet, CapSetRuntimeMask};
+
+    type IoTime = CapSet<false, true, false, true, false>;
+
+    fn inspect(owner: crate::types::TaskId) {
+        let current = Cx::current().expect("native unary callback context");
+        assert_eq!(current.task_id(), owner);
+        assert_eq!(current.runtime_mask, IoTime::MASK);
+        let capabilities = current.capabilities();
+        assert!(capabilities.io && capabilities.time);
+        assert!(!capabilities.spawn && !capabilities.remote && !capabilities.entropy);
+        assert!(current.io_driver_handle().is_some());
+        assert!(current.timer_driver().is_some());
+    }
+
+    struct ContextCodec {
+        observed: Arc<AtomicUsize>,
+        owner: crate::types::TaskId,
+    }
+
+    impl Codec for ContextCodec {
+        type Encode = Bytes;
+        type Decode = Bytes;
+        type Error = Infallible;
+
+        fn encode(&mut self, value: &Bytes) -> Result<Bytes, Infallible> {
+            inspect(self.owner);
+            self.observed.fetch_or(4, Ordering::SeqCst);
+            Ok(value.clone())
+        }
+
+        fn decode(&mut self, value: &Bytes) -> Result<Bytes, Infallible> {
+            Ok(value.clone())
+        }
+    }
+
+    let runtime = runtime(1);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    runtime.block_on(Box::pin(async {
+        let cx = Cx::current().unwrap();
+        let original = cx.capabilities();
+        assert!(original.spawn && original.remote && original.entropy);
+        let channel = Channel::builder(format!("http://{}", listener.local_addr().unwrap()))
+            .max_send_message_size(0)
+            .connect()
+            .await
+            .unwrap();
+        let observed = Arc::new(AtomicUsize::new(0));
+        let factory_observed = Arc::clone(&observed);
+        let interceptor_observed = Arc::clone(&observed);
+        let owner = cx.task_id();
+        let client = BalancedGrpcClient::with_codec_factory(
+            BalancedChannel::new(vec![channel]).unwrap(),
+            move || {
+                inspect(owner);
+                factory_observed.fetch_or(1, Ordering::SeqCst);
+                ContextCodec { observed: Arc::clone(&factory_observed), owner }
+            },
+        ).with_interceptor(Callback(move |_: &mut Request<Bytes>| {
+            inspect(owner);
+            interceptor_observed.fetch_or(2, Ordering::SeqCst);
+            Ok(())
+        }));
+        let foreign = Cx::for_testing();
+        {
+            let _poller = foreign.restrict::<IoTime>().set_current_restricted();
+            let before = Cx::current().unwrap();
+            let mut call = pin!(client.unary(&cx, PATH, Request::new(Bytes::from_static(b"x"))));
+            let status = match call.as_mut().poll(&mut Context::from_waker(std::task::Waker::noop())) {
+                Poll::Ready(Err(status)) => status,
+                _ => panic!("size refusal must finish before opening a transport"),
+            };
+            assert_eq!(status.code(), Code::ResourceExhausted);
+            assert_eq!(Cx::current().unwrap().task_id(), before.task_id());
+            assert_eq!(Cx::current().unwrap().runtime_mask, before.runtime_mask);
+        }
+        assert_eq!(observed.load(Ordering::SeqCst), 7, "factory, interceptor and encoder ran");
+        assert_eq!(Cx::current().unwrap().capabilities(), original);
+        assert_no_connection(&listener);
+    }));
+    assert!(runtime.shutdown_timeout(WATCHDOG));
+}
+
+#[test]
 fn pending_unary_keeps_explicit_context_and_cancels_without_endpoint_reselection() {
     let runtime = runtime(2);
     let owner = runtime.request_cx_with_budget(Budget::INFINITE);

@@ -553,3 +553,43 @@ fn direct_native_probe_retains_initial_ambient_and_later_polling_owners() {
         thread.join().unwrap();
     }
 }
+
+#[test]
+fn direct_probe_factory_retains_initial_ambient_capabilities_after_migration() {
+    use crate::cx::cap::{CapSet, CapSetRuntimeMask};
+
+    type IoTime = CapSet<false, true, false, true, false>;
+    for same_inner in [false, true] {
+        let (_runtime, _clock, cx) = fixture();
+        let ambient = if same_inner {
+            cx.clone()
+        } else {
+            context(&cx, cx.timer_driver().unwrap(), 115, Budget::INFINITE)
+        };
+        assert_eq!(Arc::ptr_eq(&cx.inner, &ambient.inner), same_inner);
+        let called = AtomicUsize::new(0);
+        let probe = GrpcHealthProbe::new("svc", |_: SocketAddr| {
+            let current = Cx::current().expect("factory receives its caller context");
+            assert_eq!(current.runtime_mask, IoTime::MASK);
+            let capabilities = current.capabilities();
+            assert!(capabilities.io && capabilities.time);
+            assert!(!capabilities.spawn && !capabilities.remote && !capabilities.entropy);
+            assert!(current.io_driver_handle().is_some());
+            assert!(current.timer_driver().is_some());
+            called.fetch_add(1, Ordering::SeqCst);
+            // Local refusal after observing authority keeps this regression
+            // independent of a network peer or worker scheduling.
+            Channel::builder("http://loopback:50051")
+        }).unwrap();
+        let pending = {
+            let _initial = ambient.restrict::<IoTime>().set_current_restricted();
+            probe.probe(cx.clone(), "127.0.0.1:50051".parse().unwrap(), HealthProbeKind::Grpc)
+        };
+        let _poller = cx.clone().set_current_restricted();
+        let before = Cx::current().unwrap().capabilities();
+        assert!(before.spawn && before.remote && before.entropy);
+        assert_eq!(immediate(pending), ProbeOutcome::Unhealthy);
+        assert_eq!(called.load(Ordering::SeqCst), 1);
+        assert_eq!(Cx::current().unwrap().capabilities(), before);
+    }
+}

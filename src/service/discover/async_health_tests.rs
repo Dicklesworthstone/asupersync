@@ -619,3 +619,120 @@ fn native_tcp_probe_drives_a_real_load_balancer_on_both_runtime_flavors() {
         assert!(runtime.shutdown_timeout(Duration::from_secs(1)));
     }
 }
+
+#[test]
+fn health_source_and_probe_retain_narrow_initial_authority_after_poller_migration() {
+    use crate::cx::cap::{CapSet, CapSetRuntimeMask};
+    type IoTime = CapSet<false, true, false, true, false>;
+
+    struct InspectSource(Arc<Mutex<Vec<CapMask>>>);
+    impl Discover for InspectSource {
+        type Key = usize;
+        type Error = Infallible;
+
+        fn poll_discover(&self) -> Result<Vec<Change<usize>>, Infallible> {
+            self.0.lock().push(Cx::current().unwrap().runtime_mask);
+            Ok(Vec::new())
+        }
+
+        fn endpoints(&self) -> Vec<usize> {
+            self.0.lock().push(Cx::current().unwrap().runtime_mask);
+            vec![1]
+        }
+    }
+
+    for same_inner in [false, true] {
+        let (runtime, _clock, cx) = fixture();
+        let ambient = if same_inner {
+            cx.clone()
+        } else {
+            context(&cx, cx.timer_driver().unwrap(), 190, Budget::INFINITE)
+        };
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let ready = Arc::new(AtomicBool::new(false));
+        let probe_observed = observed.clone();
+        let probe_ready = ready.clone();
+        let health = AsyncHealthDiscovery::new(&cx, InspectSource(observed.clone()), policy(),
+            move |probe_cx: Cx, _: usize, _: HealthProbeKind| {
+                assert_eq!(probe_cx.runtime_mask, IoTime::MASK, "supplied probe context widened");
+                probe_observed.lock().push(Cx::current().unwrap().runtime_mask);
+                let observed = probe_observed.clone();
+                let ready = probe_ready.clone();
+                poll_fn(move |_| {
+                    observed.lock().push(Cx::current().unwrap().runtime_mask);
+                    if ready.load(Ordering::SeqCst) {
+                        Poll::Ready(ProbeOutcome::Healthy)
+                    } else {
+                        Poll::Pending
+                    }
+                })
+            },
+        ).unwrap();
+        let mut refresh = Box::pin(health.refresh(&cx));
+        let mut task = Context::from_waker(Waker::noop());
+        {
+            let _current = ambient.restrict::<IoTime>().set_current_restricted();
+            assert!(refresh.as_mut().poll(&mut task).is_pending());
+        }
+        ready.store(true, Ordering::SeqCst);
+        let report = {
+            let _wide = cx.clone().set_current_restricted();
+            let result = match refresh.as_mut().poll(&mut task) {
+                Poll::Ready(result) => result.unwrap(),
+                Poll::Pending => panic!("ready custom probe did not complete"),
+            };
+            assert_eq!(Cx::current().unwrap().runtime_mask, CapMask::all());
+            result
+        };
+        assert_eq!((report.probed, report.healthy), (1, 1));
+        assert!(observed.lock().len() >= 7);
+        assert!(observed.lock().iter().all(|mask| *mask == IoTime::MASK));
+        drop(refresh);
+        assert!(runtime.shutdown_timeout(Duration::from_secs(1)));
+    }
+}
+
+#[test]
+fn health_restricted_poll_keeps_same_poll_poller_cancellation_visible_before_publication() {
+    use crate::cx::cap::{CapSet, CapSetRuntimeMask};
+    type IoTime = CapSet<false, true, false, true, false>;
+
+    let (runtime, _clock, cx) = fixture();
+    let poller = context(&cx, cx.timer_driver().unwrap(), 191, Budget::INFINITE);
+    let cancel_poller = poller.clone();
+    let ready = Arc::new(AtomicBool::new(false));
+    let probe_ready = ready.clone();
+    let health = AsyncHealthDiscovery::new(&cx, Source::new(vec![1]), policy(),
+        move |_: Cx, _: usize, _: HealthProbeKind| {
+            let ready = probe_ready.clone();
+            let cancel = cancel_poller.clone();
+            poll_fn(move |_| {
+                assert_eq!(Cx::current().unwrap().runtime_mask, IoTime::MASK);
+                if ready.load(Ordering::SeqCst) {
+                    cancel.cancel_with_reason(CancelReason::user("poller cancelled inside readiness callback"));
+                    Poll::Ready(ProbeOutcome::Healthy)
+                } else {
+                    Poll::Pending
+                }
+            })
+        },
+    ).unwrap();
+    let mut refresh = Box::pin(health.refresh(&cx));
+    let mut task = Context::from_waker(Waker::noop());
+    {
+        let _initial = cx.restrict::<IoTime>().set_current_restricted();
+        assert!(refresh.as_mut().poll(&mut task).is_pending());
+    }
+    ready.store(true, Ordering::SeqCst);
+    {
+        let _later = poller.clone().set_current_restricted();
+        assert!(matches!(refresh.as_mut().poll(&mut task), Poll::Ready(Err(AsyncHealthDiscoveryError::Cancelled))));
+    }
+    drop(refresh);
+    assert!(health.endpoints().is_empty());
+    let endpoint = health.endpoint_health(&1).unwrap();
+    assert_eq!(endpoint.probe_count, 0);
+    assert_eq!(endpoint.status, EndpointHealthStatus::Unknown);
+    assert!(!cx.is_cancel_requested());
+    assert!(runtime.shutdown_timeout(Duration::from_secs(1)));
+}

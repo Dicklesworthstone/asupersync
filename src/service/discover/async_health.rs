@@ -64,11 +64,11 @@ impl AsyncHealthProbe<SocketAddr> for TcpHealthProbe {
     }
 
     fn probe(&self, cx: Cx, endpoint: SocketAddr, _kind: HealthProbeKind) -> HealthProbeFuture<'_> {
+        let ambient = Cx::current();
         Box::pin(async move {
             let mut connect = std::pin::pin!(TcpStream::connect_socket_addr(endpoint));
             let result = poll_fn(|task| {
-                let _current = cx.clone().set_current_restricted();
-                connect.as_mut().poll(task)
+                with_health_context(&cx, ambient.as_ref(), |_| connect.as_mut().poll(task))
             })
             .await;
             match result {
@@ -376,11 +376,7 @@ impl<D: Discover, P: AsyncHealthProbe<D::Key>> AsyncHealthDiscovery<D, P> {
         let operation = async {
             let _permit = self.refreshing.acquire(cx, 1).await.map_err(AsyncHealthDiscoveryError::Acquire)?;
             check_owners(cx, ambient.as_ref())?;
-            let (topology, changes) = {
-                let _ambient = ambient.as_ref().map(|owner| owner.clone().set_current_restricted());
-                let _current = cx.clone().set_current_restricted();
-                self.topology()?
-            };
+            let (topology, changes) = with_health_context(cx, ambient.as_ref(), |_| self.topology())?;
             check_owners(cx, ambient.as_ref())?;
             // Custom clocks and checkpoint evidence can call application code.
             // Finish those callbacks before acquiring the health-state lock.
@@ -404,14 +400,12 @@ impl<D: Discover, P: AsyncHealthProbe<D::Key>> AsyncHealthDiscovery<D, P> {
                     let deadline = Sleep::with_timer_driver(
                         self.clock.now() + self.config.probe_timeout, self.clock.clone(),
                     );
-                    let future = {
-                        let _ambient = ambient.as_ref().map(|owner| owner.clone().set_current_restricted());
-                        let _current = cx.clone().set_current_restricted();
+                    let future = with_health_context(cx, ambient.as_ref(), |probe_cx| {
                         self.probe.probe(
-                            Cx::current().unwrap_or_else(|| cx.clone()),
+                            probe_cx,
                             key.clone(), self.config.probe_kind.clone(),
                         )
-                    };
+                    });
                     active.push(PendingProbe { key, identity, future, deadline });
                 }
                 if active.is_empty() {
@@ -425,9 +419,7 @@ impl<D: Discover, P: AsyncHealthProbe<D::Key>> AsyncHealthDiscovery<D, P> {
                         let outcome = if expired {
                             Poll::Ready(ProbeOutcome::Unhealthy)
                         } else {
-                            let _ambient = ambient.as_ref().map(|owner| owner.clone().set_current_restricted());
-                            let _current = cx.clone().set_current_restricted();
-                            probe.future.as_mut().poll(task)
+                            with_health_context(cx, ambient.as_ref(), |_| probe.future.as_mut().poll(task))
                         };
                         check_owners(cx, ambient.as_ref())?;
                         if let Poll::Ready(outcome) = outcome {
@@ -460,11 +452,7 @@ impl<D: Discover, P: AsyncHealthProbe<D::Key>> AsyncHealthDiscovery<D, P> {
                 }
             }
             check_owners(cx, ambient.as_ref())?;
-            let (topology, changes) = {
-                let _ambient = ambient.as_ref().map(|owner| owner.clone().set_current_restricted());
-                let _current = cx.clone().set_current_restricted();
-                self.topology()?
-            };
+            let (topology, changes) = with_health_context(cx, ambient.as_ref(), |_| self.topology())?;
             check_owners(cx, ambient.as_ref())?;
             let mut state = self.state.lock();
             state.reconcile(topology, changes);
@@ -494,7 +482,7 @@ impl<D: Discover, P: AsyncHealthProbe<D::Key>> AsyncHealthDiscovery<D, P> {
             if cx.io_driver_handle().is_none() {
                 return Poll::Ready(Err(AsyncHealthDiscoveryError::Authority("a native I/O driver is required")));
             }
-            operation.as_mut().poll(task)
+            owner.with_poll_authority(|| operation.as_mut().poll(task))
         }).await
     }
 }
@@ -550,10 +538,32 @@ impl<D: Discover + fmt::Debug, P> fmt::Debug for AsyncHealthDiscovery<D, P> {
     }
 }
 
+// Installing a Cx replaces the ambient frame; nested guards alone do not
+// intersect their masks. Preserve the explicit, captured and current polling
+// authorities before invoking callbacks or installing a protocol context.
+fn health_context(cx: &Cx, ambient: Option<&Cx>) -> Cx {
+    let mut restricted = cx.clone();
+    if let Some(ambient) = ambient {
+        restricted.runtime_mask = restricted.runtime_mask.intersect(ambient.runtime_mask);
+    }
+    if let Some(current) = Cx::current() {
+        restricted.runtime_mask = restricted.runtime_mask.intersect(current.runtime_mask);
+    }
+    restricted
+}
+
+fn with_health_context<T>(cx: &Cx, ambient: Option<&Cx>, callback: impl FnOnce(Cx) -> T) -> T {
+    let restricted = health_context(cx, ambient);
+    let _current = restricted.clone().set_current_restricted();
+    callback(restricted)
+}
+
 fn check_context<E>(cx: &Cx) -> Result<(), AsyncHealthDiscoveryError<E>> {
-    let _current = cx.clone().set_current_restricted();
+    let restricted = health_context(cx, None);
+    let mask = restricted.runtime_mask;
+    let _current = restricted.set_current_restricted();
     cx.checkpoint().map_err(|_| AsyncHealthDiscoveryError::Cancelled)?;
-    if !cx.runtime_mask.has(CapMask::IO) || !cx.runtime_mask.has(CapMask::TIME) {
+    if !mask.has(CapMask::IO) || !mask.has(CapMask::TIME) {
         return Err(AsyncHealthDiscoveryError::Authority("both I/O and time capabilities are required"));
     }
     Ok(())
@@ -596,20 +606,53 @@ impl RefreshOwner {
     pub(super) fn new(cx: &Cx) -> Self {
         Self {
             caller: RefreshContext::new(cx.clone()),
-            ambient: Cx::current().filter(|current| !Arc::ptr_eq(&current.inner, &cx.inner)).map(RefreshContext::new),
+            ambient: Cx::current().filter(|current| {
+                !Arc::ptr_eq(&current.inner, &cx.inner) || current.runtime_mask != cx.runtime_mask
+            }).map(RefreshContext::new),
             poller: None,
         }
     }
 
+    pub(super) fn with_authority<T>(&self, callback: impl FnOnce() -> T) -> T {
+        with_health_context(
+            self.caller.cancellation.cx(),
+            self.ambient.as_ref().map(|owner| owner.cancellation.cx()),
+            |_| callback(),
+        )
+    }
+
+    fn with_poll_authority<T>(&self, callback: impl FnOnce() -> T) -> T {
+        let restricted = health_context(
+            self.caller.cancellation.cx(),
+            self.ambient.as_ref().map(|owner| owner.cancellation.cx()),
+        );
+        // The whole refresh must keep the real polling owner visible to its
+        // post-callback cancellation checks. Individual source/probe callbacks
+        // still receive the explicit caller identity through with_health_context.
+        let mut poller = Cx::current().unwrap_or_else(|| restricted.clone());
+        poller.runtime_mask = restricted.runtime_mask;
+        let _current = poller.set_current_restricted();
+        callback()
+    }
+
     pub(super) fn check<E>(&mut self, task: &mut Context<'_>) -> Result<(), AsyncHealthDiscoveryError<E>> {
         let current = Cx::current();
+        // Timer and checkpoint/evidence callbacks need the same intersection
+        // as the probe body. Preserve the real poller for wake registration.
+        let _current = health_context(
+            self.caller.cancellation.cx(),
+            self.ambient.as_ref().map(|owner| owner.cancellation.cx()),
+        ).set_current_restricted();
         if let Some(current) = &current { check_context(current)?; }
         let current = current.filter(|current| {
             !Arc::ptr_eq(&current.inner, &self.caller.cancellation.cx().inner)
                 && !self.ambient.as_ref().is_some_and(|ambient| Arc::ptr_eq(&current.inner, &ambient.cancellation.cx().inner))
         });
         if let Some(current) = current {
-            if self.poller.as_ref().is_none_or(|poller| !Arc::ptr_eq(&current.inner, &poller.cancellation.cx().inner)) {
+            if self.poller.as_ref().is_none_or(|poller| {
+                !Arc::ptr_eq(&current.inner, &poller.cancellation.cx().inner)
+                    || current.runtime_mask != poller.cancellation.cx().runtime_mask
+            }) {
                 self.poller = Some(RefreshContext::new(current));
             }
         } else {
