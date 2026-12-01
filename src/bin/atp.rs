@@ -69,7 +69,8 @@ use asupersync::net::atp::transport_common::metadata::{
     path_is_link_or_reparse, path_is_link_or_reparse_sync,
 };
 use asupersync::net::atp::transport_common::{
-    CompressionLevel, CompressionMode, FilterSet, TransferProgress, plan_transfer,
+    CompressionLevel, CompressionMode, FilterRule, FilterSet, TransferProgress,
+    plan_transfer_filtered,
 };
 use asupersync::net::atp::transport_rq::{
     self, DEFAULT_MAX_FEEDBACK_ROUNDS, DEFAULT_REPAIR_OVERHEAD, DEFAULT_ROUND_TAIL_DRAIN_MS,
@@ -382,6 +383,12 @@ struct SendArgs {
     /// Maximum transfer size in bytes.
     #[arg(long, default_value_t = DEFAULT_MAX_TRANSFER_BYTES)]
     max_bytes: u64,
+    /// Skip matching source paths; repeat for multiple patterns. Basename globs
+    /// match at any depth; a leading or internal / anchors to the source root,
+    /// and a trailing / matches directories. Supports *, ?, and **. Excluded
+    /// directories are not visited. Existing receiver files are not deleted.
+    #[arg(long = "exclude", value_name = "PATTERN", value_parser = parse_exclude_pattern)]
+    exclude: Vec<String>,
     /// Sender bandwidth cap in bytes per second (all transports).
     #[arg(long = "bwlimit", value_name = "BPS")]
     bwlimit_bps: Option<u64>,
@@ -2263,6 +2270,22 @@ fn resolve(target: &str) -> Result<Vec<SocketAddr>, String> {
     }
 }
 
+fn parse_exclude_pattern(pattern: &str) -> Result<String, String> {
+    if pattern.is_empty() || pattern.trim_matches('/').is_empty() {
+        return Err("--exclude requires a nonempty path pattern".to_string());
+    }
+    Ok(pattern.to_string())
+}
+
+fn send_filter(args: &SendArgs) -> FilterSet {
+    FilterSet::with_rules(
+        args.exclude
+            .iter()
+            .map(|pattern| FilterRule::exclude(pattern))
+            .collect(),
+    )
+}
+
 fn run_send(mut args: SendArgs) -> Result<(), String> {
     validate_rq_cdc_delta_options(
         args.transport,
@@ -2318,7 +2341,7 @@ fn run_send(mut args: SendArgs) -> Result<(), String> {
             ));
         }
     }
-    validate_user_transfer_namespace(&args.source)?;
+    validate_user_transfer_namespace_filtered(&args.source, &send_filter(&args))?;
     // `--dry-run` computes the transfer plan from the source and prints it
     // without resolving the target or opening any socket (rsync `--dry-run`).
     if args.dry_run {
@@ -2425,6 +2448,7 @@ fn validate_plaintext_tcp(
 fn run_send_dry_run(args: &SendArgs) -> Result<(), String> {
     let runtime = build_runtime(args.workers)?;
     let source = args.source.clone();
+    let filter = send_filter(args);
     // Use the shared transfer-plan config as the base, then overlay QUIC's
     // explicit xattr opt-in so dry-run reports the same metadata capture policy
     // as the real send. Chunking, symlink/dir/special handling, and hardlink
@@ -2450,18 +2474,19 @@ fn run_send_dry_run(args: &SendArgs) -> Result<(), String> {
             let cx = Cx::current().expect("dry-run cx");
             let transport_integrity = if let Some(rq_cfg) = rq_cfg.as_ref() {
                 let (flat_merkle_root_hex, metadata_commitment_hex) =
-                    transport_rq::source_integrity_roots(&cx, &source, rq_cfg)
+                    transport_rq::source_integrity_roots_filtered(&cx, &source, rq_cfg, &filter)
                         .await
                         .map_err(|error| error.to_string())?;
                 Some((flat_merkle_root_hex, Some(metadata_commitment_hex)))
             } else {
                 #[cfg(feature = "tls")]
                 if let Some(quic_cfg) = quic_cfg.as_ref() {
-                    let roots = asupersync::net::atp::transport_quic::source_integrity_roots(
-                        &cx, &source, quic_cfg,
-                    )
-                    .await
-                    .map_err(|error| error.to_string())?;
+                    let roots =
+                        asupersync::net::atp::transport_quic::source_integrity_roots_filtered(
+                            &cx, &source, quic_cfg, &filter,
+                        )
+                        .await
+                        .map_err(|error| error.to_string())?;
                     Some(roots)
                 } else {
                     None
@@ -2469,12 +2494,13 @@ fn run_send_dry_run(args: &SendArgs) -> Result<(), String> {
                 #[cfg(not(feature = "tls"))]
                 None
             };
-            let plan = plan_transfer(
+            let plan = plan_transfer_filtered(
                 &cx,
                 &source,
                 cfg.chunk_size,
                 &plan_metadata_policy,
                 plan_preserve_hardlinks,
+                &filter,
             )
             .await
             .map_err(|error| error.to_string())?;
@@ -3945,7 +3971,7 @@ fn run_bond_pull(mut args: BondPullArgs) -> Result<(), String> {
 /// The bonding invariant (z01bbr Phase A) is that every donor and the receiver
 /// agree on the exact same object so a `(sbn, esi)` pair names the same bytes
 /// everywhere. This derivation is a pure function of the source bytes plus the
-/// agreed `(symbol_size, max_block_size)` params: [`plan_transfer`] makes the
+/// agreed `(symbol_size, max_block_size)` params: [`plan_transfer_filtered`] makes the
 /// same deterministic sorted walk + streaming SHA-256 pass a real send commits
 /// (byte-identical trees at different absolute roots and on different operating
 /// systems produce identical plans),
@@ -4417,6 +4443,7 @@ fn send_to_addr_with_transport(
 
     let source = args.source.clone();
     let peer_id = args.peer_id.clone();
+    let filter = send_filter(args);
     match transport {
         Transport::Auto => Err(SendTransportFailure::fatal(
             "internal error: auto is a selector, not a concrete transport",
@@ -4432,7 +4459,6 @@ fn send_to_addr_with_transport(
             let report: SendReport = runtime
                 .block_on(runtime.handle().spawn(async move {
                     let cx = Cx::current().expect("sender cx");
-                    let filter = FilterSet::new();
                     transport_tcp::send_path_with_options(
                         &cx,
                         addr,
@@ -4495,8 +4521,8 @@ fn send_to_addr_with_transport(
             let report = runtime
                 .block_on(runtime.handle().spawn(async move {
                     let cx = Cx::current().expect("sender cx");
-                    transport_rq::send_path_with_options(
-                        &cx, addr, &source, cfg, &peer_id, options,
+                    transport_rq::send_path_with_options_filtered(
+                        &cx, addr, &source, cfg, &peer_id, options, &filter,
                     )
                     .await
                 }))
@@ -4527,8 +4553,8 @@ fn send_to_addr_with_transport(
                 let outcome = runtime
                     .block_on(runtime.handle().spawn(async move {
                         let cx = Cx::current().expect("sender cx");
-                        asupersync::net::atp::transport_quic::send_path_with_options_and_limiter_report(
-                            &cx, addr, &source, cfg, &peer_id, options,
+                        asupersync::net::atp::transport_quic::send_path_with_options_and_limiter_report_filtered(
+                            &cx, addr, &source, cfg, &peer_id, options, &filter,
                         )
                         .await
                     }))
@@ -5255,14 +5281,46 @@ fn cli_quic_delta_enabled(no_delta: bool) -> bool {
     !no_delta
 }
 
+#[cfg(test)]
 fn validate_user_transfer_namespace(source: &Path) -> Result<(), String> {
-    validate_user_transfer_namespace_entry(source, true)
+    validate_user_transfer_namespace_filtered(source, &FilterSet::new())
+}
+
+fn validate_user_transfer_namespace_filtered(
+    source: &Path,
+    filter: &FilterSet,
+) -> Result<(), String> {
+    validate_user_transfer_namespace_entry(source, "", filter)
 }
 
 fn validate_user_transfer_namespace_entry(
     path: &Path,
-    inspect_children: bool,
+    rel_path: &str,
+    filter: &FilterSet,
 ) -> Result<(), String> {
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|err| format!("inspect source namespace {}: {err}", path.display()))?;
+    let is_directory = metadata.is_dir()
+        && !path_is_link_or_reparse_sync(path)
+            .map_err(|err| format!("inspect source namespace {}: {err}", path.display()))?;
+    let is_root = rel_path.is_empty();
+    let filter_path = if is_root {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("transfer")
+    } else {
+        rel_path
+    };
+    if (!is_root || !is_directory) && !filter.is_included(filter_path, is_directory) {
+        if is_root {
+            return Err(format!(
+                "source file is excluded by --exclude: {}",
+                path.display()
+            ));
+        }
+        return Ok(());
+    }
+
     if let Some(name) = path.file_name().and_then(|name| name.to_str())
         && delta_internal_name(name).is_some()
     {
@@ -5271,16 +5329,7 @@ fn validate_user_transfer_namespace_entry(
             path.display()
         ));
     }
-
-    if !inspect_children {
-        return Ok(());
-    }
-    let metadata = fs::symlink_metadata(path)
-        .map_err(|err| format!("inspect source namespace {}: {err}", path.display()))?;
-    if !metadata.is_dir()
-        || path_is_link_or_reparse_sync(path)
-            .map_err(|err| format!("inspect source namespace {}: {err}", path.display()))?
-    {
+    if !is_directory {
         return Ok(());
     }
 
@@ -5289,7 +5338,16 @@ fn validate_user_transfer_namespace_entry(
     for entry in entries {
         let entry = entry
             .map_err(|err| format!("read source namespace entry {}: {err}", path.display()))?;
-        validate_user_transfer_namespace_entry(&entry.path(), true)?;
+        let name = entry.file_name();
+        // Match the same lossy spelling as source discovery before its strict
+        // Unicode/portable-name validation. An excluded node is never opened.
+        let name = name.to_string_lossy();
+        let child_rel = if rel_path.is_empty() {
+            name.to_string()
+        } else {
+            format!("{rel_path}/{name}")
+        };
+        validate_user_transfer_namespace_entry(&entry.path(), &child_rel, filter)?;
     }
     Ok(())
 }
@@ -16354,3 +16412,7 @@ mod serve_stop_tests {
         assert_eq!(accepted, Err(std::io::ErrorKind::Interrupted));
     }
 }
+
+#[cfg(test)]
+#[path = "atp/source_filter_tests.rs"]
+mod source_filter_tests;
