@@ -942,3 +942,65 @@ fn checkpoint_deserialization_validates_field_bounds() {
     let restored = ReplayCheckpoint::from_bytes(&bytes).unwrap();
     assert_eq!(restored.created_at, 0);
 }
+
+#[test]
+fn evidence_replayer_retries_identical_chunk_and_keeps_read_ahead() {
+    let temp = NamedTempFile::new().unwrap();
+    let events = sample_events(7);
+    write_trace(temp.path(), &TraceMetadata::new(42), &events).unwrap();
+    let mut reader = StreamingReplayer::open(temp.path()).unwrap();
+    let frame_len = 4 + rmp_serde::to_vec(&events[0]).unwrap().len();
+    let config = TraceEvidenceStreamConfig::new()
+        .with_max_chunk_bytes(frame_len * 2)
+        .with_overflow_policy(EvidenceOverflowPolicy::Error);
+    let mut streamer = TraceEvidenceStreamer::new(config);
+    let mut sink = CapturingEvidenceSink::with_backpressure_after_chunks(1);
+    assert!(matches!(
+        streamer.stream_replayer(&mut reader, &mut sink),
+        Err(StreamingReplayError::EvidenceBackpressure { sequence: 2 })
+    ));
+    assert_eq!(reader.events_consumed(), 5);
+    let refused = streamer.chunk.clone();
+    assert!(matches!(
+        streamer.stream_replayer(&mut reader, &mut sink),
+        Err(StreamingReplayError::EvidenceBackpressure { sequence: 2 })
+    ));
+    assert_eq!(reader.events_consumed(), 5);
+    sink.backpressure_after_chunks = None;
+    let stats = streamer.stream_replayer(&mut reader, &mut sink).unwrap();
+    assert_eq!(sink.chunks[1].2, refused);
+    assert_eq!(sink.decoded_ticks(), (0..7).collect::<Vec<_>>());
+    assert_eq!((stats.records_seen, stats.records_emitted, stats.records_dropped), (7, 7, 0));
+}
+
+#[test]
+fn oversized_evidence_preserves_the_prefix_and_splits_sequence_gaps() {
+    let small = ReplayEvent::RngValue { value: 1 };
+    let large = ReplayEvent::TaskScheduled {
+        task: CompactTaskId(u64::MAX),
+        at_tick: u64::MAX,
+    };
+    let max = 4 + rmp_serde::to_vec(&large).unwrap().len() - 1;
+    assert!(4 + rmp_serde::to_vec(&small).unwrap().len() <= max);
+    for policy in [EvidenceOverflowPolicy::DropNewest, EvidenceOverflowPolicy::Stop] {
+        let config = TraceEvidenceStreamConfig::new()
+            .with_max_chunk_bytes(max)
+            .with_overflow_policy(policy);
+        let mut streamer = TraceEvidenceStreamer::new(config);
+        let mut sink = CapturingEvidenceSink::default();
+        let stats = streamer.stream_events([&small, &large, &small], &mut sink).unwrap();
+        let sequences: Vec<_> = sink.chunks.iter().map(|(seq, count, _)| (*seq, *count)).collect();
+        if policy == EvidenceOverflowPolicy::Stop {
+            assert_eq!(sequences, [(0, 1)]);
+        } else {
+            assert_eq!(sequences, [(0, 1), (2, 1)]);
+        }
+        assert_eq!(stats.records_seen, stats.records_dropped + stats.records_emitted);
+        assert_eq!(stats.records_dropped, 1);
+    }
+
+    let mut scratch = Vec::new();
+    let actual = encode_evidence_record(&large, &mut scratch, 5).unwrap();
+    assert_eq!(actual, 4 + rmp_serde::to_vec(&large).unwrap().len());
+    assert!(scratch.len() <= 1);
+}

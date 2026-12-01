@@ -236,6 +236,51 @@ pub struct TraceEvidenceStreamStats {
     pub max_buffered_bytes: usize,
 }
 
+/// Encode the canonical payload once. Count all serialized bytes for exact
+/// overflow diagnostics, but retain only bytes that could fit in the frame.
+fn encode_evidence_record(
+    event: &ReplayEvent,
+    payload: &mut Vec<u8>,
+    max_frame: usize,
+) -> StreamingReplayResult<usize> {
+    struct BoundedPayload<'a> {
+        bytes: &'a mut Vec<u8>,
+        len: usize,
+        limit: usize,
+    }
+
+    impl io::Write for BoundedPayload<'_> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.len = self.len.saturating_add(buf.len());
+            if self.len <= self.limit {
+                self.bytes.extend_from_slice(buf);
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    payload.clear();
+    let mut output = BoundedPayload {
+        bytes: payload,
+        len: 0,
+        limit: max_frame.saturating_sub(4).min(u32::MAX as usize),
+    };
+    event
+        .serialize(&mut rmp_serde::Serializer::new(&mut output))
+        .map_err(|err| StreamingReplayError::Serialize(err.to_string()))?;
+    if output.len > u32::MAX as usize {
+        return Err(StreamingReplayError::EvidenceRecordTooLarge {
+            actual: output.len,
+            max: u32::MAX as usize,
+        });
+    }
+    Ok(output.len.saturating_add(4))
+}
+
 /// Bounded-copy evidence streamer for replay events.
 ///
 /// Events are encoded into a reusable scratch buffer, framed with a 4-byte
@@ -246,6 +291,8 @@ pub struct TraceEvidenceStreamer {
     config: TraceEvidenceStreamConfig,
     chunk: Vec<u8>,
     event: Vec<u8>,
+    staged: Option<(u64, usize)>,
+    retry_flush: bool,
     first_sequence_in_chunk: u64,
     pending_records: u64,
     halted: bool,
@@ -263,6 +310,8 @@ impl TraceEvidenceStreamer {
             config,
             chunk: Vec::with_capacity(capacity),
             event: Vec::new(),
+            staged: None,
+            retry_flush: false,
             first_sequence_in_chunk: 0,
             pending_records: 0,
             halted: false,
@@ -287,33 +336,59 @@ impl TraceEvidenceStreamer {
         self.stats.max_buffered_bytes = self.stats.max_buffered_bytes.max(buffered);
     }
 
-    fn encode_event(&mut self, event: &ReplayEvent) -> StreamingReplayResult<usize> {
-        self.event.clear();
-        let mut serializer = rmp_serde::Serializer::new(&mut self.event);
-        event
-            .serialize(&mut serializer)
-            .map_err(|err| StreamingReplayError::Serialize(err.to_string()))?;
+    fn stage(&mut self, event: &ReplayEvent) -> StreamingReplayResult<()> {
+        let sequence = self.stats.records_seen;
+        let record_len = encode_evidence_record(event, &mut self.event, self.config.max_chunk_bytes)?;
+        self.stats.records_seen = self.stats.records_seen.saturating_add(1);
         self.update_buffer_watermark();
-        Ok(4usize.saturating_add(self.event.len()))
+        if record_len > self.config.max_chunk_bytes {
+            self.stats.overflow_events = self.stats.overflow_events.saturating_add(1);
+        }
+        self.staged = Some((sequence, record_len));
+        Ok(())
     }
 
-    fn handle_record_overflow(&mut self, record_len: usize) -> StreamingReplayResult<bool> {
-        self.stats.overflow_events = self.stats.overflow_events.saturating_add(1);
-        match self.config.overflow_policy {
-            EvidenceOverflowPolicy::Stop => {
-                self.halted = true;
+    // A flush can fail after the source has advanced. Keep the exact framed
+    // input in our scratch slot until it is appended or deliberately dropped.
+    fn drain_staged<S: TraceEvidenceSink>(&mut self, sink: &mut S) -> StreamingReplayResult<bool> {
+        if self.retry_flush && !self.flush_pending(sink)? {
+            if self.staged.take().is_some() {
                 self.drop_current_record();
-                Ok(false)
             }
-            EvidenceOverflowPolicy::DropNewest => {
-                self.drop_current_record();
-                Ok(true)
-            }
-            EvidenceOverflowPolicy::Error => Err(StreamingReplayError::EvidenceRecordTooLarge {
-                actual: record_len,
-                max: self.config.max_chunk_bytes,
-            }),
+            return Ok(false);
         }
+        let Some((sequence, record_len)) = self.staged else {
+            return Ok(!self.halted);
+        };
+        if !self.chunk.is_empty()
+            && record_len > self.config.max_chunk_bytes.saturating_sub(self.chunk.len())
+            && !self.flush_pending(sink)?
+        {
+            self.drop_current_record();
+            self.staged = None;
+            return Ok(false);
+        }
+        if record_len > self.config.max_chunk_bytes {
+            self.staged = None;
+            self.drop_current_record();
+            return match self.config.overflow_policy {
+                EvidenceOverflowPolicy::Stop => {
+                    self.halted = true;
+                    Ok(false)
+                }
+                EvidenceOverflowPolicy::DropNewest => Ok(true),
+                EvidenceOverflowPolicy::Error => Err(StreamingReplayError::EvidenceRecordTooLarge {
+                    actual: record_len,
+                    max: self.config.max_chunk_bytes,
+                }),
+            };
+        }
+        if self.chunk.is_empty() {
+            self.first_sequence_in_chunk = sequence;
+        }
+        self.append_encoded_event()?;
+        self.staged = None;
+        Ok(true)
     }
 
     fn append_encoded_event(&mut self) -> StreamingReplayResult<()> {
@@ -361,7 +436,12 @@ impl TraceEvidenceStreamer {
             payload: &self.chunk,
         };
 
-        match sink.push_trace_evidence(chunk)? {
+        // A failed call or explicit backpressure does not acknowledge bytes.
+        // Retry the identical chunk before allowing any later input to join it.
+        self.retry_flush = true;
+        let decision = sink.push_trace_evidence(chunk)?;
+        self.retry_flush = false;
+        match decision {
             EvidenceSinkDecision::Accepted => {
                 self.stats.records_emitted = self.stats.records_emitted.saturating_add(records);
                 self.stats.bytes_emitted = self.stats.bytes_emitted.saturating_add(len as u64);
@@ -382,6 +462,7 @@ impl TraceEvidenceStreamer {
                         Ok(true)
                     }
                     EvidenceOverflowPolicy::Error => {
+                        self.retry_flush = true;
                         Err(StreamingReplayError::EvidenceBackpressure {
                             sequence: first_sequence,
                         })
@@ -398,6 +479,10 @@ impl TraceEvidenceStreamer {
 
     /// Streams replay events from an iterator to a sink.
     ///
+    /// To retry after backpressure with the error policy, pass a borrowed
+    /// iterator and continue with the same iterator and streamer. The streamer
+    /// retries the refused chunk and its read-ahead before requesting more input.
+    ///
     /// # Errors
     ///
     /// Returns an error if serialization fails or if the configured policy
@@ -411,40 +496,20 @@ impl TraceEvidenceStreamer {
         I: IntoIterator<Item = &'a ReplayEvent>,
         S: TraceEvidenceSink,
     {
-        if self.halted {
+        if !self.drain_staged(sink)? {
             return Ok(self.stats);
         }
-
         for event in events {
-            let sequence = self.stats.records_seen;
-            self.stats.records_seen = self.stats.records_seen.saturating_add(1);
-
-            let record_len = self.encode_event(event)?;
-            if record_len > self.config.max_chunk_bytes {
-                if !self.handle_record_overflow(record_len)? {
-                    return Ok(self.stats);
-                }
-                continue;
-            }
-
-            if !self.chunk.is_empty()
-                && self.chunk.len().saturating_add(record_len) > self.config.max_chunk_bytes
-                && !self.flush_pending(sink)?
-            {
-                self.drop_current_record();
+            self.stage(event)?;
+            if !self.drain_staged(sink)? {
                 return Ok(self.stats);
             }
-
-            if self.chunk.is_empty() {
-                self.first_sequence_in_chunk = sequence;
-            }
-            self.append_encoded_event()?;
         }
-
         self.finish(sink)
     }
 
     /// Streams all remaining events from a [`StreamingReplayer`] to a sink.
+    /// Retry a backpressure error with the same streamer and replayer.
     ///
     /// # Errors
     ///
@@ -457,36 +522,15 @@ impl TraceEvidenceStreamer {
     where
         S: TraceEvidenceSink,
     {
-        if self.halted {
+        if !self.drain_staged(sink)? {
             return Ok(self.stats);
         }
-
         while let Some(event) = replayer.next_event()? {
-            let sequence = self.stats.records_seen;
-            self.stats.records_seen = self.stats.records_seen.saturating_add(1);
-
-            let record_len = self.encode_event(&event)?;
-            if record_len > self.config.max_chunk_bytes {
-                if !self.handle_record_overflow(record_len)? {
-                    return Ok(self.stats);
-                }
-                continue;
-            }
-
-            if !self.chunk.is_empty()
-                && self.chunk.len().saturating_add(record_len) > self.config.max_chunk_bytes
-                && !self.flush_pending(sink)?
-            {
-                self.drop_current_record();
+            self.stage(&event)?;
+            if !self.drain_staged(sink)? {
                 return Ok(self.stats);
             }
-
-            if self.chunk.is_empty() {
-                self.first_sequence_in_chunk = sequence;
-            }
-            self.append_encoded_event()?;
         }
-
         self.finish(sink)
     }
 
@@ -500,11 +544,9 @@ impl TraceEvidenceStreamer {
     where
         S: TraceEvidenceSink,
     {
-        if self.halted {
-            return Ok(self.stats);
+        if self.drain_staged(sink)? {
+            self.flush_pending(sink)?;
         }
-
-        let _ = self.flush_pending(sink)?;
         Ok(self.stats)
     }
 }
