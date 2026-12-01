@@ -219,6 +219,212 @@ fn exact_cli_refuses_unsupported_models_and_preserves_real_workload_failures() {
 }
 
 #[test]
+fn exact_cli_exports_a_complete_run_and_replays_its_saved_seed_in_a_new_process() {
+    let dir = directory("portable_schedule");
+    let path = exact_workload(&dir);
+    let schedule = dir.join("selected.schedule");
+    let explored = run(
+        "explore",
+        &path,
+        false,
+        &[
+            "--exact",
+            "--max-runs",
+            "1",
+            "--seed",
+            "23",
+            "--schedule-out",
+            schedule.to_str().unwrap(),
+        ],
+    );
+    assert!(!explored.status.success(), "the search remains incomplete");
+    let source: Value = serde_json::from_slice(&explored.stdout).unwrap();
+    assert_eq!(source["seed"], 23);
+    assert_eq!(source["termination"], "run_limit");
+    assert_eq!(source["runs"][0]["complete_receipt"], true);
+    let original_bytes = fs::read(&schedule).expect("complete run survives a partial search");
+    let replay = successful_json(&run(
+        "replay",
+        &path,
+        false,
+        &["--schedule", schedule.to_str().unwrap()],
+    ));
+    assert_eq!(replay["schema"], "scenario-schedule-replay-v1");
+    assert_eq!(replay["passed"], true);
+    assert_eq!(replay["seed"], 23, "the YAML's seed is 17");
+    assert_eq!(replay["schedule_hash"], source["runs"][0]["schedule_hash"]);
+    assert_eq!(replay["steps"], source["runs"][0]["steps"]);
+    assert_eq!(replay["dispatches"], source["runs"][0]["dispatches"]);
+
+    let overwrite = run(
+        "explore",
+        &path,
+        false,
+        &["--exact", "--schedule-out", schedule.to_str().unwrap()],
+    );
+    assert!(!overwrite.status.success());
+    assert!(String::from_utf8_lossy(&overwrite.stderr).contains("already exists"));
+    assert_eq!(fs::read(&schedule).unwrap(), original_bytes);
+
+    let changed = fs::read_to_string(&path)
+        .unwrap()
+        .replace("messages: 1", "messages: 2");
+    let changed_path = write(&dir, "changed.yaml", &changed);
+    let mismatch = run(
+        "replay",
+        &changed_path,
+        false,
+        &["--schedule", schedule.to_str().unwrap()],
+    );
+    assert!(!mismatch.status.success());
+    assert!(String::from_utf8_lossy(&mismatch.stderr).contains("workload identity mismatch"));
+    assert!(mismatch.stdout.is_empty(), "no replay verdict exists on rejection");
+
+    for limit in ["--max-dispatches", "--max-steps"] {
+        let bounded = run(
+            "replay",
+            &path,
+            false,
+            &["--schedule", schedule.to_str().unwrap(), limit, "0"],
+        );
+        assert!(!bounded.status.success());
+        assert!(bounded.stdout.is_empty(), "limited replay cannot report success");
+    }
+    let missing_mode = run("explore", &path, false, &["--schedule-out", "unused"]);
+    assert!(!missing_mode.status.success());
+    let missing_schedule = run("replay", &path, false, &["--max-steps", "1"]);
+    assert!(!missing_schedule.status.success());
+}
+
+#[test]
+fn exact_cli_saved_failure_is_executed_again_and_returns_a_fresh_failed_verdict() {
+    let dir = directory("portable_failure");
+    let path = write(
+        &dir,
+        "failure.yaml",
+        "id: portable-failure\nlab: {worker_count: 1}\nchaos: {preset: off}\nparticipants:\n  - name: owner\n    role: supervisor\n    properties: {max_restarts: 0}\n  - name: child\n    role: worker\n    properties: {fail_times: 1}\n",
+    );
+    let schedule = dir.join("failure.schedule");
+    let explored = run(
+        "explore",
+        &path,
+        false,
+        &["--exact", "--schedule-out", schedule.to_str().unwrap()],
+    );
+    assert!(!explored.status.success());
+    let source: Value = serde_json::from_slice(&explored.stdout).unwrap();
+    assert_eq!(source["scenario_failed"], 1);
+    assert_eq!(source["runs"][0]["complete_receipt"], true);
+    assert!(schedule.is_file(), "a failing complete execution is portable");
+    let output = run(
+        "replay",
+        &path,
+        false,
+        &["--schedule", schedule.to_str().unwrap()],
+    );
+    assert!(!output.status.success(), "successful reproduction is still a failure");
+    let replay: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(replay["passed"], false);
+    assert_eq!(replay["lab"]["quiescent"], true);
+    assert!(replay["steps"].as_u64().unwrap() > 0);
+    assert_eq!(replay["schedule_hash"], source["runs"][0]["schedule_hash"]);
+    assert_eq!(
+        replay["lab"]["invariants"],
+        source["runs"][0]["invariant_violations"]
+    );
+    assert!(!replay["lab"]["invariants"].as_array().unwrap().is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("reproduced a scenario failure"));
+}
+
+#[test]
+fn exact_cli_rejects_corrupt_oversized_and_incomplete_schedule_artifacts() {
+    let dir = directory("portable_limits");
+    let path = exact_workload(&dir);
+    let schedule = dir.join("complete.schedule");
+    let explored = run(
+        "explore",
+        &path,
+        false,
+        &[
+            "--exact",
+            "--max-runs",
+            "1",
+            "--schedule-out",
+            schedule.to_str().unwrap(),
+        ],
+    );
+    let source: Value = serde_json::from_slice(&explored.stdout).unwrap();
+    assert_eq!(source["runs"][0]["complete_receipt"], true);
+    let mut corrupt = fs::read(&schedule).unwrap();
+    *corrupt.last_mut().unwrap() ^= 1;
+    let corrupt_path = dir.join("corrupt.schedule");
+    fs::write(&corrupt_path, corrupt).unwrap();
+    let rejected = run(
+        "replay",
+        &path,
+        false,
+        &["--schedule", corrupt_path.to_str().unwrap()],
+    );
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("checksum mismatch"));
+    assert!(rejected.stdout.is_empty());
+    let too_large = run(
+        "replay",
+        &path,
+        false,
+        &[
+            "--schedule",
+            schedule.to_str().unwrap(),
+            "--schedule-max-bytes",
+            "32",
+        ],
+    );
+    assert!(!too_large.status.success());
+    assert!(String::from_utf8_lossy(&too_large.stderr).contains("byte limit"));
+    let too_small = dir.join("too_small.schedule");
+    let output_limited = run(
+        "explore",
+        &path,
+        false,
+        &[
+            "--exact",
+            "--max-runs",
+            "1",
+            "--schedule-out",
+            too_small.to_str().unwrap(),
+            "--schedule-max-bytes",
+            "32",
+        ],
+    );
+    assert!(!output_limited.status.success());
+    assert!(String::from_utf8_lossy(&output_limited.stderr).contains("byte limit"));
+    assert!(!too_small.exists(), "admission precedes output creation");
+
+    let incomplete = dir.join("incomplete.schedule");
+    let checkpoint = dir.join("remaining.checkpoint");
+    let bounded = run(
+        "explore",
+        &path,
+        false,
+        &[
+            "--exact",
+            "--max-steps",
+            "1",
+            "--schedule-out",
+            incomplete.to_str().unwrap(),
+            "--checkpoint-out",
+            checkpoint.to_str().unwrap(),
+        ],
+    );
+    assert!(!bounded.status.success());
+    let report: Value = serde_json::from_slice(&bounded.stdout).unwrap();
+    assert_eq!(report["runs"][0]["complete_receipt"], false);
+    assert!(String::from_utf8_lossy(&bounded.stderr).contains("No complete schedule receipt"));
+    assert!(!incomplete.exists());
+    assert!(checkpoint.is_file(), "the resumable frontier is still preserved");
+}
+
+#[test]
 fn inherited_workload_runs_replays_explores_and_tests_cancellation() {
     let dir = directory("workflow");
     workload(&dir);

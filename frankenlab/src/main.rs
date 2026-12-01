@@ -17,11 +17,12 @@ use asupersync::lab::ldfi::HittingSetBudget;
 use asupersync::lab::ldfi_trace::{
     LdfiReport, TraceLineageConfig, blind_chaos_single_fault_count, ldfi_report, support_graph_for,
 };
+use asupersync::lab::runtime::{ForcedScheduleDecodeLimits, ForcedScheduleLimits};
 use asupersync::lab::scenario::{Scenario, ScenarioLoadLimits};
 use asupersync::lab::scenario_runner::{
     ParticipantBindings, ScenarioCancellationLimits, ScenarioCancellationReport,
     ScenarioExplorationResult, ScenarioRunResult, ScenarioRunner, ScenarioRunnerError,
-    ScenarioScheduleCheckpoint, ScenarioScheduleReport,
+    ScenarioScheduleArtifact, ScenarioScheduleCheckpoint, ScenarioScheduleReport,
 };
 use asupersync::runtime::RuntimeBuilder;
 use asupersync::trace::minimizer::LogicalMinimizerClock;
@@ -68,7 +69,7 @@ enum Command {
     /// Validate a scenario YAML file without executing it
     Validate(ValidateArgs),
 
-    /// Replay a scenario twice and verify determinism
+    /// Replay a saved exact schedule, or run a scenario twice to verify determinism
     Replay(ReplayArgs),
 
     /// Explore seeds or exact scheduler choices to find invariant violations
@@ -128,6 +129,24 @@ struct ReplayArgs {
     /// Quote numeric, boolean and null values used as strings in resolved mode.
     #[arg(long, action = ArgAction::SetTrue)]
     resolve_includes: bool,
+
+    /// Force a complete schedule saved by explore --exact --schedule-out
+    ///
+    /// Uses the saved seed and requires the same effective scenario and code.
+    #[arg(long, value_name = "FILE")]
+    schedule: Option<PathBuf>,
+
+    /// Maximum task polls admitted from a saved schedule (default: 4096)
+    #[arg(long, requires = "schedule")]
+    max_dispatches: Option<usize>,
+
+    /// Maximum steps for forced schedule replay (default: 100000)
+    #[arg(long, requires = "schedule")]
+    max_steps: Option<u64>,
+
+    /// Maximum encoded and decoded schedule bytes (default: 67108864)
+    #[arg(long, requires = "schedule", value_name = "BYTES")]
+    schedule_max_bytes: Option<usize>,
 }
 
 #[derive(Args, Debug)]
@@ -202,6 +221,17 @@ struct ExactExploreArgs {
     /// Maximum encoded and decoded checkpoint bytes (default: 67108864)
     #[arg(long, requires = "exact", value_name = "BYTES")]
     checkpoint_max_bytes: Option<usize>,
+
+    /// Save one complete execution for replay --schedule to a new file
+    ///
+    /// Selects the first complete failing run in this batch, otherwise the first
+    /// complete run. Incomplete runs cannot be saved as replay receipts.
+    #[arg(long, requires = "exact", value_name = "FILE")]
+    schedule_out: Option<PathBuf>,
+
+    /// Maximum encoded schedule output bytes (default: 67108864)
+    #[arg(long, requires = "schedule_out", value_name = "BYTES")]
+    schedule_max_bytes: Option<usize>,
 }
 
 #[derive(Args, Debug)]
@@ -502,6 +532,56 @@ fn cmd_validate(args: ValidateArgs, json: bool) -> Result<(), String> {
 #[allow(clippy::needless_pass_by_value)]
 fn cmd_replay(args: ReplayArgs, json: bool) -> Result<(), String> {
     let scenario = load_scenario(&args.scenario, args.resolve_includes)?;
+    if let Some(path) = &args.schedule {
+        let byte_limit = schedule_byte_limit(args.schedule_max_bytes)?;
+        let max_dispatches = args.max_dispatches.unwrap_or(4096);
+        let artifact = read_schedule_artifact(
+            path,
+            ForcedScheduleDecodeLimits::new(byte_limit, max_dispatches, byte_limit),
+        )?;
+        let report = ScenarioRunner::replay_schedule_artifact(
+            &scenario,
+            &artifact,
+            ForcedScheduleLimits::new(max_dispatches, args.max_steps.unwrap_or(100_000)),
+        )
+        .map_err(|error| error.to_string())?;
+        if json {
+            let mut output = report.to_json();
+            output["scenario"] = serde_json::json!(args.scenario.display().to_string());
+            output["scenario_id"] = serde_json::json!(scenario.id);
+            output["seed"] = serde_json::json!(artifact.schedule().seed());
+            println!("{}", pretty_json_or(&output, "{}"));
+        } else {
+            let status = if report.passed() { "PASS" } else { "FAIL" };
+            println!(
+                "Exact schedule replay: {} [{status}] (seed={}, dispatches={}, schedule_hash={})",
+                scenario.id,
+                artifact.schedule().seed(),
+                report.execution.dispatches,
+                report.execution.schedule_hash,
+            );
+            for violation in &report.lab.invariant_violations {
+                println!("  Invariant: {violation}");
+            }
+            for entry in report
+                .oracle_report
+                .entries
+                .iter()
+                .filter(|entry| !entry.passed)
+            {
+                println!(
+                    "  Oracle {}: {}",
+                    entry.invariant,
+                    entry.violation.as_deref().unwrap_or("failed"),
+                );
+            }
+        }
+        return if report.passed() {
+            Ok(())
+        } else {
+            Err("Exact schedule replay reproduced a scenario failure".to_string())
+        };
+    }
     let result = ScenarioRunner::validate_replay(&scenario).map_err(runner_error_message)?;
 
     if json {
@@ -598,6 +678,77 @@ impl ExactExploreArgs {
             max_dispatches: bytes,
         })
     }
+}
+
+fn schedule_byte_limit(value: Option<usize>) -> Result<usize, String> {
+    let bytes = value.unwrap_or(64 * 1024 * 1024);
+    if bytes == 0 {
+        return Err("--schedule-max-bytes must be positive".to_string());
+    }
+    Ok(bytes)
+}
+
+fn read_schedule_artifact(
+    path: &Path,
+    limits: ForcedScheduleDecodeLimits,
+) -> Result<ScenarioScheduleArtifact, String> {
+    if !fs::metadata(path)
+        .map_err(|error| format!("Cannot inspect schedule {}: {error}", path.display()))?
+        .is_file()
+    {
+        return Err(format!("Schedule {} must be a regular file", path.display()));
+    }
+    let file = fs::File::open(path)
+        .map_err(|error| format!("Cannot open schedule {}: {error}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("Cannot inspect schedule {}: {error}", path.display()))?;
+    if !metadata.is_file() {
+        return Err(format!("Schedule {} must be a regular file", path.display()));
+    }
+    let byte_limit = u64::try_from(limits.max_encoded_bytes)
+        .map_err(|_| "Schedule byte limit is not representable".to_string())?;
+    let read_limit = byte_limit
+        .checked_add(1)
+        .ok_or_else(|| "Schedule byte limit is too large".to_string())?;
+    if metadata.len() > byte_limit {
+        return Err(format!("Schedule {} exceeds its byte limit", path.display()));
+    }
+    let mut bytes = Vec::new();
+    file.take(read_limit)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("Cannot read schedule {}: {error}", path.display()))?;
+    if bytes.len() > limits.max_encoded_bytes {
+        return Err(format!("Schedule {} exceeds its byte limit", path.display()));
+    }
+    ScenarioScheduleArtifact::from_canonical_bytes(&bytes, limits)
+        .map_err(|error| format!("Invalid schedule {}: {error}", path.display()))
+}
+
+fn write_schedule_artifact(
+    path: &Path,
+    artifact: &ScenarioScheduleArtifact,
+    byte_limit: usize,
+) -> Result<(), String> {
+    let bytes = artifact
+        .to_canonical_bytes()
+        .map_err(|error| format!("Cannot encode schedule: {error}"))?;
+    if bytes.len() > byte_limit {
+        return Err(format!("Schedule {} exceeds its byte limit", path.display()));
+    }
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|error| {
+            format!(
+                "Cannot create schedule {}: {error}. Choose a new output path",
+                path.display()
+            )
+        })?;
+    file.write_all(&bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|error| format!("Cannot finish schedule {}: {error}", path.display()))
 }
 
 fn read_schedule_checkpoint(
@@ -768,6 +919,20 @@ fn cmd_explore_exact(
     json: bool,
 ) -> Result<(), String> {
     let checkpoint_limits = args.checkpoint_limits()?;
+    let schedule_bytes = schedule_byte_limit(args.schedule_max_bytes)?;
+    if let Some(path) = &args.schedule_out {
+        if args.checkpoint_out.as_ref() == Some(path) {
+            return Err("Schedule and checkpoint outputs require different paths".to_string());
+        }
+        if path.try_exists().map_err(|error| {
+            format!("Cannot inspect schedule output {}: {error}", path.display())
+        })? {
+            return Err(format!(
+                "Schedule output {} already exists; choose a new output path",
+                path.display()
+            ));
+        }
+    }
     if let Some(path) = &args.checkpoint_out
         && path.try_exists().map_err(|error| {
             format!(
@@ -800,6 +965,32 @@ fn cmd_explore_exact(
         write_schedule_checkpoint(path, &checkpoint, checkpoint_limits)?;
         if !json {
             println!("Checkpoint: {}", path.display());
+        }
+    }
+    if let Some(path) = &args.schedule_out {
+        let selected = report
+            .runs
+            .iter()
+            .enumerate()
+            .find(|(_, run)| run.execution.schedule.is_some() && !run.passed())
+            .or_else(|| {
+                report
+                    .runs
+                    .iter()
+                    .enumerate()
+                    .find(|(_, run)| run.execution.schedule.is_some())
+            })
+            .ok_or_else(|| {
+                "No complete schedule receipt in this batch; no replay artifact was written"
+                    .to_string()
+            })?;
+        let artifact = selected
+            .1
+            .replay_artifact()
+            .map_err(|error| error.to_string())?;
+        write_schedule_artifact(path, &artifact, schedule_bytes)?;
+        if !json {
+            println!("Schedule: {} (execution {})", path.display(), selected.0 + 1);
         }
     }
     schedule_command_result(&report)
