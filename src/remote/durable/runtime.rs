@@ -9,7 +9,8 @@ use super::{
 use crate::cx::Cx;
 use crate::distributed::{ComputationRegistryFingerprint, ComputationSchemaRegistry, HasSchema};
 use crate::remote::{
-    RemoteComputationInvocation, RemoteComputationRegistry, RemoteError, RemoteOutcome,
+    IdempotencyKey, NodeId, RemoteComputationInvocation, RemoteComputationRegistry, RemoteError,
+    RemoteOutcome,
 };
 use crate::sync::{OwnedSemaphorePermit, Semaphore};
 use parking_lot::Mutex;
@@ -63,6 +64,60 @@ struct ConcurrentCalls {
     capacity: Arc<Semaphore>,
     mutation: Arc<Semaphore>,
     limit: usize,
+}
+
+// The durable runner owns request bytes without copying them. Network callers
+// retain their authenticated invocation; trusted local compositions supply an
+// explicitly separate identity without manufacturing an authenticated session.
+trait JournalRequest: Send + 'static {
+    fn computation(&self) -> Option<&str>;
+    fn peer(&self) -> &NodeId;
+    fn key(&self) -> IdempotencyKey;
+    fn input(&self) -> &[u8];
+}
+
+impl JournalRequest for RemoteComputationInvocation {
+    fn computation(&self) -> Option<&str> {
+        Some(self.request().computation.as_str())
+    }
+
+    fn peer(&self) -> &NodeId {
+        self.peer_node()
+    }
+
+    fn key(&self) -> IdempotencyKey {
+        self.request().idempotency_key
+    }
+
+    fn input(&self) -> &[u8] {
+        self.request().input.data()
+    }
+}
+
+#[cfg(feature = "tls")]
+struct LocalJournalRequest {
+    peer: NodeId,
+    key: IdempotencyKey,
+    input: Vec<u8>,
+}
+
+#[cfg(feature = "tls")]
+impl JournalRequest for LocalJournalRequest {
+    fn computation(&self) -> Option<&str> {
+        None
+    }
+
+    fn peer(&self) -> &NodeId {
+        &self.peer
+    }
+
+    fn key(&self) -> IdempotencyKey {
+        self.key
+    }
+
+    fn input(&self) -> &[u8] {
+        &self.input
+    }
 }
 
 impl fmt::Debug for DurableRemoteComputation {
@@ -249,13 +304,55 @@ impl DurableRemoteComputation {
         F: FnOnce(Cx, RemoteComputationInvocation) -> Fut + Send + 'static,
         Fut: Future<Output = RemoteOutcome> + Send + 'static,
     {
+        self.call_request(cx, invocation, move |cx, invocation| async move {
+            Ok(handler(cx, invocation).await)
+        })
+        .await
+    }
+
+    /// Share the journal's execution boundary with trusted in-crate owners.
+    /// This acquires no network authority and creates no remote invocation.
+    /// A handler refusal retains its synced reservation in doubt.
+    #[cfg(feature = "tls")]
+    pub(crate) async fn call_local<F, Fut>(
+        self: &Arc<Self>,
+        cx: &Cx,
+        peer: NodeId,
+        key: IdempotencyKey,
+        input: Vec<u8>,
+        handler: F,
+    ) -> Result<RemoteOutcome, DurableRemoteError>
+    where
+        F: FnOnce(Cx) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<RemoteOutcome, DurableRemoteError>> + Send + 'static,
+    {
+        self.call_request(cx, LocalJournalRequest { peer, key, input }, move |cx, _| {
+            handler(cx)
+        })
+        .await
+    }
+
+    async fn call_request<R, F, Fut>(
+        self: &Arc<Self>,
+        cx: &Cx,
+        invocation: R,
+        handler: F,
+    ) -> Result<RemoteOutcome, DurableRemoteError>
+    where
+        R: JournalRequest,
+        F: FnOnce(Cx, R) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<RemoteOutcome, DurableRemoteError>> + Send + 'static,
+    {
         if cx.checkpoint().is_err() || cx.blocking_pool_handle().is_none() {
             return Err(DurableRemoteError::Unavailable);
         }
-        if invocation.request().computation.as_str() != self.computation {
+        if invocation
+            .computation()
+            .is_some_and(|name| name != self.computation)
+        {
             return Err(DurableRemoteError::Configuration);
         }
-        if invocation.request().input.len() > self.limits.max_input_bytes {
+        if invocation.input().len() > self.limits.max_input_bytes {
             return Err(DurableRemoteError::Limit);
         }
         if self.concurrency.is_some() {
@@ -271,9 +368,9 @@ impl DurableRemoteComputation {
                 }
                 let now = (job.owner.clock)();
                 let decision = job.journal_mut().admit(
-                    invocation.peer_node(),
-                    invocation.request().idempotency_key,
-                    invocation.request().input.data(),
+                    invocation.peer(),
+                    invocation.key(),
+                    invocation.input(),
                     now,
                 )?;
                 Ok((job, invocation, decision))
@@ -299,7 +396,7 @@ impl DurableRemoteComputation {
         if cx.checkpoint().is_err() {
             return Err(DurableRemoteError::Unavailable);
         }
-        let outcome = handler(cx.clone(), invocation).await;
+        let outcome = handler(cx.clone(), invocation).await?;
         // A started terminal append is a commit boundary. Do not add a worker
         // checkpoint or discard its result because cancellation arrived later.
         // If the runtime cannot admit this job, the persisted reservation fences
@@ -320,15 +417,16 @@ impl DurableRemoteComputation {
         result
     }
 
-    async fn call_concurrent<F, Fut>(
+    async fn call_concurrent<R, F, Fut>(
         self: &Arc<Self>,
         cx: &Cx,
-        invocation: RemoteComputationInvocation,
+        invocation: R,
         handler: F,
     ) -> Result<RemoteOutcome, DurableRemoteError>
     where
-        F: FnOnce(Cx, RemoteComputationInvocation) -> Fut + Send + 'static,
-        Fut: Future<Output = RemoteOutcome> + Send + 'static,
+        R: JournalRequest,
+        F: FnOnce(Cx, R) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<RemoteOutcome, DurableRemoteError>> + Send + 'static,
     {
         let calls = self
             .concurrency
@@ -345,9 +443,9 @@ impl DurableRemoteComputation {
                     }
                     let now = (job.owner.clock)();
                     let decision = job.journal_mut().admit(
-                        invocation.peer_node(),
-                        invocation.request().idempotency_key,
-                        invocation.request().input.data(),
+                        invocation.peer(),
+                        invocation.key(),
+                        invocation.input(),
                         now,
                     )?;
                     Ok((invocation, decision))
@@ -379,7 +477,7 @@ impl DurableRemoteComputation {
         if cx.checkpoint().is_err() {
             return Err(DurableRemoteError::Unavailable);
         }
-        let outcome = handler(cx.clone(), invocation).await;
+        let outcome = handler(cx.clone(), invocation).await?;
         // Contention waits asynchronously. It must never turn an otherwise
         // valid completed effect into an InDoubt fence merely because another
         // key currently owns the journal. Cancellation can still refuse before

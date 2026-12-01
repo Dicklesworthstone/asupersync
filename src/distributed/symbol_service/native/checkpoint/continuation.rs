@@ -442,3 +442,9 @@ mod tests;
 
 mod network;
 pub use network::ContinuationRecoveryError;
+
+mod fenced;
+pub use fenced::{
+    FencedContinuationAuthority, FencedContinuationCompletion, FencedContinuationError,
+    FencedContinuationLimits, FencedContinuationReceipt, FencedContinuationReport,
+};
