@@ -97,6 +97,9 @@ pub enum ScopedJoinBoundedStop {
     Completed,
     /// The explicit owner requested cancellation before ordinary work ended.
     Cancelled(CancelReason),
+    /// The stream has supplied `usize::MAX` inputs. Further receipts could no
+    /// longer be counted. The source is retired without polling another item.
+    InputLimitReached,
     /// Submission or private-region admission refused this pulled input.
     NotAdmitted {
         /// Zero-based position in the lazy input.
@@ -135,6 +138,25 @@ pub struct ScopedJoinBoundedReport<T> {
     /// Largest active window, from pulling an input through its actual close.
     pub max_active: usize,
     /// Owner cancellation observed before return, including during final close.
+    pub owner_cancellation: Option<CancelReason>,
+}
+
+/// Terminal evidence for a bounded join that delivers receipts as subtrees settle.
+#[derive(Debug)]
+#[non_exhaustive]
+#[must_use = "inspect the stop, input panic and owner cancellation"]
+pub struct ScopedJoinBoundedSummary {
+    /// Reason ordinary work stopped; subsequent cleanup cannot rewrite it.
+    pub stop: ScopedJoinBoundedStop,
+    /// Number of inputs pulled, each delivered to the visitor before return.
+    pub pulled: usize,
+    /// Whether the source actually returned EOF.
+    pub input_exhausted: bool,
+    /// First panic in the source or an unused input's destructor.
+    pub input_panic: Option<PanicPayload>,
+    /// Largest number of subtrees admitted but not yet fully settled.
+    pub max_active: usize,
+    /// Owner cancellation observed before return, including during cleanup.
     pub owner_cancellation: Option<CancelReason>,
 }
 
@@ -461,11 +483,59 @@ impl BoundedJoinCancel {
     }
 }
 
-/// Owns all active slots before publication and all collected values until
-/// report transfer. Drop cancels every subtree before either is destroyed.
+// Both APIs share the admission and drain loop. Only the collecting API needs
+// an input-indexed result slot for every pulled input.
+trait BoundedJoinReceipts<T> {
+    type Report;
+    fn opened(&mut self, index: usize);
+    fn settled(&mut self, receipt: ScopedJoinAttempt<T>);
+    fn finish(self, summary: ScopedJoinBoundedSummary) -> Self::Report;
+}
+
+impl<T> BoundedJoinReceipts<T> for Vec<ScopedJoinAttempt<T>> {
+    type Report = ScopedJoinBoundedReport<T>;
+
+    fn opened(&mut self, index: usize) {
+        self.push(empty_attempt(index));
+    }
+
+    fn settled(&mut self, receipt: ScopedJoinAttempt<T>) {
+        let index = receipt.index;
+        self[index] = receipt;
+    }
+
+    fn finish(self, summary: ScopedJoinBoundedSummary) -> Self::Report {
+        ScopedJoinBoundedReport {
+            stop: summary.stop,
+            attempts: self,
+            input_exhausted: summary.input_exhausted,
+            input_panic: summary.input_panic,
+            max_active: summary.max_active,
+            owner_cancellation: summary.owner_cancellation,
+        }
+    }
+}
+
+struct VisitReceipt<V>(V);
+
+impl<T, V: FnMut(ScopedJoinAttempt<T>)> BoundedJoinReceipts<T> for VisitReceipt<V> {
+    type Report = ScopedJoinBoundedSummary;
+
+    fn opened(&mut self, _index: usize) {}
+
+    fn settled(&mut self, receipt: ScopedJoinAttempt<T>) {
+        (self.0)(receipt);
+    }
+
+    fn finish(self, summary: ScopedJoinBoundedSummary) -> Self::Report {
+        summary
+    }
+}
+
+/// Owns active slots before publication. Drop requests every remaining close.
 struct OwnedBoundedJoin<T> {
     branches: BTreeMap<usize, BoundedBranch<T>>,
-    attempts: Vec<ScopedJoinAttempt<T>>,
+    pulled: usize,
     ready: Arc<BoundedJoinReady>,
     running: usize,
     max_active: usize,
@@ -476,7 +546,7 @@ impl<T> OwnedBoundedJoin<T> {
     fn new() -> Self {
         Self {
             branches: BTreeMap::new(),
-            attempts: Vec::new(),
+            pulled: 0,
             ready: Arc::new(BoundedJoinReady::default()),
             running: 0,
             max_active: 0,
@@ -485,12 +555,12 @@ impl<T> OwnedBoundedJoin<T> {
     }
 
     fn insert(&mut self, gateway: &Arc<SpawnGateway>) -> usize {
-        let index = self.attempts.len();
+        let index = self.pulled;
         let waker = Waker::from(Arc::new(BoundedJoinWake {
             index,
             ready: Arc::clone(&self.ready),
         }));
-        self.attempts.push(empty_attempt(index));
+        self.pulled += 1;
         self.branches.insert(
             index,
             BoundedBranch {
@@ -506,8 +576,12 @@ impl<T> OwnedBoundedJoin<T> {
         index
     }
 
-    /// Return admission-refusal and close-unavailable observations separately.
-    fn poll_slot(&mut self, index: usize, gateway: &Arc<SpawnGateway>) -> (bool, bool) {
+    /// A settled receipt contains the independent close result, if available.
+    fn poll_slot(
+        &mut self,
+        index: usize,
+        gateway: &Arc<SpawnGateway>,
+    ) -> (bool, Option<ScopedJoinAttempt<T>>) {
         let slot = self
             .branches
             .get_mut(&index)
@@ -515,7 +589,7 @@ impl<T> OwnedBoundedJoin<T> {
         let mut task = Context::from_waker(&slot.waker);
         let was_running = slot.branch.handle.is_some();
         if !slot.branch.poll_result(&mut task) {
-            return (false, false);
+            return (false, None);
         }
         if was_running {
             self.running -= 1;
@@ -528,9 +602,8 @@ impl<T> OwnedBoundedJoin<T> {
             ))
         });
         let Poll::Ready((region_id, close)) = closing.as_mut().poll(&mut task) else {
-            return (not_started, false);
+            return (not_started, None);
         };
-        let unavailable = matches!(&close, Some(Err(_)));
         slot.branch.receipt.region_id = region_id;
         slot.branch.receipt.close = close;
         {
@@ -542,10 +615,7 @@ impl<T> OwnedBoundedJoin<T> {
             .branches
             .remove(&index)
             .expect("settled slot remains owned");
-        // The placeholder contains no user value. No result is dropped under
-        // the readiness lock, and a result needs neither Clone nor Sync.
-        self.attempts[index] = retired.branch.receipt;
-        (not_started, unavailable)
+        (not_started, Some(retired.branch.receipt))
     }
 
     /// Finish a complete cancellation fanout before polling any more joins.
@@ -782,9 +852,12 @@ where
         Fut: Future<Output = T> + Send + 'static,
         T: Send + 'static,
     {
-        self.join_scoped_source_bounded(limit, factories, |factories| {
-            IteratorJoinSource(factories.into_iter())
-        })
+        self.join_scoped_source_bounded(
+            limit,
+            factories,
+            |factories| IteratorJoinSource(factories.into_iter()),
+            Vec::new(),
+        )
     }
 
     /// Join an asynchronous stream of factories with at most `limit` active subtrees.
@@ -851,21 +924,65 @@ where
         Fut: Future<Output = T> + Send + 'static,
         T: Send + 'static,
     {
-        self.join_scoped_source_bounded(limit, factories, |factories| {
-            StreamJoinSource(Box::pin(factories))
-        })
+        self.join_scoped_source_bounded(
+            limit,
+            factories,
+            |factories| StreamJoinSource(Box::pin(factories)),
+            Vec::new(),
+        )
     }
 
-    fn join_scoped_source_bounded<T, Input, Source, F, Fut>(
+    /// Visit each subtree's final receipt without retaining the history of a stream.
+    ///
+    /// Uses [`Self::join_all_scoped_stream_bounded`]'s admission, cooperative
+    /// polling and cancellation rules. Each synchronous call to `visit` owns
+    /// the next settled receipt, including its input index, task result and
+    /// independent region-close result. Receipts arrive in observed completion
+    /// order, which may differ from input order. The coordinator retains at
+    /// most `limit` active subtrees and their results, even for an unbounded source.
+    /// The source and visitor can borrow caller state. The visitor runs under
+    /// the owner's context, outside scheduler locks, and should return promptly.
+    ///
+    /// Cancellation stops further admission and still delivers the receipts
+    /// of all pulled inputs after their close attempts. If the visitor panics,
+    /// admission and delivery stop. Remaining subtrees are cancelled and
+    /// drained before the original panic resumes. Dropping this future instead
+    /// requests subtree close and returns responsibility for drain to the runtime.
+    pub fn for_each_scoped_receipt_bounded<T, S, F, Fut, V>(
+        &self,
+        limit: NonZeroUsize,
+        factories: S,
+        visit: V,
+    ) -> impl Future<Output = Result<ScopedJoinBoundedSummary, ScopedJoinError>>
+    + use<Caps, T, S, F, Fut, V>
+    where
+        Caps: cap::CapSetRuntimeMask,
+        S: Stream<Item = F>,
+        F: FnOnce(Cx<Caps>) -> Fut + Send + 'static,
+        Fut: Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+        V: FnMut(ScopedJoinAttempt<T>),
+    {
+        self.join_scoped_source_bounded(
+            limit,
+            factories,
+            |factories| StreamJoinSource(Box::pin(factories)),
+            VisitReceipt(visit),
+        )
+    }
+
+    fn join_scoped_source_bounded<T, Input, Source, F, Fut, Receipts>(
         &self,
         limit: NonZeroUsize,
         input: Input,
         into_source: fn(Input) -> Source,
-    ) -> impl Future<Output = Result<ScopedJoinBoundedReport<T>, ScopedJoinError>>
-    + use<Caps, T, Input, Source, F, Fut>
+        mut receipts: Receipts,
+    ) -> impl Future<Output = Result<Receipts::Report, ScopedJoinError>>
+    + use<Caps, T, Input, Source, F, Fut, Receipts>
     where
         Caps: cap::CapSetRuntimeMask,
         Source: BoundedJoinSource<Factory = F>,
+        Receipts: BoundedJoinReceipts<T>,
         F: FnOnce(Cx<Caps>) -> Fut + Send + 'static,
         Fut: Future<Output = T> + Send + 'static,
         T: Send + 'static,
@@ -877,14 +994,14 @@ where
                 let input_panic = catch_unwind(AssertUnwindSafe(|| drop(input)))
                     .err()
                     .map(bounded_input_panic);
-                return Ok(ScopedJoinBoundedReport {
+                return Ok(receipts.finish(ScopedJoinBoundedSummary {
                     stop: ScopedJoinBoundedStop::Cancelled(reason.clone()),
-                    attempts: Vec::new(),
+                    pulled: 0,
                     input_exhausted: false,
                     input_panic,
                     max_active: 0,
                     owner_cancellation: Some(owner_reason(&owner)),
-                });
+                }));
             }
             let gateway = owner
                 .spawn_gateway_handle()
@@ -898,19 +1015,20 @@ where
             let mut inputs = match catch_unwind(AssertUnwindSafe(|| into_source(input))) {
                 Ok(inputs) => Some(inputs),
                 Err(payload) => {
-                    return Ok(ScopedJoinBoundedReport {
+                    return Ok(receipts.finish(ScopedJoinBoundedSummary {
                         stop: ScopedJoinBoundedStop::InputPanicked { next_index: 0 },
-                        attempts: Vec::new(),
+                        pulled: 0,
                         input_exhausted: false,
                         input_panic: Some(bounded_input_panic(payload)),
                         max_active: 0,
                         owner_cancellation: owner.cancel_reason(),
-                    });
+                    }));
                 }
             };
             // Both source containers precede the guard: abandonment cancels
             // all subtrees before either may execute arbitrary destructors.
             let mut unused = None::<F>;
+            let mut visitor_panic = None;
             let mut owned = OwnedBoundedJoin::new();
             let mut waiter = BoundedJoinWait {
                 ready: Arc::clone(&owned.ready),
@@ -939,7 +1057,7 @@ where
                     if let Some(panic) = retire_bounded_input(&mut inputs, &mut unused) {
                         record_bounded_input_panic(
                             panic,
-                            owned.attempts.len(),
+                            owned.pulled,
                             &mut input_panic,
                             &mut stop,
                             &mut cancel,
@@ -955,7 +1073,10 @@ where
                     };
                     remaining -= 1;
                     scan_from = index.saturating_add(1);
-                    let (not_started, unavailable) = owned.poll_slot(index, &gateway);
+                    let (not_started, receipt) = owned.poll_slot(index, &gateway);
+                    let unavailable = receipt
+                        .as_ref()
+                        .is_some_and(|r| matches!(&r.close, Some(Err(_))));
                     observe_bounded_owner(&owner, &mut owner_cancellation, &mut stop, &mut cancel);
                     if stop.is_none() && (not_started || unavailable) {
                         stop = Some(if not_started {
@@ -965,9 +1086,26 @@ where
                         });
                         cancel = Some(BoundedJoinCancel::new(CancelReason::fail_fast()));
                     }
+                    if let Some(receipt) = receipt {
+                        if visitor_panic.is_some() {
+                            contain_callback(&mut visitor_panic, || drop(receipt));
+                        } else if let Err(payload) =
+                            catch_unwind(AssertUnwindSafe(|| receipts.settled(receipt)))
+                        {
+                            visitor_panic = Some(payload);
+                            cancel = Some(BoundedJoinCancel::new(CancelReason::fail_fast()));
+                        }
+                        observe_bounded_owner(
+                            &owner,
+                            &mut owner_cancellation,
+                            &mut stop,
+                            &mut cancel,
+                        );
+                    }
                 }
 
                 while stop.is_none()
+                    && visitor_panic.is_none()
                     && cancel.is_none()
                     && !input_exhausted
                     && owned.branches.len() < limit.get()
@@ -978,6 +1116,11 @@ where
                         break;
                     }
                     remaining -= 1;
+                    if owned.pulled == usize::MAX {
+                        stop = Some(ScopedJoinBoundedStop::InputLimitReached);
+                        input_panic = retire_bounded_input(&mut inputs, &mut unused);
+                        break;
+                    }
                     let next = catch_unwind(AssertUnwindSafe(|| {
                         inputs
                             .as_mut()
@@ -988,7 +1131,7 @@ where
                         Err(payload) => {
                             record_bounded_input_panic(
                                 bounded_input_panic(payload),
-                                owned.attempts.len(),
+                                owned.pulled,
                                 &mut input_panic,
                                 &mut stop,
                                 &mut cancel,
@@ -1012,7 +1155,7 @@ where
                                 {
                                     record_bounded_input_panic(
                                         panic,
-                                        owned.attempts.len(),
+                                        owned.pulled,
                                         &mut input_panic,
                                         &mut stop,
                                         &mut cancel,
@@ -1023,6 +1166,7 @@ where
                         Ok(Poll::Ready(Some(factory))) => {
                             unused = Some(factory);
                             let index = owned.insert(&gateway);
+                            receipts.opened(index);
                             observe_bounded_owner(
                                 &owner,
                                 &mut owner_cancellation,
@@ -1071,12 +1215,16 @@ where
                 if input_exhausted && owned.running == 0 && stop.is_none() {
                     stop = Some(ScopedJoinBoundedStop::Completed);
                 }
-                if cancel.is_none() && stop.is_some() && owned.branches.is_empty() {
+                if cancel.is_none()
+                    && (stop.is_some() || visitor_panic.is_some())
+                    && owned.branches.is_empty()
+                {
                     return Poll::Ready(());
                 }
                 if cancel.is_some()
                     || owned.ready.has_ready()
                     || (stop.is_none()
+                        && visitor_panic.is_none()
                         && !input_exhausted
                         && !source_pending
                         && owned.branches.len() < limit.get())
@@ -1087,14 +1235,17 @@ where
             })
             .await;
             owned.armed = false;
-            Ok(ScopedJoinBoundedReport {
+            if let Some(payload) = visitor_panic {
+                resume_unwind(payload);
+            }
+            Ok(receipts.finish(ScopedJoinBoundedSummary {
                 stop: stop.expect("settled lazy join has a stop"),
-                attempts: std::mem::take(&mut owned.attempts),
+                pulled: owned.pulled,
                 input_exhausted,
                 input_panic,
                 max_active: owned.max_active,
                 owner_cancellation,
-            })
+            }))
         })
     }
 

@@ -5,8 +5,8 @@ use crate::lab::{LabConfig, LabRuntime};
 use crate::record::region::{RegionLimits, RegionState};
 use crate::runtime::spawn_mailbox::SpawnRequestParts;
 use crate::runtime::state::SpawnAdmission;
-use crate::types::{Budget, TaskId};
 use crate::sync::pl::Mutex;
+use crate::types::{Budget, TaskId};
 use std::cell::{Cell, RefCell};
 use std::marker::PhantomPinned;
 use std::rc::Rc;
@@ -84,9 +84,9 @@ fn finish(lab: &mut LabRuntime, root: RegionId, gate: Gate) {
     assert!(lab.state.region(root).is_none());
 }
 
-fn complete<T, F>(lab: &mut LabRuntime, mut future: Pin<&mut F>) -> ScopedJoinBoundedReport<T>
+fn complete<T, F>(lab: &mut LabRuntime, mut future: Pin<&mut F>) -> T
 where
-    F: Future<Output = Result<ScopedJoinBoundedReport<T>, ScopedJoinError>> + ?Sized,
+    F: Future<Output = Result<T, ScopedJoinError>> + ?Sized,
 {
     for _ in 0..2_048 {
         match poll_once(future.as_mut()) {
@@ -1099,11 +1099,13 @@ fn bounded_stream_join_ready_source_yields_and_preserves_order_with_non_sync_res
     let (mut lab, owner, root, gate) = fixture(0x5C_B103);
     let pulls = Arc::new(AtomicUsize::new(0));
     let source = crate::stream::iter(Counted {
-        inner: (0..150).map(|index| move |_body: Cx| async move {
-            MoveOnly {
-                index,
-                value: Cell::new(index * 3),
-                _pinned: PhantomPinned,
+        inner: (0..150).map(|index| {
+            move |_body: Cx| async move {
+                MoveOnly {
+                    index,
+                    value: Cell::new(index * 3),
+                    _pinned: PhantomPinned,
+                }
             }
         }),
         next_calls: Arc::clone(&pulls),
@@ -1241,4 +1243,152 @@ fn bounded_stream_join_unpolled_source_drop_restores_foreign_ambient_context() {
         assert_eq!(control.drops.get(), 1);
         assert_eq!(Cx::current().unwrap().task_id(), foreign.task_id());
     }
+}
+
+#[test]
+fn receipt_visitor_delivers_closed_subtrees_while_the_source_is_idle() {
+    let (mut lab, owner, root, gate) = fixture(0x5C_B106);
+    let control = JoinStreamControl::default();
+    let held = Gate::default();
+    let hold = held.clone();
+    control.items.borrow_mut().push_back(Box::new(move |_| {
+        Box::pin(async move {
+            hold.await;
+            10
+        })
+    }));
+    control
+        .items
+        .borrow_mut()
+        .push_back(Box::new(|_| Box::pin(async { 20 })));
+
+    let received = RefCell::new(Vec::new());
+    let mut group = Box::pin(owner.for_each_scoped_receipt_bounded(
+        limit(2),
+        control.source(&owner),
+        |receipt| {
+            assert_eq!(Cx::current().unwrap().task_id(), owner.task_id());
+            let ScopedJoinTask::Joined(Ok(value)) = receipt.task else {
+                panic!("missing task value");
+            };
+            assert!(matches!(receipt.close, Some(Ok(_))));
+            received
+                .borrow_mut()
+                .push((receipt.index, value, receipt.region_id.unwrap()));
+        },
+    ));
+    let scheduled = Arc::new(Scheduled::default());
+    scheduled.queued.store(true, Ordering::SeqCst);
+    park_scheduled(&mut lab, group.as_mut(), &scheduled);
+    assert_eq!(received.borrow().len(), 1);
+    let (index, value, region) = received.borrow()[0];
+    assert_eq!((index, value), (1, 20));
+    assert!(lab.state.region(region).is_none());
+    assert_eq!(control.drops.get(), 0);
+
+    held.release();
+    control.ended.set(true);
+    control.wake();
+    let summary = complete(&mut lab, group.as_mut());
+    assert!(matches!(summary.stop, ScopedJoinBoundedStop::Completed));
+    assert!(summary.input_exhausted && summary.input_panic.is_none());
+    assert_eq!((summary.pulled, summary.max_active), (2, 2));
+    assert_eq!(received.borrow().len(), 2);
+    let (index, value, region) = received.borrow()[1];
+    assert_eq!((index, value), (0, 10));
+    assert!(lab.state.region(region).is_none());
+    drop(group);
+    finish(&mut lab, root, gate);
+}
+
+#[test]
+fn receipt_visitor_panic_closes_siblings_before_resuming_unwind() {
+    let (mut lab, owner, root, gate) = fixture(0x5C_B107);
+    let control = JoinStreamControl::default();
+    let trigger = Gate::default();
+    let release = trigger.clone();
+    let cleaned = Arc::new(AtomicBool::new(false));
+    let observed = Arc::clone(&cleaned);
+    control.items.borrow_mut().push_back(Box::new(move |body| {
+        Box::pin(async move {
+            body.cancelled().await;
+            observed.store(true, Ordering::SeqCst);
+            1
+        })
+    }));
+    control.items.borrow_mut().push_back(Box::new(move |_| {
+        Box::pin(async move {
+            release.await;
+            2
+        })
+    }));
+    let called = Cell::new(0);
+    let mut group = Box::pin(owner.for_each_scoped_receipt_bounded(
+        limit(2),
+        control.source(&owner),
+        |receipt| {
+            called.set(called.get() + 1);
+            assert_eq!(receipt.index, 1);
+            panic!("receipt observer failure");
+        },
+    ));
+    let scheduled = Arc::new(Scheduled::default());
+    scheduled.queued.store(true, Ordering::SeqCst);
+    park_scheduled(&mut lab, group.as_mut(), &scheduled);
+    trigger.release();
+    let panic = catch_unwind(AssertUnwindSafe(|| complete(&mut lab, group.as_mut())))
+        .expect_err("the original observer panic must reach the caller");
+    assert_eq!(
+        panic.downcast_ref::<&str>(),
+        Some(&"receipt observer failure")
+    );
+    assert_eq!(called.get(), 1);
+    assert!(cleaned.load(Ordering::SeqCst));
+    assert_eq!(lab.state.live_task_count(), 1);
+    assert_eq!(control.drops.get(), 1);
+    drop(group);
+    finish(&mut lab, root, gate);
+}
+
+#[test]
+fn visitor_releases_each_value_and_can_cancel_without_pulling_the_tail() {
+    struct LiveValue(Arc<AtomicUsize>);
+
+    impl Drop for LiveValue {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    let (mut lab, owner, root, gate) = fixture(0x5C_B108);
+    let live = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let source = crate::stream::iter((0..).map(|_| {
+        let live = Arc::clone(&live);
+        let peak = Arc::clone(&peak);
+        move |_: Cx| async move {
+            let now = live.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(now, Ordering::SeqCst);
+            LiveValue(live)
+        }
+    }));
+    let visited = Cell::new(0);
+    let mut group = Box::pin(
+        owner.for_each_scoped_receipt_bounded(limit(1), source, |receipt| {
+            assert_eq!(receipt.index, visited.get());
+            assert!(matches!(receipt.task, ScopedJoinTask::Joined(Ok(_))));
+            visited.set(visited.get() + 1);
+            if visited.get() == 100 {
+                owner.cancel_with_reason(CancelReason::user("enough receipts"));
+            }
+        }),
+    );
+    let summary = complete(&mut lab, group.as_mut());
+    assert!(matches!(summary.stop, ScopedJoinBoundedStop::Cancelled(_)));
+    assert!(!summary.input_exhausted);
+    assert_eq!((summary.pulled, visited.get()), (100, 100));
+    assert_eq!(live.load(Ordering::SeqCst), 0);
+    assert_eq!(peak.load(Ordering::SeqCst), 1);
+    drop(group);
+    finish(&mut lab, root, gate);
 }

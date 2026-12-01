@@ -157,8 +157,8 @@ pub use scoped_hedge::{
 };
 pub use scoped_join::{
     MAX_SCOPED_JOIN_BRANCHES, ScopedJoinAttempt, ScopedJoinBoundedReport, ScopedJoinBoundedStop,
-    ScopedJoinClose, ScopedJoinError, ScopedJoinPairReport, ScopedJoinReport, ScopedJoinStop,
-    ScopedJoinTask,
+    ScopedJoinBoundedSummary, ScopedJoinClose, ScopedJoinError, ScopedJoinPairReport,
+    ScopedJoinReport, ScopedJoinStop, ScopedJoinTask,
 };
 pub use scoped_quorum::{
     MAX_SCOPED_QUORUM_BRANCHES, ScopedQuorumAttempt, ScopedQuorumClose, ScopedQuorumError,
