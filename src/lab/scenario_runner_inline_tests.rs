@@ -3719,3 +3719,211 @@ fn scenario_exploration_result_debug_clone() {
     let dbg = format!("{r2:?}");
     assert!(dbg.contains("ScenarioExplorationResult"));
 }
+
+mod schedule_shrinking {
+    use super::*;
+
+    fn failing_scenario() -> Scenario {
+        let mut scenario = exact_channel_scenario();
+        scenario.id = "shrink-real-channel-and-restart-failure".to_owned();
+        scenario.oracles = vec!["quiescence".to_owned()];
+        scenario.participants.extend([
+            participant_with("owner", "supervisor", "max_restarts", serde_json::json!(0)),
+            participant_with("child", "worker", "fail_times", serde_json::json!(1)),
+        ]);
+        scenario
+    }
+
+    fn capture(scenario: &Scenario, seed: u64) -> ScenarioScheduleArtifact {
+        let report = ScenarioRunner::explore_schedules(
+            scenario,
+            Some(seed),
+            ExactScheduleLimits::new(1, 1024, 128, 1024, 128),
+            true,
+        )
+        .unwrap();
+        assert_eq!(report.runs.len(), 1);
+        report.runs[0].replay_artifact().expect("complete real workload")
+    }
+
+    fn limits() -> ScheduleMinimizerLimits {
+        ScheduleMinimizerLimits {
+            max_source_dispatches: 128,
+            max_attempts: 256,
+            max_work_per_attempt: 1024,
+            max_total_work: 256 * 1024,
+            confirmations: 2,
+        }
+    }
+
+    fn artifact_limits() -> ReproducerLimits {
+        ReproducerLimits {
+            max_encoded_bytes: 1 << 20,
+            max_source_dispatches: 128,
+            max_retained_dispatches: 128,
+            max_decoded_dispatch_bytes: 1 << 20,
+        }
+    }
+
+    fn replay_limits() -> ForcedScheduleCandidateLimits {
+        ForcedScheduleCandidateLimits::new(128, 128, 1024)
+    }
+
+    fn confirmed_original(scenario: &Scenario) -> ScenarioScheduleMinimizationReport {
+        let artifact = capture(scenario, 17);
+        let mut bounds = limits();
+        bounds.max_attempts = bounds.confirmations + 1;
+        ScenarioRunner::minimize_schedule_artifact(
+            scenario,
+            &artifact,
+            bounds,
+            artifact_limits(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn real_channel_polls_shrink_without_losing_the_restart_failure() {
+        init_test("real_channel_polls_shrink_without_losing_the_restart_failure");
+        let scenario = failing_scenario();
+        let mut reduced = None;
+        // A receiver-first Pending poll can be deleted while its later poll
+        // still drains the real channel. Find that source without coupling the
+        // regression to a particular RNG seed-to-choice mapping.
+        for seed in 1..=64 {
+            let source = capture(&scenario, seed);
+            let report = ScenarioRunner::minimize_schedule_artifact(
+                &scenario,
+                &source,
+                limits(),
+                artifact_limits(),
+            )
+            .unwrap();
+            if report.minimized.retained_source_indices().len() < source.schedule().dispatches().len() {
+                reduced = Some((source, report));
+                break;
+            }
+        }
+        let (source, report) = reduced.expect("bounded sweep includes a removable receiver poll");
+        assert!(report.minimized.stats().reductions > 0);
+        assert!(report.minimized.stats().attempts <= limits().max_attempts);
+        assert!(report.minimized.stats().charged_work <= limits().max_total_work);
+        assert_eq!(report.minimized.confirmations(), 2);
+        assert!(report.to_json()["removed_dispatches"].as_u64().unwrap() > 0);
+
+        let bytes = report.reproducer.to_canonical_bytes(1 << 20).unwrap();
+        let decoded = ScheduleReproducer::try_from_canonical_bytes(&bytes, artifact_limits()).unwrap();
+        let replay = ScenarioRunner::replay_schedule_reproducer(&scenario, &decoded, replay_limits()).unwrap();
+        assert!(replay.verified_still_failing());
+        assert!(!replay.source.passed());
+        assert!(replay.execution.lab.quiescent);
+        assert!(replay.execution.lab.steps_total > 0);
+        assert!(!replay.execution.lab.invariant_violations.is_empty());
+        assert_eq!(replay.execution.lab.invariant_violations, replay.source.lab.invariant_violations);
+        assert_eq!(replay.execution.consumed_source_indices.as_slice(), report.minimized.retained_source_indices());
+        assert_eq!(replay.source.execution.dispatches, source.schedule().dispatches().len());
+        assert_eq!(replay.to_json()["failure_key"], report.to_json()["failure_key"]);
+        assert_eq!(replay.to_json()["passed"], false);
+
+        let again = ScenarioRunner::minimize_schedule_artifact(
+            &scenario, &source, limits(), artifact_limits(),
+        ).unwrap();
+        assert_eq!(again.to_json(), report.to_json(), "identical input has deterministic bounded reduction");
+        assert_eq!(again.reproducer.to_canonical_bytes(1 << 20).unwrap(), bytes);
+        crate::test_complete!("real_channel_polls_shrink_without_losing_the_restart_failure");
+    }
+
+    #[test]
+    fn passing_or_changed_scenarios_cannot_be_promoted_into_failing_reproducers() {
+        init_test("passing_or_changed_scenarios_cannot_be_promoted_into_failing_reproducers");
+        let scenario = exact_channel_scenario();
+        let source = capture(&scenario, 17);
+        assert!(matches!(
+            ScenarioRunner::minimize_schedule_artifact(&scenario, &source, limits(), artifact_limits()),
+            Err(ScenarioScheduleMinimizationError::Minimize(ScheduleMinimizerError::NoBaselineFailure))
+        ));
+        let mut changed = scenario.clone();
+        changed.id.push_str("-different-input");
+        assert!(matches!(
+            ScenarioRunner::minimize_schedule_artifact(&changed, &source, limits(), artifact_limits()),
+            Err(ScenarioScheduleMinimizationError::Scenario(ScenarioScheduleError::ReplayWorkloadMismatch))
+        ));
+        let mut invalid = limits();
+        invalid.max_attempts = 0;
+        assert!(matches!(
+            ScenarioRunner::minimize_schedule_artifact(&scenario, &source, invalid, artifact_limits()),
+            Err(ScenarioScheduleMinimizationError::Minimize(ScheduleMinimizerError::InvalidLimit(_)))
+        ));
+        crate::test_complete!("passing_or_changed_scenarios_cannot_be_promoted_into_failing_reproducers");
+    }
+
+    #[test]
+    fn bounded_search_returns_only_confirmed_work_and_replay_enforces_its_own_limits() {
+        init_test("bounded_search_returns_only_confirmed_work_and_replay_enforces_its_own_limits");
+        let scenario = failing_scenario();
+        let report = confirmed_original(&scenario);
+        assert_eq!(report.minimized.stop(), ScheduleMinimizerStop::AttemptLimit);
+        assert_eq!(report.minimized.stats().attempts, 3);
+        assert_eq!(report.minimized.stats().reductions, 0);
+        assert_eq!(report.to_json()["removed_dispatches"], 0);
+        assert_eq!(report.to_json()["verified_still_failing"], true);
+        let replay = ScenarioRunner::replay_schedule_reproducer(
+            &scenario, &report.reproducer, replay_limits(),
+        ).unwrap();
+        assert!(replay.verified_still_failing());
+
+        let mut changed = scenario.clone();
+        changed.participants[0].properties.insert("messages".to_owned(), serde_json::json!(2));
+        assert!(matches!(
+            ScenarioRunner::replay_schedule_reproducer(&changed, &report.reproducer, replay_limits()),
+            Err(ScenarioScheduleMinimizationError::Scenario(ScenarioScheduleError::ReplayWorkloadMismatch))
+        ));
+        for bounds in [
+            ForcedScheduleCandidateLimits::new(128, 128, 0),
+            ForcedScheduleCandidateLimits::new(1, 128, 1024),
+            ForcedScheduleCandidateLimits::new(128, 1, 1024),
+        ] {
+            assert!(ScenarioRunner::replay_schedule_reproducer(&scenario, &report.reproducer, bounds).is_err());
+        }
+        crate::test_complete!("bounded_search_returns_only_confirmed_work_and_replay_enforces_its_own_limits");
+    }
+
+    fn append_checksum(bytes: &mut Vec<u8>) {
+        let mut hash = Sha256::new();
+        hash.update(b"asupersync.lab.schedule-reproducer.v1\0");
+        hash.update(bytes.as_slice());
+        bytes.extend_from_slice(&hash.finalize());
+    }
+
+    #[test]
+    fn integrity_valid_recipes_still_need_the_original_failure_and_complete_execution() {
+        init_test("integrity_valid_recipes_still_need_the_original_failure_and_complete_execution");
+        let scenario = failing_scenario();
+        let report = confirmed_original(&scenario);
+        let encoded = report.reproducer.to_canonical_bytes(1 << 20).unwrap();
+
+        // Checksums are public integrity checks, not evidence that the claimed
+        // failure ran. Re-seal a recipe carrying a different expected failure.
+        let mut wrong_failure = encoded[..encoded.len() - 32].to_vec();
+        wrong_failure[60] ^= 0x80;
+        append_checksum(&mut wrong_failure);
+        let decoded = ScheduleReproducer::try_from_canonical_bytes(&wrong_failure, artifact_limits()).unwrap();
+        assert!(matches!(
+            ScenarioRunner::replay_schedule_reproducer(&scenario, &decoded, replay_limits()),
+            Err(ScenarioScheduleMinimizationError::FailureMismatch { phase: "source" })
+        ));
+
+        // A well-formed empty retained subsequence still leaves all the real
+        // workload alive. It cannot inherit the source's failing verdict.
+        let source_len = usize::try_from(u64::from_le_bytes(encoded[12..20].try_into().unwrap())).unwrap();
+        let mut empty = encoded[..124 + source_len].to_vec();
+        empty[20..28].copy_from_slice(&0_u64.to_le_bytes());
+        append_checksum(&mut empty);
+        let decoded = ScheduleReproducer::try_from_canonical_bytes(&empty, artifact_limits()).unwrap();
+        assert!(matches!(
+            ScenarioRunner::replay_schedule_reproducer(&scenario, &decoded, replay_limits()),
+            Err(ScenarioScheduleMinimizationError::IncompleteReplay)
+        ));
+        crate::test_complete!("integrity_valid_recipes_still_need_the_original_failure_and_complete_execution");
+    }
+}
