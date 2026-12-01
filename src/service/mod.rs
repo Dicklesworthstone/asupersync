@@ -40,6 +40,11 @@ pub use circuit_breaker::{
 pub use concurrency_limit::{ConcurrencyLimit, ConcurrencyLimitError, ConcurrencyLimitLayer};
 #[cfg(not(target_arch = "wasm32"))]
 pub use discover::{AsyncDnsDiscoveryConfig, AsyncDnsDiscoveryError, AsyncDnsServiceDiscovery};
+#[cfg(not(target_arch = "wasm32"))]
+pub use discover::{
+    AsyncHealthConfig, AsyncHealthDiscovery, AsyncHealthDiscoveryError, AsyncHealthProbe,
+    AsyncHealthRefresh, HealthProbeFuture, TcpHealthProbe,
+};
 pub use discover::{
     ActiveHealthConfig, ActiveHealthDiscovery, ActiveHealthDiscoveryError, Change, Discover,
     DnsDiscoveryConfig, DnsDiscoveryError, DnsServiceDiscovery, EndpointHealth,

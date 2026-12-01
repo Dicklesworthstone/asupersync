@@ -30,6 +30,13 @@
 mod async_dns;
 #[cfg(not(target_arch = "wasm32"))]
 pub use async_dns::{AsyncDnsDiscoveryConfig, AsyncDnsDiscoveryError, AsyncDnsServiceDiscovery};
+#[cfg(not(target_arch = "wasm32"))]
+mod async_health;
+#[cfg(not(target_arch = "wasm32"))]
+pub use async_health::{
+    AsyncHealthConfig, AsyncHealthDiscovery, AsyncHealthDiscoveryError, AsyncHealthProbe,
+    AsyncHealthRefresh, HealthProbeFuture, TcpHealthProbe,
+};
 
 use crate::types::Time;
 use parking_lot::{Condvar, Mutex};
