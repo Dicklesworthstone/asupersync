@@ -8,6 +8,8 @@
 //!
 //! - [`StaticList`]: Fixed set of endpoints (no changes).
 //! - [`DnsServiceDiscovery`]: Resolves a hostname via DNS, polling periodically.
+//! - `AsyncDnsServiceDiscovery` (native): Caller-driven async DNS refresh with
+//!   cached, nonblocking discovery snapshots.
 //! - [`ActiveHealthDiscovery`]: Wraps another discovery source with deterministic
 //!   endpoint probes and backoff.
 //!
@@ -23,6 +25,11 @@
 //!
 //! let changes = endpoints.poll_discover();
 //! ```
+
+#[cfg(not(target_arch = "wasm32"))]
+mod async_dns;
+#[cfg(not(target_arch = "wasm32"))]
+pub use async_dns::{AsyncDnsDiscoveryConfig, AsyncDnsDiscoveryError, AsyncDnsServiceDiscovery};
 
 use crate::types::Time;
 use parking_lot::{Condvar, Mutex};

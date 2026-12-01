@@ -831,7 +831,7 @@ fn dns_admitted<T>(placed: Result<Result<T, DnsError>, SpawnError>) -> Result<T,
     placed.unwrap_or_else(|_refused| Err(DnsError::from(refused_io_error())))
 }
 
-fn validate_lookup_hostname(host: &str) -> Result<(), DnsError> {
+pub(crate) fn validate_lookup_hostname(host: &str) -> Result<(), DnsError> {
     // Absolute hostnames may include a trailing root dot, which should not
     // count against the 253-byte hostname limit for validation.
     let validated_host = host.strip_suffix('.').unwrap_or(host);
@@ -1036,7 +1036,7 @@ fn validate_nameserver_addr(nameserver: SocketAddr) -> Result<SocketAddr, DnsErr
     Ok(nameserver)
 }
 
-fn validate_configured_nameservers(
+pub(crate) fn validate_configured_nameservers(
     nameservers: &[SocketAddr],
 ) -> Result<Vec<SocketAddr>, DnsError> {
     let mut validated = Vec::with_capacity(nameservers.len());
@@ -1893,7 +1893,7 @@ fn check_dns_abandoned(stop: Option<&AtomicBool>) -> Result<(), DnsError> {
 /// Parses an IP literal, accepting an IPv6 address in URL brackets
 /// ("[::1]", RFC 3986 section 3.2.2) as `lookup_ip` callers often pass the
 /// host part of a URL.
-fn parse_ip_literal(host: &str) -> Option<IpAddr> {
+pub(crate) fn parse_ip_literal(host: &str) -> Option<IpAddr> {
     match host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
         Some(inner) => inner.parse::<Ipv6Addr>().ok().map(IpAddr::V6),
         None => host.parse().ok(),

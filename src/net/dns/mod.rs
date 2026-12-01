@@ -45,5 +45,9 @@ pub use lookup::{HappyEyeballs, LookupIp, LookupMx, LookupSrv, LookupTxt, MxReco
 #[cfg(any(test, feature = "test-internals"))]
 pub use resolver::parse_resolv_conf_nameservers_for_test;
 pub use resolver::{Resolver, ResolverConfig};
+#[cfg(all(feature = "full-runtime", not(target_arch = "wasm32")))]
+pub(crate) use resolver::{
+    parse_ip_literal, validate_configured_nameservers, validate_lookup_hostname,
+};
 #[cfg(any(test, feature = "test-internals"))]
 pub use resolver::{decode_dns_name_for_fuzz, parse_dns_response_for_fuzz};
