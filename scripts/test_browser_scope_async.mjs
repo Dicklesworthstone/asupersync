@@ -2029,3 +2029,145 @@ test("quorum partial admission rolls back the admitted prefix before callback en
   assert.equal(snapshot().tasks.total, 0);
   unwrap(await scope.closeAsync());
 });
+
+test("task retry snapshots its bounded schedule, joins attempt cleanup and preserves accepted values", async (t) => {
+  const timers = controlledTaskTimers();
+  const { runtime, snapshot } = await fixture(t, { timers });
+  const scope = unwrap(runtime.enterScope("task-retry-schedule"));
+  const cleanup = deferred(), entered = deferred();
+  t.after(() => cleanup.resolve());
+  const value = { outcome: "err", failure: "application value" };
+  const waits = [0, 100], calls = [];
+  const retry = unwrap(scope.retryTask(waits, async (attempt, signal) => {
+    assert.equal(signal.aborted, false);
+    calls.push(attempt);
+    if (attempt === 1) {
+      try { return { kind: "retry", error: "busy" }; }
+      finally { entered.resolve(); await cleanup.promise; }
+    }
+    return attempt === 2 ? { kind: "retry", error: "again" } : { kind: "success", value };
+  }));
+  waits.fill(9);
+  assert.deepEqual(calls, []);
+  await bounded(entered.promise);
+  assert.equal(timers.scheduled.length, 0);
+  cleanup.resolve();
+  await nextTurn();
+  assert.equal(timers.scheduled[0].delay, 0);
+  assert.equal(snapshot().tasks.total, 2);
+  timers.fire();
+  await nextTurn();
+  assert.equal(timers.scheduled[1].delay, 100);
+  timers.fire(timers.scheduled[1]);
+  const result = unwrap(await bounded(retry.completed));
+  assert.deepEqual(calls, [1, 2, 3]);
+  assert.equal(result.status, "succeeded");
+  assert.equal(result.attempts, 3);
+  assert.strictEqual(result.value, value);
+  assert.equal(snapshot().tasks.total, 0);
+  unwrap(await scope.closeAsync());
+});
+
+test("task retry distinguishes exhaustion, permanent failures, thrown callbacks and invalid decisions", async (t) => {
+  const { runtime, snapshot } = await fixture(t);
+  const scope = unwrap(runtime.enterScope("task-retry-terminals"));
+  const error = { code: "unavailable" };
+  for (const [kind, status] of [["failed", "failed"], ["retry", "exhausted"]]) {
+    const task = unwrap(scope.retryTask(kind === "failed" ? [10] : [], () => ({ kind, error })));
+    const result = unwrap(await task.completed);
+    assert.equal(result.status, status);
+    assert.equal(result.attempts, 1);
+    assert.strictEqual(result.error, error);
+  }
+  assert.equal((await unwrap(scope.retryTask([], () => { throw error; })).completed).outcome, "panicked");
+  for (const decision of [null, {}, { kind: "success" }, { kind: "retry" }]) {
+    assert.equal((await unwrap(scope.retryTask([], () => decision)).completed).failure.code, "decode_failure");
+  }
+  const excessive = new Array(64);
+  let reads = 0;
+  Object.defineProperty(excessive, 0, { get() { reads += 1; } });
+  for (const invalid of [excessive, [-1], [0.5], [2_147_483_648], [NaN], {}]) {
+    assert.equal(scope.retryTask(invalid, () => {}).outcome, "err");
+  }
+  assert.equal(reads, 0);
+  assert.equal(snapshot().tasks.total, 0);
+  unwrap(await scope.closeAsync());
+});
+
+test("task retry cancellation revokes the backoff and prevents another invocation", async (t) => {
+  const timers = controlledTaskTimers();
+  const { runtime, snapshot } = await fixture(t, { timers });
+  const scope = unwrap(runtime.enterScope("task-retry-cancel"));
+  let calls = 0;
+  const task = unwrap(scope.retryTask([100], () => { calls += 1; return { kind: "retry", error: null }; }));
+  await nextTurn();
+  assert.equal(timers.pending.size, 1);
+  const late = timers.scheduled[0];
+  unwrap(await bounded(task.cancel()));
+  assert.equal((await task.completed).outcome, "cancelled");
+  assert.equal(timers.pending.size, 0);
+  late.callback();
+  await nextTurn();
+  assert.equal(calls, 1);
+  assert.equal(snapshot().tasks.total, 0);
+  unwrap(await scope.closeAsync());
+});
+
+test("scope close waits for an in-flight retry attempt and fences its next attempt", async (t) => {
+  const timers = controlledTaskTimers(), parked = parkedGroupBranch();
+  const { runtime, snapshot } = await fixture(t, { timers, beforeCleanup: () => parked.cleanup.resolve() });
+  const scope = unwrap(runtime.enterScope("task-retry-owner"));
+  const task = unwrap(scope.retryTask([0], async (_, signal) => {
+    try { await parked.work(signal); }
+    catch { return { kind: "retry", error: "aborted" }; }
+  }));
+  await bounded(parked.entered.promise);
+  const close = scope.closeAsync();
+  await bounded(parked.aborted.promise);
+  assert.equal(snapshot().tasks.total, 1);
+  parked.cleanup.resolve();
+  unwrap(await bounded(close));
+  assert.equal((await task.completed).outcome, "cancelled");
+  assert.equal(timers.scheduled.length, 0);
+  assert.equal(parked.calls(), 1);
+});
+
+test("task retry propagates refused backoff admission through the parent's ABI terminal", async (t) => {
+  const refusal = { outcome: "err", failure: { code: "capability_denied", message: "no backoff", recoverability: "transient" } };
+  const joins = [];
+  const { runtime, snapshot } = await fixture(t, {
+    spawnInterceptor(request) { if (request.label === "browser-task-retry-backoff") return refusal; },
+    joinInterceptor(_, outcome) { joins.push(outcome); },
+  });
+  const scope = unwrap(runtime.enterScope("task-retry-admission"));
+  const task = unwrap(scope.retryTask([0], () => ({ kind: "retry", error: 0 })));
+  assert.strictEqual(await bounded(task.completed), refusal);
+  assert.ok(joins.includes(refusal));
+  assert.equal(snapshot().tasks.total, 0);
+  unwrap(await scope.closeAsync());
+});
+
+test("task retry can retire a refused timer cleanup without repeating user work", async (t) => {
+  const timers = controlledTaskTimers();
+  const clear = timers.clearTimeout;
+  let refusing = true, calls = 0;
+  timers.clearTimeout = handle => {
+    if (refusing) throw new Error("host refused timer retirement");
+    clear(handle);
+  };
+  const { runtime, snapshot } = await fixture(t, { timers, beforeCleanup() { refusing = false; } });
+  const scope = unwrap(runtime.enterScope("task-retry-retire"));
+  const task = unwrap(scope.retryTask([10], () => { calls += 1; return { kind: "retry", error: 1 }; }));
+  await nextTurn();
+  timers.fire();
+  const failure = await bounded(task.completed);
+  assert.equal(failure.outcome, "err");
+  assert.equal(failure.failure.code, "internal_failure");
+  assert.equal(snapshot().tasks.total, 1);
+  refusing = false;
+  unwrap(await bounded(task.cancel()));
+  assert.equal(snapshot().tasks.total, 0);
+  assert.equal(calls, 1);
+  assert.strictEqual(await task.completed, failure);
+  unwrap(await scope.closeAsync());
+});

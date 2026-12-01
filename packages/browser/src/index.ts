@@ -202,6 +202,16 @@ export interface BrowserOperationHandle<T> {
 /** Return every asynchronous effect that this task group must join. */
 export type BrowserTaskWork<T> = (signal: AbortSignal) => T | PromiseLike<T>;
 
+/** Only a returned retry decision permits another invocation. */
+export type BrowserRetryDecision<T, E> =
+  | { readonly kind: "success"; readonly value: T }
+  | { readonly kind: "failed"; readonly error: E }
+  | { readonly kind: "retry"; readonly error: E };
+
+export type BrowserRetryResult<T, E> =
+  | { readonly status: "succeeded"; readonly attempts: number; readonly value: T }
+  | { readonly status: "failed" | "exhausted"; readonly attempts: number; readonly error: E };
+
 export interface BrowserSleepOptions extends BrowserScopeOptions {
   /** Borrowed, unmodified same-realm native signal. Its reason is not inspected. */
   signal?: AbortSignal | null;
@@ -7066,10 +7076,26 @@ function startBrowserOperation<T>(
   label: string | undefined,
   timing?: BrowserOperationTiming,
 ): BrowserOutcome<BrowserOperationHandle<T>> {
+  if (typeof work !== "function") {
+    return OutcomeFactory.err("compatibility_rejected", "permanent", "Expected an operation function and an optional string label.");
+  }
+  return startBrowserOperationWithResult<T, T>(scope, version, signal => work(signal), label, timing, OutcomeFactory.ok);
+}
+
+// Internal operations can return an infrastructure failure from owned work.
+// The public runTask path wraps every user value with OutcomeFactory.ok.
+function startBrowserOperationWithResult<T, R>(
+  scope: CoreRegionHandle,
+  version: AbiVersion | null,
+  work: (signal: AbortSignal, stopping: () => boolean) => T | PromiseLike<T>,
+  label: string | undefined,
+  timing: BrowserOperationTiming | undefined,
+  terminal: (value: T) => BrowserOutcome<R>,
+): BrowserOutcome<BrowserOperationHandle<R>> {
   type Failure = Exclude<BrowserOutcome<never>, { outcome: "ok" }>;
   const scopeKey = browserWebTransportStateKey(scope);
   const unavailable = () => !browserMessageScopeIsTracked(scopeKey) || browserOwnerIsClosing(scopeKey);
-  if (typeof work !== "function" || (label !== undefined && typeof label !== "string")) {
+  if (label !== undefined && typeof label !== "string") {
     return OutcomeFactory.err("compatibility_rejected", "permanent", "Expected an operation function and an optional string label.");
   }
   if (unavailable()) return OutcomeFactory.err("capability_denied", "transient", "Operation owner is closing or unavailable.");
@@ -7149,17 +7175,17 @@ function startBrowserOperation<T>(
   let startupFailure: Failure | null = null;
   let clearDeadline: ((retry: boolean) => Failure | null) | null = null;
   let attempt: Promise<BrowserOutcome<void>> | null = null;
-  let publish!: (outcome: BrowserOutcome<T>) => void;
-  const completed = new Promise<BrowserOutcome<T>>(resolve => { publish = resolve; });
+  let publish!: (outcome: BrowserOutcome<R>) => void;
+  const completed = new Promise<BrowserOutcome<R>>(resolve => { publish = resolve; });
 
   // Defer invoking application code until the task and its cancellation hook
   // are discoverable by both the caller and a reentrant scope/runtime close.
-  const body = Promise.resolve().then(async (): Promise<BrowserOutcome<T>> => {
+  const body = Promise.resolve().then(async (): Promise<BrowserOutcome<R>> => {
     try {
       if (cancelKind === null) {
         if (startupFailure !== null) return startupFailure;
-        const value = await work(signal);
-        if (cancelKind === null) return OutcomeFactory.ok(value);
+        const result = terminal(await work(signal, () => cancelKind !== null));
+        if (cancelKind === null || result.outcome === "err" || result.outcome === "panicked") return result;
       }
     } catch (error) {
       let ownCancellation = false;
@@ -8802,6 +8828,92 @@ export class RegionHandle {
         { kind: "sleep", durationMs, wake, signal });
     } catch {
       return OutcomeFactory.err("compatibility_rejected", "permanent", "Task sleeps require a valid SDK region, duration and options.");
+    }
+  }
+
+  /**
+   * Run one operation with an explicit backoff schedule. For example,
+   * `[50, 200]` allows at most three attempts, waiting 50 then 200 ms after
+   * a retryable result. Zero still yields a host timer turn. The schedule
+   * is snapshotted before admission, with at most 63 delays.
+   *
+   * The callback receives a one-based attempt number and the operation's
+   * AbortSignal. Return a success, a permanent application failure, or a
+   * retry decision. Exhaustion preserves the last retry's error. Exceptions
+   * and ledger or timer failures stop the operation. Return all work that
+   * belongs to the attempt, including cleanup, and retry only operations
+   * whose effects can safely be repeated.
+   *
+   * At most one attempt runs at a time. Owner close or cancel() revokes the
+   * current wait and joins the active callback. Refused timer retirement is
+   * retryable through cancel() or closeAsync() without replaying user work.
+   */
+  retryTask<T, E>(
+    delaysMs: readonly number[],
+    work: (attempt: number, signal: AbortSignal) => BrowserRetryDecision<T, E> | PromiseLike<BrowserRetryDecision<T, E>>,
+    options: BrowserScopeOptions = {},
+  ): BrowserOutcome<BrowserOperationHandle<BrowserRetryResult<T, E>>> {
+    const lane = this.runtime?.laneAvailabilityOutcome("retry a region-owned browser operation");
+    if (lane) return lane;
+    try {
+      if (!Array.isArray(delaysMs) || typeof work !== "function") throw new TypeError();
+      const count = delaysMs.length;
+      if (!Number.isInteger(count) || count < 0 || count > 63) throw new TypeError();
+      const delays: number[] = [];
+      for (let i = 0; i < count; i += 1) {
+        const delay = delaysMs[i];
+        if (!Number.isInteger(delay) || delay < 0 || delay > 2_147_483_647) throw new TypeError();
+        delays.push(delay);
+      }
+      const scope = snapshotRegionHandle(this.core);
+      const version = snapshotOwnerCloseVersion(options.consumerVersion ?? this.consumerVersion);
+      const label = options.label;
+      let pendingSleep: BrowserOperationHandle<void> | null = null;
+      const run = async (signal: AbortSignal, stopping: () => boolean): Promise<BrowserOutcome<BrowserRetryResult<T, E>>> => {
+        for (let attempt = 1; !stopping(); attempt += 1) {
+          const decision = await work(attempt, signal);
+          if (stopping()) break;
+          const kind = decision?.kind;
+          if (kind === "success" && "value" in decision) {
+            return OutcomeFactory.ok(Object.freeze({ status: "succeeded", attempts: attempt, value: decision.value }));
+          }
+          if ((kind !== "retry" && kind !== "failed") || !("error" in decision)) {
+            return OutcomeFactory.err("decode_failure", "permanent", "Browser retry callback returned an invalid decision.");
+          }
+          if (kind === "failed" || attempt > count) {
+            return OutcomeFactory.ok(Object.freeze({
+              status: kind === "failed" ? "failed" : "exhausted", attempts: attempt, error: decision.error,
+            }));
+          }
+          if (stopping()) break;
+          let wake!: () => void;
+          const wait = new Promise<void>(resolve => { wake = resolve; });
+          const sleep = startBrowserOperation(scope, version, () => wait, "browser-task-retry-backoff",
+            { kind: "sleep", durationMs: delays[attempt - 1]!, wake, signal });
+          if (sleep.outcome !== "ok") return sleep;
+          pendingSleep = sleep.value;
+          const elapsed = await pendingSleep.completed;
+          if (elapsed.outcome !== "ok") return elapsed;
+          pendingSleep = null;
+        }
+        // The owner publishes its actual cancellation kind after the body exits.
+        return webTransportCancellationOutcome("operation_cancel", "Browser retry cancelled.");
+      };
+      const parent = startBrowserOperationWithResult(scope, version, run,
+        label === undefined ? "browser-task-retry" : label, undefined, value => value);
+      if (parent.outcome !== "ok") return parent;
+      return OutcomeFactory.ok(Object.freeze({
+        completed: parent.value.completed,
+        async cancel() {
+          // A failed backoff publication may still own a ledger task after
+          // the parent has reported the failure and retired.
+          const [operation, backoff] = await Promise.all([parent.value.cancel(), pendingSleep?.cancel()]);
+          if (backoff?.outcome === "ok") pendingSleep = null;
+          return backoff && backoff.outcome !== "ok" ? backoff : operation;
+        },
+      }));
+    } catch {
+      return OutcomeFactory.err("compatibility_rejected", "permanent", "Task retries require a function, a valid region and 0..63 integer delays from 0 through 2147483647 ms.");
     }
   }
 
