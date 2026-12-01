@@ -6923,3 +6923,257 @@ mod readiness {
         });
     }
 }
+
+
+mod observed_join {
+    use super::*;
+    use crate::sync::atomic::AtomicBool;
+    use crate::types::PanicPayload;
+
+    fn spawn<S: GenServer>(
+        server: S,
+    ) -> (
+        RuntimeState,
+        GenServerHandle<S>,
+        crate::runtime::stored_task::StoredTask,
+    ) {
+        let mut state = RuntimeState::new();
+        let root = state.create_root_region(Budget::INFINITE);
+        let scope = crate::cx::Scope::<FailFast>::new(root, Budget::INFINITE);
+        let (handle, stored) = scope
+            .spawn_gen_server(&mut state, &Cx::for_testing(), server, 4)
+            .unwrap();
+        (state, handle, stored)
+    }
+
+    #[test]
+    fn interrupted_observation_preserves_accepted_call_and_final_server_state() {
+        let (_state, mut handle, mut stored) = spawn(Counter { count: 0 });
+        let reference = handle.server_ref();
+        let server_cx: Cx = Cx::from_inner(handle.inner.upgrade().unwrap());
+        let client = tracked_reply_test_cx();
+        let mut receipt =
+            futures_lite::future::block_on(reference.begin_call(&client, CounterCall::Add(41)))
+                .unwrap();
+        let observer = Cx::for_testing();
+        let mut task = Context::from_waker(Waker::noop());
+
+        drop(handle.observe_join(&observer));
+        let mut dropped = Box::pin(handle.observe_join(&observer));
+        assert!(dropped.as_mut().poll(&mut task).is_pending());
+        drop(dropped);
+        assert!(!server_cx.is_cancel_requested());
+        assert!(observer.inner.read().cancel_waker_registrations.is_empty());
+
+        let mut wait = Box::pin(handle.observe_join(&observer));
+        assert!(wait.as_mut().poll(&mut task).is_pending());
+        observer.cancel_with(CancelKind::User, Some("stop observing server shutdown"));
+        let Poll::Ready(Err(reason)) = wait.as_mut().poll(&mut task) else {
+            panic!("observer cancellation must leave the accepted call intact");
+        };
+        assert_eq!(reason, observer.cancel_reason().unwrap());
+        drop(wait);
+        assert!(!server_cx.is_cancel_requested());
+        assert!(!reference.is_closed());
+        assert!(matches!(receipt.try_recv(), Ok(None)));
+        assert!(stored.poll(&mut task).is_pending());
+        assert_eq!(futures_lite::future::block_on(receipt.wait(&client)).unwrap(), 41);
+        handle.stop();
+        assert!(stored.poll(&mut task).is_ready());
+        let server = futures_lite::future::block_on(handle.observe_join(&observer))
+            .unwrap()
+            .unwrap();
+        assert_eq!(server.count, 41);
+        assert!(matches!(
+            futures_lite::future::block_on(handle.join(&observer)),
+            Err(JoinError::PolledAfterCompletion)
+        ));
+    }
+
+    #[test]
+    fn interrupted_observation_preserves_native_cancellation_for_later_join() {
+        for cancel in [false, true] {
+            let (_state, mut handle, stored) = spawn(Counter { count: 0 });
+            let native_cx = Cx::for_testing();
+            let (native_tx, native_rx) = oneshot::channel();
+            handle.task = Some(crate::runtime::TaskHandle::new(
+                handle.task_id(),
+                native_rx,
+                Arc::downgrade(&native_cx.inner),
+            ));
+            let native_reason = CancelReason::user("native admission refused");
+            native_tx
+                .send_blocking(Err(JoinError::Cancelled(native_reason.clone())))
+                .unwrap();
+            let observer = Cx::for_testing();
+            let mut task = Context::from_waker(Waker::noop());
+            let mut wait = Box::pin(handle.observe_join(&observer));
+            assert!(wait.as_mut().poll(&mut task).is_pending());
+            if cancel {
+                observer.cancel_with(CancelKind::User, Some("leave the native terminal"));
+                assert!(matches!(wait.as_mut().poll(&mut task), Poll::Ready(Err(_))));
+            }
+            drop(wait);
+            assert!(matches!(handle.task_exit.as_ref(), Some(Some(JoinError::Cancelled(_)))));
+            assert!(!native_cx.is_cancel_requested());
+            drop(stored);
+            let Err(JoinError::Cancelled(reason)) =
+                futures_lite::future::block_on(handle.join(&observer))
+            else {
+                panic!("observer interruption must preserve the native cancellation reason");
+            };
+            assert_eq!(reason, native_reason);
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct Probe {
+        started: Option<oneshot::Sender<Cx>>,
+        entered_stop: Arc<AtomicBool>,
+        stop: Option<oneshot::Receiver<()>>,
+        handled: std::cell::Cell<usize>,
+        panic_start: bool,
+    }
+
+    impl GenServer for Probe {
+        type Call = ();
+        type Reply = usize;
+        type Cast = ();
+        type Info = SystemMsg;
+
+        fn on_start(&mut self, cx: &Cx) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            if let Some(started) = self.started.take() {
+                started.send_blocking(cx.clone()).unwrap();
+            }
+            assert!(!self.panic_start, "observed server startup panic");
+            Box::pin(async {})
+        }
+
+        fn handle_call(
+            &mut self,
+            _cx: &Cx,
+            (): (),
+            reply: Reply<usize>,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            let _ = reply.send(self.handled.get());
+            Box::pin(async {})
+        }
+
+        fn handle_cast(&mut self, _cx: &Cx, (): ()) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            self.handled.set(self.handled.get() + 1);
+            Box::pin(async {})
+        }
+
+        fn on_stop(&mut self, cx: &Cx) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            let cx = cx.clone();
+            self.entered_stop.store(true, Ordering::Release);
+            let stop = self.stop.take();
+            Box::pin(async move {
+                if let Some(mut stop) = stop {
+                    stop.recv(&cx).await.unwrap();
+                }
+            })
+        }
+    }
+
+    #[test]
+    fn startup_panic_is_a_terminal_result_and_remains_distinct_from_observer_cancellation() {
+        let (_state, mut handle, mut stored) = spawn(Probe {
+            panic_start: true,
+            ..Probe::default()
+        });
+        let mut task = Context::from_waker(Waker::noop());
+        assert!(matches!(stored.poll(&mut task), Poll::Ready(Outcome::Panicked(_))));
+        let observer = Cx::for_testing();
+        observer.cancel_with(CancelKind::User, Some("cancel after startup failed"));
+        let Ok(Err(JoinError::Panicked(panic))) =
+            futures_lite::future::block_on(handle.observe_join(&observer))
+        else {
+            panic!("a terminal startup failure wins over observer cancellation");
+        };
+        assert_eq!(panic, PanicPayload::new("observed server startup panic"));
+        assert!(matches!(
+            futures_lite::future::block_on(handle.observe_join(&observer)),
+            Ok(Err(JoinError::PolledAfterCompletion))
+        ));
+    }
+
+    async fn yield_until(mut predicate: impl FnMut() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while std::time::Instant::now() < deadline {
+            if predicate() {
+                return true;
+            }
+            crate::runtime::yield_now().await;
+        }
+        predicate()
+    }
+
+    #[test]
+    fn native_observer_cancellation_preserves_calls_and_pending_cleanup() {
+        let runtimes = [
+            crate::runtime::RuntimeBuilder::current_thread().build().unwrap(),
+            crate::runtime::RuntimeBuilder::new().worker_threads(2).build().unwrap(),
+        ];
+        for runtime in runtimes {
+            runtime.block_on(async {
+                let root = Cx::current().unwrap();
+                let child = root.open_child_region(crate::cx::ChildRegionSpec::inherit()).await.unwrap();
+                let (started_tx, mut started_rx) = oneshot::channel();
+                let (stop_tx, stop_rx) = oneshot::channel();
+                let entered_stop = Arc::new(AtomicBool::new(false));
+                let mut handle = child.cx().spawn_gen_server(Probe {
+                    started: Some(started_tx),
+                    entered_stop: Arc::clone(&entered_stop),
+                    stop: Some(stop_rx),
+                    ..Probe::default()
+                }, 4).unwrap();
+                let reference = handle.server_ref();
+                assert!(yield_until(|| started_rx.is_ready()).await);
+                let server_cx = started_rx.recv(&root).await.unwrap();
+                let (parked_tx, mut parked_rx) = oneshot::channel();
+                let (done_tx, mut done_rx) = oneshot::channel();
+                let mut observer = child.cx().spawn(move |cx| async move {
+                    let mut wait = Box::pin(handle.observe_join(&cx));
+                    std::future::poll_fn(|task| {
+                        assert!(wait.as_mut().poll(task).is_pending());
+                        Poll::Ready(())
+                    }).await;
+                    parked_tx.send_blocking(cx.clone()).unwrap();
+                    let result = wait.await;
+                    done_tx.send_blocking((handle, result)).unwrap();
+                }).unwrap();
+                assert!(yield_until(|| parked_rx.is_ready()).await);
+                let observer_cx = parked_rx.recv(&root).await.unwrap();
+                observer_cx.cancel_with(CancelKind::User, Some("stop observing a native server"));
+                assert!(yield_until(|| done_rx.is_ready()).await, "cancellation alone wakes the observer");
+                let (mut handle, result) = done_rx.recv(&root).await.unwrap();
+                assert_eq!(result.unwrap_err(), observer_cx.cancel_reason().unwrap());
+                assert!(yield_until(|| observer.is_finished()).await);
+                observer.join(&root).await.unwrap();
+                assert!(!server_cx.is_cancel_requested());
+
+                reference.try_cast(()).unwrap();
+                let mut client = child.cx().spawn(move |cx| async move {
+                    reference.call(&cx, ()).await.unwrap()
+                }).unwrap();
+                assert!(yield_until(|| client.is_finished()).await);
+                assert_eq!(client.join(&root).await.unwrap(), 1);
+                handle.stop();
+                assert!(yield_until(|| entered_stop.load(Ordering::Acquire)).await);
+                let mut wait = Box::pin(handle.observe_join(&root));
+                std::future::poll_fn(|task| {
+                    assert!(wait.as_mut().poll(task).is_pending());
+                    Poll::Ready(())
+                }).await;
+                drop(wait);
+                assert!(!server_cx.is_cancel_requested(), "abandoning cleanup observation must not abort it");
+                stop_tx.send_blocking(()).unwrap();
+                assert!(yield_until(|| handle.is_finished()).await);
+                let server = handle.join(&root).await.unwrap();
+                assert_eq!(server.handled.get(), 1);
+                child.close().await.unwrap();
+            });
+        }
+    }
+}

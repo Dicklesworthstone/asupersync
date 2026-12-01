@@ -1290,6 +1290,8 @@ pub struct GenServerHandle<S: GenServer> {
     /// after the spawn returns, so the task id, abort and join resolve
     /// through it.
     task: Option<crate::runtime::TaskHandle<()>>,
+    /// Retains native retirement across interrupted terminal observations.
+    task_exit: Option<Option<JoinError>>,
 }
 
 /// Error returned when a call fails.
@@ -1905,6 +1907,41 @@ impl<S: GenServer> GenServerHandle<S> {
         dispatch_actor_shutdown_wakes(effects, || self.sender.close_receiver());
     }
 
+    /// Observe the server's terminal state without requesting its cancellation.
+    ///
+    /// Dropping this borrowing wait, cancelling its context, or reaching its
+    /// deadline leaves the server and its exact eventual result owned by this
+    /// handle and region. Call again, or use ordinary [`Self::join`], to resume.
+    /// The existing abort-on-drop behavior of ordinary `join` is unchanged.
+    ///
+    /// The outer result separates observation interruption from the server's
+    /// own outcome: `Err(reason)` leaves the terminal unconsumed;
+    /// `Ok(Ok(server))` returns final state; `Ok(Err(error))` is its actual join
+    /// failure. A retired result wins over observer cancellation. Deadlines use
+    /// the observer's clock and respect cancellation masking.
+    ///
+    /// This does not request shutdown. Use [`Self::stop`] or [`Self::abort`]
+    /// separately when intended. Native task retirement still precedes result
+    /// visibility; a stopped readiness snapshot alone is not that barrier.
+    ///
+    /// # Errors
+    ///
+    /// The outer error reports interruption of this observation. The inner
+    /// error is the same terminal [`JoinError`] returned by [`Self::join`].
+    pub fn observe_join<'a>(
+        &'a mut self,
+        cx: &'a Cx,
+    ) -> impl Future<Output = Result<Result<S, JoinError>, CancelReason>> + 'a {
+        crate::actor::RetainedJoinObservation::new(
+            cx,
+            &mut self.receiver,
+            self.task.as_mut(),
+            &mut self.task_exit,
+            &mut self.completed,
+            self.inner.clone(),
+        )
+    }
+
     /// Wait for the server to finish and return its final state.
     ///
     /// For a server spawned with [`Cx::spawn_gen_server`], the join also
@@ -1922,7 +1959,7 @@ impl<S: GenServer> GenServerHandle<S> {
             terminal_state,
             drop_abort_defused: false,
             task: self.task.as_mut(),
-            task_exit: None,
+            task_exit: &mut self.task_exit,
         }
     }
 }
@@ -1940,8 +1977,8 @@ pub struct GenServerJoinFuture<'a, S: GenServer> {
     drop_abort_defused: bool,
     /// The server task's runtime handle, for a natively spawned server.
     task: Option<&'a mut crate::runtime::TaskHandle<()>>,
-    /// Set once that task has retired: the task's join error, if any.
-    task_exit: Option<Option<JoinError>>,
+    /// Retained by the handle across interrupted observations.
+    task_exit: &'a mut Option<Option<JoinError>>,
 }
 
 impl<S: GenServer> GenServerJoinFuture<'_, S> {
@@ -1978,7 +2015,7 @@ impl<S: GenServer> std::future::Future for GenServerJoinFuture<'_, S> {
             && let Some(task) = this.task.as_deref_mut()
         {
             match task.poll_join(cx) {
-                std::task::Poll::Ready(exit) => this.task_exit = Some(exit.err()),
+                std::task::Poll::Ready(exit) => *this.task_exit = Some(exit.err()),
                 std::task::Poll::Pending => return std::task::Poll::Pending,
             }
         }
@@ -2713,6 +2750,7 @@ impl<P: crate::types::Policy> crate::cx::Scope<'_, P> {
             region_id,
             system,
             task: None,
+            task_exit: None,
         };
 
         Ok((handle, stored))
@@ -2906,6 +2944,7 @@ impl Cx {
             region_id: self.region_id(),
             system,
             task: Some(task),
+            task_exit: None,
         })
     }
 }
