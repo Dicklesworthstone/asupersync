@@ -1,16 +1,20 @@
 //! Differential proof for tjrmwz.1: a captured plan executes *identically* to
 //! the equivalent direct combinator nesting, for each law-sheet node kind.
 //!
-//! These run reactor-free under `futures_lite::future::block_on`: every leaf is
-//! immediately ready, so the first poll resolves the whole tree (no parking).
+//! Ready fixtures run reactor-free under `futures_lite::future::block_on`.
+//! Selection regressions use bounded manual polls and controlled readiness so
+//! a forever-pending sibling fails an assertion instead of hanging the test.
 //! Run with `--features test-internals` (for `Cx::for_testing`).
 
 #![cfg(feature = "test-internals")]
 
 use std::cell::Cell;
 use std::future::Future;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use asupersync::Cx;
@@ -19,6 +23,60 @@ use asupersync::plan::execute::{
 };
 use asupersync::plan::{PlanNode, RewriteRule};
 use futures_lite::future::block_on;
+
+struct LeafState {
+    ready: Cell<bool>,
+    polls: Cell<usize>,
+    drops: Cell<usize>,
+}
+
+struct ObservedLeaf {
+    value: u32,
+    state: Rc<LeafState>,
+    completed: bool,
+}
+
+impl Future for ObservedLeaf {
+    type Output = u32;
+
+    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<u32> {
+        let this = self.get_mut();
+        assert!(!this.completed, "a completed leaf was polled again");
+        this.state.polls.set(this.state.polls.get() + 1);
+        if this.state.ready.get() {
+            this.completed = true;
+            Poll::Ready(this.value)
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+impl Drop for ObservedLeaf {
+    fn drop(&mut self) {
+        self.state.drops.set(self.state.drops.get() + 1);
+    }
+}
+
+fn observed_leaf(value: u32, ready: bool) -> (ObservedLeaf, Rc<LeafState>) {
+    let state = Rc::new(LeafState {
+        ready: Cell::new(ready),
+        polls: Cell::new(0),
+        drops: Cell::new(0),
+    });
+    (
+        ObservedLeaf {
+            value,
+            state: Rc::clone(&state),
+            completed: false,
+        },
+        state,
+    )
+}
+
+fn poll_once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
+    future.poll(&mut Context::from_waker(Waker::noop()))
+}
 
 // ---------------------------------------------------------------------------
 // Per-kind capture == direct combinator (Acceptance Criteria 1)
@@ -105,7 +163,7 @@ fn timeout_success_matches_direct_time_timeout() {
 }
 
 #[test]
-fn first_ok_returns_first_success_in_order() {
+fn first_ok_breaks_ready_ties_in_input_order() {
     let cx = Cx::for_testing();
 
     let captured = block_on(
@@ -137,7 +195,7 @@ fn first_ok_exhausted_when_no_success() {
 }
 
 #[test]
-fn quorum_collects_successes_when_threshold_met() {
+fn quorum_stops_at_the_required_successes() {
     let cx = Cx::for_testing();
 
     let captured = block_on(
@@ -164,7 +222,7 @@ fn quorum_collects_successes_when_threshold_met() {
     )
     .expect("ok");
 
-    assert_eq!(captured, vec![1, 3, 5]);
+    assert_eq!(captured, vec![1, 3]);
 }
 
 #[test]
@@ -186,6 +244,290 @@ fn quorum_not_met_reports_shortfall() {
             ..
         }
     ));
+}
+
+#[test]
+fn first_ok_returns_a_ready_success_and_drops_a_parked_sibling_once() {
+    let cx = Cx::for_testing();
+    let (parked, parked_state) = observed_leaf(1, false);
+    let (winner, winner_state) = observed_leaf(7, true);
+    let plan = capture(|p| {
+        let parked = p.leaf(parked);
+        let winner = p.leaf(winner);
+        p.first_ok([parked, winner], |value: &u32| *value > 0)
+    })
+    .expect("valid");
+    let mut execution = Box::pin(plan.execute_scalar(&cx));
+
+    assert_eq!(poll_once(execution.as_mut()), Poll::Ready(Ok(7)));
+    assert_eq!(parked_state.polls.get(), 1, "the loser was actually parked");
+    assert_eq!(winner_state.polls.get(), 1);
+    assert_eq!(parked_state.drops.get(), 1);
+    assert_eq!(winner_state.drops.get(), 1);
+    drop(execution);
+    assert_eq!(parked_state.drops.get(), 1);
+    assert_eq!(winner_state.drops.get(), 1);
+}
+
+#[test]
+fn first_ok_selects_completion_order_instead_of_waiting_for_input_order() {
+    let cx = Cx::for_testing();
+    let (earlier, earlier_state) = observed_leaf(3, false);
+    let (later, later_state) = observed_leaf(9, false);
+    let plan = capture(|p| {
+        let earlier = p.leaf(earlier);
+        let later = p.leaf(later);
+        p.first_ok([earlier, later], |_: &u32| true)
+    })
+    .expect("valid");
+    let mut execution = pin!(plan.execute_scalar(&cx));
+
+    assert_eq!(poll_once(execution.as_mut()), Poll::Pending);
+    later_state.ready.set(true);
+    assert_eq!(poll_once(execution.as_mut()), Poll::Ready(Ok(9)));
+    assert!(!earlier_state.ready.get());
+    assert_eq!(earlier_state.drops.get(), 1);
+    assert_eq!(later_state.drops.get(), 1);
+}
+
+#[test]
+fn first_ok_does_not_repoll_or_reclassify_a_completed_failure() {
+    let cx = Cx::for_testing();
+    let (failed, failed_state) = observed_leaf(0, true);
+    let (winner, winner_state) = observed_leaf(5, false);
+    let classified = Arc::new(AtomicUsize::new(0));
+    let classifier_count = Arc::clone(&classified);
+    let plan = capture(|p| {
+        let failed = p.leaf(failed);
+        let winner = p.leaf(winner);
+        p.first_ok([failed, winner], move |value: &u32| {
+            classifier_count.fetch_add(1, Ordering::Relaxed);
+            *value > 0
+        })
+    })
+    .expect("valid");
+    let mut execution = pin!(plan.execute_scalar(&cx));
+
+    assert_eq!(poll_once(execution.as_mut()), Poll::Pending);
+    assert_eq!(
+        classified.load(Ordering::Relaxed),
+        1,
+        "classification happens at completion"
+    );
+    assert_eq!(poll_once(execution.as_mut()), Poll::Pending);
+    assert_eq!(classified.load(Ordering::Relaxed), 1);
+    winner_state.ready.set(true);
+    assert_eq!(poll_once(execution.as_mut()), Poll::Ready(Ok(5)));
+    assert_eq!(classified.load(Ordering::Relaxed), 2);
+    assert_eq!(failed_state.polls.get(), 1);
+    assert_eq!(failed_state.drops.get(), 1);
+    assert_eq!(winner_state.drops.get(), 1);
+}
+
+#[test]
+fn quorum_returns_at_threshold_and_drops_unpolled_siblings_once() {
+    let cx = Cx::for_testing();
+    let (first, first_state) = observed_leaf(11, true);
+    let (second, second_state) = observed_leaf(22, true);
+    let (unused, unused_state) = observed_leaf(33, false);
+    let plan = capture(|p| {
+        let first = p.leaf(first);
+        let second = p.leaf(second);
+        let unused = p.leaf(unused);
+        p.quorum([first, second, unused], 2, |_: &u32| true)
+    })
+    .expect("valid");
+    let mut execution = Box::pin(plan.execute_all(&cx));
+
+    assert_eq!(poll_once(execution.as_mut()), Poll::Ready(Ok(vec![11, 22])));
+    assert_eq!(unused_state.polls.get(), 0, "the threshold stops new polls");
+    for state in [&first_state, &second_state, &unused_state] {
+        assert_eq!(state.drops.get(), 1);
+    }
+    drop(execution);
+    for state in [&first_state, &second_state, &unused_state] {
+        assert_eq!(state.drops.get(), 1);
+    }
+}
+
+#[test]
+fn quorum_preserves_input_order_for_winners_observed_in_different_polls() {
+    let cx = Cx::for_testing();
+    let (earlier, earlier_state) = observed_leaf(11, false);
+    let (later, later_state) = observed_leaf(22, true);
+    let (parked, parked_state) = observed_leaf(33, false);
+    let plan = capture(|p| {
+        let earlier = p.leaf(earlier);
+        let later = p.leaf(later);
+        let parked = p.leaf(parked);
+        p.quorum([earlier, later, parked], 2, |_: &u32| true)
+    })
+    .expect("valid");
+    let mut execution = pin!(plan.execute_all(&cx));
+
+    assert_eq!(poll_once(execution.as_mut()), Poll::Pending);
+    earlier_state.ready.set(true);
+    assert_eq!(poll_once(execution.as_mut()), Poll::Ready(Ok(vec![11, 22])));
+    assert_eq!(later_state.polls.get(), 1, "completed winner is not repolled");
+    assert_eq!(parked_state.polls.get(), 1);
+    for state in [&earlier_state, &later_state, &parked_state] {
+        assert_eq!(state.drops.get(), 1);
+    }
+}
+
+#[test]
+fn quorum_reports_impossibility_without_waiting_for_a_parked_sibling() {
+    let cx = Cx::for_testing();
+    let (winner, winner_state) = observed_leaf(1, true);
+    let (parked, parked_state) = observed_leaf(2, false);
+    let (failure_a, failure_a_state) = observed_leaf(0, true);
+    let (failure_b, failure_b_state) = observed_leaf(0, true);
+    let mut builder = PlanCapture::new();
+    let winner = builder.leaf(winner);
+    let parked = builder.leaf(parked);
+    let failure_a = builder.leaf(failure_a);
+    let failure_b = builder.leaf(failure_b);
+    let root = builder.quorum([winner, parked, failure_a, failure_b], 3, |value: &u32| {
+        *value > 0
+    });
+    builder.set_root(root);
+    let plan = builder.finish().expect("valid");
+    let mut execution = pin!(plan.execute_all(&cx));
+
+    assert_eq!(
+        poll_once(execution.as_mut()),
+        Poll::Ready(Err(PlanExecError::QuorumNotMet {
+            node: root,
+            achieved: 1,
+            required: 3,
+        }))
+    );
+    assert_eq!(parked_state.polls.get(), 1);
+    for state in [
+        &winner_state,
+        &parked_state,
+        &failure_a_state,
+        &failure_b_state,
+    ] {
+        assert_eq!(state.drops.get(), 1);
+    }
+}
+
+#[test]
+fn selection_propagates_a_child_execution_error_without_waiting() {
+    for quorum in [false, true] {
+        let cx = Cx::for_testing();
+        let (parked, parked_state) = observed_leaf(7, false);
+        let mut builder = PlanCapture::new();
+        let parked = builder.leaf(parked);
+        let rejected = builder.leaf(async { 0u32 });
+        let child = builder.first_ok([rejected], |_: &u32| false);
+        let root = if quorum {
+            builder.quorum([parked, child], 1, |_: &u32| true)
+        } else {
+            builder.first_ok([parked, child], |_: &u32| true)
+        };
+        builder.set_root(root);
+        let plan = builder.finish().expect("valid");
+        let mut execution = pin!(plan.execute(&cx));
+
+        assert_eq!(
+            poll_once(execution.as_mut()),
+            Poll::Ready(Err(PlanExecError::FirstOkExhausted { node: child }))
+        );
+        assert_eq!(parked_state.polls.get(), 1);
+        assert_eq!(parked_state.drops.get(), 1);
+    }
+}
+
+#[test]
+fn selection_rejects_aggregate_children_without_waiting() {
+    for quorum in [false, true] {
+        let cx = Cx::for_testing();
+        let (parked, parked_state) = observed_leaf(7, false);
+        let plan = capture(|p| {
+            let parked = p.leaf(parked);
+            let scalar = p.leaf(async { 11u32 });
+            let aggregate = p.join([scalar]);
+            if quorum {
+                p.quorum([parked, aggregate], 1, |_: &u32| true)
+            } else {
+                p.first_ok([parked, aggregate], |_: &u32| true)
+            }
+        })
+        .expect("valid tree, invalid execution shape");
+        let mut execution = pin!(plan.execute(&cx));
+
+        assert_eq!(
+            poll_once(execution.as_mut()),
+            Poll::Ready(Err(PlanExecError::UnexpectedShape))
+        );
+        assert_eq!(parked_state.polls.get(), 1);
+        assert_eq!(parked_state.drops.get(), 1);
+    }
+}
+
+#[test]
+fn dropping_pending_selection_drops_every_retained_future_once() {
+    for quorum in [false, true] {
+        let cx = Cx::for_testing();
+        let (first, first_state) = observed_leaf(1, false);
+        let (second, second_state) = observed_leaf(2, false);
+        let plan = capture(|p| {
+            let first = p.leaf(first);
+            let second = p.leaf(second);
+            if quorum {
+                p.quorum([first, second], 1, |_: &u32| true)
+            } else {
+                p.first_ok([first, second], |_: &u32| true)
+            }
+        })
+        .expect("valid");
+        let mut execution = Box::pin(plan.execute(&cx));
+
+        assert_eq!(poll_once(execution.as_mut()), Poll::Pending);
+        assert_eq!(first_state.drops.get(), 0);
+        assert_eq!(second_state.drops.get(), 0);
+        drop(execution);
+        assert_eq!(first_state.drops.get(), 1);
+        assert_eq!(second_state.drops.get(), 1);
+    }
+}
+
+#[test]
+fn optimized_selection_fallback_keeps_early_completion_semantics() {
+    for quorum in [false, true] {
+        let cx = Cx::for_testing();
+        let (parked, parked_state) = observed_leaf(1, false);
+        let mut execution = pin!(capture_optimized(&cx, |p| {
+            let parked = p.leaf(parked);
+            let winner = p.leaf(async { 7u32 });
+            if quorum {
+                p.quorum([parked, winner], 1, |_: &u32| true)
+            } else {
+                p.first_ok([parked, winner], |_: &u32| true)
+            }
+        }));
+        let Poll::Ready(Ok(result)) = poll_once(execution.as_mut()) else {
+            panic!("a selected result must not wait for the parked sibling");
+        };
+        let expected = if quorum {
+            PlanValue::Vector(vec![7])
+        } else {
+            PlanValue::Scalar(7)
+        };
+        assert_eq!(result.value, expected);
+        assert!(!result.rewritten);
+        assert!(result.certificate.is_none());
+        assert!(
+            result
+                .fallback_reason
+                .expect("no-IR reason")
+                .contains("no structural")
+        );
+        assert_eq!(parked_state.polls.get(), 1);
+        assert_eq!(parked_state.drops.get(), 1);
+    }
 }
 
 // ---------------------------------------------------------------------------

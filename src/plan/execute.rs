@@ -387,7 +387,13 @@ impl<'a, T> PlanCapture<'a, T> {
         self.push(CaptureNode::Timeout { child, duration })
     }
 
-    /// Captures a `first_ok`: the first child whose value satisfies `is_success`.
+    /// Captures a `first_ok`: the first observed completion whose scalar value
+    /// satisfies `is_success`. Ready ties are resolved in input order.
+    ///
+    /// An unsuccessful scalar is discarded without waiting for other children.
+    /// A child execution error or an aggregate value fails the node immediately.
+    /// Remaining futures are dropped when a result is selected; they are not
+    /// protocol-cancelled or asynchronously drained.
     pub fn first_ok<P>(
         &mut self,
         children: impl IntoIterator<Item = NodeId>,
@@ -403,6 +409,12 @@ impl<'a, T> PlanCapture<'a, T> {
     }
 
     /// Captures a `quorum`: succeeds once `required` children satisfy `is_success`.
+    ///
+    /// Selects the first `required` successful scalar completions and returns
+    /// those values in input order. Ready ties are resolved in input order.
+    /// Fails as soon as the remaining children cannot meet the threshold, or a
+    /// child returns an execution error or an aggregate value. Remaining
+    /// futures are dropped, not protocol-cancelled or asynchronously drained.
     pub fn quorum<P>(
         &mut self,
         children: impl IntoIterator<Item = NodeId>,
@@ -806,15 +818,12 @@ where
                 node,
             } => {
                 let futs: Vec<EvalFut<'b, T>> = children.into_iter().map(|c| eval(c, cx)).collect();
-                let results = drive_all(futs).await;
-                for r in results {
-                    let value = r?;
-                    let scalar = value.into_scalar()?;
-                    if is_success(&scalar) {
-                        return Ok(PlanValue::Scalar(scalar));
-                    }
+                let selected = drive_successes(futs, 1, &is_success).await?;
+                if let Some(scalar) = selected.into_iter().next() {
+                    Ok(PlanValue::Scalar(scalar))
+                } else {
+                    Err(PlanExecError::FirstOkExhausted { node })
                 }
-                Err(PlanExecError::FirstOkExhausted { node })
             }
 
             OwnedNode::Quorum {
@@ -824,15 +833,8 @@ where
                 node,
             } => {
                 let futs: Vec<EvalFut<'b, T>> = children.into_iter().map(|c| eval(c, cx)).collect();
-                let results = drive_all(futs).await;
-                let mut wins = Vec::new();
-                for r in results {
-                    let scalar = r?.into_scalar()?;
-                    if is_success(&scalar) {
-                        wins.push(scalar);
-                    }
-                }
-                if wins.len() >= required {
+                let wins = drive_successes(futs, required, &is_success).await?;
+                if wins.len() == required {
                     Ok(PlanValue::Vector(wins))
                 } else {
                     Err(PlanExecError::QuorumNotMet {
@@ -844,6 +846,50 @@ where
             }
         }
     })
+}
+
+/// Selects successful completions without waiting for unrelated pending work.
+/// A short result means the threshold became impossible. Completed slots are
+/// retired once, and selected values are returned in their original input
+/// order. As with the captured race, remaining futures are dropped on return;
+/// this inline interpreter has no child cancellation contexts to drain.
+#[allow(clippy::future_not_send)] // inline single-task driver; see `ExecPlan::execute`
+async fn drive_successes<'f, T>(
+    futs: Vec<EvalFut<'f, T>>,
+    required: usize,
+    is_success: &SuccessPred<T>,
+) -> Result<Vec<T>, PlanExecError> {
+    let mut remaining = futs.len();
+    let mut futs: Vec<_> = futs.into_iter().map(Some).collect();
+    let mut selected = Vec::new();
+    poll_fn(|task_cx| {
+        for (index, slot) in futs.iter_mut().enumerate() {
+            let Some(fut) = slot.as_mut() else {
+                continue;
+            };
+            let Poll::Ready(result) = fut.as_mut().poll(task_cx) else {
+                continue;
+            };
+            // Do not poll a completed branch again, even while another branch
+            // remains pending across several executor turns.
+            *slot = None;
+            remaining -= 1;
+            let scalar = match result.and_then(PlanValue::into_scalar) {
+                Ok(scalar) => scalar,
+                Err(error) => return Poll::Ready(Err(error)),
+            };
+            if is_success(&scalar) {
+                selected.push((index, scalar));
+            }
+            if selected.len() == required || selected.len() + remaining < required {
+                return Poll::Ready(Ok(()));
+            }
+        }
+        Poll::Pending
+    })
+    .await?;
+    selected.sort_unstable_by_key(|(index, _)| *index);
+    Ok(selected.into_iter().map(|(_, value)| value).collect())
 }
 
 /// Drives every future concurrently within one task and collects results in
