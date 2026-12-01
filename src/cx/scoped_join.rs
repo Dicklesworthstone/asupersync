@@ -11,7 +11,7 @@ use crate::runtime::{JoinError, TaskHandle};
 use crate::stream::Stream;
 use crate::types::{CancelReason, PanicPayload, RegionId};
 use std::any::Any;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::{Future, poll_fn};
 use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
@@ -489,6 +489,17 @@ trait BoundedJoinReceipts<T> {
     type Report;
     fn opened(&mut self, index: usize);
     fn settled(&mut self, receipt: ScopedJoinAttempt<T>);
+    fn pending_deliveries(&self) -> usize {
+        0
+    }
+    fn poll_deliveries(&mut self, _task: &mut Context<'_>, _remaining: &mut usize) {}
+    fn discard_deliveries(
+        &mut self,
+        _panic: &mut Option<Box<dyn Any + Send>>,
+        _remaining: &mut usize,
+    ) -> bool {
+        true
+    }
     fn finish(self, summary: ScopedJoinBoundedSummary) -> Self::Report;
 }
 
@@ -525,6 +536,83 @@ impl<T, V: FnMut(ScopedJoinAttempt<T>)> BoundedJoinReceipts<T> for VisitReceipt<
 
     fn settled(&mut self, receipt: ScopedJoinAttempt<T>) {
         (self.0)(receipt);
+    }
+
+    fn finish(self, summary: ScopedJoinBoundedSummary) -> Self::Report {
+        summary
+    }
+}
+
+/// Queued and currently delivering receipts retain admission credit until the
+/// callback completes. Closing siblings still progress while delivery is parked.
+struct VisitReceiptAsync<T, V, Fut> {
+    visit: V,
+    ready: VecDeque<ScopedJoinAttempt<T>>,
+    active: Option<Pin<Box<Fut>>>,
+}
+
+impl<T, V, Fut> BoundedJoinReceipts<T> for VisitReceiptAsync<T, V, Fut>
+where
+    V: FnMut(ScopedJoinAttempt<T>) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    type Report = ScopedJoinBoundedSummary;
+
+    fn opened(&mut self, _index: usize) {}
+
+    fn settled(&mut self, receipt: ScopedJoinAttempt<T>) {
+        self.ready.push_back(receipt);
+    }
+
+    fn pending_deliveries(&self) -> usize {
+        self.ready.len() + usize::from(self.active.is_some())
+    }
+
+    fn poll_deliveries(&mut self, task: &mut Context<'_>, remaining: &mut usize) {
+        while *remaining > 0 {
+            if self.active.is_none() {
+                let Some(receipt) = self.ready.pop_front() else {
+                    return;
+                };
+                self.active = Some(Box::pin((self.visit)(receipt)));
+            }
+            *remaining -= 1;
+            if self
+                .active
+                .as_mut()
+                .expect("active delivery")
+                .as_mut()
+                .poll(task)
+                .is_pending()
+            {
+                return;
+            }
+            // Retire completed futures before releasing their admission credit.
+            // A destructor panic is handled by the same subtree-drain boundary.
+            drop(self.active.take());
+        }
+    }
+
+    fn discard_deliveries(
+        &mut self,
+        panic: &mut Option<Box<dyn Any + Send>>,
+        remaining: &mut usize,
+    ) -> bool {
+        if self.active.is_some() {
+            if *remaining == 0 {
+                return false;
+            }
+            *remaining -= 1;
+            contain_callback(panic, || drop(self.active.take()));
+        }
+        while *remaining > 0 {
+            let Some(receipt) = self.ready.pop_front() else {
+                return true;
+            };
+            *remaining -= 1;
+            contain_callback(panic, || drop(receipt));
+        }
+        self.ready.is_empty()
     }
 
     fn finish(self, summary: ScopedJoinBoundedSummary) -> Self::Report {
@@ -971,6 +1059,62 @@ where
         )
     }
 
+    /// Deliver settled subtree receipts through an async visitor with backpressure.
+    ///
+    /// Shares [`Self::for_each_scoped_receipt_bounded`]'s completion order,
+    /// explicit owner, and subtree-close evidence. One visitor future is polled
+    /// at a time. The `limit` covers active subtrees, queued receipts, and the
+    /// current delivery together. A receipt releases its admission credit only
+    /// after the visitor future completes and is dropped. Waiting for a slow
+    /// channel or database therefore bounds both work and retained results.
+    ///
+    /// Sibling bodies and region close continue while a visitor is pending.
+    /// The visitor must arrange a wake for further progress. Its construction,
+    /// polling and destruction run under the explicit owner's ambient context.
+    /// It may borrow caller-owned state and need not be `Send` or `Unpin`.
+    ///
+    /// Owner cancellation closes all admitted subtrees and stops source pulls.
+    /// Already-started delivery is polled to completion, and the remaining
+    /// receipts are still delivered. A visitor may observe the owner's
+    /// cancellation to finish its own cleanup. An uncooperative visitor can
+    /// delay completion just as an uncooperative task can. Success means the
+    /// visitor returned for every pulled receipt; the visitor determines the
+    /// meaning of delivery to an external system.
+    ///
+    /// If visitor construction, polling, or retirement panics, the remaining
+    /// subtrees are cancelled before pending delivery state is dropped. All
+    /// subtrees are then drained before the original panic resumes. Dropping
+    /// the whole operation requests subtree close before dropping delivery
+    /// state, with asynchronous drain retained by the runtime.
+    ///
+    pub fn for_each_scoped_receipt_async_bounded<T, S, F, Fut, V, VisitFut>(
+        &self,
+        limit: NonZeroUsize,
+        factories: S,
+        visit: V,
+    ) -> impl Future<Output = Result<ScopedJoinBoundedSummary, ScopedJoinError>>
+    + use<Caps, T, S, F, Fut, V, VisitFut>
+    where
+        Caps: cap::CapSetRuntimeMask,
+        S: Stream<Item = F>,
+        F: FnOnce(Cx<Caps>) -> Fut + Send + 'static,
+        Fut: Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+        V: FnMut(ScopedJoinAttempt<T>) -> VisitFut,
+        VisitFut: Future<Output = ()>,
+    {
+        self.join_scoped_source_bounded(
+            limit,
+            factories,
+            |factories| StreamJoinSource(Box::pin(factories)),
+            VisitReceiptAsync {
+                visit,
+                ready: VecDeque::new(),
+                active: None,
+            },
+        )
+    }
+
     fn join_scoped_source_bounded<T, Input, Source, F, Fut, Receipts>(
         &self,
         limit: NonZeroUsize,
@@ -1066,6 +1210,14 @@ where
                     observe_bounded_owner(&owner, &mut owner_cancellation, &mut stop, &mut cancel);
                 }
 
+                if visitor_panic.is_some()
+                    && cancel.is_none()
+                    && !receipts.discard_deliveries(&mut visitor_panic, &mut remaining)
+                {
+                    task.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+
                 while cancel.is_none() && remaining > 0 {
                     let Some(index) = owned.ready.take_from(scan_from) else {
                         scan_from = 0;
@@ -1104,11 +1256,21 @@ where
                     }
                 }
 
+                if cancel.is_none() && visitor_panic.is_none() {
+                    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+                        receipts.poll_deliveries(task, &mut remaining)
+                    })) {
+                        visitor_panic = Some(payload);
+                        cancel = Some(BoundedJoinCancel::new(CancelReason::fail_fast()));
+                    }
+                    observe_bounded_owner(&owner, &mut owner_cancellation, &mut stop, &mut cancel);
+                }
+
                 while stop.is_none()
                     && visitor_panic.is_none()
                     && cancel.is_none()
                     && !input_exhausted
-                    && owned.branches.len() < limit.get()
+                    && owned.branches.len() + receipts.pending_deliveries() < limit.get()
                     && remaining > 0
                 {
                     observe_bounded_owner(&owner, &mut owner_cancellation, &mut stop, &mut cancel);
@@ -1218,16 +1380,18 @@ where
                 if cancel.is_none()
                     && (stop.is_some() || visitor_panic.is_some())
                     && owned.branches.is_empty()
+                    && receipts.pending_deliveries() == 0
                 {
                     return Poll::Ready(());
                 }
                 if cancel.is_some()
                     || owned.ready.has_ready()
+                    || (remaining == 0 && receipts.pending_deliveries() != 0)
                     || (stop.is_none()
                         && visitor_panic.is_none()
                         && !input_exhausted
                         && !source_pending
-                        && owned.branches.len() < limit.get())
+                        && owned.branches.len() + receipts.pending_deliveries() < limit.get())
                 {
                     task.waker().wake_by_ref();
                 }

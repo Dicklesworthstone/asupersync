@@ -1392,3 +1392,272 @@ fn visitor_releases_each_value_and_can_cancel_without_pulling_the_tail() {
     drop(group);
     finish(&mut lab, root, gate);
 }
+
+#[test]
+fn async_receipt_delivery_backpressure_bounds_work_and_closes_ready_siblings() {
+    struct LiveValue(Arc<AtomicUsize>);
+    impl Drop for LiveValue {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    let (mut lab, owner, root, gate) = fixture(0x5C_B109);
+    let pulls = Arc::new(AtomicUsize::new(0));
+    let live = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let regions = Arc::new(Mutex::new(Vec::new()));
+    let source = crate::stream::iter(Counted {
+        inner: (0..6).map(|_| {
+            let live = Arc::clone(&live);
+            let peak = Arc::clone(&peak);
+            let regions = Arc::clone(&regions);
+            move |body: Cx| async move {
+                regions.lock().push(body.region_id());
+                let now = live.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                LiveValue(live)
+            }
+        }),
+        next_calls: Arc::clone(&pulls),
+    });
+    let (output, mut receiver) = crate::channel::mpsc::channel(1);
+    output.try_send(99).unwrap();
+    let delivered = Rc::new(Cell::new(0));
+    let mut group =
+        Box::pin(
+            owner.for_each_scoped_receipt_async_bounded(limit(2), source, |receipt| {
+                let output = output.clone();
+                let delivery_cx = owner.clone();
+                let delivered = Rc::clone(&delivered);
+                async move {
+                    assert!(matches!(receipt.close, Some(Ok(_))));
+                    output.send(&delivery_cx, receipt.index).await.unwrap();
+                    delivered.set(delivered.get() + 1);
+                    drop(receipt);
+                }
+            }),
+        );
+    let scheduled = Arc::new(Scheduled::default());
+    scheduled.queued.store(true, Ordering::SeqCst);
+    park_scheduled(&mut lab, group.as_mut(), &scheduled);
+    assert_eq!(
+        pulls.load(Ordering::SeqCst),
+        2,
+        "full output retains admission credit"
+    );
+    assert_eq!(delivered.get(), 0);
+    assert_eq!(regions.lock().len(), 2);
+    assert!(
+        regions
+            .lock()
+            .iter()
+            .all(|id| lab.state.region(*id).is_none())
+    );
+    assert_eq!(
+        lab.state.live_task_count(),
+        1,
+        "sibling close progresses behind output"
+    );
+    assert_eq!(live.load(Ordering::SeqCst), 2);
+
+    assert_eq!(receiver.try_recv(), Ok(99));
+    let mut received = Vec::new();
+    let mut summary = None;
+    for _ in 0..2_048 {
+        while let Ok(index) = receiver.try_recv() {
+            received.push(index);
+        }
+        match poll_once(group.as_mut()) {
+            Poll::Ready(Ok(report)) => {
+                summary = Some(report);
+                break;
+            }
+            Poll::Ready(Err(error)) => panic!("unexpected admission error: {error}"),
+            Poll::Pending => {
+                lab.run_until_idle();
+            }
+        }
+    }
+    while let Ok(index) = receiver.try_recv() {
+        received.push(index);
+    }
+    let summary = summary.expect("consumer progress must unblock bounded delivery");
+    assert!(matches!(summary.stop, ScopedJoinBoundedStop::Completed));
+    assert_eq!((summary.pulled, delivered.get()), (6, 6));
+    assert!(summary.input_exhausted);
+    received.sort_unstable();
+    assert_eq!(received, (0..6).collect::<Vec<_>>());
+    assert_eq!(live.load(Ordering::SeqCst), 0);
+    assert_eq!(peak.load(Ordering::SeqCst), 2);
+    drop(group);
+    finish(&mut lab, root, gate);
+}
+
+#[test]
+fn cancelled_async_delivery_drains_subtrees_while_the_visitor_is_pending() {
+    let (mut lab, owner, root, gate) = fixture(0x5C_B110);
+    let pulls = Arc::new(AtomicUsize::new(0));
+    let cleaned = Arc::new(AtomicBool::new(false));
+    let source = crate::stream::iter(Counted {
+        inner: (0..3).map(|index| {
+            let cleaned = Arc::clone(&cleaned);
+            move |body: Cx| async move {
+                if index == 1 {
+                    body.cancelled().await;
+                    cleaned.store(true, Ordering::SeqCst);
+                }
+                index
+            }
+        }),
+        next_calls: Arc::clone(&pulls),
+    });
+    let delivery = Gate::default();
+    let entered = Cell::new(0);
+    let completed = Rc::new(Cell::new(0));
+    let mut group =
+        Box::pin(
+            owner.for_each_scoped_receipt_async_bounded(limit(2), source, |_receipt| {
+                entered.set(entered.get() + 1);
+                let delivery = delivery.clone();
+                let completed = Rc::clone(&completed);
+                async move {
+                    delivery.await;
+                    completed.set(completed.get() + 1);
+                }
+            }),
+        );
+    let scheduled = Arc::new(Scheduled::default());
+    scheduled.queued.store(true, Ordering::SeqCst);
+    park_scheduled(&mut lab, group.as_mut(), &scheduled);
+    assert_eq!(entered.get(), 1);
+    owner.cancel_with_reason(CancelReason::user("stop behind async receipt delivery"));
+    park_scheduled(&mut lab, group.as_mut(), &scheduled);
+    assert!(cleaned.load(Ordering::SeqCst));
+    assert_eq!(lab.state.live_task_count(), 1);
+    assert_eq!(
+        (pulls.load(Ordering::SeqCst), entered.get(), completed.get()),
+        (2, 1, 0)
+    );
+
+    delivery.release();
+    let summary = complete(&mut lab, group.as_mut());
+    assert!(matches!(summary.stop, ScopedJoinBoundedStop::Cancelled(_)));
+    assert!(!summary.input_exhausted);
+    assert_eq!((summary.pulled, entered.get(), completed.get()), (2, 2, 2));
+    drop(group);
+    finish(&mut lab, root, gate);
+}
+
+#[test]
+fn async_visitor_poll_panic_waits_for_sibling_drain_before_unwinding() {
+    let (mut lab, owner, root, gate) = fixture(0x5C_B111);
+    let cleaned = Arc::new(AtomicBool::new(false));
+    let source = crate::stream::iter((0..2).map(|index| {
+        let cleaned = Arc::clone(&cleaned);
+        move |body: Cx| async move {
+            if index == 1 {
+                body.cancelled().await;
+                cleaned.store(true, Ordering::SeqCst);
+            }
+            index
+        }
+    }));
+    let delivery = Gate::default();
+    let entered = Cell::new(0);
+    let mut group =
+        Box::pin(
+            owner.for_each_scoped_receipt_async_bounded(limit(2), source, |receipt| {
+                entered.set(entered.get() + 1);
+                assert_eq!(receipt.index, 0);
+                let delivery = delivery.clone();
+                async move {
+                    delivery.await;
+                    panic!("async receipt delivery failed");
+                }
+            }),
+        );
+    let scheduled = Arc::new(Scheduled::default());
+    scheduled.queued.store(true, Ordering::SeqCst);
+    park_scheduled(&mut lab, group.as_mut(), &scheduled);
+    assert_eq!(entered.get(), 1);
+    delivery.release();
+    let panic = catch_unwind(AssertUnwindSafe(|| complete(&mut lab, group.as_mut())))
+        .expect_err("visitor panic resumes after remaining regions close");
+    assert_eq!(
+        panic.downcast_ref::<&str>(),
+        Some(&"async receipt delivery failed")
+    );
+    assert_eq!(entered.get(), 1);
+    assert!(cleaned.load(Ordering::SeqCst));
+    assert_eq!(lab.state.live_task_count(), 1);
+    drop(group);
+    finish(&mut lab, root, gate);
+}
+
+#[test]
+fn async_visitor_drop_follows_subtree_close_requests() {
+    struct CheckDrop {
+        slots: Arc<Mutex<Vec<Arc<BranchRegionSlot>>>>,
+        observed: Arc<AtomicBool>,
+    }
+    impl Drop for CheckDrop {
+        fn drop(&mut self) {
+            let all_requested = self.slots.lock().iter().all(|slot| slot.close_requested());
+            self.observed.store(all_requested, Ordering::SeqCst);
+        }
+    }
+
+    let (mut lab, owner, root, gate) = fixture(0x5C_B112);
+    let slots = Arc::new(Mutex::new(Vec::new()));
+    let source = crate::stream::iter((0..2).map(|index| {
+        move |body: Cx| async move {
+            if index == 1 {
+                body.cancelled().await;
+            }
+            index
+        }
+    }));
+    let observed = Arc::new(AtomicBool::new(false));
+    let mut group =
+        Box::pin(
+            owner.for_each_scoped_receipt_async_bounded(limit(2), source, |_receipt| {
+                let retirement = CheckDrop {
+                    slots: Arc::clone(&slots),
+                    observed: Arc::clone(&observed),
+                };
+                async move {
+                    let _retirement = retirement;
+                    std::future::pending::<()>().await;
+                }
+            }),
+        );
+    let scheduled = Arc::new(Scheduled::default());
+    scheduled.queued.store(true, Ordering::SeqCst);
+    assert!(poll_scheduled(group.as_mut(), &scheduled).is_pending());
+    let gateway = owner.spawn_gateway_handle().unwrap();
+    let queued: Vec<_> = (0..2)
+        .map(|_| gateway.mailbox().dequeue().unwrap().into_parts())
+        .collect();
+    slots.lock().extend(queued.iter().map(|parts| {
+        Arc::clone(
+            parts
+                .admitted_slot
+                .as_ref()
+                .unwrap()
+                .branch_region()
+                .unwrap(),
+        )
+    }));
+    for parts in queued {
+        admit(&mut lab, parts);
+    }
+    lab.run_until_idle();
+    park_scheduled(&mut lab, group.as_mut(), &scheduled);
+    assert_eq!(slots.lock().len(), 2);
+    drop(group);
+    assert!(observed.load(Ordering::SeqCst));
+    lab.run_until_idle();
+    assert_eq!(lab.state.live_task_count(), 1);
+    finish(&mut lab, root, gate);
+}
