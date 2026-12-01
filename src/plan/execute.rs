@@ -983,7 +983,8 @@ pub struct OptimizedExecution<T> {
 /// Fail-closed conditions (each runs the original plan with a logged reason):
 /// * the plan contains `first_ok`/`quorum` (no structural rewrite IR);
 /// * no conservative rule fired (identity certificate);
-/// * the rewritten DAG fails structural validation; or
+/// * the rewritten DAG fails structural validation;
+/// * replay under the requested policy fails to reproduce the exact rewritten DAG; or
 /// * the rewrite is not leaf-conserving — a one-shot leaf future would be
 ///   duplicated or dropped (the execution-safety contract).
 ///
@@ -1093,6 +1094,14 @@ where
             &original_dag,
             false,
             Some("rewritten plan failed structural validation; ran original".to_string()),
+        )
+    } else if let Err(error) =
+        super::certificate::verify_transition(&certificate, policy, &original_dag, &rewritten_dag)
+    {
+        (
+            &original_dag,
+            false,
+            Some(format!("rewrite certificate failed replay ({error:?}); ran original")),
         )
     } else if leaves_conserved(&rewritten_dag, &leaf_pid_to_idx) {
         (&rewritten_dag, true, None)

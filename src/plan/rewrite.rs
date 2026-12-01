@@ -473,7 +473,7 @@ impl PlanDag {
         self.apply_rule_unchecked(id, policy, rule)
     }
 
-    fn apply_rule_unchecked(
+    pub(super) fn apply_rule_unchecked(
         &mut self,
         id: PlanId,
         policy: RewritePolicy,

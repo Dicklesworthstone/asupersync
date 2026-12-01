@@ -1570,3 +1570,72 @@ fn dedup_requires_explicit_commutativity_to_move_the_shared_child() {
         verify(&cert, &dag).expect("explicit commutativity authorizes moving the shared child");
     }
 }
+
+#[test]
+fn transition_replays_parent_rewrites_and_binds_both_endpoints() {
+    init_test();
+    let mut before = PlanDag::new();
+    let leaf = before.leaf("work");
+    let inner = before.timeout(leaf, Duration::from_secs(1));
+    let middle = before.timeout(inner, Duration::from_secs(2));
+    let root = before.timeout(middle, Duration::from_secs(3));
+    before.set_root(root);
+    let policy = RewritePolicy::conservative();
+    let mut after = before.clone();
+    let (_, certificate) = after.apply_rewrites_certified(policy, &[RewriteRule::TimeoutMin]);
+    assert_eq!(certificate.steps.len(), 2);
+    assert_eq!(
+        verify_transition(&certificate, policy, &before, &after),
+        Ok(())
+    );
+    assert_eq!(
+        verify_transition(&certificate, RewritePolicy::assume_all(), &before, &after),
+        Err(TransitionVerifyError::PolicyMismatch)
+    );
+
+    let mut other_source = before.clone();
+    other_source.set_root(leaf);
+    assert_eq!(
+        verify_transition(&certificate, policy, &other_source, &after),
+        Err(TransitionVerifyError::InvalidSource)
+    );
+
+    let mut omitted = certificate.clone();
+    omitted.steps.pop();
+    assert_eq!(
+        verify_transition(&omitted, policy, &before, &after),
+        Err(TransitionVerifyError::ReplayMismatch)
+    );
+
+    let mut reversed = certificate.clone();
+    reversed.steps.reverse();
+    assert!(verify_transition(&reversed, policy, &before, &after).is_err());
+
+    let mut wrong_root = after;
+    wrong_root.set_root(leaf);
+    let mut redirected = certificate;
+    redirected.after_hash = PlanHash::of(&wrong_root);
+    assert_eq!(
+        verify_transition(&redirected, policy, &before, &wrong_root),
+        Err(TransitionVerifyError::ReplayMismatch)
+    );
+}
+
+#[test]
+fn identity_transition_requires_the_exact_arena_including_unreachable_nodes() {
+    init_test();
+    let mut before = PlanDag::new();
+    let work = before.leaf("work");
+    before.set_root(work);
+    let policy = RewritePolicy::conservative();
+    let mut after = before.clone();
+    let (_, mut cert) = after.apply_rewrites_certified(policy, &[]);
+    assert_eq!(verify_transition(&cert, policy, &before, &after), Ok(()));
+    after.leaf("extra");
+    cert.after_hash = PlanHash::of(&after);
+    cert.after_node_count = after.node_count();
+    assert_eq!(
+        verify_transition(&cert, policy, &before, &after),
+        Err(TransitionVerifyError::ReplayMismatch)
+    );
+}

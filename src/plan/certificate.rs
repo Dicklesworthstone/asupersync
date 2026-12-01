@@ -1312,6 +1312,94 @@ pub fn verify(cert: &RewriteCertificate, dag: &PlanDag) -> Result<(), VerifyErro
     Ok(())
 }
 
+/// Failure to establish a rewrite between two supplied plan arenas.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransitionVerifyError {
+    /// The certificate format is unsupported.
+    VersionMismatch,
+    /// The caller authorized a different rewrite policy.
+    PolicyMismatch,
+    /// The input disagrees with the certificate or contains an invalid node.
+    InvalidSource,
+    /// The output disagrees with the recorded node count or digest.
+    InvalidDestination,
+    /// The step could not replay at its claimed position.
+    InvalidStep {
+        /// Zero-based position in the certificate.
+        step: usize,
+    },
+    /// A structural or semantic side condition failed during replay.
+    InvalidWitness(StepVerifyError),
+    /// Replaying the steps produced a different root or node arena.
+    ReplayMismatch,
+}
+
+/// Verify a complete rewrite from a known source under a caller-selected policy.
+///
+/// [`verify`] checks a post-rewrite snapshot. This check also binds the input
+/// and replays each replacement, including updates to its parents and root.
+/// It checks the step's witness before later rewrites can change parent links.
+/// An identity certificate must preserve the entire arena. Human-readable
+/// step explanations are outside the execution semantics.
+pub fn verify_transition(
+    cert: &RewriteCertificate,
+    policy: RewritePolicy,
+    before: &PlanDag,
+    after: &PlanDag,
+) -> Result<(), TransitionVerifyError> {
+    use TransitionVerifyError as Error;
+    if cert.version != CertificateVersion::CURRENT {
+        return Err(Error::VersionMismatch);
+    }
+    if cert.policy != policy {
+        return Err(Error::PolicyMismatch);
+    }
+    if before.node_count() != cert.before_node_count || PlanHash::of(before) != cert.before_hash {
+        return Err(Error::InvalidSource);
+    }
+    if after.node_count() != cert.after_node_count || PlanHash::of(after) != cert.after_hash {
+        return Err(Error::InvalidDestination);
+    }
+
+    // SideConditionChecker also analyzes unreachable nodes from prior
+    // rewrites. Validate every source node once before analyzing the arena.
+    let mut visiting = std::collections::BTreeSet::new();
+    let mut visited = std::collections::BTreeSet::new();
+    if before.root().is_some_and(|id| before.node(id).is_none()) {
+        return Err(Error::InvalidSource);
+    }
+    for index in 0..before.node_count() {
+        before
+            .validate_from(PlanId::new(index), &mut visiting, &mut visited)
+            .map_err(|_| Error::InvalidSource)?;
+    }
+
+    let mut replay = before.clone();
+    let mut previous = None;
+    for (index, step) in cert.steps.iter().enumerate() {
+        // A pass visits original targets once in arena order. A new node
+        // can be used as a child, but cannot be a target of this same pass.
+        if step.before.index() >= before.node_count()
+            || previous.is_some_and(|id| id >= step.before.index())
+            || !policy.permits(step.rule)
+        {
+            return Err(Error::InvalidStep { step: index });
+        }
+        let replacement = replay
+            .apply_rule_unchecked(step.before, policy, step.rule)
+            .ok_or(Error::InvalidStep { step: index })?;
+        if replacement.after != step.after || replay.node_count() > after.node_count() {
+            return Err(Error::InvalidStep { step: index });
+        }
+        verify_single_step(index, step, policy, &replay).map_err(Error::InvalidWitness)?;
+        previous = Some(step.before.index());
+    }
+    if replay.root != after.root || replay.nodes != after.nodes {
+        return Err(Error::ReplayMismatch);
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // PlanDag integration
 // ---------------------------------------------------------------------------
