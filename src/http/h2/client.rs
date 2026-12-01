@@ -57,6 +57,8 @@ mod session;
 pub use session::{
     Http2Session, Http2SessionConfig, Http2SessionDriver, Http2SessionRequestBuilder,
 };
+#[cfg(feature = "http2-streaming")]
+pub use session::{Http2SessionBody, Http2SessionStreamingResponse};
 
 const DEFAULT_BODY_LIMIT: usize = 16 * 1024 * 1024;
 const HEADER_LIMIT: usize = 64 * 1024;

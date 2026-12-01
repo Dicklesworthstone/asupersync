@@ -34,6 +34,7 @@ pub use client::{
 #[cfg(all(not(target_arch = "wasm32"), feature = "http2-streaming"))]
 pub use client::{
     Http2IncomingBody, Http2StreamingResponse, Http2Tunnel, Http2TunnelConfig, Http2TunnelError,
+    Http2SessionBody, Http2SessionStreamingResponse,
 };
 pub use connection::{Connection, ConnectionState, FrameCodec};
 pub use error::{ErrorCode, H2Error};

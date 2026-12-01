@@ -394,3 +394,201 @@ fn graceful_close_survives_last_handle_drop_and_refuses_other_origins() {
     let (session, driver, peer) = start(&Http2Client::new(), config(1, 1), 4, 65_535);
     drop(session); assert!(ready(driver).is_ok()); assert_eq!(peer.wire.lock().shutdowns, 1);
 }
+
+#[cfg(feature = "http2-streaming")]
+mod streaming {
+    use super::*;
+    use crate::bytes::{Buf, BytesCursor};
+    use crate::http::body::{Body, Frame as BodyFrame, HeaderName};
+
+    fn next(body: &mut Http2SessionBody) -> Poll<Option<Result<BodyFrame<BytesCursor>, Http2ClientError>>> {
+        Pin::new(body).poll_frame(&mut Context::from_waker(Waker::noop()))
+    }
+
+    fn data(body: &mut Http2SessionBody) -> Vec<u8> {
+        match next(body) {
+            Poll::Ready(Some(Ok(BodyFrame::Data(data)))) => data.chunk().to_vec(),
+            other => panic!("expected response DATA, got {other:?}"),
+        }
+    }
+
+    fn headers(peer: &mut Peer, id: u32) {
+        peer.connection.send_headers(id, vec![Header::new(":status", "200")], false).unwrap();
+        peer.flush();
+    }
+
+    #[test]
+    fn headers_and_incremental_data_arrive_before_eof_while_a_sibling_completes() {
+        let (session, mut driver, mut peer) = start(&Http2Client::new(), config(2, 2), 4, 65_535);
+        let cx = Cx::for_testing();
+        let mut first = Box::pin(session.get("http://example.test/stream").send_streaming(&cx));
+        let mut second = Box::pin(session.get("http://example.test/sibling").send(&cx));
+        assert!(poll(first.as_mut()).is_pending());
+        assert!(poll(second.as_mut()).is_pending());
+        turn(&mut driver); peer.collect();
+        peer.connection.send_headers(1, vec![Header::new(":status", "103")], false).unwrap();
+        peer.flush(); turn(&mut driver);
+        assert!(poll(first.as_mut()).is_pending(), "informational headers are not the response");
+        headers(&mut peer, 1); turn(&mut driver);
+        let mut first = ready(first).unwrap();
+        assert_eq!(first.status, 200);
+        assert!(next(&mut first.body).is_pending(), "headers precede every DATA frame");
+        peer.response(3, b"sibling"); turn(&mut driver);
+        assert_eq!(ready(second).unwrap().body.as_ref(), b"sibling");
+        peer.connection.send_data(1, Bytes::from_static(b"first"), false).unwrap();
+        peer.flush(); turn(&mut driver);
+        assert_eq!(data(&mut first.body), b"first");
+        assert!(next(&mut first.body).is_pending());
+        turn(&mut driver); peer.collect();
+        peer.connection.send_data(1, Bytes::from_static(b"second"), false).unwrap();
+        peer.connection.send_headers(1, vec![Header::new("x-complete", "yes")], true).unwrap();
+        peer.flush(); turn(&mut driver);
+        assert_eq!(data(&mut first.body), b"second");
+        let Poll::Ready(Some(Ok(BodyFrame::Trailers(trailers)))) = next(&mut first.body) else {
+            panic!("trailers are delivered separately after DATA");
+        };
+        assert_eq!(trailers.get(&HeaderName::from_string("x-complete")).unwrap().to_str().unwrap(), "yes");
+        assert!(matches!(next(&mut first.body), Poll::Ready(None)));
+        session.close(); assert!(ready(driver).is_ok());
+    }
+
+    #[test]
+    fn a_slow_stream_exhausts_only_its_window_and_credit_follows_consumption() {
+        let client = Http2Client::new().max_response_body(65_535);
+        let (session, mut driver, mut peer) = start(&client, config(2, 2), 4, 65_535);
+        let cx = Cx::for_testing();
+        let mut first = Box::pin(session.get("http://example.test/slow").send_streaming(&cx));
+        let mut sibling = Box::pin(session.get("http://example.test/fast").send(&cx));
+        assert!(poll(first.as_mut()).is_pending()); assert!(poll(sibling.as_mut()).is_pending());
+        turn(&mut driver); peer.collect();
+        headers(&mut peer, 1); turn(&mut driver);
+        let mut first = ready(first).unwrap();
+        peer.connection.send_data(1, Bytes::from(vec![b'x'; 65_535]), false).unwrap();
+        peer.flush(); turn(&mut driver); peer.collect();
+        assert_eq!(peer.connection.available_send_capacity(1), 0, "unread bytes return no stream credit");
+        peer.response(3, b"fast"); turn(&mut driver); peer.collect();
+        assert_eq!(ready(sibling).unwrap().body.as_ref(), b"fast", "connection credit remains independent");
+        assert_eq!(data(&mut first.body).len(), DATA_CHUNK);
+        turn(&mut driver); peer.collect();
+        assert_eq!(peer.connection.available_send_capacity(1), 0, "delivered chunk stays outstanding until the next poll");
+        assert_eq!(data(&mut first.body).len(), DATA_CHUNK);
+        turn(&mut driver); peer.collect();
+        assert_eq!(peer.connection.available_send_capacity(1), DATA_CHUNK);
+        peer.connection.send_data(1, Bytes::new(), true).unwrap();
+        peer.flush(); turn(&mut driver);
+        let mut received = 2 * DATA_CHUNK;
+        loop {
+            match next(&mut first.body) {
+                Poll::Ready(Some(Ok(BodyFrame::Data(bytes)))) => received += bytes.remaining(),
+                Poll::Ready(None) => break,
+                other => panic!("fully received response cannot park: {other:?}"),
+            }
+        }
+        assert_eq!(received, 65_535);
+    }
+
+    #[test]
+    fn cancel_drop_and_unobserved_headers_reset_only_the_owned_stream() {
+        for action in 0..3 {
+            let (session, mut driver, mut peer) = start(&Http2Client::new(), config(2, 2), 4, 65_535);
+            let first_cx = Cx::for_testing(); let other_cx = Cx::for_testing();
+            let mut first = Box::pin(session.get("http://example.test/first").send_streaming(&first_cx));
+            let mut other = Box::pin(session.get("http://example.test/other").send(&other_cx));
+            assert!(poll(first.as_mut()).is_pending()); assert!(poll(other.as_mut()).is_pending());
+            turn(&mut driver); peer.collect(); headers(&mut peer, 1); turn(&mut driver);
+            let wake = Arc::new(WakeCount::default()); let waker = Waker::from(Arc::clone(&wake));
+            assert!(driver.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
+            let before = wake.0.load(Ordering::SeqCst);
+            let mut body = if action == 2 { drop(first); None } else { Some(ready(first).unwrap().body) };
+            if action == 0 { first_cx.cancel_with_reason(CancelReason::user("cancel streamed response")); }
+            if action == 1 { drop(body.take()); }
+            assert!(wake.0.load(Ordering::SeqCst) > before, "cancellation or receiver/body drop wakes the owner");
+            turn(&mut driver); peer.collect(); assert!(peer.reset(1));
+            if let Some(body) = &mut body {
+                assert!(matches!(next(body), Poll::Ready(Some(Err(Http2ClientError::Cancelled(_))))));
+                assert!(matches!(next(body), Poll::Ready(None)));
+            }
+            peer.response(3, b"survives"); turn(&mut driver);
+            assert_eq!(ready(other).unwrap().body.as_ref(), b"survives");
+            assert!(!session.is_closed());
+        }
+    }
+
+    #[test]
+    fn a_completed_unconsumed_body_and_an_unobserved_failure_retain_admission() {
+        for failure in [false, true] {
+            let (session, mut driver, mut peer) = start(&Http2Client::new().max_response_body(4), config(1, 1), 4, 65_535);
+            let cx = Cx::for_testing();
+            let mut first = Box::pin(session.get("http://example.test/first").send_streaming(&cx));
+            let mut second = Box::pin(session.get("http://example.test/second").send(&cx));
+            assert!(poll(first.as_mut()).is_pending()); assert!(poll(second.as_mut()).is_pending());
+            turn(&mut driver); peer.collect();
+            if failure {
+                peer.connection.send_headers(1, vec![Header::new(":status", "200"), Header::new("content-length", "5")], false).unwrap();
+                peer.flush();
+            } else { peer.response(1, b"done"); }
+            turn(&mut driver);
+            assert!(poll(second.as_mut()).is_pending()); turn(&mut driver); peer.collect();
+            assert_eq!(peer.streams(), vec![1]);
+            if failure {
+                assert!(matches!(ready(first), Err(Http2ClientError::BodyTooLarge { .. })));
+            } else {
+                let mut response = ready(first).unwrap();
+                assert!(poll(second.as_mut()).is_pending(), "receiving headers does not free retained DATA");
+                assert_eq!(data(&mut response.body), b"done");
+                assert!(matches!(next(&mut response.body), Poll::Ready(None)));
+            }
+            assert!(poll(second.as_mut()).is_pending()); turn(&mut driver); peer.collect();
+            assert_eq!(peer.streams(), vec![1, 3]);
+            peer.response(3, b"next"); turn(&mut driver); assert!(ready(second).is_ok());
+        }
+    }
+
+    #[test]
+    fn body_errors_and_driver_loss_cannot_look_like_successful_eof() {
+        for driver_loss in [false, true] {
+            let (session, mut driver, mut peer) = start(&Http2Client::new().max_response_body(4), config(2, 2), 4, 65_535);
+            let cx = Cx::for_testing();
+            let mut request = Box::pin(session.get("http://example.test/stream").send_streaming(&cx));
+            assert!(poll(request.as_mut()).is_pending()); turn(&mut driver); peer.collect();
+            headers(&mut peer, 1); turn(&mut driver);
+            let mut response = ready(request).unwrap();
+            let wake = Arc::new(WakeCount::default()); let waker = Waker::from(Arc::clone(&wake));
+            assert!(Pin::new(&mut response.body).poll_frame(&mut Context::from_waker(&waker)).is_pending());
+            if driver_loss { drop(driver); } else {
+                peer.connection.send_data(1, Bytes::from_static(b"too large"), true).unwrap();
+                peer.flush(); turn(&mut driver);
+            }
+            assert!(wake.0.load(Ordering::SeqCst) > 0);
+            match next(&mut response.body) {
+                Poll::Ready(Some(Err(Http2ClientError::Io(_)))) if driver_loss => {}
+                Poll::Ready(Some(Err(Http2ClientError::BodyTooLarge { .. }))) if !driver_loss => {}
+                other => panic!("terminal body cause was lost: {other:?}"),
+            }
+            assert!(matches!(next(&mut response.body), Poll::Ready(None)));
+        }
+    }
+
+    #[test]
+    fn the_original_deadline_remains_armed_after_headers_are_returned() {
+        use crate::types::{Budget, RegionId, TaskId};
+        let clock = Arc::new(crate::time::VirtualClock::starting_at(Time::ZERO));
+        let timer = TimerDriverHandle::with_virtual_clock(Arc::clone(&clock));
+        let cx = Cx::new_with_drivers(RegionId::new_for_test(0, 1), TaskId::new_for_test(88, 0),
+            Budget::INFINITE, None, None, None, Some(timer.clone()), None);
+        let (session, mut driver, mut peer) = start(&Http2Client::new(), config(1, 1), 4, 65_535);
+        let mut request = Box::pin(session.get("http://example.test/timed")
+            .timeout(Duration::from_nanos(10)).send_streaming(&cx));
+        assert!(poll(request.as_mut()).is_pending()); turn(&mut driver); peer.collect();
+        headers(&mut peer, 1); turn(&mut driver);
+        let mut response = ready(request).unwrap();
+        let wake = Arc::new(WakeCount::default()); let waker = Waker::from(Arc::clone(&wake));
+        assert!(driver.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
+        let before = wake.0.load(Ordering::SeqCst);
+        clock.advance(10); timer.process_timers();
+        assert!(wake.0.load(Ordering::SeqCst) > before);
+        turn(&mut driver); peer.collect(); assert!(peer.reset(1));
+        assert!(matches!(next(&mut response.body), Poll::Ready(Some(Err(Http2ClientError::DeadlineExceeded)))));
+        assert!(!session.is_closed());
+    }
+}

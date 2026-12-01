@@ -10,6 +10,13 @@ use crate::channel::{mpsc, oneshot};
 use std::collections::{BTreeMap, VecDeque};
 use std::task::Context;
 
+#[cfg(feature = "http2-streaming")]
+mod streaming;
+#[cfg(feature = "http2-streaming")]
+pub use streaming::{Http2SessionBody, Http2SessionStreamingResponse};
+#[cfg(feature = "http2-streaming")]
+use streaming::StreamingState;
+
 /// Memory and concurrency admission for one multiplexed connection.
 #[derive(Debug, Clone, Copy)]
 pub struct Http2SessionConfig {
@@ -146,7 +153,7 @@ impl Http2Session {
     }
 }
 
-/// Buffered request on a shared HTTP/2 session.
+/// Buffered upload on a shared HTTP/2 session, with buffered or streamed response delivery.
 #[derive(Debug)]
 pub struct Http2SessionRequestBuilder {
     session: Http2Session,
@@ -183,6 +190,25 @@ impl Http2SessionRequestBuilder {
     /// result and wakes the driver to reset only this stream. Already-sent
     /// effects cannot be recalled; requests are never replayed automatically.
     pub async fn send(self, cx: &Cx) -> Result<Http2Response, Http2ClientError> {
+        self.send_response(cx, ResponseMode::Buffered).await?.result
+    }
+
+    /// Return final response headers without buffering the complete body.
+    ///
+    /// The session driver continues both the buffered upload and response
+    /// independently. A slow body consumer withholds only its stream's receive
+    /// credit; sibling requests and connection control frames keep progressing.
+    /// Dropping the returned body resets only this request. The original total
+    /// deadline and cancellation remain active until its response ends.
+    #[cfg(feature = "http2-streaming")]
+    pub async fn send_streaming(self, cx: &Cx) -> Result<Http2SessionStreamingResponse, Http2ClientError> {
+        let completed = self.send_response(cx, ResponseMode::Streaming).await?;
+        let response = completed.result?;
+        let body = completed.body.ok_or_else(|| protocol("streaming response has no body owner"))?;
+        Ok(Http2SessionStreamingResponse { status: response.status, headers: response.headers, body })
+    }
+
+    async fn send_response(self, cx: &Cx, mode: ResponseMode) -> Result<Completed, Http2ClientError> {
         let prepared = self.request.prepare()?;
         if session_origin(&prepared.url) != self.session.origin {
             return Err(invalid("request URL differs from the HTTP/2 session origin"));
@@ -207,50 +233,118 @@ impl Http2SessionRequestBuilder {
             return Err(self.session.shared.error());
         }
         let (sender, mut receiver) = oneshot::channel();
-        let pending = PendingRequest {
+        let mut pending = PendingRequest {
             request: prepared,
             body: self.request.body,
             control,
-            sender,
-            credit,
+            sender: Some(sender),
+            credit: Some(credit),
+            #[cfg(feature = "http2-streaming")]
+            streaming: None,
         };
+        pending.set_mode(mode);
         self.session.sender.try_send(pending)
             .map_err(|_| self.session.shared.error())?;
         let completed = poll_fn(|task| receiver.poll_recv_uninterruptible(task))
             .await
             .map_err(|_| self.session.shared.error())?;
-        completed.result
+        Ok(completed)
     }
+}
+
+enum ResponseMode {
+    Buffered,
+    #[cfg(feature = "http2-streaming")]
+    Streaming,
 }
 
 struct PendingRequest {
     request: PreparedRequest,
     body: Bytes,
     control: RequestControl,
-    sender: oneshot::Sender<Completed>,
-    credit: OwnedSemaphorePermit,
+    sender: Option<oneshot::Sender<Completed>>,
+    credit: Option<OwnedSemaphorePermit>,
+    #[cfg(feature = "http2-streaming")]
+    streaming: Option<Arc<StreamingState>>,
 }
 
 struct Completed {
     result: Result<Http2Response, Http2ClientError>,
     // A completed, unobserved response still occupies bounded admission.
-    _credit: OwnedSemaphorePermit,
+    _credit: Option<OwnedSemaphorePermit>,
+    #[cfg(feature = "http2-streaming")]
+    body: Option<Http2SessionBody>,
+    #[cfg(feature = "http2-streaming")]
+    _streaming_credit: Option<Arc<StreamingState>>,
 }
 
 impl PendingRequest {
+    fn set_mode(&mut self, mode: ResponseMode) {
+        match mode {
+            ResponseMode::Buffered => {}
+            #[cfg(feature = "http2-streaming")]
+            ResponseMode::Streaming => {
+                self.streaming = Some(Arc::new(StreamingState::new(
+                    self.credit.take().expect("new request admission credit"),
+                )));
+            }
+        }
+    }
+
     fn stop(&mut self, task: &mut Context<'_>) -> Option<Http2ClientError> {
-        if self.sender.poll_closed(task).is_ready() {
+        if self.sender.as_mut().is_some_and(|sender| sender.poll_closed(task).is_ready()) {
             return Some(Http2ClientError::Cancelled(CancelReason::user(
                 "HTTP/2 session request future dropped",
+            )));
+        }
+        #[cfg(feature = "http2-streaming")]
+        if self.streaming.as_ref().is_some_and(|state| state.register_driver(task)) {
+            return Some(Http2ClientError::Cancelled(CancelReason::user(
+                "HTTP/2 session response body dropped",
             )));
         }
         self.control.check(task).err()
     }
 
     fn complete(self, result: Result<Http2Response, Http2ClientError>) {
-        let Self { sender, credit, .. } = self;
+        #[cfg(feature = "http2-streaming")]
+        if let Some(streaming) = &self.streaming {
+            streaming.finish(match &result {
+                Ok(response) => Ok(response.trailers.clone()),
+                Err(error) => Err(copy_error(error)),
+            });
+        }
+        let Self {
+            sender, credit,
+            #[cfg(feature = "http2-streaming")]
+            streaming,
+            ..
+        } = self;
         // Result publication must not be vetoed by the failed request's Cx.
-        let _ = sender.send_blocking(Completed { result, _credit: credit });
+        if let Some(sender) = sender {
+            let _ = sender.send_blocking(Completed {
+                result, _credit: credit,
+                #[cfg(feature = "http2-streaming")]
+                body: None,
+                #[cfg(feature = "http2-streaming")]
+                _streaming_credit: streaming,
+            });
+        }
+    }
+
+    #[cfg(feature = "http2-streaming")]
+    fn publish_head(&mut self, response: &mut ResponseState) {
+        let Some(streaming) = &self.streaming else { return; };
+        let Some(sender) = self.sender.take() else { return; };
+        let body = Http2SessionBody::new(Arc::clone(streaming), response);
+        let head = Http2Response {
+            status: response.response.status,
+            headers: std::mem::take(&mut response.response.headers),
+            trailers: Vec::new(), body: Bytes::new(),
+        };
+        let _ = sender.send_blocking(Completed {
+            result: Ok(head), _credit: None, body: Some(body), _streaming_credit: None,
+        });
     }
 }
 
@@ -258,6 +352,29 @@ struct ActiveRequest {
     pending: PendingRequest,
     sent: usize,
     response: ResponseState,
+}
+
+enum ResponseInput {
+    Headers(Vec<Header>, bool),
+    Data(Bytes, bool),
+}
+
+impl ActiveRequest {
+    fn receive(&mut self, input: ResponseInput) -> Result<bool, Http2ClientError> {
+        match input {
+            ResponseInput::Headers(headers, end) => self.response.headers(headers, end),
+            ResponseInput::Data(data, end) => {
+                #[cfg(feature = "http2-streaming")]
+                if let Some(streaming) = &self.pending.streaming {
+                    self.response.record_data(data.len())?;
+                    let done = if end { self.response.finish()? } else { false };
+                    streaming.push(&data);
+                    return Ok(done);
+                }
+                self.response.data(&data, end)
+            }
+        }
+    }
 }
 
 /// Connection owner for a multiplexed [`Http2Session`].
@@ -474,6 +591,21 @@ impl<T> Http2SessionDriver<T> {
             self.finish_stream(id, Err(error), true);
             progress = true;
         }
+        #[cfg(feature = "http2-streaming")]
+        {
+            let released: Vec<_> = self.active.iter().filter_map(|(&id, active)| {
+                active.pending.streaming.as_ref().and_then(|streaming| {
+                    let count = streaming.take_released();
+                    (count != 0).then_some((id, count))
+                })
+            }).collect();
+            for (id, count) in released {
+                let result = self.conn.as_mut().expect("live session connection")
+                    .connection.release_stream_receive_capacity(id, count);
+                if let Err(error) = result { self.finish_stream(id, Err(error.into()), true); }
+                progress = true;
+            }
+        }
         progress
     }
 
@@ -517,10 +649,10 @@ where T: AsyncRead + AsyncWrite + Unpin,
         };
         match event {
             Some(ReceivedFrame::Headers { stream_id, headers, end_stream }) => {
-                self.response_frame(stream_id, task, |state| state.headers(headers, end_stream));
+                self.response_frame(stream_id, task, ResponseInput::Headers(headers, end_stream));
             }
             Some(ReceivedFrame::Data { stream_id, data, end_stream }) => {
-                self.response_frame(stream_id, task, |state| state.data(&data, end_stream));
+                self.response_frame(stream_id, task, ResponseInput::Data(data, end_stream));
             }
             Some(ReceivedFrame::Reset { stream_id, error_code }) => {
                 self.finish_stream(stream_id, Err(Http2ClientError::Reset(error_code)), false);
@@ -550,18 +682,35 @@ where T: AsyncRead + AsyncWrite + Unpin,
 
     fn response_frame(
         &mut self, id: u32, task: &mut Context<'_>,
-        apply: impl FnOnce(&mut ResponseState) -> Result<bool, Http2ClientError>,
+        input: ResponseInput,
     ) {
         let Some(active) = self.active.get_mut(&id) else {
             // Connection validated this as a legal late frame for a retired
             // stream. Its HPACK and flow-control bookkeeping already ran.
             return;
         };
+        #[cfg(feature = "http2-streaming")]
+        let had_final_headers = active.response.response.status != 0;
         let result = if let Some(error) = active.pending.stop(task) {
             Err(error)
         } else {
-            apply(&mut active.response)
+            active.receive(input)
         };
+        #[cfg(feature = "http2-streaming")]
+        if let Ok(done) = &result
+            && active.pending.streaming.is_some()
+            && !had_final_headers
+            && active.response.response.status != 0
+        {
+            if !*done {
+                let conn = self.conn.as_mut().expect("live session connection");
+                if let Err(error) = conn.connection.defer_stream_receive_window(id) {
+                    self.finish_stream(id, Err(error.into()), true);
+                    return;
+                }
+            }
+            active.pending.publish_head(&mut active.response);
+        }
         match result {
             Ok(false) => {}
             Ok(true) => {
