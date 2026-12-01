@@ -44,6 +44,10 @@ fn exact_scenario_checkpoint_limits() -> ExactScheduleCheckpointLimits {
     }
 }
 
+fn exact_scenario_artifact_limits() -> ForcedScheduleDecodeLimits {
+    ForcedScheduleDecodeLimits::new(1 << 20, 64, 1 << 20)
+}
+
 fn exact_channel_scenario() -> Scenario {
     let mut scenario = minimal_scenario();
     scenario.id = "exact-channel-handoff".to_owned();
@@ -125,6 +129,195 @@ fn exact_scenario_explores_real_channel_choices_and_replays_receipts() {
         ))
     ));
     crate::test_complete!("exact_scenario_explores_real_channel_choices_and_replays_receipts");
+}
+
+#[test]
+fn exact_scenario_artifact_round_trips_explored_choices_and_the_effective_seed() {
+    init_test("exact_scenario_artifact_round_trips_explored_choices_and_the_effective_seed");
+    let scenario = exact_channel_scenario();
+    let saved_seed = scenario.lab.seed.wrapping_add(1);
+    let report = ScenarioRunner::explore_schedules(
+        &scenario,
+        Some(saved_seed),
+        exact_scenario_limits(),
+        false,
+    )
+    .unwrap();
+    assert!(report.passed(), "{}", report.to_json());
+    assert!(report.runs.len() > 1);
+    let mut first_choices = BTreeSet::new();
+    for run in &report.runs {
+        let artifact = run.replay_artifact().unwrap();
+        let bytes = artifact.to_canonical_bytes().unwrap();
+        let restored = ScenarioScheduleArtifact::from_canonical_bytes(
+            &bytes,
+            exact_scenario_artifact_limits(),
+        )
+        .unwrap();
+        assert_eq!(restored, artifact);
+        assert_eq!(restored.to_canonical_bytes().unwrap(), bytes);
+        assert_eq!(restored.schedule().seed(), saved_seed);
+        first_choices.insert(restored.schedule().dispatches()[0].task().0);
+        let replay = ScenarioRunner::replay_schedule_artifact(
+            &scenario,
+            &restored,
+            ForcedScheduleLimits::new(64, 256),
+        )
+        .expect("loaded receipts force their exact choices with the saved override");
+        assert!(replay.passed(), "{}", replay.to_json());
+        assert_eq!(
+            replay.execution.schedule_hash,
+            artifact.schedule().terminal_schedule_hash()
+        );
+        assert_eq!(replay.lab.steps_total, run.execution.lab.steps_total);
+        assert_eq!(replay.oracle_report.to_json(), run.oracle_report.to_json());
+    }
+    assert_eq!(first_choices.len(), 2, "both explored schedules stay executable");
+    crate::test_complete!(
+        "exact_scenario_artifact_round_trips_explored_choices_and_the_effective_seed"
+    );
+}
+
+#[test]
+fn exact_scenario_artifact_rejects_changed_workloads_and_forced_execution_limits() {
+    init_test("exact_scenario_artifact_rejects_changed_workloads_and_forced_execution_limits");
+    let scenario = exact_channel_scenario();
+    let report =
+        ScenarioRunner::explore_schedules(&scenario, None, exact_scenario_limits(), true).unwrap();
+    let artifact = report.runs[0].replay_artifact().unwrap();
+    let mut changed = scenario.clone();
+    changed.participants[0]
+        .properties
+        .insert("messages".to_owned(), serde_json::json!(2));
+    assert!(matches!(
+        ScenarioRunner::replay_schedule_artifact(
+            &changed,
+            &artifact,
+            ForcedScheduleLimits::new(64, 256),
+        ),
+        Err(ScenarioScheduleError::ReplayWorkloadMismatch)
+    ));
+    let mut other_implementation = artifact.clone();
+    other_implementation.workload.0[0] ^= 1;
+    let bytes = other_implementation.to_canonical_bytes().unwrap();
+    let restored = ScenarioScheduleArtifact::from_canonical_bytes(
+        &bytes,
+        exact_scenario_artifact_limits(),
+    )
+    .unwrap();
+    assert!(matches!(
+        ScenarioRunner::replay_schedule_artifact(
+            &scenario,
+            &restored,
+            ForcedScheduleLimits::new(64, 256),
+        ),
+        Err(ScenarioScheduleError::ReplayWorkloadMismatch)
+    ));
+    assert!(matches!(
+        ScenarioRunner::replay_schedule_artifact(
+            &scenario,
+            &artifact,
+            ForcedScheduleLimits::new(0, 256),
+        ),
+        Err(ScenarioScheduleError::Replay(
+            ForcedScheduleError::DispatchLimitExceeded { .. }
+        ))
+    ));
+    assert!(matches!(
+        ScenarioRunner::replay_schedule_artifact(
+            &scenario,
+            &artifact,
+            ForcedScheduleLimits::new(64, 0),
+        ),
+        Err(ScenarioScheduleError::Replay(
+            ForcedScheduleError::WorkLimitExceeded { .. }
+        ))
+    ));
+    crate::test_complete!(
+        "exact_scenario_artifact_rejects_changed_workloads_and_forced_execution_limits"
+    );
+}
+
+#[test]
+fn exact_scenario_artifact_bounds_and_checksums_cover_the_wrapper_and_nested_receipt() {
+    init_test("exact_scenario_artifact_bounds_and_checksums_cover_the_wrapper_and_nested_receipt");
+    let report = ScenarioRunner::explore_schedules(
+        &exact_channel_scenario(),
+        None,
+        exact_scenario_limits(),
+        true,
+    )
+    .unwrap();
+    let artifact = report.runs[0].replay_artifact().unwrap();
+    let bytes = artifact.to_canonical_bytes().unwrap();
+    let limits = exact_scenario_artifact_limits();
+    for end in 0..bytes.len() {
+        assert!(
+            ScenarioScheduleArtifact::from_canonical_bytes(&bytes[..end], limits).is_err(),
+            "truncation at {end} must not become authority"
+        );
+    }
+    for offset in [0, 8] {
+        let mut corrupt = bytes.clone();
+        corrupt[offset] ^= 1;
+        assert!(matches!(
+            ScenarioScheduleArtifact::from_canonical_bytes(&corrupt, limits),
+            Err(ScenarioScheduleArtifactError::Format)
+        ));
+    }
+    let mut corrupt = bytes.clone();
+    corrupt[12] ^= 1;
+    assert!(matches!(
+        ScenarioScheduleArtifact::from_canonical_bytes(&corrupt, limits),
+        Err(ScenarioScheduleArtifactError::Checksum)
+    ));
+    let mut nested_corrupt = bytes.clone();
+    nested_corrupt[SCENARIO_SCHEDULE_HEADER + 16] ^= 1;
+    let end = nested_corrupt.len() - 32;
+    let checksum = ScenarioScheduleArtifact::checksum(&nested_corrupt[..end]);
+    nested_corrupt[end..].copy_from_slice(&checksum);
+    assert!(matches!(
+        ScenarioScheduleArtifact::from_canonical_bytes(&nested_corrupt, limits),
+        Err(ScenarioScheduleArtifactError::Schedule(
+            ForcedScheduleArtifactError::ChecksumMismatch
+        ))
+    ));
+    let mut tiny = limits;
+    tiny.max_encoded_bytes = bytes.len() - 1;
+    assert!(matches!(
+        ScenarioScheduleArtifact::from_canonical_bytes(&bytes, tiny),
+        Err(ScenarioScheduleArtifactError::ByteLimit)
+    ));
+    tiny = limits;
+    tiny.max_dispatches = 0;
+    assert!(matches!(
+        ScenarioScheduleArtifact::from_canonical_bytes(&bytes, tiny),
+        Err(ScenarioScheduleArtifactError::Schedule(
+            ForcedScheduleArtifactError::DispatchLimitExceeded { .. }
+        ))
+    ));
+    tiny = limits;
+    tiny.max_decoded_dispatch_bytes = 0;
+    assert!(matches!(
+        ScenarioScheduleArtifact::from_canonical_bytes(&bytes, tiny),
+        Err(ScenarioScheduleArtifactError::Schedule(
+            ForcedScheduleArtifactError::DecodedAllocationLimitExceeded { .. }
+        ))
+    ));
+    let mut trailing = bytes;
+    let end = trailing.len() - 32;
+    trailing.insert(end, 0);
+    let checksum = ScenarioScheduleArtifact::checksum(&trailing[..end + 1]);
+    trailing[end + 1..].copy_from_slice(&checksum);
+    assert!(matches!(
+        ScenarioScheduleArtifact::from_canonical_bytes(&trailing, limits),
+        Err(ScenarioScheduleArtifactError::Schedule(
+            ForcedScheduleArtifactError::TrailingBytes { .. }
+        ))
+    ));
+    crate::test_complete!(
+        "exact_scenario_artifact_bounds_and_checksums_cover_the_wrapper_and_nested_receipt"
+    );
 }
 
 #[test]
@@ -304,6 +497,20 @@ fn exact_scenario_remembers_real_workload_failures_after_resume() {
         replay.oracle_report.to_json(),
         first.runs[0].oracle_report.to_json()
     );
+    let artifact = first.runs[0].replay_artifact().unwrap();
+    let restored = ScenarioScheduleArtifact::from_canonical_bytes(
+        &artifact.to_canonical_bytes().unwrap(),
+        exact_scenario_artifact_limits(),
+    )
+    .unwrap();
+    let portable_replay = ScenarioRunner::replay_schedule_artifact(
+        &scenario,
+        &restored,
+        ForcedScheduleLimits::new(64, 256),
+    )
+    .expect("a portable failure receipt executes the real workload again");
+    assert!(!portable_replay.passed());
+    assert_eq!(portable_replay.to_json(), replay.to_json());
     assert!(checkpoint.pending_prefix_count() > 0);
     let bytes = checkpoint
         .to_canonical_bytes(exact_scenario_checkpoint_limits())
@@ -363,6 +570,10 @@ fn exact_scenario_limits_never_claim_exhausted_success() {
             &work_limited.runs[0],
             ForcedScheduleLimits::new(64, 256),
         ),
+        Err(ScenarioScheduleError::MissingReplayReceipt)
+    ));
+    assert!(matches!(
+        work_limited.runs[0].replay_artifact(),
         Err(ScenarioScheduleError::MissingReplayReceipt)
     ));
     limits = exact_scenario_limits();

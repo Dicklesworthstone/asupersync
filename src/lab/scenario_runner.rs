@@ -190,7 +190,8 @@ use super::exact_explorer::{
 use super::network::{LatencyModel, NetworkConditions};
 use super::oracle::{OracleRegistry, OracleRegistryError, OracleReport};
 use super::runtime::{
-    ForcedScheduleError, ForcedScheduleLimits, ForcedScheduleReport, LabRunReport, LabRuntime,
+    ForcedSchedule, ForcedScheduleArtifactError, ForcedScheduleDecodeLimits, ForcedScheduleError,
+    ForcedScheduleLimits, ForcedScheduleReport, LabRunReport, LabRuntime,
 };
 use super::scenario::{
     FaultAction, FaultEvent, LatencySpec, NetworkPreset, NetworkSection, Participant, Scenario,
@@ -922,6 +923,133 @@ pub enum ScenarioScheduleError {
     Identity(#[from] serde_json::Error),
 }
 
+const SCENARIO_SCHEDULE_MAGIC: &[u8; 8] = b"ASUPSSR\0";
+const SCENARIO_SCHEDULE_HEADER: usize = 44;
+const SCENARIO_SCHEDULE_OVERHEAD: usize = SCENARIO_SCHEDULE_HEADER + 32;
+
+/// Errors encoding or admitting a portable scenario schedule receipt.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ScenarioScheduleArtifactError {
+    /// The entire wrapper and schedule exceed the caller's encoded-byte bound.
+    #[error("scenario schedule artifact exceeds its byte limit")]
+    ByteLimit,
+    /// There are too few bytes for a complete wrapper.
+    #[error("scenario schedule artifact is truncated")]
+    Length,
+    /// The magic or wrapper version is unsupported.
+    #[error("unsupported scenario schedule artifact format")]
+    Format,
+    /// The workload identity or nested receipt failed the integrity check.
+    #[error("scenario schedule artifact checksum mismatch")]
+    Checksum,
+    /// The encoded length cannot be represented on this platform.
+    #[error("scenario schedule artifact length overflow")]
+    Overflow,
+    /// The encoded artifact could not be allocated.
+    #[error("cannot allocate scenario schedule artifact")]
+    Allocation,
+    /// The nested canonical forced schedule is invalid or exceeds its limits.
+    #[error("invalid scenario schedule receipt: {0}")]
+    Schedule(#[from] ForcedScheduleArtifactError),
+}
+
+/// One portable complete schedule bound to its effective scenario and code.
+///
+/// This contains the existing canonical [`ForcedSchedule`] receipt and the
+/// same workload fingerprint used by in-memory exact replay. It stores no
+/// historical verdict: [`ScenarioRunner::replay_schedule_artifact`] executes
+/// real participants again and evaluates fresh workload and oracle results.
+/// The integrity checksum detects corruption; it does not authenticate a
+/// producer or prove that the original execution happened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScenarioScheduleArtifact {
+    workload: ExactScheduleWorkloadKey,
+    schedule: ForcedSchedule,
+}
+
+impl ScenarioScheduleArtifact {
+    /// The complete receipt, including the effective seed and terminal hash.
+    #[must_use]
+    pub const fn schedule(&self) -> &ForcedSchedule {
+        &self.schedule
+    }
+
+    fn checksum(bytes: &[u8]) -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(b"asupersync.lab.scenario-schedule-artifact.v1\0");
+        hash.update(bytes);
+        hash.finalize().into()
+    }
+
+    /// Encodes a complete, scenario-bound receipt in a versioned binary format.
+    ///
+    /// # Errors
+    /// Rejects an incomplete or malformed nested receipt, arithmetic overflow,
+    /// or allocation failure. Loading callers must supply their own limits.
+    pub fn to_canonical_bytes(&self) -> Result<Vec<u8>, ScenarioScheduleArtifactError> {
+        let inner = self.schedule.to_canonical_bytes()?;
+        let len = inner
+            .len()
+            .checked_add(SCENARIO_SCHEDULE_OVERHEAD)
+            .ok_or(ScenarioScheduleArtifactError::Overflow)?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(len)
+            .map_err(|_| ScenarioScheduleArtifactError::Allocation)?;
+        bytes.extend_from_slice(SCENARIO_SCHEDULE_MAGIC);
+        bytes.extend_from_slice(&1_u32.to_le_bytes());
+        bytes.extend_from_slice(&self.workload.0);
+        bytes.extend_from_slice(&inner);
+        let checksum = Self::checksum(&bytes);
+        bytes.extend_from_slice(&checksum);
+        Ok(bytes)
+    }
+
+    /// Loads an integrity-checked receipt without executing or trusting it.
+    ///
+    /// The byte bound covers the wrapper and nested schedule together. The
+    /// dispatch-count and decoded-storage bounds retain their normal meanings.
+    /// Wrapper format, byte admission and checksum are checked before nested
+    /// dispatch allocation. Replay separately verifies the scenario and code
+    /// identity, every dispatch, and the complete terminal certificate.
+    ///
+    /// # Errors
+    /// Rejects unsupported, malformed, corrupted, or over-budget artifacts.
+    pub fn from_canonical_bytes(
+        bytes: &[u8],
+        mut limits: ForcedScheduleDecodeLimits,
+    ) -> Result<Self, ScenarioScheduleArtifactError> {
+        if bytes.len() > limits.max_encoded_bytes {
+            return Err(ScenarioScheduleArtifactError::ByteLimit);
+        }
+        if bytes.len() < SCENARIO_SCHEDULE_OVERHEAD {
+            return Err(ScenarioScheduleArtifactError::Length);
+        }
+        if bytes[..8] != *SCENARIO_SCHEDULE_MAGIC || bytes[8..12] != 1_u32.to_le_bytes() {
+            return Err(ScenarioScheduleArtifactError::Format);
+        }
+        let end = bytes.len() - 32;
+        if bytes[end..] != Self::checksum(&bytes[..end]) {
+            return Err(ScenarioScheduleArtifactError::Checksum);
+        }
+        limits.max_encoded_bytes = limits
+            .max_encoded_bytes
+            .checked_sub(SCENARIO_SCHEDULE_OVERHEAD)
+            .ok_or(ScenarioScheduleArtifactError::ByteLimit)?;
+        let mut workload = [0; 32];
+        workload.copy_from_slice(&bytes[12..SCENARIO_SCHEDULE_HEADER]);
+        let schedule = ForcedSchedule::try_from_canonical_bytes(
+            &bytes[SCENARIO_SCHEDULE_HEADER..end],
+            limits,
+        )?;
+        Ok(Self {
+            workload: ExactScheduleWorkloadKey(workload),
+            schedule,
+        })
+    }
+}
+
 const SCENARIO_CHECKPOINT_MAGIC: &[u8; 8] = b"ASUPSCN\0";
 const SCENARIO_CHECKPOINT_HEADER: usize = 20;
 const SCENARIO_CHECKPOINT_OVERHEAD: usize = SCENARIO_CHECKPOINT_HEADER + 32;
@@ -1073,6 +1201,25 @@ pub struct ScenarioScheduleRun {
 }
 
 impl ScenarioScheduleRun {
+    /// Captures this execution's complete receipt for portable exact replay.
+    ///
+    /// A failed workload may still produce a complete schedule. Bounded or
+    /// otherwise incomplete executions cannot be promoted into replay proof.
+    ///
+    /// # Errors
+    /// Rejects an execution that did not produce a complete receipt.
+    pub fn replay_artifact(&self) -> Result<ScenarioScheduleArtifact, ScenarioScheduleError> {
+        Ok(ScenarioScheduleArtifact {
+            workload: self.workload,
+            schedule: self
+                .execution
+                .schedule
+                .as_ref()
+                .ok_or(ScenarioScheduleError::MissingReplayReceipt)?
+                .clone(),
+        })
+    }
+
     /// Whether real work completed with a replay receipt and no selected failure.
     #[must_use]
     pub fn passed(&self) -> bool {
@@ -5698,15 +5845,51 @@ impl ScenarioRunner {
         source: &ScenarioScheduleRun,
         limits: ForcedScheduleLimits,
     ) -> Result<ScenarioScheduleReplayReport, ScenarioScheduleError> {
+        Self::replay_bound_schedule(
+            scenario,
+            seed_override,
+            source.workload,
+            source.execution.schedule.as_ref(),
+            limits,
+        )
+    }
+
+    /// Replays a portable receipt with its saved effective seed.
+    ///
+    /// A seed override from exploration is preserved by the receipt. Every
+    /// other effective scenario input and the implementation fingerprint must
+    /// match before participants are spawned. Decoding never supplies a verdict:
+    /// a reproduced failure returns a fresh report whose `passed()` is false.
+    ///
+    /// # Errors
+    /// Rejects a changed workload, unsupported effects, admission limits, or any
+    /// forced-schedule divergence. It never returns partial replay as success.
+    pub fn replay_schedule_artifact(
+        scenario: &Scenario,
+        artifact: &ScenarioScheduleArtifact,
+        limits: ForcedScheduleLimits,
+    ) -> Result<ScenarioScheduleReplayReport, ScenarioScheduleError> {
+        Self::replay_bound_schedule(
+            scenario,
+            Some(artifact.schedule.seed()),
+            artifact.workload,
+            Some(&artifact.schedule),
+            limits,
+        )
+    }
+
+    fn replay_bound_schedule(
+        scenario: &Scenario,
+        seed_override: Option<u64>,
+        workload_key: ExactScheduleWorkloadKey,
+        schedule: Option<&ForcedSchedule>,
+        limits: ForcedScheduleLimits,
+    ) -> Result<ScenarioScheduleReplayReport, ScenarioScheduleError> {
         let (config, plan, key) = Self::exact_workload(scenario, seed_override)?;
-        if source.workload != key {
+        if workload_key != key {
             return Err(ScenarioScheduleError::ReplayWorkloadMismatch);
         }
-        let schedule = source
-            .execution
-            .schedule
-            .as_ref()
-            .ok_or(ScenarioScheduleError::MissingReplayReceipt)?;
+        let schedule = schedule.ok_or(ScenarioScheduleError::MissingReplayReceipt)?;
         let selection = config.oracle_selection.clone();
         let mut runtime = LabRuntime::new_with_task_causality(config);
         let workload = ParticipantWorkload::spawn(&mut runtime, &plan, &scenario.network);
