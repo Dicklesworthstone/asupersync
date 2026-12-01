@@ -2903,6 +2903,30 @@ pub async fn donate_bonded(
     .await
 }
 
+/// Donate over UDP with sender policies shared across all repair rounds.
+///
+/// The options apply to this donor's complete session. A zero bandwidth limit
+/// fails before enrollment or reading the local source.
+pub async fn donate_bonded_with_options(
+    cx: &Cx,
+    descriptor: &BondTransferDescriptor,
+    control_addr: SocketAddr,
+    source_root: &Path,
+    config: RqConfig,
+    options: BondedSendOptions,
+) -> Result<BondedDonateReport, RqError> {
+    donate_bonded_with_transport_and_options(
+        cx,
+        descriptor,
+        control_addr,
+        source_root,
+        config,
+        BondedSymbolTransport::Datagram,
+        options,
+    )
+    .await
+}
+
 /// Donate every source and repair symbol over the owned TCP control stream.
 ///
 /// This is the reliable carrier for an SSH forward when UDP cannot reach the
@@ -2936,14 +2960,61 @@ pub async fn donate_bonded_over_control(
     .await
 }
 
+/// Donate over the control stream with explicit sender policies.
+///
+/// The encoded-data cap includes each symbol frame's wire header and applies
+/// across the initial spray and every repair round. Enrollment and feedback
+/// retain their ordinary behavior.
+pub async fn donate_bonded_over_control_with_options(
+    cx: &Cx,
+    descriptor: &BondTransferDescriptor,
+    control_addr: SocketAddr,
+    source_root: &Path,
+    config: RqConfig,
+    options: BondedSendOptions,
+) -> Result<BondedDonateReport, RqError> {
+    donate_bonded_with_transport_and_options(
+        cx,
+        descriptor,
+        control_addr,
+        source_root,
+        config,
+        BondedSymbolTransport::Control,
+        options,
+    )
+    .await
+}
+
 async fn donate_bonded_with_transport(
+    cx: &Cx,
+    descriptor: &BondTransferDescriptor,
+    control_addr: SocketAddr,
+    source_root: &Path,
+    config: RqConfig,
+    symbol_transport: BondedSymbolTransport,
+) -> Result<BondedDonateReport, RqError> {
+    donate_bonded_with_transport_and_options(
+        cx,
+        descriptor,
+        control_addr,
+        source_root,
+        config,
+        symbol_transport,
+        BondedSendOptions::default(),
+    )
+    .await
+}
+
+async fn donate_bonded_with_transport_and_options(
     cx: &Cx,
     descriptor: &BondTransferDescriptor,
     control_addr: SocketAddr,
     source_root: &Path,
     mut config: RqConfig,
     symbol_transport: BondedSymbolTransport,
+    options: BondedSendOptions,
 ) -> Result<BondedDonateReport, RqError> {
+    let mut bandwidth_limiter = BandwidthLimiter::new(options.bandwidth_limit())?;
     cx.checkpoint().map_err(|_| RqError::Cancelled)?;
     descriptor
         .validate()
@@ -3038,13 +3109,14 @@ async fn donate_bonded_with_transport(
                 })?;
             bonded_precommit_wait(
                 cx,
-                donate_path(
+                donate_path_with_limiter(
                     cx,
                     descriptor,
                     &assignment,
                     primary,
                     source_root,
                     config.clone(),
+                    &mut bandwidth_limiter,
                 ),
             )
             .await?
@@ -3059,13 +3131,14 @@ async fn donate_bonded_with_transport(
             validate_bonded_receiver_udp_endpoints(&assignment.receiver_udp_endpoints)?;
             bonded_precommit_wait(
                 cx,
-                donate_bonded_control_path(
+                donate_bonded_control_path_with_limiter(
                     cx,
                     descriptor,
                     &assignment,
                     source_root,
                     config.clone(),
                     &mut control,
+                    &mut bandwidth_limiter,
                 ),
             )
             .await?
@@ -3094,7 +3167,7 @@ async fn donate_bonded_with_transport(
                     BondedSymbolTransport::Datagram => {
                         bonded_precommit_wait(
                             cx,
-                            bonded_donor_execute_need_more(
+                            bonded_donor_execute_need_more_on(
                                 cx,
                                 descriptor,
                                 &assignment,
@@ -3102,6 +3175,8 @@ async fn donate_bonded_with_transport(
                                 &config,
                                 symbol_auth.as_ref(),
                                 &need,
+                                None,
+                                &mut bandwidth_limiter,
                             ),
                         )
                         .await?
@@ -3118,6 +3193,7 @@ async fn donate_bonded_with_transport(
                                 symbol_auth.as_ref(),
                                 &need,
                                 Some(&mut control),
+                                &mut bandwidth_limiter,
                             ),
                         )
                         .await?
@@ -3172,13 +3248,35 @@ async fn donate_bonded_with_transport(
 
 /// Initial source-first spray using the same schedule and symbol encoder as
 /// `donate_path`, with one bounded, backpressured frame instead of a UDP batch.
+#[cfg(test)]
 async fn donate_bonded_control_path(
+    cx: &Cx,
+    descriptor: &BondTransferDescriptor,
+    assignment: &DonorAssignment,
+    source_root: &Path,
+    config: RqConfig,
+    control: &mut FrameTransport<TcpStream>,
+) -> Result<BondedDonorSendReport, RqError> {
+    donate_bonded_control_path_with_limiter(
+        cx,
+        descriptor,
+        assignment,
+        source_root,
+        config,
+        control,
+        &mut BandwidthLimiter::default(),
+    )
+    .await
+}
+
+async fn donate_bonded_control_path_with_limiter(
     cx: &Cx,
     descriptor: &BondTransferDescriptor,
     assignment: &DonorAssignment,
     source_root: &Path,
     mut config: RqConfig,
     control: &mut FrameTransport<TcpStream>,
+    bandwidth_limiter: &mut BandwidthLimiter,
 ) -> Result<BondedDonorSendReport, RqError> {
     cx.checkpoint().map_err(|_| RqError::Cancelled)?;
     assignment
@@ -3244,6 +3342,7 @@ async fn donate_bonded_control_path(
                 &config,
                 &mut pacer,
                 symbol_auth.as_ref(),
+                bandwidth_limiter,
             )
             .await?;
             let sent = symbols_sent.saturating_sub(before);
@@ -3274,9 +3373,9 @@ async fn donate_bonded_control_path(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn send_bonded_control_datagram(
+async fn send_bonded_control_datagram<S>(
     cx: &Cx,
-    control: &mut FrameTransport<TcpStream>,
+    control: &mut FrameTransport<S>,
     symbols_sent: &mut u64,
     dropper: &mut u32,
     tag: u64,
@@ -3285,7 +3384,11 @@ async fn send_bonded_control_datagram(
     config: &RqConfig,
     pacer: &mut RqSprayPacer,
     symbol_auth: Option<&SecurityContext>,
-) -> Result<(), RqError> {
+    bandwidth_limiter: &mut BandwidthLimiter,
+) -> Result<(), RqError>
+where
+    S: AsyncReadExt + AsyncWriteExt + Unpin,
+{
     cx.checkpoint().map_err(|_| RqError::Cancelled)?;
     if config.debug_drop_one_in > 0 {
         *dropper = dropper.wrapping_add(1);
@@ -3300,7 +3403,10 @@ async fn send_bonded_control_datagram(
     // Await every write: a blocked forward owns only one symbol frame, never
     // a source-file-sized queue. The receiver drains these frames before the
     // donor's ordered ObjectComplete marker can end the round.
-    control.send(&frame).await?;
+    control
+        .send_data_unflushed(cx, &frame, bandwidth_limiter)
+        .await?;
+    control.flush().await?;
     pacer.observe_datagram_sent();
     *symbols_sent = symbols_sent.saturating_add(1);
     Ok(())
@@ -3309,6 +3415,7 @@ async fn send_bonded_control_datagram(
 /// Serve one receiver `BondedNeedMore`: retransmit the requested source ESIs
 /// and emit this donor's receiver-allocated repair window for each block,
 /// through the same emission encoder and pacing as [`donate_path`].
+#[cfg(test)]
 async fn bonded_donor_execute_need_more(
     cx: &Cx,
     descriptor: &BondTransferDescriptor,
@@ -3327,6 +3434,7 @@ async fn bonded_donor_execute_need_more(
         symbol_auth,
         need,
         None,
+        &mut BandwidthLimiter::default(),
     )
     .await
 }
@@ -3341,6 +3449,7 @@ async fn bonded_donor_execute_need_more_on(
     symbol_auth: Option<&SecurityContext>,
     need: &BondedNeedMore,
     mut control: Option<&mut FrameTransport<TcpStream>>,
+    bandwidth_limiter: &mut BandwidthLimiter,
 ) -> Result<u64, RqError> {
     if need.blocks.is_empty() {
         return Ok(0);
@@ -3491,6 +3600,7 @@ async fn bonded_donor_execute_need_more_on(
                     config,
                     &mut pacer,
                     symbol_auth,
+                    bandwidth_limiter,
                 )
                 .await?;
             } else {
@@ -3508,6 +3618,7 @@ async fn bonded_donor_execute_need_more_on(
                     symbol_auth,
                     &mut send_batch,
                     &mut udp_send_acceleration,
+                    bandwidth_limiter,
                 )
                 .await?;
             }
@@ -3523,3 +3634,7 @@ async fn bonded_donor_execute_need_more_on(
 #[cfg(test)]
 #[path = "bonded_inline_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "bonded_bandwidth_tests.rs"]
+mod bandwidth_tests;

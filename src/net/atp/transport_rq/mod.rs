@@ -526,8 +526,9 @@ mod bonded;
 pub use bonded::{
     ATP_RQ_BONDED_PROTOCOL, ATP_RQ_BONDED_STREAM_PROTOCOL, BondedDonateReport,
     BondedPathProbeReport, BondedReceiveReport, donate_bonded, donate_bonded_over_control,
-    probe_bonded_path, receive_bonded, receive_bonded_with_options,
-    receive_bonded_with_options_and_advertised_ips, receive_bonded_with_preflight_timeout,
+    donate_bonded_over_control_with_options, donate_bonded_with_options, probe_bonded_path,
+    receive_bonded, receive_bonded_with_options, receive_bonded_with_options_and_advertised_ips,
+    receive_bonded_with_preflight_timeout,
 };
 
 /// Transport tuning knobs.
@@ -611,6 +612,51 @@ pub struct RqConfig {
     pub enable_delta: bool,
     /// Absolute per-frame deadline for the authenticated delta-control exchange.
     pub delta_control_timeout: Duration,
+}
+
+/// Sender-only policies for one donor in a bonded RaptorQ transfer.
+///
+/// Defaults preserve the existing unlimited donor entry points and
+/// exhaustive construction of [`RqConfig`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BondedSendOptions {
+    bandwidth_limit: Option<u64>,
+}
+
+impl BondedSendOptions {
+    /// Create donor options with unlimited bandwidth.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            bandwidth_limit: None,
+        }
+    }
+
+    /// Cap this donor's encoded data bytes per second.
+    ///
+    /// One budget spans the initial spray, every repair round, and all UDP
+    /// sockets. It includes symbol authentication, datagram headers, and
+    /// data-frame headers for the control-stream carrier. Enrollment,
+    /// feedback, round markers, and keepalives remain unthrottled.
+    /// Each donor owns its own cap; concurrent donors can exceed this rate
+    /// in aggregate.
+    ///
+    /// `None` disables the cap. `Some(0)` is rejected before source or socket
+    /// I/O. One bounded stream write or indivisible datagram can burst
+    /// immediately; idle time does not accumulate credit. Very low rates
+    /// must allow enough time between complete frames for existing receiver
+    /// deadlines.
+    #[must_use]
+    pub const fn with_bandwidth_limit(mut self, bytes_per_second: Option<u64>) -> Self {
+        self.bandwidth_limit = bytes_per_second;
+        self
+    }
+
+    /// This donor's encoded-data cap in bytes per second.
+    #[must_use]
+    pub const fn bandwidth_limit(&self) -> Option<u64> {
+        self.bandwidth_limit
+    }
 }
 
 /// Sender-only policies for ATP-over-RaptorQ.
@@ -3529,7 +3575,55 @@ pub async fn donate_path(
     assignment: &DonorAssignment,
     receiver_endpoint: SocketAddr,
     source_root: &Path,
+    config: RqConfig,
+) -> Result<BondedDonorSendReport, RqError> {
+    donate_path_with_options(
+        cx,
+        descriptor,
+        assignment,
+        receiver_endpoint,
+        source_root,
+        config,
+        BondedSendOptions::default(),
+    )
+    .await
+}
+
+/// Donate an initial bonded spray with explicit sender policies.
+///
+/// Like [`donate_path`], this sends the assigned initial symbols only.
+/// Use [`donate_bonded_with_options`] to include receiver-requested repair
+/// rounds in the same bandwidth budget.
+pub async fn donate_path_with_options(
+    cx: &Cx,
+    descriptor: &BondTransferDescriptor,
+    assignment: &DonorAssignment,
+    receiver_endpoint: SocketAddr,
+    source_root: &Path,
+    config: RqConfig,
+    options: BondedSendOptions,
+) -> Result<BondedDonorSendReport, RqError> {
+    let mut bandwidth_limiter = BandwidthLimiter::new(options.bandwidth_limit())?;
+    donate_path_with_limiter(
+        cx,
+        descriptor,
+        assignment,
+        receiver_endpoint,
+        source_root,
+        config,
+        &mut bandwidth_limiter,
+    )
+    .await
+}
+
+async fn donate_path_with_limiter(
+    cx: &Cx,
+    descriptor: &BondTransferDescriptor,
+    assignment: &DonorAssignment,
+    receiver_endpoint: SocketAddr,
+    source_root: &Path,
     mut config: RqConfig,
+    bandwidth_limiter: &mut BandwidthLimiter,
 ) -> Result<BondedDonorSendReport, RqError> {
     cx.checkpoint().map_err(|_| RqError::Cancelled)?;
     assignment
@@ -3660,6 +3754,7 @@ pub async fn donate_path(
                 symbol_auth.as_ref(),
                 &mut send_batch,
                 &mut udp_send_acceleration,
+                bandwidth_limiter,
             )
             .await?;
         }
@@ -11021,6 +11116,7 @@ async fn queue_bonded_donor_datagram(
     symbol_auth: Option<&SecurityContext>,
     send_batch: &mut RqPendingSendBatch,
     udp_send_acceleration: &mut UdpSendAccelerationReport,
+    bandwidth_limiter: &mut BandwidthLimiter,
 ) -> Result<(), RqError> {
     cx.checkpoint().map_err(|_| RqError::Cancelled)?;
     if config.debug_drop_one_in > 0 {
@@ -11030,6 +11126,11 @@ async fn queue_bonded_donor_datagram(
         }
     }
 
+    let bandwidth_capped = bandwidth_limiter.is_enabled();
+    bandwidth_limiter
+        .wait(cx)
+        .await
+        .map_err(rq_bandwidth_error)?;
     pacer.before_send(cx).await?;
     let dgram = encode_bonded_donor_datagram(tag, entry, sym, symbol_auth);
     let fanout = send_batch.fanout();
@@ -11037,8 +11138,13 @@ async fn queue_bonded_donor_datagram(
     *rr = rr.wrapping_add(1);
     send_batch.push(socket_index, dgram);
     pacer.observe_datagram_sent();
-    if send_batch.should_flush() {
+    // A capped donor emits one indivisible datagram per flush so fanout and
+    // batching cannot multiply its initial burst.
+    if bandwidth_capped || send_batch.should_flush() {
         let report = send_batch.flush(sockets, symbols_sent).await?;
+        if bandwidth_capped {
+            bandwidth_limiter.record_send(cx.now(), report.bytes_processed);
+        }
         udp_send_acceleration.observe_flush_report(report);
     }
     Ok(())
