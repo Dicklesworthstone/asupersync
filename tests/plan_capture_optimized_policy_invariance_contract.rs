@@ -5,13 +5,14 @@
 //! The headline finding (empirically discovered by this very contract): the
 //! aggressive policy is **not** outcome-preserving, even through `capture`. It
 //! agrees with `conservative()` only while no rewrite perturbs a node's child
-//! order. Capture's structuring DFS hands every node strictly ascending child
-//! `PlanId`s, so on the *captured shape itself* the commutativity rules (which
-//! fire only on a non-canonical child order) have nothing to do, and
-//! `DedupRaceJoin` needs a shared subtree a captured tree never contains.
+//! order. Ordinary tree capture's structuring DFS gives siblings ascending
+//! `PlanId`s, so the commutativity rules initially have nothing to do on these
+//! fixtures. Explicit shared leaves can reuse earlier ids in later branches.
+//! Executable capture excludes RaceAssoc and DedupRaceJoin under every policy:
+//! their structural laws do not preserve pending-race winner timing.
 //!
 //! But any node-replacing rewrite — `TimeoutMin` collapsing nested timeouts,
-//! `JoinAssoc`/`RaceAssoc` flattening a subtree — installs a *fresh, higher-id*
+//! `JoinAssoc` flattening a subtree — installs a *fresh, higher-id*
 //! node in place of a child. If that child sits under a `Join`/`Race`, the
 //! parent's children are suddenly out of order, and under `assume_all()` the
 //! commutativity rule then canonicalizes them:
@@ -44,9 +45,9 @@ use asupersync::plan::{RewritePolicy, RewriteRule};
 use futures_lite::future::block_on;
 
 // ---------------------------------------------------------------------------
-// The conservative policy forbids commutativity and (effectively) shared-child
-// dedup, so it can never fire a reordering/dedup rule. This is the order-stable
-// invariant the aggressive policy gives up.
+// Conservative capture forbids commutativity. The executable menu also excludes
+// race flattening and factoring under every policy because they can change
+// pending-race winners. Aggressive capture still permits explicit commutation.
 // ---------------------------------------------------------------------------
 
 fn assert_conservative_never_reorders<T>(exec: &OptimizedExecution<T>, label: &str) {
@@ -54,7 +55,10 @@ fn assert_conservative_never_reorders<T>(exec: &OptimizedExecution<T>, label: &s
         assert!(
             !matches!(
                 rule,
-                RewriteRule::JoinCommute | RewriteRule::RaceCommute | RewriteRule::DedupRaceJoin
+                RewriteRule::JoinCommute
+                    | RewriteRule::RaceCommute
+                    | RewriteRule::RaceAssoc
+                    | RewriteRule::DedupRaceJoin
             ),
             "{label}: conservative fired a reordering/dedup rule: {rule:?}"
         );
@@ -173,7 +177,7 @@ fn pure_deep_join_assoc_agrees() {
 }
 
 #[test]
-fn pure_deep_race_assoc_agrees() {
+fn pure_deep_races_agree_without_flattening() {
     let cons = assert_aggressive_agrees!("deep_race", |p| {
         let a = p.leaf(async { 1u32 });
         let b = p.leaf(async { 2u32 });
@@ -183,8 +187,14 @@ fn pure_deep_race_assoc_agrees() {
         let d = p.leaf(async { 4u32 });
         p.race([r2, d])
     });
-    assert!(cons.rewritten);
-    assert!(cons.fired_rules.contains(&RewriteRule::RaceAssoc));
+    assert!(!cons.rewritten, "every policy retains nested race cursors");
+    assert!(cons.fired_rules.is_empty());
+    assert!(
+        cons.certificate
+            .as_ref()
+            .expect("nested races have structural IR")
+            .is_identity()
+    );
     assert_eq!(cons.value, PlanValue::Scalar(1));
 }
 

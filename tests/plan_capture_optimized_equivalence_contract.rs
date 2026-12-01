@@ -3,7 +3,8 @@
 //! certified-*equivalence* guarantee — the whole point of the rewrite engine)
 //! and its [`OptimizedExecution`] report obeys the fail-closed ladder's
 //! postcondition invariants, across every rule reachable through capture under
-//! the conservative policy (JoinAssoc, RaceAssoc, TimeoutMin).
+//! the conservative policy (JoinAssoc and TimeoutMin). Nested races retain
+//! their polling cursors; pending-winner regressions live in plan_capture_execute.
 //!
 //! This complements `plan_capture_execute.rs` (which proves capture==direct per
 //! kind, plus the success/identity/no-IR cases) by:
@@ -38,13 +39,18 @@ use futures_lite::future::block_on;
 // ---------------------------------------------------------------------------
 
 fn assert_optimized_invariants<T: std::fmt::Debug>(exec: &OptimizedExecution<T>) {
-    // The conservative policy disables commutativity, so a reordering rule can
-    // never fire through `capture_optimized` — proven end-to-end, not by
-    // inspecting the policy struct.
+    // Conservative capture disables commutation, and the executable menu
+    // excludes race flattening/factoring that can change pending-race winners.
     for rule in &exec.fired_rules {
         assert!(
-            !matches!(rule, RewriteRule::JoinCommute | RewriteRule::RaceCommute),
-            "conservative policy must never fire a commutativity rule, saw {rule:?}"
+            !matches!(
+                rule,
+                RewriteRule::JoinCommute
+                    | RewriteRule::RaceCommute
+                    | RewriteRule::RaceAssoc
+                    | RewriteRule::DedupRaceJoin
+            ),
+            "conservative capture must not fire a winner-changing rule, saw {rule:?}"
         );
     }
 
@@ -188,9 +194,9 @@ fn deep_nested_join_flattens_to_a_single_ordered_vector() {
 }
 
 #[test]
-fn deep_nested_race_flattens_to_the_first_winner() {
-    // race(race(race(a,b),c),d): index-0 winner is `a` before and after the
-    // flatten (SelectAll resolves the first ready branch).
+fn deep_nested_race_keeps_structure_and_the_first_ready_winner() {
+    // Ready-only fixtures cannot reveal the rotating-cursor counterexample.
+    // Even this ready tree must retain its original nested race structure.
     let exec = assert_equivalent!("deep_race", |p| {
         let a = p.leaf(async { 1u32 });
         let b = p.leaf(async { 2u32 });
@@ -201,14 +207,13 @@ fn deep_nested_race_flattens_to_the_first_winner() {
         p.race([r2, d])
     });
 
-    assert!(exec.rewritten, "a 3-deep nested race must flatten");
-    assert!(exec.fired_rules.contains(&RewriteRule::RaceAssoc));
+    assert!(!exec.rewritten, "nested race polling cursors must be retained");
+    assert!(exec.fired_rules.is_empty());
     assert!(
-        exec.fired_rules
-            .iter()
-            .all(|r| matches!(r, RewriteRule::RaceAssoc)),
-        "only RaceAssoc may fire for a pure-race tree, got {:?}",
-        exec.fired_rules
+        exec.certificate
+            .as_ref()
+            .expect("nested races have structural IR")
+            .is_identity()
     );
     assert_eq!(exec.value, PlanValue::Scalar(1));
 }
@@ -291,7 +296,7 @@ fn certified_rewrite_preserves_outcome_across_shapes() {
         p.join([collapsed, b])
     });
 
-    // RaceAssoc fires across two race subtrees.
+    // The two nested race subtrees retain their independent polling cursors.
     let _ = assert_equivalent!("race_of_races", |p| {
         let a = p.leaf(async { 1u32 });
         let b = p.leaf(async { 2u32 });

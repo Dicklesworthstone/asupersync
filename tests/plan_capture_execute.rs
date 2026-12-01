@@ -812,7 +812,7 @@ fn capture_optimized_first_ok_runs_directly_no_ir() {
 #[test]
 fn capture_optimized_outcome_matches_unoptimized() {
     let cx = Cx::for_testing();
-    // race(race(a, b), c) flattens to race(a, b, c); index-0 winner is identical.
+    // Retaining race(race(a, b), c) preserves each race's polling cursor.
     let optimized = block_on(capture_optimized(&cx, |p| {
         let a = p.leaf(async { 1u32 });
         let b = p.leaf(async { 2u32 });
@@ -837,6 +837,15 @@ fn capture_optimized_outcome_matches_unoptimized() {
 
     assert_eq!(optimized.value, direct);
     assert_eq!(optimized.value, PlanValue::Scalar(1));
+    assert!(!optimized.rewritten);
+    assert!(optimized.fired_rules.is_empty());
+    assert!(
+        optimized
+            .certificate
+            .as_ref()
+            .expect("nested races remain representable")
+            .is_identity()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1291,5 +1300,128 @@ fn shared_leaves_execute_through_selection_without_structural_ir() {
         assert!(result.certificate.is_none());
         assert_eq!(state.polls.get(), 1);
         assert_eq!(state.drops.get(), 1);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RaceAssoc is a structural law, not an execution-safe poll-order rewrite.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pending_nested_races_keep_the_original_winner_under_every_capture_policy() {
+    for mode in 0..3 {
+        let cx = Cx::for_testing();
+        let (a, a_state) = observed_leaf(1, false);
+        let (b, b_state) = observed_leaf(2, false);
+        let (c, c_state) = observed_leaf(3, false);
+        let build = move |p: &mut PlanCapture<'_, u32>| {
+            let a = p.leaf(a);
+            let b = p.leaf(b);
+            let inner = p.race([a, b]);
+            let c = p.leaf(c);
+            p.race([inner, c])
+        };
+        let mut execution = Box::pin(async {
+            if mode == 0 {
+                capture(build)?.execute(&cx).await.map(|value| (value, None))
+            } else {
+                let policy = if mode == 1 {
+                    RewritePolicy::conservative()
+                } else {
+                    RewritePolicy::assume_all()
+                };
+                let result = capture_optimized_with_policy(&cx, build, policy).await?;
+                let identity = result.certificate.expect("race structural IR").is_identity();
+                Ok((
+                    result.value,
+                    Some((result.rewritten, result.fired_rules, identity)),
+                ))
+            }
+        });
+        assert!(poll_once(execution.as_mut()).is_pending());
+        for state in [&a_state, &b_state, &c_state] {
+            assert_eq!(state.polls.get(), 1);
+            assert_eq!(state.drops.get(), 0);
+        }
+
+        // Both races advanced their own cursor to index 1. The outer race
+        // must now inspect c first; a flattened race would inspect b first.
+        b_state.ready.set(true);
+        c_state.ready.set(true);
+        let Poll::Ready(Ok((value, report))) = poll_once(execution.as_mut()) else {
+            panic!("the second poll must select the original outer-race winner");
+        };
+        assert_eq!(value, PlanValue::Scalar(3));
+        if let Some((rewritten, fired_rules, identity)) = report {
+            assert!(!rewritten);
+            assert!(fired_rules.is_empty());
+            assert!(identity);
+        }
+        assert_eq!(a_state.polls.get(), 1);
+        assert_eq!(b_state.polls.get(), 1);
+        assert_eq!(c_state.polls.get(), 2);
+        for state in [&a_state, &b_state, &c_state] {
+            assert_eq!(state.drops.get(), 1);
+        }
+    }
+}
+
+#[test]
+fn pending_nested_shared_races_keep_the_original_winner_under_every_capture_policy() {
+    for mode in 0..3 {
+        let cx = Cx::for_testing();
+        let (source, source_state) = observed_leaf(1, false);
+        let (left, left_state) = observed_leaf(10, false);
+        let (right, right_state) = observed_leaf(20, false);
+        let build = move |p: &mut PlanCapture<'_, u32>| {
+            let shared = p.shared_leaf(source);
+            let left = p.leaf(left);
+            let right = p.leaf(right);
+            let left_race = p.race([shared, left]);
+            let right_race = p.race([shared, right]);
+            p.race([left_race, right_race])
+        };
+        let mut execution = Box::pin(async {
+            if mode == 0 {
+                capture(build)?.execute(&cx).await.map(|value| (value, None))
+            } else {
+                let policy = if mode == 1 {
+                    RewritePolicy::conservative()
+                } else {
+                    RewritePolicy::assume_all()
+                };
+                let result = capture_optimized_with_policy(&cx, build, policy).await?;
+                let identity = result.certificate.expect("shared race IR").is_identity();
+                Ok((
+                    result.value,
+                    Some((result.rewritten, result.fired_rules, identity)),
+                ))
+            }
+        });
+        assert!(poll_once(execution.as_mut()).is_pending());
+        assert_eq!(source_state.polls.get(), 2);
+        assert_eq!(source_state.drops.get(), 0);
+        assert_eq!(left_state.polls.get(), 1);
+        assert_eq!(right_state.polls.get(), 1);
+
+        // Original: the second outer branch and its second child run first.
+        // Flattened [shared, left, shared, right]: index 1 would choose left.
+        left_state.ready.set(true);
+        right_state.ready.set(true);
+        let Poll::Ready(Ok((value, report))) = poll_once(execution.as_mut()) else {
+            panic!("the second poll must select the original shared-race winner");
+        };
+        assert_eq!(value, PlanValue::Scalar(20));
+        if let Some((rewritten, fired_rules, identity)) = report {
+            assert!(!rewritten);
+            assert!(fired_rules.is_empty());
+            assert!(identity);
+        }
+        assert_eq!(source_state.polls.get(), 2);
+        assert_eq!(left_state.polls.get(), 1);
+        assert_eq!(right_state.polls.get(), 2);
+        for state in [&source_state, &left_state, &right_state] {
+            assert_eq!(state.drops.get(), 1);
+        }
     }
 }

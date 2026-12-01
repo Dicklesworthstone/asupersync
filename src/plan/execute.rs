@@ -1140,9 +1140,11 @@ async fn drive_all<'f, R>(mut futs: Vec<Pin<Box<dyn Future<Output = R> + 'f>>>) 
 /// producer completes; the original branches cannot complete until then.
 /// Structural side conditions do not establish equivalent winner timing, and
 /// factoring also changes the number of user-defined result clones.
-const REWRITE_RULE_MENU: [RewriteRule; 5] = [
+///
+/// RaceAssoc is also excluded: nested SelectAll instances rotate independent
+/// polling cursors after Pending. Flattening them can change the next winner.
+const REWRITE_RULE_MENU: [RewriteRule; 4] = [
     RewriteRule::JoinAssoc,
-    RewriteRule::RaceAssoc,
     RewriteRule::JoinCommute,
     RewriteRule::RaceCommute,
     RewriteRule::TimeoutMin,
@@ -1185,6 +1187,8 @@ pub struct OptimizedExecution<T> {
 /// completed reference receives one clone of the cached result.
 /// Race/join factoring is excluded even when the policy permits distributivity:
 /// moving a pending producer across a race can change its observed winner.
+/// Nested races also retain their independent polling cursors: flattening can
+/// select a different ready branch after an earlier Pending poll.
 ///
 /// This is the conservative front door; [`capture_optimized_with_policy`] runs
 /// the same certified ladder under a caller-chosen [`RewritePolicy`].
@@ -1221,7 +1225,7 @@ where
 /// shared producer can change race winner timing and result-clone counts.
 ///
 /// Even on an ordinary tree, a node-replacing rewrite — `TimeoutMin` collapsing
-/// a nested timeout, or `JoinAssoc`/`RaceAssoc` flattening a subtree — pushes a
+/// a nested timeout, or `JoinAssoc` flattening a subtree — pushes a
 /// *fresh, higher-id*
 /// node in place of a child. If that child has a `Join`/`Race` parent, the
 /// parent's children are now out of order, and under `assume_all()` the

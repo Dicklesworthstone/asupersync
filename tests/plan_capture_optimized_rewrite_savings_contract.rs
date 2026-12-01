@@ -19,27 +19,29 @@
 //! and commit the exact before/after counts:
 //!
 //!   * `JoinAssoc`  : `join(join(a,b),c)`            interior 2 -> 1, leaves 3 -> 3
-//!   * `RaceAssoc`  : `race(race(a,b),c)`            interior 2 -> 1, leaves 3 -> 3
 //!   * `TimeoutMin` : `timeout(60, timeout(20, f))`  interior 2 -> 1, leaf   1 -> 1
 //!     (and the surviving deadline is `min` = 20s, the min-plus hoist)
 //!
-//! That is three reachable rules, each with a committed interior-node reduction
+//! These two executable rules have a committed interior-node reduction
 //! while **conserving the leaf set** (the rewrite removes interpreter overhead,
 //! never executed work). The win is also shown on the *actually executed* path:
 //! `capture_optimized` runs the flattened DAG and returns the same value as the
 //! unoptimized run (equivalence), so the structural saving is realized, not just
 //! an IR-layer artifact.
 //!
+//! The structural IR also supports `RaceAssoc`, and its 2 -> 1 interior-node
+//! reduction remains tested below. Executable capture excludes that rule:
+//! flattening independently rotating races can select a different winner after
+//! Pending. The structural saving does not establish runtime equivalence.
+//!
 //! ## The documented limit (the honest half)
 //!
-//! The one rewrite that would reduce executed *work* rather than interpreter
-//! overhead — `DedupRaceJoin` (race/join distributivity: execute a shared
-//! subtree once instead of once per branch) — is **structurally unreachable**
-//! through one-shot capture. It needs a shared subtree, and a captured plan is a
-//! tree of one-shot futures: `PlanCapture::finish` rejects any plan that
-//! references a node twice (`SharedNode`). So through `capture_optimized` the
-//! rewrites can only shrink interpreter overhead, never redundant leaf
-//! execution. That bound is proven here, not asserted in prose.
+//! `DedupRaceJoin` remains excluded from executable capture under every policy:
+//! factoring a pending shared producer can change the residual race's winner.
+//! Ordinary one-shot leaves still reject repeated references (`SharedNode`),
+//! while explicit shared leaves provide memoized reuse without this rewrite.
+//! The permitted executable rewrites preserve each leaf's reference count and
+//! shrink interpreter overhead; shared producer reuse is chosen by the caller.
 //!
 //! Run with `--features test-internals` (for `Cx::for_testing`).
 
@@ -54,8 +56,8 @@ use asupersync::plan::{
 };
 use futures_lite::future::block_on;
 
-/// The full rule menu the certified ladder offers the engine (mirrors
-/// `REWRITE_RULE_MENU` in `src/plan/execute.rs`). The policy gates which fire.
+/// Full abstract rule inventory for structural-cost checks. Executable capture
+/// excludes RaceAssoc and DedupRaceJoin; these IR tests retain both laws.
 const MENU: [RewriteRule; 6] = [
     RewriteRule::JoinAssoc,
     RewriteRule::RaceAssoc,
@@ -65,10 +67,9 @@ const MENU: [RewriteRule; 6] = [
     RewriteRule::DedupRaceJoin,
 ];
 
-/// Reachable structural cost of the tree rooted at `dag`'s root, counting leaf
-/// *executions* with multiplicity (a shared subtree is executed once per
-/// reference, so it is counted once per reference — the work metric) and
-/// interior nodes with multiplicity (the per-node interpreter tax).
+/// Reachable structural cost, counting leaf references and interior nodes with
+/// multiplicity. Leaf references are not producer executions for an explicit
+/// memoized shared leaf; this helper measures the abstract DAG shape.
 fn reachable_cost(dag: &PlanDag) -> (usize, usize) {
     fn walk(dag: &PlanDag, id: PlanId, interior: &mut usize, leaves: &mut usize) {
         match dag.node(id).expect("reachable id has a node") {
@@ -97,8 +98,8 @@ fn fired(report: &asupersync::plan::RewriteReport, rule: RewriteRule) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// The measurable win: each reachable rule shrinks interior-node count while
-// conserving the leaf set. Committed exact numbers.
+// Structural reductions preserve leaf references. The executable menu decides
+// which of these reductions can be used without changing polling behavior.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -310,9 +311,9 @@ fn capture_optimized_executes_the_flattened_plan_with_identical_outcome() {
 fn dedup_race_join_work_win_is_unreachable_through_one_shot_capture() {
     // DedupRaceJoin (distributivity) is the only rewrite that removes executed
     // *work* — it hoists a subtree shared across a race of joins so it runs once
-    // instead of once per branch. It requires a shared subtree. A captured plan
-    // is a tree of one-shot futures: a leaf future may be awaited exactly once,
-    // so finish() must reject any plan that references a node from two parents.
+    // instead of once per branch. This fixture uses ordinary one-shot leaves:
+    // finish() must reject their repeated references. Explicit shared_leaf
+    // capture is tested separately and does not enable runtime factoring.
     let mut b: PlanCapture<u32> = PlanCapture::new();
     let shared = b.leaf(async { 0u32 });
     let a = b.leaf(async { 1u32 });
@@ -337,7 +338,7 @@ fn dedup_race_join_work_win_is_unreachable_through_one_shot_capture() {
 fn dedup_race_join_does_not_fire_on_a_captured_tree() {
     // Corollary: on a *captured* (tree) race-of-joins with no sharing,
     // DedupRaceJoin has nothing to dedupe, so it never fires. Only the
-    // overhead-reducing associativity rules can apply through capture.
+    // structural associativity rules can still apply to the abstract DAG.
     let mut dag = capture_dag(|b: &mut PlanBuilder| {
         let s0 = b.leaf("s0");
         let a = b.leaf("a");
