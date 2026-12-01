@@ -611,6 +611,9 @@ pub struct ActorHandle<A: Actor> {
     /// [`Cx::spawn_actor`]. Admission assigns the task's id and context after
     /// the spawn returns, so the task id, abort and join resolve through it.
     task: Option<crate::runtime::TaskHandle<()>>,
+    /// Native retirement may be observed before the actor result is available.
+    /// Keep its terminal here so interrupted observers cannot lose it.
+    task_exit: Option<Option<JoinError>>,
 }
 
 impl<A: Actor> ActorHandle<A> {
@@ -758,8 +761,44 @@ impl<A: Actor> ActorHandle<A> {
             terminal_state,
             drop_abort_defused: false,
             task: self.task.as_mut(),
-            task_exit: None,
+            task_exit: &mut self.task_exit,
         }
+    }
+
+    /// Observe the actor's terminal state without requesting its cancellation.
+    ///
+    /// Unlike the abort-on-drop [`Self::join`] future, dropping this borrowing
+    /// wait only removes its wake registrations. Cancellation or a deadline on
+    /// the observer's own context also ends only the wait. The actor remains
+    /// owned by its region and this handle retains the exact eventual result.
+    /// Call again, or use ordinary `join`, to resume observation.
+    ///
+    /// The outer result distinguishes observer cancellation from the actor's
+    /// own terminal outcome: `Err(reason)` leaves the result unconsumed;
+    /// `Ok(Ok(actor))` returns final state; `Ok(Err(error))` is the actor's
+    /// authoritative join failure. A retired terminal result wins over observer
+    /// cancellation. Deadlines use the observer's clock and respect masking.
+    ///
+    /// This does not stop the actor or close its region. Use [`Self::stop`] or
+    /// [`Self::abort`] separately when shutdown is intended. A native result is
+    /// still gated on actual task retirement, as with ordinary `join`.
+    ///
+    /// # Errors
+    ///
+    /// The outer error reports interruption of this observation. The inner
+    /// error is the same terminal [`JoinError`] returned by [`Self::join`].
+    pub fn observe_join<'a>(
+        &'a mut self,
+        cx: &'a Cx,
+    ) -> impl Future<Output = Result<Result<A, JoinError>, crate::types::CancelReason>> + 'a {
+        RetainedJoinObservation::new(
+            cx,
+            &mut self.receiver,
+            self.task.as_mut(),
+            &mut self.task_exit,
+            &mut self.completed,
+            self.inner.clone(),
+        )
     }
 
     /// Request the actor to stop immediately by aborting its task.
@@ -791,8 +830,8 @@ pub struct ActorJoinFuture<'a, A: Actor> {
     drop_abort_defused: bool,
     /// The actor task's runtime handle, for a natively spawned actor.
     task: Option<&'a mut crate::runtime::TaskHandle<()>>,
-    /// Set once that task has retired: the task's join error, if any.
-    task_exit: Option<Option<JoinError>>,
+    /// Retained by the handle across interrupted observations.
+    task_exit: &'a mut Option<Option<JoinError>>,
 }
 
 impl<A: Actor> ActorJoinFuture<'_, A> {
@@ -832,7 +871,7 @@ impl<A: Actor> std::future::Future for ActorJoinFuture<'_, A> {
             && let Some(task) = this.task.as_deref_mut()
         {
             match task.poll_join(cx) {
-                std::task::Poll::Ready(exit) => this.task_exit = Some(exit.err()),
+                std::task::Poll::Ready(exit) => *this.task_exit = Some(exit.err()),
                 std::task::Poll::Pending => return std::task::Poll::Pending,
             }
         }
@@ -881,6 +920,182 @@ impl<A: Actor> Drop for ActorJoinFuture<'_, A> {
             }
             self.abort();
         }
+    }
+}
+
+/// Borrowing terminal observation shared by actors and GenServers.
+///
+/// Each waiter owns its retirement/result registrations. The producer's native
+/// exit stays in the handle, and observing cancellation never requests abort.
+pub(crate) struct RetainedJoinObservation<'a, T> {
+    native: Option<crate::runtime::task_handle::JoinFuture<'a, ()>>,
+    inner: Option<crate::channel::oneshot::RecvUninterruptibleFuture<'a, Result<T, JoinError>>>,
+    cx_inner: std::sync::Weak<parking_lot::RwLock<CxInner>>,
+    terminal_state: &'a mut bool,
+    task_exit: &'a mut Option<Option<JoinError>>,
+    cancellation: crate::channel::OwnedCancelRegistration,
+    deadline: Option<Time>,
+    timer: Option<Pin<Box<crate::time::Sleep>>>,
+    finished: bool,
+}
+
+impl<'a, T> RetainedJoinObservation<'a, T> {
+    pub(crate) fn new(
+        cx: &'a Cx,
+        receiver: &'a mut crate::channel::oneshot::Receiver<Result<T, JoinError>>,
+        task: Option<&'a mut crate::runtime::TaskHandle<()>>,
+        task_exit: &'a mut Option<Option<JoinError>>,
+        terminal_state: &'a mut bool,
+        cx_inner: std::sync::Weak<parking_lot::RwLock<CxInner>>,
+    ) -> Self {
+        let native = if task_exit.is_none() && !*terminal_state {
+            task.map(|task| {
+                let mut join = task.join(cx);
+                join.defuse_drop_abort();
+                join
+            })
+        } else {
+            None
+        };
+        Self {
+            native,
+            inner: Some(receiver.recv_uninterruptible()),
+            cx_inner,
+            terminal_state,
+            task_exit,
+            cancellation: crate::channel::OwnedCancelRegistration::new(cx.clone()),
+            deadline: None,
+            timer: None,
+            finished: false,
+        }
+    }
+
+    fn poll_terminal(
+        &mut self,
+        task: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<T, JoinError>> {
+        use crate::channel::oneshot::RecvError;
+        use std::task::Poll;
+
+        if *self.terminal_state {
+            return Poll::Ready(Err(JoinError::PolledAfterCompletion));
+        }
+        if self.task_exit.is_none()
+            && let Some(native) = self.native.as_mut()
+        {
+            match Pin::new(native).poll(task) {
+                Poll::Ready(exit) => *self.task_exit = Some(exit.err()),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        match Pin::new(self.inner.as_mut().expect("unfinished observation")).poll(task) {
+            Poll::Ready(Ok(result)) => {
+                *self.terminal_state = true;
+                Poll::Ready(result)
+            }
+            Poll::Ready(Err(RecvError::Closed)) => {
+                *self.terminal_state = true;
+                if let Some(Some(exit)) = self.task_exit.take() {
+                    return Poll::Ready(Err(exit));
+                }
+                let reason = self
+                    .cx_inner
+                    .upgrade()
+                    .and_then(|inner| inner.read().cancel_reason.clone())
+                    .unwrap_or_else(|| crate::types::CancelReason::user("join channel closed"));
+                Poll::Ready(Err(JoinError::Cancelled(reason)))
+            }
+            Poll::Ready(Err(RecvError::Cancelled | RecvError::PolledAfterCompletion)) => {
+                unreachable!("retained join guards an uninterruptible result receive")
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn checkpoint(&self) -> Option<crate::types::CancelReason> {
+        let cx = self.cancellation.cx();
+        cx.checkpoint().err().map(|error| {
+            error
+                .cancel_reason()
+                .cloned()
+                .or_else(|| cx.cancel_reason())
+                .unwrap_or_else(|| crate::types::CancelReason::user("join observation cancelled"))
+        })
+    }
+
+    fn poll_cancellation(
+        &mut self,
+        task: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<crate::types::CancelReason> {
+        use std::task::Poll;
+
+        self.cancellation.refresh(task.waker());
+        if let Some(reason) = self.checkpoint() {
+            return Poll::Ready(reason);
+        }
+        let cx = self.cancellation.cx();
+        let deadline = cx.budget().deadline.filter(|deadline| *deadline > cx.now());
+        if deadline != self.deadline {
+            self.deadline = deadline;
+            self.timer = deadline.map(|deadline| Box::pin(cx.sleep_until_on_clock(deadline)));
+        }
+        if self
+            .timer
+            .as_mut()
+            .is_some_and(|timer| timer.as_mut().poll_deadline(task).is_ready())
+        {
+            self.timer = None;
+            self.deadline = None;
+            // Expiry only wakes the observer. Its checkpoint owns deadline
+            // classification and masking; an expired masked timer is not rearmed.
+            if let Some(reason) = self.checkpoint() {
+                return Poll::Ready(reason);
+            }
+        }
+        Poll::Pending
+    }
+
+    fn finish(
+        &mut self,
+        result: Result<Result<T, JoinError>, crate::types::CancelReason>,
+    ) -> std::task::Poll<Result<Result<T, JoinError>, crate::types::CancelReason>> {
+        self.finished = true;
+        // Remove only this observation's waiters. Keep its final cancellation
+        // Waker owner until future Drop, after the caller has received result.
+        drop(self.native.take());
+        drop(self.inner.take());
+        self.timer = None;
+        self.cancellation.clear();
+        std::task::Poll::Ready(result)
+    }
+}
+
+impl<T> Future for RetainedJoinObservation<'_, T> {
+    type Output = Result<Result<T, JoinError>, crate::types::CancelReason>;
+
+    fn poll(
+        self: Pin<&mut Self>,
+        task: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        use std::task::Poll;
+
+        let this = self.get_mut();
+        if this.finished {
+            return Poll::Ready(Ok(Err(JoinError::PolledAfterCompletion)));
+        }
+        if let Poll::Ready(result) = this.poll_terminal(task) {
+            return this.finish(Ok(result));
+        }
+        if let Poll::Ready(reason) = this.poll_cancellation(task) {
+            // Registration/checkpoint callbacks may complete the producer.
+            // An actually retired result still wins on this same poll.
+            let result = match this.poll_terminal(task) {
+                Poll::Ready(result) => Ok(result),
+                Poll::Pending => Err(reason),
+            };
+            return this.finish(result);
+        }
+        Poll::Pending
     }
 }
 
@@ -1722,6 +1937,7 @@ impl<P: crate::types::Policy> crate::cx::Scope<'_, P> {
             inner: inner_weak,
             completed: false,
             task: None,
+            task_exit: None,
         };
 
         Ok((handle, stored))
@@ -1854,6 +2070,7 @@ impl<P: crate::types::Policy> crate::cx::Scope<'_, P> {
             inner: inner_weak,
             completed: false,
             task: None,
+            task_exit: None,
         };
 
         Ok((handle, stored))
@@ -2001,6 +2218,7 @@ impl Cx {
             inner: std::sync::Weak::new(),
             completed: false,
             task: Some(task),
+            task_exit: None,
         })
     }
 }

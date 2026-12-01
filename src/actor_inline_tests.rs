@@ -26,6 +26,7 @@ fn init_test(name: &str) {
 fn actor_join_future_from_receiver<'a, A: Actor>(
     receiver: &'a mut crate::channel::oneshot::Receiver<Result<A, JoinError>>,
     terminal_state: &'a mut bool,
+    task_exit: &'a mut Option<Option<JoinError>>,
 ) -> ActorJoinFuture<'a, A> {
     let (sender, _mailbox_rx) = mpsc::channel::<A::Message>(4);
     ActorJoinFuture {
@@ -36,7 +37,7 @@ fn actor_join_future_from_receiver<'a, A: Actor>(
         terminal_state,
         drop_abort_defused: false,
         task: None,
-        task_exit: None,
+        task_exit,
     }
 }
 
@@ -3422,9 +3423,11 @@ fn actor_join_future_closed_inner_maps_to_cancelled_reason() {
     drop(result_tx);
     let mut terminal_state = false;
     let poll_result = {
+        let mut task_exit = None;
         let mut join = std::pin::pin!(actor_join_future_from_receiver::<Counter>(
             &mut result_rx,
             &mut terminal_state,
+            &mut task_exit,
         ));
         let waker = counting_waker(Arc::new(crate::sync::atomic::AtomicUsize::new(0)));
         let mut poll_cx = Context::from_waker(&waker);
@@ -3462,9 +3465,11 @@ fn actor_join_future_repoll_fails_before_inner_polled_after_completion() {
         .expect("seed join result");
     let mut terminal_state = false;
     let (first_poll, second_poll) = {
+        let mut task_exit = None;
         let mut join = std::pin::pin!(actor_join_future_from_receiver::<Counter>(
             &mut result_rx,
             &mut terminal_state,
+            &mut task_exit,
         ));
         let waker = counting_waker(Arc::new(crate::sync::atomic::AtomicUsize::new(0)));
         let mut poll_cx = Context::from_waker(&waker);
@@ -3646,4 +3651,360 @@ fn abort_with_panic_on_drop_messages_is_contained_and_runs_on_stop() {
     );
 
     crate::test_complete!("abort_with_panic_on_drop_messages_is_contained_and_runs_on_stop");
+}
+
+// A terminal observation can be abandoned without abandoning its actor.
+mod observed_join {
+    use super::*;
+    use crate::channel::oneshot;
+    use crate::runtime::task_handle::RetirementBarrier;
+    use crate::sync::atomic::{AtomicBool, AtomicUsize};
+    use crate::types::{CancelKind, PanicPayload};
+
+    fn spawn<A: Actor>(
+        actor: A,
+    ) -> (
+        RuntimeState,
+        ActorHandle<A>,
+        crate::runtime::stored_task::StoredTask,
+    ) {
+        let mut state = RuntimeState::new();
+        let root = state.create_root_region(Budget::INFINITE);
+        let scope = crate::cx::Scope::<FailFast>::new(root, Budget::INFINITE);
+        let (handle, stored) = scope
+            .spawn_actor(&mut state, &Cx::for_testing(), actor, 4)
+            .unwrap();
+        (state, handle, stored)
+    }
+
+    #[test]
+    fn dropped_and_cancelled_observers_leave_actor_running_and_result_owned() {
+        let (_state, mut handle, mut stored) = spawn(Counter::new());
+        let actor_cx: Cx = Cx::from_inner(handle.inner.upgrade().unwrap());
+        let observer = Cx::for_testing();
+        let reference = handle.sender();
+        let mut task = Context::from_waker(Waker::noop());
+
+        drop(handle.observe_join(&observer));
+        assert!(!actor_cx.is_cancel_requested());
+        let mut wait = Box::pin(handle.observe_join(&observer));
+        assert!(wait.as_mut().poll(&mut task).is_pending());
+        assert_eq!(observer.inner.read().cancel_waker_registrations.len(), 1);
+        drop(wait);
+        assert!(observer.inner.read().cancel_waker_registrations.is_empty());
+        assert!(!actor_cx.is_cancel_requested());
+        assert!(!reference.is_closed());
+
+        reference.try_send(7).unwrap();
+        assert!(stored.poll(&mut task).is_pending());
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let waker = counting_waker(Arc::clone(&wakes));
+        let mut wait = Box::pin(handle.observe_join(&observer));
+        assert!(wait.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
+        observer.cancel_with(CancelKind::User, Some("stop observing the actor"));
+        assert!(wakes.load(Ordering::Relaxed) > 0);
+        let Poll::Ready(Err(reason)) = wait.as_mut().poll(&mut task) else {
+            panic!("cancellation must interrupt only the parked observer");
+        };
+        assert_eq!(reason, observer.cancel_reason().unwrap());
+        drop(wait);
+        assert!(observer.inner.read().cancel_waker_registrations.is_empty());
+        assert!(!actor_cx.is_cancel_requested());
+        assert_eq!(reference.readiness().phase, ActorReadinessPhase::Ready);
+
+        reference.try_send(8).unwrap();
+        handle.stop();
+        assert!(stored.poll(&mut task).is_ready());
+        let actor = futures_lite::future::block_on(handle.observe_join(&observer))
+            .unwrap()
+            .unwrap();
+        assert_eq!(actor.count, 15);
+        assert!(actor.started && actor.stopped);
+        assert!(matches!(
+            futures_lite::future::block_on(handle.join(&observer)),
+            Err(JoinError::PolledAfterCompletion)
+        ));
+    }
+
+    #[test]
+    fn unretired_result_stays_owned_and_each_observer_removes_its_barrier_waiter() {
+        let (_state, mut handle, mut stored) = spawn(Counter::new());
+        let native_cx = Cx::for_testing();
+        let (native_tx, native_rx) = oneshot::channel();
+        let barrier = RetirementBarrier::pending();
+        handle.task = Some(crate::runtime::TaskHandle::with_retirement_barrier_for_test(
+            handle.task_id(),
+            native_rx,
+            Arc::downgrade(&native_cx.inner),
+            Arc::clone(&barrier),
+        ));
+        handle.try_send(19).unwrap();
+        handle.stop();
+        let mut task = Context::from_waker(Waker::noop());
+        assert!(stored.poll(&mut task).is_ready());
+        native_tx.send_blocking(Ok(())).unwrap();
+        assert!(handle.receiver.is_ready());
+        assert!(!handle.is_finished(), "publication alone is not retirement");
+
+        // An unpolled observer must not clear a previously installed waiter.
+        assert!(handle.task.as_mut().unwrap().poll_join(&mut task).is_pending());
+        assert!(barrier.has_waker());
+        let observer = Cx::for_testing();
+        drop(handle.observe_join(&observer));
+        assert!(barrier.has_waker());
+
+        let mut dropped = Box::pin(handle.observe_join(&observer));
+        assert!(dropped.as_mut().poll(&mut task).is_pending());
+        drop(dropped);
+        assert!(!barrier.has_waker());
+        assert!(!native_cx.is_cancel_requested());
+        assert!(handle.receiver.is_ready());
+
+        let mut wait = Box::pin(handle.observe_join(&observer));
+        assert!(wait.as_mut().poll(&mut task).is_pending());
+        observer.cancel_with(CancelKind::User, Some("retirement observation cancelled"));
+        assert!(matches!(wait.as_mut().poll(&mut task), Poll::Ready(Err(_))));
+        assert!(!barrier.has_waker(), "completed observation releases its waiter");
+        drop(wait);
+        assert!(!handle.completed);
+        assert!(!native_cx.is_cancel_requested());
+        barrier.open_and_wake();
+        let actor = futures_lite::future::block_on(handle.observe_join(&observer))
+            .unwrap()
+            .unwrap();
+        assert_eq!(actor.count, 19);
+        assert!(handle.completed);
+    }
+
+    #[test]
+    fn interrupted_observation_preserves_native_error_for_a_later_ordinary_join() {
+        for cancel in [false, true] {
+            let (_state, mut handle, stored) = spawn(Counter::new());
+            let native_cx = Cx::for_testing();
+            let (native_tx, native_rx) = oneshot::channel();
+            handle.task = Some(crate::runtime::TaskHandle::new(
+                handle.task_id(),
+                native_rx,
+                Arc::downgrade(&native_cx.inner),
+            ));
+            native_tx
+                .send_blocking(Err(JoinError::Panicked(PanicPayload::new("retained native failure"))))
+                .unwrap();
+            let observer = Cx::for_testing();
+            let mut task = Context::from_waker(Waker::noop());
+            let mut wait = Box::pin(handle.observe_join(&observer));
+            assert!(wait.as_mut().poll(&mut task).is_pending());
+            if cancel {
+                observer.cancel_with(CancelKind::User, Some("leave the retained terminal"));
+                assert!(matches!(wait.as_mut().poll(&mut task), Poll::Ready(Err(_))));
+            }
+            drop(wait);
+            assert!(matches!(handle.task_exit.as_ref(), Some(Some(JoinError::Panicked(_)))));
+            assert!(!native_cx.is_cancel_requested());
+            drop(stored);
+            let Err(JoinError::Panicked(panic)) =
+                futures_lite::future::block_on(handle.join(&observer))
+            else {
+                panic!("the native failure must survive an interrupted observation");
+            };
+            assert_eq!(panic.message(), "retained native failure");
+        }
+    }
+
+    #[test]
+    fn actor_panic_is_an_inner_terminal_error_even_for_a_cancelled_observer() {
+        let (_state, mut handle, mut stored) = spawn(ReadinessProbe::default());
+        let mut task = Context::from_waker(Waker::noop());
+        assert!(stored.poll(&mut task).is_pending());
+        handle.try_send(1).unwrap();
+        assert!(matches!(stored.poll(&mut task), Poll::Ready(Outcome::Panicked(_))));
+        let observer = Cx::for_testing();
+        observer.cancel_with(CancelKind::User, Some("late observer cancellation"));
+        let Ok(Err(JoinError::Panicked(panic))) =
+            futures_lite::future::block_on(handle.observe_join(&observer))
+        else {
+            panic!("a producer panic must remain distinct from observer cancellation");
+        };
+        assert!(panic.message().contains("readiness probe crash"));
+    }
+
+    #[test]
+    fn explicit_deadline_and_masking_interrupt_only_the_observation() {
+        for masked in [false, true] {
+            let (_state, mut handle, mut stored) = spawn(Counter::new());
+            let actor_cx: Cx = Cx::from_inner(handle.inner.upgrade().unwrap());
+            let clock = Arc::new(crate::time::VirtualClock::new());
+            let timer = crate::time::TimerDriverHandle::with_virtual_clock(Arc::clone(&clock));
+            let observer = Cx::new_with_drivers(
+                RegionId::new_for_test(4, 0),
+                TaskId::new_for_test(4, 0),
+                Budget {
+                    deadline: Some(Time::from_nanos(5_000_000)),
+                    ..Budget::INFINITE
+                },
+                None, None, None, Some(timer.clone()), None,
+            );
+            let wakes = Arc::new(AtomicUsize::new(0));
+            let waker = counting_waker(Arc::clone(&wakes));
+            let mut task = Context::from_waker(&waker);
+            let mut wait = Box::pin(handle.observe_join(&observer));
+            assert!(wait.as_mut().poll(&mut task).is_pending());
+            clock.advance(5_000_000);
+            assert_eq!(timer.process_timers(), 1);
+            assert!(wakes.load(Ordering::Relaxed) > 0);
+            if masked {
+                observer.masked(|| {
+                    assert!(wait.as_mut().poll(&mut task).is_pending());
+                    let previous = wakes.load(Ordering::Relaxed);
+                    for _ in 0..3 {
+                        assert!(wait.as_mut().poll(&mut task).is_pending());
+                    }
+                    assert_eq!(wakes.load(Ordering::Relaxed), previous);
+                });
+            }
+            let Poll::Ready(Err(reason)) = wait.as_mut().poll(&mut task) else {
+                panic!("the explicit observer deadline must end its wait");
+            };
+            assert_eq!(reason.kind, CancelKind::Deadline);
+            drop(wait);
+            assert!(observer.inner.read().cancel_waker_registrations.is_empty());
+            assert!(!actor_cx.is_cancel_requested());
+            assert!(stored.poll(&mut task).is_pending());
+            handle.stop();
+            assert!(stored.poll(&mut task).is_ready());
+            assert!(futures_lite::future::block_on(handle.join(&Cx::for_testing())).is_ok());
+        }
+    }
+
+    #[test]
+    fn final_actor_state_is_returned_before_foreign_waker_retirement() {
+        struct RetireWake(Arc<AtomicUsize>);
+        impl std::task::Wake for RetireWake {
+            fn wake(self: Arc<Self>) {}
+        }
+        impl Drop for RetireWake {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                assert!(std::thread::panicking(), "planted observation Waker retirement");
+            }
+        }
+
+        let (_state, mut handle, mut stored) = spawn(Counter::new());
+        let observer = Cx::for_testing();
+        handle.try_send(31).unwrap();
+        handle.stop();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut wait = Box::pin(handle.observe_join(&observer));
+        {
+            let waker = Waker::from(Arc::new(RetireWake(Arc::clone(&drops))));
+            assert!(wait.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
+        }
+        let mut task = Context::from_waker(Waker::noop());
+        assert!(stored.poll(&mut task).is_ready());
+        let Poll::Ready(Ok(Ok(actor))) = wait.as_mut().poll(&mut task) else {
+            panic!("the returned actor must reach the caller before callback retirement");
+        };
+        assert_eq!(actor.count, 31);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        let retired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(wait)));
+        assert!(retired.is_err());
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(actor.count, 31);
+        assert!(observer.inner.read().cancel_waker_registrations.is_empty());
+    }
+
+    #[derive(Debug)]
+    struct NativeProbe {
+        started: Option<oneshot::Sender<Cx>>,
+        entered_stop: Arc<AtomicBool>,
+        stop: Option<oneshot::Receiver<()>>,
+        // A producer need only be Send; its owned state need not be Sync.
+        handled: std::cell::Cell<usize>,
+    }
+
+    impl Actor for NativeProbe {
+        type Message = ();
+
+        fn on_start(&mut self, cx: &Cx) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            self.started.take().unwrap().send_blocking(cx.clone()).unwrap();
+            Box::pin(async {})
+        }
+
+        fn handle(&mut self, _cx: &Cx, (): ()) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            self.handled.set(self.handled.get() + 1);
+            Box::pin(async {})
+        }
+
+        fn on_stop(&mut self, cx: &Cx) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            let cx = cx.clone();
+            self.entered_stop.store(true, Ordering::Release);
+            let mut stop = self.stop.take().unwrap();
+            Box::pin(async move {
+                stop.recv(&cx).await.unwrap();
+            })
+        }
+    }
+
+    #[test]
+    fn native_observer_cancellation_and_cleanup_wait_drop_preserve_the_actor() {
+        let runtimes = [
+            crate::runtime::RuntimeBuilder::current_thread().build().unwrap(),
+            crate::runtime::RuntimeBuilder::new().worker_threads(2).build().unwrap(),
+        ];
+        for runtime in runtimes {
+            runtime.block_on(async {
+                let root = Cx::current().unwrap();
+                let child = root.open_child_region(crate::cx::ChildRegionSpec::inherit()).await.unwrap();
+                let (started_tx, mut started_rx) = oneshot::channel();
+                let (stop_tx, stop_rx) = oneshot::channel();
+                let entered_stop = Arc::new(AtomicBool::new(false));
+                let mut handle = child.cx().spawn_actor(NativeProbe {
+                    started: Some(started_tx),
+                    entered_stop: Arc::clone(&entered_stop),
+                    stop: Some(stop_rx),
+                    handled: std::cell::Cell::new(0),
+                }, 4).unwrap();
+                let reference = handle.sender();
+                assert!(readiness_yield_until(|| started_rx.is_ready()).await);
+                let actor_cx = started_rx.recv(&root).await.unwrap();
+                let (parked_tx, mut parked_rx) = oneshot::channel();
+                let (done_tx, mut done_rx) = oneshot::channel();
+                let mut observer = child.cx().spawn(move |cx| async move {
+                    let mut wait = Box::pin(handle.observe_join(&cx));
+                    std::future::poll_fn(|task| {
+                        assert!(wait.as_mut().poll(task).is_pending());
+                        Poll::Ready(())
+                    }).await;
+                    parked_tx.send_blocking(cx.clone()).unwrap();
+                    let result = wait.await;
+                    done_tx.send_blocking((handle, result)).unwrap();
+                }).unwrap();
+                assert!(readiness_yield_until(|| parked_rx.is_ready()).await);
+                let observer_cx = parked_rx.recv(&root).await.unwrap();
+                observer_cx.cancel_with(CancelKind::User, Some("stop observing a native actor"));
+                assert!(readiness_yield_until(|| done_rx.is_ready()).await, "cancellation alone wakes the observer");
+                let (mut handle, result) = done_rx.recv(&root).await.unwrap();
+                assert_eq!(result.unwrap_err(), observer_cx.cancel_reason().unwrap());
+                assert!(readiness_yield_until(|| observer.is_finished()).await);
+                observer.join(&root).await.unwrap();
+                assert!(!actor_cx.is_cancel_requested());
+                reference.try_send(()).unwrap();
+                handle.stop();
+                assert!(readiness_yield_until(|| entered_stop.load(Ordering::Acquire)).await);
+
+                let mut wait = Box::pin(handle.observe_join(&root));
+                std::future::poll_fn(|task| {
+                    assert!(wait.as_mut().poll(task).is_pending());
+                    Poll::Ready(())
+                }).await;
+                drop(wait);
+                assert!(!actor_cx.is_cancel_requested(), "abandoning cleanup observation must not abort it");
+                stop_tx.send_blocking(()).unwrap();
+                assert!(readiness_yield_until(|| handle.is_finished()).await);
+                let actor = handle.observe_join(&root).await.unwrap().unwrap();
+                assert_eq!(actor.handled.get(), 1);
+                child.close().await.unwrap();
+            });
+        }
+    }
 }
