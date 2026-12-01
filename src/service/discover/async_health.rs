@@ -586,14 +586,14 @@ impl RefreshContext {
     }
 }
 
-struct RefreshOwner {
+pub(super) struct RefreshOwner {
     caller: RefreshContext,
     ambient: Option<RefreshContext>,
     poller: Option<RefreshContext>,
 }
 
 impl RefreshOwner {
-    fn new(cx: &Cx) -> Self {
+    pub(super) fn new(cx: &Cx) -> Self {
         Self {
             caller: RefreshContext::new(cx.clone()),
             ambient: Cx::current().filter(|current| !Arc::ptr_eq(&current.inner, &cx.inner)).map(RefreshContext::new),
@@ -601,7 +601,7 @@ impl RefreshOwner {
         }
     }
 
-    fn check<E>(&mut self, task: &mut Context<'_>) -> Result<(), AsyncHealthDiscoveryError<E>> {
+    pub(super) fn check<E>(&mut self, task: &mut Context<'_>) -> Result<(), AsyncHealthDiscoveryError<E>> {
         let current = Cx::current();
         if let Some(current) = &current { check_context(current)?; }
         let current = current.filter(|current| {

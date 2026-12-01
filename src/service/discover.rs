@@ -37,6 +37,16 @@ pub use async_health::{
     AsyncHealthConfig, AsyncHealthDiscovery, AsyncHealthDiscoveryError, AsyncHealthProbe,
     AsyncHealthRefresh, HealthProbeFuture, TcpHealthProbe,
 };
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(not(feature = "slim-runtime-profile"), feature = "service-protocols")
+))]
+mod http_health;
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(not(feature = "slim-runtime-profile"), feature = "service-protocols")
+))]
+pub use http_health::{HttpHealthProbe, HttpHealthProbeError};
 
 use crate::types::Time;
 use parking_lot::{Condvar, Mutex};
