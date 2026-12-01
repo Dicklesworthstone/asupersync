@@ -809,6 +809,9 @@ pub(crate) fn check_side_conditions(
     before: PlanId,
     after: PlanId,
 ) -> Result<(), String> {
+    if !policy.permits(rule) {
+        return Err(format!("policy disallows {rule:?}"));
+    }
     if !checker.obligations_safe(before) {
         return Err("obligations not safe before rewrite".to_string());
     }
@@ -993,6 +996,18 @@ pub(crate) fn check_side_conditions(
                 return Err("dedup requires exactly one shared child".to_string());
             }
             let shared = *intersection.iter().next().expect("len == 1");
+            // The result factors the shared node into the first Join slot.
+            // Moving a later source child there changes ordered outputs and
+            // requires the caller's explicit commutativity authorization.
+            if !policy.allows_commutative()
+                && join_children
+                    .iter()
+                    .any(|children| children.first() != Some(&shared))
+            {
+                return Err(
+                    "dedup requires a shared prefix unless commutativity is enabled".to_string(),
+                );
+            }
             if !policy.allows_shared_non_leaf() {
                 match dag.node(shared) {
                     Some(PlanNode::Leaf { .. }) => {}
@@ -1011,24 +1026,31 @@ pub(crate) fn check_side_conditions(
             if after_children.len() != 2 {
                 return Err("after join must have exactly two children".to_string());
             }
-            let race_candidate = if after_children[0] == shared {
-                after_children[1]
-            } else if after_children[1] == shared {
-                after_children[0]
-            } else {
-                return Err("after join missing shared child".to_string());
+            // Deduplication does not authorize an implicit commute. Preserve
+            // the shared-first result and the original race/branch order;
+            // callers can request an explicit commutation pass separately.
+            if after_children[0] != shared {
+                return Err("after join must place the shared child first".to_string());
+            }
+            let Some(PlanNode::Race {
+                children: actual_branches,
+            }) = dag.node(after_children[1])
+            else {
+                return Err("after join must contain the residual race".to_string());
             };
+            if actual_branches.len() != join_children.len() {
+                return Err("dedup race-join branch count mismatch".to_string());
+            }
 
-            let actual_branches: Vec<PlanId> = match dag.node(race_candidate) {
-                Some(PlanNode::Race { children }) => children.clone(),
-                Some(_) => vec![race_candidate],
-                None => return Err("missing race candidate".to_string()),
-            };
-
-            let mut expected_signatures: Vec<Vec<usize>> = Vec::with_capacity(join_children.len());
-            for nodes in &join_children {
-                let mut remaining: Vec<PlanId> =
-                    nodes.iter().copied().filter(|id| *id != shared).collect();
+            for (nodes, branch) in join_children.iter().zip(actual_branches) {
+                let mut remaining = nodes.clone();
+                let shared_position = remaining
+                    .iter()
+                    .position(|id| *id == shared)
+                    .expect("intersection contains shared child");
+                // Match the rewrite itself: remove one occurrence, not every
+                // occurrence of the shared node in a permissive-policy join.
+                remaining.remove(shared_position);
                 if remaining.is_empty() {
                     return Err("dedup rewrite has empty branch".to_string());
                 }
@@ -1036,38 +1058,24 @@ pub(crate) fn check_side_conditions(
                     return Err("policy requires binary joins".to_string());
                 }
                 if remaining.len() == 1 {
-                    expected_signatures.push(vec![remaining[0].index()]);
+                    // A residual node can itself be a Join. It is retained by
+                    // identity, not silently flattened into its descendants.
+                    if *branch != remaining[0] {
+                        return Err("dedup race-join branch identity mismatch".to_string());
+                    }
                 } else {
-                    remaining.sort_by_key(|id| id.index());
-                    expected_signatures.push(remaining.iter().map(|id| id.index()).collect());
+                    let Some(PlanNode::Join { children }) = dag.node(*branch) else {
+                        return Err("dedup residual branch must be a Join".to_string());
+                    };
+                    if *children != remaining {
+                        return Err("dedup race-join branch order mismatch".to_string());
+                    }
                 }
-            }
-
-            let mut actual_signatures: Vec<Vec<usize>> = Vec::with_capacity(actual_branches.len());
-            for branch in actual_branches {
-                actual_signatures.push(branch_signature(dag, branch)?);
-            }
-            expected_signatures.sort();
-            actual_signatures.sort();
-            if expected_signatures != actual_signatures {
-                return Err("dedup race-join branches mismatch".to_string());
             }
         }
     }
 
     Ok(())
-}
-
-fn branch_signature(dag: &PlanDag, id: PlanId) -> Result<Vec<usize>, String> {
-    match dag.node(id) {
-        Some(PlanNode::Join { children }) => {
-            let mut sig: Vec<usize> = children.iter().map(|id| id.index()).collect();
-            sig.sort_unstable();
-            Ok(sig)
-        }
-        Some(_) => Ok(vec![id.index()]),
-        None => Err("missing branch node".to_string()),
-    }
 }
 
 fn same_children_unordered(a: &[PlanId], b: &[PlanId]) -> bool {

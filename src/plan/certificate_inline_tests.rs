@@ -1333,3 +1333,240 @@ fn join_commute_accepts_legitimate_permutation() {
     verify_steps(&cert, &dag)
         .expect("legitimate JoinCommute permutation must verify (multiset preserved)");
 }
+
+// br-asupersync-plan-rewrites-runtime-tjrmwz: a certificate must authorize
+// the claimed rule and preserve the ordered residual work of deduplication.
+fn claimed_dedup_certificate(
+    dag: &PlanDag,
+    before: PlanId,
+    after: PlanId,
+    policy: RewritePolicy,
+) -> RewriteCertificate {
+    let mut original = dag.clone();
+    original.set_root(before);
+    RewriteCertificate {
+        version: CertificateVersion::CURRENT,
+        policy,
+        before_hash: PlanHash::of(&original),
+        after_hash: PlanHash::of(dag),
+        before_node_count: original.nodes.len(),
+        after_node_count: dag.nodes.len(),
+        steps: vec![CertifiedStep {
+            rule: RewriteRule::DedupRaceJoin,
+            before,
+            after,
+            detail: "claimed ordered deduplication".to_string(),
+        }],
+    }
+}
+
+#[test]
+fn dedup_certificate_rejects_disabled_distributivity() {
+    init_test();
+    let mut dag = PlanDag::new();
+    let shared = dag.leaf("shared");
+    let left = dag.leaf("left");
+    let right = dag.leaf("right");
+    let join_a = dag.join(vec![shared, left]);
+    let join_b = dag.join(vec![shared, right]);
+    let before = dag.race(vec![join_a, join_b]);
+    dag.set_root(before);
+    let (report, mut cert) = dag
+        .apply_rewrites_certified(RewritePolicy::conservative(), &[RewriteRule::DedupRaceJoin]);
+    assert_eq!(report.steps().len(), 1);
+    verify(&cert, &dag).expect("the authorized certificate verifies");
+
+    cert.policy = cert.policy.with_distributivity(false);
+    assert!(matches!(
+        verify(&cert, &dag),
+        Err(VerifyError::InvalidStep(
+            StepVerifyError::SideConditionViolated { .. }
+        ))
+    ));
+}
+
+#[test]
+fn dedup_certificate_rejects_implicit_race_and_result_commutation() {
+    init_test();
+    for reverse_result in [false, true] {
+        let mut dag = PlanDag::new();
+        let shared = dag.leaf("shared");
+        let left = dag.leaf("left");
+        let right = dag.leaf("right");
+        let join_a = dag.join(vec![shared, left]);
+        let join_b = dag.join(vec![shared, right]);
+        let before = dag.race(vec![join_a, join_b]);
+        let residual = if reverse_result {
+            dag.race(vec![left, right])
+        } else {
+            dag.race(vec![right, left])
+        };
+        let after = if reverse_result {
+            dag.join(vec![residual, shared])
+        } else {
+            dag.join(vec![shared, residual])
+        };
+        dag.set_root(after);
+        let cert = claimed_dedup_certificate(&dag, before, after, RewritePolicy::conservative());
+        assert!(matches!(
+            verify(&cert, &dag),
+            Err(VerifyError::InvalidStep(
+                StepVerifyError::SideConditionViolated { .. }
+            ))
+        ));
+    }
+}
+
+#[test]
+fn dedup_certificate_rejects_reordered_nonbinary_branch_children() {
+    init_test();
+    let mut dag = PlanDag::new();
+    let shared = dag.leaf("shared");
+    let a = dag.leaf("a");
+    let b = dag.leaf("b");
+    let c = dag.leaf("c");
+    let d = dag.leaf("d");
+    let join_a = dag.join(vec![shared, a, b]);
+    let join_b = dag.join(vec![shared, c, d]);
+    let before = dag.race(vec![join_a, join_b]);
+    let reversed = dag.join(vec![b, a]);
+    let preserved = dag.join(vec![c, d]);
+    let residual = dag.race(vec![reversed, preserved]);
+    let after = dag.join(vec![shared, residual]);
+    dag.set_root(after);
+    let policy = RewritePolicy::conservative().with_require_binary_joins(false);
+    let cert = claimed_dedup_certificate(&dag, before, after, policy);
+    assert!(matches!(
+        verify(&cert, &dag),
+        Err(VerifyError::InvalidStep(
+            StepVerifyError::SideConditionViolated { .. }
+        ))
+    ));
+}
+
+#[test]
+fn dedup_preserves_a_nested_join_residual_by_identity() {
+    init_test();
+    let mut dag = PlanDag::new();
+    let shared = dag.leaf("shared");
+    let a = dag.leaf("a");
+    let b = dag.leaf("b");
+    let right = dag.leaf("right");
+    let nested = dag.join(vec![b, a]);
+    let join_a = dag.join(vec![shared, nested]);
+    let join_b = dag.join(vec![shared, right]);
+    let before = dag.race(vec![join_a, join_b]);
+    dag.set_root(before);
+    let (report, cert) = dag
+        .apply_rewrites_certified(RewritePolicy::conservative(), &[RewriteRule::DedupRaceJoin]);
+    assert_eq!(report.steps().len(), 1);
+    verify(&cert, &dag).expect("retaining a nested Join is a valid deduplication");
+    let Some(PlanNode::Join { children }) = dag.node(dag.root().unwrap()) else {
+        panic!("expected rewritten Join");
+    };
+    assert_eq!(children[0], shared);
+    assert!(matches!(
+        dag.node(children[1]),
+        Some(PlanNode::Race { children }) if children.as_slice() == [nested, right]
+    ));
+}
+
+#[test]
+fn dedup_removes_exactly_one_shared_occurrence_from_each_branch() {
+    init_test();
+    let mut dag = PlanDag::new();
+    let shared = dag.leaf("shared");
+    let left = dag.leaf("left");
+    let right = dag.leaf("right");
+    let join_a = dag.join(vec![shared, shared, left]);
+    let join_b = dag.join(vec![shared, right]);
+    let before = dag.race(vec![join_a, join_b]);
+    dag.set_root(before);
+    let (report, cert) =
+        dag.apply_rewrites_certified(RewritePolicy::assume_all(), &[RewriteRule::DedupRaceJoin]);
+    assert_eq!(report.steps().len(), 1);
+    verify(&cert, &dag).expect("one repeated shared occurrence remains in its branch");
+    let Some(PlanNode::Join { children }) = dag.node(dag.root().unwrap()) else {
+        panic!("expected rewritten Join");
+    };
+    assert_eq!(children[0], shared);
+    let Some(PlanNode::Race { children }) = dag.node(children[1]) else {
+        panic!("expected residual Race");
+    };
+    assert_eq!(children[1], right);
+    assert!(matches!(
+        dag.node(children[0]),
+        Some(PlanNode::Join { children }) if children.as_slice() == [shared, left]
+    ));
+}
+
+#[test]
+fn dedup_can_be_followed_by_a_separately_certified_commutation() {
+    init_test();
+    let mut dag = PlanDag::new();
+    let shared = dag.leaf("shared");
+    let early = dag.leaf("early");
+    let late = dag.leaf("late");
+    let join_a = dag.join(vec![shared, late]);
+    let join_b = dag.join(vec![shared, early]);
+    let before = dag.race(vec![join_a, join_b]);
+    dag.set_root(before);
+    let (dedup, dedup_cert) = dag
+        .apply_rewrites_certified(RewritePolicy::conservative(), &[RewriteRule::DedupRaceJoin]);
+    assert_eq!(dedup.steps().len(), 1);
+    verify(&dedup_cert, &dag).expect("ordered deduplication verifies");
+
+    let (commute, commute_cert) =
+        dag.apply_rewrites_certified(RewritePolicy::assume_all(), &[RewriteRule::RaceCommute]);
+    assert_eq!(commute.steps().len(), 1);
+    verify(&commute_cert, &dag).expect("an explicit authorized commutation verifies separately");
+}
+
+#[test]
+fn dedup_requires_explicit_commutativity_to_move_the_shared_child() {
+    init_test();
+    for (left_shared_last, right_shared_last) in [(true, true), (true, false), (false, true)] {
+        let mut dag = PlanDag::new();
+        let shared = dag.leaf("shared");
+        let left = dag.leaf("left");
+        let right = dag.leaf("right");
+        let join_a = dag.join(if left_shared_last {
+            vec![left, shared]
+        } else {
+            vec![shared, left]
+        });
+        let join_b = dag.join(if right_shared_last {
+            vec![right, shared]
+        } else {
+            vec![shared, right]
+        });
+        let before = dag.race(vec![join_a, join_b]);
+        dag.set_root(before);
+        let original_hash = PlanHash::of(&dag);
+
+        let rejected =
+            dag.apply_rewrites(RewritePolicy::conservative(), &[RewriteRule::DedupRaceJoin]);
+        assert!(
+            rejected.is_empty(),
+            "conservative dedup must not move shared work"
+        );
+        assert_eq!(PlanHash::of(&dag), original_hash);
+
+        let mut forged = dag.clone();
+        let residual = forged.race(vec![left, right]);
+        let after = forged.join(vec![shared, residual]);
+        forged.set_root(after);
+        let cert = claimed_dedup_certificate(&forged, before, after, RewritePolicy::conservative());
+        assert!(matches!(
+            verify(&cert, &forged),
+            Err(VerifyError::InvalidStep(
+                StepVerifyError::SideConditionViolated { .. }
+            ))
+        ));
+
+        let (authorized, cert) =
+            dag.apply_rewrites_certified(RewritePolicy::assume_all(), &[RewriteRule::DedupRaceJoin]);
+        assert_eq!(authorized.steps().len(), 1);
+        verify(&cert, &dag).expect("explicit commutativity authorizes moving the shared child");
+    }
+}
