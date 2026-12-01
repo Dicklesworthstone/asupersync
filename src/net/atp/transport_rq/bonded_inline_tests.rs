@@ -3306,3 +3306,128 @@ fn donor_serves_a_need_more_window_only_up_to_the_block_cap() {
         "a {span}-ESI window for a K={k} block is served up to the block cap"
     );
 }
+
+#[test]
+fn bonded_donor_requires_a_consistent_successful_completion_proof() {
+    for carrier in [
+        BondedSymbolTransport::Datagram,
+        BondedSymbolTransport::Control,
+    ] {
+        for invalid in 0..7 {
+            assert_bonded_donor_completion_proof(carrier, invalid);
+        }
+    }
+}
+
+fn assert_bonded_donor_completion_proof(carrier: BondedSymbolTransport, invalid: u8) {
+    let config = bonded_lab_config();
+    let root = bonded_e2e_tmp("donor_completion_proof");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("payload.bin"),
+        b"verify the complete donor receipt",
+    )
+    .unwrap();
+    let descriptor = bonded_e2e_descriptor(&root, &["payload.bin"], "payload.bin", false, &config);
+    let mut receipt = ReceiveReceipt {
+        committed: true,
+        bytes_received: descriptor.total_bytes,
+        files: u32::try_from(descriptor.entries.len()).unwrap(),
+        sha_ok: true,
+        merkle_ok: true,
+        symbols_accepted: 1,
+        feedback_rounds: 0,
+        reason: None,
+        committed_paths: Vec::new(),
+    };
+    match invalid {
+        0 => {}
+        1 => {
+            receipt.committed = false;
+            receipt.reason = Some("receiver refused to commit".to_string());
+        }
+        2 => receipt.sha_ok = false,
+        3 => receipt.merkle_ok = false,
+        4 => receipt.reason = Some("contradictory failure".to_string()),
+        5 => receipt.bytes_received += 1,
+        6 => receipt.files += 1,
+        _ => unreachable!(),
+    }
+    let expected = receipt.clone();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let peer = thread::spawn(move || {
+        let mut control = BondedNativeControl::new(accept_bonded_native_peer(&listener));
+        let frame = control.receive();
+        assert_eq!(frame.frame_type(), FrameType::Handshake);
+        let hello: BondedDonorHello = parse_json(&frame).unwrap();
+        assert_eq!(hello.protocol, carrier.protocol());
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut plane = BondingReceiverControlPlane::new(
+            BondingHandshake::v1_static([BondTransport::DirectIp], 1, false),
+            1,
+            vec![udp.local_addr().unwrap()],
+            None,
+        )
+        .unwrap();
+        let enrollment = plane.enroll_next_donor(&hello.offer).unwrap();
+        control.send(
+            &json_frame(
+                FrameType::HandshakeAck,
+                &BondedDonorWelcome {
+                    accepted: true,
+                    reason: None,
+                    peer_id: "receipt-fixture".to_string(),
+                    donor_index: 0,
+                    donor_count: 1,
+                    assignment: Some(enrollment.assignment),
+                    udp_ports: vec![udp.local_addr().unwrap().port()],
+                },
+            )
+            .unwrap(),
+        );
+        loop {
+            let frame = control.receive();
+            if frame.frame_type() == FrameType::ObjectComplete {
+                let complete: BondedRoundComplete = parse_json(&frame).unwrap();
+                assert!(complete.symbols_sent > 0);
+                break;
+            }
+            assert_eq!(carrier, BondedSymbolTransport::Control);
+            assert_eq!(frame.frame_type(), FrameType::ObjectData);
+        }
+        // A well-formed wire Proof is insufficient. The real donor must
+        // reject a refused, contradictory, or miscounted completion.
+        control.send(&json_frame(FrameType::Proof, &receipt).unwrap());
+        assert_eq!(control.receive().frame_type(), FrameType::Close);
+    });
+    let runtime = RuntimeBuilder::multi_thread()
+        .worker_threads(2)
+        .enable_platform_reactor(true)
+        .build()
+        .unwrap();
+    let result = runtime.block_on(runtime.handle().spawn(async move {
+        let cx = Cx::current().unwrap();
+        match carrier {
+            BondedSymbolTransport::Datagram => {
+                donate_bonded(&cx, &descriptor, addr, &root, config).await
+            }
+            BondedSymbolTransport::Control => {
+                donate_bonded_over_control(&cx, &descriptor, addr, &root, config).await
+            }
+        }
+    }));
+    peer.join().unwrap();
+    let drained = runtime.shutdown_drained(Duration::from_secs(5));
+    assert_eq!(drained.outcome, crate::runtime::RootDrainOutcome::Quiescent);
+    assert_eq!(drained.live_tasks, 0);
+    assert_eq!(drained.pending_obligations, 0);
+    if invalid == 0 {
+        assert_eq!(result.expect("consistent proof succeeds").receipt, expected);
+    } else {
+        assert!(
+            matches!(result, Err(RqError::Integrity(_))),
+            "carrier {carrier:?} receipt case {invalid} must fail closed: {result:?}"
+        );
+    }
+}

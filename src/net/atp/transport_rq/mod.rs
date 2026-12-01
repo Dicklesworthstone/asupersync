@@ -523,6 +523,9 @@ macro_rules! bondtrace {
 // Bonded (N-donor) receive loop and donor control loop (z01bbr.6). Declared
 // after the trace macros so the child module can use them.
 mod bonded;
+mod full_receipt;
+use full_receipt::validate_full_receipt;
+
 pub use bonded::{
     ATP_RQ_BONDED_PROTOCOL, ATP_RQ_BONDED_STREAM_PROTOCOL, BondedDonateReport,
     BondedPathProbeReport, BondedReceiveReport, donate_bonded, donate_bonded_over_control,
@@ -8975,14 +8978,7 @@ async fn send_path_inner(
         let _ = control
             .send(&Frame::empty(FrameType::Close).map_err(|e| RqError::Frame(e.to_string()))?)
             .await;
-        if !receipt.committed {
-            return Err(RqError::Integrity(
-                receipt
-                    .reason
-                    .clone()
-                    .unwrap_or_else(|| "receiver did not commit".to_string()),
-            ));
-        }
+        validate_full_receipt(&receipt, total_bytes, files)?;
         return Ok(SendReport {
             transfer_id,
             bytes_sent: total_bytes,
@@ -9451,14 +9447,11 @@ async fn send_path_inner(
         let _ = control
             .send(&Frame::empty(FrameType::Close).map_err(|e| RqError::Frame(e.to_string()))?)
             .await;
-        if !receipt.committed {
-            return Err(RqError::Integrity(
-                receipt
-                    .reason
-                    .clone()
-                    .unwrap_or_else(|| "receiver did not commit".to_string()),
-            ));
-        }
+        validate_full_receipt(
+            &receipt,
+            total_bytes,
+            u32::try_from(logical_digests.len()).unwrap_or(u32::MAX),
+        )?;
         return Ok(SendReport {
             transfer_id,
             bytes_sent: total_bytes,
@@ -9626,14 +9619,11 @@ async fn send_path_inner(
                             .map_err(|e| RqError::Frame(e.to_string()))?,
                     )
                     .await;
-                if !receipt.committed {
-                    return Err(RqError::Integrity(
-                        receipt
-                            .reason
-                            .clone()
-                            .unwrap_or_else(|| "receiver did not commit".to_string()),
-                    ));
-                }
+                validate_full_receipt(
+                    &receipt,
+                    total_bytes,
+                    u32::try_from(logical_digests.len()).unwrap_or(u32::MAX),
+                )?;
                 rqtrace!(
                     "sender: udp_send_acceleration flushes={} datagrams={} payload_bytes={} native_flushes={} native_datagrams={} gso_flushes={} gso_datagrams={} fallback_flushes={} fallback_datagrams={} partial_flushes={} error_flushes={}",
                     udp_send_acceleration.flushes,

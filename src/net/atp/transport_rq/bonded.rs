@@ -3215,6 +3215,11 @@ async fn donate_bonded_with_transport_and_options(
                 if let Ok(close) = Frame::empty(FrameType::Close) {
                     let _ = control.send(&close).await;
                 }
+                validate_full_receipt(
+                    &receipt,
+                    descriptor.total_bytes,
+                    u32::try_from(descriptor.entries.len()).unwrap_or(u32::MAX),
+                )?;
                 return Ok(BondedDonateReport {
                     transfer_id: descriptor.transfer_id.clone(),
                     donor_index: assignment.donor_index,
