@@ -5,10 +5,12 @@ use crate::channel::mpsc;
 use crate::lab::{LabConfig, LabRuntime};
 use crate::runtime::RuntimeState;
 use crate::supervision::{
-    BackoffStrategy, ChildSpec, ManagedChildBinding, ManagedChildFactory, ManagedGeneration,
-    ManagedRestartMode, RestartPolicy, SupervisionConfig, SupervisorBuilder,
+    BackoffStrategy, ChildSpec, ManagedActivationError, ManagedChildBinding, ManagedChildControlError,
+    ManagedChildFactory, ManagedChildFuture, ManagedChildState, ManagedGeneration, ManagedRestartMode,
+    ManagedSnapshotError, RestartPolicy, SupervisionConfig, SupervisorBuilder,
 };
 use crate::types::{Budget, Outcome, TaskId};
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn legacy_must_not_run(
@@ -557,6 +559,439 @@ fn controller_panic_is_labeled_as_controller_panicked_and_quarantined() {
         true
     });
     assert!(result);
+}
+
+#[derive(Clone, Default)]
+struct ControlledCounts {
+    started: Arc<AtomicUsize>,
+    stopped: Arc<AtomicUsize>,
+    finalized: Arc<AtomicUsize>,
+    retired: Arc<AtomicUsize>,
+    dropped: Arc<AtomicUsize>,
+}
+
+struct ControlledFinalizer(Arc<AtomicUsize>);
+
+impl Drop for ControlledFinalizer {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+struct ControlledFactory(ControlledCounts);
+
+impl ManagedChildFactory<String> for ControlledFactory {
+    fn start(&self, cx: Cx, _: ManagedGeneration) -> ManagedChildFuture<String> {
+        let counts = self.0.clone();
+        Box::pin(async move {
+            let descendant = cx
+                .open_child_region(ChildRegionSpec::inherit())
+                .await
+                .unwrap();
+            descendant
+                .retain_until_finalized(ControlledFinalizer(Arc::clone(&counts.finalized)))
+                .await
+                .unwrap();
+            let (_sender, mut receiver) = mpsc::channel::<()>(1);
+            counts.started.fetch_add(1, Ordering::SeqCst);
+            assert!(matches!(
+                receiver.recv(&cx).await,
+                Err(mpsc::RecvError::Cancelled)
+            ));
+            counts.stopped.fetch_add(1, Ordering::SeqCst);
+            drop(descendant);
+            Outcome::Cancelled(cx.cancel_reason().expect("actual managed cancellation"))
+        })
+    }
+
+    fn retired(&self) {
+        self.0.retired.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl Drop for ControlledFactory {
+    fn drop(&mut self) {
+        self.0.dropped.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+fn deferred_tree(names: &[&str], counts: &ControlledCounts) -> ManagedSupervisor<String> {
+    let mut builder = SupervisorBuilder::new("dynamic-controlled-tree")
+        .with_restart_policy(RestartPolicy::OneForOne);
+    let mut bindings = Vec::new();
+    for &name in names {
+        builder =
+            builder.child(ChildSpec::new(name, legacy_must_not_run).with_start_immediately(false));
+        bindings.push(ManagedChildBinding::new(
+            name,
+            ManagedRestartMode::Transient,
+            ControlledFactory(counts.clone()),
+        ));
+    }
+    builder
+        .compile()
+        .unwrap()
+        .bind_managed(
+            bindings,
+            SupervisionConfig::new(3, std::time::Duration::from_secs(60))
+                .with_restart_policy(RestartPolicy::OneForOne)
+                .with_backoff(BackoffStrategy::None),
+        )
+        .unwrap()
+}
+
+#[test]
+fn controlled_dynamic_tree_activates_restarts_and_drains_its_descendants() {
+    run_case(|cx| async move {
+        let mut owner = cx
+            .open_dynamic_supervisor(DynamicSupervisorConfig::new(1))
+            .await
+            .unwrap();
+        let counts = ControlledCounts::default();
+        let (id, control) = owner
+            .start_controlled_child(
+                "service",
+                deferred_tree(&["worker", "unused"], &counts),
+                NonZeroUsize::new(2).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(owner.children()[0].id, id);
+        let dormant = control.which_children(&cx).await.unwrap();
+        assert_eq!(dormant.len(), 2);
+        assert!(
+            dormant
+                .iter()
+                .all(|child| child.state == ManagedChildState::Dormant)
+        );
+        assert_eq!(counts.started.load(Ordering::SeqCst), 0);
+        assert_eq!(counts.retired.load(Ordering::SeqCst), 0);
+
+        let first = control.activate(&cx, "worker").await.unwrap();
+        wait_count(&counts.started, 1).await;
+        let second = control.restart_child(&cx, "worker", first).await.unwrap();
+        wait_count(&counts.started, 2).await;
+        assert!(second.number > first.number);
+        assert_ne!(second.task, first.task);
+        assert_ne!(second.region, first.region);
+        assert_eq!(counts.stopped.load(Ordering::SeqCst), 1);
+        assert_eq!(counts.finalized.load(Ordering::SeqCst), 1);
+        let active = control.which_children(&cx).await.unwrap();
+        assert_eq!(
+            active
+                .iter()
+                .find(|child| child.name == "worker")
+                .unwrap()
+                .state,
+            ManagedChildState::Active { generation: second }
+        );
+        assert!(matches!(
+            control.stop_child(&cx, "worker", first).await,
+            Err(ManagedChildControlError::StaleGeneration { .. })
+        ));
+        assert_eq!(
+            control.stop_child(&cx, "worker", second).await.unwrap(),
+            second
+        );
+        assert_eq!(counts.stopped.load(Ordering::SeqCst), 2);
+        assert_eq!(counts.finalized.load(Ordering::SeqCst), 2);
+
+        // The unused deferred binding and retained control cannot keep shutdown open.
+        let report = owner.shutdown().await;
+        assert!(report.close.is_ok());
+        assert_eq!(report.children.len(), 1);
+        let managed = report.children[0].supervisor.as_ref().unwrap();
+        assert_eq!(
+            (managed.started, managed.joined, managed.restart_batches),
+            (2, 2, 1)
+        );
+        assert!(report.children[0].close.is_ok());
+        assert_eq!(counts.retired.load(Ordering::SeqCst), 2);
+        assert_eq!(counts.dropped.load(Ordering::SeqCst), 2);
+        assert!(matches!(
+            control.which_children(&cx).await,
+            Err(ManagedSnapshotError::Closed)
+        ));
+        assert!(matches!(
+            control.activate(&cx, "unused").await,
+            Err(ManagedActivationError::Closed)
+        ));
+    });
+}
+
+#[test]
+fn controlled_dynamic_restarts_share_the_root_allowance() {
+    run_case(|cx| async move {
+        let mut owner = cx
+            .open_dynamic_supervisor_with_shared_restarts(
+                DynamicSupervisorConfig::new(2),
+                SharedRestartConfig::new(1, std::time::Duration::from_secs(60)),
+            )
+            .await
+            .unwrap();
+        let first_counts = ControlledCounts::default();
+        let second_counts = ControlledCounts::default();
+        let (_, first) = owner
+            .start_controlled_child(
+                "first",
+                deferred_tree(&["worker"], &first_counts),
+                NonZeroUsize::new(1).unwrap(),
+            )
+            .await
+            .unwrap();
+        let (_, second) = owner
+            .start_controlled_child(
+                "second",
+                deferred_tree(&["worker"], &second_counts),
+                NonZeroUsize::new(1).unwrap(),
+            )
+            .await
+            .unwrap();
+        let original_first = first.activate(&cx, "worker").await.unwrap();
+        let original_second = second.activate(&cx, "worker").await.unwrap();
+        wait_count(&first_counts.started, 1).await;
+        wait_count(&second_counts.started, 1).await;
+        first
+            .restart_child(&cx, "worker", original_first)
+            .await
+            .unwrap();
+        wait_count(&first_counts.started, 2).await;
+        assert_eq!(owner.shared_restart_status().unwrap().admitted, 1);
+        assert!(matches!(
+            second.restart_child(&cx, "worker", original_second).await,
+            Err(ManagedChildControlError::RestartRefused {
+                refusal: BudgetRefusal::WindowExhausted {
+                    max_restarts: 1,
+                    ..
+                },
+                ..
+            })
+        ));
+        let status = owner.shared_restart_status().unwrap();
+        assert_eq!(status.admitted, 1);
+        assert!(status.refusal.is_some());
+        assert!(matches!(
+            owner
+                .start_controlled_child("later", done(), NonZeroUsize::new(1).unwrap())
+                .await,
+            Err(DynamicSupervisorError::SharedRestartLimit(_))
+        ));
+        let report = owner.shutdown().await;
+        assert_eq!(report.children.len(), 2);
+        assert!(report.close.is_ok());
+        assert!(report.children.iter().all(|child| child.close.is_ok()));
+        assert_eq!(first_counts.started.load(Ordering::SeqCst), 2);
+        assert_eq!(first_counts.stopped.load(Ordering::SeqCst), 2);
+        assert_eq!(first_counts.finalized.load(Ordering::SeqCst), 2);
+        assert_eq!(second_counts.started.load(Ordering::SeqCst), 1);
+        assert_eq!(second_counts.stopped.load(Ordering::SeqCst), 1);
+        assert_eq!(second_counts.finalized.load(Ordering::SeqCst), 1);
+        assert!(
+            cx.checkpoint().is_ok(),
+            "shared refusal stays inside the dynamic root"
+        );
+    });
+}
+
+#[test]
+fn controlled_dynamic_admission_refusal_and_drop_retire_unstarted_factories() {
+    run_case(|cx| async move {
+        let mut owner = cx
+            .open_dynamic_supervisor(DynamicSupervisorConfig::new(1))
+            .await
+            .unwrap();
+        let kept = ControlledCounts::default();
+        let (_, control) = owner
+            .start_controlled_child(
+                "kept",
+                deferred_tree(&["worker"], &kept),
+                NonZeroUsize::new(1).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            control.which_children(&cx).await.unwrap()[0].state,
+            ManagedChildState::Dormant
+        );
+        let refused = ControlledCounts::default();
+        assert!(matches!(
+            owner
+                .start_controlled_child(
+                    "kept",
+                    deferred_tree(&["worker"], &refused),
+                    NonZeroUsize::new(1).unwrap(),
+                )
+                .await,
+            Err(DynamicSupervisorError::DuplicateName)
+        ));
+        assert!(matches!(
+            owner
+                .start_controlled_child(
+                    "extra",
+                    deferred_tree(&["worker"], &refused),
+                    NonZeroUsize::new(1).unwrap(),
+                )
+                .await,
+            Err(DynamicSupervisorError::Capacity)
+        ));
+        drop(owner.start_controlled_child(
+            "unpolled",
+            deferred_tree(&["worker"], &refused),
+            NonZeroUsize::new(1).unwrap(),
+        ));
+        owner.begin_shutdown();
+        assert!(matches!(
+            owner
+                .start_controlled_child(
+                    "closed",
+                    deferred_tree(&["worker"], &refused),
+                    NonZeroUsize::new(1).unwrap(),
+                )
+                .await,
+            Err(DynamicSupervisorError::Closing)
+        ));
+        assert_eq!(refused.started.load(Ordering::SeqCst), 0);
+        assert_eq!(refused.retired.load(Ordering::SeqCst), 0);
+        assert_eq!(refused.dropped.load(Ordering::SeqCst), 4);
+        assert_eq!(owner.len(), 1);
+        assert!(owner.shutdown().await.close.is_ok());
+        assert_eq!(kept.retired.load(Ordering::SeqCst), 1);
+        assert_eq!(kept.dropped.load(Ordering::SeqCst), 1);
+
+        let mut owner = cx
+            .open_dynamic_supervisor(DynamicSupervisorConfig::new(1))
+            .await
+            .unwrap();
+        let abandoned = ControlledCounts::default();
+        {
+            let mut admission = std::pin::pin!(owner.start_controlled_child(
+                "abandoned",
+                deferred_tree(&["worker"], &abandoned),
+                NonZeroUsize::new(1).unwrap(),
+            ));
+            poll_fn(|task| {
+                assert!(admission.as_mut().poll(task).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+        }
+        assert!(owner.is_empty());
+        assert_eq!(abandoned.started.load(Ordering::SeqCst), 0);
+        assert_eq!(abandoned.retired.load(Ordering::SeqCst), 0);
+        assert_eq!(abandoned.dropped.load(Ordering::SeqCst), 1);
+        assert!(owner.shutdown().await.close.is_ok());
+    });
+}
+
+#[test]
+fn old_control_cannot_reach_a_replacement_dynamic_tree() {
+    run_case(|cx| async move {
+        let mut owner = cx
+            .open_dynamic_supervisor(DynamicSupervisorConfig::new(1))
+            .await
+            .unwrap();
+        let counts = ControlledCounts::default();
+        let (old, control) = owner
+            .start_controlled_child(
+                "service",
+                deferred_tree(&["worker"], &counts),
+                NonZeroUsize::new(1).unwrap(),
+            )
+            .await
+            .unwrap();
+        control.activate(&cx, "worker").await.unwrap();
+        wait_count(&counts.started, 1).await;
+        let replacement = owner.replace_child(&old, done()).await.unwrap();
+        assert_eq!(replacement.previous.id, old);
+        assert!(replacement.previous.close.is_ok());
+        assert_eq!(counts.stopped.load(Ordering::SeqCst), 1);
+        assert_eq!(counts.finalized.load(Ordering::SeqCst), 1);
+        assert_eq!(counts.retired.load(Ordering::SeqCst), 1);
+        let new = replacement.replacement.unwrap();
+        assert_eq!(new.name(), old.name());
+        assert_ne!(new.region_id(), old.region_id());
+        assert!(new.generation() > old.generation());
+        assert!(matches!(
+            control.which_children(&cx).await,
+            Err(ManagedSnapshotError::Closed)
+        ));
+        assert!(matches!(
+            control.activate(&cx, "worker").await,
+            Err(ManagedActivationError::Closed)
+        ));
+        let completed = owner.wait_child(&new).await.unwrap();
+        assert!(completed.close.is_ok());
+        let managed = completed.supervisor.unwrap();
+        assert_eq!((managed.started, managed.joined), (1, 1));
+        assert!(managed.outcome.is_ok());
+        assert!(owner.shutdown().await.close.is_ok());
+    });
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn controlled_dynamic_cleanup_failure_quarantines_the_name() {
+    let runtime = crate::runtime::RuntimeBuilder::current_thread()
+        .build()
+        .unwrap();
+    let native = runtime.handle();
+    runtime.block_on(async move {
+        let cx = Cx::current().expect("native dynamic owner");
+        let mut owner = cx
+            .open_dynamic_supervisor(DynamicSupervisorConfig::new(1))
+            .await
+            .unwrap();
+        let counts = ControlledCounts::default();
+        let (id, control) = owner
+            .start_controlled_child(
+                "service",
+                deferred_tree(&["worker"], &counts),
+                NonZeroUsize::new(1).unwrap(),
+            )
+            .await
+            .unwrap();
+        let generation = control.activate(&cx, "worker").await.unwrap();
+        wait_count(&counts.started, 1).await;
+        assert!(
+            native.register_sync_finalizer_for_testing(generation.region, || {
+                panic!("controlled dynamic cleanup failure");
+            })
+        );
+        assert!(matches!(
+            control.restart_child(&cx, "worker", generation).await,
+            Err(ManagedChildControlError::RestartFailed { .. })
+        ));
+        assert!(matches!(
+            owner.wait_child(&id).await,
+            Err(DynamicSupervisorError::UncleanChild)
+        ));
+        assert_eq!(owner.children()[0].state, DynamicChildState::Quarantined);
+        assert!(matches!(
+            owner.start_child("service", done()).await,
+            Err(DynamicSupervisorError::DuplicateName)
+        ));
+        assert_eq!(counts.started.load(Ordering::SeqCst), 1);
+        assert_eq!(counts.stopped.load(Ordering::SeqCst), 1);
+        assert_eq!(counts.finalized.load(Ordering::SeqCst), 1);
+        let report = owner.shutdown().await;
+        assert_eq!(report.children.len(), 1);
+        let managed = report.children[0].supervisor.as_ref().unwrap();
+        assert!(managed.outcome.is_panicked());
+        assert_eq!(
+            (managed.started, managed.joined, managed.restart_batches),
+            (1, 1, 0)
+        );
+        assert!(matches!(
+            managed.children[0].cleanup_outcome,
+            Some(Outcome::Panicked(_))
+        ));
+        assert_eq!(counts.retired.load(Ordering::SeqCst), 1);
+        assert!(
+            cx.checkpoint().is_ok(),
+            "failed cleanup is isolated from the caller"
+        );
+    });
+    assert!(runtime.shutdown_timeout(std::time::Duration::from_secs(5)));
 }
 
 #[path = "lifecycle_tests.rs"]

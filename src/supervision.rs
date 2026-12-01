@@ -4345,17 +4345,7 @@ mod managed {
             cx: &Cx,
             pending_capacity: std::num::NonZeroUsize,
         ) -> Result<(ManagedSupervisorHandle<E>, ManagedSupervisorControl), SpawnError> {
-            let supervisor = UnstartedManagedSupervisor::new(self);
-            let (control, incoming) = super::managed_control::channel(pending_capacity);
-            let report = Arc::new(Mutex::new(None));
-            let publication = Arc::clone(&report);
-            let task = cx.spawn(move |controller_cx| async move {
-                let result = supervisor
-                    .run_with_control(&controller_cx, Some(incoming))
-                    .await;
-                *publication.lock() = Some(result);
-            })?;
-            Ok((ManagedSupervisorHandle { task, report }, control))
+            UnstartedManagedSupervisor::new(self).spawn_controlled(cx, pending_capacity)
         }
     }
 
@@ -4386,10 +4376,28 @@ mod managed {
         }
 
         pub(crate) fn spawn(self, cx: &Cx) -> Result<ManagedSupervisorHandle<E>, SpawnError> {
+            self.spawn_with_control(cx, None)
+        }
+
+        pub(crate) fn spawn_controlled(
+            self,
+            cx: &Cx,
+            pending_capacity: std::num::NonZeroUsize,
+        ) -> Result<(ManagedSupervisorHandle<E>, ManagedSupervisorControl), SpawnError> {
+            let (control, incoming) = super::managed_control::channel(pending_capacity);
+            let handle = self.spawn_with_control(cx, Some(incoming))?;
+            Ok((handle, control))
+        }
+
+        fn spawn_with_control(
+            self,
+            cx: &Cx,
+            control: Option<ControlReceiver>,
+        ) -> Result<ManagedSupervisorHandle<E>, SpawnError> {
             let report = Arc::new(Mutex::new(None));
             let publication = Arc::clone(&report);
             let task = cx.spawn(move |controller_cx| async move {
-                let result = self.run_with_control(&controller_cx, None).await;
+                let result = self.run_with_control(&controller_cx, control).await;
                 *publication.lock() = Some(result);
             })?;
             Ok(ManagedSupervisorHandle { task, report })

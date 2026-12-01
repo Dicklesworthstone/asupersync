@@ -30,7 +30,7 @@ use crate::record::task::TaskOutcome;
 use crate::runtime::{JoinError, SpawnError};
 use crate::supervision::{
     BackoffStrategy, BudgetRefusal, ChildName, ManagedSupervisor, ManagedSupervisorHandle,
-    ManagedSupervisorReport, RestartConfig, RestartTracker, RestartVerdict,
+    ManagedSupervisorControl, ManagedSupervisorReport, RestartConfig, RestartTracker, RestartVerdict,
     UnstartedManagedSupervisor,
 };
 use crate::types::{CancelReason, RegionId};
@@ -44,10 +44,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll, Waker};
 
-/// One automatic-restart window shared by an entire dynamic supervision root.
+/// One managed-restart window shared by an entire dynamic supervision root.
 ///
 /// This policy counts replacement batch reservations and applies backoff. Child
 /// region budgets and the existing per-tree policy remain additional limits.
+/// Controlled child restart requests use the same allowance as automatic recovery.
 #[derive(Debug, Clone)]
 pub struct SharedRestartConfig {
     max_restarts: u32,
@@ -841,6 +842,59 @@ impl<E: Send + 'static> DynamicSupervisor<E> {
         async move { self.start_child_guarded(name.into(), supervisor).await }
     }
 
+    /// Admit a managed tree with bounded live control under this dynamic root.
+    ///
+    /// The returned control can activate configured deferred children, inspect
+    /// generations, and stop or restart individual children using the existing
+    /// managed controller. Deferred factories remain dormant until activation.
+    /// The control mailbox holds at most `pending_capacity` queued requests.
+    ///
+    /// Admission reserves the same name, capacity and enclosing child region
+    /// as [`Self::start_child`]. Every controlled restart uses the tree's local
+    /// policy and this owner's shared restart allowance, when configured.
+    /// Admission does not certify application readiness or factory entry.
+    ///
+    /// The control capability does not own the dynamic tree's lifetime. Stop,
+    /// replacement, shutdown and dropping this owner still cancel and drain
+    /// the tree through its ordinary boundary. Retaining a control clone cannot
+    /// keep that boundary alive after shutdown or target a reused dynamic name.
+    /// Dropping the last control closes command admission; already active
+    /// children keep their normal lifecycle, while an idle tree can finish.
+    ///
+    /// Dropping this admission future before it returns never publishes a
+    /// controller. Factory captures are retired as on ordinary admission.
+    pub fn start_controlled_child(
+        &mut self,
+        name: impl Into<ChildName>,
+        supervisor: ManagedSupervisor<E>,
+        pending_capacity: std::num::NonZeroUsize,
+    ) -> impl Future<
+        Output = Result<(DynamicChildId, ManagedSupervisorControl), DynamicSupervisorError>,
+    > {
+        let supervisor = UnstartedManagedSupervisor::new(supervisor);
+        async move {
+            self.start_controlled_child_guarded(name.into(), supervisor, pending_capacity)
+                .await
+        }
+    }
+
+    pub(super) async fn start_controlled_child_guarded(
+        &mut self,
+        name: ChildName,
+        supervisor: UnstartedManagedSupervisor<E>,
+        pending_capacity: std::num::NonZeroUsize,
+    ) -> Result<(DynamicChildId, ManagedSupervisorControl), DynamicSupervisorError> {
+        self.check_admission(&name)?;
+        let (child, control) = self
+            .prepare_child_with_control_guarded(name.clone(), supervisor, Some(pending_capacity))
+            .await?;
+        let id = child.id.clone();
+        // Publish ownership before returning a control that can enqueue work.
+        // No await separates controller submission from this insertion.
+        self.children.insert(name, child);
+        Ok((id, control.expect("controlled admission creates a mailbox")))
+    }
+
     pub(super) async fn start_child_guarded(
         &mut self,
         name: ChildName,
@@ -860,8 +914,19 @@ impl<E: Send + 'static> DynamicSupervisor<E> {
     async fn prepare_child_guarded(
         &mut self,
         name: ChildName,
-        mut supervisor: UnstartedManagedSupervisor<E>,
+        supervisor: UnstartedManagedSupervisor<E>,
     ) -> Result<Child<E>, DynamicSupervisorError> {
+        self.prepare_child_with_control_guarded(name, supervisor, None)
+            .await
+            .map(|(child, _)| child)
+    }
+
+    async fn prepare_child_with_control_guarded(
+        &mut self,
+        name: ChildName,
+        mut supervisor: UnstartedManagedSupervisor<E>,
+        pending_capacity: Option<std::num::NonZeroUsize>,
+    ) -> Result<(Child<E>, Option<ManagedSupervisorControl>), DynamicSupervisorError> {
         let generation = self
             .generation
             .checked_add(1)
@@ -893,8 +958,14 @@ impl<E: Send + 'static> DynamicSupervisor<E> {
             }
             supervisor.set_shared_restarts(Arc::clone(domain));
         }
-        let handle = match supervisor.spawn(region.cx()) {
-            Ok(handle) => handle,
+        let submitted = match pending_capacity {
+            Some(capacity) => supervisor
+                .spawn_controlled(region.cx(), capacity)
+                .map(|(handle, control)| (handle, Some(control))),
+            None => supervisor.spawn(region.cx()).map(|handle| (handle, None)),
+        };
+        let (handle, control) = match submitted {
+            Ok(submitted) => submitted,
             Err(error) => {
                 if let Err(close_error) = region.close_with_outcome().await {
                     self.begin_shutdown();
@@ -909,16 +980,19 @@ impl<E: Send + 'static> DynamicSupervisor<E> {
             generation,
             name: name.clone(),
         };
-        Ok(Child {
-            id,
-            handle: Some(handle),
-            region: Some(region),
-            joined: None,
-            closing: None,
-            closed: None,
-            stop_requested: false,
-            unclean_reported: false,
-        })
+        Ok((
+            Child {
+                id,
+                handle: Some(handle),
+                region: Some(region),
+                joined: None,
+                closing: None,
+                closed: None,
+                stop_requested: false,
+                unclean_reported: false,
+            },
+            control,
+        ))
     }
 
     fn require_reusable(&mut self, id: &DynamicChildId) -> Result<(), DynamicSupervisorError> {
