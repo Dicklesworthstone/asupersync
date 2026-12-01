@@ -10,6 +10,7 @@
 //! - Oracle filtering (only check oracles listed in the scenario)
 //! - Seed exploration (run the same scenario across multiple seeds)
 //! - Bounded exact schedule exploration with resumable frontiers and replay receipts
+//! - Executable schedule shrinking with fresh failure checks and portable reproducers
 //! - Replay validation (run twice, verify identical trace certificates)
 //!
 //! [`ScenarioRunner::explore_schedules`] executes witnessed scheduling alternatives
@@ -190,12 +191,20 @@ use super::exact_explorer::{
 use super::network::{LatencyModel, NetworkConditions};
 use super::oracle::{OracleRegistry, OracleRegistryError, OracleReport};
 use super::runtime::{
-    ForcedSchedule, ForcedScheduleArtifactError, ForcedScheduleDecodeLimits, ForcedScheduleError,
-    ForcedScheduleLimits, ForcedScheduleReport, LabRunReport, LabRuntime,
+    ForcedSchedule, ForcedScheduleArtifactError, ForcedScheduleCandidateLimits,
+    ForcedScheduleCandidateReport, ForcedScheduleCandidateTermination, ForcedScheduleDecodeLimits,
+    ForcedScheduleError, ForcedScheduleLimits, ForcedScheduleReport, LabRunReport, LabRuntime,
 };
 use super::scenario::{
     FaultAction, FaultEvent, LatencySpec, NetworkPreset, NetworkSection, Participant, Scenario,
     ValidationError,
+};
+use super::schedule_minimizer::reproducer::{
+    ReproducerError, ReproducerLimits, ScheduleReproducer, WorkloadKey,
+};
+use super::schedule_minimizer::{
+    FailureKey, MinimizedSchedule, ScheduleMinimizerError, ScheduleMinimizerLimits,
+    ScheduleMinimizerStop, minimize_schedule,
 };
 use crate::channel::mpsc::{self, RecvError, SendError};
 use crate::channel::oneshot;
@@ -1301,6 +1310,186 @@ impl ScenarioScheduleReplayReport {
             "oracle_report": self.oracle_report.to_json(),
         })
     }
+}
+
+/// Errors shrinking an exact scenario or verifying its portable reproducer.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ScenarioScheduleMinimizationError {
+    /// Scenario validation, workload identity, or strict source replay failed.
+    #[error(transparent)]
+    Scenario(#[from] ScenarioScheduleError),
+    /// The executable minimizer could not establish a stable failing baseline.
+    #[error(transparent)]
+    Minimize(#[from] ScheduleMinimizerError),
+    /// The portable reproducer is invalid or exceeds its storage bounds.
+    #[error(transparent)]
+    Artifact(#[from] ReproducerError),
+    /// The retained choices could not execute within the caller's bounds.
+    #[error(transparent)]
+    Replay(#[from] ForcedScheduleError),
+    /// The retained choices ended with live work, so no failure is certified.
+    #[error("scenario schedule reproducer ended before quiescence")]
+    IncompleteReplay,
+    /// Fresh source or candidate observations differ from the stored failure.
+    #[error("scenario schedule reproducer failure identity mismatch in {phase}")]
+    FailureMismatch {
+        /// Either `source` or `candidate`.
+        phase: &'static str,
+    },
+}
+
+/// A freshly verified reduction and its portable executable recipe.
+///
+/// The minimizer replays the complete source, then accepts only quiescent
+/// candidates with the same sorted invariant diagnostics and selected oracle
+/// failures. It never substitutes a different failure or unfinished work.
+/// A limit can leave the original schedule unchanged; the stop reason and
+/// actual retained indices describe that result without claiming minimality.
+#[derive(Debug)]
+pub struct ScenarioScheduleMinimizationReport {
+    /// Fresh confirmations, bounded search accounting, and retained choices.
+    pub minimized: MinimizedSchedule,
+    /// A recipe for [`ScenarioRunner::replay_schedule_reproducer`].
+    /// Decoding this recipe alone does not verify a reproduction.
+    pub reproducer: ScheduleReproducer,
+}
+
+impl ScenarioScheduleMinimizationReport {
+    /// Fresh minimization observations, independent of later artifact replay.
+    #[must_use]
+    pub fn to_json(&self) -> serde_json::Value {
+        let stats = self.minimized.stats();
+        let original = self.reproducer.source().dispatches().len();
+        let retained = self.minimized.retained_source_indices().len();
+        let stop = match self.minimized.stop() {
+            ScheduleMinimizerStop::SingleDeletionPassComplete => "single_deletion_pass_complete",
+            ScheduleMinimizerStop::AttemptLimit => "attempt_limit",
+            ScheduleMinimizerStop::TotalWorkLimit => "total_work_limit",
+            ScheduleMinimizerStop::ReplayWorkLimit => "replay_work_limit",
+            ScheduleMinimizerStop::UnstableReproduction => "unstable_reproduction",
+        };
+        serde_json::json!({
+            "schema": "scenario-schedule-minimization-v1",
+            "original_dispatches": original,
+            "retained_dispatches": retained,
+            "removed_dispatches": original.saturating_sub(retained),
+            "retained_source_indices": self.minimized.retained_source_indices(),
+            "failure_key": schedule_failure_hex(self.minimized.failure()),
+            "verified_still_failing": true,
+            "confirmations": self.minimized.confirmations(),
+            "stop": stop,
+            "attempts": stats.attempts,
+            "charged_work": stats.charged_work,
+            "reductions": stats.reductions,
+            "rejected": stats.rejected,
+            "incomplete": stats.incomplete,
+            "nonmatching": stats.nonmatching,
+        })
+    }
+}
+
+/// Fresh executions of both a recipe's complete source and retained choices.
+///
+/// Both runs must reproduce the recipe's failure identity. The complete source
+/// additionally matches its original terminal certificate. The candidate is a
+/// separately executed subsequence, so its terminal certificate may differ.
+#[derive(Debug, Clone)]
+pub struct ScenarioScheduleReproducerReport {
+    /// Fresh strict execution of the complete original schedule.
+    pub source: ScenarioScheduleReplayReport,
+    /// Fresh execution of the retained choices, including workload diagnostics.
+    pub execution: ForcedScheduleCandidateReport,
+    /// The scenario's selected oracles from the candidate execution.
+    pub oracle_report: FilteredOracleReport,
+    failure: FailureKey,
+}
+
+impl ScenarioScheduleReproducerReport {
+    /// Whether both completed executions reproduced the same stored failure.
+    #[must_use]
+    pub fn verified_still_failing(&self) -> bool {
+        self.source.execution.quiescent
+            && self.source.lab.quiescent
+            && self.source.lab.steps_total > 0
+            && self.execution.termination == ForcedScheduleCandidateTermination::Quiescent
+            && self.execution.lab.quiescent
+            && self.execution.lab.steps_total > 0
+            && scenario_schedule_failure(
+                &self.source.lab.invariant_violations,
+                &self.source.oracle_report,
+            ) == Some(self.failure)
+            && scenario_schedule_failure(
+                &self.execution.lab.invariant_violations,
+                &self.oracle_report,
+            ) == Some(self.failure)
+    }
+
+    /// Actual source and candidate observations; a reproduction remains a failure.
+    #[must_use]
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "schema": "scenario-schedule-reproducer-replay-v1",
+            "passed": false,
+            "verified_still_failing": self.verified_still_failing(),
+            "failure_key": schedule_failure_hex(self.failure),
+            "source": self.source.to_json(),
+            "retained_source_indices": self.execution.consumed_source_indices,
+            "work_units": self.execution.work_units,
+            "lab": self.execution.lab.to_json(),
+            "oracle_report": self.oracle_report.to_json(),
+        })
+    }
+}
+
+// Deliberately conservative identity: retain every invariant diagnostic and
+// every selected failing oracle's name and diagnostic. Do not hash poll counts,
+// certificates, or passing-oracle event counts, which change during shrinking.
+// A diagnostic containing schedule-dependent details may prevent a reduction;
+// it can never make a different failure count as the original one.
+fn scenario_schedule_failure(
+    violations: &[String],
+    oracles: &FilteredOracleReport,
+) -> Option<FailureKey> {
+    let mut invariants: Vec<_> = violations.iter().map(String::as_str).collect();
+    invariants.sort_unstable();
+    invariants.dedup();
+    let mut failures: Vec<_> = oracles
+        .entries
+        .iter()
+        .filter(|entry| !entry.passed)
+        .map(|entry| (entry.invariant.as_str(), entry.violation.as_deref()))
+        .collect();
+    failures.sort_unstable();
+    failures.dedup();
+    if invariants.is_empty() && failures.is_empty() {
+        return None;
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"asupersync.lab.scenario-schedule-failure.v1\0");
+    let mut field = |tag: u8, value: &str| {
+        hash.update([tag]);
+        hash.update(u64::try_from(value.len()).unwrap_or(u64::MAX).to_le_bytes());
+        hash.update(value.as_bytes());
+    };
+    for invariant in invariants {
+        field(0, invariant);
+    }
+    for (name, violation) in failures {
+        field(1, name);
+        if let Some(violation) = violation {
+            field(2, violation);
+        }
+    }
+    Some(FailureKey(hash.finalize().into()))
+}
+
+fn schedule_failure_hex(key: FailureKey) -> String {
+    let mut text = String::with_capacity(64);
+    for byte in key.0 {
+        let _ = write!(&mut text, "{byte:02x}");
+    }
+    text
 }
 
 /// Fresh scenario executions and cumulative exact-search progress.
@@ -5876,6 +6065,141 @@ impl ScenarioRunner {
             Some(&artifact.schedule),
             limits,
         )
+    }
+
+    /// Shrinks a saved failing schedule by executing real participant workloads.
+    ///
+    /// The saved seed and complete workload identity must match. A strict
+    /// replay establishes the failure before reduction; every accepted
+    /// subsequence then reproduces it on `limits.confirmations` fresh runtimes.
+    /// Both kernel invariants and the ordinary participant checks participate
+    /// in the identity, together with the scenario's selected failing oracles.
+    /// Poll counts and trace hashes do not. Diagnostics are compared exactly,
+    /// so schedule-dependent diagnostic text can conservatively prevent a
+    /// reduction. A passing source is refused, even if another schedule fails.
+    ///
+    /// Search is deterministic and bounded by attempts and aggregate work.
+    /// The result can remain unchanged when a limit is reached. The portable
+    /// recipe retains the original source; use
+    /// [`Self::replay_schedule_reproducer`] to verify it again after loading.
+    ///
+    /// # Errors
+    /// Refuses mismatched or unsupported workloads, inadmissible bounds, source
+    /// divergence, passing or unstable baselines, and output storage overflow.
+    pub fn minimize_schedule_artifact(
+        scenario: &Scenario,
+        artifact: &ScenarioScheduleArtifact,
+        limits: ScheduleMinimizerLimits,
+        reproducer_limits: ReproducerLimits,
+    ) -> Result<ScenarioScheduleMinimizationReport, ScenarioScheduleMinimizationError> {
+        let (config, plan, key) = Self::exact_workload(scenario, Some(artifact.schedule.seed()))?;
+        if artifact.workload != key {
+            return Err(ScenarioScheduleError::ReplayWorkloadMismatch.into());
+        }
+        let minimized = minimize_schedule(
+            &artifact.schedule,
+            limits,
+            || {
+                let mut runtime = LabRuntime::new_with_task_causality(config.clone());
+                let workload = ParticipantWorkload::spawn(&mut runtime, &plan, &scenario.network);
+                (runtime, RefCell::new(Some(workload)))
+            },
+            |_, active, lab| {
+                if !lab.quiescent || lab.steps_total == 0 {
+                    return None;
+                }
+                let mut violations = lab.invariant_violations.clone();
+                // Each fresh fixture is classified at most once. Reading its
+                // terminal handles is essential: runtime-only oracles do not
+                // detect a worker that stopped before its required success.
+                active.borrow_mut().take()?.finish(&mut violations);
+                let oracles = FilteredOracleReport::from_full(
+                    lab.oracle_report.clone(),
+                    &scenario.oracles,
+                    &config.oracle_selection,
+                );
+                scenario_schedule_failure(&violations, &oracles)
+            },
+        )?;
+        let reproducer = ScheduleReproducer::from_minimized(
+            artifact.schedule.clone(),
+            &minimized,
+            WorkloadKey(key.0),
+            reproducer_limits,
+        )?;
+        Ok(ScenarioScheduleMinimizationReport {
+            minimized,
+            reproducer,
+        })
+    }
+
+    /// Verifies a portable minimized recipe on fresh source and candidate runs.
+    ///
+    /// Loading a recipe establishes no execution claim. This method first
+    /// strictly replays its complete source, including the terminal certificate,
+    /// and checks the stored failure identity. A second fresh runtime executes
+    /// only the retained choices and must reach quiescence with the same
+    /// failure. No ordinary scheduler fallback or stored verdict can certify it.
+    /// `limits.max_work_units` applies separately to each of these two runs.
+    /// A verified reproduction is still a failing scenario, not a passing test.
+    ///
+    /// # Errors
+    /// Refuses changed workloads, exceeded limits, source or candidate replay
+    /// divergence, incomplete execution, or a failure identity mismatch.
+    pub fn replay_schedule_reproducer(
+        scenario: &Scenario,
+        reproducer: &ScheduleReproducer,
+        limits: ForcedScheduleCandidateLimits,
+    ) -> Result<ScenarioScheduleReproducerReport, ScenarioScheduleMinimizationError> {
+        let (config, plan, key) =
+            Self::exact_workload(scenario, Some(reproducer.source().seed()))?;
+        if reproducer.workload() != WorkloadKey(key.0) {
+            return Err(ScenarioScheduleError::ReplayWorkloadMismatch.into());
+        }
+        // Admit both source and retained storage/work bounds before executing
+        // either runtime, including a zero work grant or oversized source.
+        let candidate = reproducer
+            .source()
+            .derive_candidate(reproducer.retained_source_indices(), limits)?;
+        let source = Self::replay_bound_schedule(
+            scenario,
+            Some(reproducer.source().seed()),
+            key,
+            Some(reproducer.source()),
+            ForcedScheduleLimits::new(limits.max_source_dispatches, limits.max_work_units),
+        )?;
+        if scenario_schedule_failure(&source.lab.invariant_violations, &source.oracle_report)
+            != Some(reproducer.failure())
+        {
+            return Err(ScenarioScheduleMinimizationError::FailureMismatch { phase: "source" });
+        }
+        let selection = config.oracle_selection.clone();
+        let mut runtime = LabRuntime::new_with_task_causality(config);
+        let workload = ParticipantWorkload::spawn(&mut runtime, &plan, &scenario.network);
+        let mut execution = runtime.run_forced_schedule_candidate(&candidate, limits)?;
+        if execution.termination != ForcedScheduleCandidateTermination::Quiescent
+            || !execution.lab.quiescent
+            || execution.lab.steps_total == 0
+        {
+            return Err(ScenarioScheduleMinimizationError::IncompleteReplay);
+        }
+        workload.finish(&mut execution.lab.invariant_violations);
+        let oracle_report = FilteredOracleReport::from_full(
+            execution.lab.oracle_report.clone(),
+            &scenario.oracles,
+            &selection,
+        );
+        if scenario_schedule_failure(&execution.lab.invariant_violations, &oracle_report)
+            != Some(reproducer.failure())
+        {
+            return Err(ScenarioScheduleMinimizationError::FailureMismatch { phase: "candidate" });
+        }
+        Ok(ScenarioScheduleReproducerReport {
+            source,
+            execution,
+            oracle_report,
+            failure: reproducer.failure(),
+        })
     }
 
     fn replay_bound_schedule(
