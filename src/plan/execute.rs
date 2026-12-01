@@ -136,7 +136,8 @@ impl<T> PlanValue<T> {
 pub enum PlanExecError {
     /// No root node was set before [`PlanCapture::finish`].
     MissingRoot,
-    /// A node referenced a child id outside the arena.
+    /// A node referenced a child id that was not present when the parent
+    /// was captured. Children must precede their parent in the builder.
     MissingChild {
         /// The referencing parent.
         parent: NodeId,
@@ -438,7 +439,8 @@ impl<'a, T> PlanCapture<'a, T> {
 
     /// Validates structure and finalizes the executable plan.
     ///
-    /// Validation checks: a root is set, every referenced child id exists, no
+    /// Validation checks: a root is set, every referenced child id precedes its
+    /// parent in the append-only builder, no
     /// `join`/`race`/`first_ok`/`quorum` node is childless, every `quorum`
     /// threshold is in `1..=children`, and the graph is a tree (no node is
     /// referenced by two parents — one-shot leaves cannot be shared).
@@ -500,6 +502,13 @@ impl<'a, T> PlanCapture<'a, T> {
 }
 
 fn bump_ref(ref_count: &mut [usize], parent: NodeId, child: NodeId) -> Result<(), PlanExecError> {
+    // A legitimate child was captured before its parent. An index borrowed
+    // from another builder can otherwise create a self-edge or a forward edge
+    // which becomes a cycle once more nodes are appended. Reference counts
+    // alone do not detect a cycle whose nodes each have exactly one parent.
+    if child.index() >= parent.index() {
+        return Err(PlanExecError::MissingChild { parent, child });
+    }
     let slot = ref_count
         .get_mut(child.index())
         .ok_or(PlanExecError::MissingChild { parent, child })?;

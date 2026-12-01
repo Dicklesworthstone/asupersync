@@ -643,6 +643,85 @@ fn finish_requires_a_root() {
 }
 
 #[test]
+fn foreign_node_ids_cannot_create_self_cycles() {
+    for kind in 0..5 {
+        let mut foreign = PlanCapture::new();
+        let foreign_id = foreign.leaf(async { 1u32 });
+        let mut builder = PlanCapture::<u32>::new();
+        let root = match kind {
+            0 => builder.join([foreign_id]),
+            1 => builder.race([foreign_id]),
+            2 => builder.timeout(foreign_id, Duration::from_secs(1)),
+            3 => builder.first_ok([foreign_id], |_: &u32| true),
+            _ => builder.quorum([foreign_id], 1, |_: &u32| true),
+        };
+        assert_eq!(root, foreign_id, "the foreign index aliases its parent");
+        builder.set_root(root);
+        assert!(matches!(
+            builder.finish(),
+            Err(PlanExecError::MissingChild { parent, child })
+                if parent == root && child == foreign_id
+        ));
+    }
+}
+
+#[test]
+fn foreign_node_ids_cannot_create_multi_node_cycles() {
+    let mut foreign = PlanCapture::new();
+    let _ = foreign.leaf(async { 1u32 });
+    let forward = foreign.leaf(async { 2u32 });
+    let mut builder = PlanCapture::<u32>::new();
+    let root = builder.join([forward]);
+    let back_edge = builder.timeout(root, Duration::from_secs(1));
+    assert_eq!(forward, back_edge, "both cycle nodes have one incoming edge");
+    builder.set_root(root);
+    assert!(matches!(
+        builder.finish(),
+        Err(PlanExecError::MissingChild { parent, child })
+            if parent == root && child == forward
+    ));
+}
+
+#[test]
+fn forward_references_fail_before_polling_and_drop_owned_leaves_once() {
+    let mut foreign = PlanCapture::new();
+    let _ = foreign.leaf(async { 1u32 });
+    let forward = foreign.leaf(async { 2u32 });
+    let (leaf, state) = observed_leaf(7, true);
+    let mut builder = PlanCapture::new();
+    let root = builder.join([forward]);
+    let appended = builder.leaf(leaf);
+    assert_eq!(
+        appended, forward,
+        "the index is in range only after appending"
+    );
+    builder.set_root(root);
+    assert!(matches!(
+        builder.finish(),
+        Err(PlanExecError::MissingChild { parent, child })
+            if parent == root && child == forward
+    ));
+    assert_eq!(state.polls.get(), 0);
+    assert_eq!(state.drops.get(), 1);
+}
+
+#[test]
+fn an_earlier_root_with_an_unused_ancestor_still_executes() {
+    let cx = Cx::for_testing();
+    let mut builder = PlanCapture::new();
+    let leaf = builder.leaf(async { 7u32 });
+    let root = builder.join([leaf]);
+    let _ = builder.timeout(root, Duration::from_secs(1));
+    builder.set_root(root);
+    let plan = builder.finish().expect("valid earlier root");
+    plan.try_structure()
+        .expect("finite structural traversal")
+        .validate()
+        .expect("valid emitted DAG");
+    assert_eq!(block_on(plan.execute_all(&cx)), Ok(vec![7]));
+}
+
+#[test]
 fn shared_child_is_rejected() {
     // `ExecPlan` cannot be `Debug` (it holds futures), so match instead of
     // `expect_err`.
