@@ -7418,7 +7418,7 @@ function startBrowserOperationWithResult<T, R>(
 }
 
 interface BrowserTaskGroupSelection<T, R> {
-  kind: "race" | "join" | "quorum";
+  kind: "race" | "join" | "quorum" | "hedge";
   /** Minimum number of inputs for this operation. */
   minimum: number;
   /** Observe a successful task. Return true to stop and drain the group. */
@@ -7430,6 +7430,7 @@ function startBrowserTaskGroup<T, R>(
   scope: CoreRegionHandle, version: AbiVersion | null,
   work: readonly BrowserTaskWork<T>[], label: string | undefined,
   selection: BrowserTaskGroupSelection<T, R>,
+  hedgeDelayMs?: number,
 ): BrowserOutcome<BrowserOperationHandle<R>> {
   type Failure = Exclude<BrowserOutcome<never>, { outcome: "ok" }>;
   const callbacks: BrowserTaskWork<T>[] = [];
@@ -7439,6 +7440,8 @@ function startBrowserTaskGroup<T, R>(
     // Bound the snapshot before touching any caller-controlled array element.
     if (!Number.isInteger(count) || count < selection.minimum || count > 64
         || (label !== undefined && typeof label !== "string")) throw new TypeError();
+    if (selection.kind === "hedge" && (count !== 2 || !Number.isInteger(hedgeDelayMs)
+        || hedgeDelayMs! < 0 || hedgeDelayMs! > 2_147_483_647)) throw new TypeError();
     for (let index = 0; index < count; index += 1) {
       const callback = work[index];
       if (typeof callback !== "function") throw new TypeError();
@@ -7459,14 +7462,15 @@ function startBrowserTaskGroup<T, R>(
     }));
   }
 
-  interface Member {
-    handle: BrowserOperationHandle<T>;
-    terminal: Promise<BrowserOutcome<T>>;
-    outcome?: BrowserOutcome<T>;
+  interface Member<V> {
+    handle: BrowserOperationHandle<V>;
+    terminal: Promise<BrowserOutcome<V>>;
+    outcome?: BrowserOutcome<V>;
     expectedCancellation: boolean;
     cleanup: Promise<BrowserOutcome<void>> | null;
   }
-  const members: Member[] = [];
+  const members: Member<T>[] = [];
+  let hedgeTimer: Member<void> | null = null;
   const rank = (outcome: Failure) => outcome.outcome === "panicked" ? 3
     : outcome.outcome === "cancelled" ? 2 : 1;
   let failure: Failure | null = null;
@@ -7482,7 +7486,7 @@ function startBrowserTaskGroup<T, R>(
   const observeFailure = (outcome: Failure) => {
     if (failure === null || rank(outcome) > rank(failure)) failure = outcome;
   };
-  const observeMember = (member: Member, outcome: BrowserOutcome<T>) => {
+  const observeMember = <V>(member: Member<V>, outcome: BrowserOutcome<V>) => {
     member.outcome = outcome;
     if (outcome.outcome !== "ok"
         && !(member.expectedCancellation && outcome.outcome === "cancelled"
@@ -7490,7 +7494,7 @@ function startBrowserTaskGroup<T, R>(
       observeFailure(outcome);
     }
   };
-  const cancelMember = (member: Member): Promise<BrowserOutcome<void>> => {
+  const cancelMember = <V>(member: Member<V>): Promise<BrowserOutcome<void>> => {
     if (member.cleanup) return member.cleanup;
     // Only cancellation requested by this group is expected loser cleanup.
     // Scope/runtime cancellation and genuine callback failures stay visible.
@@ -7512,17 +7516,22 @@ function startBrowserTaskGroup<T, R>(
     // An abort listener may reenter group or owner cancellation.
     attempt = current;
     for (const member of members) cancelMember(member);
+    if (hedgeTimer) cancelMember(hedgeTimer);
     void (async () => {
       // Admission is synchronous. Include a member whose taskSpawn reentered
       // owner close before that newly admitted handle reached this array.
       await Promise.resolve();
       let receipt: BrowserOutcome<void>;
       try {
-        const receipts = await Promise.all(members.map(cancelMember));
+        const receipts = await Promise.all([
+          ...members.map(cancelMember),
+          ...(hedgeTimer ? [cancelMember(hedgeTimer)] : []),
+        ]);
         const outcomes = await Promise.all(members.map(member => member.terminal));
         for (let index = 0; index < members.length; index += 1) {
           observeMember(members[index]!, outcomes[index]!);
         }
+        if (hedgeTimer) observeMember(hedgeTimer, await hedgeTimer.terminal);
         let refused: Failure | null = null;
         for (const result of receipts) {
           if (result.outcome !== "ok") {
@@ -7549,6 +7558,7 @@ function startBrowserTaskGroup<T, R>(
         }
       } finally {
         for (const member of members) member.cleanup = null;
+        if (hedgeTimer) hedgeTimer.cleanup = null;
         if (attempt === current) attempt = null;
       }
       resolve(receipt);
@@ -7568,44 +7578,77 @@ function startBrowserTaskGroup<T, R>(
       return retire();
     },
   };
+  function admit(index: number): void {
+    if (stopping) return;
+    const admitted = startBrowserOperation(scope, version, callbacks[index]!,
+      (label ?? ("browser-task-" + selection.kind)) + ":" + index);
+    if (admitted.outcome !== "ok") {
+      observeFailure(admitted);
+      // Abort before deferred callback entry, then expose rollback through
+      // completed. Returning an error here would abandon asynchronous drain.
+      void retire();
+      return;
+    }
+    const member: Member<T> = {
+      handle: admitted.value,
+      terminal: admitted.value.completed.catch(internalFailure),
+      expectedCancellation: false,
+      cleanup: null,
+    };
+    members.push(member);
+    if (stopping) cancelMember(member);
+    void member.terminal.then(outcome => {
+      observeMember(member, outcome);
+      if (stopping) return;
+      remaining -= 1;
+      if (outcome.outcome !== "ok") {
+        void retire();
+        return;
+      }
+      try {
+        if (selection.observe(index, outcome.value, remaining)) void retire();
+      } catch {
+        observeFailure(OutcomeFactory.err("decode_failure", "permanent",
+          "Browser task quorum branch returned an invalid vote.") as Failure);
+        void retire();
+      }
+    });
+  }
   // Register before admitting children so even reentrant owner close sees the
   // group. Individual operations retain their own independent ABI ownership.
   BROWSER_OPERATIONS.add(owner);
   try {
-    for (let index = 0; index < callbacks.length && !stopping; index += 1) {
-      const admitted = startBrowserOperation(scope, version, callbacks[index]!,
-        (label ?? ("browser-task-" + selection.kind)) + ":" + index);
-      if (admitted.outcome !== "ok") {
-        observeFailure(admitted);
-        // Abort before deferred callback entry, then expose rollback through
-        // completed. Returning an error here would abandon asynchronous drain.
-        void retire();
-        break;
+    if (selection.kind !== "hedge") {
+      for (let index = 0; index < callbacks.length && !stopping; index += 1) admit(index);
+    } else {
+      admit(0);
+      if (!stopping) {
+        let wake!: () => void;
+        const wait = new Promise<void>(resolve => { wake = resolve; });
+        const delayed = startBrowserOperation(scope, version, () => wait,
+          (label ?? "browser-task-hedge") + ":delay",
+          { kind: "sleep", durationMs: hedgeDelayMs!, wake });
+        if (delayed.outcome !== "ok") {
+          observeFailure(delayed);
+          void retire();
+        } else {
+          const timer: Member<void> = {
+            handle: delayed.value, terminal: delayed.value.completed.catch(internalFailure),
+            expectedCancellation: false, cleanup: null,
+          };
+          hedgeTimer = timer;
+          if (stopping) cancelMember(timer);
+          void timer.terminal.then(outcome => {
+            observeMember(timer, outcome);
+            if (stopping) return;
+            if (outcome.outcome !== "ok") { void retire(); return; }
+            // The delay's host cleanup and ABI retirement are accepted before
+            // a backup can consume capacity or enter application code.
+            try { admit(1); }
+            catch { observeFailure(internalFailure()); void retire(); }
+          });
+        }
       }
-      const member: Member = {
-        handle: admitted.value,
-        terminal: admitted.value.completed.catch(internalFailure),
-        expectedCancellation: false,
-        cleanup: null,
-      };
-      members.push(member);
-      if (stopping) cancelMember(member);
-      void member.terminal.then(outcome => {
-        observeMember(member, outcome);
-        if (stopping) return;
-        remaining -= 1;
-        if (outcome.outcome !== "ok") {
-          void retire();
-          return;
-        }
-        try {
-          if (selection.observe(index, outcome.value, remaining)) void retire();
-        } catch {
-          observeFailure(OutcomeFactory.err("decode_failure", "permanent",
-            "Browser task quorum branch returned an invalid vote.") as Failure);
-          void retire();
-        }
-      });
     }
   } catch {
     observeFailure(internalFailure());
@@ -9406,6 +9449,44 @@ export class RegionHandle {
         result: () => winner,
       });
     } catch (error) { return ownerCloseFailure("race_tasks", error); }
+  }
+
+  /**
+   * Start a primary operation now and admit one backup only if an owned host
+   * timer expires first. The delay is an integer in 0..2147483647 milliseconds;
+   * zero still defers backup admission to a host timer turn. A fast primary
+   * never admits or invokes the backup. At most two ledger tasks are live:
+   * primary plus delay, then primary plus backup after the delay retires.
+   *
+   * This is a first-terminal hedge, matching raceTasks: a primary failure
+   * before the delay ends the operation instead of launching a retry. The
+   * first successful terminal value carries index 0 (primary) or 1 (backup).
+   * Every started loser and the timer are cancelled and joined before delivery,
+   * including returned asynchronous cleanup. Genuine loser panics, owner
+   * cancellation, and timer/admission/publication failures remain failures.
+   * Refused retirement retains ownership for cancel()/closeAsync() retry.
+   *
+   * Both callbacks must return all work to join. Use hedging only when duplicate
+   * effects are safe: cancellation cannot undo an effect already committed by
+   * a losing attempt. No message replay, rollback or exactly-once claim is made.
+   */
+  hedgeTask<T>(
+    delayMs: number,
+    primary: BrowserTaskWork<T>, backup: BrowserTaskWork<T>,
+    options: BrowserScopeOptions = {},
+  ): BrowserOutcome<BrowserOperationHandle<BrowserTaskRaceWinner<T>>> {
+    const lane = this.runtime?.laneAvailabilityOutcome("hedge region-owned browser operations");
+    if (lane) return lane;
+    try {
+      const scope = snapshotRegionHandle(this.core);
+      const version = snapshotOwnerCloseVersion(options.consumerVersion ?? this.consumerVersion);
+      let winner!: BrowserTaskRaceWinner<T>;
+      return startBrowserTaskGroup(scope, version, [primary, backup], options.label, {
+        kind: "hedge", minimum: 2,
+        observe(index, value) { winner = Object.freeze({ index, value }); return true; },
+        result: () => winner,
+      }, delayMs);
+    } catch (error) { return ownerCloseFailure("hedge_task", error); }
   }
 
   /**
