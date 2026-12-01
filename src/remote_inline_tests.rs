@@ -877,6 +877,59 @@ fn peer_exchange_credit_unwind_releases_only_after_the_last_owner() {
     assert_eq!(admission.active(&peer), Some(0));
 }
 
+#[cfg(feature = "tls")]
+#[test]
+fn tls_key_sessions_share_capacity_and_retire_accounting_after_last_owner() {
+    for limit in [0, 1, 3] {
+        let admission = Arc::new(RemoteServiceTlsAdmission::new(limit));
+        let a = [1; 32];
+        let b = [2; 32];
+        let mut held = Vec::new();
+        for expected in 1..=limit {
+            held.push(admission.try_acquire(a).unwrap());
+            assert_eq!(admission.active(&a), expected);
+        }
+        assert!(admission.try_acquire(a).is_none());
+        let other = admission.try_acquire(b);
+        assert_eq!(other.is_some(), limit != 0);
+        assert_eq!(admission.active(&b), usize::from(limit != 0));
+        assert_eq!(admission.active(&[3; 32]), 0);
+        let finalizer = held.last().map(Arc::clone);
+        drop(held);
+        assert_eq!(admission.active(&a), usize::from(limit != 0));
+        drop(other);
+        assert_eq!(admission.active.lock().len(), usize::from(limit != 0));
+        drop(finalizer);
+        assert!(admission.active.lock().is_empty(), "retired keys retain no metadata");
+    }
+}
+
+#[cfg(feature = "tls")]
+#[test]
+fn tls_key_session_credit_survives_unwind_until_owned_cleanup_retires() {
+    let admission = Arc::new(RemoteServiceTlsAdmission::new(1));
+    let key = [9; 32];
+    let transport = admission.try_acquire(key).unwrap();
+    let permits = RemoteServicePermits {
+        peer: None,
+        tls: Some(Arc::clone(&transport)),
+    };
+    let finalized = permits.clone();
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _transport = transport;
+        let _permits = permits;
+        panic!("interrupted request publication");
+    }));
+    assert!(unwound.is_err());
+    assert_eq!(admission.active(&key), 1);
+    assert!(admission.try_acquire(key).is_none());
+    drop(finalized);
+    assert_eq!(admission.active(&key), 0);
+    assert!(admission.active.lock().is_empty());
+    drop(admission.try_acquire(key).unwrap());
+    assert!(admission.active.lock().is_empty());
+}
+
 #[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
 #[test]
 fn accept_resource_exhaustion_retries_out_of_memory() {
@@ -899,6 +952,7 @@ client_ca_bundle = "ca.crt"
 max_frame_bytes = 1048576
 max_connections = 128
 max_connections_per_ip = 16
+max_sessions_per_tls_key = 7
 tls_handshake_timeout_ms = 5000
 initial_frame_timeout_ms = 5000
 drain_timeout_ms = 10000
@@ -909,6 +963,7 @@ peers = []
     let config: RemoteComputationServiceFileConfig =
         toml::from_str(toml_str).expect("decode toml with max_connections_per_ip");
     assert_eq!(config.max_connections_per_ip, Some(16));
+    assert_eq!(config.max_sessions_per_tls_key, Some(7));
 
     let toml_str_default = r#"
 schema_version = 2
@@ -930,6 +985,7 @@ peers = []
     let config_default: RemoteComputationServiceFileConfig =
         toml::from_str(toml_str_default).expect("decode toml without max_connections_per_ip");
     assert_eq!(config_default.max_connections_per_ip, None);
+    assert_eq!(config_default.max_sessions_per_tls_key, None);
 }
 
 #[cfg(feature = "tls")]
@@ -6075,6 +6131,7 @@ fn remote_service_native_renewal_reports_enforced_grant_and_replays_without_exte
                             RemoteServiceWireLimits::default(),
                             Some(&state),
                             RemoteServiceExecutionMode::LeaseBound,
+                            None,
                             None,
                             None,
                         );

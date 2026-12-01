@@ -322,6 +322,354 @@ fn v3_retained_terminal_replay_is_not_charged_as_a_new_execution() {
     }
 }
 
+mod tls_key_limits {
+    use super::*;
+    use asupersync::io::{AsyncReadExt, AsyncWriteExt};
+    use asupersync::net::TcpStream;
+    use asupersync::remote::{RemoteComputationListenerError, RemoteComputationServiceReport};
+    use asupersync::runtime::TaskHandle;
+    use asupersync::tls::{TlsConnector, TlsStream};
+    use std::net::SocketAddr;
+
+    struct Fixture {
+        address: SocketAddr,
+        connector: TlsConnector,
+        a: RemoteComputationClient,
+        b: RemoteComputationClient,
+        hello_a: RemotePeerHello,
+        alias_a: RemotePeerHello,
+        hello_b: RemotePeerHello,
+        key_a: [u8; 32],
+        key_b: [u8; 32],
+        operator: RemoteComputationServiceHandle,
+        serving: TaskHandle<Result<RemoteComputationServiceReport, RemoteComputationListenerError>>,
+        witness: Arc<Witness>,
+        _stop: Stop,
+    }
+
+    impl Fixture {
+        async fn start(
+            cx: &Cx,
+            version: RemoteProtocolVersion,
+            limit: Option<usize>,
+            grant_b: bool,
+        ) -> Self {
+            let witness = Arc::new(Witness::default());
+            let mut registry = RemoteComputationRegistry::new();
+            let seen = Arc::clone(&witness);
+            registry.register::<Bytes, Bytes, _, _>("echo", move |_, invocation| {
+                seen.factories.fetch_add(1, Ordering::SeqCst);
+                async move { Ok(RemoteOutcome::Success(invocation.into_request().input.into_data())) }
+            }).unwrap();
+            let seen = Arc::clone(&witness);
+            registry.register::<Bytes, Bytes, _, _>("panic", move |_, _| {
+                seen.factories.fetch_add(1, Ordering::SeqCst);
+                async move { panic!("intentional admitted handler panic") }
+            }).unwrap();
+            let seen = Arc::clone(&witness);
+            registry.register::<Bytes, Bytes, _, _>("wait", move |body, _| {
+                let seen = Arc::clone(&seen);
+                seen.factories.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    let descendant = Arc::clone(&seen);
+                    let _owned = body.spawn(move |child| async move {
+                        let _retire = Retire(Arc::clone(&descendant));
+                        let mut cancelled = std::pin::pin!(child.cancelled());
+                        poll_fn(|task| {
+                            let polled = cancelled.as_mut().poll(task);
+                            if polled.is_pending() && !descendant.parked.swap(true, Ordering::AcqRel) {
+                                descendant.changed.notify_waiters();
+                            }
+                            polled
+                        }).await;
+                        assert!(child.checkpoint().is_err());
+                        descendant.cancelled.store(true, Ordering::Release);
+                        descendant.changed.notify_waiters();
+                        descendant.changed.wait_until(|| descendant.release.load(Ordering::Acquire)).await;
+                    }).unwrap();
+                    body.cancelled().await;
+                    let _ = body.checkpoint();
+                    Ok(RemoteOutcome::Success(b"late body".to_vec()))
+                }
+            }).unwrap();
+
+            let certificate_a = Certificate::from_pem(include_bytes!("fixtures/tls/server.crt")).unwrap().remove(0);
+            let chain_a = CertificateChain::from_pem(include_bytes!("fixtures/tls/server.crt")).unwrap();
+            let private_a = PrivateKey::from_pem(include_bytes!("fixtures/tls/server.key")).unwrap();
+            let certificate_b = Certificate::from_pem(include_bytes!("fixtures/tls/admission_peer.crt")).unwrap().remove(0);
+            let chain_b = CertificateChain::from_pem(include_bytes!("fixtures/tls/admission_peer.crt")).unwrap();
+            let private_b = PrivateKey::from_pem(include_bytes!("fixtures/tls/admission_peer.key")).unwrap();
+            let pin_a = CertificatePin::compute_spki_sha256(&certificate_a).unwrap();
+            let pin_b = CertificatePin::compute_spki_sha256(&certificate_b).unwrap();
+            let key_a = pin_a.hash_bytes().try_into().unwrap();
+            let key_b = pin_b.hash_bytes().try_into().unwrap();
+            assert_ne!(key_a, key_b, "independently authenticated key fixture");
+            let pins_a = CertificatePinSet::new().with_pin(pin_a);
+            let pins_b = CertificatePinSet::new().with_pin(pin_b);
+            let mut roots = RootCertStore::empty();
+            roots.add(&certificate_a).unwrap();
+            roots.add(&certificate_b).unwrap();
+            let acceptor = TlsAcceptorBuilder::new(chain_a.clone(), private_a.clone())
+                .client_auth(ClientAuth::Required(roots)).build().unwrap();
+            let connector = TlsConnectorBuilder::new().add_root_certificate(&certificate_a)
+                .identity(chain_a, private_a).with_certificate_pins(pins_a.clone()).build().unwrap();
+            let connector_b = TlsConnectorBuilder::new().add_root_certificate(&certificate_a)
+                .identity(chain_b, private_b).with_certificate_pins(pins_a.clone()).build().unwrap();
+            let mut policy = RemotePeerAdmissionPolicy::new(version, registry.schema_registry().clone());
+            for peer in ["a", "a-alias"] {
+                policy.grant_tls_peer(NodeId::new(peer), pins_a.clone(), ["echo", "wait", "panic"]).unwrap();
+            }
+            if grant_b {
+                policy.grant_tls_peer(NodeId::new("b"), pins_b, ["echo", "wait", "panic"]).unwrap();
+            }
+            let hello_a = policy.hello_for(NodeId::new("a"));
+            let alias_a = policy.hello_for(NodeId::new("a-alias"));
+            let hello_b = policy.hello_for(NodeId::new("b"));
+            let config = RemoteComputationServiceConfig::new()
+                .with_max_connections(Some(8)).with_max_exchanges_per_peer(Some(1))
+                .with_max_sessions_per_tls_key(limit)
+                .with_initial_frame_timeout(Duration::from_secs(10))
+                .with_drain_timeout(Duration::from_secs(3));
+            assert_eq!(RemoteComputationServiceConfig::new().max_sessions_per_tls_key(), None);
+            assert_eq!(config.max_sessions_per_tls_key(), limit);
+            let service = RemoteComputationService::bind("127.0.0.1:0", acceptor, policy, registry, config).await.unwrap();
+            let address = service.local_addr().unwrap();
+            let operator = service.handle();
+            let stop = Stop { service: operator.clone(), witness: Arc::clone(&witness) };
+            let serving = cx.spawn(move |server| async move { service.run(&server).await }).unwrap();
+            let client_config = RemoteComputationClientConfig::new().with_max_attempts(1)
+                .with_connect_timeout(Duration::from_secs(2)).with_attempt_timeout(Duration::from_secs(3));
+            let a = RemoteComputationClient::new(address, "localhost", connector.clone(), client_config).unwrap();
+            let b = RemoteComputationClient::new(address, "localhost", connector_b, client_config).unwrap();
+            Self { address, connector, a, b, hello_a, alias_a, hello_b, key_a, key_b,
+                operator, serving, witness, _stop: stop }
+        }
+
+        async fn tls(&self) -> TlsStream<TcpStream> {
+            self.connector.connect("localhost", TcpStream::connect_socket_addr(self.address).await.unwrap()).await.unwrap()
+        }
+
+        async fn usage(&self, cx: &Cx, key: &[u8; 32], expected: usize) {
+            asupersync::time::timeout(cx.now(), Duration::from_secs(3), async {
+                while self.operator.active_sessions_for_tls_key(key) != Some(expected) {
+                    asupersync::time::sleep(cx.now(), Duration::from_millis(1)).await;
+                }
+            }).await.expect("TLS-key accounting reached its witnessed state");
+        }
+
+        async fn close(&mut self, cx: &Cx) {
+            self.witness.release();
+            let _ = self.operator.begin_drain();
+            let report = asupersync::time::timeout(cx.now(), Duration::from_secs(3), self.serving.join(cx))
+                .await.expect("listener drain timeout").expect("listener task").expect("listener result");
+            assert_eq!(report.panicked_connections(), 0);
+            assert_eq!(self.operator.active_connections(), 0);
+            for key in [&self.key_a, &self.key_b] {
+                assert!(matches!(self.operator.active_sessions_for_tls_key(key), None | Some(0)));
+            }
+            assert!(!cx.is_cancel_requested());
+        }
+    }
+
+    async fn closed_without_application_frame(cx: &Cx, stream: &mut TlsStream<TcpStream>) {
+        let mut byte = [0; 1];
+        let result = asupersync::time::timeout(cx.now(), Duration::from_secs(3), stream.read(&mut byte))
+            .await.expect("predecode refusal must not wait for a first frame");
+        match result {
+            Ok(0) => {}
+            Err(error) if matches!(error.kind(), std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::BrokenPipe) => {}
+            other => panic!("expected transport retirement without application bytes, got {other:?}"),
+        }
+    }
+
+    fn runtime(workers: usize) -> asupersync::runtime::Runtime {
+        if workers == 1 { RuntimeBuilder::current_thread().build().unwrap() }
+        else { RuntimeBuilder::multi_thread().worker_threads(workers).build().unwrap() }
+    }
+
+    #[test]
+    fn tls_key_admission_precedes_first_frame_and_logical_alias_selection() {
+        for workers in [1, 2] {
+            for version in [RemoteProtocolVersion::V1, RemoteProtocolVersion::V2,
+                RemoteProtocolVersion::V3, RemoteProtocolVersion::V4] {
+                let runtime = runtime(workers);
+                runtime.block_on(async {
+                    let cx = Cx::current().unwrap();
+                    let mut fixture = Fixture::start(&cx, version, Some(1), true).await;
+                    let mut partial = fixture.tls().await;
+                    fixture.usage(&cx, &fixture.key_a, 1).await;
+                    partial.write_all(&4096_u32.to_be_bytes()).await.unwrap();
+                    partial.write_all(b"{").await.unwrap();
+                    partial.flush().await.unwrap();
+                    assert_eq!(fixture.operator.active_exchanges_for_peer(fixture.hello_a.peer_node()), Some(0));
+                    assert_eq!(fixture.witness.factories.load(Ordering::SeqCst), 0);
+                    let mut excess = fixture.tls().await;
+                    closed_without_application_frame(&cx, &mut excess).await;
+                    let alias = wire(&cx, &fixture.alias_a, "echo", b"alias", 201);
+                    assert!(fixture.a.call(&cx, &alias).await.is_err(), "alias cannot bypass an occupied TLS key");
+                    assert_eq!(fixture.witness.factories.load(Ordering::SeqCst), 0);
+                    assert_eq!(fixture.operator.active_sessions_for_tls_key(&fixture.key_a), Some(1));
+                    success(call(&cx, &fixture.b, &fixture.hello_b, b"independent key", 202).await, b"independent key");
+                    assert_eq!(fixture.witness.factories.load(Ordering::SeqCst), 1);
+                    drop(partial);
+                    fixture.usage(&cx, &fixture.key_a, 0).await;
+                    success(call(&cx, &fixture.a, &fixture.alias_a, b"key returned", 203).await, b"key returned");
+                    fixture.close(&cx).await;
+                });
+                assert!(runtime.diagnostics().find_leaked_obligations().is_empty());
+                assert!(runtime.shutdown_timeout(Duration::from_secs(3)));
+            }
+        }
+    }
+
+    #[test]
+    fn tls_key_admission_preserves_disabled_default_and_zero_refuses_before_decode() {
+        for workers in [1, 2] {
+            for limit in [None, Some(0)] {
+                let runtime = runtime(workers);
+                runtime.block_on(async {
+                    let cx = Cx::current().unwrap();
+                    let mut fixture = Fixture::start(&cx, RemoteProtocolVersion::V3, limit, true).await;
+                    let mut first = fixture.tls().await;
+                    if limit.is_some() {
+                        closed_without_application_frame(&cx, &mut first).await;
+                        assert_eq!(fixture.witness.factories.load(Ordering::SeqCst), 0);
+                        assert_eq!(fixture.operator.active_sessions_for_tls_key(&fixture.key_a), Some(0));
+                    } else {
+                        assert_eq!(fixture.operator.active_sessions_for_tls_key(&fixture.key_a), None);
+                        success(call(&cx, &fixture.a, &fixture.alias_a, b"legacy", 211).await, b"legacy");
+                    }
+                    drop(first);
+                    fixture.close(&cx).await;
+                });
+                assert!(runtime.diagnostics().find_leaked_obligations().is_empty());
+                assert!(runtime.shutdown_timeout(Duration::from_secs(3)));
+            }
+        }
+    }
+
+    #[test]
+    fn tls_key_credit_releases_after_malformed_frame_and_handler_panic() {
+        for workers in [1, 2] {
+            let runtime = runtime(workers);
+            runtime.block_on(async {
+                let cx = Cx::current().unwrap();
+                let mut fixture = Fixture::start(&cx, RemoteProtocolVersion::V3, Some(1), true).await;
+                let mut malformed = fixture.tls().await;
+                fixture.usage(&cx, &fixture.key_a, 1).await;
+                malformed.write_all(&8_u32.to_be_bytes()).await.unwrap();
+                malformed.write_all(b"not-json").await.unwrap();
+                malformed.flush().await.unwrap();
+                closed_without_application_frame(&cx, &mut malformed).await;
+                fixture.usage(&cx, &fixture.key_a, 0).await;
+                assert_eq!(fixture.witness.factories.load(Ordering::SeqCst), 0);
+                let panic = wire(&cx, &fixture.hello_a, "panic", b"", 221);
+                assert!(matches!(fixture.a.call(&cx, &panic).await.unwrap(),
+                    RemoteServiceWireResponse::Outcome { outcome: RemoteServiceWireOutcome::Panicked(_), .. }));
+                fixture.usage(&cx, &fixture.key_a, 0).await;
+                success(call(&cx, &fixture.a, &fixture.hello_a, b"recovered", 222).await, b"recovered");
+                assert_eq!(fixture.witness.factories.load(Ordering::SeqCst), 2);
+                fixture.close(&cx).await;
+            });
+            assert!(runtime.diagnostics().find_leaked_obligations().is_empty());
+            assert!(runtime.shutdown_timeout(Duration::from_secs(3)));
+        }
+    }
+
+    #[test]
+    fn tls_key_admission_refuses_trusted_but_ungranted_certificates_before_decode() {
+        for workers in [1, 2] {
+            let runtime = runtime(workers);
+            runtime.block_on(async {
+                let cx = Cx::current().unwrap();
+                let mut fixture = Fixture::start(&cx, RemoteProtocolVersion::V3, Some(1), false).await;
+                let request = wire(&cx, &fixture.hello_b, "echo", b"no grant", 231);
+                assert!(fixture.b.call(&cx, &request).await.is_err());
+                assert_eq!(fixture.operator.active_sessions_for_tls_key(&fixture.key_b), Some(0));
+                assert_eq!(fixture.witness.factories.load(Ordering::SeqCst), 0);
+                success(call(&cx, &fixture.a, &fixture.hello_a, b"authorized", 232).await, b"authorized");
+                fixture.close(&cx).await;
+            });
+            assert!(runtime.diagnostics().find_leaked_obligations().is_empty());
+            assert!(runtime.shutdown_timeout(Duration::from_secs(3)));
+        }
+    }
+
+    #[test]
+    fn tls_key_credit_preserves_controls_and_owned_cleanup_after_disconnect() {
+        for workers in [1, 2] {
+            for finish in [0, 1, 2] {
+                let runtime = runtime(workers);
+                runtime.block_on(async {
+                    let cx = Cx::current().unwrap();
+                    let mut fixture = Fixture::start(&cx, RemoteProtocolVersion::V3, Some(1), true).await;
+                    let request = wire(&cx, &fixture.hello_a, "wait", b"owned", 241);
+                    let mut session = match fixture.a.start_session(&cx, &request).await.unwrap() {
+                        RemoteComputationSessionStart::Running(session) => session,
+                        RemoteComputationSessionStart::Terminal(response) => {
+                            panic!("expected admitted session: {response:?}")
+                        }
+                        _ => panic!("unexpected session start variant"),
+                    };
+                    asupersync::time::timeout(cx.now(), Duration::from_secs(3), fixture.witness.changed
+                        .wait_until(|| fixture.witness.parked.load(Ordering::Acquire))).await.expect("descendant parked");
+                    assert_eq!(fixture.operator.active_sessions_for_tls_key(&fixture.key_a), Some(1));
+                    assert!(matches!(session.renew_lease(&cx, Duration::from_secs(20)).await.unwrap(),
+                        RemoteServiceSessionEvent::LeaseRenewed { .. }));
+                    if finish == 0 {
+                        let mut cancelling = Box::pin(session.cancel(&cx, CancelReason::user("TLS key cleanup")));
+                        let mut observed = Box::pin(fixture.witness.changed
+                            .wait_until(|| fixture.witness.cancelled.load(Ordering::Acquire)));
+                        asupersync::time::timeout(cx.now(), Duration::from_secs(3), poll_fn(|task| {
+                            assert!(cancelling.as_mut().poll(task).is_pending(), "terminal cannot precede owned cleanup");
+                            observed.as_mut().poll(task)
+                        })).await.expect("cancel reaches descendant with full key quota");
+                        drop(observed);
+                        assert_eq!(fixture.operator.active_sessions_for_tls_key(&fixture.key_a), Some(1));
+                        let alias = wire(&cx, &fixture.alias_a, "echo", b"during cleanup", 242);
+                        assert!(fixture.a.call(&cx, &alias).await.is_err());
+                        success(call(&cx, &fixture.b, &fixture.hello_b, b"other key", 243).await, b"other key");
+                        fixture.witness.release();
+                        assert!(matches!(cancelling.await.unwrap(), RemoteServiceWireResponse::Outcome {
+                            outcome: RemoteServiceWireOutcome::Cancelled(_), .. }));
+                        drop(session);
+                    } else {
+                        if finish == 2 { fixture.operator.force_close(); }
+                        drop(session);
+                        asupersync::time::timeout(cx.now(), Duration::from_secs(3), fixture.witness.changed
+                            .wait_until(|| fixture.witness.cancelled.load(Ordering::Acquire))).await.expect("disconnect cancels descendant");
+                        assert!(!fixture.witness.dropped.load(Ordering::Acquire));
+                        assert_eq!(fixture.operator.active_sessions_for_tls_key(&fixture.key_a), Some(1));
+                        if finish == 2 {
+                            asupersync::time::timeout(cx.now(), Duration::from_secs(3), async {
+                                while fixture.operator.active_connections() != 0 {
+                                    asupersync::time::sleep(cx.now(), Duration::from_millis(1)).await;
+                                }
+                            }).await.expect("connection guard retires independently of child cleanup");
+                            assert_eq!(fixture.operator.active_sessions_for_tls_key(&fixture.key_a), Some(1));
+                        } else {
+                            let alias = wire(&cx, &fixture.alias_a, "echo", b"still retained", 244);
+                            assert!(fixture.a.call(&cx, &alias).await.is_err());
+                            success(call(&cx, &fixture.b, &fixture.hello_b, b"healthy", 245).await, b"healthy");
+                        }
+                        fixture.witness.release();
+                    }
+                    fixture.usage(&cx, &fixture.key_a, 0).await;
+                    assert!(fixture.witness.dropped.load(Ordering::Acquire));
+                    if finish != 2 {
+                        success(call(&cx, &fixture.a, &fixture.alias_a, b"after cleanup", 246).await, b"after cleanup");
+                    }
+                    fixture.close(&cx).await;
+                });
+                assert!(runtime.diagnostics().find_leaked_obligations().is_empty());
+                assert!(runtime.shutdown_timeout(Duration::from_secs(3)));
+            }
+        }
+    }
+}
+
 mod peer_exchange_limits {
     use super::*;
     use asupersync::remote::RemoteServiceRejectionCode;

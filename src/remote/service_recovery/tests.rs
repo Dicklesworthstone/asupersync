@@ -49,6 +49,7 @@ fn operator(state: &Arc<RemoteServiceIdempotency>) -> RemoteComputationServiceHa
         connections: ConnectionManager::new(None, signal),
         drain_timeout: Duration::from_secs(1),
         peer_admission: None,
+        tls_admission: None,
         idempotency: Arc::downgrade(state),
     }
 }

@@ -5172,6 +5172,115 @@ impl Drop for RemoteServicePeerPermit {
     }
 }
 
+/// Admission before application framing or JSON decoding. Only a key
+/// matching an enforcing configured grant reaches this table. Certificate
+/// renewal and logical aliases cannot multiply the quota for the same SPKI.
+#[cfg(feature = "tls")]
+struct RemoteServiceTlsAdmission {
+    max_sessions: usize,
+    active: Mutex<BTreeMap<[u8; 32], usize>>,
+}
+
+#[cfg(feature = "tls")]
+impl RemoteServiceTlsAdmission {
+    fn new(max_sessions: usize) -> Self {
+        Self {
+            max_sessions,
+            active: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn acquire<IO>(
+        self: &Arc<Self>,
+        stream: &crate::tls::TlsStream<IO>,
+        policy: &RemotePeerAdmissionPolicy,
+    ) -> Result<Arc<RemoteServiceTlsPermit>, RemoteComputationServiceError> {
+        let refused = || {
+            RemoteComputationServiceError::Transport(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "remote TLS key was not admitted before request framing",
+            ))
+        };
+        let certificate = crate::tls::Certificate::from_der(
+            stream.peer_leaf_certificate_der().ok_or_else(refused)?,
+        );
+        // The handshake has verified the certificate. Check that some local
+        // grant pins it before inserting any key; an untrusted hello is never
+        // needed to establish this predecode accounting identity. Logical-peer,
+        // protocol, registry and computation checks still run after decoding.
+        let mut granted = false;
+        for grant in policy.grants.values() {
+            if let Some(pins) = &grant.tls_certificate_pins {
+                granted |= pins.is_enforcing()
+                    && !pins.is_empty()
+                    && pins.validate(&certificate).unwrap_or(false);
+            }
+        }
+        if !granted {
+            return Err(refused());
+        }
+        let pin = crate::tls::CertificatePin::compute_spki_sha256(&certificate)
+            .map_err(|_| refused())?;
+        let key: [u8; 32] = pin.hash_bytes().try_into().map_err(|_| refused())?;
+        self.try_acquire(key).ok_or_else(|| {
+            RemoteComputationServiceError::Transport(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "remote TLS key active-session limit reached before request framing",
+            ))
+        })
+    }
+
+    fn try_acquire(self: &Arc<Self>, key: [u8; 32]) -> Option<Arc<RemoteServiceTlsPermit>> {
+        let mut active = self.active.lock();
+        let count = active.get(&key).copied().unwrap_or(0);
+        if count >= self.max_sessions {
+            return None;
+        }
+        // count < max_sessions <= usize::MAX, so the increment cannot overflow.
+        active.insert(key, count + 1);
+        drop(active);
+        Some(Arc::new(RemoteServiceTlsPermit {
+            admission: Arc::clone(self),
+            key,
+        }))
+    }
+
+    fn active(&self, key: &[u8; 32]) -> usize {
+        self.active.lock().get(key).copied().unwrap_or(0)
+    }
+}
+
+#[cfg(feature = "tls")]
+struct RemoteServiceTlsPermit {
+    admission: Arc<RemoteServiceTlsAdmission>,
+    key: [u8; 32],
+}
+
+#[cfg(feature = "tls")]
+impl Drop for RemoteServiceTlsPermit {
+    fn drop(&mut self) {
+        let mut active = self.admission.active.lock();
+        if let Some(count) = active.get_mut(&self.key) {
+            debug_assert!(*count > 0, "remote TLS session credit underflow");
+            *count -= 1;
+            if *count == 0 {
+                active.remove(&self.key);
+            }
+        } else {
+            debug_assert!(false, "remote TLS session credit lost its key");
+        }
+    }
+}
+
+/// Both admission boundaries are retained by transport publication and the
+/// computation region. A disconnect cannot recycle a key while cleanup runs.
+#[cfg(feature = "tls")]
+#[derive(Clone, Default)]
+struct RemoteServicePermits {
+    peer: Option<Arc<RemoteServicePeerPermit>>,
+    tls: Option<Arc<RemoteServiceTlsPermit>>,
+}
+
 /// Executes one bounded authenticated named computation over established TLS.
 ///
 /// The caller owns the TLS handshake and the connection lifetime. This adapter
@@ -5205,6 +5314,7 @@ where
         RemoteServiceExecutionMode::Inline,
         None,
         None,
+        None,
     )
     .await
 }
@@ -5220,10 +5330,17 @@ async fn serve_tls_computation_once_with_idempotency<IO>(
     execution_mode: RemoteServiceExecutionMode,
     initial_frame_timeout: Option<Duration>,
     peer_admission: Option<&RemoteServicePeerAdmission>,
+    tls_admission: Option<&Arc<RemoteServiceTlsAdmission>>,
 ) -> Result<RemoteServiceWireResponse, RemoteComputationServiceError>
 where
     IO: AsyncRead + AsyncWrite + Unpin,
 {
+    let mut permits = RemoteServicePermits {
+        peer: None,
+        tls: tls_admission
+            .map(|admission| admission.acquire(stream, policy))
+            .transpose()?,
+    };
     let mut framed = remote_service_framed(stream, limits)?;
     let wire_request: RemoteServiceWireRequest = if let Some(timeout) = initial_frame_timeout {
         match crate::time::timeout(
@@ -5247,7 +5364,6 @@ where
     let uses_v3_session_envelope = wire_request.hello().protocol_version().uses_session();
     // Retain the transport's copy until the response is completely flushed.
     // Lease-bound execution also gives its child region a copy before spawn.
-    let mut peer_permit = None;
     let (response, terminal_commit) = match policy
         .admit_tls_peer(wire_request.hello(), &**framed.get_ref())
     {
@@ -5269,8 +5385,8 @@ where
         }
         Ok(session) => {
             let admitted = peer_admission.is_none_or(|admission| {
-                peer_permit = admission.try_acquire(session.peer_node());
-                peer_permit.is_some()
+                permits.peer = admission.try_acquire(session.peer_node());
+                permits.peer.is_some()
             });
             if !admitted {
                 RemoteServiceWireResponse::Rejected {
@@ -5304,7 +5420,7 @@ where
                                 request,
                                 state,
                                 limits.max_frame_bytes(),
-                                peer_permit.as_ref(),
+                                Some(&permits),
                             )
                             .await;
                         }
@@ -5315,7 +5431,7 @@ where
                             request,
                             idempotency,
                             execution_mode,
-                            peer_permit.as_ref(),
+                            Some(&permits),
                             limits.max_frame_bytes(),
                         )
                         .await
@@ -5367,7 +5483,7 @@ async fn remote_service_dispatch_with_idempotency(
     request: SpawnRequest,
     idempotency: Option<&RemoteServiceIdempotency>,
     execution_mode: RemoteServiceExecutionMode,
-    peer_permit: Option<&Arc<RemoteServicePeerPermit>>,
+    permits: Option<&RemoteServicePermits>,
     max_frame_bytes: usize,
 ) -> (
     RemoteServiceWireResponse,
@@ -5495,7 +5611,7 @@ async fn remote_service_dispatch_with_idempotency(
                 session,
                 computations,
                 request.clone(),
-                peer_permit,
+                permits,
                 reservation.as_ref(),
             )
             .await
@@ -5579,7 +5695,7 @@ async fn serve_tls_computation_v3_session<IO>(
     request: SpawnRequest,
     idempotency: &RemoteServiceIdempotency,
     max_frame_bytes: usize,
-    peer_permit: Option<&Arc<RemoteServicePeerPermit>>,
+    permits: Option<&RemoteServicePermits>,
 ) -> Result<RemoteServiceWireResponse, RemoteComputationServiceError>
 where
     IO: AsyncRead + AsyncWrite + Unpin,
@@ -5712,7 +5828,7 @@ where
     let mut expires_at = accepted_at + remote_service_clamp_lease(request.lease);
     let child_spec = remote_service_child_spec(cx.budget(), request.budget);
     let child =
-        match remote_service_open_child(cx, child_spec, peer_permit, Some(&reservation)).await {
+        match remote_service_open_child(cx, child_spec, permits, Some(&reservation)).await {
             Ok(child) => child,
             Err(error) => {
                 let diagnostic =
@@ -6258,7 +6374,7 @@ async fn remote_service_dispatch_with_lease(
     session: &RemotePeerSession,
     computations: &RemoteComputationRegistry,
     request: SpawnRequest,
-    peer_permit: Option<&Arc<RemoteServicePeerPermit>>,
+    permits: Option<&RemoteServicePermits>,
     reservation: Option<&Arc<RemoteServiceReservation>>,
 ) -> Result<RemoteOutcome, RemoteComputationDispatchError> {
     let accepted_at = cx.now();
@@ -6268,7 +6384,7 @@ async fn remote_service_dispatch_with_lease(
     // deadline at the same instant let the runtime's proactive deadline
     // (br-asupersync-pev2xi) cancel the task first, so the computation's own
     // reaction to that cancellation was reported instead of the lease expiry.
-    let child = remote_service_open_child(cx, ChildRegionSpec::inherit(), peer_permit, reservation)
+    let child = remote_service_open_child(cx, ChildRegionSpec::inherit(), permits, reservation)
         .await
         .map_err(|error| remote_service_execution_lifecycle_error("create child region", error))?;
     let child_region_id = child.region_id();
@@ -6362,12 +6478,13 @@ async fn remote_service_dispatch_with_lease(
 async fn remote_service_open_child(
     cx: &Cx,
     spec: ChildRegionSpec,
-    peer_permit: Option<&Arc<RemoteServicePeerPermit>>,
+    permits: Option<&RemoteServicePermits>,
     reservation: Option<&Arc<RemoteServiceReservation>>,
 ) -> Result<crate::cx::ChildRegion, ChildRegionError> {
     let child = cx.open_child_region(spec).await?;
-    if let Some(permit) = peer_permit
-        && let Err(error) = child.retain_until_finalized(Arc::clone(permit)).await
+    if let Some(permits) = permits
+        && (permits.peer.is_some() || permits.tls.is_some())
+        && let Err(error) = child.retain_until_finalized(permits.clone()).await
     {
         child.close().await?;
         return Err(error);
@@ -9872,6 +9989,8 @@ struct RemoteComputationServiceFileConfig {
     #[serde(default)]
     max_exchanges_per_peer: Option<usize>,
     #[serde(default)]
+    max_sessions_per_tls_key: Option<usize>,
+    #[serde(default)]
     write_progress_timeout_ms: Option<u64>,
     tls_handshake_timeout_ms: u64,
     initial_frame_timeout_ms: u64,
@@ -10311,6 +10430,9 @@ impl RemoteComputationServiceBootstrap {
         if let Some(per_peer) = config.max_exchanges_per_peer {
             service_config = service_config.with_max_exchanges_per_peer(Some(per_peer));
         }
+        if let Some(per_key) = config.max_sessions_per_tls_key {
+            service_config = service_config.with_max_sessions_per_tls_key(Some(per_key));
+        }
         let identity = RemoteComputationServiceIdentity {
             protocol_version,
             listen_scope: config.listen_scope,
@@ -10606,6 +10728,7 @@ pub struct RemoteComputationServiceConfig {
     max_connections: Option<usize>,
     max_connections_per_ip: Option<u32>,
     max_exchanges_per_peer: Option<usize>,
+    max_sessions_per_tls_key: Option<usize>,
     write_progress_timeout: Option<Duration>,
     initial_frame_timeout: Duration,
     drain_timeout: Duration,
@@ -10623,6 +10746,7 @@ impl RemoteComputationServiceConfig {
             max_connections: Some(256),
             max_connections_per_ip: None,
             max_exchanges_per_peer: None,
+            max_sessions_per_tls_key: None,
             write_progress_timeout: None,
             initial_frame_timeout: DEFAULT_REMOTE_SERVICE_INITIAL_FRAME_TIMEOUT,
             drain_timeout: Duration::from_secs(30),
@@ -10680,6 +10804,32 @@ impl RemoteComputationServiceConfig {
     #[must_use]
     pub const fn with_max_exchanges_per_peer(mut self, max_exchanges: Option<usize>) -> Self {
         self.max_exchanges_per_peer = max_exchanges;
+        self
+    }
+
+    /// Caps sessions per verified TLS public key before request framing.
+    ///
+    /// After mTLS, the certificate must match an enforcing configured grant.
+    /// Its SPKI SHA-256 identity acquires a slot BEFORE the length-delimited
+    /// reader is constructed or any application request is decoded. Logical
+    /// aliases and renewed certificates with the same key share this quota.
+    /// No wire-provided identity can choose the accounting key. Full hello,
+    /// registry, computation and logical-peer admission still follows normally.
+    ///
+    /// The slot covers first-frame waiting, all protocol versions, response
+    /// publication and admitted descendants/finalizers, even after disconnect.
+    /// V3/V4 cancellation and renewal reuse it without a second acquisition.
+    /// Saturation closes the connection before reading its correlation ID;
+    /// there is no queue or application-level rejection frame at this stage.
+    ///
+    /// `None` preserves the existing default; `Some(0)` refuses every session.
+    /// Handshake work remains governed by global/IP connection limits and TLS
+    /// timeouts. This bounds session cardinality per key, not aggregate bytes,
+    /// TLS/OS memory, application allocations or process RSS. Independent keys
+    /// have independent quotas, including keys deliberately rotated by policy.
+    #[must_use]
+    pub const fn with_max_sessions_per_tls_key(mut self, max_sessions: Option<usize>) -> Self {
+        self.max_sessions_per_tls_key = max_sessions;
         self
     }
 
@@ -10754,6 +10904,12 @@ impl RemoteComputationServiceConfig {
         self.max_exchanges_per_peer
     }
 
+    /// Session cap per verified TLS public key, acquired before first framing.
+    #[must_use]
+    pub const fn max_sessions_per_tls_key(self) -> Option<usize> {
+        self.max_sessions_per_tls_key
+    }
+
     /// Maximum continuous transport write stall, including encrypted TLS bytes.
     #[must_use]
     pub const fn write_progress_timeout(self) -> Option<Duration> {
@@ -10800,6 +10956,7 @@ pub struct RemoteComputationServiceHandle {
     connections: ConnectionManager,
     drain_timeout: Duration,
     peer_admission: Option<Arc<RemoteServicePeerAdmission>>,
+    tls_admission: Option<Arc<RemoteServiceTlsAdmission>>,
     idempotency: std::sync::Weak<RemoteServiceIdempotency>,
 }
 
@@ -10850,6 +11007,18 @@ impl RemoteComputationServiceHandle {
         self.peer_admission
             .as_ref()
             .and_then(|admission| admission.active(peer))
+    }
+
+    /// Sessions retained by first-frame waiting, transport, or owned cleanup.
+    ///
+    /// `key` is the verified certificate's SPKI SHA-256 digest. `None` means
+    /// predecode TLS-key admission is disabled; `Some(0)` means no live session
+    /// is charged to this key. An absent key creates no accounting entry and
+    /// this observation grants no authority or reservation. The value can
+    /// change immediately after it is read.
+    #[must_use]
+    pub fn active_sessions_for_tls_key(&self, key: &[u8; 32]) -> Option<usize> {
+        self.tls_admission.as_ref().map(|admission| admission.active(key))
     }
 }
 
@@ -10985,6 +11154,7 @@ pub struct RemoteComputationService {
     computations: Arc<RemoteComputationRegistry>,
     idempotency: Arc<RemoteServiceIdempotency>,
     peer_admission: Option<Arc<RemoteServicePeerAdmission>>,
+    tls_admission: Option<Arc<RemoteServiceTlsAdmission>>,
     config: RemoteComputationServiceConfig,
     shutdown_signal: ShutdownSignal,
     connections: ConnectionManager,
@@ -11062,6 +11232,9 @@ impl RemoteComputationService {
         let peer_admission = config
             .max_exchanges_per_peer
             .map(|limit| Arc::new(RemoteServicePeerAdmission::new(&policy, limit)));
+        let tls_admission = config
+            .max_sessions_per_tls_key
+            .map(|limit| Arc::new(RemoteServiceTlsAdmission::new(limit)));
         Ok(Self {
             tcp_listener,
             tls_acceptor: Arc::new(tls_acceptor),
@@ -11069,6 +11242,7 @@ impl RemoteComputationService {
             computations: Arc::new(computations),
             idempotency,
             peer_admission,
+            tls_admission,
             config,
             shutdown_signal,
             connections,
@@ -11083,6 +11257,7 @@ impl RemoteComputationService {
             connections: self.connections.clone(),
             drain_timeout: self.config.drain_timeout,
             peer_admission: self.peer_admission.clone(),
+            tls_admission: self.tls_admission.clone(),
             idempotency: Arc::downgrade(&self.idempotency),
         }
     }
@@ -11184,6 +11359,7 @@ impl RemoteComputationService {
             let computations = Arc::clone(&self.computations);
             let idempotency = Arc::clone(&self.idempotency);
             let peer_admission = self.peer_admission.clone();
+            let tls_admission = self.tls_admission.clone();
             let shutdown_signal = self.shutdown_signal.clone();
             let wire_limits = self.config.wire_limits;
             let initial_frame_timeout = self.config.initial_frame_timeout;
@@ -11229,6 +11405,7 @@ impl RemoteComputationService {
                             RemoteServiceExecutionMode::LeaseBound,
                             Some(initial_frame_timeout),
                             peer_admission.as_deref(),
+                            tls_admission.as_ref(),
                         )
                         .await
                         .map_err(RemoteComputationConnectionError::Service)?;
