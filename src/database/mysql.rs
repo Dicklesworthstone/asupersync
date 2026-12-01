@@ -1786,6 +1786,26 @@ impl PacketBuffer {
         }
     }
 
+    /// Auth data uses a length-encoded integer only when both peers support it.
+    fn write_auth_response_length(
+        &mut self,
+        length: usize,
+        negotiated_capabilities: u32,
+    ) -> Result<(), MySqlError> {
+        if negotiated_capabilities & capability::CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA != 0 {
+            self.write_lenenc_int(length as u64);
+        } else {
+            let length = u8::try_from(length).map_err(|_| {
+                MySqlError::InvalidParameter(
+                    "MySQL authentication response exceeds this server's one-byte length limit"
+                        .to_string(),
+                )
+            })?;
+            self.write_byte(length);
+        }
+        Ok(())
+    }
+
     /// Build one logical packet message with 4-byte headers.
     ///
     /// MySQL splits payloads at `MAX_PACKET_SIZE` boundaries and continues
@@ -2137,7 +2157,8 @@ pub struct MySqlConnectOptions {
     /// over a socket, so a socket host needs `ssl_mode` `Disabled`: any other
     /// mode fails with `TlsRequired` instead of skipping the TLS it asks for.
     /// `caching_sha2_password` may send the password over it, as with
-    /// libmysqlclient. Unix-domain sockets are available on Unix platforms only.
+    /// libmysqlclient. `sha256_password` requires TLS and is not supported over
+    /// Unix-domain sockets. Unix-domain sockets are available on Unix platforms only.
     pub host: String,
     /// Port number (default 3306).
     pub port: u16,
@@ -2173,11 +2194,11 @@ pub struct MySqlConnectOptions {
     /// **Security:** the exchange is SHA-1 based; a captured nonce/scramble
     /// pair permits offline password guessing. Prefer migrating the server
     /// account to `caching_sha2_password`. A server-driven switch *down* from
-    /// `caching_sha2_password` additionally requires
+    /// `caching_sha2_password` or `sha256_password` additionally requires
     /// [`insecure_allow_auth_switch_downgrade`](Self::insecure_allow_auth_switch_downgrade).
     pub insecure_legacy_mysql_native_password: bool,
     /// Opt-in for server-driven authentication-plugin downgrades during
-    /// `AuthSwitchRequest` (`caching_sha2_password` -> `mysql_native_password`).
+    /// `AuthSwitchRequest` (either SHA-2 plugin -> `mysql_native_password`).
     ///
     /// This flag only relaxes the downgrade policy check; the switched-to
     /// plugin must still be enabled on its own (for `mysql_native_password`,
@@ -2599,7 +2620,7 @@ impl MySqlStream {
     }
 
     /// A Unix-domain socket counts as a secure transport, as for the MySQL
-    /// server and libmysqlclient: TLS is not used over it.
+    /// server and libmysqlclient's caching_sha2_password plugin: TLS is not used over it.
     fn is_unix(&self) -> bool {
         #[cfg(unix)]
         {
@@ -3360,6 +3381,9 @@ impl MySqlConnection {
     /// `tls` feature, `connect_with_tls_connector` accepts explicit roots,
     /// pins, or client certificates. Both TLS modes reject untrusted
     /// certificates, hostname mismatches, and stripped CLIENT_SSL.
+    ///
+    /// Accounts using `sha256_password` are supported over TLS. That plugin's
+    /// RSA exchange without TLS is not implemented, including on Unix sockets.
     pub async fn connect_with_options(
         cx: &Cx,
         options: MySqlConnectOptions,
@@ -3678,11 +3702,14 @@ impl MySqlConnection {
     ) -> Result<(), MySqlError> {
         let mut request = PacketBuffer::new();
         request.set_sequence(self.inner.sequence);
-        request.write_u32_le(
+        let mut client_caps =
             Self::client_handshake_response_capabilities(options.database.is_some())
                 | additional_capabilities
-                | capability::CLIENT_SSL,
-        );
+                | capability::CLIENT_SSL;
+        if handshake.capabilities & capability::CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA == 0 {
+            client_caps &= !capability::CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA;
+        }
+        request.write_u32_le(client_caps);
         request.write_u32_le(16_777_215);
         request.write_byte(handshake.charset);
         request.write_bytes(&[0; 23]);
@@ -4218,6 +4245,11 @@ impl MySqlConnection {
         if self.inner.stream.is_tls() {
             client_caps |= capability::CLIENT_SSL;
         }
+        // The client bit describes the actual auth-length encoding, so keep
+        // it clear for servers that require the one-byte length field.
+        if handshake.capabilities & capability::CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA == 0 {
+            client_caps &= !capability::CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA;
+        }
 
         // The encrypted response repeats CLIENT_SSL from SSLRequest. A plain
         // response never advertises it or implies that TLS was negotiated.
@@ -4249,6 +4281,25 @@ impl MySqlConnection {
             .as_ref()
             .map(SecretString::as_str)
             .unwrap_or_default();
+
+        // Keep the password out of PacketBuffer: build_packet clones its
+        // payload into a second, non-zeroizing allocation.
+        let mut suffix = PacketBuffer::new();
+        if let Some(ref db) = options.database {
+            suffix.write_null_terminated(db);
+        }
+        suffix.write_null_terminated(&handshake.auth_plugin_name);
+        if handshake.auth_plugin_name == "sha256_password" {
+            self.validate_sha256_password_auth(&handshake.auth_plugin_data)?;
+            let response_length = cleartext_auth_password_length(password)?;
+            buf.write_auth_response_length(response_length, self.inner.capabilities)?;
+            let packet =
+                cleartext_auth_packet(self.inner.sequence, &buf.buf, password, &suffix.buf)?;
+            self.write_all(None, packet.as_slice()).await?;
+            self.inner.sequence = self.inner.sequence.wrapping_add(1);
+            return Ok(());
+        }
+
         let auth_response = match handshake.auth_plugin_name.as_str() {
             "mysql_native_password" => {
                 // SECURITY: mysql_native_password uses SHA1, so a captured
@@ -4273,21 +4324,31 @@ impl MySqlConnection {
             }
         };
 
-        buf.write_lenenc_int(auth_response.len() as u64);
+        buf.write_auth_response_length(auth_response.len(), self.inner.capabilities)?;
         buf.write_bytes(&auth_response);
-
-        // Database
-        if let Some(ref db) = options.database {
-            buf.write_null_terminated(db);
-        }
-
-        // Auth plugin name
-        buf.write_null_terminated(&handshake.auth_plugin_name);
+        buf.write_bytes(&suffix.buf);
 
         let packet = buf.build_packet();
         self.write_all(None, &packet.bytes).await?;
         self.inner.sequence = packet.next_sequence;
 
+        Ok(())
+    }
+
+    /// Unlike caching_sha2_password, libmysqlclient's sha256_password plugin
+    /// requires TLS even on a Unix socket. Its non-TLS branch uses RSA, which
+    /// this driver does not implement. Refuse before constructing cleartext.
+    fn validate_sha256_password_auth(&self, nonce: &[u8]) -> Result<(), MySqlError> {
+        if !self.inner.stream.is_tls() {
+            return Err(MySqlError::UnsupportedAuthPlugin(
+                "sha256_password".to_string(),
+            ));
+        }
+        if nonce.len() != 20 {
+            return Err(MySqlError::Protocol(
+                "sha256_password challenge must contain a 20-byte nonce".to_string(),
+            ));
+        }
         Ok(())
     }
 
@@ -4420,7 +4481,7 @@ impl MySqlConnection {
                 self.handle_auth_switch(&data[1..], options, handshake)
                     .await
             }
-            0x01 => {
+            0x01 if handshake.auth_plugin_name == "caching_sha2_password" => {
                 // More data needed (caching_sha2_password)
                 self.handle_caching_sha2_more_data(&data[1..], options, handshake)
                     .await
@@ -4462,34 +4523,45 @@ impl MySqlConnection {
             .map(SecretString::as_str)
             .unwrap_or_default();
         validate_auth_plugin_switch(handshake.auth_plugin_name.as_str(), plugin_name, options)?;
-        let auth_response = match plugin_name {
-            "mysql_native_password" => {
-                // SECURITY: fail closed unless the operator explicitly opted
-                // in; `validate_auth_plugin_switch` above has already applied
-                // the separate downgrade policy. Rejection precedes any write.
-                if !options.insecure_legacy_mysql_native_password {
-                    return Err(MySqlError::UnsupportedAuthPlugin(
-                        "mysql_native_password permanently blocked due to SHA1 cryptographic weakness. \
-                         SHA1 enables offline password cracking from captured network exchanges. \
-                         Use caching_sha2_password instead."
-                            .to_string(),
-                    ));
+        if plugin_name == "sha256_password" {
+            self.validate_sha256_password_auth(auth_data)?;
+            if auth_data_raw.len() != 21 || auth_data_raw.last() != Some(&0) {
+                return Err(MySqlError::Protocol(
+                    "sha256_password auth switch requires a terminated 20-byte nonce".to_string(),
+                ));
+            }
+            let packet = cleartext_auth_packet(self.inner.sequence, &[], password, &[])?;
+            self.write_all(None, packet.as_slice()).await?;
+            self.inner.sequence = self.inner.sequence.wrapping_add(1);
+        } else {
+            let auth_response = match plugin_name {
+                "mysql_native_password" => {
+                    // SECURITY: fail closed unless the operator explicitly opted
+                    // in; `validate_auth_plugin_switch` above has already applied
+                    // the separate downgrade policy. Rejection precedes any write.
+                    if !options.insecure_legacy_mysql_native_password {
+                        return Err(MySqlError::UnsupportedAuthPlugin(
+                            "mysql_native_password permanently blocked due to SHA1 cryptographic weakness. \
+                             SHA1 enables offline password cracking from captured network exchanges. \
+                             Use caching_sha2_password instead."
+                                .to_string(),
+                        ));
+                    }
+                    mysql_native_auth(password, auth_data)?
                 }
-                mysql_native_auth(password, auth_data)?
-            }
-            "caching_sha2_password" => caching_sha2_auth(password, auth_data)?,
-            plugin => {
-                return Err(MySqlError::UnsupportedAuthPlugin(plugin.to_string()));
-            }
-        };
+                "caching_sha2_password" => caching_sha2_auth(password, auth_data)?,
+                plugin => {
+                    return Err(MySqlError::UnsupportedAuthPlugin(plugin.to_string()));
+                }
+            };
 
-        // Send auth response
-        let mut buf = PacketBuffer::new();
-        buf.set_sequence(self.inner.sequence);
-        buf.write_bytes(&auth_response);
-        let packet = buf.build_packet();
-        self.write_all(None, &packet.bytes).await?;
-        self.inner.sequence = packet.next_sequence;
+            let mut buf = PacketBuffer::new();
+            buf.set_sequence(self.inner.sequence);
+            buf.write_bytes(&auth_response);
+            let packet = buf.build_packet();
+            self.write_all(None, &packet.bytes).await?;
+            self.inner.sequence = packet.next_sequence;
+        }
 
         // Read final response
         let (data, seq) = self.read_packet(None).await?;
@@ -4570,30 +4642,7 @@ impl MySqlConnection {
             .as_ref()
             .map(SecretString::as_str)
             .unwrap_or_default();
-        if password.as_bytes().contains(&0) {
-            return Err(MySqlError::InvalidParameter(
-                "MySQL full-auth password contains a NUL byte".to_string(),
-            ));
-        }
-        // PacketBuffer would make an additional non-zeroizing password copy.
-        // Construct the sole wire buffer directly and scrub it on every exit.
-        let length = password
-            .len()
-            .checked_add(1)
-            .filter(|length| *length < 0xFF_FFFF)
-            .ok_or_else(|| {
-                MySqlError::InvalidParameter(
-                    "MySQL password exceeds the authentication packet limit".to_string(),
-                )
-            })?;
-        let mut packet = ZeroizingBytes::new(Vec::with_capacity(length + 4));
-        let length_bytes = u32::try_from(length)
-            .expect("authentication payload is bounded to 24 bits")
-            .to_le_bytes();
-        packet.0.extend_from_slice(&length_bytes[..3]);
-        packet.0.push(self.inner.sequence);
-        packet.0.extend_from_slice(password.as_bytes());
-        packet.0.push(0);
+        let packet = cleartext_auth_packet(self.inner.sequence, &[], password, &[])?;
         self.write_all(None, packet.as_slice()).await?;
         self.inner.sequence = self.inner.sequence.wrapping_add(1);
         drop(packet);
@@ -7660,6 +7709,57 @@ impl MySqlConnection {
     }
 }
 
+fn cleartext_auth_password_length(password: &str) -> Result<usize, MySqlError> {
+    if password.as_bytes().contains(&0) {
+        return Err(MySqlError::InvalidParameter(
+            "MySQL full-auth password contains a NUL byte".to_string(),
+        ));
+    }
+    password
+        .len()
+        .checked_add(1)
+        .filter(|length| *length < MAX_PACKET_SIZE as usize)
+        .ok_or_else(|| {
+            MySqlError::InvalidParameter(
+                "MySQL password exceeds the authentication packet limit".to_string(),
+            )
+        })
+}
+
+/// Frame a NUL-terminated password without a non-zeroizing intermediate copy.
+/// Reserve the complete packet before appending the password so reallocation
+/// cannot leave an unscrubbed old allocation behind. Drop scrubs on success,
+/// write failure, and cancellation of the authentication future.
+fn cleartext_auth_packet(
+    sequence: u8,
+    prefix: &[u8],
+    password: &str,
+    suffix: &[u8],
+) -> Result<ZeroizingBytes<Vec<u8>>, MySqlError> {
+    let password_length = cleartext_auth_password_length(password)?;
+    let length = prefix
+        .len()
+        .checked_add(password_length)
+        .and_then(|length| length.checked_add(suffix.len()))
+        .filter(|length| *length < MAX_PACKET_SIZE as usize)
+        .ok_or_else(|| {
+            MySqlError::InvalidParameter(
+                "MySQL password exceeds the authentication packet limit".to_string(),
+            )
+        })?;
+    let mut packet = ZeroizingBytes::new(Vec::with_capacity(length + 4));
+    let length_bytes = u32::try_from(length)
+        .expect("authentication payload is bounded to 24 bits")
+        .to_le_bytes();
+    packet.0.extend_from_slice(&length_bytes[..3]);
+    packet.0.push(sequence);
+    packet.0.extend_from_slice(prefix);
+    packet.0.extend_from_slice(password.as_bytes());
+    packet.0.push(0);
+    packet.0.extend_from_slice(suffix);
+    Ok(packet)
+}
+
 fn validate_auth_plugin_switch(
     initial_plugin: &str,
     switch_plugin: &str,
@@ -7667,7 +7767,10 @@ fn validate_auth_plugin_switch(
 ) -> Result<(), MySqlError> {
     let is_downgrade = matches!(
         (initial_plugin, switch_plugin),
-        ("caching_sha2_password", "mysql_native_password")
+        (
+            "caching_sha2_password" | "sha256_password",
+            "mysql_native_password"
+        )
     );
 
     if is_downgrade && !options.insecure_allow_auth_switch_downgrade {
