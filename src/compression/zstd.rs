@@ -1,10 +1,9 @@
 //! Zstandard compression of async streams (br-asupersync-t1fblr.31).
 //!
 //! [`ZstdEncoder`] wraps an [`AsyncWrite`] and compresses everything written
-//! through it. [`ZstdDecoder`] wraps an [`AsyncRead`] and decompresses what
-//! it reads. Each poll performs a bounded number of codec and stream calls.
-//! Neither adapter does I/O other than on the stream it wraps, spawns tasks,
-//! or needs a `Cx`.
+//! through it. [`ZstdEncoderReader`] and [`ZstdDecoder`] wrap an [`AsyncRead`]
+//! and produce compressed or decompressed bytes on demand. Each adapter polls
+//! only its wrapped stream and codec, and yields after a bounded number of calls.
 //!
 //! # Wire format
 //!
@@ -29,7 +28,7 @@
 //! including an exceeded limit, fails with [`io::ErrorKind::InvalidData`].
 //! The [`DecodeError`] is the error's source. The first codec error is final.
 //! Source I/O errors are returned unchanged. If the source permits a retry,
-//! the decoder retains any compressed bytes reported alongside that error.
+//! both reader adapters retain any source bytes reported alongside that error.
 //!
 //! # Cancel safety
 //!
@@ -38,7 +37,7 @@
 //! - `poll_write` takes input only when it returns `Ok(n)`. The encoder owns
 //!   those bytes until they reach the wrapped writer.
 //! - `poll_flush` and `poll_shutdown` can be retried after `Pending`.
-//! - `poll_read` keeps whatever compressed input it consumed. A read that
+//! - `poll_read` keeps whatever source input it consumed. A read that
 //!   returns no bytes has delivered none.
 //!
 //! Dropping a [`ZstdEncoder`] discards its buffered input and does not end
@@ -88,7 +87,9 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
-use asupersync_zstd::{StreamDecoder, StreamEncodeError, StreamEncoder, StreamStatus};
+use asupersync_zstd::{
+    StreamDecoder, StreamEncodeError, StreamEncoder, StreamProgress, StreamStatus,
+};
 
 use crate::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -353,14 +354,95 @@ impl<W: fmt::Debug> fmt::Debug for ZstdEncoder<W> {
 /// [`AsyncRead`], within explicit [`DecodeLimits`]. See the
 /// [module documentation](crate::compression::zstd).
 pub struct ZstdDecoder<R> {
+    reader: CodecReader<R, StreamDecoder>,
+}
+
+/// Reads a plaintext source and yields independent Zstandard frames. Use this
+/// when an upload, copier or protocol accepts a reader as its input.
+///
+/// The first compressed bytes become available when one frame fills or the
+/// source returns EOF. Use a smaller frame size for a source with infrequent
+/// writes. An empty source yields one valid empty frame. Read through EOF to
+/// receive the final frame. Dropping a read future preserves progress as long
+/// as the adapter is retained.
+///
+/// ```
+/// use asupersync::compression::zstd::{DecodeLimits, ZstdDecoder, ZstdEncoderReader};
+/// use asupersync::io::AsyncReadExt;
+/// use asupersync::runtime::RuntimeBuilder;
+///
+/// let runtime = RuntimeBuilder::current_thread().build().unwrap();
+/// runtime.block_on(async {
+///     let input = &b"hello from a reader"[..];
+///     let encoded = ZstdEncoderReader::new(input);
+///     let mut decoded = ZstdDecoder::new(encoded, DecodeLimits::new(input.len()));
+///     let mut recovered = Vec::new();
+///     decoded.read_to_end(&mut recovered).await.unwrap();
+///     assert_eq!(recovered, input);
+/// });
+/// ```
+pub struct ZstdEncoderReader<R> {
+    reader: CodecReader<R, StreamEncoder>,
+}
+
+impl<R> ZstdEncoderReader<R> {
+    /// Use fast compression with checksums and one-MiB frames.
+    #[must_use]
+    pub fn new(inner: R) -> Self {
+        Self::with_params(inner, EncodeParams::new(Level::Fast), DEFAULT_FRAME_SIZE)
+            .expect("the default frame size is in range")
+    }
+
+    /// Set the compression parameters and plaintext frame size (1 byte through 8 MiB).
+    pub fn with_params(inner: R, params: EncodeParams, frame_size: usize) -> io::Result<Self> {
+        let codec = StreamEncoder::new(params, frame_size).map_err(encode_error)?;
+        Ok(Self {
+            reader: CodecReader::new(inner, codec),
+        })
+    }
+
+    /// Use the same prepared dictionary for every frame, including the final frame.
+    pub fn with_dictionary(
+        inner: R,
+        params: EncodeParams,
+        frame_size: usize,
+        dictionary: impl Into<Arc<DictionaryEncoder>>,
+    ) -> io::Result<Self> {
+        let codec =
+            StreamEncoder::with_dictionary(params, frame_size, dictionary).map_err(encode_error)?;
+        Ok(Self {
+            reader: CodecReader::new(inner, codec),
+        })
+    }
+
+    /// The plaintext source.
+    #[must_use]
+    pub fn get_ref(&self) -> &R {
+        &self.reader.inner
+    }
+
+    /// The wrapped plaintext source. Reading from it directly skips bytes
+    /// that would otherwise be included in the encoded stream.
+    pub fn get_mut(&mut self) -> &mut R {
+        &mut self.reader.inner
+    }
+
+    /// Returns the plaintext source. Unread compressed output and buffered
+    /// plaintext are discarded.
+    #[must_use]
+    pub fn into_inner(self) -> R {
+        self.reader.inner
+    }
+}
+
+struct CodecReader<R, C> {
     inner: R,
-    decoder: StreamDecoder,
-    /// Compressed bytes read from `inner` and not yet given to the decoder:
-    /// `input[consumed..filled]`.
+    codec: C,
+    /// Source bytes awaiting the codec occupy `input[consumed..filled]`.
     input: Box<[u8]>,
     consumed: usize,
     filled: usize,
-    /// `inner` reached end of file.
+    /// The source reached end of file.
     eof: bool,
     /// The stream ended cleanly; every later read returns end of file.
     done: bool,
@@ -385,8 +467,34 @@ impl<R> ZstdDecoder<R> {
 
     fn with_decoder(inner: R, decoder: StreamDecoder) -> Self {
         Self {
+            reader: CodecReader::new(inner, decoder),
+        }
+    }
+
+    /// The wrapped reader.
+    #[must_use]
+    pub fn get_ref(&self) -> &R {
+        &self.reader.inner
+    }
+
+    /// The wrapped reader. Reading from it directly corrupts the stream.
+    pub fn get_mut(&mut self) -> &mut R {
+        &mut self.reader.inner
+    }
+
+    /// Returns the wrapped reader. Compressed bytes already read from it, and
+    /// decoded bytes not yet returned, are lost.
+    #[must_use]
+    pub fn into_inner(self) -> R {
+        self.reader.inner
+    }
+}
+
+impl<R, C> CodecReader<R, C> {
+    fn new(inner: R, codec: C) -> Self {
+        Self {
             inner,
-            decoder,
+            codec,
             input: vec![0; STAGING].into_boxed_slice(),
             consumed: 0,
             filled: 0,
@@ -395,27 +503,9 @@ impl<R> ZstdDecoder<R> {
             read_buffer_replaced: false,
         }
     }
-
-    /// The wrapped reader.
-    #[must_use]
-    pub fn get_ref(&self) -> &R {
-        &self.inner
-    }
-
-    /// The wrapped reader. Reading from it directly corrupts the stream.
-    pub fn get_mut(&mut self) -> &mut R {
-        &mut self.inner
-    }
-
-    /// Returns the wrapped reader. Compressed bytes already read from it, and
-    /// decoded bytes not yet returned, are lost.
-    #[must_use]
-    pub fn into_inner(self) -> R {
-        self.inner
-    }
 }
 
-impl<R: AsyncRead + Unpin> ZstdDecoder<R> {
+impl<R: AsyncRead + Unpin, C> CodecReader<R, C> {
     fn check_read_buffer(&self) -> io::Result<()> {
         if self.read_buffer_replaced {
             Err(io::Error::new(
@@ -445,7 +535,7 @@ impl<R: AsyncRead + Unpin> ZstdDecoder<R> {
             Poll::Pending if self.filled == 0 => Poll::Pending,
             Poll::Pending | Poll::Ready(Ok(())) => {
                 // Only an empty successful read establishes EOF. A pending
-                // read with bytes has already made progress we can decode.
+                // read with bytes has already made progress we can process.
                 self.eof = self.filled == 0;
                 Poll::Ready(Ok(()))
             }
@@ -453,37 +543,56 @@ impl<R: AsyncRead + Unpin> ZstdDecoder<R> {
     }
 }
 
-impl<R: AsyncRead + Unpin> AsyncRead for ZstdDecoder<R> {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        if this.done || buf.remaining() == 0 {
+trait ReadCodec {
+    fn process(&mut self, input: &[u8], output: &mut [u8]) -> io::Result<StreamProgress>;
+    fn finish(&mut self, output: &mut [u8]) -> io::Result<StreamProgress>;
+}
+
+impl ReadCodec for StreamDecoder {
+    fn process(&mut self, input: &[u8], output: &mut [u8]) -> io::Result<StreamProgress> {
+        self.decode(input, output).map_err(decode_error)
+    }
+
+    fn finish(&mut self, output: &mut [u8]) -> io::Result<StreamProgress> {
+        StreamDecoder::finish(self, output).map_err(decode_error)
+    }
+}
+
+impl ReadCodec for StreamEncoder {
+    fn process(&mut self, input: &[u8], output: &mut [u8]) -> io::Result<StreamProgress> {
+        self.encode(input, output).map_err(encode_error)
+    }
+
+    fn finish(&mut self, output: &mut [u8]) -> io::Result<StreamProgress> {
+        Ok(StreamEncoder::finish(self, output))
+    }
+}
+
+impl<R: AsyncRead + Unpin, C: ReadCodec> CodecReader<R, C> {
+    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        if self.done || buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        this.check_read_buffer()?;
+        self.check_read_buffer()?;
         for _ in 0..POLL_STEPS {
-            if this.eof {
-                let progress = this.decoder.finish(buf.unfilled()).map_err(decode_error)?;
+            if self.eof {
+                let progress = self.codec.finish(buf.unfilled())?;
                 buf.advance(progress.output_written);
                 if progress.status == StreamStatus::Finished {
-                    this.done = true;
+                    self.done = true;
                     return Poll::Ready(Ok(()));
                 }
                 if progress.output_written > 0 {
                     return Poll::Ready(Ok(()));
                 }
                 return Poll::Ready(Err(io::Error::other(
-                    "zstd decoder made no progress at end of stream",
+                    "zstd codec made no progress at end of stream",
                 )));
             }
-            let progress = this
-                .decoder
-                .decode(&this.input[this.consumed..this.filled], buf.unfilled())
-                .map_err(decode_error)?;
-            this.consumed += progress.input_read;
+            let progress = self
+                .codec
+                .process(&self.input[self.consumed..self.filled], buf.unfilled())?;
+            self.consumed += progress.input_read;
             buf.advance(progress.output_written);
             if progress.output_written > 0 {
                 return Poll::Ready(Ok(()));
@@ -491,12 +600,12 @@ impl<R: AsyncRead + Unpin> AsyncRead for ZstdDecoder<R> {
             if progress.input_read > 0 || progress.status == StreamStatus::FrameFinished {
                 continue;
             }
-            if this.consumed < this.filled {
+            if self.consumed < self.filled {
                 return Poll::Ready(Err(io::Error::other(
-                    "zstd decoder made no progress with input pending",
+                    "zstd codec made no progress with input pending",
                 )));
             }
-            match this.poll_refill(cx) {
+            match self.poll_refill(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
                 Poll::Ready(Ok(())) => {}
@@ -507,16 +616,47 @@ impl<R: AsyncRead + Unpin> AsyncRead for ZstdDecoder<R> {
     }
 }
 
+impl<R: AsyncRead + Unpin> AsyncRead for ZstdDecoder<R> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.get_mut().reader.poll_read(cx, buf)
+    }
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for ZstdEncoderReader<R> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.get_mut().reader.poll_read(cx, buf)
+    }
+}
+
 /// Shows the wrapped reader and buffer sizes, never buffered data.
 impl<R: fmt::Debug> fmt::Debug for ZstdDecoder<R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ZstdDecoder")
-            .field("inner", &self.inner)
-            .field("decoder", &self.decoder)
-            .field("buffered", &(self.filled - self.consumed))
-            .field("eof", &self.eof)
-            .field("done", &self.done)
-            .field("read_buffer_replaced", &self.read_buffer_replaced)
+            .field("inner", &self.reader.inner)
+            .field("decoder", &self.reader.codec)
+            .field("buffered", &(self.reader.filled - self.reader.consumed))
+            .field("eof", &self.reader.eof)
+            .field("done", &self.reader.done)
+            .field("read_buffer_replaced", &self.reader.read_buffer_replaced)
             .finish()
+    }
+}
+
+impl<R: fmt::Debug> fmt::Debug for ZstdEncoderReader<R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ZstdEncoderReader")
+            .field("inner", &self.reader.inner)
+            .field("encoder", &self.reader.codec)
+            .field("buffered", &(self.reader.filled - self.reader.consumed))
+            .field("done", &self.reader.done)
+            .finish_non_exhaustive()
     }
 }

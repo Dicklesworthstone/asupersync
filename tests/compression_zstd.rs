@@ -721,3 +721,183 @@ fn dropped_reads_and_writes_lose_nothing() {
         "no read future was dropped while pending"
     );
 }
+
+#[test]
+fn encoder_reader_produces_independent_dictionary_frames_on_demand() {
+    use asupersync::compression::zstd::ZstdEncoderReader;
+    use asupersync::io::{AsyncRead, ReadBuf};
+
+    let trained = include_bytes!("../asupersync-zstd/tests/vectors/dictionary_v1.zdict");
+    let dictionary = Dictionary::parse(trained, trained.len()).unwrap();
+    let prepared = Arc::new(DictionaryEncoder::new(dictionary.clone()));
+    let params = EncodeParams::new(Level::Fast);
+    let record = &trained[trained.len() - 73..];
+    let input = [record, record, &record[..17]].concat();
+    for plain in [input.as_slice(), &[]] {
+        let mut reader =
+            ZstdEncoderReader::with_dictionary(plain, params, record.len(), Arc::clone(&prepared))
+                .unwrap();
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut empty = ReadBuf::new(&mut []);
+        assert!(matches!(
+            Pin::new(&mut reader).poll_read(&mut cx, &mut empty),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(*reader.get_ref(), plain);
+
+        let mut wire = Vec::new();
+        loop {
+            let mut byte = [0; 2];
+            let mut out = ReadBuf::new(&mut byte);
+            out.put_slice(&[42]);
+            match Pin::new(&mut reader).poll_read(&mut cx, &mut out) {
+                Poll::Pending => continue,
+                Poll::Ready(result) => result.unwrap(),
+            }
+            assert_eq!(out.filled()[0], 42);
+            match out.filled() {
+                [_] => break,
+                [_, next] => wire.push(*next),
+                _ => unreachable!(),
+            }
+        }
+        assert!(reader.into_inner().is_empty());
+        let expected = if plain.is_empty() {
+            prepared.encode_all(&[], &params)
+        } else {
+            plain
+                .chunks(record.len())
+                .flat_map(|part| prepared.encode_all(part, &params))
+                .collect()
+        };
+        assert_eq!(wire, expected);
+        assert_eq!(
+            asupersync_zstd::decode_all_with_dictionary(
+                &wire,
+                &DecodeLimits::new(plain.len()),
+                &dictionary
+            )
+            .unwrap(),
+            plain
+        );
+    }
+    assert_eq!(
+        ZstdEncoderReader::with_params(&b""[..], params, 0)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+}
+
+#[test]
+fn encoder_reader_retains_input_across_cancelled_reads_and_source_errors() {
+    use asupersync::compression::zstd::ZstdEncoderReader;
+    use asupersync::io::{AsyncRead, ReadBuf};
+
+    struct Source(usize);
+    impl AsyncRead for Source {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            out: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            self.0 += 1;
+            match self.0 {
+                1 => out.put_slice(b"ab"),
+                2 => {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                3 => {
+                    out.put_slice(b"cd");
+                    return Poll::Ready(Err(io::ErrorKind::Interrupted.into()));
+                }
+                4 => out.put_slice(b"ef"),
+                5 => {}
+                _ => panic!("source polled after EOF"),
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    let mut reader = ZstdEncoderReader::new(Source(0));
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut staging = [0; 3];
+    let mut out = ReadBuf::new(&mut staging);
+    {
+        let read = poll_fn(|cx| Pin::new(&mut reader).poll_read(cx, &mut out));
+        assert!(pin!(read).as_mut().poll(&mut cx).is_pending());
+    }
+    assert_eq!(reader.get_ref().0, 2);
+    assert!(out.filled().is_empty());
+    let Poll::Ready(Err(error)) = Pin::new(&mut reader).poll_read(&mut cx, &mut out) else {
+        panic!("expected a retryable source error");
+    };
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    assert!(out.filled().is_empty());
+
+    let mut wire = Vec::new();
+    loop {
+        let mut out = ReadBuf::new(&mut staging);
+        match Pin::new(&mut reader).poll_read(&mut cx, &mut out) {
+            Poll::Pending => continue,
+            Poll::Ready(result) => result.unwrap(),
+        }
+        if out.filled().is_empty() {
+            break;
+        }
+        wire.extend_from_slice(out.filled());
+    }
+    assert_eq!(reader.get_ref().0, 5);
+    assert_eq!(
+        asupersync_zstd::decode_all(&wire, &DecodeLimits::new(6)).unwrap(),
+        b"abcdef"
+    );
+}
+
+#[test]
+fn encoder_reader_drains_a_complete_frame_before_polling_a_stalled_source_again() {
+    use asupersync::compression::zstd::ZstdEncoderReader;
+    use asupersync::io::{AsyncRead, ReadBuf};
+
+    struct Source(usize);
+    impl AsyncRead for Source {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            self.0 += 1;
+            if self.0 == 1 {
+                buf.put_slice(b"first");
+                Poll::Ready(Ok(()))
+            } else {
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+        }
+    }
+
+    let params = EncodeParams::new(Level::Store);
+    let expected = asupersync_zstd::encode_all(b"first", &params);
+    let mut reader = ZstdEncoderReader::with_params(Source(0), params, 5).unwrap();
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut byte = [0];
+    for expected_byte in expected {
+        let mut out = ReadBuf::new(&mut byte);
+        assert!(matches!(
+            Pin::new(&mut reader).poll_read(&mut cx, &mut out),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(out.filled(), &[expected_byte]);
+        assert_eq!(reader.get_ref().0, 1);
+    }
+    let mut out = ReadBuf::new(&mut byte);
+    assert!(
+        Pin::new(&mut reader)
+            .poll_read(&mut cx, &mut out)
+            .is_pending()
+    );
+    assert!(out.filled().is_empty());
+    assert_eq!(reader.get_ref().0, 2);
+}
