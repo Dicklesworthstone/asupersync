@@ -144,6 +144,7 @@ export function createFetchRecordStream<T>(fetch: FetchStreamHandle, config: Rec
   let consumerCancelled = false;
   let readiness: Promise<void>;
   let sourceClosed: Promise<Outcome<void>>;
+  let readerTerminal: Promise<{ error: unknown } | undefined>;
   let sourceRetire: FetchStreamHandle["retire"];
   let retirement: Promise<Outcome<void>> | undefined;
   let pending: Uint8Array | null = null;
@@ -243,7 +244,13 @@ export function createFetchRecordStream<T>(fetch: FetchStreamHandle, config: Rec
       // Native reader cancellation reaches the fetch adapter's implicit
       // cancellation path, including fail-closed ABI refusal and slow cleanup.
       try { await Reflect.apply(cancel, reader, [reason]); }
-      catch { cleanupFailed = true; }
+      catch (error) {
+        // Cancelling an already-errored native reader rethrows its original
+        // error without invoking cleanup. Preserve that source outcome rather
+        // than inventing a second failure from the cancellation attempt.
+        const terminal = await readerTerminal;
+        cleanupFailed = !terminal || terminal.error !== error;
+      }
       try {
         // The fetch's terminal receipt, not an arbitrary rejection's .cause,
         // is authoritative for source cancellation and publication failures.
@@ -406,8 +413,10 @@ export function createFetchRecordStream<T>(fetch: FetchStreamHandle, config: Rec
     });
     // Observe idle network errors and external cancellation; successful reader
     // closure is NOT parser EOF, since an unconsumed chunk can still be owned.
-    void Promise.resolve(Reflect.apply(readerClosed, reader, [])).catch(() => {
-      if (!ended && !stopping) void stop(undefined, "fetch terminated", true);
+    readerTerminal = Promise.resolve(Reflect.apply(readerClosed, reader, [])).then(
+      () => undefined, error => ({ error }));
+    void readerTerminal.then(terminal => {
+      if (terminal && !ended && !stopping) void stop(undefined, "fetch terminated", true);
     });
     void sourceClosed.then(terminal => {
       if (!ended && !stopping && terminal.outcome !== "ok") void stop(terminal, "fetch terminated");

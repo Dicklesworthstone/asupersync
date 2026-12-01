@@ -372,6 +372,79 @@ test("scope drain cancels a parked parser without spawning another task", { time
   assert.equal(f.calls.spawn.length, 1);
 });
 
+test("external cancellation survives converting the fetch body before creating its parser", { timeout: 3000 }, async (t) => {
+  const f = await fixture(t, { body: new ReadableStream() });
+  const fetch = f.start().value;
+  assert.equal(fetch.toReadableStream().outcome, "ok");
+  const events = sse(f, fetch);
+  const cancellation = await fetch.cancel("owner stopped an already-converted body");
+  assert.equal(cancellation.outcome, "cancelled");
+  const plain = value => JSON.parse(JSON.stringify(value));
+  assert.deepEqual(plain(await events.closed), plain(cancellation));
+  await assert.rejects(events.readable.getReader().read(), error => {
+    assert.deepEqual(plain(error.cause), plain(cancellation));
+    return true;
+  });
+  assert.equal((await fetch.retire()).outcome, "ok");
+  assert.equal(f.calls.join.length, 1);
+});
+
+test("an already-errored reader cannot manufacture cleanup failure before a delayed cancellation receipt", { timeout: 3000 }, async (t) => {
+  const f = await fixture(t), terminal = deferred();
+  const sourceError = new Error("the source was already cancelled");
+  let retired = 0, cancelCallbacks = 0;
+  const body = new ReadableStream({
+    start(controller) { controller.error(sourceError); },
+    cancel() { cancelCallbacks += 1; },
+  });
+  const source = {
+    response: async () => ok({ status: 200, headers: [["content-type", "text/event-stream"]] }),
+    toReadableStream: () => ok(body),
+    closed: terminal.promise,
+    retire() { retired += 1; return terminal.promise.then(() => ok(undefined)); },
+  };
+  const events = sse(f, source);
+  let ended = false;
+  void events.closed.then(() => { ended = true; });
+  await turn();
+  assert.equal(retired, 1, "idle reader failure starts independent retirement");
+  assert.equal(ended, false, "the authoritative source receipt still owns completion");
+  const cancellation = { outcome: "cancelled", cancellation: {
+    kind: "scope_close", phase: "completed", origin_region: "fixture", origin_task: null,
+    timestamp_nanos: 0, message: "owner stopped", truncated: false,
+  } };
+  terminal.resolve(cancellation);
+  const plain = value => JSON.parse(JSON.stringify(value));
+  assert.deepEqual(plain(await events.closed), plain(cancellation));
+  assert.equal(cancelCallbacks, 0, "an errored native stream never runs its cancel callback");
+  await assert.rejects(events.readable.getReader().read(), error => {
+    assert.deepEqual(plain(error.cause), plain(cancellation));
+    return true;
+  });
+});
+
+test("a new native cancellation failure still refuses record cleanup", { timeout: 3000 }, async (t) => {
+  const f = await fixture(t), terminal = deferred();
+  let cancelled = 0;
+  const body = new ReadableStream({ cancel() {
+    cancelled += 1;
+    terminal.resolve({ outcome: "cancelled", cancellation: {
+      kind: "fetch_cancel", phase: "completed", origin_region: "fixture", origin_task: null,
+      timestamp_nanos: 0, message: "consumer stopped", truncated: false,
+    } });
+    throw new Error("underlying cleanup failed");
+  } });
+  const source = {
+    response: async () => ok({ status: 200, headers: [["content-type", "text/event-stream"]] }),
+    toReadableStream: () => ok(body), closed: terminal.promise,
+    retire: () => terminal.promise.then(() => ok(undefined)),
+  };
+  const events = sse(f, source);
+  await expectFailure(events.readable.cancel(), /fetch record cleanup failed/);
+  assert.equal((await events.closed).outcome, "err");
+  assert.equal(cancelled, 1);
+});
+
 test("idle source failure is observed without a record pull", { timeout: 3000 }, async (t) => {
   let source;
   const f = await fixture(t, { body: new ReadableStream({ start(c) { source = c; } }) }), events = sse(f);
