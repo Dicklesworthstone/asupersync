@@ -7,11 +7,11 @@ use asupersync::cx::worker_readiness::{WorkerReadinessError, WorkerReadinessPhas
 use asupersync::cx::{ChildRegionSpec, Cx, DynamicSupervisorConfig, DynamicWorkerConfig};
 use asupersync::io::{AsyncReadExt, AsyncWriteExt};
 use asupersync::net::TcpStream;
-use asupersync::runtime::RuntimeBuilder;
+use asupersync::runtime::{Runtime, RuntimeBuilder};
 use asupersync::supervision::{
     BackoffStrategy, ManagedGeneration, ManagedRestartMode, SupervisionConfig,
 };
-use asupersync::types::{Budget, Outcome};
+use asupersync::types::{Budget, CancelKind, Outcome};
 use std::collections::VecDeque;
 use std::future::{Future, poll_fn};
 use std::io::{Read, Write};
@@ -159,6 +159,88 @@ async fn start_and_cancel_observer(cx: Cx) {
     assert_eq!(readiness.state().phase, WorkerReadinessPhase::Closed);
     assert!(supervisor.shutdown().await.close.is_ok());
     peer.join().unwrap();
+}
+
+async fn request_deadline_only_cancels_the_observer(cx: Cx) {
+    let (initialized, mut init_witness) = oneshot::channel();
+    let (release, incoming) = oneshot::channel::<()>();
+    let startup = Arc::new(Mutex::new(Some((initialized, incoming))));
+    let (finish, finishing) = oneshot::channel::<()>();
+    let finishing = Arc::new(Mutex::new(Some(finishing)));
+    let runs = Arc::new(AtomicUsize::new(0));
+    let run_count = Arc::clone(&runs);
+    let mut supervisor = cx
+        .open_dynamic_supervisor::<&'static str>(DynamicSupervisorConfig::new(1))
+        .await
+        .unwrap();
+    let (id, readiness) = supervisor
+        .start_initialized_worker(
+            "independent-observer-deadline",
+            policy(ManagedRestartMode::Temporary),
+            move |worker, _| {
+                let (initialized, mut incoming) = startup.lock().unwrap().take().unwrap();
+                async move {
+                    witness_pending(incoming.recv(&worker), initialized)
+                        .await
+                        .unwrap();
+                    assert!(!worker.is_cancel_requested());
+                    Outcome::Ok(())
+                }
+            },
+            move |worker, _, ()| {
+                run_count.fetch_add(1, Ordering::SeqCst);
+                let mut finishing = finishing.lock().unwrap().take().unwrap();
+                async move {
+                    finishing.recv(&worker).await.unwrap();
+                    assert!(!worker.is_cancel_requested());
+                    Outcome::Ok(())
+                }
+            },
+        )
+        .await
+        .unwrap();
+    init_witness.recv(&cx).await.unwrap();
+    assert_eq!(readiness.state().phase, WorkerReadinessPhase::Initializing);
+
+    let observed = readiness.clone();
+    let (parked, mut observer_witness) = oneshot::channel();
+    let mut observer_task = cx
+        .spawn(move |poller| async move {
+            assert!(poller.budget().deadline.is_none());
+            // This public runtime-bound operation context is not admitted as
+            // a task. Its budget therefore has no scheduler-owned timer, and
+            // the poller's infinite budget must not replace it.
+            let observer = Runtime::current_handle()
+                .unwrap()
+                .request_cx_with_budget(
+                    Budget::INFINITE
+                        .with_deadline(poller.now().saturating_add_nanos(1_000_000_000)),
+                );
+            let result = witness_pending(observed.wait_ready(&observer), parked).await;
+            assert_eq!(result.unwrap_err(), WorkerReadinessError::Cancelled);
+            assert_eq!(observer.cancel_reason().unwrap().kind, CancelKind::Deadline);
+            assert!(!poller.is_cancel_requested());
+        })
+        .unwrap();
+    observer_witness.recv(&cx).await.unwrap();
+    // No startup/readiness event is produced between the witnessed Pending
+    // and this join. Only the operation context's deadline can wake the wait.
+    observer_task.join(&cx).await.unwrap();
+    assert_eq!(readiness.state().phase, WorkerReadinessPhase::Initializing);
+    assert_eq!(runs.load(Ordering::SeqCst), 0);
+    assert!(!cx.is_cancel_requested());
+
+    release.send_blocking(()).unwrap();
+    let ready = readiness.wait_ready(&cx).await.unwrap();
+    assert_eq!(ready.generation().number, 1);
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    finish.send_blocking(()).unwrap();
+    let completion = supervisor.wait_child(&id).await.unwrap();
+    assert!(completion.close.is_ok());
+    let report = completion.supervisor.unwrap();
+    assert_eq!((report.started, report.joined), (1, 1));
+    assert!(report.children[0].outcome.is_ok());
+    assert!(supervisor.shutdown().await.close.is_ok());
 }
 
 async fn restart_after_descendant_drain(cx: Cx) {
@@ -406,6 +488,7 @@ fn journey(multithread: bool, scenario: u8) {
                     0 => start_and_cancel_observer(cx).await,
                     1 => restart_after_descendant_drain(cx).await,
                     2 => cancelled_initialization_still_hands_off_state(cx).await,
+                    3 => request_deadline_only_cancels_the_observer(cx).await,
                     _ => unreachable!(),
                 }
             })
@@ -455,4 +538,14 @@ fn late_state_after_startup_cancellation_current_thread() {
 #[test]
 fn late_state_after_startup_cancellation_two_workers() {
     bounded(true, 2);
+}
+
+#[test]
+fn request_context_readiness_deadline_current_thread() {
+    bounded(false, 3);
+}
+
+#[test]
+fn request_context_readiness_deadline_two_workers() {
+    bounded(true, 3);
 }
