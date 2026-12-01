@@ -230,6 +230,42 @@ export interface BrowserTaskMapOptions extends BrowserScopeOptions {
 
 export type BrowserTaskMapper<T, R> = (value: T, index: number, signal: AbortSignal) => R | PromiseLike<R>;
 
+/** A producer whose terminal receipt also joins work outside its readable. */
+export interface BrowserTaskStreamSource<T> {
+  readonly readable: ReadableStream<T>;
+  readonly closed: Promise<BrowserOutcome<void>>;
+  /** Join producer cleanup; a failed receipt must remain retryable here. */
+  cancel(reason?: string): Promise<BrowserOutcome<void>>;
+}
+
+export interface BrowserTaskStreamOptions extends BrowserTaskMapOptions {
+  /** Maximum admitted values, default Number.MAX_SAFE_INTEGER. An extra read may discover overflow or EOF. */
+  maxInputs?: number;
+}
+
+export type BrowserTaskStreamFailure = Exclude<BrowserOutcome<never>, { outcome: "ok" }>;
+
+/** The strongest terminal outcome, with all observed independent failures. */
+export type BrowserTaskStreamCompletion = BrowserOutcome<void> & {
+  readonly failures: readonly BrowserTaskStreamFailure[];
+};
+
+export interface BrowserTaskStreamHandle<T> extends BrowserTaskStreamSource<T> {
+  readonly closed: Promise<BrowserTaskStreamCompletion>;
+}
+
+/** A failed stream read or consumer cancellation attempt, with its receipt. */
+export class BrowserTaskStreamError extends Error {
+  readonly code = "ASUPERSYNC_BROWSER_TASK_STREAM_FAILED";
+  declare readonly outcome: BrowserTaskStreamCompletion;
+
+  constructor(outcome: BrowserTaskStreamCompletion) {
+    super("Browser task stream failed; inspect outcome and retry cancel() after a retirement refusal.");
+    this.name = "BrowserTaskStreamError";
+    Object.defineProperty(this, "outcome", { value: outcome });
+  }
+}
+
 export const BROWSER_TASK_CHANNEL_LIMITS = Object.freeze({
   maxCapacity: 65_536,
   defaultCapacity: 16,
@@ -7816,6 +7852,414 @@ function startBrowserTaskMap<T, R>(
   return OutcomeFactory.ok(Object.freeze({ completed, cancel: () => owner.stop("task_map_cancel") }));
 }
 
+function startBrowserTaskStream<T, R>(
+  scope: CoreRegionHandle, version: AbiVersion | null,
+  source: ReadableStream<T> | BrowserTaskStreamSource<T>, mapper: BrowserTaskMapper<T, R>,
+  label: string | undefined, concurrency: number, maxInputs: number,
+): BrowserOutcome<BrowserTaskStreamHandle<R>> {
+  type Failure = BrowserTaskStreamFailure;
+  const invalid = (message: string) => OutcomeFactory.err("compatibility_rejected", "permanent", message) as Failure;
+  const internal = (message: string) => OutcomeFactory.err("internal_failure", "unknown", message) as Failure;
+  if (typeof mapper !== "function" || (label !== undefined && typeof label !== "string")
+      || !Number.isInteger(concurrency) || concurrency < 1 || concurrency > BROWSER_TASK_MAP_LIMITS.maxConcurrency
+      || !Number.isSafeInteger(maxInputs) || maxInputs < 1) {
+    return invalid("Task stream mapping requires a mapper, concurrency in 1..64, a positive safe maxInputs and an optional string label.");
+  }
+  const scopeKey = browserWebTransportStateKey(scope);
+  const unavailable = () => !browserMessageScopeIsTracked(scopeKey) || browserOwnerIsClosing(scopeKey);
+  if (unavailable()) return OutcomeFactory.err("capability_denied", "transient", "Task stream owner is closing or unavailable.");
+  const streamClass = typeof ReadableStream === "function" ? ReadableStream : null;
+  const getReader = streamClass?.prototype.getReader;
+  const locked = streamClass && Object.getOwnPropertyDescriptor(streamClass.prototype, "locked")?.get;
+  if (!streamClass || !getReader || !locked) return invalid("Task stream mapping requires native ReadableStream support.");
+  let input: ReadableStream<T>, producer: BrowserTaskStreamSource<T> | null = null;
+  let producerClosed: Promise<BrowserOutcome<void>> | null = null;
+  let cancelProducer: ((reason?: string) => Promise<BrowserOutcome<void>>) | null = null;
+  let reader: ReadableStreamDefaultReader<T> | null = null;
+  let read!: () => Promise<ReadableStreamReadResult<T>>;
+  let cancelReader!: () => Promise<void>;
+  let releaseReader!: () => void;
+  let readerTerminal!: Promise<{ readonly error: unknown } | null>;
+  let scheduleTurn: ((callback: () => void) => unknown) | null = null;
+  let clearTurn: ((handle: unknown) => void) | null = null;
+  // Producer receipts remain exact objects, but malformed providers may not
+  // turn arbitrary values (or a non-unit success) into accepted retirement.
+  function checked(value: BrowserOutcome<void>): BrowserOutcome<void> {
+    try {
+      if (value?.outcome === "ok" && value.value === undefined) return value;
+      if (value?.outcome === "panicked" && typeof value.message === "string") return value;
+      if (value?.outcome === "err" && typeof value.failure?.code === "string"
+          && typeof value.failure.message === "string" && typeof value.failure.recoverability === "string") return value;
+      if (value?.outcome === "cancelled" && typeof value.cancellation?.kind === "string") return value;
+    } catch { /* A provider getter is not a trusted terminal receipt. */ }
+    return invalid("Task stream producer returned an invalid terminal or cleanup receipt.");
+  }
+  try {
+    let native = false;
+    try { Reflect.apply(locked, source, []); native = true; } catch { /* Check the explicit producer contract below. */ }
+    if (native) input = source as ReadableStream<T>;
+    else {
+      producer = source as BrowserTaskStreamSource<T>;
+      input = producer.readable;
+      const terminal = producer.closed, cancel = producer.cancel;
+      if (!terminal || typeof terminal.then !== "function" || typeof cancel !== "function") throw new TypeError();
+      producerClosed = Promise.resolve(terminal).then(checked,
+        () => internal("Task stream producer completion rejected."));
+      cancelProducer = reason => Reflect.apply(cancel, producer, [reason]) as Promise<BrowserOutcome<void>>;
+    }
+    if (Reflect.apply(locked, input, [])) throw new TypeError();
+    const host = defaultGlobalObject(), schedule = host?.setTimeout, clear = host?.clearTimeout;
+    if (typeof schedule === "function" && typeof clear === "function") {
+      scheduleTurn = callback => Reflect.apply(schedule, host, [callback, 0]);
+      clearTurn = handle => { Reflect.apply(clear, host, [handle]); };
+    }
+    if (unavailable()) return OutcomeFactory.err("capability_denied", "transient", "Task stream owner is closing or unavailable.");
+    reader = Reflect.apply(getReader, input, []) as ReadableStreamDefaultReader<T>;
+    const prototype = Object.getPrototypeOf(reader) as ReadableStreamDefaultReader<T>;
+    const nativeRead = prototype.read, nativeCancel = prototype.cancel, nativeRelease = prototype.releaseLock;
+    const nativeClosed = Object.getOwnPropertyDescriptor(prototype, "closed")?.get;
+    releaseReader = () => { Reflect.apply(nativeRelease, reader, []); };
+    if (!nativeClosed || typeof nativeRead !== "function" || typeof nativeCancel !== "function"
+        || typeof nativeRelease !== "function") throw new TypeError();
+    read = () => Reflect.apply(nativeRead, reader, []) as Promise<ReadableStreamReadResult<T>>;
+    cancelReader = () => Reflect.apply(nativeCancel, reader, ["Browser task stream retired."]) as Promise<void>;
+    readerTerminal = Promise.resolve(Reflect.apply(nativeClosed, reader, []) as Promise<void>)
+      .then(() => null, error => ({ error }));
+  } catch {
+    try { releaseReader?.(); } catch { /* No task or producer callback was admitted. */ }
+    return invalid("Task stream mapping requires an unlocked native ReadableStream or an explicit readable/closed/cancel producer.");
+  }
+  interface Member {
+    handle: BrowserOperationHandle<R>;
+    terminal: Promise<BrowserOutcome<R>>;
+    outcome?: BrowserOutcome<R>;
+    expectedCancellation: boolean;
+    cleanup: Promise<BrowserOutcome<void>> | null;
+  }
+  interface AdmissionTurn {
+    handle: unknown;
+    armed: boolean;
+    disposed: boolean;
+    clearing: boolean;
+    refusal: Failure | null;
+  }
+  const members = new Map<number, Member>();
+  const failures: Failure[] = [];
+  const failureOrigins = new Set<unknown>();
+  const rank = (outcome: Failure) => outcome.outcome === "panicked" ? 3 : outcome.outcome === "cancelled" ? 2 : 1;
+  let failure: Failure | null = null;
+  let nextIndex = 0, nextOutput = 0, readyAdmissions = 0;
+  let started = false, sourceDone = false, stopping = false, finished = false, published = false;
+  let pumping = false, consumerCancelled = false, readerReleased = false;
+  let pendingRead: Promise<void> | null = null;
+  let nativeCancellation: Promise<Failure | null> | null = null;
+  let producerCancellation: Promise<BrowserOutcome<void>> | null = null;
+  let producerOutcome: BrowserOutcome<void> | null = null;
+  let producerCancelOutcome: BrowserOutcome<void> | null = null;
+  let producerWake: (() => void) | null = null;
+  let hostTurn: AdmissionTurn | null = null;
+  let attempt: Promise<BrowserOutcome<void>> | null = null;
+  let demand: (() => void) | null = null;
+  let controller!: ReadableStreamDefaultController<R>;
+  let publish!: (outcome: BrowserTaskStreamCompletion) => void;
+  const closed = new Promise<BrowserTaskStreamCompletion>(resolve => { publish = resolve; });
+  function note(outcome: Failure, prefer = false, origin: unknown = outcome): void {
+    if (published) return;
+    // Repeated refusal attempts at the same resource do not grow retained
+    // diagnostics without bound while an independent producer is still live.
+    if (!failureOrigins.has(origin)) {
+      failureOrigins.add(origin);
+      if (!failures.includes(outcome)) failures.push(outcome);
+    }
+    if (!failure || rank(outcome) > rank(failure) || prefer && rank(outcome) === rank(failure)) failure = outcome;
+  }
+  function observeMember(member: Member, outcome: BrowserOutcome<R>): void {
+    member.outcome = outcome;
+    if (outcome.outcome !== "ok" && !(member.expectedCancellation && outcome.outcome === "cancelled"
+        && outcome.cancellation.kind === "operation_cancel")) note(outcome);
+  }
+  function cancelMember(member: Member): Promise<BrowserOutcome<void>> {
+    if (member.cleanup) return member.cleanup;
+    member.expectedCancellation ||= member.outcome === undefined;
+    let resolve!: (outcome: BrowserOutcome<void>) => void;
+    member.cleanup = new Promise(done => { resolve = done; });
+    try { void Promise.resolve(member.handle.cancel()).then(resolve, () => resolve(internal("Task stream mapper retirement rejected."))); }
+    catch { resolve(internal("Task stream mapper retirement threw.")); }
+    return member.cleanup;
+  }
+  function disposeHostTurn(retry = false): Failure | null {
+    const turn = hostTurn;
+    if (!turn) return null;
+    turn.disposed = true;
+    if (turn.armed && !turn.clearing && (turn.refusal === null || retry)) {
+      turn.clearing = true;
+      try {
+        clearTurn!(turn.handle);
+        turn.refusal = null;
+        if (hostTurn === turn) hostTurn = null;
+      } catch {
+        turn.refusal = internal("Task stream scheduling cleanup failed; retry cancellation or owner closeAsync.");
+      } finally { turn.clearing = false; }
+    }
+    return turn.refusal;
+  }
+  function beginCancellation(retry: boolean): void {
+    stopping = true;
+    const timerRefusal = disposeHostTurn(retry);
+    if (timerRefusal) note(timerRefusal, false, "scheduler");
+    // Publish both receipts before invoking either provider. A producer may
+    // require native cancellation to start before its independent join resolves.
+    nativeCancellation ??= Promise.resolve().then(cancelReader).then(() => null, async error => {
+      const terminal = await readerTerminal;
+      // Native cancellation of an already-errored stream only rethrows that
+      // stored source error. It is not a new failure of a cleanup callback.
+      return terminal && Object.is(terminal.error, error) ? null : internal("Task stream native source cancellation rejected.");
+    });
+    if (cancelProducer && producerCancellation === null) {
+      producerCancelOutcome = null;
+      producerCancellation = Promise.resolve().then(() => cancelProducer!("Browser task stream retired."))
+        .then(checked, () => internal("Task stream producer cancellation rejected.")).then(outcome => {
+          producerCancelOutcome = outcome;
+          wakeProducer();
+          return outcome;
+        });
+    }
+    for (const member of members.values()) cancelMember(member);
+  }
+  function wakeProducer(): void {
+    const wake = producerWake;
+    producerWake = null;
+    wake?.();
+  }
+  async function joinProducer(): Promise<BrowserOutcome<void> | null> {
+    if (!producerClosed) return OutcomeFactory.ok(undefined);
+    for (;;) {
+      if (producerOutcome) return producerOutcome;
+      // A refused cancellation is actionable even if the producer cannot
+      // publish closed until its next cleanup attempt. Keep the owner and the
+      // terminal promise pending, but do not make cancel()/closeAsync() hang.
+      if (stopping && producerCancelOutcome && producerCancelOutcome.outcome !== "ok"
+          && producerCancelOutcome.outcome !== "cancelled") return null;
+      await new Promise<void>(resolve => { producerWake = resolve; });
+    }
+  }
+  function completionSnapshot(): BrowserTaskStreamCompletion {
+    return Object.freeze(Object.defineProperty({ ...(failure ?? OutcomeFactory.ok(undefined)) }, "failures", {
+      value: Object.freeze(failures.slice()), enumerable: false,
+    })) as BrowserTaskStreamCompletion;
+  }
+  function publishTerminal(): void {
+    if (published) return;
+    published = true;
+    const outcome = completionSnapshot();
+    if (!consumerCancelled) {
+      if (outcome.outcome === "ok") controller.close();
+      else controller.error(new BrowserTaskStreamError(outcome));
+    }
+    const wake = demand;
+    demand = null;
+    wake?.();
+    publish(outcome);
+  }
+  function retire(cancel = false, retry = false): Promise<BrowserOutcome<void>> {
+    if (finished) return Promise.resolve(OutcomeFactory.ok(undefined));
+    // Even an EOF drain waiting for producer.closed must remain cancellable.
+    if (attempt) {
+      if (cancel) beginCancellation(retry);
+      return attempt;
+    }
+    let resolve!: (outcome: BrowserOutcome<void>) => void;
+    const current = new Promise<BrowserOutcome<void>>(done => { resolve = done; });
+    attempt = current;
+    if (cancel) beginCancellation(retry);
+    void (async () => {
+      await Promise.resolve(); // Include a task whose admission reentered owner close.
+      let receipt: BrowserOutcome<void>;
+      try {
+        const terminal = await joinProducer();
+        if (terminal && terminal.outcome !== "ok" && !(stopping && terminal.outcome === "cancelled")) note(terminal, true);
+        // Source closure or callback failure may have started cancellation
+        // while the independent producer receipt was pending.
+        await pendingRead;
+        const pending = [...members.values()];
+        const cancellations = stopping ? await Promise.all(pending.map(cancelMember)) : [];
+        const outcomes = await Promise.all(pending.map(member => member.terminal));
+        for (let index = 0; index < pending.length; index += 1) observeMember(pending[index]!, outcomes[index]!);
+        const producerReceipt = producerCancellation ? await producerCancellation : OutcomeFactory.ok(undefined);
+        let refused: Failure | null = disposeHostTurn(false);
+        const refuse = (outcome: Failure, origin: unknown = outcome) => {
+          note(outcome, false, origin);
+          if (!refused || rank(outcome) > rank(refused)) refused = outcome;
+        };
+        if (refused) note(refused, false, "scheduler");
+        for (let index = 0; index < cancellations.length; index += 1) {
+          const result = cancellations[index]!;
+          if (result.outcome !== "ok") refuse(result, pending[index]);
+        }
+        if (producerReceipt.outcome !== "ok" && producerReceipt.outcome !== "cancelled") refuse(producerReceipt, "producer_cleanup");
+        if (terminal === null) {
+          receipt = refused ?? internal("Task stream producer has not confirmed retirement.");
+        } else {
+          const nativeRefusal = nativeCancellation ? await nativeCancellation : null;
+          if (nativeRefusal) {
+            note(nativeRefusal);
+            // An explicit producer's accepted cleanup receipt can prove its
+            // independent work retired even if the native adapter rejected.
+            if (!cancelProducer || producerReceipt.outcome !== "ok") refuse(nativeRefusal);
+          }
+          if (!readerReleased) {
+            try { releaseReader(); readerReleased = true; }
+            catch { refuse(internal("Task stream input lock release failed."), "reader_release"); }
+          }
+          receipt = refused ?? OutcomeFactory.ok(undefined);
+          if (receipt.outcome === "ok") {
+            finished = true;
+            members.clear();
+            BROWSER_OPERATIONS.delete(owner);
+          }
+          publishTerminal();
+        }
+      } catch {
+        receipt = internal("Task stream completion or retirement failed.");
+        note(receipt as Failure, false, "retirement");
+        publishTerminal();
+      } finally {
+        for (const member of members.values()) member.cleanup = null;
+        producerCancellation = null;
+        if (attempt === current) attempt = null;
+      }
+      resolve(receipt);
+    })();
+    return current;
+  }
+  function yieldToHost(): void {
+    const turn: AdmissionTurn = { handle: undefined, armed: false, disposed: false, clearing: false, refusal: null };
+    hostTurn = turn;
+    let installing = true, firedInline = false;
+    try {
+      turn.handle = scheduleTurn!(() => {
+        if (installing) { firedInline = true; return; }
+        if (hostTurn !== turn || turn.disposed) return;
+        hostTurn = null;
+        readyAdmissions = 0;
+        pump();
+      });
+      turn.armed = true;
+      installing = false;
+      if (firedInline) {
+        note(invalid("Task stream host scheduling must defer callbacks."));
+        void retire(true);
+      }
+      if (turn.disposed) {
+        const refused = disposeHostTurn();
+        if (refused) note(refused, false, "scheduler");
+      }
+    } catch {
+      installing = false;
+      turn.disposed = true;
+      if (hostTurn === turn) hostTurn = null;
+      note(internal("Task stream host scheduling failed."));
+      void retire(true);
+    }
+  }
+  function pump(): void {
+    if (pumping || stopping || finished) return;
+    pumping = true;
+    try {
+      const member = members.get(nextOutput);
+      if (demand && member?.outcome?.outcome === "ok") {
+        const wake = demand;
+        demand = null;
+        members.delete(nextOutput++);
+        controller.enqueue(member.outcome.value);
+        wake();
+      }
+      if (sourceDone && members.size === 0) { void retire(); return; }
+      // One pending read owns one window credit. Retired but unread mapper
+      // results retain their credits, including behind a slow first mapper.
+      if (!started || sourceDone || pendingRead || hostTurn || members.size >= concurrency) return;
+      if (scheduleTurn && readyAdmissions >= 64) { yieldToHost(); return; }
+      const current = Promise.resolve().then(() => stopping ? { done: true as const, value: undefined } : read()).then(result => {
+        if (stopping || finished) return;
+        if (result.done) { sourceDone = true; return; }
+        if (nextIndex >= maxInputs) { note(invalid("Task stream source exceeded maxInputs; the extra value was not admitted.")); void retire(true); return; }
+        const index = nextIndex++, value = result.value;
+        readyAdmissions += 1;
+        const admitted = startBrowserOperation(scope, version, signal => mapper(value, index, signal),
+          (label ?? "browser-task-stream") + ":" + index);
+        if (admitted.outcome !== "ok") { note(admitted); void retire(true); return; }
+        const member: Member = {
+          handle: admitted.value, terminal: admitted.value.completed.catch(() => internal("Task stream mapper completion rejected.")),
+          expectedCancellation: false, cleanup: null,
+        };
+        members.set(index, member);
+        if (stopping) cancelMember(member);
+        void member.terminal.then(outcome => {
+          observeMember(member, outcome);
+          if (stopping) return;
+          if (outcome.outcome !== "ok") { void retire(true); return; }
+          pump();
+        });
+      }, () => {
+        if (!stopping && !finished) {
+          note(internal("Task stream source read failed."));
+          void retire(true);
+        }
+      }).finally(() => {
+        if (pendingRead === current) pendingRead = null;
+        pump();
+      });
+      pendingRead = current;
+    } catch {
+      note(internal("Task stream input admission or output delivery failed."));
+      void retire(true);
+    } finally { pumping = false; }
+  }
+  const owner: BrowserOperationOwner = {
+    ancestry: browserOwnerAncestry(scopeKey),
+    stop(kind) {
+      if (!finished && !published) note(OutcomeFactory.cancelled({
+        kind, phase: "completed", origin_region: scopeKey, origin_task: null,
+        timestamp_nanos: 0, message: "Browser task stream cancelled.", truncated: false,
+      }) as Failure, false, "owner");
+      return retire(true, true);
+    },
+  };
+  const readable = new streamClass<R>({
+    start(value) { controller = value; },
+    pull() {
+      started = true;
+      return new Promise<void>(resolve => { demand = resolve; pump(); });
+    },
+    async cancel() {
+      consumerCancelled = true;
+      const receipt = await owner.stop("task_stream_consumer_cancel");
+      if (receipt.outcome !== "ok" && !published) throw new BrowserTaskStreamError(completionSnapshot());
+      const outcome = await closed;
+      if (receipt.outcome !== "ok" || outcome.failures.some(value => value.outcome === "err" || value.outcome === "panicked")) {
+        throw new BrowserTaskStreamError(outcome);
+      }
+    },
+  }, { highWaterMark: 0 });
+  BROWSER_OPERATIONS.add(owner);
+  void readerTerminal.then(terminal => {
+    if (terminal && !readerReleased && !stopping && !finished) {
+      note(internal("Task stream source read failed."));
+      void retire(true);
+    }
+  });
+  if (producerClosed) void producerClosed.then(outcome => {
+    producerOutcome = outcome;
+    wakeProducer();
+    if (outcome.outcome !== "ok") {
+      if (!(stopping && outcome.outcome === "cancelled")) note(outcome, true);
+      if (!stopping && !finished) void retire(true);
+    }
+  });
+  if (unavailable()) void owner.stop("scope_close");
+  return OutcomeFactory.ok(Object.freeze({ readable, closed, cancel: () => owner.stop("task_stream_cancel") }));
+}
+
 function startBrowserTaskChannel<T>(
   scope: CoreRegionHandle, version: AbiVersion | null, label: string | undefined,
   capacity: number, maxPendingSends: number, maxPendingReceives: number,
@@ -9071,6 +9515,59 @@ export class RegionHandle {
         concurrency === undefined ? BROWSER_TASK_MAP_LIMITS.defaultConcurrency : concurrency);
     } catch {
       return OutcomeFactory.err("compatibility_rejected", "permanent", "Task mapping requires a valid SDK region, input array, mapper and options.");
+    }
+  }
+
+  /**
+   * Map a live native stream through independently owned tasks, yielding
+   * results incrementally in input order. The first consumer pull starts
+   * admission. A pending source read, active mapper and unread result each
+   * retain one of concurrency credits (default 4, maximum 64); a slow first
+   * mapper therefore bounds the entire reorder window. Output has no extra
+   * internal queue. Ordinary values retain their identity, including undefined
+   * and Outcome-shaped payloads. No mapper runs during this method call.
+   *
+   * The source can also be { readable, closed, cancel }: its closed receipt
+   * must join independent producer work, and cancel must join cleanup, with
+   * refused cleanup retryable. EOF alone never overrides that receipt. A raw
+   * ReadableStream joins only its native read/cancel hooks, not hidden producer
+   * work. Arbitrary async iterators are not accepted: an uncooperative next()
+   * cannot be interrupted by iterator.return(). Mapper work must observe its
+   * private AbortSignal and return all asynchronous work that must be joined.
+   *
+   * Cancellation, consumer exit, mapper/source failure and owner close fence
+   * admission, cancel the input and all active mappers, and join their cleanup.
+   * closed publishes after those joins; output reads reject with
+   * BrowserTaskStreamError exposing the same receipt. Failure severity follows
+   * Panicked > Cancelled > Err, with independent failures retained in failures.
+   * Refused retirement retains ownership for cancel()/closeAsync() retry and
+   * never reruns a mapper. Already consumed results cannot be rolled back.
+   * If independent producer cleanup refuses before closed settles, cancel()
+   * returns that refusal while closed remains pending until retirement joins.
+   *
+   * maxInputs limits admitted values (default Number.MAX_SAFE_INTEGER); one
+   * extra source read can distinguish EOF from overflow, but its extra value
+   * never receives a task or mapper invocation. Continuously ready admission
+   * yields through one owned host timer every 64 inputs when timers exist.
+   * Value byte sizes and buffering inside the supplied source remain the
+   * caller's responsibility.
+   */
+  mapTaskStream<T, R>(
+    source: ReadableStream<T> | BrowserTaskStreamSource<T>,
+    mapper: BrowserTaskMapper<T, R>,
+    options: BrowserTaskStreamOptions = {},
+  ): BrowserOutcome<BrowserTaskStreamHandle<R>> {
+    const lane = this.runtime?.laneAvailabilityOutcome("map a stream of region-owned browser operations");
+    if (lane) return lane;
+    try {
+      const scope = snapshotRegionHandle(this.core);
+      const version = snapshotOwnerCloseVersion(options.consumerVersion ?? this.consumerVersion);
+      const concurrency = options.concurrency, maxInputs = options.maxInputs;
+      return startBrowserTaskStream(scope, version, source, mapper, options.label,
+        concurrency === undefined ? BROWSER_TASK_MAP_LIMITS.defaultConcurrency : concurrency,
+        maxInputs === undefined ? Number.MAX_SAFE_INTEGER : maxInputs);
+    } catch {
+      return OutcomeFactory.err("compatibility_rejected", "permanent", "Task stream mapping requires a valid SDK region, source, mapper and options.");
     }
   }
 
