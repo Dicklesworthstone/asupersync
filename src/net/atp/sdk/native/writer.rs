@@ -14,12 +14,12 @@ pub use checkpoint::{NativeCheckpointWriter, NativeCheckpointWriterTerminal};
 
 use super::super::{NativeTransferClient, NativeTransferError};
 use super::{
-    MAX_UPLOAD_BUFFER, NativeUploadError, NativeUploadOptions, NativeUploadReport,
-    NativeUploadTask, SpoolObserver, validate_upload,
+    MAX_UPLOAD_BUFFER, NativeUploadError, NativeUploadOptions, NativeUploadReport, SpoolObserver,
+    validate_upload,
 };
 use crate::cx::{Cx, Scope};
 use crate::io::{AsyncRead, AsyncWrite, ReadBuf};
-use crate::runtime::JoinError;
+use crate::runtime::{JoinError, TaskHandle};
 use crate::types::{CancelReason, Policy};
 use parking_lot::Mutex;
 use std::collections::VecDeque;
@@ -34,6 +34,9 @@ use std::task::{Context, Poll, Waker};
 ///
 /// Local cleanup failure does not erase a successful peer receipt. A runtime
 /// rejection before execution can have a join error without an upload report.
+/// If late cancellation rejects a report the worker already returned, this
+/// remains the canonical join error; inspect
+/// [`NativeUploadWriter::retained_report`] for the independent upload result.
 pub type NativeUploadWriterTerminal = Result<NativeUploadReport, JoinError>;
 
 #[derive(Debug, Default)]
@@ -255,8 +258,10 @@ impl Drop for InputReader {
 #[must_use = "finish or cancel_and_wait the upload; dropping requests cancellation, not delivery"]
 pub struct NativeUploadWriter {
     input: Arc<Input>,
-    worker: NativeUploadTask,
+    worker: TaskHandle<()>,
+    completed: Arc<Mutex<Option<NativeUploadReport>>>,
     terminal: Option<NativeUploadWriterTerminal>,
+    late_report: Option<NativeUploadReport>,
 }
 
 impl NativeTransferClient {
@@ -284,32 +289,48 @@ impl NativeTransferClient {
         let input = Input::new(self.shared.config.chunk_size.min(MAX_UPLOAD_BUFFER));
         let reader = InputReader(Arc::clone(&input));
         let observer: Arc<dyn SpoolObserver> = input.clone();
-        let worker = cx
-            .spawn_in(scope, move |child| {
-                let future: Pin<Box<dyn Future<Output = NativeUploadReport> + Send>> =
-                    Box::pin(async move {
-                        Self::upload_admitted(
-                            &child,
-                            remote,
-                            options,
-                            reader,
-                            admission,
-                            Some(observer),
-                        )
-                        .await
-                    });
-                future
-            })
-            .map_err(NativeTransferError::Spawn)?;
-        Ok(NativeUploadWriter {
-            input,
-            worker,
-            terminal: None,
+        NativeUploadWriter::spawn_worker(cx, scope, input, move |child| async move {
+            Self::upload_admitted(&child, remote, options, reader, admission, Some(observer)).await
         })
+        .map_err(Into::into)
     }
 }
 
 impl NativeUploadWriter {
+    fn spawn_worker<P, F, Fut>(
+        cx: &Cx,
+        scope: &Scope<'_, P>,
+        input: Arc<Input>,
+        upload: F,
+    ) -> Result<Self, NativeTransferError>
+    where
+        P: Policy,
+        F: FnOnce(Cx) -> Fut + Send + 'static,
+        Fut: Future<Output = NativeUploadReport> + Send + 'static,
+    {
+        let completed = Arc::new(Mutex::new(None));
+        let worker_completed = Arc::clone(&completed);
+        let worker = cx
+            .spawn_in(scope, move |child| {
+                let future: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
+                    let report = upload(child).await;
+                    // Cleanup can finish after an unacknowledged cancellation.
+                    // Retain its report outside TaskHandle's value classification:
+                    // a cancelled join must not erase an already-known peer commit.
+                    *worker_completed.lock() = Some(report);
+                });
+                future
+            })
+            .map_err(NativeTransferError::Spawn)?;
+        Ok(Self {
+            input,
+            worker,
+            completed,
+            terminal: None,
+            late_report: None,
+        })
+    }
+
     /// Maximum unread producer bytes in the queue (not the full transport RSS).
     #[must_use]
     pub fn buffer_capacity(&self) -> usize {
@@ -347,11 +368,35 @@ impl NativeUploadWriter {
         if self.terminal.is_none() {
             match self.worker.try_join() {
                 Ok(None) => {}
-                Ok(Some(report)) => self.settle(Ok(report)),
+                Ok(Some(())) => self.settle(Ok(())),
                 Err(error) => self.settle(Err(error)),
             }
         }
         self.terminal.as_ref()
+    }
+
+    /// Inspect the upload report independently of the canonical worker result.
+    ///
+    /// Collects a ready join without blocking. On a successful join this borrows
+    /// the same report exposed by [`Self::terminal`] and [`Self::finish`]. If late
+    /// cancellation rejects the returned task value, the join remains cancelled
+    /// and this still exposes the actual upload outcome and cleanup diagnostics.
+    /// A known peer commit is not undone by that cancellation; inspect both facts
+    /// before deciding whether another attempt is appropriate.
+    ///
+    /// A report is available only after the worker retires and only if the upload
+    /// returned one, including completion of its cleanup attempt. Admission failure,
+    /// panic or a hard drop before that point can leave no report. This accessor
+    /// neither claims crash durability nor reconstructs a lost network receipt.
+    /// Repeated calls do not consume or change the retained evidence.
+    #[must_use]
+    pub fn retained_report(&mut self) -> Option<&NativeUploadReport> {
+        let _ = self.terminal();
+        match self.terminal.as_ref() {
+            Some(Ok(report)) => Some(report),
+            Some(Err(_)) => self.late_report.as_ref(),
+            None => None,
+        }
     }
 
     /// Stop accepting input and await the complete retained upload result.
@@ -369,7 +414,8 @@ impl NativeUploadWriter {
     /// Cancellation is cooperative. This wait does not abandon an in-flight OS
     /// write and cannot bound an OS operation or user poll that never returns.
     /// A transfer already underway may have published remotely; inspect the
-    /// retained outcome and reconcile before retrying.
+    /// [`Self::retained_report`] outcome even after a join error, and reconcile
+    /// before retrying.
     pub async fn cancel_and_wait(&mut self, reason: CancelReason) -> &NativeUploadWriterTerminal {
         if self.terminal().is_none() {
             // Publish attribution before another worker can observe input abort.
@@ -380,8 +426,15 @@ impl NativeUploadWriter {
         self.terminal.as_ref().expect("joined native upload")
     }
 
-    fn settle(&mut self, terminal: NativeUploadWriterTerminal) {
-        self.terminal = Some(terminal);
+    fn settle(&mut self, join: Result<(), JoinError>) {
+        let report = self.completed.lock().take();
+        self.terminal = Some(match join {
+            Ok(()) => Ok(report.expect("native upload worker returned without a report")),
+            Err(error) => {
+                self.late_report = report;
+                Err(error)
+            }
+        });
         let retired = self.input.state.lock().writer_waker.take();
         drop(retired);
     }
