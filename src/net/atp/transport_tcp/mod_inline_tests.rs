@@ -2357,6 +2357,89 @@ fn a_clean_retry_commits_after_a_refused_transfer() {
     assert_delivered(&retry, &payload, "the retry");
 }
 
+/// Rejected compressed delta records cannot mutate the existing destination,
+/// including when a known location carries corrupt bytes or an unchanged
+/// location was never requested. A clean retry still uses the intact baseline.
+#[cfg(feature = "zstd")]
+#[test]
+fn rejected_compressed_delta_preserves_the_baseline_and_allows_clean_resync() {
+    let baseline = compressible_payload(31, 4 * DEFAULT_CHUNK_SIZE);
+    let mut updated = baseline.clone();
+    let middle = 2 * DEFAULT_CHUNK_SIZE;
+    let changed = compressible_payload(32, 150_000);
+    updated[middle..middle + changed.len()].copy_from_slice(&changed);
+    let zstd = SendOptions::new().with_compression(CompressionMode::Zstd);
+    let cases: Vec<(&str, Tamper, &str)> = vec![
+        (
+            "corrupt compressed delta",
+            tamper(|frame| {
+                let (_, offset, _) = parse_data_frame(&frame).expect("delta data frame");
+                assert_eq!(offset, (2 * DEFAULT_CHUNK_SIZE) as u64);
+                let record = codec::ChunkCodec::from_bytes(
+                    frame
+                        .header
+                        .extensions
+                        .get(&codec::CHUNK_CODEC_EXTENSION)
+                        .expect("the requested delta chunk is compressed"),
+                )
+                .expect("valid codec record");
+                claimed_chunk(&frame, record.raw_len, b"not a Zstandard frame")
+            }),
+            "ObjectData chunk: compressed chunk does not decode",
+        ),
+        (
+            "unrequested compressed delta",
+            tamper(|frame| {
+                let (index, offset, payload) = parse_data_frame(&frame).expect("delta data frame");
+                assert_eq!(offset, (2 * DEFAULT_CHUNK_SIZE) as u64);
+                let record = codec::ChunkCodec::from_bytes(
+                    frame
+                        .header
+                        .extensions
+                        .get(&codec::CHUNK_CODEC_EXTENSION)
+                        .expect("the requested delta chunk is compressed"),
+                )
+                .expect("valid codec record");
+                compressed_data_frame(index, 0, record, payload).expect("unrequested chunk")
+            }),
+            "unexpected delta chunk for entry 0 offset 0",
+        ),
+    ];
+    for (number, (label, rewrite, expected)) in cases.into_iter().enumerate() {
+        let root = canonical_test_root(&format!("atp-tcp-delta-refusal-{number}"));
+        let initial = transfer_with_options(&root, &baseline, zstd, None);
+        assert_delivered(&initial, &baseline, "baseline");
+        let refused = transfer_through(&root, &updated, zstd, None, Some(rewrite));
+        assert!(refused.sent.is_err(), "{label}: sender accepted the refusal");
+        assert!(
+            matches!(
+                &refused.received,
+                Err(TransportError::Frame(message)) if message.contains(expected)
+            ),
+            "{label}: {:?}",
+            refused.received
+        );
+        assert!(refused.committed == baseline, "{label}: baseline changed");
+        let remaining: Vec<_> = std::fs::read_dir(root.join("inbox"))
+            .expect("inbox after refusal")
+            .map(|entry| entry.expect("inbox entry").file_name())
+            .collect();
+        assert_eq!(
+            remaining,
+            vec![std::ffi::OsString::from("payload.bin")],
+            "{label}: rejected delta left staging behind"
+        );
+
+        let retry = transfer_with_options(&root, &updated, zstd, None);
+        assert_delivered(&retry, &updated, label);
+        assert_eq!(
+            retry.sent.as_ref().unwrap().bytes_sent,
+            DEFAULT_CHUNK_SIZE as u64,
+            "{label}: retry should send only the changed delta chunk"
+        );
+    }
+}
+
 #[test]
 fn metadata_apply_error_is_best_effort_not_commit_fatal() {
     let cx = Cx::for_testing();

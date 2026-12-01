@@ -4528,14 +4528,19 @@ where
     })?;
     let requested_keys: BTreeSet<DeltaChunkKey> =
         request.missing_chunks.iter().map(delta_chunk_key).collect();
-    let requested_by_key: BTreeMap<DeltaChunkKey, &DeltaChunkWire> = request
+    let requested_by_location: BTreeMap<(u32, u64), u64> = request
         .missing_chunks
         .iter()
-        .map(|chunk| (delta_chunk_key(chunk), chunk))
+        .map(|chunk| ((chunk.entry_index, chunk.entry_offset), chunk.size_bytes))
         .collect();
     if requested_keys.len() != request.missing_chunks.len() {
         return Err(TransportError::Frame(
             "delta ObjectRequest contains duplicate missing chunks".to_string(),
+        ));
+    }
+    if requested_by_location.len() != request.missing_chunks.len() {
+        return Err(TransportError::Frame(
+            "delta ObjectRequest contains duplicate chunk locations".to_string(),
         ));
     }
 
@@ -4551,30 +4556,46 @@ where
     .await?;
     let mut received_keys = BTreeSet::<DeltaChunkKey>::new();
     let mut received = 0u64;
-    // No requested chunk is larger than this, so neither is a decompressed one.
-    let largest_requested = request
-        .missing_chunks
-        .iter()
-        .map(|chunk| chunk.size_bytes)
-        .max()
-        .unwrap_or(0);
+    #[cfg(feature = "zstd")]
+    let mut decode_queue = receive_codec::DecodeQueue::default();
     let mut raw_scratch = Vec::new();
     let recv_result: Result<(), TransportError> = async {
         loop {
             cx.checkpoint().map_err(|_| TransportError::Cancelled)?;
-            let frame =
+            #[cfg(feature = "zstd")]
+            let (frame, decoded) = decode_queue
+                .next_delta(cx, transport, &requested_by_location, config.idle_timeout)
+                .await?;
+            #[cfg(not(feature = "zstd"))]
+            let (frame, decoded) = (
                 with_transport_timeout(cx, config.idle_timeout, "receive frame", transport.recv())
-                    .await?;
+                    .await?,
+                None::<Vec<u8>>,
+            );
             match frame.frame_type() {
                 FrameType::ObjectData => {
                     let (entry_index, entry_offset, payload) = parse_data_frame(&frame)?;
-                    let chunk = raw_chunk(
-                        &frame,
-                        transport.chunk_codec.as_ref(),
-                        largest_requested,
-                        payload,
-                        &mut raw_scratch,
-                    )?;
+                    // Bind the allocation limit to this requested location,
+                    // including on the inline fallback path. Another, larger
+                    // chunk in the request must not increase this one's bound.
+                    let expected_bytes = requested_by_location
+                        .get(&(entry_index, entry_offset))
+                        .copied()
+                        .ok_or_else(|| {
+                            TransportError::Frame(format!(
+                                "unexpected delta chunk for entry {entry_index} offset {entry_offset}"
+                            ))
+                        })?;
+                    let chunk = match &decoded {
+                        Some(raw) => raw.as_slice(),
+                        None => raw_chunk(
+                            &frame,
+                            transport.chunk_codec.as_ref(),
+                            expected_bytes,
+                            payload,
+                            &mut raw_scratch,
+                        )?,
+                    };
                     let size_bytes = u64::try_from(chunk.len()).map_err(|_| {
                         TransportError::Frame("delta chunk length overflow".to_string())
                     })?;
@@ -4780,7 +4801,6 @@ where
         ));
     }
 
-    let _ = requested_by_key;
     Ok(ReceiveReport {
         transfer_id: manifest.transfer_id.clone(),
         bytes_received: received,
