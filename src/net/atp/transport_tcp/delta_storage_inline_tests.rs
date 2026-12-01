@@ -922,14 +922,7 @@ fn native_tcp_delta_rejects_baseline_substitution_after_request_without_publicat
             rel_path: "payload".into(),
             abs_path: source_path,
         }];
-        let delta = tcp::build_delta_manifest_from_entries(
-            content_root.clone(),
-            &entries,
-            &[tcp::EntryMetadata::default()],
-            4096,
-        )
-        .await?;
-        let manifest = tcp::TransferManifest {
+        let mut manifest = tcp::TransferManifest {
             transfer_id: tcp::transfer_id_hex(&content_root, size, 1),
             root_name: "payload".into(),
             is_directory: false,
@@ -945,8 +938,17 @@ fn native_tcp_delta_rejects_baseline_substitution_after_request_without_publicat
                 metadata: None,
                 members: Vec::new(),
             }],
-            delta_manifest: Some(delta),
+            delta_manifest: None,
         };
+        manifest.delta_manifest = tcp::build_delta_manifest_from_entries(
+            &cx,
+            &manifest,
+            &entries,
+            4096,
+            tcp::sender_manifest_payload_limit()?,
+        )
+        .await?;
+        assert!(manifest.delta_manifest.is_some(), "small delta fits");
         let stream = crate::net::TcpStream::connect(address).await?;
         let mut wire = tcp::FrameTransport::new(stream);
         let hello = tcp::json_frame(

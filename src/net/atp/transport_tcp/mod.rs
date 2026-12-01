@@ -200,7 +200,8 @@ pub struct TransferConfig {
     /// chunk-level content ids to the manifest and waits for the receiver to
     /// request either a delta chunk set, an already-in-sync no-op, or the legacy
     /// full-object transfer. The receiver falls back to the full path whenever
-    /// a safe delta cannot be proven smaller.
+    /// a safe delta cannot be proven smaller. The sender also falls back when
+    /// optional chunk detail cannot fit the bounded manifest control frame.
     pub enable_delta: bool,
     /// Receiver-side mirror (`rsync --delete`) policy for committed directory
     /// transfers. Defaults to [`MirrorPolicy::default`], which is a dry-run and
@@ -2105,65 +2106,229 @@ fn fallback_reason_label(reason: DeltaResyncFallbackReason) -> &'static str {
     }
 }
 
+/// Count serialized bytes without first allocating an oversized JSON payload.
+#[derive(Default)]
+struct JsonSizeCounter(usize);
+
+impl std::io::Write for JsonSizeCounter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_add(bytes.len())
+            .ok_or_else(|| std::io::Error::other("JSON byte count overflows usize"))?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn serialized_json_size(value: &impl Serialize) -> Result<usize, TransportError> {
+    let mut size = JsonSizeCounter::default();
+    serde_json::to_writer(&mut size, value)
+        .map_err(|error| TransportError::Control(error.to_string()))?;
+    Ok(size.0)
+}
+
+/// Reserve the actual binary header, including the commitment this sender
+/// offers. At this payload ceiling the varint width is also the maximum that
+/// an admitted manifest can need. Legacy peers simply leave this space unused.
+fn sender_manifest_payload_limit() -> Result<usize, TransportError> {
+    let mut envelope = Frame::empty(FrameType::ObjectManifest)
+        .map_err(|error| TransportError::Frame(error.to_string()))?;
+    envelope.header = crate::net::atp::protocol::frames::FrameHeader::new(
+        ProtocolVersion::CURRENT,
+        FrameType::ObjectManifest,
+        MAX_FRAME_SIZE,
+    )
+    .map_err(|error| TransportError::Frame(error.to_string()))?;
+    merkle::attach_root_v2(&mut envelope, &"00".repeat(32))
+        .map_err(|error| TransportError::Frame(error.to_string()))?;
+    Ok(usize::try_from(MAX_FRAME_SIZE)
+        .unwrap_or(usize::MAX)
+        .saturating_sub(envelope.header.encoded_len()))
+}
+
+/// Validate the chosen manifest before consuming a receiver connection. A
+/// mandatory manifest that cannot fit remains an error; optional chunk detail
+/// is declined separately rather than turning a valid full send into an error.
+fn sender_manifest_frame(manifest: &TransferManifest) -> Result<Frame, TransportError> {
+    let limit = sender_manifest_payload_limit()?;
+    let size = serialized_json_size(manifest)?;
+    if size > limit {
+        return Err(TransportError::Frame(format!(
+            "ObjectManifest JSON needs {size} bytes (max {limit} with the offered commitment); \
+             split or chunk the manifest/control payload"
+        )));
+    }
+    json_frame(FrameType::ObjectManifest, manifest)
+}
+
+#[derive(Clone, Copy)]
+struct DeltaManifestBudget {
+    remaining: usize,
+    chunks: usize,
+}
+
+impl DeltaManifestBudget {
+    fn admit(&mut self, chunk: &DeltaChunkWire) -> Result<bool, TransportError> {
+        // serde accounts for escaping and decimal widths. A content id is
+        // always 64 ASCII hex characters, so the preflight placeholder has
+        // exactly the same encoded length as a real hash.
+        let bytes = serialized_json_size(chunk)?
+            .checked_add(usize::from(self.chunks != 0))
+            .ok_or_else(|| TransportError::Frame("delta JSON byte count overflow".into()))?;
+        let Some(remaining) = self.remaining.checked_sub(bytes) else {
+            return Ok(false);
+        };
+        self.remaining = remaining;
+        self.chunks += 1;
+        Ok(true)
+    }
+}
+
+fn delta_entry_carries_content(entry: &ManifestEntry) -> bool {
+    entry.metadata.as_ref().is_none_or(|metadata| {
+        matches!(metadata.file_kind, FileKind::Regular) && metadata.hardlink_target.is_none()
+    })
+}
+
 async fn build_delta_manifest_from_entries(
-    tree_id: String,
+    cx: &Cx,
+    manifest: &TransferManifest,
     entries: &[SourceEntry],
-    metadatas: &[EntryMetadata],
     chunk_size: usize,
-) -> Result<DeltaManifestWire, TransportError> {
+    payload_limit: usize,
+) -> Result<Option<DeltaManifestWire>, TransportError> {
+    cx.checkpoint().map_err(|_| TransportError::Cancelled)?;
+    if entries.len() != manifest.entries.len() || manifest.delta_manifest.is_some() {
+        return Err(TransportError::Frame(
+            "delta source entries do not match the base transfer manifest".into(),
+        ));
+    }
     let chunk_size = chunk_size.max(1);
+    let mut delta = DeltaManifestWire {
+        schema: ATP_DELTA_CHUNK_MANIFEST_SCHEMA.to_string(),
+        tree_id: manifest.merkle_root_hex.clone(),
+        chunk_size,
+        total_size_bytes: manifest.total_bytes,
+        merkle_root_hex: "00".repeat(32),
+        chunks: Vec::new(),
+    };
+    #[derive(Serialize)]
+    struct Envelope<'a> {
+        #[serde(flatten)]
+        base: &'a TransferManifest,
+        delta_manifest: &'a DeltaManifestWire,
+    }
+    let empty_size = serialized_json_size(&Envelope {
+        base: manifest,
+        delta_manifest: &delta,
+    })?;
+    let Some(remaining) = payload_limit.checked_sub(empty_size) else {
+        return Ok(None);
+    };
+    let mut budget = DeltaManifestBudget {
+        remaining,
+        chunks: 0,
+    };
+
+    // First-pass sizes already define the transfer's integrity commitment.
+    // Admit their complete geometry without opening files or accumulating
+    // descriptors. Tiny chunk sizes and large files therefore fall back before
+    // an unbounded second hash pass or a large optional-manifest allocation.
+    let mut preflight = budget;
+    let mut stream_offset = 0u64;
+    for (source, entry) in entries.iter().zip(&manifest.entries) {
+        if source.rel_path != entry.rel_path {
+            return Err(TransportError::Frame(
+                "delta source path mapping changed".into(),
+            ));
+        }
+        if !delta_entry_carries_content(entry) {
+            continue;
+        }
+        let mut entry_offset = 0u64;
+        while entry_offset < entry.size {
+            cx.checkpoint().map_err(|_| TransportError::Cancelled)?;
+            if preflight.chunks % 256 == 0 {
+                crate::runtime::yield_now().await;
+            }
+            let size_bytes = (chunk_size as u64).min(entry.size - entry_offset);
+            let chunk = DeltaChunkWire {
+                index: u32::try_from(preflight.chunks)
+                    .map_err(|_| TransportError::Frame("delta chunk index overflow".into()))?,
+                entry_index: entry.index,
+                rel_path: entry.rel_path.clone(),
+                entry_offset,
+                stream_offset,
+                size_bytes,
+                content_id_hex: "00".repeat(32),
+            };
+            if !preflight.admit(&chunk)? {
+                return Ok(None);
+            }
+            entry_offset += size_bytes;
+            stream_offset = stream_offset
+                .checked_add(size_bytes)
+                .ok_or_else(|| TransportError::Frame("delta stream offset overflow".into()))?;
+        }
+    }
+
     let mut wire_chunks = Vec::new();
     let mut planner_chunks = Vec::new();
     let mut stream_offset = 0u64;
     let mut index = 0u32;
 
-    for (entry_index, (entry, metadata)) in entries.iter().zip(metadatas).enumerate() {
-        if !matches!(metadata.file_kind, FileKind::Regular) || metadata.hardlink_target.is_some() {
+    for (entry, expected) in entries.iter().zip(&manifest.entries) {
+        if !delta_entry_carries_content(expected) {
             continue;
         }
-        let entry_index = u32::try_from(entry_index)
-            .map_err(|_| TransportError::Frame("too many delta manifest entries".to_string()))?;
-        append_file_delta_chunks(
+        if !append_file_delta_chunks(
+            cx,
             &entry.abs_path,
-            &entry.rel_path,
-            entry_index,
+            expected,
             chunk_size,
             &mut index,
             &mut stream_offset,
             &mut wire_chunks,
             &mut planner_chunks,
+            &mut budget,
         )
-        .await?;
+        .await?
+        {
+            return Ok(None);
+        }
     }
 
-    let planner = PersistentChunkManifest::new(tree_id.clone(), planner_chunks)
+    let planner = PersistentChunkManifest::new(delta.tree_id.clone(), planner_chunks)
         .map_err(|err| TransportError::Frame(format!("build sender delta manifest: {err}")))?;
-    Ok(DeltaManifestWire {
-        schema: ATP_DELTA_CHUNK_MANIFEST_SCHEMA.to_string(),
-        tree_id,
-        chunk_size,
-        total_size_bytes: planner.total_size_bytes,
-        merkle_root_hex: planner.merkle_root.to_hex(),
-        chunks: wire_chunks,
-    })
+    delta.merkle_root_hex = planner.merkle_root.to_hex();
+    delta.chunks = wire_chunks;
+    delta_manifest_validation::validate(manifest, &delta)?;
+    Ok(Some(delta))
 }
 
 async fn append_file_delta_chunks(
+    cx: &Cx,
     path: &Path,
-    rel_path: &str,
-    entry_index: u32,
+    expected: &ManifestEntry,
     chunk_size: usize,
     next_index: &mut u32,
     stream_offset: &mut u64,
     wire_chunks: &mut Vec<DeltaChunkWire>,
     planner_chunks: &mut Vec<CasChunkRef>,
-) -> Result<(), TransportError> {
+    budget: &mut DeltaManifestBudget,
+) -> Result<bool, TransportError> {
+    cx.checkpoint().map_err(|_| TransportError::Cancelled)?;
     let mut file = crate::fs::File::open(path)
         .await
         .map_err(|err| TransportError::Source(format!("{}: {err}", path.display())))?;
     let mut entry_offset = 0u64;
     let mut buf = vec![0u8; chunk_size];
     loop {
+        cx.checkpoint().map_err(|_| TransportError::Cancelled)?;
         // A whole `chunk_size` chunk per iteration (asupersync-u4j7sr): one
         // read of `crate::fs::File` returns at most 128 KiB.
         let n = crate::net::atp::transport_common::delta::read_full_chunk(&mut file, &mut buf)
@@ -2175,7 +2340,28 @@ async fn append_file_delta_chunks(
         let bytes = &buf[..n];
         let size_bytes = u64::try_from(n)
             .map_err(|_| TransportError::Frame("delta chunk length overflow".to_string()))?;
+        let after_entry = entry_offset
+            .checked_add(size_bytes)
+            .ok_or_else(|| TransportError::Frame("delta entry offset overflow".into()))?;
+        if after_entry > expected.size {
+            return Err(TransportError::Source(format!(
+                "{}: source grew while building its delta manifest",
+                path.display()
+            )));
+        }
         let content_id = ContentId::from_bytes(bytes);
+        let wire = DeltaChunkWire {
+            index: *next_index,
+            entry_index: expected.index,
+            rel_path: expected.rel_path.clone(),
+            entry_offset,
+            stream_offset: *stream_offset,
+            size_bytes,
+            content_id_hex: content_id.to_hex(),
+        };
+        if !budget.admit(&wire)? {
+            return Ok(false);
+        }
         let chunk = CasChunkRef {
             index: *next_index,
             byte_offset: *stream_offset,
@@ -2183,26 +2369,22 @@ async fn append_file_delta_chunks(
             content_id: content_id.clone(),
         };
         planner_chunks.push(chunk);
-        wire_chunks.push(DeltaChunkWire {
-            index: *next_index,
-            entry_index,
-            rel_path: rel_path.to_string(),
-            entry_offset,
-            stream_offset: *stream_offset,
-            size_bytes,
-            content_id_hex: content_id.to_hex(),
-        });
+        wire_chunks.push(wire);
         *next_index = (*next_index)
             .checked_add(1)
             .ok_or_else(|| TransportError::Frame("delta chunk index overflow".to_string()))?;
-        entry_offset = entry_offset
-            .checked_add(size_bytes)
-            .ok_or_else(|| TransportError::Frame("delta entry offset overflow".to_string()))?;
+        entry_offset = after_entry;
         *stream_offset = (*stream_offset)
             .checked_add(size_bytes)
             .ok_or_else(|| TransportError::Frame("delta stream offset overflow".to_string()))?;
     }
-    Ok(())
+    if entry_offset != expected.size {
+        return Err(TransportError::Source(format!(
+            "{}: source shrank while building its delta manifest",
+            path.display()
+        )));
+    }
+    Ok(true)
 }
 
 async fn send_full_entries_streaming<S>(
@@ -3942,19 +4124,6 @@ pub async fn send_path_with_options(
         metadata_pairs.extend(directory_metadata.commitment_pairs());
     }
     let metadata_root_hex = metadata_commitment(&metadata_pairs);
-    let delta_manifest = if config.enable_delta {
-        Some(
-            build_delta_manifest_from_entries(
-                merkle_root_hex.clone(),
-                &entries,
-                &metadatas,
-                config.chunk_size,
-            )
-            .await?,
-        )
-    } else {
-        None
-    };
     let manifest_entries: Vec<ManifestEntry> = digests
         .iter()
         .zip(&metadatas)
@@ -3969,7 +4138,7 @@ pub async fn send_path_with_options(
         })
         .collect();
     let transfer_id = transfer_id_hex(&merkle_root_hex, total_bytes, manifest_entries.len());
-    let manifest = TransferManifest {
+    let mut manifest = TransferManifest {
         transfer_id: transfer_id.clone(),
         root_name,
         is_directory,
@@ -3978,8 +4147,26 @@ pub async fn send_path_with_options(
         metadata_root_hex,
         directory_metadata,
         entries: manifest_entries,
-        delta_manifest,
+        delta_manifest: None,
     };
+
+    // The base manifest is mandatory. Optional delta detail must not make an
+    // otherwise valid streaming transfer exceed the control frame limit.
+    // Preflight and cache the final wire before connecting to a one-shot peer.
+    let mut manifest_frame = sender_manifest_frame(&manifest)?;
+    if config.enable_delta {
+        manifest.delta_manifest = build_delta_manifest_from_entries(
+            cx,
+            &manifest,
+            &entries,
+            config.chunk_size,
+            sender_manifest_payload_limit()?,
+        )
+        .await?;
+        if manifest.delta_manifest.is_some() {
+            manifest_frame = sender_manifest_frame(&manifest)?;
+        }
+    }
 
     let stream =
         with_transport_timeout(cx, config.idle_timeout, "connect", TcpStream::connect(addr))
@@ -4047,7 +4234,6 @@ pub async fn send_path_with_options(
     });
 
     // Manifest.
-    let mut manifest_frame = json_frame(FrameType::ObjectManifest, &manifest)?;
     let expected_merkle_v2 = if merkle_v2 {
         let root = crate::net::atp::transport_common::streaming::flat_merkle_root_v2_from_digests(
             &digests,

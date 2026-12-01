@@ -290,6 +290,147 @@ fn manifest_json_roundtrips() {
 }
 
 #[test]
+fn optional_delta_budget_counts_escaped_paths_and_exact_json_boundary() {
+    let root = tempfile::tempdir().unwrap();
+    let mut sources = Vec::new();
+    let mut entries = Vec::new();
+    let mut total = 0u64;
+    for (index, size) in [9u64, 10, 99, 100, 1000].into_iter().enumerate() {
+        let path = root.path().join(format!("source-{index}"));
+        std::fs::write(&path, vec![b'x'; size as usize]).unwrap();
+        // The real filename is portable; the synthetic logical name exercises
+        // JSON escaping without relying on platform filename support.
+        let rel_path = format!("quoted-\"{index}\"-\\-name");
+        sources.push(SourceEntry {
+            rel_path: rel_path.clone(),
+            abs_path: path,
+        });
+        let mut expected = entry(index as u32, size);
+        expected.rel_path = rel_path;
+        entries.push(expected);
+        total += size;
+    }
+    let mut manifest = manifest_with(entries, total);
+    let runtime = crate::runtime::RuntimeBuilder::current_thread()
+        .build()
+        .unwrap();
+    runtime.block_on(runtime.handle().spawn(async move {
+        let cx = Cx::current().unwrap();
+        let limit = sender_manifest_payload_limit().unwrap();
+        let delta = build_delta_manifest_from_entries(&cx, &manifest, &sources, 7, limit)
+            .await
+            .unwrap()
+            .expect("small optional manifest fits");
+        manifest.delta_manifest = Some(delta.clone());
+        let actual_size = serde_json::to_vec(&manifest).unwrap().len();
+        assert_eq!(serialized_json_size(&manifest).unwrap(), actual_size);
+        let mut frame = sender_manifest_frame(&manifest).unwrap();
+        merkle::attach_root_v2(&mut frame, &"00".repeat(32)).unwrap();
+        assert!(frame.encoded_len() as u64 <= MAX_FRAME_SIZE);
+        let mut bytes = BytesMut::new();
+        crate::codec::Encoder::encode(&mut AtpFrameCodec::new(), frame, &mut bytes)
+            .expect("admitted manifest is a real encodable wire frame");
+
+        manifest.delta_manifest = None;
+        assert_eq!(
+            build_delta_manifest_from_entries(&cx, &manifest, &sources, 7, actual_size)
+                .await
+                .unwrap(),
+            Some(delta),
+            "the complete envelope fits at its exact serialized byte count"
+        );
+        assert!(
+            build_delta_manifest_from_entries(&cx, &manifest, &sources, 7, actual_size - 1)
+                .await
+                .unwrap()
+                .is_none(),
+            "one byte below the real size must decline the entire optional manifest"
+        );
+    }));
+}
+
+#[test]
+fn optional_delta_preflight_declines_before_open_and_preserves_source_errors() {
+    let root = tempfile::tempdir().unwrap();
+    let missing = root.path().join("absent");
+    let mut manifest = manifest_with(vec![entry(0, 10_000)], 10_000);
+    let sources = [SourceEntry {
+        rel_path: manifest.entries[0].rel_path.clone(),
+        abs_path: missing,
+    }];
+    let runtime = crate::runtime::RuntimeBuilder::current_thread()
+        .build()
+        .unwrap();
+    runtime.block_on(runtime.handle().spawn(async move {
+        let cx = Cx::current().unwrap();
+        let limit = sender_manifest_payload_limit().unwrap();
+        assert!(
+            build_delta_manifest_from_entries(&cx, &manifest, &sources, 1, limit)
+                .await
+                .expect("oversized geometry is declined before the absent source is opened")
+                .is_none()
+        );
+        sender_manifest_frame(&manifest).expect("the full-transfer manifest still fits");
+        manifest.total_bytes = 1;
+        manifest.entries[0].size = 1;
+        assert!(matches!(
+            build_delta_manifest_from_entries(&cx, &manifest, &sources, 1, limit).await,
+            Err(TransportError::Source(_))
+        ));
+    }));
+}
+
+#[test]
+fn optional_delta_source_size_drift_is_not_a_budget_fallback() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("source");
+    std::fs::write(&path, b"1234").unwrap();
+    let runtime = crate::runtime::RuntimeBuilder::current_thread()
+        .build()
+        .unwrap();
+    runtime.block_on(runtime.handle().spawn(async move {
+        let cx = Cx::current().unwrap();
+        for expected_size in [0, 3, 5] {
+            let manifest = manifest_with(vec![entry(0, expected_size)], expected_size);
+            let sources = [SourceEntry {
+                rel_path: manifest.entries[0].rel_path.clone(),
+                abs_path: path.clone(),
+            }];
+            assert!(matches!(
+                build_delta_manifest_from_entries(
+                    &cx,
+                    &manifest,
+                    &sources,
+                    2,
+                    sender_manifest_payload_limit().unwrap(),
+                )
+                .await,
+                Err(TransportError::Source(_))
+            ));
+        }
+    }));
+}
+
+#[test]
+fn sender_manifest_reserves_the_negotiated_header_at_the_exact_frame_limit() {
+    let mut manifest = manifest_with(vec![entry(0, 1)], 1);
+    let limit = sender_manifest_payload_limit().unwrap();
+    let extra = limit - serialized_json_size(&manifest).unwrap();
+    manifest.entries[0].rel_path.push_str(&"x".repeat(extra));
+    let mut frame = sender_manifest_frame(&manifest).expect("exact payload ceiling");
+    merkle::attach_root_v2(&mut frame, &"00".repeat(32)).unwrap();
+    assert_eq!(frame.encoded_len() as u64, MAX_FRAME_SIZE);
+    let mut bytes = BytesMut::new();
+    crate::codec::Encoder::encode(&mut AtpFrameCodec::new(), frame, &mut bytes)
+        .expect("exact-limit frame must encode with its offered v2 commitment");
+    manifest.entries[0].rel_path.push('x');
+    assert!(matches!(
+        sender_manifest_frame(&manifest),
+        Err(TransportError::Frame(_))
+    ));
+}
+
+#[test]
 fn delta_object_request_uses_live_tcp_object_request_frame() {
     let request = DeltaObjectRequest {
         mode: DeltaWireMode::AlreadyInSync,

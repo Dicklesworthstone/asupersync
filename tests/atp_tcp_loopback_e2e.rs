@@ -74,13 +74,69 @@ fn spawn_receiver(
 }
 
 fn run_sender(addr: SocketAddr, source: PathBuf) -> Result<SendReport, TransportError> {
+    run_sender_with_config(addr, source, TransferConfig::default())
+}
+
+fn run_sender_with_config(
+    addr: SocketAddr,
+    source: PathBuf,
+    config: TransferConfig,
+) -> Result<SendReport, TransportError> {
     let runtime = RuntimeBuilder::multi_thread()
         .build()
         .expect("sender runtime");
     runtime.block_on(runtime.handle().spawn(async move {
         let cx = Cx::current().expect("sender cx");
-        send_path(&cx, addr, &source, TransferConfig::default(), "sender").await
+        send_path(&cx, addr, &source, config, "sender").await
     }))
+}
+
+#[test]
+fn oversized_optional_delta_manifest_falls_back_and_smaller_delta_still_reuses() {
+    let root = unique_tmp("delta_manifest_budget");
+    let source_dir = root.join("source");
+    let destination = root.join("destination");
+    std::fs::create_dir_all(&source_dir).unwrap();
+    std::fs::create_dir_all(&destination).unwrap();
+    // A long valid basename makes 4096 one-byte descriptors exceed 1 MiB,
+    // without requiring a multi-GiB fixture or thousands of source files.
+    let name = format!("{}.bin", "payload".repeat(13));
+    let source = source_dir.join(&name);
+    let mut payload: Vec<u8> = (0..4096u32)
+        .map(|index| ((index * 17 + index / 251) % 251) as u8)
+        .collect();
+    std::fs::write(&source, &payload).unwrap();
+    let send_and_verify = |chunk_size: usize, expected_bytes: u64, expected: &[u8]| {
+        let (address, receiver) = spawn_receiver(destination.clone());
+        let sent = run_sender_with_config(
+            address,
+            source.clone(),
+            TransferConfig {
+                chunk_size,
+                enable_delta: true,
+                ..TransferConfig::default()
+            },
+        )
+        .expect("bounded optional delta must not reject a valid full transfer");
+        let received = receiver.join().unwrap().expect("verified receiver commit");
+        assert!(sent.receipt.committed && sent.receipt.sha_ok && sent.receipt.merkle_ok);
+        assert!(received.committed);
+        assert_eq!(sent.bytes_sent, expected_bytes);
+        assert_eq!(received.bytes_received, expected_bytes);
+        assert_eq!(std::fs::read(destination.join(&name)).unwrap(), expected);
+    };
+
+    send_and_verify(1, payload.len() as u64, &payload);
+    // A repeated send must not advertise a truncated delta or claim no-op from
+    // the partial chunks that happened to fit in the budget.
+    send_and_verify(1, payload.len() as u64, &payload);
+    // An admitted optional manifest still retains normal no-op and delta
+    // behavior; this change must not globally disable the incremental path.
+    send_and_verify(512, 0, &payload);
+    payload[1500] ^= 0x7f;
+    std::fs::write(&source, &payload).unwrap();
+    send_and_verify(512, 512, &payload);
+    preserve_artifact_root(&root);
 }
 
 #[test]

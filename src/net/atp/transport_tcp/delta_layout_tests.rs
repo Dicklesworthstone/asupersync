@@ -181,7 +181,6 @@ fn real_tcp_delta_emission_satisfies_the_stricter_layout_contract() {
     let directory = tempfile::tempdir().expect("real source files");
     let mut sources = Vec::new();
     let mut entries = Vec::new();
-    let mut metadatas = Vec::new();
     let mut total_bytes = 0;
     for (index, len) in [0_usize, 1, 7, 8, 129].into_iter().enumerate() {
         let rel_path = format!("file-{index}");
@@ -202,17 +201,13 @@ fn real_tcp_delta_emission_satisfies_the_stricter_layout_contract() {
             metadata: None,
             members: Vec::new(),
         });
-        metadatas.push(EntryMetadata::default());
     }
     let runtime = crate::runtime::RuntimeBuilder::current_thread()
         .build()
         .unwrap();
     runtime.block_on(runtime.handle().spawn(async move {
         let root = "33".repeat(32);
-        let delta = build_delta_manifest_from_entries(root.clone(), &sources, &metadatas, 7)
-            .await
-            .expect("actual TCP emitter");
-        let manifest = TransferManifest {
+        let mut manifest = TransferManifest {
             transfer_id: "emitter".into(),
             root_name: "tree".into(),
             is_directory: true,
@@ -221,8 +216,19 @@ fn real_tcp_delta_emission_satisfies_the_stricter_layout_contract() {
             metadata_root_hex: None,
             directory_metadata: None,
             entries,
-            delta_manifest: Some(delta.clone()),
+            delta_manifest: None,
         };
+        let delta = build_delta_manifest_from_entries(
+            &crate::cx::Cx::current().unwrap(),
+            &manifest,
+            &sources,
+            7,
+            super::super::sender_manifest_payload_limit().unwrap(),
+        )
+        .await
+        .expect("actual TCP emitter")
+        .expect("small delta fits");
+        manifest.delta_manifest = Some(delta.clone());
         validate(&manifest, &delta).expect("accept native emitter layout");
         planner_manifest_from_wire(&delta).expect("accept native emitter root");
         for chunk in &delta.chunks {

@@ -126,6 +126,14 @@ v1 is deliberately bounded while it remains a memory-buffered TCP transport:
 - JSON control frames, including `ObjectManifest`, are preflighted against
   `MAX_FRAME_SIZE`. Oversized manifests fail before send with an error that tells
   callers to split or chunk the manifest/control payload.
+- Optional fixed-chunk delta detail has its own admission within that same
+  frame budget, including escaped paths and the negotiated Merkle commitment.
+  If it cannot fit, the sender omits the delta manifest and uses the verified
+  full-transfer stream. Large files and small configured chunks therefore do
+  not require `--no-delta` merely to fit optional control data. This check runs
+  before allocating the chunk list or reading the source a second time; the
+  selected manifest is preflighted before connecting. An oversized mandatory
+  file-list/metadata manifest remains an error.
 - A transfer defaults to a 4 GiB total-byte ceiling and 4 MiB initial receive
   reservation per entry. Buffers grow only from real received bytes.
 - One-shot `receive_once` applies an accept timeout. Connected peers must make
