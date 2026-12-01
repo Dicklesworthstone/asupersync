@@ -33,17 +33,19 @@
 //! pays nothing (AC3). When a plan *is* executed, the interpreter's tax over the
 //! equivalent hand-written nesting is:
 //!
-//! * one heap allocation per leaf (the `Box::pin` erasure slot) plus one per
-//!   interior node (the `Box::pin`'d recursive `eval` future);
+//! * a boxed producer per leaf plus the boxed recursive `eval` futures;
+//!   explicit shared leaves additionally hold one reference-counted state and
+//!   one cached result, with a lightweight subscriber per reachable reference;
 //! * one extra `poll_fn`/`Future` indirection layer per interior node (each
 //!   wake re-polls through the boxed `eval` future);
 //! * the one-time arena→tree conversion (`ExecPlan::into_owned`) at the start
 //!   of [`ExecPlan::execute`], which is `O(nodes)` and allocates the owned tree.
 //!
-//! There is no per-poll allocation and no scheduler involvement beyond what the
-//! reused combinators already do. The tax is `O(nodes)` allocations once plus a
-//! constant indirection factor per poll — acceptable for the opt-in path and
-//! the price of dynamic (vs. monomorphized) combinator shapes.
+//! Ordinary tree capture performs no per-poll allocation. Shared leaves allocate
+//! their cached result once on completion; cloning that result follows the
+//! caller's `Clone` implementation. There is no separate scheduler or worker.
+//! The interpreter's allocations and indirection scale with the execution
+//! structure, including repeated references to an explicit shared leaf.
 //!
 //! # Node kinds (the law-sheet-covered set)
 //!
@@ -53,10 +55,12 @@
 //! engine to consume (tjrmwz.2). `first_ok`/`quorum` execute here but have no
 //! structural IR node yet; `try_structure` reports that honestly.
 
+use std::cell::RefCell;
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
+use std::rc::Rc;
 use std::sync::Arc;
-use std::task::Poll;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use crate::combinator::SelectAll;
@@ -67,9 +71,10 @@ use super::{PlanDag, PlanId, PlanNode, RewriteCertificate, RewritePolicy, Rewrit
 
 /// Type-erased, single-poll leaf future slot keyed (positionally) by node id.
 ///
-/// Leaves are one-shot: a captured plan executes exactly once. The erased
-/// `dyn Future` keeps the builder ergonomic (heterogeneous leaf *expressions*
-/// collapse to one slot type) while the root stays concretely typed.
+/// Producers are one-shot: a captured plan executes exactly once. An explicit
+/// shared leaf memoizes one producer instead of polling it after completion.
+/// The erased `dyn Future` keeps the builder ergonomic (heterogeneous leaf
+/// expressions collapse to one slot type) while the root stays concretely typed.
 pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 
 /// Success classifier for `first_ok`/`quorum` over the homogeneous leaf type.
@@ -149,8 +154,8 @@ pub enum PlanExecError {
         /// The offending node.
         parent: NodeId,
     },
-    /// A node id was used as a child by more than one parent (plans are trees:
-    /// a one-shot leaf future cannot be shared).
+    /// An ordinary leaf or an interior node was referenced more than once.
+    /// Only explicit shared leaves may have multiple incoming references.
     SharedNode {
         /// The node referenced more than once.
         node: NodeId,
@@ -213,7 +218,7 @@ impl std::fmt::Display for PlanExecError {
             }
             Self::SharedNode { node } => write!(
                 f,
-                "node {} is referenced by more than one parent (plans must be trees)",
+                "ordinary node {} is referenced more than once (only explicit shared leaves may be reused)",
                 node.index()
             ),
             Self::InvalidQuorum {
@@ -261,6 +266,10 @@ enum CaptureNode<'a, T> {
         label: String,
         fut: BoxFut<'a, T>,
     },
+    SharedLeaf {
+        label: String,
+        leaf: SharedLeaf<'a, T>,
+    },
     Join(Vec<NodeId>),
     Race(Vec<NodeId>),
     Timeout {
@@ -278,7 +287,99 @@ enum CaptureNode<'a, T> {
     },
 }
 
-/// Builder that captures a combinator tree whose leaves are real futures.
+// Shared leaves remain private to one inline execution. Every interpreter
+// branch (including SelectAll and TimeoutFuture) forwards the same outer
+// Context, so the producer's current waker wakes all surviving references by
+// repolling the execution tree. No cross-task subscriber registry is needed.
+struct SharedLeafState<'a, T> {
+    source: Option<BoxFut<'a, T>>,
+    value: Option<Rc<T>>,
+}
+
+// Erase the invariant RefCell lifetime behind a covariant object lifetime.
+// Existing PlanCapture/ExecPlan lifetime-shortening coercions remain available.
+trait SharedSource<T> {
+    fn poll_shared(&self, cx: &mut Context<'_>) -> Poll<T>;
+}
+
+struct MemoizedLeaf<'a, T> {
+    state: RefCell<SharedLeafState<'a, T>>,
+    clone_value: fn(&T) -> T,
+}
+
+impl<T> SharedSource<T> for MemoizedLeaf<'_, T> {
+    fn poll_shared(&self, cx: &mut Context<'_>) -> Poll<T> {
+        let cached = {
+            let state = self.state.borrow();
+            state.value.as_ref().map(Rc::clone)
+        };
+        let value = if let Some(value) = cached {
+            value
+        } else {
+            // User polling, Drop, Clone, and waker callbacks must never run
+            // while the shared state is borrowed.
+            let mut source = self
+                .state
+                .borrow_mut()
+                .source
+                .take()
+                .expect("shared leaf producer cannot be polled reentrantly");
+            match source.as_mut().poll(cx) {
+                Poll::Pending => {
+                    self.state.borrow_mut().source = Some(source);
+                    return Poll::Pending;
+                }
+                Poll::Ready(value) => {
+                    let value = Rc::new(value);
+                    self.state.borrow_mut().value = Some(Rc::clone(&value));
+                    drop(source);
+                    // An earlier reference may have returned Pending in this
+                    // traversal before a later one completed the producer.
+                    // It must be polled again to observe the cached value.
+                    cx.waker().wake_by_ref();
+                    value
+                }
+            }
+        };
+        Poll::Ready((self.clone_value)(value.as_ref()))
+    }
+}
+
+struct SharedLeaf<'a, T> {
+    source: Rc<dyn SharedSource<T> + 'a>,
+}
+
+impl<'a, T> SharedLeaf<'a, T> {
+    fn subscribe(&self) -> SharedLeafFuture<'a, T> {
+        SharedLeafFuture {
+            source: Rc::clone(&self.source),
+            completed: false,
+        }
+    }
+}
+
+struct SharedLeafFuture<'a, T> {
+    source: Rc<dyn SharedSource<T> + 'a>,
+    completed: bool,
+}
+
+impl<T> Future for SharedLeafFuture<'_, T> {
+    type Output = T;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
+        let this = self.get_mut();
+        assert!(!this.completed, "shared leaf reference polled after completion");
+        let result = this.source.poll_shared(cx);
+        this.completed = result.is_ready();
+        result
+    }
+}
+
+/// Builder that captures a combinator plan whose leaves are real futures.
+///
+/// Ordinary leaves and interior nodes are used once. Explicit
+/// [shared leaves](Self::shared_leaf) may be referenced by multiple branches:
+/// one producer is polled lazily and its completed value is cloned per use.
 ///
 /// The shapes mirror the direct combinator API so a captured plan reads like
 /// the nesting it replaces. Construct with [`PlanCapture::new`] or, more
@@ -373,6 +474,63 @@ impl<'a, T> PlanCapture<'a, T> {
         })
     }
 
+    /// Captures a lazily polled leaf whose result may be shared by branches.
+    ///
+    /// The returned id may occur more than once, including in the same join.
+    /// All references drive one producer; after it completes, each use receives
+    /// a clone of the cached result. Dropping one reference does not cancel
+    /// surviving references. Dropping the last reference drops a pending
+    /// producer, without protocol cancellation or asynchronous draining.
+    ///
+    /// Sharing is explicit: ordinary [leaves](Self::leaf) and interior nodes
+    /// still reject repeated references. Only this opt-in API requires
+    /// `T: Clone`; neither the producer nor its result needs to be `Send`.
+    ///
+    /// Certified capture preserves the number of references and does not apply
+    /// `DedupRaceJoin`: factoring a pending shared producer across a race can
+    /// change which residual branch wins.
+    ///
+    /// ```
+    /// use asupersync::plan::execute::capture;
+    ///
+    /// let plan = capture(|p| {
+    ///     let shared = p.shared_leaf(async { 7u32 });
+    ///     p.join([shared, shared])
+    /// }).expect("explicit sharing is valid");
+    /// // Executing this plan returns Vector([7, 7]) from one producer.
+    /// assert_eq!(plan.node_count(), 2);
+    /// ```
+    pub fn shared_leaf<F>(&mut self, fut: F) -> NodeId
+    where
+        F: Future<Output = T> + 'a,
+        T: Clone + 'a,
+    {
+        let label = format!("leaf{}", self.nodes.len());
+        self.labeled_shared_leaf(label, fut)
+    }
+
+    /// Captures a shared leaf with an explicit debug/structure label.
+    ///
+    /// See [`Self::shared_leaf`] for polling, cloning, and drop semantics.
+    pub fn labeled_shared_leaf<F>(&mut self, label: impl Into<String>, fut: F) -> NodeId
+    where
+        F: Future<Output = T> + 'a,
+        T: Clone + 'a,
+    {
+        self.push(CaptureNode::SharedLeaf {
+            label: label.into(),
+            leaf: SharedLeaf {
+                source: Rc::new(MemoizedLeaf {
+                    state: RefCell::new(SharedLeafState {
+                        source: Some(Box::pin(fut)),
+                        value: None,
+                    }),
+                    clone_value: T::clone,
+                }),
+            },
+        })
+    }
+
     /// Captures a `join` over all children (waits for all, aggregates in order).
     pub fn join(&mut self, children: impl IntoIterator<Item = NodeId>) -> NodeId {
         self.push(CaptureNode::Join(children.into_iter().collect()))
@@ -442,8 +600,8 @@ impl<'a, T> PlanCapture<'a, T> {
     /// Validation checks: a root is set, every referenced child id precedes its
     /// parent in the append-only builder, no
     /// `join`/`race`/`first_ok`/`quorum` node is childless, every `quorum`
-    /// threshold is in `1..=children`, and the graph is a tree (no node is
-    /// referenced by two parents — one-shot leaves cannot be shared).
+    /// threshold is in `1..=children`, and repeated references point only to
+    /// explicit shared leaves. Ordinary leaves and interior nodes stay unique.
     pub fn finish(self) -> Result<ExecPlan<'a, T>, PlanExecError> {
         let Some(root) = self.root else {
             return Err(PlanExecError::MissingRoot);
@@ -453,7 +611,7 @@ impl<'a, T> PlanCapture<'a, T> {
         for (idx, node) in self.nodes.iter().enumerate() {
             let parent = NodeId(idx);
             match node {
-                CaptureNode::Leaf { .. } => {}
+                CaptureNode::Leaf { .. } | CaptureNode::SharedLeaf { .. } => {}
                 CaptureNode::Join(children)
                 | CaptureNode::Race(children)
                 | CaptureNode::FirstOk { children, .. } => {
@@ -461,7 +619,7 @@ impl<'a, T> PlanCapture<'a, T> {
                         return Err(PlanExecError::EmptyChildren { parent });
                     }
                     for &c in children {
-                        bump_ref(&mut ref_count, parent, c)?;
+                        bump_ref(&mut ref_count, &self.nodes, parent, c)?;
                     }
                 }
                 CaptureNode::Quorum {
@@ -478,11 +636,11 @@ impl<'a, T> PlanCapture<'a, T> {
                         });
                     }
                     for &c in children {
-                        bump_ref(&mut ref_count, parent, c)?;
+                        bump_ref(&mut ref_count, &self.nodes, parent, c)?;
                     }
                 }
                 CaptureNode::Timeout { child, .. } => {
-                    bump_ref(&mut ref_count, parent, *child)?;
+                    bump_ref(&mut ref_count, &self.nodes, parent, *child)?;
                 }
             }
         }
@@ -501,7 +659,12 @@ impl<'a, T> PlanCapture<'a, T> {
     }
 }
 
-fn bump_ref(ref_count: &mut [usize], parent: NodeId, child: NodeId) -> Result<(), PlanExecError> {
+fn bump_ref<T>(
+    ref_count: &mut [usize],
+    nodes: &[CaptureNode<'_, T>],
+    parent: NodeId,
+    child: NodeId,
+) -> Result<(), PlanExecError> {
     // A legitimate child was captured before its parent. An index borrowed
     // from another builder can otherwise create a self-edge or a forward edge
     // which becomes a cycle once more nodes are appended. Reference counts
@@ -513,7 +676,7 @@ fn bump_ref(ref_count: &mut [usize], parent: NodeId, child: NodeId) -> Result<()
         .get_mut(child.index())
         .ok_or(PlanExecError::MissingChild { parent, child })?;
     *slot += 1;
-    if *slot > 1 {
+    if *slot > 1 && !matches!(&nodes[child.index()], CaptureNode::SharedLeaf { .. }) {
         return Err(PlanExecError::SharedNode { node: child });
     }
     Ok(())
@@ -529,10 +692,11 @@ pub struct ExecPlan<'a, T> {
     root: NodeId,
 }
 
-/// An owned recursive node — the arena converted into a tree so that sibling
-/// subtrees own disjoint futures and can be driven concurrently.
+/// An owned execution tree. Ordinary futures are disjoint; explicit shared
+/// leaves retain references to their single producer and cached result.
 enum OwnedNode<'a, T> {
     Leaf(BoxFut<'a, T>),
+    SharedLeaf(SharedLeafFuture<'a, T>),
     Join(Vec<OwnedNode<'a, T>>),
     Race(Vec<OwnedNode<'a, T>>),
     Timeout {
@@ -553,6 +717,11 @@ enum OwnedNode<'a, T> {
     },
 }
 
+enum LeafSlot<'a, T> {
+    Unique(Option<BoxFut<'a, T>>),
+    Shared(SharedLeaf<'a, T>),
+}
+
 impl<'a, T> ExecPlan<'a, T> {
     /// Returns the number of nodes in the plan.
     #[inline]
@@ -563,7 +732,8 @@ impl<'a, T> ExecPlan<'a, T> {
 
     /// Re-emits the structural [`PlanDag`] for the rewrite engine.
     ///
-    /// `leaf`/`join`/`race`/`timeout` map 1:1 onto [`super::PlanNode`].
+    /// Leaves, joins, races, and timeouts map onto [`super::PlanNode`].
+    /// Repeated references to one shared leaf retain the same `PlanId`.
     /// `first_ok`/`quorum` have no structural node yet, so this returns
     /// [`PlanExecError::NotRepresentable`] when one is present.
     pub fn try_structure(&self) -> Result<PlanDag, PlanExecError> {
@@ -584,7 +754,9 @@ impl<'a, T> ExecPlan<'a, T> {
             return Ok(existing);
         }
         let plan_id = match &self.nodes[id.index()] {
-            CaptureNode::Leaf { label, .. } => dag.leaf(label.clone()),
+            CaptureNode::Leaf { label, .. } | CaptureNode::SharedLeaf { label, .. } => {
+                dag.leaf(label.clone())
+            }
             CaptureNode::Join(children) => {
                 let mapped = self.structure_children(children, dag, mapping)?;
                 dag.join(mapped)
@@ -618,8 +790,9 @@ impl<'a, T> ExecPlan<'a, T> {
     }
 
     fn into_owned(mut self) -> OwnedNode<'a, T> {
-        // Validation in `finish` guarantees a tree with in-range ids, so the
-        // `take_owned` recursion never hits a `None` slot or a missing id.
+        // Validation guarantees unique ordinary nodes and in-range ids.
+        // Shared templates stay in their slots until every reference has been
+        // built; the slots then drop before execution begins.
         let mut slots: Vec<Option<CaptureNode<'a, T>>> = self.nodes.drain(..).map(Some).collect();
         take_owned(&mut slots, self.root)
     }
@@ -631,16 +804,11 @@ impl<'a, T> ExecPlan<'a, T> {
     /// no `first_ok`/`quorum` node is ever encountered. The leaf-store index is
     /// stable across rewrites (rewrites preserve leaf `PlanId`s), which is what
     /// lets [`owned_from_dag`] re-associate the real futures afterward.
-    fn dismantle(
-        self,
-    ) -> (
-        PlanDag,
-        Vec<Option<BoxFut<'a, T>>>,
-        DetHashMap<PlanId, usize>,
-    ) {
+    fn dismantle(self) -> (PlanDag, Vec<LeafSlot<'a, T>>, DetHashMap<PlanId, usize>) {
         let mut slots: Vec<Option<CaptureNode<'a, T>>> = self.nodes.into_iter().map(Some).collect();
+        let mut mapping = vec![None; slots.len()];
         let mut dag = PlanDag::new();
-        let mut leaf_store: Vec<Option<BoxFut<'a, T>>> = Vec::new();
+        let mut leaf_store = Vec::new();
         let mut leaf_pid_to_idx = DetHashMap::default();
         let root = dismantle_node(
             &mut slots,
@@ -648,6 +816,7 @@ impl<'a, T> ExecPlan<'a, T> {
             &mut dag,
             &mut leaf_store,
             &mut leaf_pid_to_idx,
+            &mut mapping,
         );
         dag.set_root(root);
         (dag, leaf_store, leaf_pid_to_idx)
@@ -694,11 +863,15 @@ impl<'a, T> ExecPlan<'a, T> {
 }
 
 fn take_owned<'a, T>(slots: &mut [Option<CaptureNode<'a, T>>], id: NodeId) -> OwnedNode<'a, T> {
+    if let Some(CaptureNode::SharedLeaf { leaf, .. }) = &slots[id.index()] {
+        return OwnedNode::SharedLeaf(leaf.subscribe());
+    }
     let node = slots[id.index()]
         .take()
-        .expect("validated tree: each node is taken exactly once");
+        .expect("validated plan: each ordinary node is taken exactly once");
     match node {
         CaptureNode::Leaf { fut, .. } => OwnedNode::Leaf(fut),
+        CaptureNode::SharedLeaf { .. } => unreachable!("shared templates stay in their slots"),
         CaptureNode::Join(children) => {
             OwnedNode::Join(children.into_iter().map(|c| take_owned(slots, c)).collect())
         }
@@ -735,42 +908,59 @@ fn dismantle_node<'a, T>(
     slots: &mut [Option<CaptureNode<'a, T>>],
     id: NodeId,
     dag: &mut PlanDag,
-    leaf_store: &mut Vec<Option<BoxFut<'a, T>>>,
+    leaf_store: &mut Vec<LeafSlot<'a, T>>,
     leaf_pid_to_idx: &mut DetHashMap<PlanId, usize>,
+    mapping: &mut [Option<PlanId>],
 ) -> PlanId {
+    if let Some(existing) = mapping[id.index()] {
+        return existing;
+    }
     let node = slots[id.index()]
         .take()
-        .expect("validated representable tree: each node is taken exactly once");
-    match node {
+        .expect("validated representable plan: each node is stored exactly once");
+    let plan_id = match node {
         CaptureNode::Leaf { label, fut } => {
             let pid = dag.leaf(label);
             let idx = leaf_store.len();
-            leaf_store.push(Some(fut));
+            leaf_store.push(LeafSlot::Unique(Some(fut)));
+            leaf_pid_to_idx.insert(pid, idx);
+            pid
+        }
+        CaptureNode::SharedLeaf { label, leaf } => {
+            let pid = dag.leaf(label);
+            let idx = leaf_store.len();
+            leaf_store.push(LeafSlot::Shared(leaf));
             leaf_pid_to_idx.insert(pid, idx);
             pid
         }
         CaptureNode::Join(children) => {
             let mut kids = Vec::with_capacity(children.len());
             for c in children {
-                kids.push(dismantle_node(slots, c, dag, leaf_store, leaf_pid_to_idx));
+                kids.push(dismantle_node(
+                    slots, c, dag, leaf_store, leaf_pid_to_idx, mapping,
+                ));
             }
             dag.join(kids)
         }
         CaptureNode::Race(children) => {
             let mut kids = Vec::with_capacity(children.len());
             for c in children {
-                kids.push(dismantle_node(slots, c, dag, leaf_store, leaf_pid_to_idx));
+                kids.push(dismantle_node(
+                    slots, c, dag, leaf_store, leaf_pid_to_idx, mapping,
+                ));
             }
             dag.race(kids)
         }
         CaptureNode::Timeout { child, duration } => {
-            let c = dismantle_node(slots, child, dag, leaf_store, leaf_pid_to_idx);
+            let c = dismantle_node(slots, child, dag, leaf_store, leaf_pid_to_idx, mapping);
             dag.timeout(c, duration)
         }
         CaptureNode::FirstOk { .. } | CaptureNode::Quorum { .. } => {
             unreachable!("dismantle runs only after try_structure confirms representability")
         }
-    }
+    };
+    mapping[id.index()] = Some(plan_id);
+    plan_id
 }
 
 type EvalFut<'b, T> = Pin<Box<dyn Future<Output = Result<PlanValue<T>, PlanExecError>> + 'b>>;
@@ -784,6 +974,7 @@ where
     Box::pin(async move {
         match node {
             OwnedNode::Leaf(fut) => Ok(PlanValue::Scalar(fut.await)),
+            OwnedNode::SharedLeaf(fut) => Ok(PlanValue::Scalar(fut.await)),
 
             OwnedNode::Join(children) => {
                 // Mirror the `join!` macro: pin each child once, poll every
@@ -941,18 +1132,20 @@ async fn drive_all<'f, R>(mut futs: Vec<Pin<Box<dyn Future<Output = R> + 'f>>>) 
 // surfaced.
 // ---------------------------------------------------------------------------
 
-/// The full rule menu offered to the rewrite engine. The [`RewritePolicy`]
-/// itself gates which actually fire (e.g. the conservative policy disables
-/// commutativity), so a rule appearing here is necessary-but-not-sufficient for
-/// it to run. Both the conservative and aggressive certified paths share this
-/// menu — only the policy differs.
-const REWRITE_RULE_MENU: [RewriteRule; 6] = [
+/// The rule menu permitted for executable capture. The policy further gates
+/// which rules fire (e.g. conservative capture disables commutativity).
+///
+/// DedupRaceJoin is excluded under every policy. Factoring a shared pending
+/// producer out of a race lets the residual race select a winner before that
+/// producer completes; the original branches cannot complete until then.
+/// Structural side conditions do not establish equivalent winner timing, and
+/// factoring also changes the number of user-defined result clones.
+const REWRITE_RULE_MENU: [RewriteRule; 5] = [
     RewriteRule::JoinAssoc,
     RewriteRule::RaceAssoc,
     RewriteRule::JoinCommute,
     RewriteRule::RaceCommute,
     RewriteRule::TimeoutMin,
-    RewriteRule::DedupRaceJoin,
 ];
 
 /// Outcome of [`capture_optimized`]: the executed value plus the machine-checkable
@@ -985,8 +1178,13 @@ pub struct OptimizedExecution<T> {
 /// * no conservative rule fired (identity certificate);
 /// * the rewritten DAG fails structural validation;
 /// * replay under the requested policy fails to reproduce the exact rewritten DAG; or
-/// * the rewrite is not leaf-conserving — a one-shot leaf future would be
-///   duplicated or dropped (the execution-safety contract).
+/// * the rewrite changes a leaf's reference count, duplicates an ordinary
+///   future, or shares an interior node (the execution-safety contract).
+///
+/// Shared leaves retain one producer and the same number of references. Each
+/// completed reference receives one clone of the cached result.
+/// Race/join factoring is excluded even when the policy permits distributivity:
+/// moving a pending producer across a race can change its observed winner.
 ///
 /// This is the conservative front door; [`capture_optimized_with_policy`] runs
 /// the same certified ladder under a caller-chosen [`RewritePolicy`].
@@ -1016,13 +1214,15 @@ where
 ///
 /// `assume_all()` is **not** outcome-preserving, even through [`capture`]. It
 /// agrees with `conservative()` only while no rewrite perturbs a node's child
-/// order: capture's structuring DFS hands every node strictly ascending child
-/// `PlanId`s, so the commutativity rules (which fire only on a non-canonical
-/// child order) have nothing to do on the captured shape itself, and
-/// `DedupRaceJoin` needs a shared subtree a captured *tree* never contains.
+/// order. Ordinary tree capture's structuring DFS gives siblings ascending
+/// `PlanId`s, but shared leaves may reuse an earlier id in a later branch,
+/// allowing commutativity to fire immediately. `DedupRaceJoin` is excluded
+/// from executable capture under every policy because factoring a pending
+/// shared producer can change race winner timing and result-clone counts.
 ///
-/// But any node-replacing rewrite — `TimeoutMin` collapsing a nested timeout,
-/// `JoinAssoc`/`RaceAssoc` flattening a subtree — pushes a *fresh, higher-id*
+/// Even on an ordinary tree, a node-replacing rewrite — `TimeoutMin` collapsing
+/// a nested timeout, or `JoinAssoc`/`RaceAssoc` flattening a subtree — pushes a
+/// *fresh, higher-id*
 /// node in place of a child. If that child has a `Join`/`Race` parent, the
 /// parent's children are now out of order, and under `assume_all()` the
 /// commutativity rule then canonicalizes them. Re-ordering a `Join`'s children
@@ -1105,7 +1305,7 @@ where
                 "rewrite certificate failed replay ({error:?}); ran original"
             )),
         )
-    } else if leaves_conserved(&rewritten_dag, &leaf_pid_to_idx) {
+    } else if leaves_conserved(&original_dag, &rewritten_dag, &leaf_pid_to_idx, &leaf_store) {
         (&rewritten_dag, true, None)
     } else {
         (
@@ -1120,6 +1320,9 @@ where
 
     let root = exec_dag.root().ok_or(PlanExecError::MissingRoot)?;
     let owned = owned_from_dag(exec_dag, root, &mut leaf_store, &leaf_pid_to_idx)?;
+    // Templates must not keep a pending producer alive after its final
+    // executable reference is dropped by a winning race branch.
+    drop(leaf_store);
     let value = eval(owned, cx).await?;
 
     Ok(OptimizedExecution {
@@ -1131,63 +1334,91 @@ where
     })
 }
 
-/// Returns true iff the tree reachable from `dag`'s root references exactly the
-/// original leaf set, each leaf exactly once, with no shared (re-executed)
-/// subtree — the precondition for moving one-shot leaf futures into the
-/// rewritten structure.
-fn leaves_conserved(dag: &PlanDag, leaf_pid_to_idx: &DetHashMap<PlanId, usize>) -> bool {
-    let Some(root) = dag.root() else {
+/// Requires the same reachable leaf set and per-leaf reference counts before
+/// and after rewriting. Only explicit shared leaves may recur; interior nodes
+/// and ordinary futures remain unique. Counting references prevents rewrites
+/// from adding or removing shared subscribers; only completed subscribers call
+/// the shared result's user-defined Clone implementation.
+fn leaves_conserved<T>(
+    original: &PlanDag,
+    rewritten: &PlanDag,
+    leaf_pid_to_idx: &DetHashMap<PlanId, usize>,
+    leaf_store: &[LeafSlot<'_, T>],
+) -> bool {
+    let (Some(original_root), Some(rewritten_root)) = (original.root(), rewritten.root()) else {
         return false;
     };
-    let mut seen = DetHashSet::default();
-    let mut leaf_indices = Vec::new();
-    if !collect_tree_leaves(dag, root, &mut seen, &mut leaf_indices, leaf_pid_to_idx) {
+    let mut original_seen = DetHashSet::default();
+    let mut rewritten_seen = DetHashSet::default();
+    let mut original_leaves = Vec::new();
+    let mut rewritten_leaves = Vec::new();
+    if !collect_tree_leaves(
+        original,
+        original_root,
+        &mut original_seen,
+        &mut original_leaves,
+        leaf_pid_to_idx,
+        leaf_store,
+    ) || !collect_tree_leaves(
+        rewritten,
+        rewritten_root,
+        &mut rewritten_seen,
+        &mut rewritten_leaves,
+        leaf_pid_to_idx,
+        leaf_store,
+    ) {
         return false;
     }
-    // Every original leaf used exactly once (bijection).
-    if leaf_indices.len() != leaf_pid_to_idx.len() {
-        return false;
-    }
-    leaf_indices.sort_unstable();
-    leaf_indices.dedup();
-    leaf_indices.len() == leaf_pid_to_idx.len()
+    original_leaves.sort_unstable();
+    rewritten_leaves.sort_unstable();
+    original_leaves == rewritten_leaves
 }
 
-fn collect_tree_leaves(
+fn collect_tree_leaves<T>(
     dag: &PlanDag,
     id: PlanId,
     seen: &mut DetHashSet<PlanId>,
     leaf_indices: &mut Vec<usize>,
     leaf_pid_to_idx: &DetHashMap<PlanId, usize>,
+    leaf_store: &[LeafSlot<'_, T>],
 ) -> bool {
-    if !seen.insert(id) {
-        return false; // shared node — execution would re-run a subtree
-    }
+    let first_visit = seen.insert(id);
     match dag.node(id) {
         None => false,
         Some(PlanNode::Leaf { .. }) => match leaf_pid_to_idx.get(&id) {
-            Some(idx) => {
-                leaf_indices.push(*idx);
-                true
+            Some(&idx) => {
+                let allowed = match leaf_store.get(idx) {
+                    Some(LeafSlot::Unique(_)) => first_visit,
+                    Some(LeafSlot::Shared(_)) => true,
+                    None => false,
+                };
+                if allowed {
+                    leaf_indices.push(idx);
+                }
+                allowed
             }
             None => false,
         },
-        Some(PlanNode::Join { children } | PlanNode::Race { children }) => children
-            .iter()
-            .all(|&c| collect_tree_leaves(dag, c, seen, leaf_indices, leaf_pid_to_idx)),
+        Some(PlanNode::Join { children } | PlanNode::Race { children }) => {
+            first_visit
+                && children.iter().all(|&c| {
+                    collect_tree_leaves(dag, c, seen, leaf_indices, leaf_pid_to_idx, leaf_store)
+                })
+        }
         Some(PlanNode::Timeout { child, .. }) => {
-            collect_tree_leaves(dag, *child, seen, leaf_indices, leaf_pid_to_idx)
+            first_visit
+                && collect_tree_leaves(dag, *child, seen, leaf_indices, leaf_pid_to_idx, leaf_store)
         }
     }
 }
 
 /// Rebuilds an owned execution tree from a (possibly rewritten) [`PlanDag`],
-/// moving each leaf's real future out of `leaf_store` by its `PlanId`. Reuses
-/// the single [`eval`] engine — no second interpreter.
+/// moving ordinary futures and subscribing to shared leaves by their PlanId.
+/// Reuses the single [`eval`] engine — no second interpreter.
 fn owned_from_dag<'a, T>(
     dag: &PlanDag,
     id: PlanId,
-    leaf_store: &mut [Option<BoxFut<'a, T>>],
+    leaf_store: &mut [LeafSlot<'a, T>],
     leaf_pid_to_idx: &DetHashMap<PlanId, usize>,
 ) -> Result<OwnedNode<'a, T>, PlanExecError> {
     let node = NodeId(id.index());
@@ -1202,10 +1433,13 @@ fn owned_from_dag<'a, T>(
                     parent: node,
                     child: node,
                 })?;
-            let fut = leaf_store[idx]
-                .take()
-                .ok_or(PlanExecError::SharedNode { node })?;
-            Ok(OwnedNode::Leaf(fut))
+            match &mut leaf_store[idx] {
+                LeafSlot::Unique(fut) => {
+                    let fut = fut.take().ok_or(PlanExecError::SharedNode { node })?;
+                    Ok(OwnedNode::Leaf(fut))
+                }
+                LeafSlot::Shared(leaf) => Ok(OwnedNode::SharedLeaf(leaf.subscribe())),
+            }
         }
         PlanNode::Join { children } => {
             let mut kids = Vec::with_capacity(children.len());

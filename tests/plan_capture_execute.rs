@@ -8,20 +8,21 @@
 
 #![cfg(feature = "test-internals")]
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::pin::{Pin, pin};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
 use asupersync::Cx;
 use asupersync::plan::execute::{
-    NodeId, PlanCapture, PlanExecError, PlanValue, capture, capture_optimized,
+    ExecPlan, NodeId, PlanCapture, PlanExecError, PlanValue, capture, capture_optimized,
+    capture_optimized_with_policy,
 };
-use asupersync::plan::{PlanNode, RewriteRule};
+use asupersync::plan::{PlanNode, RewritePolicy, RewriteRule};
 use futures_lite::future::block_on;
 
 struct LeafState {
@@ -836,4 +837,459 @@ fn capture_optimized_outcome_matches_unoptimized() {
 
     assert_eq!(optimized.value, direct);
     assert_eq!(optimized.value, PlanValue::Scalar(1));
+}
+
+// ---------------------------------------------------------------------------
+// Explicit shared leaves: one producer, cloned results, and private DAG edges.
+// br-asupersync-plan-rewrites-runtime-tjrmwz
+// ---------------------------------------------------------------------------
+
+#[test]
+fn shared_leaf_reuses_one_producer_and_one_structural_node() {
+    let cx = Cx::for_testing();
+    let (source, state) = observed_leaf(7, true);
+    let plan = capture(|p| {
+        let shared = p.labeled_shared_leaf("one producer", source);
+        p.join([shared, shared, shared])
+    })
+    .expect("explicit sharing is valid");
+    assert_eq!(plan.node_count(), 2);
+    let dag = plan.try_structure().expect("shared leaves have structural IR");
+    assert_eq!(dag.node_count(), 2);
+    let Some(PlanNode::Join { children }) = dag.root().and_then(|root| dag.node(root)) else {
+        panic!("expected root join");
+    };
+    assert_eq!(children.len(), 3);
+    assert!(children.iter().all(|child| *child == children[0]));
+    assert!(matches!(
+        dag.node(children[0]),
+        Some(PlanNode::Leaf { label }) if label == "one producer"
+    ));
+    dag.validate().expect("shared leaf DAG validates");
+
+    let mut execution = Box::pin(plan.execute_all(&cx));
+    assert_eq!(
+        poll_once(execution.as_mut()),
+        Poll::Ready(Ok(vec![7, 7, 7]))
+    );
+    assert_eq!(state.polls.get(), 1);
+    assert_eq!(state.drops.get(), 1);
+    drop(execution);
+    assert_eq!(state.drops.get(), 1);
+}
+
+#[test]
+fn shared_leaf_accepts_borrowed_non_send_outputs() {
+    let cx = Cx::for_testing();
+    let text = String::from("borrowed");
+    let local = Rc::new(7);
+    let plan = capture(|p| {
+        let shared = p.shared_leaf(async {
+            assert_eq!(*local, 7);
+            text.as_str()
+        });
+        p.join([shared, shared])
+    })
+    .expect("borrowed local producer");
+    assert_eq!(
+        block_on(plan.execute_all(&cx)),
+        Ok(vec![text.as_str(), text.as_str()])
+    );
+}
+
+#[test]
+fn ordinary_capture_still_accepts_non_clone_outputs_and_shorter_lifetimes() {
+    struct NonClone(u32);
+
+    fn shorten_builder<'a>(builder: PlanCapture<'static, u32>) -> PlanCapture<'a, u32> {
+        builder
+    }
+
+    fn shorten_plan<'a>(plan: ExecPlan<'static, u32>) -> ExecPlan<'a, u32> {
+        plan
+    }
+
+    let cx = Cx::for_testing();
+    let plan = capture(|p| p.leaf(async { NonClone(11) })).expect("ordinary leaf");
+    let output = block_on(plan.execute_scalar(&cx)).expect("ordinary execution");
+    assert_eq!(output.0, 11);
+
+    let mut builder: PlanCapture<'static, u32> = PlanCapture::new();
+    let root = builder.leaf(async { 13 });
+    builder.set_root(root);
+    let plan = shorten_builder(builder).finish().expect("valid");
+    let plan = shorten_plan(plan);
+    assert_eq!(block_on(plan.execute_scalar(&cx)), Ok(13));
+}
+
+#[test]
+fn shared_leaf_does_not_make_interior_nodes_shareable() {
+    let result = capture(|p| {
+        let shared = p.shared_leaf(async { 1u32 });
+        let branch = p.join([shared]);
+        p.join([branch, branch])
+    });
+    assert!(matches!(result, Err(PlanExecError::SharedNode { .. })));
+}
+
+#[test]
+fn unused_and_unpolled_shared_producers_are_dropped_without_running() {
+    for optimized in [false, true] {
+        for reachable in [false, true] {
+            let cx = Cx::for_testing();
+            let (source, state) = observed_leaf(7, false);
+            let build = move |p: &mut PlanCapture<'_, u32>| {
+                let shared = p.shared_leaf(source);
+                let winner = p.leaf(async { 1 });
+                if reachable {
+                    let unused_branch = p.join([shared, shared]);
+                    p.race([winner, unused_branch])
+                } else {
+                    winner
+                }
+            };
+            let value = if optimized {
+                block_on(capture_optimized(&cx, build)).expect("optimized").value
+            } else {
+                block_on(capture(build).expect("captured").execute(&cx)).expect("direct")
+            };
+            assert_eq!(value, PlanValue::Scalar(1));
+            assert_eq!(state.polls.get(), 0);
+            assert_eq!(state.drops.get(), 1);
+        }
+    }
+}
+
+#[test]
+fn dropping_one_shared_branch_keeps_the_pending_producer_for_a_survivor() {
+    for optimized in [false, true] {
+        let cx = Cx::for_testing();
+        let (source, state) = observed_leaf(7, false);
+        let build = move |p: &mut PlanCapture<'_, u32>| {
+            let shared = p.shared_leaf(source);
+            let winner = p.leaf(async { 0 });
+            let race = p.race([shared, winner]);
+            p.join([race, shared])
+        };
+        let mut execution = Box::pin(async {
+            if optimized {
+                capture_optimized(&cx, build).await.map(|result| result.value)
+            } else {
+                capture(build)?.execute(&cx).await
+            }
+        });
+        assert_eq!(poll_once(execution.as_mut()), Poll::Pending);
+        assert_eq!(state.polls.get(), 2);
+        assert_eq!(state.drops.get(), 0, "the remaining branch owns the producer");
+
+        state.ready.set(true);
+        assert_eq!(
+            poll_once(execution.as_mut()),
+            Poll::Ready(Ok(PlanValue::Vector(vec![0, 7])))
+        );
+        assert_eq!(state.polls.get(), 3);
+        assert_eq!(state.drops.get(), 1);
+    }
+}
+
+#[test]
+fn dropping_the_final_shared_branch_releases_source_before_other_work_finishes() {
+    for optimized in [false, true] {
+        let cx = Cx::for_testing();
+        let (source, state) = observed_leaf(7, false);
+        let (parked, parked_state) = observed_leaf(9, false);
+        let build = move |p: &mut PlanCapture<'_, u32>| {
+            let shared = p.shared_leaf(source);
+            let shared_branch = p.join([shared, shared]);
+            let winner = p.leaf(async { 0 });
+            let race = p.race([shared_branch, winner]);
+            let parked = p.leaf(parked);
+            p.join([race, parked])
+        };
+        let mut execution = Box::pin(async {
+            if optimized {
+                capture_optimized(&cx, build).await.map(|result| result.value)
+            } else {
+                capture(build)?.execute(&cx).await
+            }
+        });
+        assert_eq!(poll_once(execution.as_mut()), Poll::Pending);
+        assert_eq!(state.polls.get(), 2);
+        assert_eq!(
+            state.drops.get(),
+            1,
+            "no retained template may keep the abandoned producer alive"
+        );
+        assert_eq!(parked_state.drops.get(), 0);
+        drop(execution);
+        assert_eq!(state.drops.get(), 1);
+        assert_eq!(parked_state.drops.get(), 1);
+    }
+}
+
+#[test]
+fn dropping_a_pending_shared_execution_releases_the_producer_once() {
+    for optimized in [false, true] {
+        let cx = Cx::for_testing();
+        let (source, state) = observed_leaf(7, false);
+        let build = move |p: &mut PlanCapture<'_, u32>| {
+            let shared = p.shared_leaf(source);
+            p.join([shared, shared])
+        };
+        let mut execution = Box::pin(async {
+            if optimized {
+                capture_optimized(&cx, build).await.map(|result| result.value)
+            } else {
+                capture(build)?.execute(&cx).await
+            }
+        });
+        assert_eq!(poll_once(execution.as_mut()), Poll::Pending);
+        assert_eq!(state.polls.get(), 2);
+        assert_eq!(state.drops.get(), 0);
+        drop(execution);
+        assert_eq!(state.drops.get(), 1);
+    }
+}
+
+#[derive(Default)]
+struct SharedWakeCounter(AtomicUsize);
+
+impl Wake for SharedWakeCounter {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+struct RememberingLeaf {
+    inner: ObservedLeaf,
+    registered: Rc<RefCell<Option<Waker>>>,
+}
+
+impl Future for RememberingLeaf {
+    type Output = u32;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<u32> {
+        let this = self.get_mut();
+        let waker = cx.waker().clone();
+        let retired = this.registered.replace(Some(waker));
+        drop(retired);
+        Pin::new(&mut this.inner).poll(cx)
+    }
+}
+
+#[test]
+fn a_surviving_shared_reference_registers_the_latest_execution_waker() {
+    let cx = Cx::for_testing();
+    let (inner, state) = observed_leaf(7, false);
+    let registered = Rc::new(RefCell::new(None));
+    let source = RememberingLeaf {
+        inner,
+        registered: Rc::clone(&registered),
+    };
+    let plan = capture(|p| {
+        let shared = p.shared_leaf(source);
+        let winner = p.leaf(async { 0 });
+        let race = p.race([shared, winner]);
+        p.join([race, shared])
+    })
+    .expect("valid");
+    let first = Arc::new(SharedWakeCounter::default());
+    let second = Arc::new(SharedWakeCounter::default());
+    let first_waker = Waker::from(Arc::clone(&first));
+    let second_waker = Waker::from(Arc::clone(&second));
+    let mut execution = Box::pin(plan.execute_all(&cx));
+    assert_eq!(
+        execution.as_mut().poll(&mut Context::from_waker(&first_waker)),
+        Poll::Pending
+    );
+    assert_eq!(
+        execution.as_mut().poll(&mut Context::from_waker(&second_waker)),
+        Poll::Pending
+    );
+    state.ready.set(true);
+    registered.borrow_mut().take().expect("registered producer").wake();
+    assert_eq!(first.0.load(Ordering::Relaxed), 0);
+    assert_eq!(second.0.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        execution.as_mut().poll(&mut Context::from_waker(&second_waker)),
+        Poll::Ready(Ok(vec![0, 7]))
+    );
+    assert_eq!(state.drops.get(), 1);
+}
+
+#[test]
+fn publishing_a_shared_result_wakes_an_earlier_pending_reference() {
+    let cx = Cx::for_testing();
+    let (mut source, state) = observed_leaf(7, false);
+    let readiness = Rc::clone(&state);
+    let plan = capture(|p| {
+        let shared = p.shared_leaf(std::future::poll_fn(move |task_cx| {
+            // Model readiness changing between two references in one traversal.
+            // No external notification is needed to make the second poll ready.
+            if readiness.polls.get() == 1 {
+                readiness.ready.set(true);
+            }
+            Pin::new(&mut source).poll(task_cx)
+        }));
+        p.join([shared, shared])
+    })
+    .expect("valid");
+    let counter = Arc::new(SharedWakeCounter::default());
+    let waker = Waker::from(Arc::clone(&counter));
+    let mut execution = Box::pin(plan.execute_all(&cx));
+
+    assert_eq!(
+        execution.as_mut().poll(&mut Context::from_waker(&waker)),
+        Poll::Pending
+    );
+    assert_eq!(state.polls.get(), 2);
+    assert_eq!(state.drops.get(), 1);
+    assert!(
+        counter.0.load(Ordering::Relaxed) > 0,
+        "publishing the cache must schedule the earlier Pending reference"
+    );
+    assert_eq!(
+        execution.as_mut().poll(&mut Context::from_waker(&waker)),
+        Poll::Ready(Ok(vec![7, 7]))
+    );
+    assert_eq!(state.polls.get(), 2, "the completed producer is not repolled");
+}
+
+struct CountedSharedValue {
+    value: u32,
+    clones: Rc<Cell<usize>>,
+}
+
+impl Clone for CountedSharedValue {
+    fn clone(&self) -> Self {
+        self.clones.set(self.clones.get() + 1);
+        Self {
+            value: self.value,
+            clones: Rc::clone(&self.clones),
+        }
+    }
+}
+
+#[test]
+fn shared_join_association_preserves_values_and_clone_multiplicity() {
+    for optimized in [false, true] {
+        let cx = Cx::for_testing();
+        let clones = Rc::new(Cell::new(0));
+        let shared_clones = Rc::clone(&clones);
+        let ordinary_clones = Rc::clone(&clones);
+        let (source, state) = observed_leaf(7, true);
+        let build = move |p: &mut PlanCapture<'_, CountedSharedValue>| {
+            let shared = p.shared_leaf(async move {
+                CountedSharedValue {
+                    value: source.await,
+                    clones: shared_clones,
+                }
+            });
+            let ordinary = p.leaf(async move {
+                CountedSharedValue {
+                    value: 9,
+                    clones: ordinary_clones,
+                }
+            });
+            let nested = p.join([shared, ordinary]);
+            p.join([shared, nested])
+        };
+        let value = if optimized {
+            let result = block_on(capture_optimized(&cx, build)).expect("optimized");
+            assert!(result.rewritten, "shared leaves still permit safe JoinAssoc");
+            assert!(result.fired_rules.contains(&RewriteRule::JoinAssoc));
+            result.value
+        } else {
+            block_on(capture(build).expect("captured").execute(&cx)).expect("direct")
+        };
+        let values = value.into_vector().expect("join output");
+        assert_eq!(
+            values.iter().map(|value| value.value).collect::<Vec<_>>(),
+            vec![7, 7, 9]
+        );
+        assert_eq!(clones.get(), 2, "one result clone per shared reference");
+        assert_eq!(state.polls.get(), 1);
+        assert_eq!(state.drops.get(), 1);
+    }
+}
+
+#[test]
+fn pending_shared_race_preserves_winner_and_lifecycle_under_every_capture_policy() {
+    for mode in 0..3 {
+        let cx = Cx::for_testing();
+        let (source, source_state) = observed_leaf(1, false);
+        let (left, left_state) = observed_leaf(10, true);
+        let (right, right_state) = observed_leaf(20, true);
+        let build = move |p: &mut PlanCapture<'_, u32>| {
+            let shared = p.shared_leaf(source);
+            let left = p.leaf(left);
+            let right = p.leaf(right);
+            let left_join = p.join([shared, left]);
+            let right_join = p.join([shared, right]);
+            p.race([left_join, right_join])
+        };
+        let mut execution = Box::pin(async {
+            if mode == 0 {
+                capture(build)?.execute(&cx).await
+            } else {
+                let policy = if mode == 1 {
+                    RewritePolicy::conservative()
+                } else {
+                    RewritePolicy::assume_all()
+                };
+                let result = capture_optimized_with_policy(&cx, build, policy).await?;
+                assert!(!result.rewritten);
+                assert!(!result.fired_rules.contains(&RewriteRule::DedupRaceJoin));
+                assert!(result.certificate.expect("shared structural IR").is_identity());
+                Ok(result.value)
+            }
+        });
+        assert_eq!(poll_once(execution.as_mut()), Poll::Pending);
+        assert_eq!(source_state.polls.get(), 2);
+        assert_eq!(source_state.drops.get(), 0);
+
+        // The original outer race now starts with its second branch. Factoring
+        // shared outside the race would already have selected the first branch.
+        source_state.ready.set(true);
+        assert_eq!(
+            poll_once(execution.as_mut()),
+            Poll::Ready(Ok(PlanValue::Vector(vec![1, 20])))
+        );
+        assert_eq!(source_state.polls.get(), 3);
+        assert_eq!(left_state.polls.get(), 1);
+        assert_eq!(right_state.polls.get(), 1);
+        for state in [&source_state, &left_state, &right_state] {
+            assert_eq!(state.drops.get(), 1);
+        }
+    }
+}
+
+#[test]
+fn shared_leaves_execute_through_selection_without_structural_ir() {
+    for quorum in [false, true] {
+        let cx = Cx::for_testing();
+        let (source, state) = observed_leaf(7, true);
+        let result = block_on(capture_optimized(&cx, |p| {
+            let shared = p.shared_leaf(source);
+            if quorum {
+                p.quorum([shared, shared], 2, |_: &u32| true)
+            } else {
+                p.first_ok([shared, shared], |_: &u32| true)
+            }
+        }))
+        .expect("selection fallback");
+        let expected = if quorum {
+            PlanValue::Vector(vec![7, 7])
+        } else {
+            PlanValue::Scalar(7)
+        };
+        assert_eq!(result.value, expected);
+        assert!(result.certificate.is_none());
+        assert_eq!(state.polls.get(), 1);
+        assert_eq!(state.drops.get(), 1);
+    }
 }
