@@ -1,6 +1,6 @@
 use super::*;
 use crate::channel::oneshot;
-use crate::types::CancelKind;
+use crate::types::{Budget, CancelKind, RegionId, TaskId, Time};
 use std::cell::Cell;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -413,6 +413,127 @@ fn cancelling_and_dropping_observers_never_stops_worker_or_removes_peer_waiters(
     ));
     drop(waiting);
     assert_eq!(readiness.shared.changed.waiter_count(), 0);
+}
+
+fn observer_deadline(
+    deadline: Time,
+) -> (Arc<crate::time::VirtualClock>, crate::time::TimerDriverHandle, Cx) {
+    let clock = Arc::new(crate::time::VirtualClock::new());
+    let timer = crate::time::TimerDriverHandle::with_virtual_clock(Arc::clone(&clock));
+    let observer = Cx::new_with_drivers(
+        RegionId::new_for_test(4, 0),
+        TaskId::new_for_test(4, 0),
+        Budget::INFINITE.with_deadline(deadline),
+        None,
+        None,
+        None,
+        Some(timer.clone()),
+        None,
+    );
+    (clock, timer, observer)
+}
+
+#[test]
+fn readiness_deadline_uses_the_observers_clock_without_starting_the_worker() {
+    let (_factory, readiness) = held();
+    let deadline = Time::from_millis(5);
+    let (clock, timer, observer) = observer_deadline(deadline);
+    let (other_clock, other_timer, other) = observer_deadline(Time::from_secs(10));
+    other_clock.advance_to(Time::from_secs(1));
+    let _current = Cx::set_current(Some(other));
+    let (wakes, waker) = counter();
+    let mut task = Context::from_waker(&waker);
+    let mut waiting = Box::pin(readiness.wait_ready(&observer));
+    assert!(waiting.as_mut().poll(&mut task).is_pending());
+    assert_eq!(timer.pending_count(), 1);
+    assert_eq!(other_timer.pending_count(), 0);
+
+    clock.advance_to(deadline);
+    assert_eq!(timer.process_timers(), 1);
+    assert!(wakes.0.load(Ordering::SeqCst) > 0);
+    assert!(matches!(
+        waiting.as_mut().poll(&mut task),
+        Poll::Ready(Err(WorkerReadinessError::Cancelled))
+    ));
+    assert_eq!(observer.cancel_reason().unwrap().kind, CancelKind::Deadline);
+    drop(waiting);
+    assert_eq!(timer.pending_count(), 0);
+    assert_eq!(readiness.shared.changed.waiter_count(), 0);
+    assert!(observer.inner.read().cancel_waker_registrations.is_empty());
+    assert_eq!(readiness.state().phase, WorkerReadinessPhase::NotStarted);
+}
+
+#[test]
+fn masked_readiness_deadline_retires_its_timer_and_parks_until_unmasking() {
+    let (_factory, readiness) = held();
+    let deadline = Time::from_millis(5);
+    let (clock, timer, observer) = observer_deadline(deadline);
+    let (wakes, waker) = counter();
+    let mut task = Context::from_waker(&waker);
+    let mut waiting = Box::pin(readiness.wait_ready(&observer));
+    observer.masked(|| {
+        assert!(waiting.as_mut().poll(&mut task).is_pending());
+        assert_eq!(timer.pending_count(), 1);
+        clock.advance_to(deadline);
+        assert_eq!(timer.process_timers(), 1);
+        wakes.0.store(0, Ordering::SeqCst);
+        for _ in 0..3 {
+            assert!(waiting.as_mut().poll(&mut task).is_pending());
+            assert_eq!(timer.pending_count(), 0);
+            assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
+        }
+        assert_eq!(readiness.shared.changed.waiter_count(), 1);
+    });
+    assert!(
+        wakes.0.load(Ordering::SeqCst) > 0,
+        "unmasking must wake the observer whose deadline expired"
+    );
+    assert!(matches!(
+        waiting.as_mut().poll(&mut task),
+        Poll::Ready(Err(WorkerReadinessError::Cancelled))
+    ));
+    assert_eq!(observer.cancel_reason().unwrap().kind, CancelKind::Deadline);
+    drop(waiting);
+    assert!(observer.inner.read().cancel_waker_registrations.is_empty());
+    assert_eq!(readiness.shared.changed.waiter_count(), 0);
+    assert_eq!(readiness.state().phase, WorkerReadinessPhase::NotStarted);
+}
+
+#[test]
+fn dropping_a_replacement_observer_retires_only_its_own_timer_and_waiter() {
+    let worker = Cx::for_testing();
+    let (factory, readiness) = held();
+    let mut body = factory.start(worker.clone(), generation(&worker, 1));
+    let mut task = Context::from_waker(Waker::noop());
+    assert!(body.as_mut().poll(&mut task).is_pending());
+    let ready = readiness.try_ready().unwrap().unwrap();
+    let deadline = Time::from_millis(5);
+    let (clock, timer, observer) = observer_deadline(deadline);
+    let mut abandoned = Box::pin(readiness.wait_ready_after(&observer, &ready));
+    let mut retained = Box::pin(readiness.wait_ready_after(&observer, &ready));
+    assert!(abandoned.as_mut().poll(&mut task).is_pending());
+    assert!(retained.as_mut().poll(&mut task).is_pending());
+    assert_eq!(timer.pending_count(), 2);
+    assert_eq!(readiness.shared.changed.waiter_count(), 2);
+    drop(abandoned);
+    assert_eq!(timer.pending_count(), 1);
+    assert_eq!(readiness.shared.changed.waiter_count(), 1);
+    assert_eq!(observer.inner.read().cancel_waker_registrations.len(), 1);
+    assert!(!observer.is_cancel_requested());
+    assert!(readiness.is_current(&ready));
+
+    clock.advance_to(deadline);
+    assert_eq!(timer.process_timers(), 1);
+    assert!(matches!(
+        retained.as_mut().poll(&mut task),
+        Poll::Ready(Err(WorkerReadinessError::Cancelled))
+    ));
+    drop(retained);
+    assert_eq!(timer.pending_count(), 0);
+    assert_eq!(readiness.shared.changed.waiter_count(), 0);
+    assert!(observer.inner.read().cancel_waker_registrations.is_empty());
+    assert!(!worker.is_cancel_requested());
+    assert!(readiness.is_current(&ready));
 }
 
 struct HostileWake;
