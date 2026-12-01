@@ -292,6 +292,20 @@ impl EncodeTransfer {
         })
     }
 
+    /// Encode every frame with the same prepared dictionary. The index can be
+    /// shared across concurrent transfers, each with independent I/O progress.
+    pub fn with_dictionary(
+        params: EncodeParams,
+        frame_size: usize,
+        dictionary: impl Into<std::sync::Arc<crate::DictionaryEncoder>>,
+    ) -> Result<Self, crate::StreamEncodeError> {
+        Ok(Self {
+            inner: Transfer::new(StreamEncoder::with_dictionary(
+                params, frame_size, dictionary,
+            )?),
+        })
+    }
+
     /// Snapshot of I/O progress, also available after cancellation or failure.
     pub fn progress(&self) -> TransferProgress {
         self.inner.progress
@@ -751,6 +765,61 @@ mod tests {
         sink: &mut Sink,
     ) -> io::Result<TransferProgress> {
         complete(session.run(source, sink, Source::read, Sink::write, Sink::flush))
+    }
+
+    #[test]
+    fn dictionary_transfers_resume_across_frames_and_enforce_the_cumulative_limit() {
+        use crate::{Dictionary, DictionaryEncoder};
+
+        let bytes = include_bytes!("../tests/vectors/dictionary_v1.zdict");
+        let dictionary = Dictionary::parse(bytes, bytes.len()).unwrap();
+        let prepared = Arc::new(DictionaryEncoder::new(dictionary.clone()));
+        let record = &bytes[bytes.len() - 47..];
+        let plain = record.repeat(3);
+        let params = EncodeParams::new(Level::Fast);
+        let mut encoder =
+            EncodeTransfer::with_dictionary(params, record.len(), Arc::clone(&prepared)).unwrap();
+        let mut source = Source::new(&plain, 5);
+        let mut wire = Sink::new(3);
+        wire.interrupt_at = Some(3);
+        assert_eq!(
+            run(&mut encoder, &mut source, &mut wire)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
+        run(&mut encoder, &mut source, &mut wire).unwrap();
+        assert_eq!(wire.bytes, prepared.encode_all(record, &params).repeat(3));
+
+        let mut reader = Source::new(&wire.bytes, 1);
+        let mut output = Sink::new(2);
+        let mut decoder =
+            DecodeTransfer::with_dictionary(DecodeLimits::new(plain.len()), dictionary.clone());
+        reader.alternate_pending = Some(false);
+        output.interrupt_at = Some(record.len() + 1);
+        assert_eq!(
+            decode_run(&mut decoder, &mut reader, &mut output)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
+        decode_run(&mut decoder, &mut reader, &mut output).unwrap();
+        assert_eq!(output.bytes, plain);
+        assert_eq!(output.flushes, 1);
+
+        let mut limited =
+            DecodeTransfer::with_dictionary(DecodeLimits::new(plain.len() - 1), dictionary);
+        let mut reader = Source::new(&wire.bytes, 1);
+        let mut partial = Sink::new(2);
+        let error = decode_run(&mut limited, &mut reader, &mut partial).unwrap_err();
+        assert_eq!(
+            error
+                .get_ref()
+                .and_then(|cause| cause.downcast_ref::<DecodeError>()),
+            Some(&DecodeError::OutputTooLarge)
+        );
+        assert_eq!(partial.bytes, record.repeat(2));
+        assert_eq!(partial.flushes, 0);
     }
 
     #[test]

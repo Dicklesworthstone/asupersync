@@ -38,9 +38,9 @@ impl Transform for StreamDecoder {
 /// The output limit is cumulative across concatenated frames, not reset at
 /// each frame. Source EOF must validate with the decoder before sink flush:
 /// empty input, partial frames and trailing partial magic are `UnexpectedEof`;
-/// corrupt data and exceeded limits are `InvalidData`; dictionaries are
-/// `Unsupported`. A valid empty frame succeeds. Skippable frames are bounded
-/// and discarded incrementally, according to the supplied policy.
+/// corrupt data and exceeded limits are `InvalidData`. A frame requiring a
+/// dictionary returns `Unsupported` when none is supplied. A valid empty frame
+/// succeeds. Skippable frames follow the supplied policy.
 ///
 /// **Sink bytes are provisional until the transfer succeeds.** A late checksum
 /// or truncation error can occur after earlier output has been written. A
@@ -90,6 +90,14 @@ impl DecodeTransfer {
     pub fn new(limits: DecodeLimits) -> Self {
         Self {
             inner: Transfer::new(StreamDecoder::new(limits)),
+        }
+    }
+
+    /// Start each frame with the supplied dictionary. A conflicting frame
+    /// dictionary ID is invalid data. Output limits apply to the whole transfer.
+    pub fn with_dictionary(limits: DecodeLimits, dictionary: crate::Dictionary) -> Self {
+        Self {
+            inner: Transfer::new(StreamDecoder::with_dictionary(limits, dictionary)),
         }
     }
 
