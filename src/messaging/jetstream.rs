@@ -56,6 +56,10 @@ use std::sync::Mutex;
 mod stored;
 pub use stored::StoredMessage;
 
+#[path = "jetstream_pull.rs"]
+mod pull;
+pub use pull::PullBatch;
+
 /// br-asupersync-w7n2qx: client-side cap on stream and consumer name
 /// length, in bytes. Mirrors the upstream `nats-server` 256-byte cap on
 /// stream / consumer names so a buggy or hostile caller cannot smuggle
@@ -3185,20 +3189,9 @@ impl Consumer {
         options: PullRequestOptions,
     ) -> Result<Vec<JsMessage>, JsError> {
         let total_deadline = options.total_timeout.map(|timeout| pull_now(cx) + timeout);
-        let (effective_batch, reservation) = if let Some(deadline) = total_deadline {
-            super::nats::nats_io(cx, async { Ok::<(), NatsError>(()) }).await?;
-            options.validate()?;
-            check_pull_total_deadline(cx, deadline)?;
-            super::nats::nats_timeout_at(
-                cx,
-                deadline,
-                super::nats::request_timeout_error,
-                async { Ok::<_, NatsError>(self.reserve_paced_pull(cx, options).await) },
-            )
-            .await??
-        } else {
-            self.reserve_paced_pull(cx, options).await?
-        };
+        let (effective_batch, reservation) = self
+            .reserve_paced_pull_until(cx, options, total_deadline)
+            .await?;
         self.pull_reserved(
             client,
             cx,
@@ -3210,6 +3203,28 @@ impl Consumer {
             total_deadline,
         )
         .await
+    }
+
+    async fn reserve_paced_pull_until(
+        &self,
+        cx: &Cx,
+        options: PullRequestOptions,
+        total_deadline: Option<Time>,
+    ) -> Result<(usize, GlobalPullReservation<'static>), JsError> {
+        if let Some(deadline) = total_deadline {
+            super::nats::nats_io(cx, async { Ok::<(), NatsError>(()) }).await?;
+            options.validate()?;
+            check_pull_total_deadline(cx, deadline)?;
+            super::nats::nats_timeout_at(
+                cx,
+                deadline,
+                super::nats::request_timeout_error,
+                async { Ok::<_, NatsError>(self.reserve_paced_pull(cx, options).await) },
+            )
+            .await?
+        } else {
+            self.reserve_paced_pull(cx, options).await
+        }
     }
 
     async fn reserve_paced_pull(
@@ -3298,6 +3313,28 @@ impl Consumer {
         options: PullRequestOptions,
     ) -> Result<Vec<JsMessage>, JsError> {
         let total_deadline = options.total_timeout.map(|timeout| pull_now(cx) + timeout);
+        let (effective_batch, reservation) = self
+            .reserve_immediate_pull(cx, options, total_deadline)
+            .await?;
+        self.pull_reserved(
+            client,
+            cx,
+            PullRequestOptions {
+                batch: effective_batch,
+                ..options
+            },
+            reservation,
+            total_deadline,
+        )
+        .await
+    }
+
+    async fn reserve_immediate_pull(
+        &self,
+        cx: &Cx,
+        options: PullRequestOptions,
+        total_deadline: Option<Time>,
+    ) -> Result<(usize, GlobalPullReservation<'static>), JsError> {
         // NATS checks driverless owners on the process clock and preserves
         // the polling task's separate cancellation and capability boundary.
         super::nats::nats_io(cx, async { Ok::<(), NatsError>(()) }).await?;
@@ -3346,191 +3383,21 @@ impl Consumer {
             tracker: &GLOBAL_PULL_RATE_TRACKER,
             bytes: estimated_batch_memory,
         };
-
-        self.pull_reserved(
-            client,
-            cx,
-            PullRequestOptions {
-                batch: effective_batch,
-                ..options
-            },
-            reservation,
-            total_deadline,
-        )
-        .await
+        Ok((effective_batch, reservation))
     }
 
-    async fn pull_reserved(
-        &self,
-        client: &mut NatsClient,
+    async fn pull_reserved<'a>(
+        &'a self,
+        client: &'a mut NatsClient,
         cx: &Cx,
         options: PullRequestOptions,
-        _reservation: GlobalPullReservation<'_>,
+        reservation: GlobalPullReservation<'a>,
         total_deadline: Option<Time>,
     ) -> Result<Vec<JsMessage>, JsError> {
-        // Pressure/rate admission has already bounded options.batch. Reserve
-        // actual acknowledgment slots before any wire effect. The global byte
-        // estimate may now be conservative; its guard still releases it.
-        let mut delivery_credit = self.reserve_pull_delivery(options.batch)?;
-        let effective_batch = delivery_credit.remaining;
-        let pull_timeout = options.timeout;
-        let subject = format!(
-            "{}.CONSUMER.MSG.NEXT.{}.{}",
-            self.prefix, self.stream, self.name
-        );
-        let expires = if pull_timeout.is_zero() {
-            0_i64
-        } else {
-            let nanos = pull_timeout.as_nanos();
-            let max = i64::MAX as u128;
-            let clamped = if nanos > max { max } else { nanos };
-            clamped as i64
-        };
-        let request = build_pull_request_json(effective_batch, expires, options.max_bytes);
-
-        // Subscribe to get batch responses. A message dropped by a full inbox
-        // is redelivered only after ack_wait, or lost with AckNone.
-        let mut sub = if let Some(deadline) = total_deadline {
-            client
-                .request_subscription_until(
-                    cx,
-                    &subject,
-                    request.as_bytes(),
-                    pull_inbox_capacity(effective_batch),
-                    deadline,
-                )
-                .await?
-        } else {
-            let sub = client
-                .subscribe_with_capacity(
-                    cx,
-                    &format!("_INBOX.{}", random_id(cx)),
-                    pull_inbox_capacity(effective_batch),
-                )
-                .await?;
-            if let Err(err) = client
-                .publish_request(cx, &subject, sub.subject(), request.as_bytes())
-                .await
-            {
-                let _ = client.unsubscribe(cx, sub.sid()).await;
-                return Err(err.into());
-            }
-            sub
-        };
-        let sid = sub.sid();
-        let mut request_guard =
-            super::nats::NatsRequestCollectionGuard::new(client, total_deadline.is_some());
-        let client = request_guard.client();
-
-        let mut messages = Vec::with_capacity(effective_batch);
-        let mut pull_state = PullSubscriberState::new(effective_batch);
-        let mut remaining_bytes = options.max_bytes;
-        let now = pull_now(cx);
-        let collection_deadline =
-            compute_client_deadline(now, pull_timeout, Self::CLIENT_TIMEOUT_SLACK);
-        let client_deadline = match (collection_deadline, total_deadline) {
-            (Some(collection), Some(total)) => Some(collection.min(total)),
-            (collection, total) => collection.or(total),
-        };
-
-        // Receive through the actual transport owner. A supervised client
-        // can dispatch the last response after an empty inbox check but
-        // before process() captures its epoch. Waiting for a newer epoch
-        // then strands that already-buffered response until another frame
-        // arrives. The event receiver checks and arms the inbox atomically;
-        // direct clients still finish their protocol writes before delivery.
-        while pull_state.is_active() && pull_state.received() < effective_batch {
-            let event =
-                next_pull_event(client, cx, &mut sub, client_deadline, total_deadline).await;
-
-            match event {
-                Ok(PullReceive::Event(Some(SubscriptionEvent::Message(msg)))) => {
-                    // Status replies carry no reply subject, so they were taken
-                    // for foreign messages and the pull waited out its timeout,
-                    // returning no error even for a deleted consumer.
-                    match super::nats::status_reply(&msg) {
-                        // No messages (404), or the request expired on the server
-                        // (408): the pull is over and returns what it has.
-                        Some((404 | 408, _)) => {
-                            pull_state.observe_request_end();
-                            continue;
-                        }
-                        Some((409, ref error))
-                            if options.max_bytes.is_some() && is_pull_byte_limit_status(error) =>
-                        {
-                            pull_state.observe_request_end();
-                            continue;
-                        }
-                        // 409 (consumer deleted, a pull limit exceeded), 503 (no
-                        // JetStream responders) and the rest fail the pull.
-                        Some((_, error)) => {
-                            pull_state.observe_error(JsError::Nats(error));
-                            continue;
-                        }
-                        None => {}
-                    }
-                    if let Some(remaining) = remaining_bytes.as_mut() {
-                        let size = pull_message_bytes(&msg);
-                        if size > *remaining {
-                            pull_state.observe_error(JsError::Nats(NatsError::Protocol(
-                                "JetStream pull response exceeds requested max_bytes".to_string(),
-                            )));
-                            continue;
-                        }
-                        *remaining -= size;
-                    }
-                    // Attach acknowledgment ownership only when the already
-                    // reserved slot transfers to a returned message. Never
-                    // discard a valid broker delivery due to local credit.
-                    if let Some(js_msg) = Self::parse_js_message(msg, None) {
-                        match delivery_credit.admit(js_msg) {
-                            Ok(js_msg) => {
-                                messages.push(js_msg);
-                                pull_state.observe_parsed_message();
-                            }
-                            Err(error) => pull_state.observe_error(error),
-                        }
-                    } else {
-                        pull_state.observe_ignored_message();
-                    }
-                    // The broker can finish an exactly-full byte request
-                    // without a terminal status. Count every consumed byte,
-                    // including bytes of an unparseable frame.
-                    if remaining_bytes == Some(0) {
-                        pull_state.observe_request_end();
-                    }
-                }
-                Ok(PullReceive::Event(Some(SubscriptionEvent::Lagged { dropped }))) => {
-                    pull_state.observe_error(JsError::Nats(NatsError::Protocol(format!(
-                        "JetStream pull inbox overflow: {dropped} messages dropped"
-                    ))));
-                }
-                Ok(PullReceive::Event(None)) | Err(NatsError::Closed) => pull_state.observe_closed(),
-                Ok(PullReceive::TimedOut) => pull_state.observe_timeout(),
-                Err(err) => pull_state.observe_error(err.into()),
-            }
-        }
-
-        if let Some(deadline) = total_deadline {
-            client
-                .retire_request_subscription_until(cx, sub, deadline)
-                .await;
-        } else {
-            #[allow(unused_variables)] // err used by warn! macro when tracing is enabled
-            if let Err(err) = client.unsubscribe(cx, sid).await {
-                warn!(
-                    subject = %sub.subject(),
-                    sid,
-                    error = ?err,
-                    "JetStream pull unsubscribe failed"
-                );
-                #[cfg(not(feature = "tracing-integration"))]
-                let _ = &err;
-            }
-        }
-
-        request_guard.disarm();
-        finish_pull(messages, pull_state)
+        PullBatch::start(self, client, cx, options, reservation, total_deadline, false)
+            .await?
+            .collect(cx)
+            .await
     }
 
     fn parse_js_message(msg: Message, pending_acks: Option<Arc<AtomicUsize>>) -> Option<JsMessage> {

@@ -3845,6 +3845,450 @@ fn native_pull_reports_overflow_before_returning_a_successful_batch() {
     );
 }
 
+mod incremental_pull_tests {
+    use super::*;
+
+    const FIRST: &str = "$JS.ACK.ORDERS.test.1.1.1.123.1";
+    const SECOND: &str = "$JS.ACK.ORDERS.test.1.2.2.123.0";
+
+    async fn isolated_batch<'a>(
+        consumer: &'a Consumer,
+        client: &'a mut NatsClient,
+        cx: &Cx,
+        tracker: &'a Mutex<GlobalPullRateTracker>,
+        options: PullRequestOptions,
+    ) -> PullBatch<'a> {
+        let bytes = pull_memory_estimate(options.batch, options.max_bytes);
+        tracker
+            .lock()
+            .unwrap()
+            .check_global_pull_request(0, bytes)
+            .expect("reserve isolated incremental pull memory");
+        PullBatch::start(
+            consumer,
+            client,
+            cx,
+            options,
+            GlobalPullReservation { tracker, bytes },
+            options.total_timeout.map(|timeout| pull_now(cx) + timeout),
+            true,
+        )
+        .await
+        .expect("start incremental pull")
+    }
+
+    #[test]
+    fn first_message_can_be_acknowledged_before_the_broker_fills_the_batch() {
+        for supervised in [false, true] {
+            for paced in [false, true] {
+                run_push_wire_test(
+                    supervised,
+                    |stream| {
+                        let request = push_read_request(stream);
+                        assert_eq!(request.subject, "$JS.API.CONSUMER.MSG.NEXT.ORDERS.test");
+                        let body: serde_json::Value =
+                            serde_json::from_slice(&request.payload).expect("incremental pull JSON");
+                        assert_eq!(body["batch"], 2, "local delivery credit bounds the request");
+                        push_send_data(stream, &request.sid, FIRST, b"first");
+                        // A collecting pull deadlocks here: the peer will not
+                        // produce the second delivery before the first ACK.
+                        push_expect_publish(stream, FIRST, b"+ACK");
+                        push_send_data(stream, &request.sid, SECOND, b"second");
+                        push_expect_publish(stream, SECOND, b"+ACK");
+                        push_expect_unsubscribe(stream, &request.sid);
+                        push_expect_publish(stream, "pull.stream.done", b"reusable");
+                    },
+                    move |cx, addr| async move {
+                        let mut context = push_test_context(&cx, addr).await;
+                        let consumer = pull_test_consumer(2);
+                        let mut batch = if paced {
+                            consumer
+                                .pull_stream_paced_with_options(
+                                    context.client(),
+                                    &cx,
+                                    PullRequestOptions::new(8).timeout(Duration::from_secs(2)),
+                                )
+                                .await
+                        } else {
+                            consumer.pull_stream(context.client(), &cx, 8).await
+                        }
+                        .expect("admit bounded incremental pull");
+                        assert_eq!(batch.batch_size(), 2);
+                        assert_eq!(batch.received(), 0);
+                        assert!(!consumer.can_accept_message());
+
+                        let first = batch.next(&cx).await.expect("first read").expect("first data");
+                        assert_eq!(first.payload, b"first");
+                        assert_eq!(batch.received(), 1);
+                        assert_eq!(consumer.pending_acks(), 1);
+                        assert_eq!(*consumer.pull_delivery_reserved.lock().unwrap(), 1);
+                        first.ack(batch.client(), &cx).await.expect("ACK before batch fills");
+                        assert_eq!(consumer.pending_acks(), 0);
+
+                        let second = batch.next(&cx).await.expect("second read").expect("second data");
+                        assert_eq!(second.payload, b"second");
+                        assert_eq!(second.sequence, 2);
+                        second.ack(batch.client(), &cx).await.expect("ACK second delivery");
+                        assert!(batch.next(&cx).await.expect("retire complete request").is_none());
+                        assert_eq!(batch.received(), 2);
+                        assert_eq!(*consumer.pull_delivery_reserved.lock().unwrap(), 0);
+                        assert_eq!(consumer.pending_acks(), 0);
+                        drop(batch);
+                        context.client().publish(&cx, "pull.stream.done", b"reusable").await
+                            .expect("reuse incremental pull transport");
+                        context.client().close(&cx).await.expect("close incremental pull transport");
+                    },
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cancelling_or_dropping_one_read_preserves_the_request_and_its_reservations() {
+        for supervised in [false, true] {
+            for cancel in [false, true] {
+                let (release_tx, release_rx) = std::sync::mpsc::channel();
+                run_push_wire_test(
+                    supervised,
+                    move |stream| {
+                        let request = push_read_request(stream);
+                        push_send_data(stream, &request.sid, FIRST, b"first");
+                        push_expect_publish(stream, FIRST, b"+ACK");
+                        release_rx.recv_timeout(Duration::from_secs(5))
+                            .expect("release delivery after abandoned read");
+                        push_send_data(stream, &request.sid, SECOND, b"retained request");
+                        push_expect_publish(stream, SECOND, b"+ACK");
+                        push_expect_unsubscribe(stream, &request.sid);
+                    },
+                    move |cx, addr| async move {
+                        let mut context = push_test_context(&cx, addr).await;
+                        let consumer = pull_test_consumer(2);
+                        let tracker = Mutex::new(GlobalPullRateTracker::new());
+                        let mut batch = isolated_batch(
+                            &consumer,
+                            context.client(),
+                            &cx,
+                            &tracker,
+                            PullRequestOptions::new(2).timeout(Duration::ZERO),
+                        ).await;
+                        let first = batch.next(&cx).await.unwrap().unwrap();
+                        first.ack(batch.client(), &cx).await.expect("ACK before pending read");
+                        let reader = Cx::for_testing();
+                        let mut receive = Box::pin(batch.next(&reader));
+                        {
+                            let mut task = std::task::Context::from_waker(std::task::Waker::noop());
+                            assert!(receive.as_mut().poll(&mut task).is_pending());
+                        }
+                        if cancel {
+                            reader.cancel_with(crate::types::CancelKind::User, Some("cancel one pull read"));
+                            assert!(matches!(receive.await, Err(JsError::Nats(NatsError::Cancelled))));
+                        } else {
+                            drop(receive);
+                        }
+                        assert_eq!(batch.received(), 1);
+                        assert_eq!(consumer.pending_acks(), 0);
+                        assert_eq!(*consumer.pull_delivery_reserved.lock().unwrap(), 1);
+                        assert_eq!(tracker.lock().unwrap().estimated_memory_usage, 4096);
+                        assert!(reader.inner.read().cancel_waker_registrations.is_empty());
+                        assert!(!cx.is_cancel_requested());
+                        release_tx.send(()).expect("allow delivery to the same inbox");
+                        let second = batch.next(&cx).await.expect("retry read").expect("second data");
+                        assert_eq!(second.payload, b"retained request");
+                        second.ack(batch.client(), &cx).await.expect("ACK retry delivery");
+                        assert!(batch.next(&cx).await.unwrap().is_none());
+                        assert_eq!(tracker.lock().unwrap().estimated_memory_usage, 0);
+                        assert_eq!(consumer.pending_acks(), 0);
+                        assert_eq!(*consumer.pull_delivery_reserved.lock().unwrap(), 0);
+                        drop(batch);
+                        context.client().close(&cx).await.expect("close retry transport");
+                    },
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn early_close_retires_the_inbox_and_releases_only_unused_credit() {
+        for supervised in [false, true] {
+            for total in [false, true] {
+                run_push_wire_test(
+                    supervised,
+                    |stream| {
+                        let request = push_read_request(stream);
+                        push_send_data(stream, &request.sid, FIRST, b"held across close");
+                        push_expect_unsubscribe(stream, &request.sid);
+                        push_expect_publish(stream, FIRST, b"+ACK");
+                        push_expect_publish(stream, "pull.stream.closed", b"done");
+                    },
+                    move |cx, addr| async move {
+                        let mut context = push_test_context(&cx, addr).await;
+                        let consumer = pull_test_consumer(4);
+                        let tracker = Mutex::new(GlobalPullRateTracker::new());
+                        let options = PullRequestOptions::new(4).timeout(Duration::ZERO);
+                        let options = if total {
+                            options.total_timeout(Duration::from_secs(2))
+                        } else {
+                            options
+                        };
+                        let mut batch = isolated_batch(
+                            &consumer, context.client(), &cx, &tracker, options,
+                        ).await;
+                        let first = batch.next(&cx).await.unwrap().unwrap();
+                        assert_eq!(*consumer.pull_delivery_reserved.lock().unwrap(), 3);
+                        batch.close(&cx).await.expect("close incomplete batch");
+                        assert_eq!(tracker.lock().unwrap().estimated_memory_usage, 0);
+                        assert_eq!(*consumer.pull_delivery_reserved.lock().unwrap(), 0);
+                        assert_eq!(consumer.pending_acks(), 1, "returned message owns its ACK credit");
+                        assert_eq!(consumer.reserve_pull_delivery(4).unwrap().remaining, 3);
+                        first.ack(context.client(), &cx).await.expect("ACK after closing batch");
+                        assert_eq!(consumer.pending_acks(), 0);
+                        context.client().publish(&cx, "pull.stream.closed", b"done").await
+                            .expect("reuse early-closed transport");
+                        context.client().close(&cx).await.expect("close early-close transport");
+                    },
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dropping_an_unfinished_batch_retires_transport_ownership_and_unused_quota() {
+        for supervised in [false, true] {
+            run_push_wire_test(
+                supervised,
+                move |stream| {
+                    let request = push_read_request(stream);
+                    push_send_data(stream, &request.sid, FIRST, b"held across drop");
+                    if supervised {
+                        push_expect_unsubscribe(stream, &request.sid);
+                        push_expect_publish(stream, FIRST, b"+ACK");
+                        push_expect_publish(stream, "pull.stream.dropped", b"done");
+                    }
+                    // The harness requires EOF. A dropped direct batch must
+                    // close the socket, with no stray ACK or leaked inbox.
+                },
+                move |cx, addr| async move {
+                    let mut context = push_test_context(&cx, addr).await;
+                    let consumer = pull_test_consumer(4);
+                    let tracker = Mutex::new(GlobalPullRateTracker::new());
+                    let mut batch = isolated_batch(
+                        &consumer,
+                        context.client(),
+                        &cx,
+                        &tracker,
+                        PullRequestOptions::new(4).timeout(Duration::ZERO),
+                    ).await;
+                    let first = batch.next(&cx).await.unwrap().unwrap();
+                    assert_eq!(tracker.lock().unwrap().estimated_memory_usage, 8192);
+                    drop(batch);
+                    assert_eq!(tracker.lock().unwrap().estimated_memory_usage, 0);
+                    assert_eq!(*consumer.pull_delivery_reserved.lock().unwrap(), 0);
+                    assert_eq!(consumer.pending_acks(), 1);
+                    if supervised {
+                        first.ack(context.client(), &cx).await.expect("ACK after supervised retirement");
+                        context.client().publish(&cx, "pull.stream.dropped", b"done").await
+                            .expect("supervisor preserves transport after batch drop");
+                        context.client().close(&cx).await.expect("close supervised drop transport");
+                    } else {
+                        assert!(matches!(
+                            context.client().ping(&cx).await,
+                            Err(NatsError::NotConnected)
+                        ));
+                    }
+                    drop(first);
+                    assert_eq!(consumer.pending_acks(), 0);
+                    assert_eq!(consumer.reserve_pull_delivery(4).unwrap().remaining, 4);
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn dropping_a_read_during_retirement_keeps_cleanup_owned() {
+        for total in [false, true] {
+            for drop_batch in [false, true] {
+                run_push_wire_test(
+                    true,
+                    |stream| {
+                        use std::io::Read;
+
+                        let request = push_read_request(stream);
+                        push_send_data(stream, &request.sid, FIRST, b"last");
+                        push_expect_publish(stream, FIRST, b"+ACK");
+                        let mut retired = false;
+                        for _ in 0..3 {
+                            let line = read_crlf_line(stream);
+                            if line == format!("UNSUB {}\r\n", request.sid).as_bytes() {
+                                // Retrying an already admitted UNSUB is
+                                // idempotent; the abandoned command still
+                                // has to complete before the next publish.
+                                retired = true;
+                            } else {
+                                assert!(retired, "retire the inbox before reusing the client");
+                                assert_eq!(line, b"PUB pull.retirement.retry 4\r\n");
+                                let mut payload = [0; 6];
+                                stream.read_exact(&mut payload).expect("cleanup witness payload");
+                                assert_eq!(&payload, b"done\r\n");
+                                return;
+                            }
+                        }
+                        panic!("retirement must not keep enqueueing UNSUB commands");
+                    },
+                    move |cx, addr| async move {
+                        let mut context = push_test_context(&cx, addr).await;
+                        let consumer = pull_test_consumer(1);
+                        let tracker = Mutex::new(GlobalPullRateTracker::new());
+                        let options = PullRequestOptions::new(1).timeout(Duration::ZERO);
+                        let options = if total {
+                            options.total_timeout(Duration::from_secs(2))
+                        } else {
+                            options
+                        };
+                        let mut batch = isolated_batch(
+                            &consumer, context.client(), &cx, &tracker, options,
+                        ).await;
+                        let first = batch.next(&cx).await.unwrap().unwrap();
+                        first.ack(batch.client(), &cx).await.expect("ACK before retirement");
+                        {
+                            let mut receive = std::pin::pin!(batch.next(&cx));
+                            let mut task = std::task::Context::from_waker(std::task::Waker::noop());
+                            // The single worker cannot run the newly queued
+                            // supervisor cleanup before this poll returns.
+                            assert!(receive.as_mut().poll(&mut task).is_pending());
+                        }
+                        assert_eq!(tracker.lock().unwrap().estimated_memory_usage, 2048);
+                        if drop_batch {
+                            drop(batch);
+                        } else {
+                            assert!(batch.next(&cx).await.expect("finish interrupted retirement").is_none());
+                            drop(batch);
+                        }
+                        assert_eq!(tracker.lock().unwrap().estimated_memory_usage, 0);
+                        assert_eq!(consumer.pending_acks(), 0);
+                        assert_eq!(*consumer.pull_delivery_reserved.lock().unwrap(), 0);
+                        context.client().publish(&cx, "pull.retirement.retry", b"done").await
+                            .expect("flush retained retirement ownership");
+                        context.client().close(&cx).await.expect("close retirement retry transport");
+                    },
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_status_preserves_earlier_deliveries_and_releases_remaining_capacity() {
+        for supervised in [false, true] {
+            for (status, fails, byte_bound) in [
+                ("404 No Messages", false, false),
+                ("408 Request Timeout", false, false),
+                ("409 Consumer Deleted", true, false),
+                ("409 Batch Completed", false, true),
+            ] {
+                run_push_wire_test(
+                    supervised,
+                    move |stream| {
+                        let request = push_read_request(stream);
+                        push_send_data(stream, &request.sid, FIRST, b"already processed");
+                        push_expect_publish(stream, FIRST, b"+ACK");
+                        push_send_control(
+                            stream, &request.inbox, &request.sid, None,
+                            &format!("NATS/1.0 {status}\r\n\r\n"),
+                        );
+                        push_expect_unsubscribe(stream, &request.sid);
+                        push_expect_publish(stream, "pull.stream.status", b"done");
+                    },
+                    move |cx, addr| async move {
+                        let mut context = push_test_context(&cx, addr).await;
+                        let consumer = pull_test_consumer(3);
+                        let tracker = Mutex::new(GlobalPullRateTracker::new());
+                        let options = PullRequestOptions::new(3).timeout(Duration::from_secs(2));
+                        let options = if byte_bound { options.max_bytes(1024) } else { options };
+                        let mut batch = isolated_batch(
+                            &consumer, context.client(), &cx, &tracker, options,
+                        ).await;
+                        let first = batch.next(&cx).await.unwrap().unwrap();
+                        first.ack(batch.client(), &cx).await.expect("ACK before terminal status");
+                        let result = batch.next(&cx).await;
+                        if fails {
+                            assert!(matches!(
+                                result,
+                                Err(JsError::Nats(NatsError::Server(ref detail)))
+                                    if detail == "status 409: Consumer Deleted"
+                            ), "unexpected terminal status: {result:?}");
+                        } else {
+                            assert!(result.expect("normal pull completion").is_none());
+                        }
+                        assert_eq!(first.payload, b"already processed");
+                        assert_eq!(batch.received(), 1);
+                        assert_eq!(consumer.pending_acks(), 0);
+                        assert_eq!(*consumer.pull_delivery_reserved.lock().unwrap(), 0);
+                        assert_eq!(tracker.lock().unwrap().estimated_memory_usage, 0);
+                        drop(batch);
+                        context.client().publish(&cx, "pull.stream.status", b"done").await
+                            .expect("reuse status-retired transport");
+                        context.client().close(&cx).await.expect("close status transport");
+                    },
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn byte_limit_ends_an_exact_batch_and_refuses_an_overrun_without_an_ack() {
+        for supervised in [false, true] {
+            for overrun in [false, true] {
+                let limit = "orders.created".len() + FIRST.len() + 1 + usize::from(overrun);
+                run_push_wire_test(
+                    supervised,
+                    move |stream| {
+                        let request = push_read_request(stream);
+                        let body: serde_json::Value = serde_json::from_slice(&request.payload).unwrap();
+                        assert_eq!(body["max_bytes"], limit);
+                        push_send_data(stream, &request.sid, FIRST, b"a");
+                        push_expect_publish(stream, FIRST, b"+ACK");
+                        if overrun {
+                            push_send_data(stream, &request.sid, SECOND, b"b");
+                        }
+                        // No terminal status is needed for an exact byte fill,
+                        // and an oversized delivery must not receive an ACK.
+                        push_expect_unsubscribe(stream, &request.sid);
+                    },
+                    move |cx, addr| async move {
+                        let mut context = push_test_context(&cx, addr).await;
+                        let consumer = pull_test_consumer(3);
+                        let tracker = Mutex::new(GlobalPullRateTracker::new());
+                        let mut batch = isolated_batch(
+                            &consumer,
+                            context.client(),
+                            &cx,
+                            &tracker,
+                            PullRequestOptions::new(3).timeout(Duration::ZERO).max_bytes(limit),
+                        ).await;
+                        let first = batch.next(&cx).await.unwrap().unwrap();
+                        first.ack(batch.client(), &cx).await.expect("ACK admitted byte-bound data");
+                        let result = batch.next(&cx).await;
+                        if overrun {
+                            assert!(matches!(
+                                result,
+                                Err(JsError::Nats(NatsError::Protocol(ref detail)))
+                                    if detail == "JetStream pull response exceeds requested max_bytes"
+                            ));
+                        } else {
+                            assert!(result.expect("exact byte limit completes").is_none());
+                        }
+                        assert_eq!(batch.received(), 1);
+                        assert_eq!(consumer.pending_acks(), 0);
+                        assert_eq!(*consumer.pull_delivery_reserved.lock().unwrap(), 0);
+                        assert_eq!(tracker.lock().unwrap().estimated_memory_usage, 0);
+                        drop(batch);
+                        context.client().close(&cx).await.expect("close byte-bound transport");
+                    },
+                );
+            }
+        }
+    }
+}
+
 mod bounded_pull_tests {
     use super::*;
     use std::io::Write;

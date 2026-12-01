@@ -151,7 +151,7 @@ pub use federation::{
 };
 pub use jetstream::{
     AckPolicy, Consumer, ConsumerConfig, DeliverPolicy, DiscardPolicy, JetStreamContext, JsError,
-    JsMessage, PubAck, PublishOptions, PullRequestOptions, PushConsumer, PushConsumerError,
+    JsMessage, PubAck, PublishOptions, PullBatch, PullRequestOptions, PushConsumer, PushConsumerError,
     PushConsumerOptions, RetentionPolicy, StorageType, StoredMessage, StreamConfig, StreamInfo,
     StreamState,
 };
