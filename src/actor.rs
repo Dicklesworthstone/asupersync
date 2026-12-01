@@ -10,6 +10,9 @@
 //!   `ActorRef::reserve` is the two-phase reserve/commit that keeps the
 //!   message in the caller's hands until a slot is secured.
 //! - **Lifecycle hooks**: `on_start` and `on_stop` for initialization and cleanup.
+//! - **Readiness**: `wait_ready` on a handle or reference observes completed
+//!   initialization without consuming the actor's join. Supervised instances
+//!   have distinct generations; `wait_ready_after` observes a later instance.
 //!
 //! # Example
 //!
@@ -106,11 +109,70 @@ pub enum ActorState {
     Stopped,
 }
 
+/// Initialization availability for one actor generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ActorReadinessPhase {
+    /// No initialized instance is available: admission, initialization, or
+    /// supervised restart/backoff is still in progress.
+    Starting,
+    /// The current instance completed [`Actor::on_start`].
+    Ready,
+    /// Readiness is permanently unavailable, including while graceful stop or
+    /// cancellation cleanup is in progress. Join still witnesses retirement.
+    Stopped,
+}
+
+/// A snapshot of an actor's initialization progress, not a lifetime lease.
+///
+/// A ready actor may stop or crash immediately after observation. Generations
+/// belong to this actor only and increase at each message-loop attempt, even
+/// if its initialization fails. During restart backoff the snapshot retains
+/// the failed attempt's generation with phase [`ActorReadinessPhase::Starting`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ActorReadiness {
+    /// Attempt number; zero means no actor loop has entered yet.
+    pub generation: u64,
+    /// Whether this generation has completed initialization and can serve.
+    pub phase: ActorReadinessPhase,
+}
+
+/// Failure while waiting for actor initialization.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum ActorReadyError {
+    /// The actor is stopping or stopped and cannot become ready again.
+    /// Its join retains the actual exit, cancellation, or panic outcome.
+    Stopped,
+    /// This observation was cancelled. The actor and other observers continue.
+    Cancelled(crate::types::CancelReason),
+}
+
+impl std::fmt::Display for ActorReadyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Stopped => f.write_str("actor readiness is permanently unavailable"),
+            Self::Cancelled(reason) => write!(f, "actor readiness observation cancelled: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for ActorReadyError {}
+
+#[derive(Debug)]
+struct ActorInitialization {
+    generation: u64,
+    ready: bool,
+}
+
 #[derive(Debug)]
 struct ActorStateCell {
     state: AtomicU8,
     /// The task waiting out a supervised restart backoff, woken by a stop.
     stop_waker: parking_lot::Mutex<Option<Arc<CancelWaker>>>,
+    initialization: parking_lot::Mutex<ActorInitialization>,
+    readiness_changed: crate::sync::Notify,
 }
 
 impl ActorStateCell {
@@ -119,6 +181,134 @@ impl ActorStateCell {
         Self {
             state: AtomicU8::new(Self::encode(state)),
             stop_waker: parking_lot::Mutex::new(None),
+            initialization: parking_lot::Mutex::new(ActorInitialization {
+                generation: 0,
+                ready: false,
+            }),
+            readiness_changed: crate::sync::Notify::new(),
+        }
+    }
+
+    fn readiness(&self) -> ActorReadiness {
+        let initialization = self.initialization.lock();
+        let phase = match self.load() {
+            ActorState::Stopping | ActorState::Stopped => ActorReadinessPhase::Stopped,
+            ActorState::Running if initialization.ready => ActorReadinessPhase::Ready,
+            ActorState::Created | ActorState::Running => ActorReadinessPhase::Starting,
+        };
+        ActorReadiness {
+            generation: initialization.generation,
+            phase,
+        }
+    }
+
+    fn notify_readiness(&self) {
+        // Observers are external callbacks. One panicking wake must not crash
+        // the actor, interrupt cleanup, or suppress the other observers.
+        contain_disposal(|| self.readiness_changed.notify_waiters());
+    }
+
+    fn begin_initialization(&self) -> u64 {
+        let generation = {
+            let mut initialization = self.initialization.lock();
+            initialization.generation = initialization
+                .generation
+                .checked_add(1)
+                .expect("actor initialization generation exhausted");
+            initialization.ready = false;
+            initialization.generation
+        };
+        self.notify_readiness();
+        generation
+    }
+
+    fn mark_ready(&self, generation: u64) {
+        let changed = {
+            let mut initialization = self.initialization.lock();
+            if initialization.generation == generation && self.load() == ActorState::Running {
+                initialization.ready = true;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.notify_readiness();
+        }
+    }
+
+    fn clear_readiness(&self, generation: u64) {
+        let changed = {
+            let mut initialization = self.initialization.lock();
+            if initialization.generation == generation && initialization.ready {
+                initialization.ready = false;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.notify_readiness();
+        }
+    }
+
+    /// Run after publishing the terminal state, but before waking readiness
+    /// observers. Even a mailbox-waker panic cannot skip their notification.
+    fn close_sender<M>(&self, sender: &mpsc::Sender<M>) {
+        let _notify = ActorReadinessNotification(self);
+        sender.close_receiver();
+    }
+
+    async fn wait_ready(
+        &self,
+        cx: &Cx,
+        after: Option<u64>,
+    ) -> Result<ActorReadiness, ActorReadyError> {
+        use std::task::Poll;
+
+        let mut cancellation = crate::channel::OwnedCancelRegistration::new(cx.clone());
+        loop {
+            let mut changed = std::pin::pin!(self.readiness_changed.notified());
+            // A masked expired deadline must park on unmasking or a readiness
+            // change rather than spin on a permanently ready timer.
+            let mut timer = cx
+                .budget()
+                .deadline
+                .filter(|deadline| *deadline > cx.now())
+                .map(|deadline| Box::pin(cx.sleep_until_on_clock(deadline)));
+            let result = std::future::poll_fn(|task| {
+                cancellation.refresh(task.waker());
+                // Subscribe before sampling readiness: initialization or stop
+                // between these steps either changes the snapshot or wakes us.
+                let notified = changed.as_mut().poll(task).is_ready();
+                let readiness = self.readiness();
+                if readiness.phase == ActorReadinessPhase::Stopped {
+                    return Poll::Ready(Some(Err(ActorReadyError::Stopped)));
+                }
+                if readiness.phase == ActorReadinessPhase::Ready
+                    && after.is_none_or(|generation| readiness.generation > generation)
+                {
+                    return Poll::Ready(Some(Ok(readiness)));
+                }
+                if cx.checkpoint().is_err() {
+                    let reason = cx
+                        .cancel_reason()
+                        .unwrap_or_else(crate::types::CancelReason::parent_cancelled);
+                    return Poll::Ready(Some(Err(ActorReadyError::Cancelled(reason))));
+                }
+                if notified
+                    || timer
+                        .as_mut()
+                        .is_some_and(|timer| timer.as_mut().poll_deadline(task).is_ready())
+                {
+                    return Poll::Ready(None);
+                }
+                Poll::Pending
+            })
+            .await;
+            if let Some(result) = result {
+                return result;
+            }
         }
     }
 
@@ -139,6 +329,7 @@ impl ActorStateCell {
                 Err(actual) => current = actual,
             }
         }
+        self.initialization.lock().ready = false;
         let waiter = self.stop_waker.lock().take();
         CancelWakeEffects::new(waiter.into_iter().collect())
     }
@@ -179,6 +370,9 @@ impl ActorStateCell {
     #[inline]
     fn store(&self, state: ActorState) {
         self.state.store(Self::encode(state), Ordering::Release);
+        if matches!(state, ActorState::Stopping | ActorState::Stopped) {
+            self.initialization.lock().ready = false;
+        }
     }
 
     /// Atomically compare and swap state from `current` to `new`.
@@ -213,6 +407,28 @@ impl ActorStateCell {
             2 => ActorState::Stopping,
             _ => ActorState::Stopped,
         }
+    }
+}
+
+/// Invalidates a failed, completed, or dropped attempt before a supervisor can
+/// back off or replace it. Does not own or cancel the actor task.
+struct ActorInitializationGuard {
+    state: Arc<ActorStateCell>,
+    generation: u64,
+}
+
+impl Drop for ActorInitializationGuard {
+    fn drop(&mut self) {
+        self.state.clear_readiness(self.generation);
+    }
+}
+
+/// Dispatch readiness only after mailbox sealing, including its unwind path.
+struct ActorReadinessNotification<'a>(&'a ActorStateCell);
+
+impl Drop for ActorReadinessNotification<'_> {
+    fn drop(&mut self) {
+        self.0.notify_readiness();
     }
 }
 
@@ -287,6 +503,7 @@ impl<M> ActorCell<M> {
         // Retire it separately so a destructor panic cannot take that message
         // out of the protected drain.
         contain_disposal(|| self.mailbox.clear_recv_waker());
+        self.state.notify_readiness();
     }
 }
 
@@ -397,6 +614,50 @@ pub struct ActorHandle<A: Actor> {
 }
 
 impl<A: Actor> ActorHandle<A> {
+    /// Snapshot the current initialization attempt without waiting.
+    ///
+    /// Unlike [`ActorState::Running`], `Ready` is published only after
+    /// [`Actor::on_start`] returns. Stopping, restart backoff, and initialization
+    /// never report ready. This snapshot does not guarantee later delivery.
+    #[must_use]
+    pub fn readiness(&self) -> ActorReadiness {
+        self.state.readiness()
+    }
+
+    /// Wait for an initialized actor instance without consuming its join.
+    ///
+    /// A currently ready instance returns immediately. Dropping this wait or
+    /// cancelling its context only ends observation; neither stops the actor.
+    /// Context deadlines use the observer's clock and cancellation masking.
+    /// Available readiness or terminal shutdown takes precedence over observer
+    /// cancellation. Multiple handle/reference observers may wait independently.
+    ///
+    /// # Errors
+    /// Returns [`ActorReadyError::Stopped`] once shutdown begins, or
+    /// [`ActorReadyError::Cancelled`] if this observation is cancelled first.
+    /// Use [`Self::join`] for the actor's actual outcome and task retirement.
+    pub async fn wait_ready(&self, cx: &Cx) -> Result<ActorReadiness, ActorReadyError> {
+        self.state.wait_ready(cx, None).await
+    }
+
+    /// Wait for a ready generation strictly newer than `generation`.
+    ///
+    /// Pass a generation previously observed on this actor to await a
+    /// supervised replacement. Failed initializations and missed generations
+    /// may be skipped; a ready older instance cannot satisfy this wait.
+    /// Generation zero waits for the first successfully initialized attempt.
+    /// Observation cancellation and shutdown follow [`Self::wait_ready`].
+    ///
+    /// # Errors
+    /// Returns the same observation failures as [`Self::wait_ready`].
+    pub async fn wait_ready_after(
+        &self,
+        cx: &Cx,
+        generation: u64,
+    ) -> Result<ActorReadiness, ActorReadyError> {
+        self.state.wait_ready(cx, Some(generation)).await
+    }
+
     /// Send a message to the actor, waiting for mailbox capacity.
     ///
     /// Returns an error if the actor has stopped, or with the message if the
@@ -464,7 +725,7 @@ impl<A: Actor> ActorHandle<A> {
     /// sealed immediately so new sends fail fast instead of extending shutdown.
     pub fn stop(&self) {
         let effects = self.state.request_stop();
-        dispatch_actor_shutdown_wakes(effects, || self.sender.close_receiver());
+        dispatch_actor_shutdown_wakes(effects, || self.state.close_sender(&self.sender));
     }
 
     /// Returns true if the actor has finished.
@@ -513,7 +774,7 @@ impl<A: Actor> ActorHandle<A> {
             self.task.as_ref(),
             "actor aborted",
         ));
-        dispatch_actor_shutdown_wakes(effects, || self.sender.close_receiver());
+        dispatch_actor_shutdown_wakes(effects, || self.state.close_sender(&self.sender));
     }
 }
 
@@ -549,7 +810,7 @@ impl<A: Actor> ActorJoinFuture<'_, A> {
             self.task.as_deref(),
             "actor aborted",
         ));
-        dispatch_actor_shutdown_wakes(effects, || self.sender.close_receiver());
+        dispatch_actor_shutdown_wakes(effects, || self.state.close_sender(&self.sender));
     }
 }
 
@@ -648,6 +909,38 @@ impl<M> Clone for ActorRef<M> {
 }
 
 impl<M: Send + 'static> ActorRef<M> {
+    /// Snapshot the current actor generation and initialization phase.
+    #[must_use]
+    pub fn readiness(&self) -> ActorReadiness {
+        self.state.readiness()
+    }
+
+    /// Observe completed initialization without owning or cancelling the actor.
+    ///
+    /// Cancellation, deadlines, shutdown, and readiness precedence follow
+    /// [`ActorHandle::wait_ready`]. Dropping this wait does not stop the actor.
+    ///
+    /// # Errors
+    /// Returns [`ActorReadyError::Stopped`] or [`ActorReadyError::Cancelled`].
+    pub async fn wait_ready(&self, cx: &Cx) -> Result<ActorReadiness, ActorReadyError> {
+        self.state.wait_ready(cx, None).await
+    }
+
+    /// Observe a ready generation strictly newer than one seen on this actor.
+    ///
+    /// Semantics, skipped generations, and cancellation are those of
+    /// [`ActorHandle::wait_ready_after`]. This does not request a restart.
+    ///
+    /// # Errors
+    /// Returns [`ActorReadyError::Stopped`] or [`ActorReadyError::Cancelled`].
+    pub async fn wait_ready_after(
+        &self,
+        cx: &Cx,
+        generation: u64,
+    ) -> Result<ActorReadiness, ActorReadyError> {
+        self.state.wait_ready(cx, Some(generation)).await
+    }
+
     /// Send a message to the actor, waiting for mailbox capacity.
     ///
     /// If this future is dropped while it waits, the message is dropped with
@@ -1028,6 +1321,11 @@ async fn catch_graceful_drain_handler<A: Actor>(
 async fn run_actor_loop<A: Actor>(mut actor: A, cx: Cx, cell: &mut ActorCell<A::Message>) -> A {
     use crate::tracing_compat::debug;
 
+    let initialization = ActorInitializationGuard {
+        state: Arc::clone(&cell.state),
+        generation: cell.state.begin_initialization(),
+    };
+
     // Only transition to Running if stop() wasn't called before the actor started.
     // stop() sets Stopping before scheduling; we must honour that signal so the
     // poll_fn guard in the message loop can detect the pre-stop and break.
@@ -1041,6 +1339,9 @@ async fn run_actor_loop<A: Actor>(mut actor: A, cx: Cx, cell: &mut ActorCell<A::
     // that lifecycle hooks are symmetrically executed.
     cx.trace("actor::on_start");
     actor.on_start(&cx).await;
+    if !cx.is_cancel_requested() && cx.checkpoint().is_ok() {
+        cell.state.mark_ready(initialization.generation);
+    }
 
     // Phase 2: Message loop with fairness yielding
     // br-asupersync-foa8ir: Add periodic yielding to prevent mailbox starvation
