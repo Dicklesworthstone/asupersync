@@ -110,16 +110,15 @@ use crate::net::atp::transport_common::metadata::refuse_if_blocking_forbidden;
 use crate::net::atp::transport_common::metadata::{
     DeferredParentSyncs, DirectoryMetadataEntry, DirectoryMetadataManifest, EntryMetadata,
     FileKind, HardlinkIdentity, MetadataApplyReport, PathLinkKind, StagedFileSync,
-    SyncedStagedFile, capture_directory_metadata_manifest, classify_path_link,
-    classify_path_link_sync, commit_hardlink_transactionally, commit_symlink_transactionally,
-    create_directory_tree_durably, inode_key_if_regular_sync, metadata_commitment,
-    path_is_link_or_reparse, read_entry_metadata_sync, validate_entry_metadata_for_receive,
-    write_sparse_zero_runs, write_sparse_zero_runs_sync,
+    SyncedStagedFile, classify_path_link, classify_path_link_sync, commit_hardlink_transactionally,
+    commit_symlink_transactionally, create_directory_tree_durably, inode_key_if_regular_sync,
+    metadata_commitment, path_is_link_or_reparse, read_entry_metadata_sync,
+    validate_entry_metadata_for_receive, write_sparse_zero_runs, write_sparse_zero_runs_sync,
 };
 use crate::net::atp::transport_common::{
-    DeltaChunkWire, DeltaManifestWire, DeltaObjectRequest, DeltaWireMode, EntryDigest,
-    MultiObjectSplitConfig, StreamingError, flat_merkle_root_from_digests, hash_file_streaming,
-    hex_encode, plan_multi_object_split,
+    DeltaChunkWire, DeltaManifestWire, DeltaObjectRequest, DeltaWireMode, EntryDigest, FilterSet,
+    MultiObjectSplitConfig, StreamingError, capture_directory_metadata_manifest_filtered,
+    flat_merkle_root_from_digests, hash_file_streaming, hex_encode, plan_multi_object_split,
 };
 use crate::net::{TcpListener, TcpStream, UDP_MAX_GSO_SEGMENTS, UdpBufferConfig, UdpSocket};
 use crate::security::authenticated::AuthenticatedSymbol;
@@ -5704,8 +5703,16 @@ struct RqSourceDirectory {
     abs_path: PathBuf,
 }
 
+#[cfg(test)]
 async fn collect_entries(
     root: &Path,
+) -> Result<(String, bool, Vec<RqSourceEntry>, Vec<RqSourceDirectory>), RqError> {
+    collect_entries_filtered(root, &FilterSet::new()).await
+}
+
+async fn collect_entries_filtered(
+    root: &Path,
+    filter: &FilterSet,
 ) -> Result<(String, bool, Vec<RqSourceEntry>, Vec<RqSourceDirectory>), RqError> {
     let root_is_symlink = match classify_path_link(root).await.map_err(RqError::Io)? {
         PathLinkKind::Symlink(_) => true,
@@ -5736,8 +5743,27 @@ async fn collect_entries(
             root.display()
         ))
     })?;
-
-    if root_is_symlink {
+    let meta = if root_is_symlink {
+        None
+    } else {
+        Some(
+            crate::fs::metadata(root)
+                .await
+                .map_err(|e| RqError::Source(format!("{}: {e}", root.display())))?,
+        )
+    };
+    let is_directory = meta.as_ref().is_some_and(|metadata| metadata.is_dir());
+    let is_leaf = root_is_symlink || meta.as_ref().is_some_and(|metadata| metadata.is_file());
+    // The root directory names the transfer, not a component within it. A
+    // single-file root is a selectable leaf, and cannot form an empty file
+    // manifest when excluded.
+    if is_leaf && !filter.is_included(&root_name, false) {
+        return Err(RqError::Source(format!(
+            "{}: explicit source file is excluded by the transfer filter",
+            root.display()
+        )));
+    }
+    if is_leaf {
         return Ok((
             root_name.clone(),
             false,
@@ -5754,29 +5780,17 @@ async fn collect_entries(
         ));
     }
 
-    let meta = crate::fs::metadata(root)
-        .await
-        .map_err(|e| RqError::Source(format!("{}: {e}", root.display())))?;
-    if meta.is_file() {
-        return Ok((
-            root_name.clone(),
-            false,
-            vec![RqSourceEntry {
-                rel_path: root_name,
-                abs_path: root.to_path_buf(),
-                metadata: EntryMetadata::default(),
-                source_offset: 0,
-                source_len: None,
-                members: Vec::new(),
-                fragment: None,
-            }],
-            Vec::new(),
-        ));
-    }
-    if meta.is_dir() {
+    if is_directory {
         let mut entries = Vec::new();
         let mut empty_directories = Vec::new();
-        collect_dir(root, String::new(), &mut entries, &mut empty_directories).await?;
+        collect_dir(
+            root,
+            String::new(),
+            &mut entries,
+            &mut empty_directories,
+            filter,
+        )
+        .await?;
         entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
         empty_directories.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
         return Ok((root_name, true, entries, empty_directories));
@@ -5863,12 +5877,34 @@ async fn capture_source_metadata(
 
 async fn capture_rq_directory_metadata_manifest(
     root: &Path,
+    entries: &[RqSourceEntry],
     empty_directories: &[RqSourceDirectory],
     policy: &MetadataPolicy,
+    filter: &FilterSet,
 ) -> Result<DirectoryMetadataManifest, RqError> {
-    let mut manifest = capture_directory_metadata_manifest(root, policy)
+    let mut manifest = capture_directory_metadata_manifest_filtered(root, policy, filter)
         .await
         .map_err(|error| RqError::Source(error.into_message()))?;
+    if !filter.is_empty() {
+        // A directory whose contents were all filtered out is not a new
+        // empty-directory entry. Keep only the ancestors of selected logical
+        // leaves; the physical empty leaves below carry their own metadata.
+        let selected_paths = entries
+            .iter()
+            .map(|entry| entry.rel_path.as_str())
+            .chain(
+                empty_directories
+                    .iter()
+                    .map(|entry| entry.rel_path.as_str()),
+            )
+            .collect::<BTreeSet<_>>();
+        let represented = implicit_directory_paths(&selected_paths)
+            .into_values()
+            .collect::<BTreeSet<_>>();
+        manifest
+            .entries
+            .retain(|entry| represented.contains(&entry.rel_path));
+    }
     if empty_directories.is_empty() {
         return Ok(manifest);
     }
@@ -6045,7 +6081,21 @@ pub async fn source_metadata_manifest_with_config(
     root: &Path,
     config: &RqConfig,
 ) -> Result<RqMetadataManifest, RqError> {
-    let (_, is_directory, mut entries, empty_directories) = collect_entries(root).await?;
+    source_metadata_manifest_with_config_filtered(root, config, &FilterSet::new()).await
+}
+
+/// Capture metadata for the source paths selected by `filter`.
+///
+/// Selection precedes metadata and hardlink capture. Excluded directories are
+/// never descended into; selected physical empty directories retain their
+/// topology. An excluded single-file source is refused before content I/O.
+pub async fn source_metadata_manifest_with_config_filtered(
+    root: &Path,
+    config: &RqConfig,
+    filter: &FilterSet,
+) -> Result<RqMetadataManifest, RqError> {
+    let (_, is_directory, mut entries, empty_directories) =
+        collect_entries_filtered(root, filter).await?;
     capture_source_metadata(
         &mut entries,
         &config.metadata_policy,
@@ -6053,8 +6103,14 @@ pub async fn source_metadata_manifest_with_config(
     )
     .await?;
     let directories = if is_directory {
-        capture_rq_directory_metadata_manifest(root, &empty_directories, &config.metadata_policy)
-            .await?
+        capture_rq_directory_metadata_manifest(
+            root,
+            &entries,
+            &empty_directories,
+            &config.metadata_policy,
+            filter,
+        )
+        .await?
     } else {
         DirectoryMetadataManifest::default()
     };
@@ -6079,8 +6135,23 @@ pub async fn source_integrity_roots(
     source: &Path,
     config: &RqConfig,
 ) -> Result<(String, String), RqError> {
+    source_integrity_roots_filtered(cx, source, config, &FilterSet::new()).await
+}
+
+/// Compute the exact content and metadata roots of a filtered RQ source.
+///
+/// Uses the same selection as [`send_path_with_options_filtered`], before
+/// hardlink resolution, size limits, hashing, packing or splitting. The roots
+/// describe selected logical paths, not the names of generated wire objects.
+pub async fn source_integrity_roots_filtered(
+    cx: &Cx,
+    source: &Path,
+    config: &RqConfig,
+    filter: &FilterSet,
+) -> Result<(String, String), RqError> {
     cx.checkpoint().map_err(|_| RqError::Cancelled)?;
-    let (_, is_directory, mut entries, empty_directories) = collect_entries(source).await?;
+    let (_, is_directory, mut entries, empty_directories) =
+        collect_entries_filtered(source, filter).await?;
     capture_source_metadata(
         &mut entries,
         &config.metadata_policy,
@@ -6088,8 +6159,14 @@ pub async fn source_integrity_roots(
     )
     .await?;
     let directories = if is_directory {
-        capture_rq_directory_metadata_manifest(source, &empty_directories, &config.metadata_policy)
-            .await?
+        capture_rq_directory_metadata_manifest(
+            source,
+            &entries,
+            &empty_directories,
+            &config.metadata_policy,
+            filter,
+        )
+        .await?
     } else {
         DirectoryMetadataManifest::default()
     };
@@ -6113,21 +6190,39 @@ fn collect_dir<'a>(
     prefix: String,
     out: &'a mut Vec<RqSourceEntry>,
     empty_directories: &'a mut Vec<RqSourceDirectory>,
+    filter: &'a FilterSet,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), RqError>> + Send + 'a>> {
     Box::pin(async move {
         let mut read_dir = crate::fs::read_dir(dir)
             .await
             .map_err(|e| RqError::Source(format!("{}: {e}", dir.display())))?;
         let mut children: Vec<(String, PathBuf, bool)> = Vec::new();
+        let mut physically_empty = true;
         while let Some(entry) = read_dir
             .next_entry()
             .await
             .map_err(|e| RqError::Source(format!("{}: {e}", dir.display())))?
         {
+            physically_empty = false;
             let path = entry.path();
-            let link_kind = classify_path_link(&path).await.map_err(RqError::Io)?;
-            let name = entry
-                .file_name()
+            let raw_name = entry.file_name();
+            let name_for_filter = raw_name.to_string_lossy();
+            let ft = entry
+                .file_type()
+                .await
+                .map_err(|e| RqError::Source(format!("{}: {e}", path.display())))?;
+            let rel = if prefix.is_empty() {
+                name_for_filter.into_owned()
+            } else {
+                format!("{prefix}/{name_for_filter}")
+            };
+            // file_type does not follow links. Select before portable-name
+            // and Unicode validation. Lossy spelling is only a filter input;
+            // a retained path must still satisfy the strict name contract.
+            if !filter.is_included(&rel, ft.is_dir() && !ft.is_symlink()) {
+                continue;
+            }
+            let name = raw_name
                 .to_str()
                 .ok_or_else(|| {
                     RqError::Source(format!(
@@ -6142,10 +6237,7 @@ fn collect_dir<'a>(
                     path.display()
                 ))
             })?;
-            let ft = entry
-                .file_type()
-                .await
-                .map_err(|e| RqError::Source(format!("{}: {e}", path.display())))?;
+            let link_kind = classify_path_link(&path).await.map_err(RqError::Io)?;
             let is_dir = match link_kind {
                 PathLinkKind::NotLink => ft.is_dir(),
                 PathLinkKind::Symlink(_) => false,
@@ -6160,7 +6252,7 @@ fn collect_dir<'a>(
         }
         children.sort_by(|a, b| a.0.cmp(&b.0));
 
-        if children.is_empty() && !prefix.is_empty() {
+        if physically_empty && !prefix.is_empty() {
             empty_directories.push(RqSourceDirectory {
                 rel_path: prefix,
                 abs_path: dir.to_path_buf(),
@@ -6175,7 +6267,7 @@ fn collect_dir<'a>(
                 format!("{prefix}/{name}")
             };
             if is_dir {
-                collect_dir(&path, rel, out, empty_directories).await?;
+                collect_dir(&path, rel, out, empty_directories, filter).await?;
             } else {
                 out.push(RqSourceEntry {
                     rel_path: rel,
@@ -8700,7 +8792,41 @@ pub async fn send_path_with_options(
     peer_id: &str,
     options: RqSendOptions,
 ) -> Result<SendReport, RqError> {
-    send_path_inner(cx, addr, source, config, peer_id, options).await
+    send_path_with_options_filtered(
+        cx,
+        addr,
+        source,
+        config,
+        peer_id,
+        options,
+        &FilterSet::new(),
+    )
+    .await
+}
+
+/// Transfer only source paths selected by the ordered include/exclude filter.
+///
+/// Excluded directories are pruned before descent. Selection happens before
+/// metadata capture, hardlink resolution, content reads, packing, splitting,
+/// and size-limit checks, so both the manifest and receipts describe only the
+/// selected files. A selected physical empty directory retains its topology;
+/// a directory made empty only by filtering is omitted. The transfer root
+/// remains a directory even if all its children are excluded. An explicitly
+/// selected single-file source that the filter excludes is a preflight error.
+///
+/// Empty filters preserve [`send_path_with_options`]. The filter is sender-only
+/// and requires no receiver or wire-format changes. No destination files are
+/// deleted by source selection.
+pub async fn send_path_with_options_filtered(
+    cx: &Cx,
+    addr: SocketAddr,
+    source: &Path,
+    config: RqConfig,
+    peer_id: &str,
+    options: RqSendOptions,
+    filter: &FilterSet,
+) -> Result<SendReport, RqError> {
+    send_path_inner(cx, addr, source, config, peer_id, options, filter).await
 }
 
 /// Transfer a bounded single file with authenticated delta negotiation and a
@@ -8799,6 +8925,7 @@ async fn send_path_inner(
     mut config: RqConfig,
     peer_id: &str,
     options: RqSendOptions,
+    filter: &FilterSet,
 ) -> Result<SendReport, RqError> {
     cx.checkpoint().map_err(|_| RqError::Cancelled)?;
     let mut bandwidth_limiter = BandwidthLimiter::new(options.bandwidth_limit())?;
@@ -8817,7 +8944,7 @@ async fn send_path_inner(
     let symbol_auth_enabled = symbol_auth.is_some();
 
     let (root_name, is_directory, mut raw_entries, empty_directories) =
-        collect_entries(source).await?;
+        collect_entries_filtered(source, filter).await?;
     capture_source_metadata(
         &mut raw_entries,
         &config.metadata_policy,
@@ -8825,8 +8952,14 @@ async fn send_path_inner(
     )
     .await?;
     let directory_metadata = if is_directory {
-        capture_rq_directory_metadata_manifest(source, &empty_directories, &config.metadata_policy)
-            .await?
+        capture_rq_directory_metadata_manifest(
+            source,
+            &raw_entries,
+            &empty_directories,
+            &config.metadata_policy,
+            filter,
+        )
+        .await?
     } else {
         DirectoryMetadataManifest::default()
     };
@@ -17967,3 +18100,7 @@ where
 #[cfg(test)]
 #[path = "transport_rq_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "source_filter_tests.rs"]
+mod source_filter_tests;
