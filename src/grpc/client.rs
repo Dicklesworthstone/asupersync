@@ -26,11 +26,9 @@ use crate::codec::Decoder as _;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::http::h2::connection::{CLIENT_PREFACE, ReceivedFrame};
 #[cfg(not(target_arch = "wasm32"))]
-use crate::http::h2::{
-    Connection, ConnectionState, ErrorCode, FrameCodec, Header, SettingsBuilder,
-};
+use crate::http::h2::{Connection, ConnectionState, FrameCodec, Header, SettingsBuilder};
 #[cfg(not(target_arch = "wasm32"))]
-use crate::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf};
+use crate::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, ReadBuf};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::net::TcpStream;
 use crate::tls::TlsConnector;
@@ -60,6 +58,8 @@ mod proxy;
 pub use proxy::HttpConnectProxy;
 #[cfg(not(target_arch = "wasm32"))]
 mod unary_admission;
+#[cfg(not(target_arch = "wasm32"))]
+mod unary_exchange;
 #[cfg(not(target_arch = "wasm32"))]
 use legacy_native::{
     LegacyNativeCall, LegacyResponseHandle, LegacyShape, downcast_native_response,
@@ -2729,7 +2729,8 @@ impl NativeH2Conn {
 
     /// Before reuse: take in whatever the server sent while the connection
     /// sat idle, without waiting, and answer it (PING, SETTINGS). Fails when
-    /// the server closed the connection or announced GOAWAY.
+    /// the server closed the connection, announced GOAWAY, or its control
+    /// output cannot be flushed without waiting.
     async fn refresh(&mut self) -> Result<(), Status> {
         let mut chunk = [0_u8; 4 * 1024];
         loop {
@@ -2762,7 +2763,21 @@ impl NativeH2Conn {
                 Some(Err(error)) => return Err(transport_status("read pooled HTTP/2", error)),
             }
         }
-        flush_native_h2_frames(&mut self.connection, &mut self.io).await
+        // No RPC has been admitted on this idle connection. If answering its
+        // control frames would park the writer, retire it and let the caller
+        // select another connection. Waiting here would prevent the exchange
+        // pump from ever starting, even when the peer later sends GOAWAY.
+        let mut flush = std::pin::pin!(flush_native_h2_frames(
+            &mut self.connection,
+            &mut self.io,
+        ));
+        std::future::poll_fn(|task| match flush.as_mut().poll(task) {
+            Poll::Ready(result) => Poll::Ready(result),
+            Poll::Pending => Poll::Ready(Err(Status::unavailable(
+                "pooled HTTP/2 control flush would block before request admission",
+            ))),
+        })
+        .await
     }
 
     /// Whether another call may open a stream here.
@@ -2775,86 +2790,16 @@ impl NativeH2Conn {
     /// Run one unary call on a new stream of this connection. `Ok` carries a
     /// call whose stream completed, with its outcome: the response, or the
     /// status a completed call ended with (a non-OK grpc-status, a non-gRPC
-    /// HTTP answer). The connection is intact either way and may be reused.
+    /// HTTP answer). The exchange separately records whether all request and
+    /// control bytes were flushed, so an early response cannot recycle an
+    /// unfinished upload.
     async fn exchange(
         &mut self,
         headers: Vec<Header>,
         request_body: Bytes,
         max_recv_message_size: usize,
-    ) -> Result<(Result<NativeUnaryWireResponse, Status>, u32), UnaryFailure> {
-        // A stream refused locally (GOAWAY seen, identifiers exhausted) never
-        // reached the server.
-        let stream_id = self
-            .connection
-            .open_stream(headers, false)
-            .map_err(|error| {
-                UnaryFailure::unprocessed(Status::unavailable(format!(
-                    "open HTTP/2 request stream: {error}"
-                )))
-            })?;
-        self.connection
-            .send_data(stream_id, request_body, true)
-            .map_err(|error| {
-                UnaryFailure::processed(Status::internal(format!(
-                    "queue HTTP/2 request body: {error}"
-                )))
-            })?;
-        // A transport failure does not prove that the peer did not process
-        // this RPC. In particular, write_all can accept the complete request
-        // before flush reports a reactor or TLS error. Replaying that ambiguous
-        // delivery can duplicate non-idempotent application effects. Only a
-        // local stream refusal above, REFUSED_STREAM, or GOAWAY excluding this
-        // stream below establishes that a fresh-connection retry is safe.
-        flush_native_h2_frames(&mut self.connection, &mut self.io)
-            .await
-            .map_err(UnaryFailure::processed)?;
-
-        let mut accumulator = NativeUnaryAccumulator::new(max_recv_message_size);
-        let mut chunk = [0_u8; 16 * 1024];
-        loop {
-            while let Some(frame) = self.codec.decode(&mut self.inbound).map_err(|error| {
-                UnaryFailure::processed(Status::internal(format!("decode HTTP/2 frame: {error}")))
-            })? {
-                let received = self.connection.process_frame(frame).map_err(|error| {
-                    UnaryFailure::processed(Status::internal(format!(
-                        "process HTTP/2 frame: {error}"
-                    )))
-                })?;
-                if let Some(received) = received {
-                    let refused = match &received {
-                        ReceivedFrame::Reset {
-                            stream_id: reset,
-                            error_code,
-                        } => *reset == stream_id && *error_code == ErrorCode::RefusedStream,
-                        ReceivedFrame::GoAway { last_stream_id, .. } => *last_stream_id < stream_id,
-                        _ => false,
-                    };
-                    accumulator.observe(stream_id, received).map_err(|status| {
-                        if refused {
-                            UnaryFailure::unprocessed(status)
-                        } else {
-                            UnaryFailure::processed(status)
-                        }
-                    })?;
-                }
-                flush_native_h2_frames(&mut self.connection, &mut self.io)
-                    .await
-                    .map_err(UnaryFailure::processed)?;
-                if accumulator.is_complete() {
-                    return Ok((accumulator.finish(), stream_id));
-                }
-            }
-
-            let read = self.io.read(&mut chunk).await.map_err(|error| {
-                UnaryFailure::processed(transport_status("read HTTP/2 response", error))
-            })?;
-            if read == 0 {
-                return Err(UnaryFailure::processed(Status::unavailable(
-                    "HTTP/2 peer closed before the unary gRPC response completed",
-                )));
-            }
-            self.inbound.extend_from_slice(&chunk[..read]);
-        }
+    ) -> Result<unary_exchange::Completion, UnaryFailure> {
+        unary_exchange::run(self, headers, request_body, max_recv_message_size).await
     }
 }
 
@@ -2887,9 +2832,11 @@ async fn native_h2_unary_io(
                 .exchange(headers.clone(), request_body.clone(), max_recv)
                 .await
             {
-                Ok((outcome, stream_id)) => {
-                    pool_after_success(pool, conn, stream_id);
-                    return outcome;
+                Ok(completion) => {
+                    if completion.reusable {
+                        pool_after_success(pool, conn, completion.stream_id);
+                    }
+                    return completion.outcome;
                 }
                 Err(failure) if failure.unprocessed && cancelled().is_none() => break,
                 Err(failure) => return Err(failure.status),
@@ -2897,14 +2844,16 @@ async fn native_h2_unary_io(
         }
     }
     let mut conn = NativeH2Conn::dial(&target, &config, tls_connector).await?;
-    let (outcome, stream_id) = conn
+    let completion = conn
         .exchange(headers, request_body, max_recv)
         .await
         .map_err(|failure| failure.status)?;
-    if let Some(pool) = &pool {
-        pool_after_success(pool, conn, stream_id);
+    if completion.reusable
+        && let Some(pool) = &pool
+    {
+        pool_after_success(pool, conn, completion.stream_id);
     }
-    outcome
+    completion.outcome
 }
 
 /// Keep a connection whose call completed cleanly, with any grpc-status, for
