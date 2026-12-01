@@ -80,9 +80,10 @@ import {
   type BrowserFetchOptions,
   type FetchStreamHandle,
 } from "./fetch.js";
-import { createBrowserWebSocketManager, prepareBrowserWebSocketAuthority, type BrowserWebSocketAuthority,
+import { createBrowserWebSocketManager, createBrowserWebSocketSession, prepareBrowserWebSocketAuthority, type BrowserWebSocketAuthority,
   type BrowserWebSocketGrant, type BrowserWebSocketConnectOptions,
-  type BrowserWebSocketHandle, type BrowserWebSocketOptions } from "./websocket.js";
+  type BrowserWebSocketHandle, type BrowserWebSocketOptions,
+  type BrowserWebSocketSession, type BrowserWebSocketSessionOptions } from "./websocket.js";
 import { createBrowserStreamPipeManager, type BrowserStreamPipeHandle, type BrowserStreamPipeOptions } from "./stream-pipe.js";
 import { createBrowserBytePipeManager, type BrowserBytePipeHandle, type BrowserBytePipeOptions } from "./byte-pipe.js";
 export { BROWSER_FETCH_LIMITS } from "./fetch.js";
@@ -92,6 +93,7 @@ export type {
   BrowserWebSocketHandle, BrowserWebSocketOptions, BrowserWebSocketMessage,
   BrowserWebSocketRead, BrowserWebSocketReady, BrowserWebSocketCloseOptions,
   BrowserWebSocketAuthority, BrowserWebSocketConnectOptions,
+  BrowserWebSocketSession, BrowserWebSocketSessionOptions,
 } from "./websocket.js";
 export type { BrowserStreamPipeHandle, BrowserStreamPipeOptions } from "./stream-pipe.js";
 export { BROWSER_BYTE_PIPE_LIMITS } from "./byte-pipe.js";
@@ -9773,6 +9775,69 @@ export class RegionHandle {
         });
       }, options);
     } catch { return OutcomeFactory.err("compatibility_rejected", "permanent", "WebSocket connection requires a valid SDK region."); }
+  }
+
+  /**
+   * Open an owned duplex WebSocket session with an explicit finite reconnect
+   * schedule. For example, backoffMs: [100, 500] permits three connection
+   * attempts. Only native transport loss reconnects by default; clean peer
+   * closure ends the session unless reconnectOnCleanClose is explicitly true.
+   * Admission, local overflow/decoding/setup and cleanup/publication failures
+   * are terminal. A replacement never starts before the previous socket's
+   * native closure, listener cleanup and task retirement are accepted.
+   *
+   * Connection starts eagerly so sending does not depend on a receive pull.
+   * readable carries ordered messages across generations with no extra queue;
+   * clean closure drains unread messages before any replacement. Existing
+   * per-socket message/byte caps apply. send/sendWhenReady select the currently
+   * open socket; a waiting write never migrates to a new connection. There is
+   * no message replay, delivery acknowledgement or exactly-once guarantee.
+   *
+   * One region-owned supervisor covers connecting, idle reads and backoff.
+   * close() fences reconnects and joins a graceful close; cancel(), consumer
+   * exit and owner shutdown cancel the socket and backoff and join retirement.
+   * Refused cleanup retains ownership for an explicit cancel()/closeAsync()
+   * retry, without reconnecting or republishing the first closed receipt.
+   * A host that never completes its close handshake remains owned.
+   */
+  connectWebSocketSession(
+    options: BrowserWebSocketSessionOptions,
+    consumerVersion: AbiVersion | null = this.consumerVersion,
+  ): BrowserOutcome<BrowserWebSocketSession> {
+    const lane = this.runtime?.laneAvailabilityOutcome("open a reconnecting browser-native WebSocket session");
+    if (lane) return lane;
+    try {
+      const scope = snapshotRegionHandle(this.core);
+      const version = snapshotOwnerCloseVersion(consumerVersion);
+      const scopeKey = browserWebTransportStateKey(scope);
+      return createBrowserWebSocketSession({
+        globalObject: defaultGlobalObject,
+        connect: request => SDK_WEBSOCKETS.connect(scopeKey, () => {
+          const admitted = taskSpawn({ scope, label: "browser-websocket-connect", cancel_kind: "websocket_cancel" }, version);
+          if (admitted.outcome !== "ok") return admitted;
+          const task = snapshotTaskHandle(admitted.value);
+          return OutcomeFactory.ok({ key: browserWebTransportStateKey(task),
+            cancel: (kind: string, message: string) => taskCancel({ task, kind, message }, version),
+            join: (outcome: BrowserOutcome<void>) => taskJoin(task,
+              outcome.outcome === "ok" ? OutcomeFactory.ok(undefined) : outcome, version) as BrowserOutcome<void>,
+          });
+        }, request),
+        run: (work, label) => startBrowserOperationWithResult(scope, version, work, label, undefined, value => value),
+        sleep: (durationMs, signal) => {
+          let wake!: () => void;
+          const waiting = new Promise<void>(resolve => { wake = resolve; });
+          return startBrowserOperation(scope, version, () => waiting, "browser-websocket-backoff",
+            { kind: "sleep", durationMs, wake, signal });
+        },
+        track: stop => {
+          const owner: BrowserOperationOwner = { ancestry: browserOwnerAncestry(scopeKey), stop };
+          BROWSER_OPERATIONS.add(owner);
+          return () => { BROWSER_OPERATIONS.delete(owner); };
+        },
+      }, options);
+    } catch {
+      return OutcomeFactory.err("compatibility_rejected", "permanent", "WebSocket session requires a valid SDK region and connection options.");
+    }
   }
 
   /**

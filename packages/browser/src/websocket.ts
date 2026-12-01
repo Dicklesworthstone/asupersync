@@ -72,6 +72,380 @@ export interface BrowserWebSocketHandle {
   retire(reason?: string): Promise<Outcome<void>>;
 }
 
+export interface BrowserWebSocketSessionOptions extends BrowserWebSocketConnectOptions {
+  /** Explicit retry delays; 0..63 integers in 0..2147483647 ms. Empty means one connection. */
+  backoffMs: readonly number[];
+  /** Reconnect after clean peer closure as well as transport loss. Defaults to false. */
+  reconnectOnCleanClose?: boolean;
+  label?: string;
+}
+
+export interface BrowserWebSocketSession {
+  /** First successful connection, or the session failure if no connection opens. */
+  readonly opened: Promise<Outcome<BrowserWebSocketReady>>;
+  /** Ordered messages across connections, without an additional receive queue. */
+  readonly readable: ReadableStream<BrowserWebSocketMessage>;
+  /** First supervisor terminal receipt. Failed cleanup remains retryable through cancel(). */
+  readonly closed: Promise<Outcome<void>>;
+  readonly attempts: number;
+  readonly state: "opening" | "open" | "draining" | "backoff" | "closed";
+  /** Last accepted connection terminal; a recovered transport loss is not a session failure. */
+  readonly lastDisconnect: Outcome<void> | null;
+  /** Admit to the currently open socket only; there is no queue or replay across connections. */
+  send(value: BrowserWebSocketMessage): Outcome<void>;
+  /** A waiting message belongs to the selected socket and is never retried on a replacement. */
+  sendWhenReady(value: BrowserWebSocketMessage): Promise<Outcome<void>>;
+  /** Stop reconnecting, close the active socket gracefully, and join retirement. */
+  close(options?: BrowserWebSocketCloseOptions): Promise<Outcome<void>>;
+  /** Independent cleanup receipt. Retry refused socket, timer, listener or supervisor retirement here. */
+  cancel(reason?: string): Promise<Outcome<void>>;
+}
+
+interface SessionTask {
+  readonly completed: Promise<Outcome<void>>;
+  cancel(): Promise<Outcome<void>>;
+}
+
+interface SessionConnection {
+  hasMessages(): boolean;
+  /** Only actual native disconnection plus accepted retirement permits another connection. */
+  retryKind(): "transport" | "clean" | "never";
+  retire(close?: BrowserWebSocketCloseOptions): Promise<Outcome<void>>;
+}
+const SESSION_CONNECTIONS = new WeakMap<BrowserWebSocketHandle, SessionConnection>();
+
+/** Internal SDK composition: all tasks and sockets retain their existing region ownership. */
+export function createBrowserWebSocketSession(dependencies: {
+  globalObject(): Record<string, unknown> | undefined;
+  connect(options: BrowserWebSocketConnectOptions): Outcome<BrowserWebSocketHandle>;
+  run(work: (signal: AbortSignal) => Promise<Outcome<void>>, label: string): Outcome<SessionTask>;
+  sleep(durationMs: number, signal: AbortSignal): Outcome<SessionTask>;
+  track(stop: () => Promise<Outcome<void>>): () => void;
+}, options: BrowserWebSocketSessionOptions): Outcome<BrowserWebSocketSession> {
+  let request: BrowserWebSocketConnectOptions, delays: number[], reconnectClean: boolean, label: string;
+  let native: Host, Signal: typeof AbortSignal, aborted: (this: AbortSignal) => boolean;
+  try {
+    const host = dependencies.globalObject();
+    const prepared = prepare(host, undefined, options, true);
+    native = prepared.native;
+    if (!native.Stream) throw new TypeError();
+    Signal = host?.AbortSignal as typeof AbortSignal;
+    aborted = Object.getOwnPropertyDescriptor(Signal.prototype, "aborted")?.get!;
+    if (typeof Signal.any !== "function" || typeof aborted !== "function") throw new TypeError();
+    const url = socketUrl(options.url).href, protocols = options.protocols ?? [];
+    if (!Array.isArray(protocols)) throw new TypeError();
+    const protocolCount = protocols.length;
+    if (!Number.isSafeInteger(protocolCount) || protocolCount < 0 || protocolCount > 16) throw new TypeError();
+    const snapshot: string[] = [];
+    for (let index = 0; index < protocolCount; index += 1) {
+      const protocol = protocols[index];
+      if (!protocolToken(protocol) || snapshot.includes(protocol)) throw new TypeError();
+      snapshot.push(protocol);
+    }
+    const supplied = options.backoffMs;
+    if (!Array.isArray(supplied)) throw new TypeError();
+    const delayCount = supplied.length;
+    if (!Number.isSafeInteger(delayCount) || delayCount < 0 || delayCount > 63) throw new TypeError();
+    delays = [];
+    for (let index = 0; index < delayCount; index += 1) {
+      const delay = supplied[index];
+      if (!Number.isInteger(delay) || delay < 0 || delay > 2_147_483_647) throw new TypeError();
+      delays.push(delay);
+    }
+    reconnectClean = options.reconnectOnCleanClose ?? false;
+    label = options.label ?? "browser-websocket-session";
+    if (typeof reconnectClean !== "boolean" || typeof label !== "string") throw new TypeError();
+    request = Object.freeze({ url, protocols: Object.freeze(snapshot),
+      maxQueuedMessages: prepared.maxQueuedMessages, maxQueuedBytes: prepared.maxQueuedBytes,
+      maxMessageBytes: prepared.maxMessageBytes, maxSendBufferedBytes: prepared.maxSendBufferedBytes });
+  } catch { return fail("WebSocket sessions require valid connection options, native Streams/signals and 0..63 bounded retry delays", "compatibility_rejected"); }
+  interface Member {
+    handle: BrowserWebSocketHandle;
+    control: SessionConnection;
+    opened?: Outcome<BrowserWebSocketReady>;
+    terminal?: Outcome<void>;
+    reading: Promise<void> | null;
+    read?: Outcome<BrowserWebSocketRead>;
+    cleanup: Promise<Outcome<void>> | null;
+    cleanupOutcome?: Outcome<void>;
+    retired: boolean;
+  }
+  interface Backoff {
+    handle: SessionTask;
+    terminal?: Outcome<void>;
+    cleanup: Promise<Outcome<void>> | null;
+    cleanupOutcome?: Outcome<void>;
+  }
+  const opened = deferred<Outcome<BrowserWebSocketReady>>(), closed = deferred<Outcome<void>>();
+  const admission = deferred<void>();
+  let current: Member | null = null, backoff: Backoff | null = null, parent: SessionTask | null = null;
+  let observedSignal: AbortSignal | null = null, signalListener: EventListener | null = null;
+  let parentAccepted = false, published = false, consumerCancelled = false;
+  let stopping: "cancel" | "close" | "done" | null = null;
+  let graceful: BrowserWebSocketCloseOptions | undefined;
+  let failure: Failure | null = null, bodyOutcome: Outcome<void> | null = null;
+  let state: BrowserWebSocketSession["state"] = "opening", attempts = 0, lastDisconnect: Outcome<void> | null = null;
+  let demand = false, pullDone: (() => void) | null = null, wake: (() => void) | null = null;
+  let controller!: ReadableStreamDefaultController<BrowserWebSocketMessage>;
+  let untrack: (() => void) | null = null, retirement: Promise<Outcome<void>> | null = null;
+  const notify = () => { const resume = wake; wake = null; resume?.(); };
+  const remember = (outcome: Outcome<unknown>) => {
+    if (outcome.outcome !== "ok" && (!failure || severity(outcome) > severity(failure))) failure = outcome;
+  };
+  const wait = () => new Promise<void>(resolve => { wake = resolve; });
+  function clearSignal(): Outcome<void> {
+    if (!observedSignal || !signalListener) return ok(undefined);
+    try {
+      Reflect.apply(native.remove, observedSignal, ["abort", signalListener]);
+      signalListener = null;
+      return ok(undefined);
+    } catch { return fail("WebSocket session signal cleanup failed"); }
+  }
+  function cleanupMember(member: Member, retry = false): Promise<Outcome<void>> {
+    if (member.retired) return Promise.resolve(ok(undefined));
+    if (retry && member.cleanupOutcome && member.cleanupOutcome.outcome !== "ok") member.cleanup = null;
+    if (member.cleanup) return member.cleanup;
+    member.cleanupOutcome = undefined;
+    member.cleanup = Promise.resolve().then(() => member.control.retire(stopping === "close" ? graceful : undefined))
+      .then(checked, () => fail("WebSocket session connection retirement rejected")).then(async receipt => {
+        member.cleanupOutcome = receipt;
+        if (receipt.outcome === "ok") {
+          await member.reading;
+          member.terminal = checked(await member.handle.closed);
+          member.retired = true;
+        }
+        notify();
+        return receipt;
+      });
+    return member.cleanup;
+  }
+  function cleanupBackoff(value: Backoff, retry = false): Promise<Outcome<void>> {
+    if (retry && value.cleanupOutcome && value.cleanupOutcome.outcome !== "ok") value.cleanup = null;
+    if (value.cleanup) return value.cleanup;
+    value.cleanupOutcome = undefined;
+    value.cleanup = Promise.resolve().then(() => value.handle.cancel())
+      .then(checked, () => fail("WebSocket session backoff retirement rejected")).then(receipt => {
+        value.cleanupOutcome = receipt;
+        notify();
+        return receipt;
+      });
+    return value.cleanup;
+  }
+  function beginStop(kind: "cancel" | "close", reason = "WebSocket session cancelled"): void {
+    const wasGraceful = stopping === "close";
+    if (stopping === null || kind === "cancel" && stopping === "close") stopping = kind;
+    if (!published && kind === "cancel") remember(cancellation("websocket_session_cancel", reason));
+    state = published ? "closed" : "draining";
+    if (current) {
+      // Strengthen an already-pending graceful close without waiting for its
+      // handshake. The socket shares that same independent retirement receipt.
+      if (wasGraceful && kind === "cancel") void current.control.retire().catch(() => {});
+      void cleanupMember(current);
+    }
+    if (backoff) void cleanupBackoff(backoff);
+    notify();
+  }
+  function releaseIfRetired(): void {
+    if (!published || !parentAccepted || signalListener
+        || current && !current.retired || backoff && backoff.cleanupOutcome?.outcome !== "ok") return;
+    current = null; backoff = null;
+    untrack?.(); untrack = null;
+  }
+  function retireSession(retry: boolean): Promise<Outcome<void>> {
+    if (retirement) return retirement;
+    const pending = Promise.resolve().then(async () => {
+      await admission.promise;
+      const socket = current ? cleanupMember(current, retry) : Promise.resolve(ok(undefined));
+      const timer = backoff ? cleanupBackoff(backoff, retry) : Promise.resolve(ok(undefined));
+      const supervisor = parent ? (stopping !== "close" || retry
+        ? parent.cancel().then(receipt => { if (receipt.outcome === "ok") parentAccepted = true; return receipt; })
+        : parent.completed.then(receipt => parentAccepted ? ok(undefined) : receipt)) : Promise.resolve(ok(undefined));
+      const receipts = await Promise.all([socket, timer, supervisor]);
+      receipts.push(clearSignal());
+      let refused: Failure | null = null;
+      for (const receipt of receipts) {
+        if (receipt.outcome !== "ok") {
+          remember(receipt);
+          if (!refused || severity(receipt) > severity(refused)) refused = receipt;
+        }
+      }
+      releaseIfRetired();
+      return refused ?? ok(undefined);
+    }).catch(() => fail("WebSocket session retirement failed"));
+    retirement = pending;
+    void pending.then(() => { if (retirement === pending) retirement = null; });
+    return pending;
+  }
+  function cancel(reason = "WebSocket session cancelled by caller"): Promise<Outcome<void>> {
+    if (typeof reason !== "string") return Promise.resolve(fail("WebSocket session cancellation reason must be a string", "compatibility_rejected"));
+    beginStop("cancel", reason);
+    return retireSession(true);
+  }
+  async function run(signal: AbortSignal): Promise<Outcome<void>> {
+    let outcome: Outcome<void> = ok(undefined);
+    try {
+      observedSignal = Reflect.apply(Signal.any, Signal, [[signal, ...(native.signal ? [native.signal] : [])]]) as AbortSignal;
+      signalListener = () => {
+        if (observedSignal && Reflect.apply(aborted, observedSignal, [])) beginStop("cancel");
+      };
+      Reflect.apply(native.add, observedSignal, ["abort", signalListener]);
+      if (Reflect.apply(aborted, observedSignal, [])) beginStop("cancel");
+      await admission.promise;
+      while (!stopping) {
+        const connected = dependencies.connect({ ...request, signal: observedSignal });
+        if (connected.outcome !== "ok") { outcome = connected; break; }
+        const control = SESSION_CONNECTIONS.get(connected.value);
+        if (!control) { outcome = fail("WebSocket session requires an SDK-owned connection"); break; }
+        const member: Member = { handle: connected.value, control, reading: null, cleanup: null, retired: false };
+        current = member; attempts += 1; state = "opening";
+        void member.handle.opened.then(value => { member.opened = value; notify(); });
+        void member.handle.closed.then(value => { member.terminal = checked(value); notify(); });
+        if (stopping) { void cleanupMember(member); break; }
+        for (;;) {
+          if (stopping) break;
+          if (member.cleanupOutcome && member.cleanupOutcome.outcome !== "ok") { outcome = member.cleanupOutcome; break; }
+          if (member.opened?.outcome === "ok") {
+            opened.resolve(member.opened);
+            state = member.terminal ? "draining" : "open";
+          }
+          if (member.read) {
+            const read = member.read; member.read = undefined;
+            if (read.outcome === "ok" && !read.value.done) {
+              controller.enqueue(read.value.value);
+              demand = false;
+              const resolve = pullDone; pullDone = null; resolve?.();
+            }
+          }
+          // Failed sockets never yield their remaining queue: receive() gives
+          // the terminal failure precedence. Retire/discard that unread tail
+          // before retrying; only clean closure can drain queued messages.
+          if (member.terminal && !member.reading
+              && (member.terminal.outcome !== "ok" || !member.control.hasMessages())) break;
+          if (member.opened && member.opened.outcome !== "ok" && !member.cleanup) void cleanupMember(member);
+          if (demand && !member.reading && member.opened?.outcome === "ok") {
+            member.reading = member.handle.receive().then(value => { member.read = value; }, () => {
+              member.read = fail("WebSocket session receive rejected");
+              outcome = member.read;
+              beginStop("cancel");
+            }).then(() => { member.reading = null; notify(); });
+          }
+          await wait();
+        }
+        if (stopping || outcome.outcome !== "ok") break;
+        state = "draining";
+        const retired = await cleanupMember(member);
+        if (retired.outcome !== "ok") { outcome = retired; break; }
+        if (stopping) break;
+        const terminal = member.terminal!, kind = member.control.retryKind();
+        lastDisconnect = terminal;
+        if (kind === "never") { outcome = terminal.outcome === "ok" ? fail("WebSocket session cannot retry this closure") : terminal; break; }
+        current = null;
+        if (kind === "clean" && !reconnectClean) break;
+        if (attempts > delays.length) {
+          outcome = terminal.outcome === "ok" ? fail("WebSocket session retry schedule exhausted") : terminal;
+          break;
+        }
+        const waiting = dependencies.sleep(delays[attempts - 1]!, observedSignal);
+        if (waiting.outcome !== "ok") { outcome = waiting; break; }
+        const value: Backoff = { handle: waiting.value, cleanup: null };
+        backoff = value; state = "backoff";
+        void value.handle.completed.then(receipt => { value.terminal = checked(receipt); notify(); });
+        if (stopping) void cleanupBackoff(value);
+        while (!stopping && !value.terminal) await wait();
+        if (stopping) break;
+        if (value.terminal!.outcome !== "ok") { outcome = value.terminal!; break; }
+        backoff = null;
+      }
+    } catch { outcome = fail("WebSocket session execution failed"); }
+    finally {
+      stopping ??= "done";
+      state = "draining";
+      remember(outcome);
+      const receipts = await Promise.all([
+        current ? cleanupMember(current) : Promise.resolve(ok(undefined)),
+        backoff ? cleanupBackoff(backoff) : Promise.resolve(ok(undefined)),
+      ]);
+      for (const receipt of receipts) remember(receipt);
+      remember(clearSignal());
+      outcome = failure ?? outcome;
+      bodyOutcome = outcome;
+    }
+    return outcome;
+  }
+  let readable: ReadableStream<BrowserWebSocketMessage>;
+  try {
+    readable = new native.Stream!<BrowserWebSocketMessage>({
+      start(value) { controller = value; },
+      pull() {
+        if (published) return;
+        demand = true;
+        const pending = new Promise<void>(resolve => { pullDone = resolve; });
+        notify();
+        return pending;
+      },
+      async cancel() {
+        consumerCancelled = true;
+        const receipt = await cancel();
+        if (receipt.outcome !== "ok") throw streamError(receipt);
+        const terminal = await closed.promise;
+        if (terminal.outcome === "err" || terminal.outcome === "panicked") throw streamError(terminal);
+      },
+    }, { highWaterMark: 0 });
+    untrack = dependencies.track(() => cancel("WebSocket session owner is closing"));
+    const admitted = dependencies.run(run, label);
+    if (admitted.outcome !== "ok") {
+      stopping = "done"; admission.resolve(); untrack(); untrack = null;
+      return admitted;
+    }
+    parent = admitted.value;
+    void parent.completed.then(outcome => {
+      parentAccepted ||= outcome === bodyOutcome;
+      remember(outcome);
+      // An actual owner cancellation supplies its own identity even when the
+      // session had already observed its private dependent signal.
+      const terminal = failure && (outcome.outcome === "ok" || severity(failure) > severity(outcome)) ? failure : outcome;
+      published = true; state = "closed";
+      opened.resolve(terminal.outcome === "ok" ? fail("WebSocket session closed before opening") : terminal);
+      if (!consumerCancelled) {
+        if (terminal.outcome === "ok") controller.close();
+        else controller.error(streamError(terminal));
+      }
+      const resolve = pullDone; pullDone = null; resolve?.();
+      closed.resolve(terminal);
+      releaseIfRetired();
+    });
+    admission.resolve();
+    return ok(Object.freeze({
+      opened: opened.promise, readable, closed: closed.promise,
+      get attempts() { return attempts; }, get state() { return state; }, get lastDisconnect() { return lastDisconnect; },
+      send(value: BrowserWebSocketMessage) {
+        return !stopping && current?.opened?.outcome === "ok" && !current.terminal
+          ? current.handle.send(value) : fail("WebSocket session has no open connection", "capability_denied", "transient");
+      },
+      sendWhenReady(value: BrowserWebSocketMessage) {
+        return !stopping && current?.opened?.outcome === "ok" && !current.terminal
+          ? current.handle.sendWhenReady(value) : Promise.resolve(fail("WebSocket session has no open connection", "capability_denied", "transient"));
+      },
+      close(options: BrowserWebSocketCloseOptions = {}) {
+        try {
+          const code = options.code ?? 1000, reason = options.reason ?? "";
+          if (!Number.isInteger(code) || code !== 1000 && (code < 3000 || code > 4999)
+              || typeof reason !== "string" || textBytes(reason, 123) > 123) throw new TypeError();
+          graceful ??= Object.freeze({ code, reason });
+          beginStop("close");
+          return retireSession(published).then(receipt => receipt.outcome === "ok" ? closed.promise : receipt);
+        } catch { return Promise.resolve(fail("invalid WebSocket session close options", "compatibility_rejected")); }
+      },
+      cancel,
+    }));
+  } catch {
+    beginStop("cancel"); admission.resolve();
+    if (!parent) { untrack?.(); untrack = null; }
+    else void retireSession(true);
+    return fail("WebSocket session admission failed");
+  }
+}
+
 /** Internal task adapter: the existing ABI owns identity and admission. */
 export interface BrowserWebSocketTask {
   readonly key: string;
@@ -441,13 +815,14 @@ export function createBrowserWebSocketManager(dependencies: {
     reason = "WebSocket cancelled by caller";
     closeCode = 1000;
     closeReason = "";
+    disconnected: "transport" | "clean" | null = null;
     signalListener: EventListener | null = null;
     attempt: Promise<Outcome<void>> | null = null;
     constructor(readonly scopeKey: string, readonly task: BrowserWebSocketTask,
       readonly socket: WebSocket, readonly prepared: Prepared, readonly releaseConnection?: () => void) {}
 
     handle(): BrowserWebSocketHandle {
-      return Object.freeze({
+      const handle: BrowserWebSocketHandle = Object.freeze({
         opened: this.opened.promise, closed: this.closed.promise,
         receive: () => this.receive(false), toReadableStream: () => this.toReadableStream(),
         send: (value: BrowserWebSocketMessage) => this.send(value),
@@ -456,6 +831,16 @@ export function createBrowserWebSocketManager(dependencies: {
         close: (options?: BrowserWebSocketCloseOptions) => this.close(options),
         cancel: (reason?: string) => this.cancel(reason), retire: (reason?: string) => this.retire(reason),
       });
+      SESSION_CONNECTIONS.set(handle, {
+        hasMessages: () => this.queue.length !== 0,
+        retryKind: () => this.released && !this.publicationFailure ? this.disconnected ?? "never" : "never",
+        retire: close => {
+          if (close) return this.closeForRetirement(close);
+          this.clearQueue();
+          return this.retire("WebSocket session connection retired");
+        },
+      });
+      return handle;
     }
     notify(): void { this.wake?.(); this.wake = null; }
     clearQueue(): void { this.queue.length = 0; this.queuedBytes = 0; }
@@ -468,7 +853,10 @@ export function createBrowserWebSocketManager(dependencies: {
     activate(): void {
       try {
         this.add("close", event => this.onClose(event));
-        this.add("error", () => this.stop(fail("WebSocket transport failed"), "websocket_error"));
+        this.add("error", () => {
+          if (!this.closing && !this.hostClosed && !this.operation) this.disconnected = "transport";
+          this.stop(fail("WebSocket transport failed"), "websocket_error");
+        });
         this.add("message", event => this.onMessage(event as MessageEvent));
         this.add("open", () => this.onOpen());
         Reflect.apply(this.prepared.native.binary, this.socket, ["arraybuffer"]);
@@ -532,6 +920,7 @@ export function createBrowserWebSocketManager(dependencies: {
       if (!this.operation || this.operation.outcome === "ok") {
         let clean = false;
         try { clean = (event as CloseEvent | undefined)?.wasClean === true; } catch { /* Sanitized below. */ }
+        if (!this.operation) this.disconnected = clean ? "clean" : "transport";
         this.operation = clean ? ok(undefined) : fail("WebSocket closed abnormally");
       }
       this.opened.resolve(this.operation.outcome === "ok" ? fail("WebSocket closed before opening") : this.operation);
@@ -825,6 +1214,9 @@ export function createBrowserWebSocketManager(dependencies: {
       } catch { this.finishSend(entry, fail("WebSocket send failed")); }
     }
     close(options: BrowserWebSocketCloseOptions = {}): Promise<Outcome<void>> {
+      return this.closeForRetirement(options).then(receipt => receipt.outcome === "ok" ? this.closed.promise : receipt);
+    }
+    closeForRetirement(options: BrowserWebSocketCloseOptions = {}): Promise<Outcome<void>> {
       try {
         const code = options.code ?? 1000, reason = options.reason ?? "";
         if (!Number.isInteger(code) || code !== 1000 && (code < 3000 || code > 4999)
@@ -835,7 +1227,7 @@ export function createBrowserWebSocketManager(dependencies: {
           this.opened.resolve(fail("WebSocket closed before opening"));
           this.stopSending();
         }
-        return this.joinRetirement().then(receipt => receipt.outcome === "ok" ? this.closed.promise : receipt);
+        return this.joinRetirement();
       } catch { return Promise.resolve(fail("invalid WebSocket close options", "compatibility_rejected")); }
     }
     cancel(reason = "WebSocket cancelled by caller"): Promise<Outcome<void>> {
