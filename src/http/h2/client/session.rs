@@ -182,6 +182,20 @@ impl Http2SessionRequestBuilder {
         self
     }
 
+    /// Further limit the total response DATA bytes for this request.
+    ///
+    /// This can only tighten the session's configured response-body limit;
+    /// repeated calls retain the smallest limit. Zero permits an empty body.
+    /// The driver enforces the bound before retaining each DATA frame, for
+    /// both buffered and streaming responses, including bytes already consumed
+    /// by a streaming caller. Exceeding it fails and resets only this stream.
+    #[must_use]
+    pub fn max_response_body(mut self, limit: usize) -> Self {
+        self.request.client.max_response_body =
+            self.request.client.max_response_body.min(limit);
+        self
+    }
+
     /// Admit and observe this request while the session driver runs concurrently.
     ///
     /// Before admission, cancellation produces no request frames. After
@@ -289,6 +303,7 @@ impl Http2SessionRequestBuilder {
         let mut pending = PendingRequest {
             request: prepared,
             body,
+            response_limit: self.request.client.max_response_body,
             control,
             sender: Some(sender),
             credit: Some(credit),
@@ -361,6 +376,7 @@ impl RequestBody {
 struct PendingRequest {
     request: PreparedRequest,
     body: RequestBody,
+    response_limit: usize,
     control: RequestControl,
     sender: Option<oneshot::Sender<Completed>>,
     credit: Option<OwnedSemaphorePermit>,
@@ -993,7 +1009,10 @@ where T: AsyncRead + AsyncWrite + Unpin,
                                     // cancellation owns no peer stream identifier.
                                     // Unsent retired HEADERS cannot accumulate
                                     // behind a permanently blocked transport.
-                                    let response = ResponseState::new(pending.request.head, self.response_limit);
+                                    let response = ResponseState::new(
+                                        pending.request.head,
+                                        pending.response_limit.min(self.response_limit),
+                                    );
                                     self.active.insert(id, ActiveRequest { pending, sent: 0, response });
                                     let frame = conn.connection.next_frame()
                                         .ok_or_else(|| protocol("new session stream has no HEADERS"))?;

@@ -311,6 +311,64 @@ fn driver_drop_and_connection_failure_wake_all_waiters() {
 }
 
 #[test]
+fn request_response_limit_rejects_headers_or_data_without_affecting_siblings() {
+    for advertised in [false, true] {
+        let client = Http2Client::new().max_response_body(8);
+        let (session, mut driver, mut peer) = start(&client, config(2, 2), 4, 65_535);
+        let cx = Cx::for_testing();
+        let mut limited = Box::pin(session.get("http://example.test/limited")
+            .max_response_body(2).send(&cx));
+        let mut sibling = Box::pin(session.get("http://example.test/sibling").send(&cx));
+        assert!(poll(limited.as_mut()).is_pending());
+        assert!(poll(sibling.as_mut()).is_pending());
+        turn(&mut driver); peer.collect();
+        assert_eq!(peer.streams(), vec![1, 3]);
+        let mut headers = vec![Header::new(":status", "200")];
+        if advertised { headers.push(Header::new("content-length", "3")); }
+        peer.connection.send_headers(1, headers, false).unwrap();
+        if !advertised {
+            peer.connection.send_data(1, Bytes::from_static(b"abc"), false).unwrap();
+        }
+        peer.flush(); peer.response(3, b"survives"); turn(&mut driver);
+        assert!(matches!(ready(limited), Err(Http2ClientError::BodyTooLarge {
+            request: false, limit: 2,
+        })));
+        assert_eq!(ready(sibling).unwrap().body.as_ref(), b"survives");
+        peer.collect();
+        assert!(peer.reset(1));
+        assert!(!peer.reset(3));
+        assert!(!session.is_closed());
+        assert_eq!(session.shared.admission.available_permits(), 2);
+        session.close(); assert!(ready(driver).is_ok());
+    }
+}
+
+#[test]
+fn request_response_limit_only_tightens_and_accepts_its_exact_boundary() {
+    for (requested, limit) in [(0, 0), (2, 2), (usize::MAX, 4)] {
+        let client = Http2Client::new().max_response_body(4);
+        let (session, mut driver, mut peer) = start(&client, config(1, 1), 4, 65_535);
+        let cx = Cx::for_testing();
+        let mut oversized = Box::pin(session.get("http://example.test/oversized")
+            .max_response_body(requested).max_response_body(usize::MAX).send(&cx));
+        assert!(poll(oversized.as_mut()).is_pending());
+        turn(&mut driver); peer.collect();
+        peer.response(1, &vec![b'x'; limit + 1]); turn(&mut driver);
+        assert!(matches!(ready(oversized), Err(Http2ClientError::BodyTooLarge {
+            request: false, limit: actual,
+        }) if actual == limit));
+        let mut boundary = Box::pin(session.get("http://example.test/boundary")
+            .max_response_body(requested).max_response_body(usize::MAX).send(&cx));
+        assert!(poll(boundary.as_mut()).is_pending());
+        turn(&mut driver); peer.collect();
+        assert_eq!(peer.streams(), vec![1, 3]);
+        peer.response(3, &vec![b'x'; limit]); turn(&mut driver);
+        assert_eq!(ready(boundary).unwrap().body.len(), limit);
+        session.close(); assert!(ready(driver).is_ok());
+    }
+}
+
+#[test]
 fn request_deadline_wakes_driver_without_repolling_the_request() {
     use crate::types::{Budget, RegionId, TaskId};
     let clock = Arc::new(crate::time::VirtualClock::starting_at(Time::ZERO));
@@ -415,6 +473,45 @@ mod streaming {
     fn headers(peer: &mut Peer, id: u32) {
         peer.connection.send_headers(id, vec![Header::new(":status", "200")], false).unwrap();
         peer.flush();
+    }
+
+    #[test]
+    fn request_response_limit_counts_consumed_stream_bytes_for_both_upload_modes() {
+        for streaming_upload in [false, true] {
+            let client = Http2Client::new().max_response_body(8);
+            let (session, mut driver, mut peer) = start(&client, config(2, 2), 4, 65_535);
+            let cx = Cx::for_testing();
+            let builder = session.post("http://example.test/limited").max_response_body(3);
+            let mut request = Box::pin(async {
+                if streaming_upload {
+                    let (source, state) = Producer::new(&cx, Some(0));
+                    offer(&state, Vec::new(), true);
+                    builder.send_with_body(&cx, source).await
+                } else {
+                    builder.send_streaming(&cx).await
+                }
+            });
+            let mut sibling = Box::pin(session.get("http://example.test/sibling").send(&cx));
+            assert!(poll(request.as_mut()).is_pending());
+            assert!(poll(sibling.as_mut()).is_pending());
+            turn(&mut driver); peer.collect();
+            headers(&mut peer, 1); turn(&mut driver);
+            let mut response = ready(request).unwrap();
+            peer.connection.send_data(1, Bytes::from_static(b"ab"), false).unwrap();
+            peer.flush(); turn(&mut driver);
+            assert_eq!(data(&mut response.body), b"ab");
+            assert!(next(&mut response.body).is_pending());
+            turn(&mut driver); peer.collect();
+            peer.connection.send_data(1, Bytes::from_static(b"cd"), false).unwrap();
+            peer.flush(); peer.response(3, b"survives"); turn(&mut driver);
+            assert!(matches!(next(&mut response.body), Poll::Ready(Some(Err(
+                Http2ClientError::BodyTooLarge { request: false, limit: 3 }
+            )))));
+            assert!(matches!(next(&mut response.body), Poll::Ready(None)));
+            assert_eq!(ready(sibling).unwrap().body.as_ref(), b"survives");
+            peer.collect(); assert!(peer.reset(1)); assert!(!session.is_closed());
+            session.close(); assert!(ready(driver).is_ok());
+        }
     }
 
     #[test]
