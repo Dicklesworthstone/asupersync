@@ -244,7 +244,8 @@ pub use oracle::{
 pub use replay::{
     ExplorationFingerprintClass as ReplayExplorationFingerprintClass,
     ExplorationReport as ReplayExplorationReport,
-    ExplorationRunSummary as ReplayExplorationRunSummary, NormalizationResult, ReplayValidation,
+    ExplorationRunSummary as ReplayExplorationRunSummary, NativeTraceAnalysis,
+    NativeTraceAnalysisError, NativeTraceAnalysisLimits, NormalizationResult, ReplayValidation,
     SporkExplorationReport, SporkExplorationRunSummary, TraceDivergence, TraceSummary,
     classify_fingerprint_classes, compare_normalized, explore_scenario_runner_seed_space,
     explore_seed_space, explore_spork_seed_space, normalize_for_replay,

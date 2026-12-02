@@ -178,6 +178,69 @@ or arbitrary user effects. Supply those inputs independently and compare the
 workload's terminal values. The bounded capture detects ring eviction; an
 unvalidated raw slice carries no equivalent completeness evidence.
 
+### Analyze a native capture offline
+
+`LabRuntime::analyze_native_capture` combines checked native-capture admission
+with canonical Foata layers, a structural fingerprint, happens-before evidence,
+and potential resource conflicts. It is an associated function: no Lab instance
+is needed and no workload executes. The report preserves all original
+observations, including caller-task and region events. Race indexes and
+happens-before queries address `report.source_events()`; normalized positions
+are available separately through `report.canonical_trace().flatten()`.
+
+```rust
+use asupersync::lab::{LabRuntime, NativeTraceAnalysisLimits};
+use asupersync::trace::capture::ScheduleCaptureArchiveLimits;
+
+// Enable capture_schedules(true), run the workload, and observe task retirement.
+let capture = runtime.schedule_capture_snapshot().expect("capture enabled");
+let limits = NativeTraceAnalysisLimits::default();
+let report = LabRuntime::analyze_native_capture(&capture, limits)?;
+let normalized = report.canonical_trace().flatten();
+let fingerprint = report.fingerprint();
+for conflict in report.races() {
+    let earlier = &report.source_events()[conflict.race.earlier];
+    let later = &report.source_events()[conflict.race.later];
+    // Inspect these exact source observations and the report's causal evidence.
+}
+
+// Persist the complete evidence using the existing bounded capture archive.
+let archive_limits = ScheduleCaptureArchiveLimits::default();
+let archive = capture.to_bytes(archive_limits)?;
+let reopened = LabRuntime::analyze_native_capture_archive(
+    archive.as_bytes(),
+    archive_limits,
+    limits,
+)?;
+assert_eq!(reopened.source_events(), report.source_events());
+assert_eq!(reopened.fingerprint(), fingerprint);
+```
+
+The default analysis budget admits at most 1,024 events and 523,776 unordered
+event pairs. Set both ceilings explicitly with
+`NativeTraceAnalysisLimits::new(max_events, max_event_pairs)` when a larger
+capture is appropriate. Admission checks these budgets before constructing
+analysis indexes; exhaustion returns a typed error instead of trimming evidence.
+Foata canonicalization uses resource-indexed layers without a geodesic search or
+dependency matrix. The budgets limit event count and pairwise analysis work;
+archive decoding separately bounds bytes and record sizes.
+
+A capture with evicted observations, missing poll/context/outcome evidence, or
+unfinished scheduled tasks is refused. Archive analysis first applies the
+canonical archive decoder's framing, checksum, canonical-record and evidence-join
+checks. A well-formed archive of a partial capture is still refused by complete
+analysis. Keep the original snapshot when partial diagnostic inspection is
+needed.
+
+The fingerprint identifies a structural trace equivalence class; it is not an
+authenticated content digest. Potential conflicts describe recorded causal
+evidence, and neither their presence nor their absence proves an application
+bug or its absence. Completed captured tasks do not establish source-runtime
+quiescence or exclude later admissions. The checked task-order schedule remains
+available through `report.production_schedule()` for a separate strict replay
+with reconstructed task bodies and external inputs. Analysis itself does not
+execute that schedule or inject cancellation.
+
 ## Golden Replay-Delta Verification
 
 When the same scenario is expected to remain stable across releases, compare

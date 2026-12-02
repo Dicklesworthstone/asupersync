@@ -2655,6 +2655,209 @@ fn sanitize_registry_component(input: &str) -> String {
 // Trace Normalization for Canonical Replay
 // ============================================================================
 
+/// Resource ceilings for native trace analysis.
+///
+/// Analysis compares event pairs and retains diagnostic indexes. These limits
+/// bound event cardinality and pairwise work, not the size of trace messages.
+/// Archive decoding has its own byte and per-record limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct NativeTraceAnalysisLimits {
+    /// Maximum number of retained canonical observations.
+    pub max_events: usize,
+    /// Maximum unordered event pairs in a whole-trace analysis pass.
+    pub max_event_pairs: usize,
+}
+
+impl NativeTraceAnalysisLimits {
+    /// Set explicit event and pairwise-work budgets.
+    #[must_use]
+    pub const fn new(max_events: usize, max_event_pairs: usize) -> Self {
+        Self {
+            max_events,
+            max_event_pairs,
+        }
+    }
+
+    fn admit(self, events: usize) -> Result<(), NativeTraceAnalysisError> {
+        if events > self.max_events {
+            return Err(NativeTraceAnalysisError::EventLimit {
+                events,
+                limit: self.max_events,
+            });
+        }
+        let pairs = events
+            .checked_mul(events.saturating_sub(1))
+            .map(|product| product / 2)
+            .ok_or(NativeTraceAnalysisError::PairCountOverflow { events })?;
+        if pairs > self.max_event_pairs {
+            return Err(NativeTraceAnalysisError::PairLimit {
+                pairs,
+                limit: self.max_event_pairs,
+            });
+        }
+        Ok(())
+    }
+}
+
+impl Default for NativeTraceAnalysisLimits {
+    fn default() -> Self {
+        Self::new(1_024, 523_776)
+    }
+}
+
+/// Why offline analysis could not admit a native capture.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum NativeTraceAnalysisError {
+    /// The requested event budget is too small; nothing is silently omitted.
+    #[error("native trace analysis has {events} events, exceeding limit {limit}")]
+    EventLimit {
+        /// Retained observations.
+        events: usize,
+        /// Caller-selected ceiling.
+        limit: usize,
+    },
+    /// The requested pairwise-work budget is too small.
+    #[error("native trace analysis has {pairs} event pairs, exceeding limit {limit}")]
+    PairLimit {
+        /// Unordered pairs in this capture.
+        pairs: usize,
+        /// Caller-selected ceiling.
+        limit: usize,
+    },
+    /// Computing a finite pairwise-work bound overflowed.
+    #[error("native trace analysis pair count overflowed for {events} events")]
+    PairCountOverflow {
+        /// Retained observations.
+        events: usize,
+    },
+    /// The capture's own checked lifecycle/retention admission failed.
+    #[error(transparent)]
+    Capture(#[from] crate::trace::ScheduleCaptureError),
+    /// Archive framing, integrity, resource bounds, or evidence joins failed.
+    #[error(transparent)]
+    Archive(#[from] crate::trace::capture::ScheduleCaptureArchiveError),
+}
+
+/// Offline diagnostics for one fully retained native capture.
+///
+/// This preserves every source event, including caller-task and region events.
+/// Race indexes and happens-before queries refer to the original source events,
+/// never to reordered canonical positions. Potential conflicts reflect only
+/// recorded causal evidence; they are not proof of a data race or of all
+/// external effects. Creating this report runs no workload and changes no Lab
+/// runtime state.
+#[derive(Debug)]
+pub struct NativeTraceAnalysis {
+    source_events: Vec<TraceEvent>,
+    canonical: crate::trace::FoataTrace,
+    detector: crate::trace::RaceDetector,
+    schedule: crate::trace::ProductionSchedule,
+}
+
+impl NativeTraceAnalysis {
+    /// Exact source observations in their original sequence order.
+    #[must_use]
+    pub fn source_events(&self) -> &[TraceEvent] {
+        &self.source_events
+    }
+
+    /// Canonical Foata layers; flattening them returns the normalized trace.
+    #[must_use]
+    pub const fn canonical_trace(&self) -> &crate::trace::FoataTrace {
+        &self.canonical
+    }
+
+    /// Structural equivalence-class fingerprint from the canonicalizer.
+    ///
+    /// This is neither an archive checksum nor an authenticated content digest.
+    #[must_use]
+    pub fn fingerprint(&self) -> u64 {
+        self.canonical.fingerprint()
+    }
+
+    /// Potential resource conflicts, indexed into the original source events.
+    #[must_use]
+    pub fn races(&self) -> &[crate::trace::DetectedRace] {
+        self.detector.races()
+    }
+
+    /// Recorded happens-before evidence, indexed into the source events.
+    #[must_use]
+    pub fn happens_before_graph(&self) -> &crate::trace::HappensBeforeGraph {
+        self.detector.hb_graph()
+    }
+
+    /// Checked task-order projection of the same capture.
+    ///
+    /// This does not inject cancellation or recreate external inputs. Strict
+    /// replay still requires reconstructed task bodies and its own validation.
+    #[must_use]
+    pub const fn production_schedule(&self) -> &crate::trace::ProductionSchedule {
+        &self.schedule
+    }
+}
+
+impl LabRuntime {
+    /// Analyze a native capture without executing or mutating a Lab.
+    ///
+    /// The existing checked projection admits task lifecycles, kept terminal
+    /// outcomes, and scheduler context. It excludes caller-owned tasks from
+    /// replay, while offline analysis retains their original observations.
+    /// Completed captured tasks do not establish source-runtime quiescence or
+    /// exclude later admissions. Cancellation replay requires the separate
+    /// cancellation-aware projection.
+    ///
+    /// Event and pair budgets are checked before constructing analysis indexes.
+    /// Canonicalization uses Foata layers, without a geodesic search or a
+    /// dependency matrix. A refused capture can still be inspected directly for
+    /// partial diagnostics.
+    ///
+    /// # Errors
+    /// Refuses evicted observations, absent poll/context/outcome evidence,
+    /// unfinished task lifecycles, or an exhausted analysis budget.
+    pub fn analyze_native_capture(
+        capture: &crate::trace::ScheduleCaptureSnapshot,
+        limits: NativeTraceAnalysisLimits,
+    ) -> Result<NativeTraceAnalysis, NativeTraceAnalysisError> {
+        let dropped_events = capture.dropped_events();
+        if dropped_events != 0 {
+            return Err(crate::trace::ScheduleCaptureError::Truncated { dropped_events }.into());
+        }
+        limits.admit(capture.events().len())?;
+        let schedule = capture.production_schedule()?;
+        let source_events = capture.events().to_vec();
+        let canonical = crate::trace::canonicalize(&source_events);
+        let detector = crate::trace::RaceDetector::from_trace(&source_events);
+        Ok(NativeTraceAnalysis {
+            source_events,
+            canonical,
+            detector,
+            schedule,
+        })
+    }
+
+    /// Decode and analyze a bounded native-capture archive.
+    ///
+    /// Uses the canonical archive decoder, including its digest, exact section
+    /// counts, canonical records, and metadata/evidence consistency checks.
+    /// A valid archive can still contain a truncated or unfinished capture;
+    /// that capture is refused by the same admission as an in-memory snapshot.
+    /// The archive's checksum detects corruption, not the origin's authenticity.
+    ///
+    /// # Errors
+    /// Includes archive integrity/resource failures and native-analysis refusals.
+    pub fn analyze_native_capture_archive(
+        bytes: &[u8],
+        archive_limits: crate::trace::capture::ScheduleCaptureArchiveLimits,
+        analysis_limits: NativeTraceAnalysisLimits,
+    ) -> Result<NativeTraceAnalysis, NativeTraceAnalysisError> {
+        let capture = crate::trace::ScheduleCaptureSnapshot::from_bytes(bytes, archive_limits)?;
+        Self::analyze_native_capture(&capture, analysis_limits)
+    }
+}
+
 /// Result of trace normalization.
 #[derive(Debug, Clone)]
 pub struct NormalizationResult {

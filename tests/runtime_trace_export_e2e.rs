@@ -20,10 +20,13 @@
 //! of the ring buffer beyond its configured capacity.
 
 use asupersync::Cx;
+use asupersync::channel::oneshot;
+use asupersync::lab::{LabRuntime, NativeTraceAnalysisError, NativeTraceAnalysisLimits};
 use asupersync::runtime::{RuntimeBuilder, yield_now};
+use asupersync::trace::capture::{ScheduleCaptureArchiveError, ScheduleCaptureArchiveLimits};
 use asupersync::trace::{
-    HappensBeforeGraph, RaceDetector, TraceData, TraceEvent, TraceEventKind,
-    normalize_trace_default,
+    HappensBeforeGraph, RaceDetector, ScheduleCaptureError, ScheduleCaptureSnapshot, TraceData,
+    TraceEvent, TraceEventKind, normalize_trace_default,
 };
 use asupersync::types::TaskId;
 
@@ -41,6 +44,7 @@ fn task_events(
 fn production_trace_exports_spawn_and_complete_for_every_task() {
     // Default trace storage profile: a 4096-event ring buffer.
     let runtime = RuntimeBuilder::current_thread()
+        .capture_schedules(true)
         .build()
         .expect("build runtime");
     let task_ids: Vec<TaskId> = runtime.block_on(async {
@@ -110,6 +114,57 @@ fn production_trace_exports_spawn_and_complete_for_every_task() {
         .trace_snapshot()
         .expect("strong handle can snapshot");
     assert!(via_handle.len() >= events.len());
+
+    let capture = runtime
+        .schedule_capture_snapshot()
+        .expect("capture enabled");
+    assert_native_analysis_round_trip(&capture, &task_ids);
+}
+
+fn assert_native_analysis_round_trip(capture: &ScheduleCaptureSnapshot, task_ids: &[TaskId]) {
+    let report = LabRuntime::analyze_native_capture(capture, NativeTraceAnalysisLimits::default())
+        .expect("complete native workload admits offline analysis");
+    assert_eq!(report.source_events(), capture.events());
+    assert_eq!(report.canonical_trace().len(), capture.events().len());
+    for task_id in task_ids {
+        let position = |kind| {
+            report
+                .source_events()
+                .iter()
+                .position(|event| {
+                    event.kind == kind
+                        && matches!(event.data, TraceData::Task { task, .. } if task == *task_id)
+                })
+                .expect("task lifecycle observation is preserved")
+        };
+        assert!(
+            report.happens_before_graph().happens_before(
+                position(TraceEventKind::Spawn),
+                position(TraceEventKind::Complete),
+            ),
+            "the native task's own lifecycle remains ordered"
+        );
+    }
+
+    let archive_limits = ScheduleCaptureArchiveLimits::default();
+    let archive = capture.to_bytes(archive_limits).expect("encode capture");
+    let reopened = LabRuntime::analyze_native_capture_archive(
+        archive.as_bytes(),
+        archive_limits,
+        NativeTraceAnalysisLimits::default(),
+    )
+    .expect("validated archive admits the same offline analysis");
+    assert_eq!(reopened.source_events(), report.source_events());
+    assert_eq!(
+        reopened.canonical_trace().flatten(),
+        report.canonical_trace().flatten()
+    );
+    assert_eq!(reopened.fingerprint(), report.fingerprint());
+    assert_eq!(reopened.races(), report.races());
+    assert_eq!(
+        reopened.production_schedule().steps().collect::<Vec<_>>(),
+        report.production_schedule().steps().collect::<Vec<_>>(),
+    );
 }
 
 #[test]
@@ -139,4 +194,174 @@ fn runtime_that_spawned_nothing_exports_no_spawn_events_planted_negative() {
             "the empty root must not create phantom child tasks: {events:?}"
         );
     }
+}
+
+fn captured_workload(yields: usize) -> ScheduleCaptureSnapshot {
+    let runtime = RuntimeBuilder::current_thread()
+        .capture_schedules(true)
+        .build()
+        .expect("build capture runtime");
+    runtime.block_on(async {
+        let cx = Cx::current().expect("caller context");
+        let mut task = cx
+            .spawn(move |_| async move {
+                for _ in 0..yields {
+                    yield_now().await;
+                }
+            })
+            .expect("spawn captured task");
+        task.join(&cx).await.expect("join captured task");
+    });
+    runtime
+        .schedule_capture_snapshot()
+        .expect("capture enabled")
+}
+
+#[test]
+fn native_trace_analysis_enforces_explicit_work_budgets_and_archive_integrity() {
+    let capture = captured_workload(2);
+    let events = capture.events().len();
+    assert!(events > 1);
+    let pairs = events * (events - 1) / 2;
+    let exact = NativeTraceAnalysisLimits::new(events, pairs);
+    let report = LabRuntime::analyze_native_capture(&capture, exact)
+        .expect("exact finite work budgets admit every observation");
+    assert_eq!(report.source_events().len(), events);
+    assert!(matches!(
+        LabRuntime::analyze_native_capture(
+            &capture,
+            NativeTraceAnalysisLimits::new(events - 1, pairs),
+        ),
+        Err(NativeTraceAnalysisError::EventLimit { events: count, limit })
+            if count == events && limit == events - 1
+    ));
+    assert!(matches!(
+        LabRuntime::analyze_native_capture(
+            &capture,
+            NativeTraceAnalysisLimits::new(events, pairs - 1),
+        ),
+        Err(NativeTraceAnalysisError::PairLimit { pairs: count, limit })
+            if count == pairs && limit == pairs - 1
+    ));
+
+    let archive_limits = ScheduleCaptureArchiveLimits::default();
+    let archive = capture.to_bytes(archive_limits).expect("encode capture");
+    let mut corrupted = archive.as_bytes().to_vec();
+    *corrupted.last_mut().expect("archive has checksum") ^= 1;
+    assert!(matches!(
+        LabRuntime::analyze_native_capture_archive(&corrupted, archive_limits, exact),
+        Err(NativeTraceAnalysisError::Archive(
+            ScheduleCaptureArchiveError::Integrity
+        ))
+    ));
+    assert!(matches!(
+        LabRuntime::analyze_native_capture_archive(
+            &archive.as_bytes()[..16],
+            archive_limits,
+            exact,
+        ),
+        Err(NativeTraceAnalysisError::Archive(
+            ScheduleCaptureArchiveError::Truncated
+        ))
+    ));
+}
+
+#[test]
+fn native_trace_analysis_refuses_parked_tasks_until_their_lifecycle_completes() {
+    let runtime = RuntimeBuilder::current_thread()
+        .capture_schedules(true)
+        .build()
+        .expect("build capture runtime");
+    runtime.block_on(async {
+        let cx = Cx::current().expect("caller context");
+        let (started_tx, mut started_rx) = oneshot::channel();
+        let (release_tx, mut release_rx) = oneshot::channel();
+        let mut task = cx
+            .spawn(move |task_cx| async move {
+                started_tx.send(&task_cx, ()).expect("announce task entry");
+                release_rx
+                    .recv(&task_cx)
+                    .await
+                    .expect("release parked task");
+            })
+            .expect("spawn parked task");
+        started_rx.recv(&cx).await.expect("task entered");
+        let task_id = task.task_id();
+        // On a current-thread runtime, the child returns Pending before this
+        // caller resumes. Check its retained Yield instead of relying on time.
+        let partial = runtime
+            .schedule_capture_snapshot()
+            .expect("capture enabled");
+        assert!(
+            task_events(partial.events(), TraceEventKind::Yield, task_id)
+                .next()
+                .is_some(),
+            "the child genuinely parked before analysis"
+        );
+        assert!(
+            task_events(partial.events(), TraceEventKind::Complete, task_id)
+                .next()
+                .is_none()
+        );
+        assert!(matches!(
+            LabRuntime::analyze_native_capture(&partial, NativeTraceAnalysisLimits::default()),
+            Err(NativeTraceAnalysisError::Capture(
+                ScheduleCaptureError::UnfinishedTasks { count }
+            )) if count > 0
+        ));
+        release_tx.send(&cx, ()).expect("unpark child");
+        task.join(&cx).await.expect("join completed child");
+    });
+    let complete = runtime
+        .schedule_capture_snapshot()
+        .expect("capture enabled");
+    LabRuntime::analyze_native_capture(&complete, NativeTraceAnalysisLimits::default())
+        .expect("the completed workload is admissible");
+}
+
+#[test]
+fn native_trace_analysis_refuses_eviction_even_after_valid_archive_reopening() {
+    let capture = captured_workload(2_048);
+    let dropped = capture.dropped_events();
+    assert!(
+        dropped > 0,
+        "the workload must overflow the native trace ring"
+    );
+    assert!(matches!(
+        LabRuntime::analyze_native_capture(&capture, NativeTraceAnalysisLimits::default()),
+        Err(NativeTraceAnalysisError::Capture(
+            ScheduleCaptureError::Truncated { dropped_events }
+        )) if dropped_events == dropped
+    ));
+    let archive_limits = ScheduleCaptureArchiveLimits::default();
+    let archive = capture
+        .to_bytes(archive_limits)
+        .expect("encode partial capture");
+    assert!(matches!(
+        LabRuntime::analyze_native_capture_archive(
+            archive.as_bytes(),
+            archive_limits,
+            NativeTraceAnalysisLimits::default(),
+        ),
+        Err(NativeTraceAnalysisError::Capture(
+            ScheduleCaptureError::Truncated { dropped_events }
+        )) if dropped_events == dropped
+    ));
+}
+
+#[test]
+fn native_trace_analysis_refuses_a_capture_without_actual_polls() {
+    let runtime = RuntimeBuilder::current_thread()
+        .capture_schedules(true)
+        .build()
+        .expect("build capture runtime");
+    let capture = runtime
+        .schedule_capture_snapshot()
+        .expect("capture enabled");
+    assert!(matches!(
+        LabRuntime::analyze_native_capture(&capture, NativeTraceAnalysisLimits::default()),
+        Err(NativeTraceAnalysisError::Capture(
+            ScheduleCaptureError::NoPolls
+        ))
+    ));
 }
