@@ -5,8 +5,10 @@
 //! the synchronous constructors and borrowed operation futures retain their
 //! synchronous completion boundary. An absent or rejecting pool uses the inline
 //! fallback provided by ordinary filesystem I/O for the traits. The additive
-//! `*_owned` operations retain an `Arc<IoUringFile>` and owned buffers, and never
-//! run kernel completion waits inline, including when no pool is available.
+//! `*_owned` operations retain their paths, file handles and buffers, and never
+//! run filesystem calls or kernel completion waits inline, including when no
+//! pool is available. They cover opening, data transfer, seeking, resizing,
+//! metadata, permissions, and synchronization.
 //!
 //! # Platform Requirements
 //!
@@ -35,7 +37,8 @@
 //! - owned operations: admission can be cancelled before the worker claims the
 //!   operation; a claimed operation keeps its file and buffer through terminal
 //!   completion even if the waiting future is dropped. Its effects may commit
-//!   after cancellation. Keep the future when its result must be recovered.
+//!   after cancellation, including creation, truncation, cursor changes, and
+//!   permissions. Keep the future when its result must be recovered.
 
 #![cfg(all(target_os = "linux", feature = "io-uring"))]
 #![allow(unsafe_code)]
@@ -142,8 +145,10 @@ impl std::fmt::Debug for IoUringFileInner {
 /// mixing in synchronous cursor or data operations; otherwise they return
 /// [`io::ErrorKind::WouldBlock`].
 /// The additive [`read_owned`](Self::read_owned), [`write_owned`](Self::write_owned),
-/// and owned sync methods accept an `Arc<Self>` to move every completion wait
-/// off the polling thread without changing the borrowed methods' boundary.
+/// and other owned file methods accept an `Arc<Self>` to move filesystem calls
+/// and completion waits off the polling thread without changing the borrowed
+/// methods' boundary. [`open_owned`](Self::open_owned) and its constructor
+/// variants also offload descriptor acquisition and ring initialization.
 ///
 /// # Example
 ///
@@ -395,6 +400,55 @@ impl IoUringFile {
     /// The constructor is synchronous, so those effects complete before return.
     pub fn create(path: impl AsRef<Path>) -> io::Result<Self> {
         Self::open_with_flags(path, libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC, 0o644)
+    }
+
+    /// Opens a file read-only without blocking the polling thread.
+    ///
+    /// Copies the path on first poll, checks the calling task's I/O capability,
+    /// and opens the descriptor and initializes its ring on an inherited
+    /// blocking worker. A missing pool uses a bounded background thread. A
+    /// forbidden, closed, or otherwise refusing pool returns an error without
+    /// opening the path; there is no inline fallback.
+    ///
+    /// Returns the same file type as [`Self::open`]. Wrap it in [`Arc`] for the
+    /// owned read, write, metadata, seek, resize, permission, and sync methods.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping an unpolled future or cancelling queued work before a worker
+    /// claims it has no filesystem effect. Once claimed, the worker completes
+    /// the open even if the wait is dropped; an uncollected file is closed by
+    /// ordinary ownership cleanup. Keep the future to recover its result.
+    pub async fn open_owned(path: impl AsRef<Path>) -> io::Result<Self> {
+        Self::open_with_flags_owned(path, libc::O_RDONLY, 0).await
+    }
+
+    /// Creates or truncates a write-only file on a blocking worker.
+    ///
+    /// Placement and cancellation follow [`Self::open_owned`]. In particular,
+    /// a claimed request may create or truncate the path after its waiting
+    /// future is dropped; cancellation cannot undo those effects.
+    pub async fn create_owned(path: impl AsRef<Path>) -> io::Result<Self> {
+        Self::open_with_flags_owned(path, libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC, 0o644)
+            .await
+    }
+
+    /// Opens a file with custom flags and mode on a blocking worker.
+    ///
+    /// Uses the same flags, mode, cursor initialization, and error behavior as
+    /// [`Self::open_with_flags`]. Placement and cancellation follow
+    /// [`Self::open_owned`]. Mutating flags such as `O_CREAT` and `O_TRUNC` may
+    /// take effect after cancellation once a worker claims the request.
+    pub async fn open_with_flags_owned(
+        path: impl AsRef<Path>,
+        flags: i32,
+        mode: u32,
+    ) -> io::Result<Self> {
+        // The worker has no authority to reconstruct the caller's I/O mask.
+        // Authorize before handing it the owned path and mutating open flags.
+        crate::cx::io_gate::require_ambient_io("fs::IoUringFile::open_owned")?;
+        let path = path.as_ref().to_owned();
+        Self::offload_owned_io(move || Self::open_with_flags(path, flags, mode)).await
     }
 
     /// Opens a file with custom flags and mode.
@@ -1333,7 +1387,7 @@ impl IoUringFile {
     /// use std::sync::Arc;
     ///
     /// async fn read_prefix() -> std::io::Result<Vec<u8>> {
-    ///     let file = Arc::new(IoUringFile::open("data.bin")?);
+    ///     let file = Arc::new(IoUringFile::open_owned("data.bin").await?);
     ///     let (result, mut bytes) = file.read_owned(vec![0; 4096]).await;
     ///     bytes.truncate(result?);
     ///     Ok(bytes)
@@ -1403,6 +1457,65 @@ impl IoUringFile {
         self.run_owned_sync(false).await
     }
 
+    /// Sets the logical cursor on a blocking worker while retaining the file.
+    ///
+    /// Preserves [`Self::seek`]'s checked offsets, read-ahead reconciliation,
+    /// and write/seek retry boundaries. An uncollected trait request returns
+    /// [`io::ErrorKind::WouldBlock`]; collect it before seeking. Placement and
+    /// cancellation follow [`Self::read_owned`]. A claimed seek may change the
+    /// cursor after its wait is dropped, so keep the future to recover the
+    /// result instead of blindly repeating a relative seek.
+    pub async fn seek_owned(self: Arc<Self>, position: SeekFrom) -> io::Result<u64> {
+        self.run_owned_io(move |file| file.seek(position)).await
+    }
+
+    /// Truncates or extends the file on a blocking worker while retaining it.
+    ///
+    /// Preserves [`Self::set_len`]'s cursor and retained-trait-operation rules.
+    /// Placement and cancellation follow [`Self::read_owned`]; a claimed
+    /// resize can commit after the waiting future is dropped.
+    pub async fn set_len_owned(self: Arc<Self>, size: u64) -> io::Result<()> {
+        self.run_owned_io(move |file| file.set_len(size)).await
+    }
+
+    /// Queries metadata on a blocking worker while retaining the descriptor.
+    ///
+    /// Like [`Self::metadata`], this observes the underlying file without
+    /// collecting pending trait requests or changing the logical cursor.
+    /// Placement and cancellation follow [`Self::read_owned`].
+    pub async fn metadata_owned(self: Arc<Self>) -> io::Result<Metadata> {
+        self.run_owned_io(Self::metadata).await
+    }
+
+    /// Changes permissions on a blocking worker while retaining the descriptor.
+    ///
+    /// Like [`Self::set_permissions`], this does not collect pending trait
+    /// requests or change the logical cursor. Placement and cancellation follow
+    /// [`Self::read_owned`]; a claimed permission change may commit after its
+    /// waiting future is dropped.
+    pub async fn set_permissions_owned(
+        self: Arc<Self>,
+        permissions: Permissions,
+    ) -> io::Result<()> {
+        self.run_owned_io(move |file| file.set_permissions(permissions))
+            .await
+    }
+
+    async fn offload_owned_io<T: Send + 'static>(
+        operation: impl FnOnce() -> io::Result<T> + Send + 'static,
+    ) -> io::Result<T> {
+        let pool =
+            crate::cx::Cx::current().and_then(|cx| cx.blocking_pool_handle_for_inheritance());
+        crate::runtime::spawn_blocking::spawn_blocking_io_off_worker(pool, operation).await
+    }
+
+    async fn run_owned_io<T: Send + 'static>(
+        self: Arc<Self>,
+        operation: impl FnOnce(&Self) -> io::Result<T> + Send + 'static,
+    ) -> io::Result<T> {
+        Self::offload_owned_io(move || operation(&self)).await
+    }
+
     async fn run_owned_buffer_io(
         self: Arc<Self>,
         buffer: Vec<u8>,
@@ -1413,15 +1526,13 @@ impl IoUringFile {
         // stack through submit_and_wait's terminal-completion guard.
         let retained = Arc::new(Mutex::new(Some(buffer)));
         let worker_buffer = Arc::clone(&retained);
-        let pool =
-            crate::cx::Cx::current().and_then(|cx| cx.blocking_pool_handle_for_inheritance());
-        let result =
-            crate::runtime::spawn_blocking::spawn_blocking_io_off_worker(pool, move || {
+        let result = self
+            .run_owned_io(move |file| {
                 let mut buffer = worker_buffer
                     .lock()
                     .take()
                     .expect("owned io_uring buffer is claimed once");
-                let result = operation(&self, &mut buffer);
+                let result = operation(file, &mut buffer);
                 Ok((result, buffer))
             })
             .await;
@@ -1438,11 +1549,9 @@ impl IoUringFile {
     }
 
     async fn run_owned_sync(self: Arc<Self>, datasync: bool) -> io::Result<()> {
-        let pool =
-            crate::cx::Cx::current().and_then(|cx| cx.blocking_pool_handle_for_inheritance());
-        crate::runtime::spawn_blocking::spawn_blocking_io_off_worker(pool, move || {
-            self.prepare_synchronous_operation(false, false)?;
-            self.blocking_sync(datasync)
+        self.run_owned_io(move |file| {
+            file.prepare_synchronous_operation(false, false)?;
+            file.blocking_sync(datasync)
         })
         .await
     }

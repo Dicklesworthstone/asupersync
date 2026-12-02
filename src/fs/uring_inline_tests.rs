@@ -2542,3 +2542,381 @@ fn test_uring_owned_read_without_a_pool_never_waits_on_the_polling_thread() {
     }
     crate::test_complete!("test_uring_owned_read_without_a_pool_never_waits_on_the_polling_thread");
 }
+
+#[test]
+fn test_uring_owned_constructors_queue_before_open_create_and_truncate() {
+    init_test("test_uring_owned_constructors_queue_before_open_create_and_truncate");
+    let dir = tempdir().unwrap();
+    let read_path = dir.path().join("owned_open.txt");
+    let truncate_path = dir.path().join("owned_create.txt");
+    let new_path = dir.path().join("owned_custom_open.txt");
+    std::fs::write(&read_path, b"existing").unwrap();
+    std::fs::write(&truncate_path, b"not yet truncated").unwrap();
+    let mut occupied = OccupiedTraitPool::new();
+    let cx = crate::cx::Cx::for_testing().with_blocking_pool_handle(Some(occupied.pool.handle()));
+    let _current = crate::cx::Cx::set_current(Some(cx));
+    let mut task = Context::from_waker(Waker::noop());
+    let mut opened = Box::pin(IoUringFile::open_owned(&read_path));
+    let mut truncated = Box::pin(IoUringFile::create_owned(&truncate_path));
+    let mut created = Box::pin(IoUringFile::open_with_flags_owned(
+        &new_path,
+        libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
+        0o600,
+    ));
+    assert!(opened.as_mut().poll(&mut task).is_pending());
+    assert!(truncated.as_mut().poll(&mut task).is_pending());
+    assert!(created.as_mut().poll(&mut task).is_pending());
+    assert_eq!(std::fs::read(&truncate_path).unwrap(), b"not yet truncated");
+    assert!(!new_path.exists(), "the queued open has not reached the OS");
+
+    occupied.release_and_drain();
+    futures_lite::future::block_on(async {
+        let opened = Arc::new(opened.await.unwrap());
+        let (read, bytes) = Arc::clone(&opened).read_owned(vec![0; 8]).await;
+        assert_eq!(read.unwrap(), 8);
+        assert_eq!(bytes, b"existing");
+        let (write, _) = opened.write_owned(b"denied".to_vec()).await;
+        assert_eq!(write.unwrap_err().raw_os_error(), Some(libc::EBADF));
+
+        let truncated = Arc::new(truncated.await.unwrap());
+        assert!(
+            Arc::clone(&truncated)
+                .metadata_owned()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let (write, _) = truncated.write_owned(b"replacement".to_vec()).await;
+        assert_eq!(write.unwrap(), 11);
+
+        let created = Arc::new(created.await.unwrap());
+        let (write, _) = Arc::clone(&created).write_owned(b"custom".to_vec()).await;
+        assert_eq!(write.unwrap(), 6);
+        assert_eq!(
+            Arc::clone(&created)
+                .seek_owned(SeekFrom::Start(0))
+                .await
+                .unwrap(),
+            0
+        );
+        let (read, bytes) = created.read_owned(vec![0; 6]).await;
+        assert_eq!(read.unwrap(), 6);
+        assert_eq!(bytes, b"custom");
+    });
+    assert_eq!(std::fs::read(&truncate_path).unwrap(), b"replacement");
+    crate::test_complete!("test_uring_owned_constructors_queue_before_open_create_and_truncate");
+}
+
+#[test]
+fn test_uring_owned_open_checks_the_polling_callers_io_authority() {
+    init_test("test_uring_owned_open_checks_the_polling_callers_io_authority");
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("owned_denied.txt");
+    // Construction does not authorize a future. Its first poll must inspect
+    // the restricted task, before the worker's ambient context can hide it.
+    let opened = IoUringFile::open_owned(&path);
+    let created = IoUringFile::create_owned(&path);
+    let custom = IoUringFile::open_with_flags_owned(
+        &path,
+        libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC,
+        0o600,
+    );
+    let cx = crate::cx::Cx::for_testing().restrict::<crate::cx::cap::None>();
+    let _restricted = cx.set_current_restricted();
+    futures_lite::future::block_on(async {
+        for result in [opened.await, created.await, custom.await] {
+            let error = result.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            let denied = error
+                .get_ref()
+                .and_then(|error| error.downcast_ref::<crate::cx::IoCapabilityDenied>())
+                .expect("the caller's capability gate must refuse before offload");
+            assert_eq!(denied.operation(), "fs::IoUringFile::open_owned");
+        }
+    });
+    assert!(!path.exists());
+    crate::test_complete!("test_uring_owned_open_checks_the_polling_callers_io_authority");
+}
+
+#[test]
+fn test_uring_owned_metadata_cursor_size_and_permissions_queue_on_the_pool() {
+    init_test("test_uring_owned_metadata_cursor_size_and_permissions_queue_on_the_pool");
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("owned_lifecycle.txt");
+    std::fs::write(&path, b"abcdefgh").unwrap();
+    let file = Arc::new(IoUringFile::open_with_flags(&path, libc::O_RDWR, 0).unwrap());
+    file.seek(SeekFrom::Start(1)).unwrap();
+    file.set_permissions(Permissions::from_mode(0o600)).unwrap();
+    let mut occupied = OccupiedTraitPool::new();
+    let cx = crate::cx::Cx::for_testing().with_blocking_pool_handle(Some(occupied.pool.handle()));
+    let _current = crate::cx::Cx::set_current(Some(cx));
+    let mut task = Context::from_waker(Waker::noop());
+    let mut seek = Box::pin(Arc::clone(&file).seek_owned(SeekFrom::Current(4)));
+    let mut resize = Box::pin(Arc::clone(&file).set_len_owned(3));
+    let mut metadata = Box::pin(Arc::clone(&file).metadata_owned());
+    let mut permissions =
+        Box::pin(Arc::clone(&file).set_permissions_owned(Permissions::from_mode(0o640)));
+    assert!(seek.as_mut().poll(&mut task).is_pending());
+    assert!(resize.as_mut().poll(&mut task).is_pending());
+    assert!(metadata.as_mut().poll(&mut task).is_pending());
+    assert!(permissions.as_mut().poll(&mut task).is_pending());
+    assert_eq!(file.position(), 1);
+    assert_eq!(file.metadata().unwrap().len(), 8);
+    assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+
+    // Queue order is observable: seek first returns 5, then shrinking clamps
+    // the cursor to 3, and metadata sees the resized file.
+    occupied.release_and_drain();
+    futures_lite::future::block_on(async {
+        assert_eq!(seek.await.unwrap(), 5);
+        resize.await.unwrap();
+        assert_eq!(metadata.await.unwrap().len(), 3);
+        permissions.await.unwrap();
+        assert_eq!(file.position(), 3);
+        assert_eq!(
+            Arc::clone(&file)
+                .metadata_owned()
+                .await
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o640
+        );
+        assert_eq!(
+            Arc::clone(&file)
+                .seek_owned(SeekFrom::Start(0))
+                .await
+                .unwrap(),
+            0
+        );
+        let (read, bytes) = Arc::clone(&file).read_owned(vec![0; 8]).await;
+        assert_eq!(read.unwrap(), 3);
+        assert_eq!(&bytes[..3], b"abc");
+    });
+    assert_eq!(std::fs::read(&path).unwrap(), b"abc");
+    crate::test_complete!(
+        "test_uring_owned_metadata_cursor_size_and_permissions_queue_on_the_pool"
+    );
+}
+
+#[test]
+fn test_uring_owned_lifecycle_refusals_have_no_inline_effects() {
+    init_test("test_uring_owned_lifecycle_refusals_have_no_inline_effects");
+    use crate::runtime::{BlockingAdmissionPolicy, BlockingPool, BlockingQueuePolicy};
+    use std::num::NonZeroUsize;
+
+    for (policy, expected) in [
+        (BlockingAdmissionPolicy::Unbounded, io::ErrorKind::Other),
+        (
+            BlockingAdmissionPolicy::Forbidden,
+            io::ErrorKind::Unsupported,
+        ),
+        (
+            BlockingAdmissionPolicy::BoundedBytes {
+                max_queued: NonZeroUsize::new(1).unwrap(),
+                max_live_bytes: NonZeroUsize::new(4096).unwrap(),
+            },
+            io::ErrorKind::InvalidInput,
+        ),
+    ] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("owned_refused_lifecycle.txt");
+        let new_path = dir.path().join("owned_refused_creation.txt");
+        std::fs::write(&path, b"unchanged").unwrap();
+        let file = Arc::new(IoUringFile::open_with_flags(&path, libc::O_RDWR, 0).unwrap());
+        file.seek(SeekFrom::Start(2)).unwrap();
+        file.set_permissions(Permissions::from_mode(0o600)).unwrap();
+        let pool = BlockingPool::with_config_and_policies(
+            0,
+            1,
+            crate::runtime::blocking_pool::BlockingPoolOptions::default(),
+            BlockingQueuePolicy::Fifo,
+            policy,
+        );
+        if policy == BlockingAdmissionPolicy::Unbounded {
+            pool.shutdown();
+        }
+        let cx = crate::cx::Cx::for_testing().with_blocking_pool_handle(Some(pool.handle()));
+        let _current = crate::cx::Cx::set_current(Some(cx));
+        futures_lite::future::block_on(async {
+            assert_eq!(
+                IoUringFile::open_owned(&path).await.unwrap_err().kind(),
+                expected
+            );
+            assert_eq!(
+                IoUringFile::create_owned(&path).await.unwrap_err().kind(),
+                expected
+            );
+            assert_eq!(
+                IoUringFile::create_owned(&new_path)
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                expected
+            );
+            assert_eq!(
+                IoUringFile::open_with_flags_owned(&path, libc::O_RDWR | libc::O_TRUNC, 0)
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                expected
+            );
+            assert_eq!(
+                Arc::clone(&file)
+                    .seek_owned(SeekFrom::Start(0))
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                expected
+            );
+            assert_eq!(
+                Arc::clone(&file).set_len_owned(1).await.unwrap_err().kind(),
+                expected
+            );
+            assert_eq!(
+                Arc::clone(&file).metadata_owned().await.unwrap_err().kind(),
+                expected
+            );
+            assert_eq!(
+                Arc::clone(&file)
+                    .set_permissions_owned(Permissions::from_mode(0o640))
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                expected
+            );
+        });
+        assert!(!new_path.exists());
+        assert_eq!(file.position(), 2);
+        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read(&path).unwrap(), b"unchanged");
+    }
+    crate::test_complete!("test_uring_owned_lifecycle_refusals_have_no_inline_effects");
+}
+
+#[test]
+fn test_uring_owned_lifecycle_drop_before_worker_claim_has_no_effect() {
+    init_test("test_uring_owned_lifecycle_drop_before_worker_claim_has_no_effect");
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("owned_cancelled_lifecycle.txt");
+    let new_path = dir.path().join("owned_cancelled_creation.txt");
+    std::fs::write(&path, b"unchanged").unwrap();
+    let file = Arc::new(IoUringFile::open_with_flags(&path, libc::O_RDWR, 0).unwrap());
+    file.seek(SeekFrom::Start(2)).unwrap();
+    file.set_permissions(Permissions::from_mode(0o600)).unwrap();
+    let mut occupied = OccupiedTraitPool::new();
+    let cx = crate::cx::Cx::for_testing().with_blocking_pool_handle(Some(occupied.pool.handle()));
+    let _current = crate::cx::Cx::set_current(Some(cx));
+    let mut task = Context::from_waker(Waker::noop());
+    let mut truncate = Box::pin(IoUringFile::create_owned(&path));
+    let mut create = Box::pin(IoUringFile::create_owned(&new_path));
+    let mut seek = Box::pin(Arc::clone(&file).seek_owned(SeekFrom::Start(0)));
+    let mut resize = Box::pin(Arc::clone(&file).set_len_owned(1));
+    let mut permissions =
+        Box::pin(Arc::clone(&file).set_permissions_owned(Permissions::from_mode(0o640)));
+    assert!(truncate.as_mut().poll(&mut task).is_pending());
+    assert!(create.as_mut().poll(&mut task).is_pending());
+    assert!(seek.as_mut().poll(&mut task).is_pending());
+    assert!(resize.as_mut().poll(&mut task).is_pending());
+    assert!(permissions.as_mut().poll(&mut task).is_pending());
+    drop((truncate, create, seek, resize, permissions));
+    occupied.release_and_drain();
+    assert!(!new_path.exists());
+    assert_eq!(file.position(), 2);
+    assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(std::fs::read(&path).unwrap(), b"unchanged");
+    assert_eq!(
+        Arc::strong_count(&file),
+        1,
+        "cancelled jobs release file ownership"
+    );
+    crate::test_complete!("test_uring_owned_lifecycle_drop_before_worker_claim_has_no_effect");
+}
+
+#[test]
+fn test_uring_owned_lifecycle_preserves_uncollected_trait_write() {
+    init_test("test_uring_owned_lifecycle_preserves_uncollected_trait_write");
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("owned_retained_trait.txt");
+    let mut file =
+        IoUringFile::open_with_flags(&path, libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC, 0o600)
+            .unwrap();
+    let mut occupied = OccupiedTraitPool::new();
+    let cx = crate::cx::Cx::for_testing().with_blocking_pool_handle(Some(occupied.pool.handle()));
+    let _current = crate::cx::Cx::set_current(Some(cx));
+    assert!(
+        Pin::new(&mut file)
+            .poll_write(&mut Context::from_waker(Waker::noop()), b"once")
+            .is_pending()
+    );
+    let file = Arc::new(file);
+    occupied.release_and_drain();
+    futures_lite::future::block_on(async {
+        assert_eq!(
+            Arc::clone(&file)
+                .seek_owned(SeekFrom::Start(0))
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            Arc::clone(&file).set_len_owned(1).await.unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(Arc::clone(&file).metadata_owned().await.unwrap().len(), 4);
+        Arc::clone(&file)
+            .set_permissions_owned(Permissions::from_mode(0o640))
+            .await
+            .unwrap();
+    });
+    assert!(file.trait_io.lock().pending.is_some());
+    let mut file = Arc::try_unwrap(file).unwrap();
+    assert!(matches!(
+        Pin::new(&mut file).poll_write(&mut Context::from_waker(Waker::noop()), b"once"),
+        Poll::Ready(Ok(4))
+    ));
+    assert_eq!(file.position(), 4);
+    assert_eq!(std::fs::read(&path).unwrap(), b"once");
+    crate::test_complete!("test_uring_owned_lifecycle_preserves_uncollected_trait_write");
+}
+
+#[test]
+fn test_uring_owned_seek_without_a_pool_yields_while_the_cursor_is_locked() {
+    init_test("test_uring_owned_seek_without_a_pool_yields_while_the_cursor_is_locked");
+    for install_context in [false, true] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("owned_seek_no_pool.txt");
+        std::fs::write(&path, b"abcdef").unwrap();
+        let file = Arc::new(IoUringFile::open(&path).unwrap());
+        let inner = Arc::clone(&file.inner);
+        let cursor_guard = inner.cursor_lock.lock();
+        let (polled_tx, polled_rx) = std::sync::mpsc::channel();
+        let polling = std::thread::spawn(move || {
+            let cx = install_context
+                .then(|| crate::cx::Cx::for_testing().with_blocking_pool_handle(None));
+            let _current = crate::cx::Cx::set_current(cx);
+            let mut seek = Box::pin(Arc::clone(&file).seek_owned(SeekFrom::Current(2)));
+            let first = seek.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+            polled_tx.send(first.is_pending()).unwrap();
+            let result = match first {
+                Poll::Ready(result) => result,
+                Poll::Pending => futures_lite::future::block_on(seek),
+            };
+            (result, file.position())
+        });
+        // Holding the actual cursor gate makes completion impossible. Always
+        // release it before asserting so an inline regression fails cleanly.
+        let first_poll = polled_rx.recv_timeout(std::time::Duration::from_secs(5));
+        drop(cursor_guard);
+        let (result, position) = polling.join().unwrap();
+        assert!(
+            first_poll.unwrap(),
+            "the first poll must yield off the caller"
+        );
+        assert_eq!(result.unwrap(), 2);
+        assert_eq!(position, 2);
+    }
+    crate::test_complete!("test_uring_owned_seek_without_a_pool_yields_while_the_cursor_is_locked");
+}
