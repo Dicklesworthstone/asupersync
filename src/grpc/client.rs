@@ -60,6 +60,8 @@ mod proxy;
 #[cfg(not(target_arch = "wasm32"))]
 pub use proxy::HttpConnectProxy;
 #[cfg(not(target_arch = "wasm32"))]
+mod session;
+#[cfg(not(target_arch = "wasm32"))]
 mod unary_admission;
 #[cfg(not(target_arch = "wasm32"))]
 mod unary_exchange;
