@@ -516,6 +516,25 @@ struct SendArgs {
     /// transfer path.
     #[arg(long)]
     no_delta: bool,
+    /// Require authenticated RQ control and session-bound symbols for one bounded
+    /// regular file. Requires --transport rq and a shared key (generated for SSH
+    /// targets). Enable this on the receiver too; legacy control is refused.
+    /// Sends the full file or a signed already-in-sync completion, without chunk
+    /// reuse unless --rq-cdc-delta is also set. Uses delta negotiation, so conflicts
+    /// with --no-delta. This authenticates shared-key possession; it does not
+    /// encrypt payloads.
+    #[arg(
+        long,
+        conflicts_with_all = [
+            "no_delta",
+            "rq_allow_unauthenticated_lab",
+            "quic_delta_chunks",
+            "quic_cdc_delta",
+            "quic_tree_delta",
+            "quic_resume"
+        ]
+    )]
+    rq_authenticated_control: bool,
     /// Reuse content-defined chunks of one bounded regular file over authenticated RQ
     /// control. Requires --transport rq, a shared auth key, and a receiver with
     /// --rq-cdc-delta (forwarded for SSH targets). Peers without CDC can use
@@ -688,6 +707,24 @@ struct RecvArgs {
     /// Disable receiver-side delta package application and state refresh.
     #[arg(long)]
     no_delta: bool,
+    /// Require authenticated RQ control and session-bound symbols for bounded
+    /// single regular-file transfers. Requires --transport rq and a shared key.
+    /// Accepts full files or signed already-in-sync completion; legacy control
+    /// and directory transfers are refused. Uses delta negotiation and conflicts
+    /// with --no-delta. This authenticates shared-key possession; it does not
+    /// encrypt payloads.
+    #[arg(
+        long,
+        conflicts_with_all = [
+            "no_delta",
+            "rq_allow_unauthenticated_lab",
+            "quic_delta_chunks",
+            "quic_cdc_delta",
+            "quic_tree_delta",
+            "quic_resume"
+        ]
+    )]
+    rq_authenticated_control: bool,
     /// Accept authenticated bounded single regular-file RQ delta transfers from
     /// senders using --rq-cdc-delta. Requires --transport rq and a shared auth
     /// key. Negotiates content-defined chunk reuse or authenticated fallback;
@@ -1251,30 +1288,44 @@ fn rq_receive_options(
 
 fn rq_cli_receive_options(args: &RecvArgs) -> transport_rq::RqReceiveOptions {
     rq_receive_options(args.allow_special_files, args.sparse_files)
+        .with_authenticated_control(args.rq_authenticated_control)
         .with_cdc_delta(args.rq_cdc_delta)
 }
 
-fn validate_rq_cdc_delta_options(
+fn rq_cli_send_options(args: &SendArgs) -> transport_rq::RqSendOptions {
+    transport_rq::RqSendOptions::new()
+        .with_authenticated_control(args.rq_authenticated_control)
+        .with_cdc_delta(args.rq_cdc_delta)
+}
+
+// A private validator over explicit CLI mode flags, not a public configuration API.
+#[allow(clippy::fn_params_excessive_bools)]
+fn validate_rq_control_options(
     transport: Transport,
-    enabled: bool,
+    authenticated_control: bool,
+    cdc_delta: bool,
     no_delta: bool,
     unauthenticated_lab: bool,
 ) -> Result<(), String> {
-    if !enabled {
+    if !authenticated_control && !cdc_delta {
         return Ok(());
     }
+    let option = if authenticated_control {
+        "--rq-authenticated-control"
+    } else {
+        "--rq-cdc-delta"
+    };
     if transport != Transport::Rq {
-        return Err("--rq-cdc-delta requires --transport rq".to_string());
+        return Err(format!("{option} requires --transport rq"));
     }
     if no_delta {
-        return Err("--rq-cdc-delta conflicts with --no-delta".to_string());
+        return Err(format!("{option} conflicts with --no-delta"));
     }
     if unauthenticated_lab {
-        return Err(
-            "--rq-cdc-delta requires a shared authentication key and conflicts with \
+        return Err(format!(
+            "{option} requires a shared authentication key and conflicts with \
              --rq-allow-unauthenticated-lab"
-                .to_string(),
-        );
+        ));
     }
     Ok(())
 }
@@ -2287,8 +2338,9 @@ fn send_filter(args: &SendArgs) -> FilterSet {
 }
 
 fn run_send(mut args: SendArgs) -> Result<(), String> {
-    validate_rq_cdc_delta_options(
+    validate_rq_control_options(
         args.transport,
+        args.rq_authenticated_control,
         args.rq_cdc_delta,
         args.no_delta,
         args.rq_allow_unauthenticated_lab,
@@ -2322,9 +2374,16 @@ fn run_send(mut args: SendArgs) -> Result<(), String> {
             );
         }
     }
-    if args.rq_cdc_delta || args.quic_delta_chunks || args.quic_cdc_delta || args.quic_resume {
+    if args.rq_authenticated_control
+        || args.rq_cdc_delta
+        || args.quic_delta_chunks
+        || args.quic_cdc_delta
+        || args.quic_resume
+    {
         let option = if args.quic_resume {
             "--quic-resume"
+        } else if args.rq_authenticated_control {
+            "--rq-authenticated-control"
         } else if args.rq_cdc_delta {
             "--rq-cdc-delta"
         } else if args.quic_cdc_delta {
@@ -2334,7 +2393,12 @@ fn run_send(mut args: SendArgs) -> Result<(), String> {
         };
         let metadata = fs::symlink_metadata(&args.source)
             .map_err(|error| format!("inspect delta source {}: {error}", args.source.display()))?;
-        if !metadata.is_file() {
+        if !metadata.is_file()
+            || (args.rq_authenticated_control
+                && path_is_link_or_reparse_sync(&args.source).map_err(|error| {
+                    format!("inspect delta source {}: {error}", args.source.display())
+                })?)
+        {
             return Err(format!(
                 "{option} requires one regular file; directories, symlinks, and special \
                  files are not supported in this mode"
@@ -4423,8 +4487,9 @@ fn send_to_addr_with_transport(
     rq_config_override: Option<&RqConfig>,
     quic_auth_override: Option<&RqAuthChoice>,
 ) -> Result<serde_json::Value, SendTransportFailure> {
-    validate_rq_cdc_delta_options(
+    validate_rq_control_options(
         transport,
+        args.rq_authenticated_control,
         args.rq_cdc_delta,
         args.no_delta,
         args.rq_allow_unauthenticated_lab,
@@ -4514,9 +4579,7 @@ fn send_to_addr_with_transport(
                 None => rq_send_config(args)?,
             };
             let chosen_fanout = cfg.udp_fanout.max(1);
-            let options = transport_rq::RqSendOptions::new()
-                .with_cdc_delta(args.rq_cdc_delta)
-                .with_bandwidth_limit(bwlimit_bps);
+            let options = rq_cli_send_options(args).with_bandwidth_limit(bwlimit_bps);
             let start = Instant::now();
             let report = runtime
                 .block_on(runtime.handle().spawn(async move {
@@ -8137,8 +8200,13 @@ fn append_remote_receiver_options(args: &SendArgs, argv: &mut Vec<String>) {
             argv.push("--quic-delta-chunks".to_string());
         }
     }
-    if args.transport == Transport::Rq && args.rq_cdc_delta {
-        argv.push("--rq-cdc-delta".to_string());
+    if args.transport == Transport::Rq {
+        if args.rq_authenticated_control {
+            argv.push("--rq-authenticated-control".to_string());
+        }
+        if args.rq_cdc_delta {
+            argv.push("--rq-cdc-delta".to_string());
+        }
     }
     if matches!(args.transport, Transport::Rq | Transport::Quic) {
         if args.allow_special_files {
@@ -9973,8 +10041,9 @@ async fn create_receive_destination(dest: &Path) -> Result<(), String> {
 }
 
 fn run_recv(mut args: RecvArgs, persistent: bool) -> Result<(), String> {
-    validate_rq_cdc_delta_options(
+    validate_rq_control_options(
         args.transport,
+        args.rq_authenticated_control,
         args.rq_cdc_delta,
         args.no_delta,
         args.rq_allow_unauthenticated_lab,
@@ -11330,6 +11399,447 @@ mod tests {
         ])
         .expect("parse resumable file plan");
         run_send(args).expect("resume dry run needs no destination, peer, or TLS handshake");
+    }
+
+    #[test]
+    fn rq_authenticated_control_cli_options_and_ssh_forwarding() {
+        let key = auth_key_from_hex(VALID_KEY_HEX).expect("shared key");
+        for strict in [false, true] {
+            for cdc in [false, true] {
+                let mut argv = vec![
+                    "atp-send",
+                    "payload.bin",
+                    "user@receiver:/destination",
+                    "--transport",
+                    "rq",
+                    "--rq-auth-key-hex",
+                    VALID_KEY_HEX,
+                ];
+                if strict {
+                    argv.push("--rq-authenticated-control");
+                }
+                if cdc {
+                    argv.push("--rq-cdc-delta");
+                }
+                let send = SendArgs::try_parse_from(argv).expect("parse RQ sender");
+                let options = rq_cli_send_options(&send);
+                assert_eq!(options.authenticated_control(), strict || cdc);
+                assert_eq!(options.delta_chunks(), cdc);
+                assert_eq!(options.cdc_delta(), cdc);
+                let config = rq_send_config(&send).expect("shared-key configuration");
+                assert!(config.enable_delta);
+                assert_eq!(
+                    config.symbol_auth_context.as_ref().unwrap().mode(),
+                    asupersync::security::AuthMode::Strict
+                );
+
+                for command_name in ["recv", "serve"] {
+                    let mut remote = vec![
+                        "atp".to_string(),
+                        command_name.to_string(),
+                        "/destination".to_string(),
+                        "--transport".to_string(),
+                        "rq".to_string(),
+                    ];
+                    append_remote_receiver_options(&send, &mut remote);
+                    let parsed = Cli::try_parse_from(remote.iter().map(String::as_str))
+                        .expect("remote parses forwarded options");
+                    let mut recv = match parsed.command {
+                        Command::Recv(args) | Command::Serve(args) => args,
+                        _ => panic!("expected receiver"),
+                    };
+                    assert_eq!(recv.rq_authenticated_control, strict);
+                    let options = rq_cli_receive_options(&recv);
+                    assert_eq!(options.authenticated_control(), strict || cdc);
+                    assert_eq!(options.delta_chunks(), cdc);
+                    assert_eq!(options.cdc_delta(), cdc);
+                    assert!(!options.allow_special_files());
+                    assert!(!options.sparse_files());
+                    recv.allow_special_files = true;
+                    recv.sparse_files = true;
+                    let filesystem_options = rq_cli_receive_options(&recv);
+                    assert!(filesystem_options.allow_special_files());
+                    assert!(filesystem_options.sparse_files());
+                    assert_eq!(filesystem_options.authenticated_control(), strict || cdc);
+                    let limited = rq_cli_send_options(&send).with_bandwidth_limit(Some(65_536));
+                    assert_eq!(limited.bandwidth_limit(), Some(65_536));
+                    assert_eq!(limited.authenticated_control(), strict || cdc);
+
+                    if !strict {
+                        continue;
+                    }
+                    for shell in [RemoteShell::Posix, RemoteShell::Powershell] {
+                        let mut command = ssh_base_command(&[], "user@receiver");
+                        let encoded = configure_remote_command(
+                            &mut command,
+                            &[],
+                            shell,
+                            &remote,
+                            Some(&key),
+                        )
+                        .expect("protected SSH command");
+                        let body = match shell {
+                            RemoteShell::Posix => {
+                                assert!(encoded.contains("'--rq-authenticated-control'"));
+                                assert!(encoded.contains("'--rq-auth-key-stdin'"));
+                                encoded
+                            }
+                            RemoteShell::Powershell => {
+                                let payload = encoded.split_whitespace().last().unwrap();
+                                let bytes = STANDARD.decode(payload).expect("PowerShell payload");
+                                let units = bytes
+                                    .chunks_exact(2)
+                                    .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                                    .collect::<Vec<_>>();
+                                let script = String::from_utf16(&units).expect("PowerShell script");
+                                for flag in ["--rq-authenticated-control", "--rq-auth-key-stdin"] {
+                                    assert!(script.contains(&STANDARD.encode(flag.as_bytes())));
+                                }
+                                script
+                            }
+                            RemoteShell::Auto => unreachable!("resolved shells only"),
+                        };
+                        assert!(!body.contains(VALID_KEY_HEX));
+                        assert!(!body.contains(&STANDARD.encode(VALID_KEY_HEX.as_bytes())));
+                        assert!(!body.contains("--rq-auth-key-hex"));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rq_authenticated_control_cli_rejects_conflicting_modes_before_io() {
+        for command in ["send", "recv", "serve"] {
+            for conflict in [
+                "--no-delta",
+                "--rq-allow-unauthenticated-lab",
+                "--quic-delta-chunks",
+                "--quic-cdc-delta",
+                "--quic-tree-delta",
+                "--quic-resume",
+            ] {
+                let mut argv = vec!["atp", command, "payload"];
+                if command == "send" {
+                    argv.push("127.0.0.1:8472");
+                }
+                argv.extend(["--transport", "rq", "--rq-authenticated-control", conflict]);
+                let error = Cli::try_parse_from(argv)
+                    .err()
+                    .expect("conflicting mode must fail during parsing")
+                    .to_string();
+                assert!(error.contains("--rq-authenticated-control"), "{error}");
+                assert!(error.contains(conflict), "{error}");
+            }
+        }
+        for transport in ["tcp", "quic", "auto"] {
+            let send = SendArgs::try_parse_from([
+                "atp-send",
+                "missing-source-must-not-be-read",
+                "unresolved-target-must-not-be-contacted",
+                "--transport",
+                transport,
+                "--rq-authenticated-control",
+                "--rq-auth-key-stdin",
+            ])
+            .expect("parse sender transport mismatch");
+            assert_eq!(
+                run_send(send).expect_err("refuse before stdin, source walk, or DNS"),
+                "--rq-authenticated-control requires --transport rq"
+            );
+            for persistent in [false, true] {
+                let recv = RecvArgs::try_parse_from([
+                    "atp-recv",
+                    "unused-destination",
+                    "--transport",
+                    transport,
+                    "--rq-authenticated-control",
+                    "--rq-auth-key-stdin",
+                ])
+                .expect("parse receiver transport mismatch");
+                assert_eq!(
+                    run_recv(recv, persistent).expect_err("refuse before stdin, bind, or create"),
+                    "--rq-authenticated-control requires --transport rq"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rq_authenticated_control_cli_refuses_unsupported_sources_before_bootstrap() {
+        let temp = tempfile::tempdir().expect("source directory");
+        let source = temp.path().join("payload.bin");
+        fs::write(&source, b"authenticated source").expect("source bytes");
+        let unsupported = vec![temp.path().to_path_buf()];
+        #[cfg(unix)]
+        let unsupported = {
+            let link = temp.path().join("link.bin");
+            std::os::unix::fs::symlink(&source, &link).expect("source symlink");
+            let mut paths = unsupported;
+            paths.push(link);
+            paths
+        };
+        for source in unsupported {
+            for target in ["127.0.0.1:1", "user@example.invalid:/destination"] {
+                for dry_run in [false, true] {
+                    let mut argv = vec![
+                        "atp-send",
+                        source.to_str().expect("UTF-8 source"),
+                        target,
+                        "--transport",
+                        "rq",
+                        "--rq-authenticated-control",
+                        "--rq-auth-key-stdin",
+                    ];
+                    if dry_run {
+                        argv.push("--dry-run");
+                    }
+                    let args = SendArgs::try_parse_from(argv).expect("parse strict source request");
+                    let error = run_send(args).expect_err("refuse before stdin or SSH bootstrap");
+                    assert!(
+                        error.contains("--rq-authenticated-control requires one regular file"),
+                        "{error}"
+                    );
+                }
+            }
+        }
+        let args = SendArgs::try_parse_from([
+            "atp-send",
+            source.to_str().expect("UTF-8 source"),
+            "target-must-not-be-resolved",
+            "--transport",
+            "rq",
+            "--rq-authenticated-control",
+            "--rq-auth-key-hex",
+            VALID_KEY_HEX,
+            "--dry-run",
+        ])
+        .expect("parse strict file plan");
+        run_send(args).expect("supported file plan needs no peer or SSH bootstrap");
+    }
+
+    #[test]
+    fn rq_authenticated_control_cli_missing_auth_stays_fatal_before_source_or_network() {
+        let args = SendArgs::try_parse_from([
+            "atp-send",
+            "missing-source-must-not-be-read",
+            "127.0.0.1:1",
+            "--transport",
+            "rq",
+            "--rq-authenticated-control",
+        ])
+        .expect("parse strict sender without a key");
+        let runtime = build_runtime(2).expect("sender runtime");
+        for allow_unauthenticated_symbols in [false, true] {
+            // A missing key in an already prepared configuration cannot turn
+            // strict mode into either a legacy or lab transfer.
+            let config = RqConfig {
+                enable_delta: true,
+                allow_unauthenticated_symbols,
+                ..RqConfig::default()
+            };
+            let error = send_to_addr_with_transport(
+                &runtime,
+                &args,
+                Transport::Rq,
+                "127.0.0.1:1".parse().unwrap(),
+                Some(&config),
+                None,
+            )
+            .expect_err("strict key requirement precedes source access and connect");
+            assert!(
+                error.message.contains("strict symbol-authentication key"),
+                "{error:?}"
+            );
+            assert!(!error.address_fallback_eligible);
+            assert!(!error.transport_fallback_eligible);
+        }
+
+        let temp = tempfile::tempdir().expect("receiver fixture");
+        let destination = temp.path().join("must-not-be-created");
+        for persistent in [false, true] {
+            let recv = RecvArgs::try_parse_from([
+                "atp-recv",
+                destination.to_str().expect("UTF-8 destination"),
+                "--transport",
+                "rq",
+                "--rq-authenticated-control",
+                "--rq-auth-key-hex",
+                "",
+                "--listen",
+                "127.0.0.1:0",
+            ])
+            .expect("parse empty explicit receiver key");
+            run_recv(recv, persistent).expect_err("empty key must fail before bind or create");
+            assert!(!destination.exists());
+        }
+    }
+
+    fn rq_authenticated_control_cli_transfer(
+        source: &Path,
+        destination: &Path,
+        send_flags: &[&str],
+        receive_flags: &[&str],
+    ) -> (
+        Result<serde_json::Value, SendTransportFailure>,
+        Result<transport_rq::ReceiveReport, RqError>,
+    ) {
+        let mut sender_argv = vec![
+            "atp-send",
+            source.to_str().expect("UTF-8 source"),
+            "127.0.0.1:1",
+            "--transport",
+            "rq",
+            "--streams",
+            "1",
+            "--symbol-size",
+            "256",
+            "--max-block-size",
+            "4096",
+            "--rq-auth-key-hex",
+            VALID_KEY_HEX,
+        ];
+        sender_argv.extend_from_slice(send_flags);
+        let args = SendArgs::try_parse_from(sender_argv).expect("CLI sender mode");
+        let mut receiver_argv = vec![
+            "atp-recv",
+            destination.to_str().expect("UTF-8 destination"),
+            "--transport",
+            "rq",
+            "--rq-auth-key-hex",
+            VALID_KEY_HEX,
+        ];
+        receiver_argv.extend_from_slice(receive_flags);
+        let recv = RecvArgs::try_parse_from(receiver_argv).expect("CLI receiver mode");
+        let options = rq_cli_receive_options(&recv);
+        let mut config = rq_send_config(&args).expect("CLI shared-key configuration");
+        config.accept_timeout = Duration::from_secs(5);
+        config.delta_control_timeout = Duration::from_secs(5);
+        let mut receive_config = config.clone();
+        receive_config.enable_delta = !recv.no_delta;
+        let dest = destination.to_path_buf();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+        let receiver = thread::spawn(move || {
+            let runtime = build_runtime(2).expect("receiver runtime");
+            runtime.block_on(runtime.handle().spawn(async move {
+                let cx = Cx::current().expect("receiver Cx");
+                let listener = TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("receiver listener");
+                ready_tx
+                    .send(listener.local_addr().expect("receiver address"))
+                    .expect("publish bound receiver");
+                asupersync::time::timeout(
+                    cx.now(),
+                    Duration::from_secs(20),
+                    transport_rq::receive_once_with_options(
+                        &cx,
+                        &listener,
+                        "127.0.0.1",
+                        &dest,
+                        receive_config,
+                        "strict-cli-receiver",
+                        options,
+                    ),
+                )
+                .await
+                .expect("receiver terminates")
+            }))
+        });
+        let address = ready_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("receiver readiness");
+        let runtime = build_runtime(2).expect("sender runtime");
+        let sent = send_to_addr_with_transport(
+            &runtime,
+            &args,
+            Transport::Rq,
+            address,
+            Some(&config),
+            None,
+        );
+        let received = receiver.join().expect("receiver thread");
+        (sent, received)
+    }
+
+    #[test]
+    fn rq_authenticated_control_cli_loopback_full_then_signed_noop() {
+        let temp = tempfile::tempdir().expect("transfer fixture");
+        let source = temp.path().join("payload.bin");
+        let destination = temp.path().join("destination");
+        fs::create_dir(&destination).expect("destination");
+        let payload: Vec<_> = (0..16_519u32)
+            .map(|index| index.wrapping_mul(1_664_525).rotate_left(3) as u8)
+            .collect();
+        fs::write(&source, &payload).expect("source bytes");
+        let installed = destination.join("payload.bin");
+        fs::write(
+            &installed,
+            b"previous destination must be replaced only after verification",
+        )
+        .expect("previous destination");
+        let flags = ["--rq-authenticated-control"];
+        let (sent, received) =
+            rq_authenticated_control_cli_transfer(&source, &destination, &flags, &flags);
+        let sent = sent.expect("strict CLI dispatch transfers full file");
+        let received = received.expect("strict receiver commits");
+        assert_eq!(sent["committed"], true);
+        assert_eq!(sent["sha_ok"], true);
+        assert_eq!(sent["merkle_ok"], true);
+        assert_eq!(sent["bytes_sent"], payload.len() as u64);
+        assert!(sent["symbols_sent"].as_u64().unwrap() > 0);
+        assert!(received.committed);
+        assert_eq!(received.bytes_received, payload.len() as u64);
+        assert_eq!(fs::read(&installed).expect("installed file"), payload);
+        assert_eq!(
+            fs::metadata(&installed).unwrap().modified().unwrap(),
+            fs::metadata(&source).unwrap().modified().unwrap()
+        );
+
+        let (sent, received) =
+            rq_authenticated_control_cli_transfer(&source, &destination, &flags, &flags);
+        let sent = sent.expect("signed no-op succeeds");
+        let received = received.expect("signed no-op receipt");
+        assert_eq!(sent["committed"], true);
+        assert_eq!(sent["bytes_sent"], 0);
+        assert_eq!(sent["symbols_sent"], 0);
+        assert!(received.committed);
+        assert_eq!(received.bytes_received, 0);
+        assert_eq!(fs::read(&installed).expect("unchanged file"), payload);
+    }
+
+    #[test]
+    fn rq_authenticated_control_cli_loopback_refuses_legacy_control_without_publish() {
+        let temp = tempfile::tempdir().expect("transfer fixture");
+        let source = temp.path().join("payload.bin");
+        let destination = temp.path().join("destination");
+        fs::create_dir(&destination).expect("destination");
+        fs::write(&source, b"new authenticated content").expect("source bytes");
+        let installed = destination.join("payload.bin");
+        let previous = b"previous committed content";
+        fs::write(&installed, previous).expect("previous destination");
+        let strict = ["--rq-authenticated-control"];
+
+        let (sent, received) =
+            rq_authenticated_control_cli_transfer(&source, &destination, &strict, &[]);
+        let failure = sent.expect_err("strict sender must refuse legacy full-object selection");
+        assert!(!failure.address_fallback_eligible, "{failure:?}");
+        assert!(!failure.transport_fallback_eligible, "{failure:?}");
+        assert!(received.is_err());
+        assert_eq!(fs::read(&installed).expect("preserved destination"), previous);
+
+        let (sent, received) = rq_authenticated_control_cli_transfer(
+            &source,
+            &destination,
+            &["--no-delta"],
+            &strict,
+        );
+        assert!(
+            sent.is_err(),
+            "strict receiver must refuse a legacy handshake"
+        );
+        assert!(matches!(received, Err(RqError::Authentication(_))));
+        assert_eq!(fs::read(&installed).expect("preserved destination"), previous);
     }
 
     #[test]
