@@ -102,6 +102,7 @@ use crate::net::atp::protocol::session::TransferNonce;
 use crate::net::atp::protocol::varint::VarInt;
 use crate::net::atp::transport_common::bandwidth::BandwidthLimiter;
 use crate::net::atp::transport_common::delta::ATP_DELTA_CHUNK_MANIFEST_SCHEMA;
+use crate::net::atp::transport_common::merkle;
 #[cfg(not(unix))]
 use crate::net::atp::transport_common::metadata::apply_entry_metadata;
 #[cfg(unix)]
@@ -3809,6 +3810,253 @@ async fn donate_path_with_limiter(
 
 // ─── Frame transport over the TCP control stream ─────────────────────────────
 
+// The shared offer/accept/root records retain TCP's legacy-compatible wire
+// semantics. RQ's signed JSON envelopes do not cover header extensions, so a
+// separate, domain-separated tag binds these records to the same handshake or
+// session. Full-object sequenced control also authenticates the extensions.
+const RQ_MERKLE_AUTH_EXTENSION: u16 = 0x5255;
+const RQ_MERKLE_HELLO_KEY: &[u8] = b"atp-rq-merkle-v2-hello-v1";
+const RQ_MERKLE_ACK_KEY: &[u8] = b"atp-rq-merkle-v2-ack-v1";
+
+fn rq_merkle_error(error: merkle::MerkleNegotiationError) -> RqError {
+    RqError::Integrity(format!("RQ Merkle v2: {error}"))
+}
+
+fn rq_merkle_tag(frame: &Frame) -> Result<[u8; 32], RqError> {
+    frame
+        .header
+        .extensions
+        .get(&RQ_MERKLE_AUTH_EXTENSION)
+        .and_then(|bytes| bytes.as_slice().try_into().ok())
+        .ok_or_else(|| {
+            RqError::Authentication("missing or malformed RQ Merkle v2 tag".to_string())
+        })
+}
+
+fn offer_rq_merkle_v2(
+    frame: &mut Frame,
+    hello: &Hello,
+    context: Option<&SecurityContext>,
+) -> Result<(), RqError> {
+    merkle::offer_v2(frame);
+    if let Some(context) = context {
+        let tag = context
+            .derive_context(RQ_MERKLE_HELLO_KEY)
+            .sign_symbol_tag(&rq_delta_hello_auth_symbol(hello)?);
+        frame
+            .header
+            .extensions
+            .insert(RQ_MERKLE_AUTH_EXTENSION, tag.as_bytes().to_vec());
+    }
+    Ok(())
+}
+
+fn accept_rq_merkle_v2(
+    hello_frame: &Frame,
+    ack_frame: &mut Frame,
+    hello: &Hello,
+    ack: &HelloAck,
+    context: Option<&SecurityContext>,
+    authenticated_session: bool,
+) -> Result<bool, RqError> {
+    let tagged = hello_frame
+        .header
+        .extensions
+        .contains_key(&RQ_MERKLE_AUTH_EXTENSION);
+    if tagged
+        && !hello_frame
+            .header
+            .extensions
+            .contains_key(&merkle::MERKLE_V2_OFFER_EXTENSION)
+    {
+        return Err(RqError::Authentication(
+            "RQ Merkle v2 offer tag has no capability record".to_string(),
+        ));
+    }
+    if !merkle::accept_v2(hello_frame, ack_frame) {
+        if tagged {
+            return Err(RqError::Authentication(
+                "authenticated RQ Merkle v2 offer has an unsupported capability record".to_string(),
+            ));
+        }
+        return Ok(false);
+    }
+    if let Some(context) = context {
+        verify_rq_delta_auth_tag(
+            context,
+            RQ_MERKLE_HELLO_KEY,
+            rq_delta_hello_auth_symbol(hello)?,
+            rq_merkle_tag(hello_frame)?,
+            "RQ Merkle v2 offer",
+        )?;
+        // Validate the signed offer even when delta was declined. Without a
+        // fresh session, do not accept roots that cannot be bound afterward.
+        if !authenticated_session {
+            ack_frame
+                .header
+                .extensions
+                .remove(&merkle::MERKLE_V2_ACCEPT_EXTENSION);
+            return Ok(false);
+        }
+        let tag = context
+            .derive_context(RQ_MERKLE_ACK_KEY)
+            .sign_symbol_tag(&rq_delta_ack_auth_symbol(hello, ack)?);
+        ack_frame
+            .header
+            .extensions
+            .insert(RQ_MERKLE_AUTH_EXTENSION, tag.as_bytes().to_vec());
+    } else if tagged {
+        return Err(RqError::Authentication(
+            "unsolicited authenticated RQ Merkle v2 offer".to_string(),
+        ));
+    }
+    Ok(true)
+}
+
+fn accepted_rq_merkle_v2(
+    frame: &Frame,
+    hello: &Hello,
+    ack: &HelloAck,
+    context: Option<&SecurityContext>,
+    authenticated_session: bool,
+) -> Result<bool, RqError> {
+    let accepted = merkle::accepted_v2(frame).map_err(rq_merkle_error)?;
+    let tagged = frame
+        .header
+        .extensions
+        .contains_key(&RQ_MERKLE_AUTH_EXTENSION);
+    if accepted && let Some(context) = context {
+        if !authenticated_session {
+            return Err(RqError::Authentication(
+                "RQ Merkle v2 acceptance has no authenticated session".to_string(),
+            ));
+        }
+        verify_rq_delta_auth_tag(
+            context,
+            RQ_MERKLE_ACK_KEY,
+            rq_delta_ack_auth_symbol(hello, ack)?,
+            rq_merkle_tag(frame)?,
+            "RQ Merkle v2 acceptance",
+        )?;
+    } else if tagged {
+        return Err(RqError::Authentication(
+            "unsolicited RQ Merkle v2 acceptance tag".to_string(),
+        ));
+    }
+    // Both records absent deliberately permits old-peer compatibility. This
+    // optional capability does not claim downgrade-resistant negotiation.
+    Ok(accepted)
+}
+
+struct RqMerkleCommitment {
+    root: String,
+    authentication: Option<(SecurityContext, RqDeltaSessionContext, String)>,
+}
+
+impl RqMerkleCommitment {
+    fn frame_authentication(frame: &Frame) -> Result<(&'static [u8], &'static [u8]), RqError> {
+        match frame.frame_type() {
+            FrameType::ObjectManifest => Ok((
+                b"atp-rq-merkle-v2-manifest-v1",
+                b"ATP-RQ-MERKLE-V2-MANIFEST-V1\0",
+            )),
+            FrameType::Proof => Ok((
+                b"atp-rq-merkle-v2-proof-v1",
+                b"ATP-RQ-MERKLE-V2-PROOF-V1\0",
+            )),
+            _ => Err(RqError::Control(
+                "RQ Merkle v2 root has an invalid frame type".to_string(),
+            )),
+        }
+    }
+
+    fn attach(&self, frame: &mut Frame) -> Result<(), RqError> {
+        merkle::attach_root_v2(frame, &self.root).map_err(rq_merkle_error)?;
+        if let Some((context, session, transfer_id)) = &self.authentication {
+            let (key, domain) = Self::frame_authentication(frame)?;
+            let payload_hash: [u8; 32] = Sha256::digest(&frame.payload).into();
+            let tag = sign_rq_delta_control(
+                context,
+                key,
+                domain,
+                *session,
+                transfer_id,
+                0,
+                &(&self.root, payload_hash),
+            )?;
+            frame
+                .header
+                .extensions
+                .insert(RQ_MERKLE_AUTH_EXTENSION, tag.to_vec());
+        }
+        // Header extensions count toward the transport-wide frame budget.
+        if u64::try_from(frame.encoded_len()).unwrap_or(u64::MAX) > MAX_FRAME_SIZE {
+            return Err(RqError::Frame(
+                "RQ frame exceeds its wire budget with the Merkle v2 commitment".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn verify_frame(&self, frame: &Frame) -> Result<(), RqError> {
+        let root = merkle::expected_root_v2(frame, true).map_err(rq_merkle_error)?;
+        if root.as_deref() != Some(self.root.as_str()) {
+            return Err(RqError::Integrity(
+                "RQ Merkle v2 proof does not match the retained commitment".to_string(),
+            ));
+        }
+        if let Some((context, session, transfer_id)) = &self.authentication {
+            let (key, domain) = Self::frame_authentication(frame)?;
+            let payload_hash: [u8; 32] = Sha256::digest(&frame.payload).into();
+            verify_rq_delta_control(
+                context,
+                key,
+                domain,
+                *session,
+                transfer_id,
+                0,
+                &(&self.root, payload_hash),
+                rq_merkle_tag(frame)?,
+                "RQ Merkle v2 commitment",
+            )?;
+        } else if frame
+            .header
+            .extensions
+            .contains_key(&RQ_MERKLE_AUTH_EXTENSION)
+        {
+            return Err(RqError::Authentication(
+                "unsolicited authenticated RQ Merkle v2 commitment".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn received_rq_merkle_v2(
+    frame: &Frame,
+    negotiated: bool,
+    authentication: Option<(SecurityContext, RqDeltaSessionContext, String)>,
+) -> Result<Option<RqMerkleCommitment>, RqError> {
+    let Some(root) = merkle::expected_root_v2(frame, negotiated).map_err(rq_merkle_error)? else {
+        if frame
+            .header
+            .extensions
+            .contains_key(&RQ_MERKLE_AUTH_EXTENSION)
+        {
+            return Err(RqError::Authentication(
+                "RQ Merkle v2 tag has no negotiated root".to_string(),
+            ));
+        }
+        return Ok(None);
+    };
+    let commitment = RqMerkleCommitment {
+        root,
+        authentication,
+    };
+    commitment.verify_frame(frame)?;
+    Ok(Some(commitment))
+}
+
 struct FrameTransport<S> {
     stream: S,
     codec: AtpFrameCodec,
@@ -3820,6 +4068,7 @@ struct FrameTransport<S> {
     // "unexpected frame: got Proof, expected KeepAlive while spraying" abort).
     stashed: Option<Frame>,
     authenticated_control: Option<AuthenticatedControl>,
+    merkle_v2: Option<RqMerkleCommitment>,
 }
 
 impl<S> FrameTransport<S>
@@ -3833,7 +4082,39 @@ where
             rbuf: BytesMut::new(),
             stashed: None,
             authenticated_control: None,
+            merkle_v2: None,
         }
+    }
+
+    fn expected_merkle_v2(&self) -> Option<&str> {
+        self.merkle_v2
+            .as_ref()
+            .map(|commitment| commitment.root.as_str())
+    }
+
+    fn proof_frame<T: Serialize>(&self, proof: &T, committed: bool) -> Result<Frame, RqError> {
+        let mut frame = json_frame(FrameType::Proof, proof)?;
+        if committed && let Some(commitment) = &self.merkle_v2 {
+            commitment.attach(&mut frame)?;
+        }
+        Ok(frame)
+    }
+
+    fn verify_merkle_proof(&self, frame: &Frame, committed: bool) -> Result<(), RqError> {
+        if committed && let Some(commitment) = &self.merkle_v2 {
+            return commitment.verify_frame(frame);
+        }
+        merkle::expected_root_v2(frame, false).map_err(rq_merkle_error)?;
+        if frame
+            .header
+            .extensions
+            .contains_key(&RQ_MERKLE_AUTH_EXTENSION)
+        {
+            return Err(RqError::Authentication(
+                "RQ Merkle v2 proof tag has no negotiated commitment".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     fn enable_authenticated_control(
@@ -5341,6 +5622,34 @@ async fn build_rq_delta_manifest_with_layout(
     chunk_size: usize,
     content_defined: bool,
 ) -> Result<DeltaManifestWire, RqError> {
+    build_rq_delta_manifest_with_merkle(
+        cx,
+        tree_id,
+        path,
+        entry_index,
+        rel_path,
+        expected_size,
+        expected_sha256_hex,
+        chunk_size,
+        content_defined,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn build_rq_delta_manifest_with_merkle(
+    cx: &Cx,
+    tree_id: &str,
+    path: &Path,
+    entry_index: u32,
+    rel_path: &str,
+    expected_size: u64,
+    expected_sha256_hex: &str,
+    chunk_size: usize,
+    content_defined: bool,
+    expected_merkle_v2: Option<&str>,
+) -> Result<DeltaManifestWire, RqError> {
     use crate::net::atp::transport_common::delta::cdc;
 
     const OBJECT_DATA_HEADER_BYTES: usize = 12;
@@ -5415,19 +5724,24 @@ async fn build_rq_delta_manifest_with_layout(
         )));
     }
     let content_sha256: [u8; 32] = sha256.finalize().into();
+    let digest = EntryDigest {
+        rel_path: rel_path.to_string(),
+        size: offset,
+        content_id: crate::atp::object::ObjectId::content(whole_content_id.finalize()),
+        content_sha256,
+    };
     if hex_encode(&content_sha256) != expected_sha256_hex
-        || flat_merkle_root_from_digests(&[EntryDigest {
-            rel_path: rel_path.to_string(),
-            size: offset,
-            content_id: crate::atp::object::ObjectId::content(whole_content_id.finalize()),
-            content_sha256,
-        }]) != tree_id
+        || flat_merkle_root_from_digests(std::slice::from_ref(&digest)) != tree_id
     {
         return Err(RqError::Source(format!(
             "{} changed while building its RQ delta manifest",
             path.display()
         )));
     }
+    // Use the same bytes already hashed for delta admission. A negotiated v2
+    // mismatch is an integrity error, never a request for full-object fallback.
+    merkle::verify_root_v2(std::slice::from_ref(&digest), expected_merkle_v2)
+        .map_err(rq_merkle_error)?;
     let planner = PersistentChunkManifest::new(tree_id.to_string(), planner_chunks)
         .map_err(|error| RqError::Control(format!("build RQ delta manifest: {error}")))?;
     Ok(DeltaManifestWire {
@@ -5510,11 +5824,22 @@ async fn maybe_attach_rq_delta_manifest(
     Ok(())
 }
 
+#[cfg(test)]
 async fn validate_rq_delta_source_unchanged(
     cx: &Cx,
     manifest: &TransferManifest,
     entries: &[RqSourceEntry],
     config: &RqConfig,
+) -> Result<(), RqError> {
+    validate_rq_delta_source_unchanged_with_merkle(cx, manifest, entries, config, None).await
+}
+
+async fn validate_rq_delta_source_unchanged_with_merkle(
+    cx: &Cx,
+    manifest: &TransferManifest,
+    entries: &[RqSourceEntry],
+    config: &RqConfig,
+    expected_merkle_v2: Option<&str>,
 ) -> Result<(), RqError> {
     let delta = manifest.delta_manifest.as_ref().ok_or_else(|| {
         RqError::Control("cannot revalidate an RQ source without a delta manifest".to_string())
@@ -5534,7 +5859,7 @@ async fn validate_rq_delta_source_unchanged(
             "RQ source metadata changed before delta no-op completion".to_string(),
         ));
     }
-    let current = build_rq_delta_manifest_with_layout(
+    let current = build_rq_delta_manifest_with_merkle(
         cx,
         &manifest.merkle_root_hex,
         &source.abs_path,
@@ -5544,6 +5869,7 @@ async fn validate_rq_delta_source_unchanged(
         &entry.sha256_hex,
         delta.chunk_size,
         delta_chunks::is_cdc(manifest),
+        expected_merkle_v2,
     )
     .await?;
     if current != *delta
@@ -5557,11 +5883,22 @@ async fn validate_rq_delta_source_unchanged(
     Ok(())
 }
 
+#[cfg(test)]
 async fn build_rq_receiver_delta_request(
     cx: &Cx,
     dest_dir: &Path,
     config: &RqConfig,
     manifest: &TransferManifest,
+) -> Result<DeltaObjectRequest, RqError> {
+    build_rq_receiver_delta_request_with_merkle(cx, dest_dir, config, manifest, None).await
+}
+
+async fn build_rq_receiver_delta_request_with_merkle(
+    cx: &Cx,
+    dest_dir: &Path,
+    config: &RqConfig,
+    manifest: &TransferManifest,
+    expected_merkle_v2: Option<&str>,
 ) -> Result<DeltaObjectRequest, RqError> {
     cx.checkpoint().map_err(|_| RqError::Cancelled)?;
     let delta = manifest.delta_manifest.as_ref().ok_or_else(|| {
@@ -5596,7 +5933,7 @@ async fn build_rq_receiver_delta_request(
         return Ok(full());
     }
 
-    let receiver_delta = match build_rq_delta_manifest_with_layout(
+    let receiver_delta = match build_rq_delta_manifest_with_merkle(
         cx,
         &manifest.merkle_root_hex,
         &path,
@@ -5606,6 +5943,7 @@ async fn build_rq_receiver_delta_request(
         &entry.sha256_hex,
         delta.chunk_size,
         delta_chunks::is_cdc(manifest),
+        expected_merkle_v2,
     )
     .await
     {
@@ -9049,6 +9387,10 @@ async fn send_path_inner(
             && !delta_hash_first_candidate
             && !require_authenticated_control;
     if prefer_control_source_stream {
+        // This streaming-first profile learns its digests in ObjectComplete.
+        // It keeps the legacy commitment until a distinct final-root profile
+        // is negotiated; v2 below requires a root in ObjectManifest and never
+        // adds a second source read to this latency-sensitive path.
         let stream = match crate::time::timeout(
             cx.now(),
             DEFAULT_CONNECT_TIMEOUT,
@@ -9176,6 +9518,7 @@ async fn send_path_inner(
             });
         }
         let receipt: ReceiveReceipt = parse_json(&reply)?;
+        control.verify_merkle_proof(&reply, receipt.committed)?;
         let _ = control
             .send(&Frame::empty(FrameType::Close).map_err(|e| RqError::Frame(e.to_string()))?)
             .await;
@@ -9334,6 +9677,11 @@ async fn send_path_inner(
         hello.delta_client_auth_tag = Some(sign_rq_delta_hello(context, &hello)?);
     }
     let mut hello_frame = json_frame(FrameType::Handshake, &hello)?;
+    offer_rq_merkle_v2(
+        &mut hello_frame,
+        &hello,
+        delta_auth.as_ref().filter(|_| delta_transfer_nonce.is_some()),
+    )?;
     let offer_cdc_delta = offer_cdc_delta
         && delta_transfer_nonce.is_some()
         && delta_chunks::cdc_size_supported(total_bytes);
@@ -9416,6 +9764,33 @@ async fn send_path_inner(
         )?),
         None => None,
     };
+    let merkle_v2 = accepted_rq_merkle_v2(
+        &ack_frame,
+        &hello,
+        &ack,
+        delta_auth.as_ref().filter(|_| delta_transfer_nonce.is_some()),
+        delta_session.is_some(),
+    )?;
+    if merkle_v2 {
+        let root = crate::net::atp::transport_common::streaming::flat_merkle_root_v2_from_digests(
+            &logical_digests,
+        )
+        .map_err(|error| RqError::Source(error.into_message()))?;
+        let authentication = delta_session.map(|session| {
+            (
+                delta_auth
+                    .as_ref()
+                    .expect("authenticated delta session")
+                    .clone(),
+                session,
+                transfer_id.clone(),
+            )
+        });
+        control.merkle_v2 = Some(RqMerkleCommitment {
+            root,
+            authentication,
+        });
+    }
     if require_authenticated_control && delta_session.is_none() {
         return Err(RqError::Authentication(
             "receiver did not negotiate the required authenticated RQ delta session".to_string(),
@@ -9467,6 +9842,9 @@ async fn send_path_inner(
         let mut manifest_frame = json_frame(FrameType::ObjectManifest, &envelope)?;
         if offer_delta_chunks {
             delta_chunks::advertise(&mut manifest_frame, context, session, &manifest)?;
+        }
+        if let Some(commitment) = &control.merkle_v2 {
+            commitment.attach(&mut manifest_frame)?;
         }
         send_delta_control_frame(
             cx,
@@ -9527,7 +9905,14 @@ async fn send_path_inner(
                 udp_ports = advertised_udp_ports(request.udp_port, &request.udp_ports);
             }
             DeltaWireMode::AlreadyInSync => {
-                validate_rq_delta_source_unchanged(cx, &manifest, &entries, &config).await?;
+                validate_rq_delta_source_unchanged_with_merkle(
+                    cx,
+                    &manifest,
+                    &entries,
+                    &config,
+                    control.expected_merkle_v2(),
+                )
+                .await?;
                 let complete = make_rq_delta_complete(context, session, &manifest)?;
                 let complete_frame = json_frame(FrameType::ObjectComplete, &complete)?;
                 send_delta_control_frame(
@@ -9553,6 +9938,7 @@ async fn send_path_inner(
                 }
                 let proof: RqDeltaProofEnvelope = parse_json(&proof_frame)?;
                 let receipt = validate_rq_delta_proof(context, session, &manifest, proof)?;
+                control.verify_merkle_proof(&proof_frame, receipt.committed)?;
                 let close = Frame::empty(FrameType::Close)
                     .map_err(|error| RqError::Frame(error.to_string()))?;
                 send_delta_control_frame(
@@ -9602,9 +9988,11 @@ async fn send_path_inner(
             }
         }
     } else {
-        control
-            .send(&json_frame(FrameType::ObjectManifest, &manifest)?)
-            .await?;
+        let mut manifest_frame = json_frame(FrameType::ObjectManifest, &manifest)?;
+        if let Some(commitment) = &control.merkle_v2 {
+            commitment.attach(&mut manifest_frame)?;
+        }
+        control.send(&manifest_frame).await?;
     }
 
     if control_source_stream {
@@ -9645,6 +10033,7 @@ async fn send_path_inner(
             });
         }
         let receipt: ReceiveReceipt = parse_json(&reply)?;
+        control.verify_merkle_proof(&reply, receipt.committed)?;
         let _ = control
             .send(&Frame::empty(FrameType::Close).map_err(|e| RqError::Frame(e.to_string()))?)
             .await;
@@ -9814,6 +10203,7 @@ async fn send_path_inner(
                     control_wait,
                 );
                 let receipt: ReceiveReceipt = parse_json(&reply)?;
+                control.verify_merkle_proof(&reply, receipt.committed)?;
                 let _ = control
                     .send(
                         &Frame::empty(FrameType::Close)
@@ -12277,6 +12667,18 @@ pub async fn receive_connection_with_options(
         }
     }
     let mut ack_frame = json_frame(FrameType::HandshakeAck, &ack)?;
+    let merkle_v2 = if accepted {
+        accept_rq_merkle_v2(
+            &hello_frame,
+            &mut ack_frame,
+            &hello,
+            &ack,
+            strict_delta_context.filter(|_| authenticated_delta_nonce.is_some()),
+            delta_handshake.is_some(),
+        )?
+    } else {
+        false
+    };
     let cdc_negotiated = if options.cdc_delta() && delta_handshake.is_some() {
         let context = strict_delta_context.ok_or_else(|| {
             RqError::Authentication(
@@ -12348,6 +12750,15 @@ pub async fn receive_connection_with_options(
             derive_rq_delta_session(handshake, &hello.peer_id, peer_id, &envelope.manifest)?;
         validate_rq_delta_manifest_envelope(context, session, &envelope)?;
         validate_manifest_with_cdc(&envelope.manifest, &config, cdc_negotiated)?;
+        control.merkle_v2 = received_rq_merkle_v2(
+            &manifest_frame,
+            merkle_v2,
+            Some((
+                context.clone(),
+                session,
+                envelope.manifest.transfer_id.clone(),
+            )),
+        )?;
         if hello.total_bytes != envelope.manifest.total_bytes {
             return Err(RqError::Frame(format!(
                 "authenticated handshake total_bytes {} does not match manifest total_bytes {}",
@@ -12366,8 +12777,14 @@ pub async fn receive_connection_with_options(
             dest_dir,
         )?;
 
-        let mut request =
-            build_rq_receiver_delta_request(cx, dest_dir, &config, &envelope.manifest).await?;
+        let mut request = build_rq_receiver_delta_request_with_merkle(
+            cx,
+            dest_dir,
+            &config,
+            &envelope.manifest,
+            control.expected_merkle_v2(),
+        )
+        .await?;
         let chunk_plan = if options.delta_chunks()
             && delta_chunks::offered(&manifest_frame, context, session, &envelope.manifest)?
             && request.mode == DeltaWireMode::FullObject
@@ -12448,9 +12865,14 @@ pub async fn receive_connection_with_options(
                     handshake.receiver_nonce,
                     dest_dir,
                 )?;
-                let revalidated =
-                    build_rq_receiver_delta_request(cx, dest_dir, &config, &envelope.manifest)
-                        .await?;
+                let revalidated = build_rq_receiver_delta_request_with_merkle(
+                    cx,
+                    dest_dir,
+                    &config,
+                    &envelope.manifest,
+                    control.expected_merkle_v2(),
+                )
+                .await?;
                 if revalidated != request || revalidated.mode != DeltaWireMode::AlreadyInSync {
                     return Err(RqError::Integrity(
                         "RQ destination changed before the authenticated no-op proof".to_string(),
@@ -12470,7 +12892,7 @@ pub async fn receive_connection_with_options(
                     committed_paths: Vec::new(),
                 };
                 let proof = make_rq_delta_proof(context, session, &envelope.manifest, receipt)?;
-                let proof_frame = json_frame(FrameType::Proof, &proof)?;
+                let proof_frame = control.proof_frame(&proof, true)?;
                 send_delta_control_frame(
                     cx,
                     &mut control,
@@ -12531,7 +12953,9 @@ pub async fn receive_connection_with_options(
             }
         }
     } else {
-        parse_and_validate_manifest_frame(&manifest_frame, &config)?
+        let manifest = parse_and_validate_manifest_frame(&manifest_frame, &config)?;
+        control.merkle_v2 = received_rq_merkle_v2(&manifest_frame, merkle_v2, None)?;
+        manifest
     };
     if hello.total_bytes != 0 && hello.total_bytes != manifest.total_bytes {
         return Err(RqError::Frame(format!(
@@ -12803,7 +13227,7 @@ pub async fn receive_connection_with_options(
 
                 if pending.is_empty() {
                     // Verify + commit + Proof.
-                    let receipt = erase_send(verify_and_commit_with_options(
+                    let receipt = erase_send(verify_and_commit_with_merkle(
                         &manifest,
                         &mut decoders,
                         dest_dir,
@@ -12812,11 +13236,11 @@ pub async fn receive_connection_with_options(
                         &std::collections::BTreeMap::new(),
                         &completion_digests,
                         options,
+                        control.expected_merkle_v2(),
                     ))
                     .await?;
-                    control
-                        .send(&json_frame(FrameType::Proof, &receipt)?)
-                        .await?;
+                    let proof = control.proof_frame(&receipt, receipt.committed)?;
+                    control.send(&proof).await?;
                     drain_sender_close_after_proof(cx, &mut control, "udp-round").await;
                     if !receipt.committed {
                         return Err(RqError::Integrity(
@@ -13152,7 +13576,7 @@ where
                     });
                 }
 
-                let receipt = verify_and_commit_with_options(
+                let receipt = verify_and_commit_with_merkle(
                     manifest,
                     decoders,
                     dest_dir,
@@ -13161,11 +13585,11 @@ where
                     &logical_done,
                     &completion_digests,
                     options,
+                    control.expected_merkle_v2(),
                 )
                 .await?;
-                control
-                    .send(&json_frame(FrameType::Proof, &receipt)?)
-                    .await?;
+                let proof = control.proof_frame(&receipt, receipt.committed)?;
+                control.send(&proof).await?;
                 drain_sender_close_after_proof(cx, control, "control-source").await;
                 if !receipt.committed {
                     return Err(RqError::Integrity(
@@ -15655,6 +16079,32 @@ async fn verify_and_commit_with_options(
     completion_digests: &CompletionDigestIndex,
     options: RqReceiveOptions,
 ) -> Result<ReceiveReceipt, RqError> {
+    verify_and_commit_with_merkle(
+        manifest,
+        decoders,
+        dest_dir,
+        symbols_accepted,
+        feedback_rounds,
+        logical_precomputed,
+        completion_digests,
+        options,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn verify_and_commit_with_merkle(
+    manifest: &TransferManifest,
+    decoders: &mut [EntryDecoder],
+    dest_dir: &Path,
+    symbols_accepted: u64,
+    feedback_rounds: u32,
+    logical_precomputed: &BTreeMap<String, (u64, crate::atp::object::ObjectId, [u8; 32])>,
+    completion_digests: &CompletionDigestIndex,
+    options: RqReceiveOptions,
+    expected_merkle_v2: Option<&str>,
+) -> Result<ReceiveReceipt, RqError> {
     let trace_commit = std::env::var_os("ATP_RQ_TRACE").is_some();
     let total_started = trace_commit.then(Instant::now);
     let mut close_flush_micros = 0u64;
@@ -15888,7 +16338,8 @@ async fn verify_and_commit_with_options(
 
     let merkle_started = trace_commit.then(Instant::now);
     let merkle_ok = flat_merkle_root_from_digests(&logical_digests)
-        == completion_digests.expected_merkle_root(manifest);
+        == completion_digests.expected_merkle_root(manifest)
+        && merkle::verify_root_v2(&logical_digests, expected_merkle_v2).is_ok();
     merkle_micros = merkle_micros.saturating_add(elapsed_micros_since(merkle_started));
 
     let committed = sha_ok && merkle_ok;

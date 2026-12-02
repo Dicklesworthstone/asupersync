@@ -1,4 +1,5 @@
 use super::*;
+use crate::net::atp::transport_common::streaming::flat_merkle_root_v2_from_digests;
 use proptest::prelude::{Just, Strategy, any};
 use std::sync::Arc;
 
@@ -2919,6 +2920,286 @@ fn rq_delta_test_ack(
 }
 
 #[test]
+fn rq_merkle_v2_negotiation_authenticates_extensions_and_keeps_legacy_peers() {
+    let context = SecurityContext::for_testing(0xD3_17_A0);
+    let wrong_context = SecurityContext::for_testing(0xBAD0_0BAD);
+    let mut hello = rq_delta_test_hello(TransferNonce::new([0x11; 32]));
+    hello.delta_client_auth_tag = Some(sign_rq_delta_hello(&context, &hello).unwrap());
+    let (ack, _) = rq_delta_test_ack(&context, &hello);
+    let mut offer = json_frame(FrameType::Handshake, &hello).unwrap();
+    let old_payload = offer.payload.clone();
+    offer_rq_merkle_v2(&mut offer, &hello, Some(&context)).unwrap();
+    assert_eq!(offer.payload, old_payload, "legacy JSON stays byte-identical");
+    let mut accepted = json_frame(FrameType::HandshakeAck, &ack).unwrap();
+    assert!(
+        accept_rq_merkle_v2(
+            &offer,
+            &mut accepted,
+            &hello,
+            &ack,
+            Some(&context),
+            true,
+        )
+        .unwrap()
+    );
+    let mut wire = BytesMut::from(accepted.to_wire_bytes().unwrap().as_slice());
+    let accepted = AtpFrameCodec::new().decode(&mut wire).unwrap().unwrap();
+    assert!(accepted_rq_merkle_v2(&accepted, &hello, &ack, Some(&context), true).unwrap());
+
+    for mutation in 0..5 {
+        let mut bad = offer.clone();
+        let mut changed_hello = hello.clone();
+        match mutation {
+            0 => {
+                bad.header.extensions.remove(&RQ_MERKLE_AUTH_EXTENSION);
+            }
+            1 => {
+                bad.header
+                    .extensions
+                    .remove(&merkle::MERKLE_V2_OFFER_EXTENSION);
+            }
+            2 => {
+                bad.header
+                    .extensions
+                    .get_mut(&RQ_MERKLE_AUTH_EXTENSION)
+                    .unwrap()[0] ^= 1;
+            }
+            3 => {
+                changed_hello.peer_id.push_str("-other");
+            }
+            4 => {
+                bad.header
+                    .extensions
+                    .insert(merkle::MERKLE_V2_OFFER_EXTENSION, vec![1, 3]);
+            }
+            _ => unreachable!(),
+        }
+        let mut reply = json_frame(FrameType::HandshakeAck, &ack).unwrap();
+        assert!(
+            accept_rq_merkle_v2(
+                &bad,
+                &mut reply,
+                &changed_hello,
+                &ack,
+                Some(&context),
+                true,
+            )
+            .is_err(),
+            "offer mutation {mutation} must fail"
+        );
+        assert!(
+            accept_rq_merkle_v2(
+                &bad,
+                &mut reply,
+                &changed_hello,
+                &ack,
+                Some(&context),
+                false,
+            )
+            .is_err(),
+            "declining delta must not hide offer mutation {mutation}"
+        );
+    }
+    for mutation in 0..4 {
+        let mut bad = accepted.clone();
+        let mut changed_ack = ack.clone();
+        match mutation {
+            0 => {
+                bad.header.extensions.remove(&RQ_MERKLE_AUTH_EXTENSION);
+            }
+            1 => {
+                bad.header
+                    .extensions
+                    .remove(&merkle::MERKLE_V2_ACCEPT_EXTENSION);
+            }
+            2 => {
+                bad.header.extensions.insert(
+                    RQ_MERKLE_AUTH_EXTENSION,
+                    offer.header.extensions[&RQ_MERKLE_AUTH_EXTENSION].clone(),
+                );
+            }
+            3 => {
+                changed_ack.peer_id.push_str("-other");
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            accepted_rq_merkle_v2(&bad, &hello, &changed_ack, Some(&context), true).is_err(),
+            "ack mutation {mutation} must fail"
+        );
+    }
+    assert!(
+        accepted_rq_merkle_v2(&accepted, &hello, &ack, Some(&wrong_context), true).is_err()
+    );
+    assert!(accepted_rq_merkle_v2(&accepted, &hello, &ack, Some(&context), false).is_err());
+
+    let mut declined = json_frame(FrameType::HandshakeAck, &ack).unwrap();
+    assert!(
+        !accept_rq_merkle_v2(
+            &offer,
+            &mut declined,
+            &hello,
+            &ack,
+            Some(&context),
+            false,
+        )
+        .unwrap()
+    );
+    assert!(declined.header.extensions.is_empty());
+
+    let legacy_hello = json_frame(FrameType::Handshake, &hello).unwrap();
+    let mut legacy_ack = json_frame(FrameType::HandshakeAck, &ack).unwrap();
+    assert!(
+        !accept_rq_merkle_v2(
+            &legacy_hello,
+            &mut legacy_ack,
+            &hello,
+            &ack,
+            Some(&context),
+            true,
+        )
+        .unwrap()
+    );
+    assert!(legacy_ack.header.extensions.is_empty());
+    assert!(!accepted_rq_merkle_v2(&legacy_ack, &hello, &ack, Some(&context), true).unwrap());
+
+    // The existing unauthenticated profile can negotiate integrity without
+    // claiming peer authentication or changing the signed profile's rules.
+    let mut plain_offer = legacy_hello;
+    offer_rq_merkle_v2(&mut plain_offer, &hello, None).unwrap();
+    assert!(
+        accept_rq_merkle_v2(&plain_offer, &mut legacy_ack, &hello, &ack, None, false).unwrap()
+    );
+    assert!(accepted_rq_merkle_v2(&legacy_ack, &hello, &ack, None, false).unwrap());
+}
+
+#[test]
+fn rq_merkle_v2_manifest_and_proof_bind_root_payload_direction_and_session() {
+    let context = SecurityContext::for_testing(0xD3_17_A0);
+    let hello = rq_delta_test_hello(TransferNonce::new([0x11; 32]));
+    let (_, handshake) = rq_delta_test_ack(&context, &hello);
+    let manifest = rq_delta_manifest_for_bytes(b"payload");
+    let session =
+        derive_rq_delta_session(handshake, &hello.peer_id, "receiver-peer", &manifest).unwrap();
+    let root = flat_merkle_root_v2_from_digests(&[digest_for_bytes("payload.bin", b"payload")])
+        .unwrap();
+    let binding = (context, session, manifest.transfer_id.clone());
+    let commitment = RqMerkleCommitment {
+        root: root.clone(),
+        authentication: Some(binding.clone()),
+    };
+    let envelope = make_rq_delta_manifest_envelope(&binding.0, session, &manifest).unwrap();
+    let mut frame = json_frame(FrameType::ObjectManifest, &envelope).unwrap();
+    let original_payload = frame.payload.clone();
+    commitment.attach(&mut frame).unwrap();
+    assert_eq!(frame.payload, original_payload);
+    let mut wire = BytesMut::from(frame.to_wire_bytes().unwrap().as_slice());
+    let frame = AtpFrameCodec::new().decode(&mut wire).unwrap().unwrap();
+    assert!(
+        received_rq_merkle_v2(&frame, true, Some(binding.clone()))
+            .unwrap()
+            .is_some()
+    );
+    assert!(received_rq_merkle_v2(&frame, false, Some(binding.clone())).is_err());
+    assert!(received_rq_merkle_v2(&frame, true, None).is_err());
+    for mutation in 0..5 {
+        let mut bad = frame.clone();
+        match mutation {
+            0 => {
+                merkle::attach_root_v2(&mut bad, &"ff".repeat(32)).unwrap();
+            }
+            1 => {
+                bad.header
+                    .extensions
+                    .remove(&merkle::MERKLE_V2_ROOT_EXTENSION);
+            }
+            2 => {
+                bad.header.extensions.remove(&RQ_MERKLE_AUTH_EXTENSION);
+            }
+            3 => {
+                bad.payload[0] ^= 1;
+            }
+            4 => {
+                bad.header.frame_type = FrameType::Proof;
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            received_rq_merkle_v2(&bad, true, Some(binding.clone())).is_err(),
+            "manifest mutation {mutation} must fail"
+        );
+    }
+    let mut other_session = binding.clone();
+    other_session.1.session_id[0] ^= 1;
+    assert!(received_rq_merkle_v2(&frame, true, Some(other_session)).is_err());
+
+    // A signed delta can select legacy full-object control. Its successful
+    // proof still needs a separate root tag even without sequenced framing.
+    let receipt = ReceiveReceipt {
+        committed: true,
+        bytes_received: 7,
+        files: 1,
+        sha_ok: true,
+        merkle_ok: true,
+        symbols_accepted: 0,
+        feedback_rounds: 0,
+        reason: None,
+        committed_paths: Vec::new(),
+    };
+    for proof_payload in [
+        json_frame(FrameType::Proof, &receipt).unwrap(),
+        json_frame(
+            FrameType::Proof,
+            &make_rq_delta_proof(
+                &binding.0,
+                session,
+                &manifest,
+                ReceiveReceipt {
+                    bytes_received: 0,
+                    ..receipt.clone()
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap(),
+    ] {
+        let mut proof = proof_payload;
+        commitment.attach(&mut proof).unwrap();
+        commitment.verify_frame(&proof).unwrap();
+        let mut missing = proof.clone();
+        missing
+            .header
+            .extensions
+            .remove(&merkle::MERKLE_V2_ROOT_EXTENSION);
+        assert!(commitment.verify_frame(&missing).is_err());
+        let mut changed = proof.clone();
+        changed.payload[0] ^= 1;
+        assert!(commitment.verify_frame(&changed).is_err());
+        let mut reflected = proof;
+        reflected.header.extensions.insert(
+            RQ_MERKLE_AUTH_EXTENSION,
+            frame.header.extensions[&RQ_MERKLE_AUTH_EXTENSION].clone(),
+        );
+        assert!(commitment.verify_frame(&reflected).is_err());
+    }
+
+    let plain = RqMerkleCommitment {
+        root,
+        authentication: None,
+    };
+    let mut oversized = Frame::new(
+        ProtocolVersion::CURRENT,
+        FrameType::ObjectManifest,
+        vec![0; usize::try_from(MAX_FRAME_SIZE).unwrap() - 16],
+    )
+    .unwrap();
+    assert!(matches!(
+        plain.attach(&mut oversized),
+        Err(RqError::Frame(_))
+    ));
+}
+
+#[test]
 fn rq_delta_initial_offer_requires_live_strict_key_possession() {
     let context = SecurityContext::for_testing(0xD3_17_A0);
     let wrong_context = SecurityContext::for_testing(0xBAD0_0BAD);
@@ -3291,6 +3572,52 @@ fn rq_delta_live_file_selects_noop_and_revalidates_source() {
             .await
             .unwrap();
         assert_eq!(request.mode, DeltaWireMode::AlreadyInSync);
+
+        let root_v2 = flat_merkle_root_v2_from_digests(std::slice::from_ref(&digest)).unwrap();
+        let verified = build_rq_receiver_delta_request_with_merkle(
+            &cx,
+            dest.path(),
+            &config,
+            &manifest,
+            Some(&root_v2),
+        )
+        .await
+        .unwrap();
+        assert_eq!(verified.mode, DeltaWireMode::AlreadyInSync);
+        assert!(
+            matches!(
+                build_rq_receiver_delta_request_with_merkle(
+                    &cx,
+                    dest.path(),
+                    &config,
+                    &manifest,
+                    Some(&"ff".repeat(32)),
+                )
+                .await,
+                Err(RqError::Integrity(_))
+            ),
+            "v2 mismatch cannot become full-object fallback"
+        );
+        validate_rq_delta_source_unchanged_with_merkle(
+            &cx,
+            &manifest,
+            &entries,
+            &config,
+            Some(&root_v2),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            validate_rq_delta_source_unchanged_with_merkle(
+                &cx,
+                &manifest,
+                &entries,
+                &config,
+                Some(&"ff".repeat(32)),
+            )
+            .await,
+            Err(RqError::Integrity(_))
+        ));
 
         std::fs::write(&destination, b"PAYLOAD").unwrap();
         let changed = build_rq_receiver_delta_request(&cx, dest.path(), &config, &manifest)
@@ -9533,6 +9860,155 @@ fn complete_staged_decoder(
         source_write_buffer: Vec::new(),
         source_write_buffer_offset: None,
     }
+}
+
+#[test]
+fn rq_merkle_v2_rejects_wrong_root_before_replacing_existing_file() {
+    for bytes in [b"".as_slice(), b"verified new payload".as_slice()] {
+        let dest = canon_tempdir();
+        let staging_path = dest.path().join("verified.staged");
+        let destination = dest.path().join("payload.bin");
+        std::fs::write(&staging_path, bytes).unwrap();
+        std::fs::write(&destination, b"retained original").unwrap();
+        let digest = digest_for_bytes("payload.bin", bytes);
+        let root_v2 = flat_merkle_root_v2_from_digests(std::slice::from_ref(&digest)).unwrap();
+        let manifest = TransferManifest {
+            transfer_id: "rq-merkle-publication".to_string(),
+            root_name: "payload.bin".to_string(),
+            is_directory: false,
+            total_bytes: bytes.len() as u64,
+            merkle_root_hex: flat_merkle_root_from_digests(std::slice::from_ref(&digest)),
+            metadata: None,
+            delta_manifest: None,
+            entries: vec![ManifestEntry {
+                index: 0,
+                rel_path: "payload.bin".to_string(),
+                size: bytes.len() as u64,
+                sha256_hex: hex_encode(&digest.content_sha256),
+                members: Vec::new(),
+                fragment: None,
+            }],
+        };
+        let mut decoders = [complete_staged_decoder(
+            &manifest.entries[0],
+            &manifest.transfer_id,
+            staging_path,
+        )];
+        let wrong = futures_lite::future::block_on(verify_and_commit_with_merkle(
+            &manifest,
+            &mut decoders,
+            dest.path(),
+            0,
+            0,
+            &BTreeMap::new(),
+            &CompletionDigestIndex::default(),
+            RqReceiveOptions::default(),
+            Some(&"ff".repeat(32)),
+        ))
+        .unwrap();
+        assert!(wrong.sha_ok, "payload and v1 manifest are otherwise valid");
+        assert!(!wrong.merkle_ok);
+        assert!(!wrong.committed);
+        assert!(wrong.committed_paths.is_empty());
+        assert_eq!(std::fs::read(&destination).unwrap(), b"retained original");
+
+        let verified = futures_lite::future::block_on(verify_and_commit_with_merkle(
+            &manifest,
+            &mut decoders,
+            dest.path(),
+            0,
+            0,
+            &BTreeMap::new(),
+            &CompletionDigestIndex::default(),
+            RqReceiveOptions::default(),
+            Some(&root_v2),
+        ))
+        .unwrap();
+        assert!(verified.committed && verified.sha_ok && verified.merkle_ok);
+        assert_eq!(std::fs::read(&destination).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn rq_merkle_v2_packed_publication_commits_logical_members_not_wire_object() {
+    let dest = canon_tempdir();
+    let a = b"first logical file";
+    let b = b"second logical file";
+    let object = [a.as_slice(), b.as_slice()].concat();
+    let staging_path = dest.path().join("packed.staged");
+    std::fs::write(&staging_path, &object).unwrap();
+    let logical = [digest_for_bytes("a.txt", a), digest_for_bytes("sub/b.txt", b)];
+    let root_v2 = flat_merkle_root_v2_from_digests(&logical).unwrap();
+    let object_root =
+        flat_merkle_root_v2_from_digests(&[digest_for_bytes(".atp-pack-0", &object)]).unwrap();
+    assert_ne!(root_v2, object_root);
+    let manifest = TransferManifest {
+        transfer_id: "rq-merkle-packed".to_string(),
+        root_name: "tree".to_string(),
+        is_directory: true,
+        total_bytes: object.len() as u64,
+        merkle_root_hex: flat_merkle_root_from_digests(&logical),
+        metadata: None,
+        delta_manifest: None,
+        entries: vec![ManifestEntry {
+            index: 0,
+            rel_path: ".atp-pack-0".to_string(),
+            size: object.len() as u64,
+            sha256_hex: hex_encode(&Sha256::digest(&object)),
+            fragment: None,
+            members: vec![
+                PackedMember {
+                    rel_path: "a.txt".to_string(),
+                    offset: 0,
+                    len: a.len() as u64,
+                    sha256_hex: hex_encode(&logical[0].content_sha256),
+                },
+                PackedMember {
+                    rel_path: "sub/b.txt".to_string(),
+                    offset: a.len() as u64,
+                    len: b.len() as u64,
+                    sha256_hex: hex_encode(&logical[1].content_sha256),
+                },
+            ],
+        }],
+    };
+    let mut decoders = [complete_staged_decoder(
+        &manifest.entries[0],
+        &manifest.transfer_id,
+        staging_path,
+    )];
+    let wrong = futures_lite::future::block_on(verify_and_commit_with_merkle(
+        &manifest,
+        &mut decoders,
+        dest.path(),
+        0,
+        0,
+        &BTreeMap::new(),
+        &CompletionDigestIndex::default(),
+        RqReceiveOptions::default(),
+        Some(&object_root),
+    ))
+    .unwrap();
+    assert!(wrong.sha_ok && !wrong.merkle_ok && !wrong.committed);
+    assert!(
+        !dest.path().join("tree").exists(),
+        "no directory or member may be published"
+    );
+    let verified = futures_lite::future::block_on(verify_and_commit_with_merkle(
+        &manifest,
+        &mut decoders,
+        dest.path(),
+        0,
+        0,
+        &BTreeMap::new(),
+        &CompletionDigestIndex::default(),
+        RqReceiveOptions::default(),
+        Some(&root_v2),
+    ))
+    .unwrap();
+    assert!(verified.committed && verified.sha_ok && verified.merkle_ok);
+    assert_eq!(std::fs::read(dest.path().join("tree/a.txt")).unwrap(), a);
+    assert_eq!(std::fs::read(dest.path().join("tree/sub/b.txt")).unwrap(), b);
 }
 
 #[test]

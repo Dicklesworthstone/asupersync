@@ -66,6 +66,55 @@ fn all_full_object_control_frames_authenticate_in_both_directions() {
 }
 
 #[test]
+fn merkle_v2_proof_survives_sequenced_control_and_tampering_is_terminal() {
+    use crate::net::atp::transport_common::merkle;
+
+    let mut proof = frame(FrameType::Proof);
+    let commitment = super::super::RqMerkleCommitment {
+        root: "ab".repeat(32),
+        authentication: Some((SecurityContext::for_testing(138), session(7), "transfer".into())),
+    };
+    commitment.attach(&mut proof).unwrap();
+    let mut receiver = control(ControlRole::Receiver, 7);
+    let sealed = seal(&mut receiver, &proof);
+    let mut sender = control(ControlRole::Sender, 7);
+    let delivered = sender.verify_received(sealed.clone()).unwrap();
+    assert_eq!(delivered, proof);
+    commitment.verify_frame(&delivered).unwrap();
+
+    for mutation in 0..3 {
+        let mut tampered = sealed.clone();
+        match mutation {
+            0 => {
+                merkle::attach_root_v2(&mut tampered, &"cd".repeat(32)).unwrap();
+            }
+            1 => {
+                tampered
+                    .header
+                    .extensions
+                    .remove(&merkle::MERKLE_V2_ROOT_EXTENSION);
+            }
+            2 => {
+                tampered
+                    .header
+                    .extensions
+                    .remove(&super::super::RQ_MERKLE_AUTH_EXTENSION);
+            }
+            _ => unreachable!(),
+        }
+        let mut sender = control(ControlRole::Sender, 7);
+        assert!(matches!(
+            sender.verify_received(tampered),
+            Err(RqError::Authentication(_))
+        ));
+        assert!(
+            sender.verify_received(sealed.clone()).is_err(),
+            "failure must be terminal"
+        );
+    }
+}
+
+#[test]
 fn altered_frames_missing_tags_and_replay_are_terminal() {
     for mutation in 0..7 {
         let mut sender = control(ControlRole::Sender, 7);

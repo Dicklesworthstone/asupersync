@@ -15,8 +15,9 @@ use super::{
     flat_merkle_root_from_digests, json_frame, parse_json, recv_delta_control_frame,
     reject_destination_symlink_prefix, reject_existing_symlink, rq_decode_delta_root,
     rq_delta_manifest_entry, rq_plan_delta_chunks, safe_base_for_root_name,
-    send_delta_control_frame, sign_rq_delta_control, validate_rq_delta_source_unchanged,
-    verify_and_commit_with_options, verify_rq_delta_control, write_entry_staging_range,
+    send_delta_control_frame, sign_rq_delta_control,
+    validate_rq_delta_source_unchanged_with_merkle, verify_and_commit_with_merkle,
+    verify_rq_delta_control, write_entry_staging_range,
 };
 use crate::net::atp::transport_common::bandwidth::BandwidthLimiter;
 use crate::net::atp::transport_common::delta::cdc;
@@ -556,7 +557,14 @@ where
 {
     // Parent enabled sequenced control only after authenticating this exact
     // request. Source bytes (including unrequested ones) must still match it.
-    validate_rq_delta_source_unchanged(cx, manifest, entries, config).await?;
+    validate_rq_delta_source_unchanged_with_merkle(
+        cx,
+        manifest,
+        entries,
+        config,
+        control.expected_merkle_v2(),
+    )
+    .await?;
     let [source] = entries else {
         return Err(RqError::Control(
             "changed chunks lost their single source".to_string(),
@@ -606,7 +614,14 @@ where
             }
         }
     }
-    validate_rq_delta_source_unchanged(cx, manifest, entries, config).await?;
+    validate_rq_delta_source_unchanged_with_merkle(
+        cx,
+        manifest,
+        entries,
+        config,
+        control.expected_merkle_v2(),
+    )
+    .await?;
     let complete = Complete {
         bytes_sent: request.missing_bytes,
         chunks_sent: u64::try_from(request.missing_chunks.len()).unwrap_or(u64::MAX),
@@ -633,6 +648,7 @@ where
         });
     }
     let receipt: ReceiveReceipt = parse_json(&frame)?;
+    control.verify_merkle_proof(&frame, receipt.committed)?;
     if !receipt.committed
         || !receipt.sha_ok
         || !receipt.merkle_ok
@@ -833,7 +849,7 @@ where
             ));
         }
         decoder.complete = true;
-        let mut receipt = verify_and_commit_with_options(
+        let mut receipt = verify_and_commit_with_merkle(
             manifest,
             std::slice::from_mut(&mut decoder),
             dest_dir,
@@ -842,6 +858,7 @@ where
             &BTreeMap::new(),
             &CompletionDigestIndex::default(),
             options,
+            control.expected_merkle_v2(),
         )
         .await?;
         if !receipt.committed || !receipt.sha_ok || !receipt.merkle_ok {
@@ -854,10 +871,11 @@ where
         // As on signed no-op, receiver-local paths stay out of plaintext proof.
         receipt.bytes_received = plan.request.missing_bytes;
         receipt.committed_paths.clear();
+        let proof = control.proof_frame(&receipt, receipt.committed)?;
         send_delta_control_frame(
             cx,
             control,
-            &json_frame(FrameType::Proof, &receipt)?,
+            &proof,
             config.delta_control_timeout,
             "send verified changed-chunk proof",
         )
