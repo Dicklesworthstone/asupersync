@@ -6,7 +6,7 @@ use super::{
 };
 use crate::channel::OwnedCancelRegistration;
 use crate::cx::{Cx, cap::CapMask};
-use crate::net::tcp::TcpStream;
+use crate::net::TcpStream;
 use crate::sync::{AcquireError, Notify, Semaphore};
 use crate::time::{Sleep, TimerDriverHandle};
 use crate::types::Time;
@@ -708,19 +708,20 @@ impl RefreshOwner {
         }
     }
 
-    pub(super) fn with_authority<T>(&self, callback: impl FnOnce() -> T) -> T {
-        with_health_context(
+    fn authority_context(&self) -> Cx {
+        health_context(
             self.caller.cancellation.cx(),
             self.ambient.as_ref().map(|owner| owner.cancellation.cx()),
-            |_| callback(),
         )
     }
 
+    pub(super) fn with_authority<T>(&self, callback: impl FnOnce() -> T) -> T {
+        let _current = self.authority_context().set_current_restricted();
+        callback()
+    }
+
     fn with_poll_authority<T>(&self, callback: impl FnOnce() -> T) -> T {
-        let restricted = health_context(
-            self.caller.cancellation.cx(),
-            self.ambient.as_ref().map(|owner| owner.cancellation.cx()),
-        );
+        let restricted = self.authority_context();
         // The whole refresh must keep the real polling owner visible to its
         // post-callback cancellation checks. Individual source/probe callbacks
         // still receive the explicit caller identity through with_health_context.
@@ -734,10 +735,7 @@ impl RefreshOwner {
         let current = Cx::current();
         // Timer and checkpoint/evidence callbacks need the same intersection
         // as the probe body. Preserve the real poller for wake registration.
-        let _current = health_context(
-            self.caller.cancellation.cx(),
-            self.ambient.as_ref().map(|owner| owner.cancellation.cx()),
-        ).set_current_restricted();
+        let _current = self.authority_context().set_current_restricted();
         if let Some(current) = &current { check_context(current)?; }
         let current = current.filter(|current| {
             !Arc::ptr_eq(&current.inner, &self.caller.cancellation.cx().inner)
@@ -757,6 +755,21 @@ impl RefreshOwner {
         if let Some(ambient) = &mut self.ambient { ambient.check(task)?; }
         if let Some(poller) = &mut self.poller { poller.check(task)?; }
         Ok(())
+    }
+}
+
+impl Drop for RefreshOwner {
+    fn drop(&mut self) {
+        // Retiring a registered Sleep can consult its timer driver's clock for
+        // tracing. Keep that callback under the same mask as polling.
+        let _current = self.authority_context().set_current_restricted();
+        self.caller.deadline = None;
+        if let Some(ambient) = &mut self.ambient {
+            ambient.deadline = None;
+        }
+        if let Some(poller) = &mut self.poller {
+            poller.deadline = None;
+        }
     }
 }
 

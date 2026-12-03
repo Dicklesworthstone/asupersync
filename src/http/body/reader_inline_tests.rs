@@ -98,7 +98,7 @@ fn partial_reads_retain_frames_and_release_source_at_real_eof() {
 #[test]
 fn buffered_reads_borrow_original_storage_and_clamp_consumption() {
     let bytes = Bytes::from_static(b"hello");
-    let original = bytes.as_slice().as_ptr();
+    let original = bytes.as_ptr();
     let mut reader = BodyReader::new(bytes);
     let mut cx = Context::from_waker(Waker::noop());
     let Poll::Ready(Ok(slice)) = Pin::new(&mut reader).poll_fill_buf(&mut cx) else {

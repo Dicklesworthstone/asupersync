@@ -224,7 +224,7 @@ fn http_readiness_zero_body_limit_accepts_only_empty_success() {
 
 #[test]
 fn http_readiness_invalid_configuration_never_opens_a_socket_or_leaks_headers() {
-    for authority in ["", "http://ready.local", "ready.local/path", "user@ready.local", "ready.local#fragment", "ready.local:70000", "ready.local:+80", "ready.local:", "[not-an-ip]:80", "[::1]:foo", "ready.local\r\nx: y"] {
+    for authority in ["", "http://ready.local", "ready.local/path", "user@ready.local", "ready.local#fragment", "ready.local:70000", "ready.local:+80", "ready.local:", "[not-an-ip]:80", "[::1]:foo", "::1", "bad[host]", "ready.local\r\nx: y"] {
         assert!(HttpHealthProbe::new(authority).is_err(), "accepted {authority:?}");
     }
     assert!(HttpHealthProbe::new("[::1]:8080").is_ok());
@@ -240,7 +240,7 @@ fn http_readiness_invalid_configuration_never_opens_a_socket_or_leaks_headers() 
     let runtime = runtime(1);
     runtime.block_on(async {
         let cx = Cx::current().unwrap();
-        for path in ["", "ready", "https://other.invalid/", "/ready#fragment", "/ready\r\nx: y", "/snowman-☃"] {
+        for path in ["", "ready", "https://other.invalid/", "//other.invalid", "/ready#fragment", "/ready\\other", "/ready\r\nx: y", "/snowman-☃"] {
             let kind = HealthProbeKind::http(path);
             assert!(!probe.supports_kind(&kind));
             assert_eq!(probe.probe(cx.clone(), listener.local_addr().unwrap(), kind).await, ProbeOutcome::Unhealthy);

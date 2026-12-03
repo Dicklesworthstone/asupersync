@@ -427,7 +427,7 @@ fn assert_refused_request_returns(replacement: WorkerSlot) {
     let caller_driver = Arc::clone(&driver);
     let (sent, received) = mpsc::channel();
     let caller = std::thread::spawn(move || {
-        let refused = caller_driver.acquire(&scheduler).is_none();
+        let refused = caller_driver.acquire(&scheduler, None).is_none();
         let _ = sent.send(refused);
     });
     let deadline = Instant::now() + Duration::from_secs(2);

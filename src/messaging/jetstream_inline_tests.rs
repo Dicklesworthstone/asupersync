@@ -5106,11 +5106,12 @@ mod bounded_pull_tests {
                         assert!(timer.is_empty());
                         assert!(foreign_timer.is_empty());
                         assert_eq!(consumer.pending_acks(), 0);
-                        let state = consumer.pull_rate_limiter.state.lock().unwrap();
-                        assert_eq!(state.last_pull_ns, Some(u64::MAX));
-                        assert_eq!(state.current_backoff_ms, MAX_PULL_BACKOFF_MS);
-                        assert_eq!(state.rapid_request_count, 0);
-                        drop(state);
+                        {
+                            let state = consumer.pull_rate_limiter.state.lock().unwrap();
+                            assert_eq!(state.last_pull_ns, Some(u64::MAX));
+                            assert_eq!(state.current_backoff_ms, MAX_PULL_BACKOFF_MS);
+                            assert_eq!(state.rapid_request_count, 0);
+                        }
                         context.client().close(&cx).await.expect("close paced bound test");
                     },
                 );

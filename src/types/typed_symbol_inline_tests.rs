@@ -86,7 +86,7 @@ impl Deserializer<CustomValue> for CustomValueCodec {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct EmptyCustomValue;
 
 #[derive(Debug, Clone, Copy)]

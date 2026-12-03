@@ -1031,7 +1031,11 @@ fn direct_cx_capture_authority_does_not_follow_shared_identity_or_observability(
 
     // Publicly attaching the captured trace to another context with the same
     // identifiers must not manufacture authority over the native task.
-    let unattached = crate::Cx::new(cx.region_id(), cx.task_id(), Budget::INFINITE);
+    let unattached = crate::Cx::<crate::cx::cap::None>::new(
+        cx.region_id(),
+        cx.task_id(),
+        Budget::INFINITE,
+    );
     unattached.set_trace_buffer(trace.clone());
     unattached.cancel_with_reason(CancelReason::user("independent context"));
     assert!(!cx.is_cancel_requested());

@@ -503,20 +503,22 @@ fn controlled_visitor_native_output_disconnect_stops_source_and_drains_owned_sub
         }));
         let (output, output_receive) = mpsc::channel(1);
         output.try_send(99usize).unwrap();
+        let output_owner = owner.clone();
+        let output_delivering = Arc::clone(&delivering);
         let mut joining = std::pin::pin!(owner.visit_scoped_receipts_bounded(
             NonZeroUsize::new(2).unwrap(),
             source,
-            |receipt| {
+            move |receipt| {
                 assert_eq!(
                     receipt.index, 0,
                     "stopped consumer must not be called again"
                 );
-                assert_closed(&receipt, 0, owner.region_id());
-                let output = &output;
-                let owner = &owner;
-                let delivering = Arc::clone(&delivering);
+                assert_closed(&receipt, 0, output_owner.region_id());
+                let output = output.clone();
+                let owner = output_owner.clone();
+                let delivering = Arc::clone(&output_delivering);
                 async move {
-                    let mut send = std::pin::pin!(output.send(owner, receipt.index));
+                    let mut send = std::pin::pin!(output.send(&owner, receipt.index));
                     let result = poll_fn(|task| {
                         let progress = send.as_mut().poll(task);
                         if progress.is_pending() {

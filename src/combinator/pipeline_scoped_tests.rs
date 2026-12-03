@@ -1025,7 +1025,7 @@ fn scoped_pipeline_unrun_builder_and_unpolled_future_drop_borrowed_non_send_capt
 // Observe actual source polls, including the parked read before any input is sent.
 struct ChannelInput {
     receiver: mpsc::Receiver<usize>,
-    read_context: Cx,
+    read_context: Cx<crate::cx::cap::None>,
     parked: Arc<Progress>,
     pulls: Arc<AtomicUsize>,
 }

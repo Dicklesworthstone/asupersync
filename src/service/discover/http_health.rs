@@ -3,8 +3,9 @@
 use super::async_health::RefreshOwner;
 use super::{AsyncHealthProbe, HealthProbeFuture, HealthProbeKind, ProbeOutcome};
 use crate::cx::Cx;
-use crate::http::h1::{Http1Client, Request};
-use crate::net::tcp::TcpStream;
+use crate::http::h1::codec::validate_header_field;
+use crate::http::h1::{Http1Client, ParsedUrl, Request};
+use crate::net::TcpStream;
 use std::convert::Infallible;
 use std::fmt;
 use std::future::{Future, poll_fn};
@@ -79,7 +80,9 @@ impl std::error::Error for HttpHealthProbeError {}
 /// ```
 #[derive(Clone)]
 pub struct HttpHealthProbe {
-    authority: http::uri::Authority,
+    authority: String,
+    #[cfg(feature = "tls")]
+    host: String,
     headers: Vec<(String, String)>,
     header_bytes: usize,
     max_body_bytes: usize,
@@ -103,23 +106,23 @@ impl HttpHealthProbe {
         {
             return Err(HttpHealthProbeError::InvalidAuthority);
         }
-        let authority: http::uri::Authority = authority
-            .parse()
+        let ParsedUrl { host, .. } = ParsedUrl::parse(&format!("http://{authority}"))
             .map_err(|_| HttpHealthProbeError::InvalidAuthority)?;
-        let host = authority.host();
-        let suffix = &authority.as_str()[host.len()..];
-        let valid_port = suffix.is_empty() || suffix.strip_prefix(':').is_some_and(|port| {
-            !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit())
-                && port.parse::<u16>().is_ok()
-        });
-        let valid_literal = !host.starts_with('[') || host.strip_prefix('[')
-            .and_then(|host| host.strip_suffix(']'))
-            .is_some_and(|host| host.parse::<std::net::Ipv6Addr>().is_ok());
-        if host.is_empty() || !valid_port || !valid_literal {
+        let valid_host = if let Some(literal) = host.strip_prefix('[') {
+            literal
+                .strip_suffix(']')
+                .is_some_and(|literal| literal.parse::<std::net::Ipv6Addr>().is_ok())
+        } else {
+            host.bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=".contains(&byte))
+        };
+        if !valid_host {
             return Err(HttpHealthProbeError::InvalidAuthority);
         }
         Ok(Self {
-            authority,
+            authority: authority.to_owned(),
+            #[cfg(feature = "tls")]
+            host,
             headers: Vec::new(),
             header_bytes: 0,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
@@ -146,9 +149,11 @@ impl HttpHealthProbe {
         {
             return Err(HttpHealthProbeError::InvalidHeader);
         }
-        let name = http::header::HeaderName::from_bytes(name.as_bytes())
-            .map_err(|_| HttpHealthProbeError::InvalidHeader)?;
-        http::HeaderValue::from_str(value).map_err(|_| HttpHealthProbeError::InvalidHeader)?;
+        if !value.is_ascii() {
+            return Err(HttpHealthProbeError::InvalidHeader);
+        }
+        validate_header_field(name, value).map_err(|_| HttpHealthProbeError::InvalidHeader)?;
+        let name = name.to_ascii_lowercase();
         if matches!(
             name.as_str(),
             "host" | "connection" | "content-length" | "transfer-encoding" | "expect"
@@ -157,7 +162,7 @@ impl HttpHealthProbe {
         ) {
             return Err(HttpHealthProbeError::InvalidHeader);
         }
-        self.headers.push((name.as_str().to_owned(), value.to_owned()));
+        self.headers.push((name, value.to_owned()));
         self.header_bytes += bytes;
         Ok(self)
     }
@@ -196,8 +201,10 @@ impl HttpHealthProbe {
 
     #[cfg(feature = "tls")]
     fn server_name(&self) -> &str {
-        let host = self.authority.host();
-        host.strip_prefix('[').and_then(|host| host.strip_suffix(']')).unwrap_or(host)
+        self.host
+            .strip_prefix('[')
+            .and_then(|host| host.strip_suffix(']'))
+            .unwrap_or(&self.host)
     }
 
     async fn check(&self, endpoint: SocketAddr, path: String) -> ProbeOutcome {
@@ -243,11 +250,11 @@ impl HttpHealthProbe {
 
 fn valid_path(path: &str) -> bool {
     path.starts_with('/')
+        && !path.starts_with("//")
         && path.len() <= MAX_PATH_BYTES
-        && path.is_ascii()
-        && !path.contains('#')
-        && !path.bytes().any(|byte| byte <= b' ' || byte == 0x7f)
-        && path.parse::<http::uri::PathAndQuery>().is_ok()
+        && path
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@%/?[]".contains(&byte))
 }
 
 impl AsyncHealthProbe<SocketAddr> for HttpHealthProbe {
