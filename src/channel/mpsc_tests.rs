@@ -1574,10 +1574,9 @@ mod tests {
 
         // The public receive frees the one slot and wakes the parked FIFO
         // head. Its safe Wake callback panics after the payload was removed.
-        let completed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            receive(&mut rx, &cx)
-        }))
-        .expect("a sender wake panic must not erase a committed receive result");
+        let completed =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| receive(&mut rx, &cx)))
+                .expect("a sender wake panic must not erase a committed receive result");
         let Poll::Ready(Ok(value)) = completed else {
             panic!("the queued payload must be delivered successfully");
         };
@@ -3183,6 +3182,173 @@ mod tests {
 
         drop(reserve);
         crate::test_complete!("slab_only_stale_waiter_does_not_block_try_reserve");
+    }
+
+    fn check_receiver_drop_compound_failures(unwinding: bool) {
+        #[derive(Debug)]
+        struct CallbackFailure {
+            origin: &'static str,
+            drops: Arc<AtomicUsize>,
+        }
+
+        impl Drop for CallbackFailure {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::SeqCst);
+                // Record an illicit payload drop even in the old-code control,
+                // but do not abort the entire test process during its unwind.
+                if !std::thread::panicking() {
+                    panic!("hostile callback panic payload was dropped");
+                }
+            }
+        }
+
+        struct ReceiverRetirement {
+            drops: Arc<AtomicUsize>,
+            payload_drops: Arc<AtomicUsize>,
+        }
+
+        #[allow(clippy::manual_noop_waker)]
+        impl std::task::Wake for ReceiverRetirement {
+            fn wake(self: Arc<Self>) {}
+        }
+
+        impl Drop for ReceiverRetirement {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::SeqCst);
+                std::panic::panic_any(CallbackFailure {
+                    origin: "receiver retirement",
+                    drops: Arc::clone(&self.payload_drops),
+                });
+            }
+        }
+
+        struct SenderNotification {
+            wakes: Arc<AtomicUsize>,
+            payload_drops: Arc<AtomicUsize>,
+        }
+
+        impl std::task::Wake for SenderNotification {
+            fn wake(self: Arc<Self>) {
+                self.wake_by_ref();
+            }
+
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.wakes.fetch_add(1, Ordering::SeqCst);
+                std::panic::panic_any(CallbackFailure {
+                    origin: "sender wake",
+                    drops: Arc::clone(&self.payload_drops),
+                });
+            }
+        }
+
+        let cx = test_cx();
+        let (tx, mut rx) = channel::<u32>(1);
+        // Occupy capacity without publishing a value, so both senders and the
+        // receiver can be witnessed parked before receiver teardown starts.
+        let permit = tx.try_reserve().unwrap();
+        let receiver_drops = Arc::new(AtomicUsize::new(0));
+        let receiver_payload_drops = Arc::new(AtomicUsize::new(0));
+        let sender_wakes = Arc::new(AtomicUsize::new(0));
+        let sender_payload_drops = Arc::new(AtomicUsize::new(0));
+        let survivor_wakes = Arc::new(AtomicUsize::new(0));
+        let closed_wakes = Arc::new(AtomicUsize::new(0));
+        let hostile = Waker::from(Arc::new(SenderNotification {
+            wakes: Arc::clone(&sender_wakes),
+            payload_drops: Arc::clone(&sender_payload_drops),
+        }));
+        let survivor = counting_waker(Arc::clone(&survivor_wakes));
+        let closing = counting_waker(Arc::clone(&closed_wakes));
+        let mut first = Box::pin(tx.reserve(&cx));
+        let mut second = Box::pin(tx.reserve(&cx));
+        let mut closed = Box::pin(tx.closed());
+        assert!(
+            first
+                .as_mut()
+                .poll(&mut Context::from_waker(&hostile))
+                .is_pending()
+        );
+        assert!(
+            second
+                .as_mut()
+                .poll(&mut Context::from_waker(&survivor))
+                .is_pending()
+        );
+        assert!(
+            closed
+                .as_mut()
+                .poll(&mut Context::from_waker(&closing))
+                .is_pending()
+        );
+        let receiver_waker = Waker::from(Arc::new(ReceiverRetirement {
+            drops: Arc::clone(&receiver_drops),
+            payload_drops: Arc::clone(&receiver_payload_drops),
+        }));
+        assert!(
+            rx.poll_recv(&cx, &mut Context::from_waker(&receiver_waker))
+                .is_pending()
+        );
+        drop(receiver_waker);
+        assert_eq!(receiver_drops.load(Ordering::SeqCst), 0);
+        assert_eq!(tx.telemetry_snapshot(1).send_waiter_count, 2);
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let receiver = rx;
+            if unwinding {
+                std::hint::black_box(&receiver);
+                panic!("original receiver teardown panic");
+            }
+            drop(receiver);
+        }));
+        let payload = result.expect_err("teardown preserves the first panic");
+        let correct_origin = if unwinding {
+            payload.downcast_ref::<&str>() == Some(&"original receiver teardown panic")
+        } else {
+            payload
+                .downcast_ref::<CallbackFailure>()
+                .map(|failure| failure.origin)
+                == Some("receiver retirement")
+        };
+        // The expected payload is deliberately hostile; inspect its identity
+        // without invoking the very destructor being protected against.
+        std::mem::forget(payload);
+
+        let mut task = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            first.as_mut().poll(&mut task),
+            Poll::Ready(Err(SendError::Disconnected(())))
+        ));
+        assert!(matches!(
+            second.as_mut().poll(&mut task),
+            Poll::Ready(Err(SendError::Disconnected(())))
+        ));
+        assert_eq!(closed.as_mut().poll(&mut task), Poll::Ready(()));
+        assert_eq!(permit.try_send(17), Err(SendError::Disconnected(17)));
+        assert_eq!(tx.telemetry_snapshot(1).send_waiter_count, 0);
+        assert_eq!(tx.debug_counts(), (0, 0));
+        assert_eq!(receiver_drops.load(Ordering::SeqCst), 1);
+        assert_eq!(sender_wakes.load(Ordering::SeqCst), 1);
+        assert_eq!(survivor_wakes.load(Ordering::SeqCst), 1);
+        assert_eq!(closed_wakes.load(Ordering::SeqCst), 1);
+        assert_eq!(receiver_payload_drops.load(Ordering::SeqCst), 0);
+        assert_eq!(sender_payload_drops.load(Ordering::SeqCst), 0);
+        assert!(
+            correct_origin,
+            "later callback failure replaced the first panic"
+        );
+    }
+
+    #[test]
+    fn receiver_drop_preserves_first_callback_panic_after_full_fanout() {
+        init_test("receiver_drop_preserves_first_callback_panic_after_full_fanout");
+        check_receiver_drop_compound_failures(false);
+        crate::test_complete!("receiver_drop_preserves_first_callback_panic_after_full_fanout");
+    }
+
+    #[test]
+    fn receiver_drop_compound_callback_panics_preserve_active_unwind() {
+        init_test("receiver_drop_compound_callback_panics_preserve_active_unwind");
+        check_receiver_drop_compound_failures(true);
+        crate::test_complete!("receiver_drop_compound_callback_panics_preserve_active_unwind");
     }
 
     #[test]

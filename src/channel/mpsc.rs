@@ -2319,14 +2319,29 @@ impl<T> Drop for Receiver<T> {
         let _closed = closed::WakeClosed(&self.shared);
         // Retire the receiver's own waker under catch_unwind so a destructor
         // panic does not unwind past sender fan-out or trigger double panics.
+        let already_unwinding = std::thread::panicking();
         let recv_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
             drop(recv_waker);
-        }));
-        // Wake senders outside the lock to avoid wake-under-lock deadlocks.
-        wake_detached(wakers);
-        if let Err(payload) = recv_panic {
-            if std::thread::panicking() {
-                // Never trigger a process-aborting double unwind when already unwinding.
+        }))
+        .err();
+        // The sender fan-out also resumes its first failure. Catch that boundary
+        // before it can unwind over an earlier receiver-retirement payload,
+        // whose destructor is arbitrary code and may itself panic.
+        let send_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            wake_detached(wakers);
+        }))
+        .err();
+        let first_panic = match (recv_panic, send_panic) {
+            (Some(first), Some(later)) => {
+                std::mem::forget(later);
+                Some(first)
+            }
+            (first, None) | (None, first) => first,
+        };
+        if let Some(payload) = first_panic {
+            if already_unwinding {
+                // Preserve the panic that entered Drop, including when a
+                // callback's opaque payload has a panicking destructor.
                 std::mem::forget(payload);
             } else {
                 std::panic::resume_unwind(payload);
