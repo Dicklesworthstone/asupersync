@@ -1523,6 +1523,130 @@ mod tests {
         }
     }
 
+    #[derive(Debug)]
+    struct ReceivedValueDropProbe {
+        value: u32,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Drop for ReceivedValueDropProbe {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn assert_scalar_receive_survives_sender_wake_panic(
+        receive: impl FnOnce(
+            &mut Receiver<ReceivedValueDropProbe>,
+            &Cx,
+        ) -> Poll<Result<ReceivedValueDropProbe, RecvError>>,
+    ) {
+        let cx = test_cx();
+        let (tx, mut rx) = channel(1);
+        let drops = Arc::new(AtomicUsize::new(0));
+        tx.try_send(ReceivedValueDropProbe {
+            value: 7,
+            drops: Arc::clone(&drops),
+        })
+        .unwrap();
+
+        let panicking = Waker::from(Arc::new(PanickingMpscWaker));
+        let successor_wakes = Arc::new(AtomicUsize::new(0));
+        let counting = counting_waker(Arc::clone(&successor_wakes));
+        let mut first = Box::pin(tx.reserve(&cx));
+        let mut second = Box::pin(tx.reserve(&cx));
+        assert!(
+            first
+                .as_mut()
+                .poll(&mut Context::from_waker(&panicking))
+                .is_pending()
+        );
+        assert!(
+            second
+                .as_mut()
+                .poll(&mut Context::from_waker(&counting))
+                .is_pending()
+        );
+        let parked = tx.telemetry_snapshot(1);
+        assert_eq!(parked.queued_messages, 1);
+        assert_eq!(parked.send_waiter_count, 2);
+        assert_eq!(parked.reserved_uncommitted_obligations, 0);
+
+        // The public receive frees the one slot and wakes the parked FIFO
+        // head. Its safe Wake callback panics after the payload was removed.
+        let completed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            receive(&mut rx, &cx)
+        }))
+        .expect("a sender wake panic must not erase a committed receive result");
+        let Poll::Ready(Ok(value)) = completed else {
+            panic!("the queued payload must be delivered successfully");
+        };
+        assert_eq!(value.value, 7);
+        assert_eq!(drops.load(Ordering::SeqCst), 0, "payload is still owned");
+        assert_eq!(rx.try_recv().unwrap_err(), RecvError::Empty);
+        assert_eq!(successor_wakes.load(Ordering::SeqCst), 0);
+
+        // Containment must preserve FIFO admission. The later sender cannot
+        // steal the slot, and cancelling the head still passes the baton.
+        assert!(
+            second
+                .as_mut()
+                .poll(&mut Context::from_waker(&counting))
+                .is_pending()
+        );
+        drop(first);
+        assert_eq!(successor_wakes.load(Ordering::SeqCst), 1);
+        let Poll::Ready(Ok(permit)) = second.as_mut().poll(&mut Context::from_waker(&counting))
+        else {
+            panic!("the successor must obtain the released slot");
+        };
+        permit
+            .try_send(ReceivedValueDropProbe {
+                value: 9,
+                drops: Arc::clone(&drops),
+            })
+            .unwrap();
+        drop(second);
+        let next = rx.try_recv().expect("successor payload remains usable");
+        assert_eq!(next.value, 9);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        drop(value);
+        drop(next);
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+        assert_eq!(rx.try_recv().unwrap_err(), RecvError::Empty);
+        let drained = tx.telemetry_snapshot(1);
+        assert_eq!(drained.queued_messages, 0);
+        assert_eq!(drained.send_waiter_count, 0);
+        assert_eq!(drained.reserved_uncommitted_obligations, 0);
+    }
+
+    #[test]
+    fn poll_recv_preserves_value_when_sender_waker_panics() {
+        init_test("poll_recv_preserves_value_when_sender_waker_panics");
+        assert_scalar_receive_survives_sender_wake_panic(|rx, cx| {
+            rx.poll_recv(cx, &mut Context::from_waker(Waker::noop()))
+        });
+        crate::test_complete!("poll_recv_preserves_value_when_sender_waker_panics");
+    }
+
+    #[test]
+    fn try_recv_preserves_value_when_sender_waker_panics() {
+        init_test("try_recv_preserves_value_when_sender_waker_panics");
+        assert_scalar_receive_survives_sender_wake_panic(|rx, _cx| Poll::Ready(rx.try_recv()));
+        crate::test_complete!("try_recv_preserves_value_when_sender_waker_panics");
+    }
+
+    #[test]
+    fn recv_preserves_value_when_sender_waker_panics() {
+        init_test("recv_preserves_value_when_sender_waker_panics");
+        assert_scalar_receive_survives_sender_wake_panic(|rx, cx| {
+            Box::pin(rx.recv(cx))
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+        });
+        crate::test_complete!("recv_preserves_value_when_sender_waker_panics");
+    }
+
     #[test]
     fn wake_receiver_preserves_wake_panic_and_isolates_final_drop_panic() {
         init_test("wake_receiver_preserves_wake_panic_and_isolates_final_drop_panic");

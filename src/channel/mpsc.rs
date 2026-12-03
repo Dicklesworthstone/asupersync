@@ -1620,6 +1620,40 @@ fn wake_detached(wakers: impl IntoIterator<Item = Arc<RegisteredWaker>>) {
     }
 }
 
+/// Retires a registration after a scalar receive has consumed its value.
+///
+/// The value is no longer in the queue but has not reached the caller yet.
+/// A stale executor-Waker destructor must not unwind that value away. This
+/// follows oneshot's terminal-receive policy (br-asupersync-7l3xma).
+#[inline]
+fn retire_receive_waker(waker: Option<Arc<RegisteredWaker>>) {
+    let Some(waker) = waker else {
+        return;
+    };
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(waker))) {
+        // An opaque panic payload can itself panic on Drop. Preserve the
+        // committed receive result without invoking that second callback.
+        std::mem::forget(payload);
+    }
+}
+
+/// Notifies a sender after a scalar receive has released channel capacity.
+///
+/// Keep the registration alive across wake unwinding, then retire it in its
+/// own containment boundary. Neither callback may discard the consumed value.
+#[inline]
+fn wake_sender_after_receive(waker: Option<Arc<RegisteredWaker>>) {
+    let Some(waker) = waker else {
+        return;
+    };
+    if let Err(payload) =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker.wake_by_ref()))
+    {
+        std::mem::forget(payload);
+    }
+    retire_receive_waker(Some(waker));
+}
+
 impl<T> SendPermit<'_, T> {
     /// Commits the reserved slot, enqueuing the value.
     ///
@@ -1935,11 +1969,9 @@ impl<T> Receiver<T> {
                 if let Some(causality) = causality {
                     causality.observe(cx);
                 }
-                drop(retired_waker);
-                drop(prepared_waker);
-                if let Some(waker) = next_waker {
-                    waker.wake_by_ref();
-                }
+                retire_receive_waker(retired_waker);
+                retire_receive_waker(prepared_waker.map(|prepared| prepared.registration));
+                wake_sender_after_receive(next_waker);
                 return Poll::Ready(Ok(value));
             }
 
@@ -2102,10 +2134,8 @@ impl<T> Receiver<T> {
             if let Some(causality) = causality {
                 causality.observe_current();
             }
-            drop(retired_waker);
-            if let Some(w) = next_waker {
-                w.wake_by_ref();
-            }
+            retire_receive_waker(retired_waker);
+            wake_sender_after_receive(next_waker);
             Ok(value)
         } else {
             let disconnected = self.shared.recv_is_disconnected(&inner);
