@@ -899,15 +899,15 @@ struct CallControl {
     cancel_waker: Option<CancelWakerToken>,
     deadline: Time,
     timer: Option<Sleep>,
-    standalone_clock: bool,
 }
 
 impl CallControl {
     fn new(cx: &Cx, metadata: &Metadata, timeout: Duration) -> Result<Self, Status> {
-        let clock = cx.timer_driver();
-        let now = clock
-            .as_ref()
-            .map_or_else(crate::time::wall_now, |clock| clock.now());
+        // Call deadlines belong to the explicit owner, including when its
+        // TIME capability hides the driver from public timer access. A real
+        // owner scope also keeps a driverless owner off the poller's clock.
+        let _owner = cx.clone().set_current_restricted();
+        let now = cx.now_for_observability();
         let mut deadline = now + timeout;
         if let Some(at) = cx.budget().deadline {
             deadline = deadline.min(at);
@@ -924,32 +924,23 @@ impl CallControl {
         if requested.next().is_some() {
             return Err(Status::invalid_argument("duplicate grpc-timeout"));
         }
-        let standalone_clock = clock.is_none();
-        let timer = match clock {
-            Some(clock) => Sleep::with_timer_driver(deadline, clock),
-            None => {
-                let _ambient = Cx::set_current(None);
-                Sleep::new(deadline)
-            }
-        };
+        let timer = cx.sleep_until_on_clock(deadline);
         Ok(Self {
             cx: cx.clone(),
             cancel_waker: None,
             deadline,
             timer: Some(timer),
-            standalone_clock,
         })
     }
 
     fn now(&self) -> Time {
-        self.cx
-            .timer_driver()
-            .as_ref()
-            .map_or_else(crate::time::wall_now, |clock| clock.now())
+        let _owner = self.cx.clone().set_current_restricted();
+        self.cx.now_for_observability()
     }
 
     fn check_now(&self) -> Result<(), Status> {
-        if self.now() >= self.deadline {
+        let _owner = self.cx.clone().set_current_restricted();
+        if self.cx.now_for_observability() >= self.deadline {
             return Err(Status::deadline_exceeded("gRPC-Web call deadline exceeded"));
         }
         self.cx.checkpoint().map_err(
@@ -970,7 +961,7 @@ impl CallControl {
             self.cx
                 .refresh_cancel_waker(self.cancel_waker, task.waker()),
         );
-        let _ambient = self.standalone_clock.then(|| Cx::set_current(None));
+        let _owner = self.cx.clone().set_current_restricted();
         if self
             .timer
             .as_mut()

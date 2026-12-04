@@ -1711,6 +1711,202 @@ fn original_deadline_wakes_and_closes_a_parked_native_stream() {
     assert!(runtime.shutdown_timeout(Duration::from_secs(3)));
 }
 
+fn assert_restricted_owner_clock_controls_native_wait(streaming_response: bool) {
+    for multithread in [false, true] {
+        for cancel in [false, true] {
+            let (listener, url) = listener();
+            let ready_to_park = Arc::new(AtomicBool::new(false));
+            let peer_ready = Arc::clone(&ready_to_park);
+            let peer = std::thread::spawn(move || {
+                let mut socket = accept(&listener);
+                request(&mut socket);
+                if streaming_response {
+                    socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/grpc-web\r\nTransfer-Encoding: chunked\r\n\r\n")
+                        .unwrap();
+                    chunk(&mut socket, &message(b"first"));
+                } else {
+                    // The partial head supplies a native readiness event after
+                    // the peer has observed the request, but cannot complete
+                    // the public call. No more peer bytes precede the stop.
+                    peer_ready.store(true, Ordering::SeqCst);
+                    socket.write_all(b"HTTP/1.1 200 OK\r\n").unwrap();
+                    socket.flush().unwrap();
+                }
+                expect_closed(&mut socket);
+                let mut replacement = accept(&listener);
+                request(&mut replacement);
+                fixed(
+                    &mut replacement,
+                    200,
+                    "application/grpc-web",
+                    "Connection: close\r\n",
+                    &success(b"healthy"),
+                );
+                expect_closed(&mut replacement);
+            });
+            let owner_clock = Arc::new(VirtualClock::starting_at(Time::from_millis(100)));
+            let owner_timer = TimerDriverHandle::with_virtual_clock(Arc::clone(&owner_clock));
+            let builder = if multithread {
+                RuntimeBuilder::new()
+                    .worker_threads(2)
+                    .with_sharded_state(true)
+            } else {
+                RuntimeBuilder::current_thread()
+            };
+            let runtime = builder
+                .with_timer_driver(owner_timer.clone())
+                .build()
+                .unwrap();
+            // Obtain the real native owner through the public runtime, then
+            // hide TIME without removing its private enforcement clock or IO.
+            let owner = runtime.request_cx_with_budget(Budget::INFINITE);
+            let owner = {
+                let _restriction = owner
+                    .restrict::<crate::cx::cap::CapSet<true, false, true, true, true>>()
+                    .set_current_restricted();
+                Cx::current().unwrap()
+            };
+            assert!(owner.timer_driver().is_none());
+            assert!(owner.has_timer());
+            assert!(owner.io_driver_handle().is_some());
+
+            let foreign_clock = Arc::new(VirtualClock::starting_at(Time::from_millis(10_000)));
+            let foreign_timer = TimerDriverHandle::with_virtual_clock(Arc::clone(&foreign_clock));
+            let driver = Cx::new_with_drivers(
+                owner.region_id(),
+                TaskId::new_for_test(501, 0),
+                Budget::INFINITE,
+                None,
+                owner.io_driver_handle(),
+                None,
+                Some(foreign_timer.clone()),
+                None,
+            );
+            let mut bounds = config(ContentType::GrpcWeb);
+            bounds.timeout = Duration::from_millis(10);
+            let mut http = HttpClientConfig::default();
+            http.pool_config.max_connections_per_host = 1;
+            http.pool_config.max_total_connections = 1;
+            let client = GrpcWebClient::with_http_config(http, bounds).unwrap();
+            let (parked_tx, parked_rx) = mpsc::channel::<(usize, Waker)>();
+            let phase = Arc::new(AtomicUsize::new(0));
+            let interrupt_phase = Arc::clone(&phase);
+            let interrupt_owner = owner.clone();
+            let interrupt_timer = owner_timer.clone();
+            let interrupt = std::thread::spawn(move || {
+                for expected_phase in 0..3 {
+                    let (observed_phase, waker) = parked_rx
+                        .recv_timeout(Duration::from_secs(3))
+                        .expect("native call must report Pending at each clock boundary");
+                    assert_eq!(observed_phase, expected_phase);
+                    match expected_phase {
+                        0 => {
+                            // Crossing a timeout on the unrelated poller's
+                            // clock cannot expire this owner's call.
+                            foreign_clock.advance(20_000_000);
+                            let _ = foreign_timer.process_timers();
+                        }
+                        1 => {
+                            owner_clock.advance(9_000_000);
+                            let _ = interrupt_timer.process_timers();
+                        }
+                        2 => {
+                            if cancel {
+                                interrupt_owner
+                                    .cancel_with(CancelKind::User, Some("owner clock native wait"));
+                            } else {
+                                owner_clock.advance(1_000_000);
+                                let _ = interrupt_timer.process_timers();
+                            }
+                            // No manual wake here: the explicit owner's
+                            // deadline or cancellation must wake the native
+                            // executor while the peer remains silent.
+                            break;
+                        }
+                        _ => unreachable!(),
+                    }
+                    interrupt_phase.store(expected_phase + 1, Ordering::SeqCst);
+                    waker.wake();
+                }
+            });
+            runtime.block_on_with_cx(driver.clone(), async {
+                let mut wait = Box::pin(async {
+                    let mut stream = client
+                        .server_streaming(&owner, &url, Request::new(Bytes::new()), IdentityCodec)
+                        .await?;
+                    assert!(streaming_response, "peer withheld the complete response head");
+                    assert_eq!(stream.message().await.unwrap().unwrap().as_ref(), b"first");
+                    ready_to_park.store(true, Ordering::SeqCst);
+                    let result = stream.message().await;
+                    let status = result.as_ref().unwrap_err();
+                    assert_eq!(stream.terminal_status().unwrap().code(), status.code());
+                    assert!(stream.message().await.unwrap().is_none());
+                    result
+                });
+                let mut announced_phase = usize::MAX;
+                let result = poll_fn(|task| match wait.as_mut().poll(task) {
+                    Poll::Pending => {
+                        let current_phase = phase.load(Ordering::SeqCst);
+                        if ready_to_park.load(Ordering::SeqCst) && announced_phase != current_phase {
+                            announced_phase = current_phase;
+                            parked_tx.send((current_phase, task.waker().clone())).unwrap();
+                        }
+                        Poll::Pending
+                    }
+                    Poll::Ready(result) => Poll::Ready(result),
+                })
+                .await;
+                drop(wait);
+                let status = result.unwrap_err();
+                assert_eq!(
+                    status.code(),
+                    if cancel {
+                        Code::Cancelled
+                    } else {
+                        Code::DeadlineExceeded
+                    },
+                );
+                assert_eq!(client.http.pool_stats().total_connections, 0);
+                assert!(owner.inner.read().cancel_waker_registrations.is_empty());
+                assert_eq!(owner_timer.pending_count(), 0);
+                assert!(driver.checkpoint().is_ok());
+                if !cancel {
+                    assert!(
+                        owner.checkpoint().is_ok(),
+                        "call timeout cannot cancel its parent"
+                    );
+                }
+                assert!(owner.timer_driver().is_none(), "TIME must remain restricted");
+                let healthy_owner = runtime.request_cx_with_budget(Budget::INFINITE);
+                let healthy = client
+                    .unary(&healthy_owner, &url, Request::new(Bytes::new()), IdentityCodec)
+                    .await
+                    .unwrap();
+                assert_eq!(healthy.into_inner().as_ref(), b"healthy");
+                assert_eq!(client.http.pool_stats().connections_created, 2);
+                assert_eq!(client.http.pool_stats().total_connections, 0);
+            });
+            interrupt.join().unwrap();
+            peer.join().unwrap();
+            assert!(driver.inner.read().cancel_waker_registrations.is_empty());
+            assert!(runtime.diagnostics().find_leaked_obligations().is_empty());
+            assert!(runtime.is_quiescent());
+            assert!(runtime.shutdown_timeout(Duration::from_secs(3)));
+        }
+    }
+}
+
+#[test]
+fn restricted_owner_clock_controls_parked_native_call_setup() {
+    assert_restricted_owner_clock_controls_native_wait(false);
+}
+
+#[test]
+fn restricted_owner_clock_controls_parked_native_response_stream() {
+    assert_restricted_owner_clock_controls_native_wait(true);
+}
+
 #[test]
 fn message_and_trailer_limits_reject_the_prefix_before_waiting_for_payload() {
     for (prefix, limit) in [(vec![0, 0, 0, 0, 9], 8), (vec![0x80, 0, 0, 0x08, 0], 4096)] {
