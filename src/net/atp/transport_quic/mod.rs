@@ -12708,6 +12708,38 @@ pub async fn send_path_with_options_and_progress(
     .map(|outcome| outcome.report)
 }
 
+/// [`send_path_with_options_filtered`] with the progress observations of
+/// [`send_path_with_options_and_progress`].
+///
+/// Source selection happens during discovery, before metadata capture, hashing
+/// and transfer-size accounting. Progress covers only selected data that the
+/// negotiated reliable stream needs to send, excluding reused delta/resume
+/// chunks. The peer's verified receipt remains the completion authority.
+#[allow(clippy::too_many_arguments)]
+pub async fn send_path_with_options_and_progress_filtered(
+    cx: &Cx,
+    addr: SocketAddr,
+    source: &Path,
+    config: QuicConfig,
+    peer_id: &str,
+    options: QuicSendOptions,
+    filter: &FilterSet,
+    mut on_progress: impl FnMut(QuicSendProgress) + Send,
+) -> Result<SendReport, QuicTransportError> {
+    send_path_outcome_filtered(
+        cx,
+        addr,
+        source,
+        config,
+        peer_id,
+        options,
+        filter,
+        Some(&mut on_progress),
+    )
+    .await
+    .map(|outcome| outcome.report)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn send_path_outcome(
     cx: &Cx,

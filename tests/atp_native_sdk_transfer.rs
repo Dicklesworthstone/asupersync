@@ -20,6 +20,7 @@ use asupersync::net::atp::protocol::PeerId;
 use asupersync::net::atp::sdk::{
     AtpSdk, NativeSendProgress, NativeTransferClient, NativeTransferError, SessionConfig,
 };
+use asupersync::net::atp::transport_common::{FilterRule, FilterSet};
 use asupersync::net::atp::transport_quic::native_link::{QuicClientTls, QuicServerTls};
 use asupersync::net::atp::transport_quic::{
     QuicConfig, QuicReceiveOptions, QuicTransportError, ReceiveReport, SendReport,
@@ -337,6 +338,279 @@ fn native_sdk_scoped_directory_transfer_publishes_nested_and_empty_files() {
     );
     assert_content(&received, &destination, "empty.bin", &[]);
     assert_eq!(received.bytes_received, 8203);
+}
+
+/// Exercise selection through the public SDK, actual TLS/UDP transfer and
+/// committed destination, rather than only the transport's filter helper.
+/// Beads: asupersync-bi2462.55 / asupersync-bi2462.56.
+async fn filtered_transfer(
+    source: PathBuf,
+    destination: PathBuf,
+    filter: FilterSet,
+    scoped: bool,
+    with_progress: bool,
+    max_bytes: u64,
+) -> (SendReport, ReceiveReport) {
+    let cx = Cx::current().expect("native root context");
+    let owner_task = cx.task_id();
+    let timeout = Duration::from_secs(20);
+    let mut config = sender_config("localhost", timeout);
+    config.max_transfer_bytes = max_bytes;
+    let sender = native_client("filtered-sender", config, 1);
+    let mut config = receiver_config(timeout);
+    config.max_transfer_bytes = max_bytes;
+    let receiver_client = native_client("filtered-receiver", config, 1);
+    let receiver = receiver_client
+        .bind_receiver(
+            &cx,
+            "127.0.0.1:0".parse().unwrap(),
+            destination,
+            QuicReceiveOptions::default(),
+        )
+        .await
+        .expect("bind receiver before the filtered send");
+    let address = receiver.local_addr();
+    let progress = Arc::new(Mutex::new(ObservedProgress::default()));
+    let observed = Arc::clone(&progress);
+    let observe = move |snapshot| {
+        let task = Cx::current()
+            .expect("observer has sender context")
+            .task_id();
+        assert_eq!(
+            task == owner_task,
+            !scoped,
+            "observer ran outside its sender"
+        );
+        observed.lock().unwrap().record(snapshot);
+    };
+    let (sent, received) = if scoped {
+        let scope = cx.scope();
+        let mut receive = receiver.spawn(&cx, &scope).unwrap();
+        let mut send = if with_progress {
+            sender.spawn_send_path_with_progress_filtered(
+                &cx, &scope, address, source, filter, observe,
+            )
+        } else {
+            sender.spawn_send_path_filtered(&cx, &scope, address, source, filter)
+        }
+        .expect("admit filtered sender child");
+        let (sent, received) = zip(send.join(&cx), receive.join(&cx)).await;
+        (
+            sent.expect("join filtered sender"),
+            received.expect("join receiver"),
+        )
+    } else if with_progress {
+        zip(
+            sender.send_path_with_progress_filtered(&cx, address, &source, &filter, observe),
+            receiver.receive(&cx),
+        )
+        .await
+    } else {
+        zip(
+            sender.send_path_filtered(&cx, address, &source, &filter),
+            receiver.receive(&cx),
+        )
+        .await
+    };
+    assert_eq!(
+        sender.active_transfers(),
+        0,
+        "filtered send leaked admission"
+    );
+    assert_eq!(receiver_client.active_transfers(), 0);
+    let sent = sent.expect("selected source must obtain a real peer receipt");
+    let received = received.expect("selected source must actually be published");
+    assert!(sent.receipt.committed && sent.receipt.sha_ok && sent.receipt.merkle_ok);
+    assert!(received.committed);
+    assert_eq!(sent.transfer_id, received.transfer_id);
+    assert_eq!(sent.receipt.files, received.files);
+    assert_eq!(sent.receipt.bytes_received, received.bytes_received);
+    if with_progress && sent.bytes_sent > 0 && sent.symbols_sent == 0 {
+        progress.lock().unwrap().assert_streamed(sent.bytes_sent);
+    } else if !with_progress {
+        assert!(progress.lock().unwrap().latest.is_none());
+    }
+    (sent, received)
+}
+
+#[test]
+fn native_sdk_filtered_directory_selection_limits_bytes_and_preserves_excluded_destinations() {
+    for (workers, scoped, progress) in [
+        (1, false, false),
+        (1, false, true),
+        (1, true, false),
+        (2, true, true),
+    ] {
+        let root = fixture("filtered-tree");
+        let source = root.join("project");
+        std::fs::create_dir_all(source.join("nested")).unwrap();
+        std::fs::create_dir_all(source.join("target")).unwrap();
+        std::fs::create_dir_all(source.join(".git")).unwrap();
+        let selected = vec![0x5a; 128 * 1024 + 17];
+        let rescued = vec![0xa5; 8193];
+        std::fs::write(source.join("payload.bin"), &selected).unwrap();
+        std::fs::write(source.join("nested/keep.tmp"), &rescued).unwrap();
+        std::fs::write(source.join("nested/private.tmp"), vec![0x1f; 256 * 1024]).unwrap();
+        std::fs::write(
+            source.join(".git/config"),
+            b"private repository configuration",
+        )
+        .unwrap();
+        std::fs::write(source.join("target/build.bin"), vec![0x3f; 256 * 1024]).unwrap();
+        // A skipped tree is pruned before validating its inaccessible children.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("missing-target", source.join("target/dangling")).unwrap();
+        let destination = root.join("received");
+        std::fs::create_dir_all(destination.join("project/target")).unwrap();
+        std::fs::write(
+            destination.join("project/target/keep.txt"),
+            b"receiver-only",
+        )
+        .unwrap();
+        let filter = FilterSet::with_rules(vec![
+            FilterRule::include("nested/keep.tmp"),
+            FilterRule::exclude("*.tmp"),
+            FilterRule::exclude("target/"),
+            FilterRule::exclude(".git/"),
+        ]);
+        let selected_bytes = u64::try_from(selected.len() + rescued.len()).unwrap();
+        let receive_root = destination.clone();
+        let (sent, received) = run_native(
+            workers,
+            filtered_transfer(
+                source,
+                receive_root,
+                filter,
+                scoped,
+                progress,
+                selected_bytes,
+            ),
+        );
+        assert_eq!(sent.files, 2);
+        assert_eq!(sent.bytes_sent, selected_bytes);
+        assert_eq!(received.bytes_received, selected_bytes);
+        assert_content(&received, &destination, "payload.bin", &selected);
+        assert_content(&received, &destination, "nested/keep.tmp", &rescued);
+        assert!(!destination.join("project/nested/private.tmp").exists());
+        assert!(!destination.join("project/.git").exists());
+        assert!(!destination.join("project/target/build.bin").exists());
+        assert_eq!(
+            std::fs::read(destination.join("project/target/keep.txt")).unwrap(),
+            b"receiver-only",
+            "source selection must not imply receiver deletions",
+        );
+    }
+}
+
+#[test]
+fn native_sdk_filtered_progress_keeps_the_sender_context_and_actual_receipt() {
+    for (workers, scoped) in [(1, false), (2, true)] {
+        let root = fixture("filtered-file-progress");
+        let source = root.join("payload.bin");
+        let bytes = vec![0x5a; 128 * 1024 + 17];
+        std::fs::write(&source, &bytes).unwrap();
+        let destination = root.join("received");
+        let receive_root = destination.clone();
+        let size = u64::try_from(bytes.len()).unwrap();
+        let filter = FilterSet::with_rules(vec![
+            FilterRule::include("payload.bin"),
+            FilterRule::exclude("**"),
+        ]);
+        let (sent, received) = run_native(
+            workers,
+            filtered_transfer(source, receive_root, filter, scoped, true, size),
+        );
+        assert_eq!(
+            sent.symbols_sent, 0,
+            "fixture must exercise reliable-stream progress"
+        );
+        assert_eq!(sent.bytes_sent, size);
+        assert_content(&received, &destination, "payload.bin", &bytes);
+    }
+}
+
+#[test]
+fn native_sdk_filtered_single_file_refuses_before_connect_and_releases_admission() {
+    let root = fixture("filtered-refusal");
+    let source = root.join("secret.bin");
+    std::fs::write(&source, b"must never leave the sender").unwrap();
+    run_native(1, async move {
+        let cx = Cx::current().unwrap();
+        let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+        silent.set_nonblocking(true).unwrap();
+        let sender = native_client(
+            "filtered-sender",
+            sender_config("localhost", Duration::from_millis(250)),
+            1,
+        );
+        let filter = FilterSet::with_rules(vec![FilterRule::exclude("secret.bin")]);
+        let result = sender
+            .send_path_with_progress_filtered(
+                &cx,
+                silent.local_addr().unwrap(),
+                &source,
+                &filter,
+                |_| panic!("excluded file emitted progress"),
+            )
+            .await;
+        assert!(
+            matches!(
+                &result,
+                Err(NativeTransferError::Transport(QuicTransportError::Source(
+                    _
+                )))
+            ),
+            "excluded source returned the wrong error: {result:?}"
+        );
+        assert_eq!(sender.active_transfers(), 0);
+        let mut datagram = [0; 1500];
+        assert_eq!(
+            silent.recv(&mut datagram).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    });
+}
+
+#[test]
+fn native_sdk_filtered_scoped_admission_is_reserved_and_pre_poll_cancel_drains_it() {
+    run_native(1, async {
+        let cx = Cx::current().unwrap();
+        let scope = cx.scope();
+        let sender = native_client(
+            "filtered-sender",
+            sender_config("localhost", Duration::from_secs(2)),
+            1,
+        );
+        let filter = FilterSet::with_rules(vec![FilterRule::exclude("private/")]);
+        let mut send = sender
+            .spawn_send_path_with_progress_filtered(
+                &cx,
+                &scope,
+                "127.0.0.1:9".parse().unwrap(),
+                "never-read-source",
+                filter.clone(),
+                |_| panic!("unpolled filtered child emitted progress"),
+            )
+            .unwrap();
+        assert_eq!(sender.active_transfers(), 1);
+        assert!(matches!(
+            sender.spawn_send_path_filtered(
+                &cx,
+                &scope,
+                "127.0.0.1:9".parse().unwrap(),
+                "also-never-read",
+                filter,
+            ),
+            Err(NativeTransferError::CapacityExceeded { limit: 1 }),
+        ));
+        let reason = CancelReason::user("filtered send cancelled before first poll");
+        send.abort_with_reason(reason.clone());
+        match send.join(&cx).await {
+            Err(JoinError::Cancelled(actual)) => assert_eq!(actual, reason),
+            other => panic!("filtered child lost pre-poll cancellation: {other:?}"),
+        }
+        assert_eq!(sender.active_transfers(), 0);
+    });
 }
 
 #[test]

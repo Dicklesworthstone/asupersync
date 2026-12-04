@@ -19,6 +19,7 @@ pub use upload::{
 
 use super::{AtpSdk, SdkMode};
 use crate::cx::{Cx, Scope};
+use crate::net::atp::transport_common::FilterSet;
 use crate::net::atp::transport_quic::native_link::{
     bind_server_endpoint, receive_on_endpoint_with_options,
 };
@@ -302,23 +303,52 @@ impl NativeTransferClient {
         remote: SocketAddr,
         source: &Path,
     ) -> Result<SendReport, NativeTransferError> {
+        self.send_path_filtered(cx, remote, source, &FilterSet::new())
+            .await
+    }
+
+    /// Send only the source paths selected by an ordered [`FilterSet`].
+    ///
+    /// Rules use source-relative paths and first-match precedence. Excluded
+    /// directories are pruned before their children are read, and excluded
+    /// entries do not consume the transfer's byte limit or enter its hashes,
+    /// packing, delta or resume preparation. Exclusions never remove paths
+    /// already at the receiver. An empty filter preserves [`Self::send_path`].
+    ///
+    /// This call borrows the selection for its duration; it does not change
+    /// this client's defaults or the selection used by another send.
+    ///
+    /// # Errors
+    /// Preserves [`Self::send_path`]'s TLS, admission, cancellation and
+    /// transport errors. Excluding an explicitly named file is a source error
+    /// before connection; a directory with every child excluded is still a
+    /// valid empty-root transfer requiring the peer's commit receipt.
+    pub async fn send_path_filtered(
+        &self,
+        cx: &Cx,
+        remote: SocketAddr,
+        source: &Path,
+        filter: &FilterSet,
+    ) -> Result<SendReport, NativeTransferError> {
         let admission = self.admit_sender()?;
-        Self::send_admitted(cx, remote, source, admission).await
+        Self::send_admitted(cx, remote, source, filter, admission).await
     }
 
     async fn send_admitted(
         cx: &Cx,
         remote: SocketAddr,
         source: &Path,
+        filter: &FilterSet,
         admission: NativeAdmission,
     ) -> Result<SendReport, NativeTransferError> {
-        let report = transport_quic::send_path_with_options(
+        let report = transport_quic::send_path_with_options_filtered(
             cx,
             remote,
             source,
             admission.shared.config.clone(),
             &admission.shared.peer_label,
             admission.shared.send_options,
+            filter,
         )
         .await?;
         committed_send(report)
@@ -348,24 +378,49 @@ impl NativeTransferClient {
         source: &Path,
         on_progress: impl FnMut(NativeSendProgress) + Send,
     ) -> Result<SendReport, NativeTransferError> {
+        self.send_path_with_progress_filtered(cx, remote, source, &FilterSet::new(), on_progress)
+            .await
+    }
+
+    /// [`Self::send_path_filtered`] with the observations of
+    /// [`Self::send_path_with_progress`].
+    ///
+    /// Progress counts selected raw bytes admitted to the reliable stream,
+    /// excluding reused delta/resume data. Its total never includes excluded
+    /// source paths. A complete counter is still not a verified peer receipt.
+    /// The observer runs in the caller's sending task and must return promptly.
+    ///
+    /// # Errors
+    /// Preserves [`Self::send_path_filtered`]'s errors, including cancellation
+    /// after the final progress observation but before verified completion.
+    pub async fn send_path_with_progress_filtered(
+        &self,
+        cx: &Cx,
+        remote: SocketAddr,
+        source: &Path,
+        filter: &FilterSet,
+        on_progress: impl FnMut(NativeSendProgress) + Send,
+    ) -> Result<SendReport, NativeTransferError> {
         let admission = self.admit_sender()?;
-        Self::send_admitted_with_progress(cx, remote, source, admission, on_progress).await
+        Self::send_admitted_with_progress(cx, remote, source, filter, admission, on_progress).await
     }
 
     async fn send_admitted_with_progress(
         cx: &Cx,
         remote: SocketAddr,
         source: &Path,
+        filter: &FilterSet,
         admission: NativeAdmission,
         on_progress: impl FnMut(NativeSendProgress) + Send,
     ) -> Result<SendReport, NativeTransferError> {
-        let report = transport_quic::send_path_with_options_and_progress(
+        let report = transport_quic::send_path_with_options_and_progress_filtered(
             cx,
             remote,
             source,
             admission.shared.config.clone(),
             &admission.shared.peer_label,
             admission.shared.send_options,
+            filter,
             on_progress,
         )
         .await?;
@@ -396,6 +451,27 @@ impl NativeTransferClient {
         remote: SocketAddr,
         source: impl Into<PathBuf>,
     ) -> Result<NativeSendTask, NativeTransferError> {
+        self.spawn_send_path_filtered(cx, scope, remote, source, FilterSet::new())
+    }
+
+    /// Scope-owned [`Self::send_path_filtered`].
+    ///
+    /// The child owns the source path and filter. Admission is reserved before
+    /// enqueueing exactly as in [`Self::spawn_send_path`], so cancellation or
+    /// runtime refusal also retires the selection and its native capacity.
+    /// No source walk or network operation runs outside the child task.
+    ///
+    /// # Errors
+    /// Preserves [`Self::spawn_send_path`]'s admission/spawn errors. Selection
+    /// and transport errors arrive through the canonical joined result.
+    pub fn spawn_send_path_filtered<P: Policy>(
+        &self,
+        cx: &Cx,
+        scope: &Scope<'_, P>,
+        remote: SocketAddr,
+        source: impl Into<PathBuf>,
+        filter: FilterSet,
+    ) -> Result<NativeSendTask, NativeTransferError> {
         let admission = self.admit_sender()?;
         let source = source.into();
         cx.spawn_in(scope, move |child| {
@@ -403,9 +479,9 @@ impl NativeTransferClient {
             // wrapper while retaining the compiler's Send requirement.
             let future: Pin<
                 Box<dyn Future<Output = Result<SendReport, NativeTransferError>> + Send>,
-            > = Box::pin(
-                async move { Self::send_admitted(&child, remote, &source, admission).await },
-            );
+            > = Box::pin(async move {
+                Self::send_admitted(&child, remote, &source, &filter, admission).await
+            });
             future
         })
         .map_err(NativeTransferError::Spawn)
@@ -431,6 +507,36 @@ impl NativeTransferClient {
         source: impl Into<PathBuf>,
         on_progress: impl FnMut(NativeSendProgress) + Send + 'static,
     ) -> Result<NativeSendTask, NativeTransferError> {
+        self.spawn_send_path_with_progress_filtered(
+            cx,
+            scope,
+            remote,
+            source,
+            FilterSet::new(),
+            on_progress,
+        )
+    }
+
+    /// Scope-owned [`Self::send_path_with_progress_filtered`].
+    ///
+    /// The child owns both the filter and observer. Progress runs in that
+    /// child's context, and the returned handle retains the full transport
+    /// result independently of observation. Cancel and join it to drain the
+    /// worker; reaching a progress total never replaces the canonical join.
+    ///
+    /// # Errors
+    /// Preserves [`Self::spawn_send_path_filtered`]'s admission/spawn errors.
+    /// A refused or cancelled-before-poll child never invokes the observer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_send_path_with_progress_filtered<P: Policy>(
+        &self,
+        cx: &Cx,
+        scope: &Scope<'_, P>,
+        remote: SocketAddr,
+        source: impl Into<PathBuf>,
+        filter: FilterSet,
+        on_progress: impl FnMut(NativeSendProgress) + Send + 'static,
+    ) -> Result<NativeSendTask, NativeTransferError> {
         let admission = self.admit_sender()?;
         let source = source.into();
         cx.spawn_in(scope, move |child| {
@@ -441,6 +547,7 @@ impl NativeTransferClient {
                     &child,
                     remote,
                     &source,
+                    &filter,
                     admission,
                     on_progress,
                 )
