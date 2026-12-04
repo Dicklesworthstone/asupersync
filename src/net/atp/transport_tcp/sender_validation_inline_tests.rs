@@ -293,6 +293,7 @@ mod merkle_interop {
         receive_once, send_path, transfer_id_hex,
     };
     use super::*;
+    use crate::atp::object::MetadataPolicy;
     use crate::bytes::BytesMut;
     use crate::codec::Decoder;
     use crate::net::atp::protocol::codec::AtpFrameCodec;
@@ -409,6 +410,11 @@ mod merkle_interop {
             let hello: Hello = parse_json(&hello_frame).expect("legacy hello JSON");
             assert_eq!(hello.protocol, ATP_TCP_PROTOCOL);
             assert_eq!(
+                hello_frame.header.extensions.get(&0x0107),
+                Some(&vec![1, 24, 18]),
+                "new sender offers bounded control segmentation without changing legacy JSON",
+            );
+            assert_eq!(
                 hello_frame
                     .header
                     .extensions
@@ -433,6 +439,10 @@ mod merkle_interop {
 
             let manifest_frame = peer.recv();
             assert_eq!(manifest_frame.frame_type(), FrameType::ObjectManifest);
+            assert!(
+                !manifest_frame.header.extensions.contains_key(&0x0109),
+                "an old receiver must receive an ordinary unsegmented manifest",
+            );
             let manifest: TransferManifest =
                 parse_json(&manifest_frame).expect("legacy manifest JSON");
             let old_root = flat_merkle_root_from_slices([("payload.bin", PAYLOAD)]);
@@ -518,6 +528,92 @@ mod merkle_interop {
     }
 
     #[test]
+    fn large_manifest_refuses_legacy_receiver_before_manifest_or_data() {
+        let root = scratch_root("large-legacy");
+        let source = root.join("project");
+        std::fs::create_dir(&source).expect("large source tree");
+        // The names alone need more than one 1-MiB JSON frame; no metadata,
+        // optional delta list or unusual temporary-directory length is needed.
+        let names: Vec<String> = (0..8192_u32)
+            .map(|index| format!("{index:04x}-{}.bin", "f".repeat(119)))
+            .collect();
+        assert!(serde_json::to_vec(&names).unwrap().len() as u64 > MAX_FRAME_SIZE);
+        for name in &names {
+            std::fs::write(source.join(name), b"").expect("source entry");
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind old peer");
+        let address = listener.local_addr().expect("old peer address");
+        listener.set_nonblocking(true).expect("bounded accept");
+        let receiver = std::thread::spawn(move || {
+            // The sender hashes the complete tree before opening a connection.
+            let deadline = Instant::now() + Duration::from_secs(120);
+            let stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < deadline, "large sender never connected");
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(error) => panic!("accept large sender: {error}"),
+                }
+            };
+            let mut peer = ScriptedPeer::new(stream);
+            let hello = peer.recv();
+            assert_eq!(hello.frame_type(), FrameType::Handshake);
+            assert_eq!(hello.header.extensions.get(&0x0107), Some(&vec![1, 24, 18]));
+            peer.send(
+                &json_frame(
+                    FrameType::HandshakeAck,
+                    &HelloAck {
+                        accepted: true,
+                        peer_id: "legacy-small-control-only".into(),
+                        reason: None,
+                    },
+                )
+                .expect("legacy acknowledgement without segmentation accept"),
+            );
+            assert!(
+                peer.buffered.is_empty(),
+                "sender emitted data before the acknowledgement",
+            );
+            let mut next = [0_u8; 1];
+            assert_eq!(
+                peer.stream
+                    .read(&mut next)
+                    .expect("observe refused sender close"),
+                0,
+                "a non-negotiating receiver must see no manifest or file data",
+            );
+        });
+        let runtime = crate::runtime::RuntimeBuilder::multi_thread()
+            .build()
+            .expect("sender runtime");
+        let sent = runtime.block_on(runtime.handle().spawn(async move {
+            let cx = Cx::current().expect("sender context");
+            let config = TransferConfig {
+                enable_delta: false,
+                metadata_policy: MetadataPolicy::portable(),
+                idle_timeout: Duration::from_secs(120),
+                ..config()
+            };
+            send_path(&cx, address, &source, config, "large-sender").await
+        }));
+        receiver
+            .join()
+            .expect("legacy receiver observed handshake and close");
+        assert!(
+            matches!(sent, Err(TransportError::Frame(message))
+                if message.contains("segment") && message.contains("negotiat")),
+            "oversized control must report the missing peer capability explicitly",
+        );
+        // Retain the fixture for any remote failure investigation.
+        eprintln!(
+            "bead=asupersync-bi2462.63 scenario=large-manifest-legacy-refusal retained={}",
+            root.display(),
+        );
+    }
+
+    #[test]
     fn negotiated_sender_rejects_missing_malformed_and_wrong_v2_proof() {
         for mode in [ProofMode::Missing, ProofMode::Truncated, ProofMode::Wrong] {
             let result = new_sender_to_scripted_receiver(mode);
@@ -569,6 +665,10 @@ mod merkle_interop {
                     .extensions
                     .contains_key(&merkle::MERKLE_V2_ACCEPT_EXTENSION),
             );
+            assert!(
+                !ack.header.extensions.contains_key(&0x0108),
+                "a legacy sender cannot be opted in to segmented controls",
+            );
 
             let manifest = TransferManifest {
                 transfer_id: old_transfer_id,
@@ -591,6 +691,7 @@ mod merkle_interop {
             peer.send(&json_frame(FrameType::ObjectManifest, &manifest).expect("old manifest"));
             let request_frame = peer.recv();
             assert_eq!(request_frame.frame_type(), FrameType::ObjectRequest);
+            assert!(!request_frame.header.extensions.contains_key(&0x0109));
             let request: DeltaObjectRequest = parse_json(&request_frame).expect("old request JSON");
             assert_eq!(request.mode, DeltaWireMode::FullObject);
             assert_eq!(request.sender_merkle_root_hex, "");
@@ -598,6 +699,7 @@ mod merkle_interop {
             peer.send(&Frame::empty(FrameType::ObjectComplete).expect("old completion"));
             let proof = peer.recv();
             assert_eq!(proof.frame_type(), FrameType::Proof);
+            assert!(!proof.header.extensions.contains_key(&0x0109));
             assert!(
                 !proof
                     .header

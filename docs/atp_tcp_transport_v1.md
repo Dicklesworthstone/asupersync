@@ -20,8 +20,10 @@ needs. QUIC becomes an opt-in transport once the reactor lands. v1 reuses the
 
 ## Wire protocol (v1)
 
-All control frames carry JSON payloads; bulk data frames use a compact binary
+Control messages carry JSON payloads; bulk data frames use a compact binary
 header. Frames are the canonical `AtpFrameCodec` frames (varint header + payload).
+Large control messages can span bounded frames after the negotiation described
+below; their individual payload fragments need not be complete JSON values.
 
 ```
 sender                                   receiver
@@ -39,10 +41,56 @@ sender                                   receiver
 - `Handshake` (0x0001): `Hello { protocol, role, peer_id }`
 - `HandshakeAck` (0x0002): `HelloAck { accepted, peer_id, reason? }`
 - `ObjectManifest` (0x0100): `TransferManifest { transfer_id, root_name, is_directory, total_bytes, merkle_root_hex, entries[] }` where each `entry = { index, rel_path, size, sha256_hex }`
+- `ObjectRequest` (0x0101): the receiver's delta request, choosing full transfer, requested chunks, or already-in-sync completion before data is sent
 - `ObjectData` (0x0102): payload = `index:u32 BE` ++ `offset:u64 BE` ++ chunk bytes
 - `ObjectComplete` (0x0103): empty (end of stream marker)
 - `Proof` (0x0402): `ReceiveReceipt { committed, bytes_received, files, sha_ok, merkle_ok, reason?, committed_paths[] }`
 - `Close` (0x0302) / `Error` (0x0301): orderly / error teardown
+
+### Negotiated control segmentation
+
+Directory file lists, delta requests, and final committed-path lists can exceed
+one frame even when the file contents are small. Matching TCP peers negotiate
+bounded segmentation for `ObjectManifest`, `ObjectRequest`, and `Proof`. No
+other frame type uses this extension, and the canonical **1 MiB maximum encoded
+frame size remains unchanged**.
+
+- The sender adds extension `0x0107` to `Handshake`; a supporting receiver
+  answers with `0x0108` on `HandshakeAck`. Both records contain exactly
+  `[1, 24, 18]`: profile version 1, a **16 MiB maximum logical JSON payload**,
+  and **256 KiB fragment payloads**, with the sizes expressed as powers of two.
+  These are fixed bounds, not peer-selected allocation requests.
+- A message that fits one canonical frame, including its actual header and
+  negotiated Merkle metadata, keeps its existing wire representation. A larger
+  message is sent only after explicit acceptance of the segmentation profile.
+- Each fragment retains the original frame type and repeats the same header
+  metadata. Extension `0x0109` contains exactly nine bytes:
+  `version:u8 = 1`, `total_json_bytes:u32 BE`, `offset:u32 BE`.
+  The first offset is zero; subsequent offsets are contiguous. Every nonfinal
+  fragment carries 256 KiB, and the final fragment carries the exact remainder.
+  A logical message therefore needs at most **64 frames**.
+- Receivers reject unnegotiated fragments, changed totals or metadata,
+  overlapping or skipped offsets, wrong fragment lengths, and interleaved
+  frame types. They allocate only for bytes actually received, enforce the
+  aggregate limit before growth, and parse JSON only after complete assembly.
+  EOF or a timeout cannot expose a partial manifest, request, or receipt.
+- One existing idle deadline covers the entire logical message; receiving a
+  new fragment does not renew it. A segmented final Proof also shares the
+  existing receipt cancellation mask and overall two-second stop grace.
+
+Older peers continue exchanging small messages in their original format. If a
+mandatory manifest requires segmentation and the receiver does not accept it,
+the sender fails before sending file data. Before accepting file data or
+publishing files, the receiver also counts the successful receipt's actual
+destination paths, including JSON escaping and applicable header metadata.
+An oversized final path list is refused under the negotiated 16 MiB limit or
+the legacy one-frame limit. Already-in-sync receipts carry no newly committed
+paths and retain their existing no-op behavior.
+
+This profile changes framing, not trust: plaintext TCP remains unauthenticated.
+Use an authenticated tunnel, such as `atp pull`'s owned SSH reverse tunnel, or
+an authenticated transport when the network is not trusted. RQ and native QUIC
+control framing do not acquire this TCP extension automatically.
 
 ### Negotiated compression (optional)
 
@@ -89,23 +137,32 @@ than sending raw without saying so (br-asupersync-t1fblr.18).
 
 ## Integrity (fail-closed)
 
-The receiver buffers each declared entry in memory, validates the completed
-transfer, and only then writes verified bytes to the destination with
-`crate::fs::write_atomic`. Before allocating buffers it rejects manifests whose
-declared total, per-entry sum, entry count, entry ordering, relative paths, or
-single-file/directory shape are invalid.
+The receiver streams entries into private staging files with bounded data
+buffers. Before creating staging or publishing content it rejects manifests
+whose declared total, per-entry sum, entry count, entry ordering, relative paths,
+or single-file/directory shape are invalid. Large control messages have their
+own aggregate memory bound; accepting a large manifest does not buffer all file
+contents in memory.
 
 After the byte stream completes it:
 1. finalizes each entry's SHA-256 and compares to the manifest (`sha_ok`);
-2. computes the same flat Merkle root from borrowed receive buffers, without
-   cloning each buffer into an owned `ObjectGraph`, and compares it to
-   `manifest.merkle_root_hex` (`merkle_ok`);
-3. only if both hold, atomically writes each destination path and reports
-   `committed = true`.
+2. computes the same flat Merkle root from entry digests and compares it to
+   `manifest.merkle_root_hex`, also checking the negotiated logical-file
+   commitment when present (`merkle_ok`);
+3. verifies the metadata commitment, syncs staged regular-file content, and
+   publishes each verified file by atomic rename, syncing destination
+   directories before reporting `committed = true`.
 
-Any mismatch, short read, oversize entry, unreachable peer, rejected handshake,
-invalid manifest, or protocol timeout is a hard error — the CLI exits non-zero
-and the destination is untouched. There is no success path that moves zero bytes.
+Content or manifest verification failure prevents publication. Publication is
+atomic per regular file, not rollback-atomic across the entire directory:
+a filesystem failure or cancellation during the commit phase can leave a
+partially published tree. An error after successful publication can also mean
+that the final receipt was not delivered. The additive
+`receive_once_with_outcome` and `receive_connection_with_outcome` APIs retain a
+complete local `ReceiveReport` separately from `receipt_error`; legacy receive
+APIs continue returning the receipt error. A successful receipt write does not
+prove the sender received it. Empty files, empty directories, and verified
+already-in-sync transfers can legitimately complete without data frames.
 
 These checks protect against corruption, not against an attacker. The transport
 is plaintext and the manifest is unauthenticated, so an on-path attacker can
@@ -119,33 +176,38 @@ encrypted.
 
 ## Bounds and timeouts
 
-v1 is deliberately bounded while it remains a memory-buffered TCP transport:
+The TCP transport independently bounds data streaming and control messages:
 
 - Bulk `ObjectData` chunks default to 256 KiB so each data frame stays below the
   canonical `MAX_FRAME_SIZE`.
-- JSON control frames, including `ObjectManifest`, are preflighted against
-  `MAX_FRAME_SIZE`. Oversized manifests fail before send with an error that tells
-  callers to split or chunk the manifest/control payload.
+- JSON controls are bounded to 16 MiB per logical message, and each encoded
+  wire frame remains bounded by `MAX_FRAME_SIZE`. A mandatory manifest exceeding
+  the logical limit fails before connecting. Large messages require the
+  explicit negotiation above; smaller messages remain compatible with older
+  peers.
 - Optional fixed-chunk delta detail has its own admission within that same
   frame budget, including escaped paths and the negotiated Merkle commitment.
   If it cannot fit, the sender omits the delta manifest and uses the verified
   full-transfer stream. Large files and small configured chunks therefore do
   not require `--no-delta` merely to fit optional control data. This check runs
   before allocating the chunk list or reading the source a second time; the
-  selected manifest is preflighted before connecting. An oversized mandatory
-  file-list/metadata manifest remains an error.
-- A transfer defaults to a 4 GiB total-byte ceiling and 4 MiB initial receive
-  reservation per entry. Buffers grow only from real received bytes.
+  selected manifest is preflighted before connecting. Mandatory file lists and
+  metadata can use negotiated segmentation independently of that optional
+  delta-detail budget.
+- A transfer defaults to a 4 GiB total-byte ceiling. File contents stream to
+  staging on disk, while data buffers stay bounded by chunk geometry. Control
+  assembly grows only from actual received bytes up to its separate 16 MiB
+  ceiling; it does not preallocate a peer's claimed total.
 - One-shot `receive_once` applies an accept timeout. Connected peers must make
   progress within the idle timeout for handshake, manifest, data, proof, and
-  close operations.
+  close operations. Each logical segmented control shares one deadline.
 - Persistent `serve` accepts concurrently up to the configured active-connection
   limit, aborts and drains children on cancellation, and does not let one idle
   peer monopolize the listener.
 
-These bounds are operational guardrails, not throughput claims. Large directory
-transfers that exceed one JSON manifest frame need manifest chunking or a higher
-level split before they can be sent through v1.
+These bounds are operational guardrails, not throughput claims. Matching peers
+can transfer directories whose mandatory controls exceed one frame, within the
+aggregate limits. Larger logical controls still require splitting the transfer.
 
 ## Determinism
 

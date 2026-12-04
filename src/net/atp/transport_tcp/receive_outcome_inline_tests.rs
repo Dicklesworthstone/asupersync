@@ -461,3 +461,301 @@ fn failed_verification_returns_no_committed_outcome_and_publishes_nothing() {
     assert!(!run.destination.exists());
     assert_no_staging(run.destination.parent().unwrap());
 }
+
+// Linux permits a shared destination prefix long enough to make the receipt
+// exceed one frame with only a few hundred files. Other platforms can have a
+// smaller PATH_MAX; the framing tests cover their protocol independently.
+#[cfg(target_os = "linux")]
+mod segmented_receipt {
+    use super::*;
+
+    const FILES: usize = 384;
+    const FAULT_TEXT: &str = "second Proof fragment failed after verified publication";
+
+    #[derive(Clone, Default, Debug)]
+    struct Witness {
+        proof_frames_started: usize,
+        proof_frames_delivered: usize,
+        total_payload_bytes: usize,
+        published_before_proof: bool,
+    }
+
+    /// Fail the second complete Proof frame, after the first fragment has
+    /// actually been written to TCP. No synthetic receipt or filesystem result
+    /// is injected: both protocol engines and publication remain unchanged.
+    struct FailSecondProof {
+        stream: TcpStream,
+        publications: Vec<(PathBuf, [u8; 8])>,
+        witness: Arc<Mutex<Witness>>,
+        remaining: usize,
+        proof: bool,
+        fail: bool,
+    }
+
+    impl crate::io::AsyncRead for FailSecondProof {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            task: &mut Context<'_>,
+            buf: &mut crate::io::ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.get_mut().stream).poll_read(task, buf)
+        }
+    }
+
+    impl crate::io::AsyncWrite for FailSecondProof {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            task: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let this = self.get_mut();
+            if this.remaining == 0 {
+                let mut bytes = BytesMut::from(buf);
+                let frame = AtpFrameCodec::new()
+                    .decode(&mut bytes)
+                    .expect("decode actual receiver frame")
+                    .expect("FrameTransport starts a write with a complete frame");
+                assert!(bytes.is_empty());
+                assert!(buf.len() as u64 <= MAX_FRAME_SIZE);
+                this.remaining = buf.len();
+                this.proof = frame.frame_type() == FrameType::Proof;
+                if this.proof {
+                    let extension = frame
+                        .header
+                        .extensions
+                        .get(&control::CONTROL_FRAGMENT_EXTENSION)
+                        .expect("large Proof must carry the negotiated fragment extension");
+                    assert_eq!(extension.len(), 9);
+                    assert_eq!(extension[0], 1);
+                    let total = u32::from_be_bytes(extension[1..5].try_into().unwrap()) as usize;
+                    let offset = u32::from_be_bytes(extension[5..9].try_into().unwrap()) as usize;
+                    let mut witness = this.witness.lock().unwrap();
+                    witness.proof_frames_started += 1;
+                    assert!(total as u64 > MAX_FRAME_SIZE);
+                    assert_eq!(frame.payload().len(), control::CONTROL_FRAGMENT_BYTES);
+                    if witness.proof_frames_started == 1 {
+                        assert_eq!(offset, 0);
+                        for (path, expected) in &this.publications {
+                            assert_eq!(std::fs::read(path).unwrap(), expected.as_slice());
+                        }
+                        let committed_root = this.publications[0].0.parent().unwrap();
+                        assert_no_staging(committed_root);
+                        assert_no_staging(committed_root.parent().unwrap());
+                        witness.published_before_proof = true;
+                        witness.total_payload_bytes = total;
+                    } else {
+                        assert_eq!(witness.proof_frames_started, 2);
+                        assert_eq!(witness.proof_frames_delivered, 1);
+                        assert_eq!(total, witness.total_payload_bytes);
+                        assert_eq!(offset, control::CONTROL_FRAGMENT_BYTES);
+                        this.fail = true;
+                    }
+                }
+            }
+            if this.fail {
+                return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, FAULT_TEXT)));
+            }
+            match Pin::new(&mut this.stream).poll_write(task, buf) {
+                Poll::Ready(Ok(written)) => {
+                    this.remaining -= written;
+                    if this.proof && this.remaining == 0 {
+                        this.witness.lock().unwrap().proof_frames_delivered += 1;
+                    }
+                    Poll::Ready(Ok(written))
+                }
+                other => other,
+            }
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, task: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.get_mut().stream).poll_flush(task)
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, task: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.get_mut().stream).poll_shutdown(task)
+        }
+    }
+
+    struct Run {
+        joined: Result<Result<ReceiveOutcome, TransportError>, crate::runtime::JoinError>,
+        sent: Result<SendReport, TransportError>,
+        witness: Witness,
+        publications: Vec<(PathBuf, [u8; 8])>,
+    }
+
+    fn transfer(entry: ReceiveEntry) -> Run {
+        let root = retained_root();
+        let source = root.join("receipt-tree");
+        std::fs::create_dir(&source).unwrap();
+        let mut destination = root.join("inbox");
+        // One common prefix makes the committed-path list large; the source
+        // manifest itself remains far below the original one-frame ceiling.
+        while destination.as_os_str().as_encoded_bytes().len() < 3000 {
+            destination.push("d".repeat(180));
+        }
+        std::fs::create_dir_all(&destination).unwrap();
+        let committed_root = destination.join("receipt-tree");
+        let mut publications = Vec::with_capacity(FILES);
+        for index in 0..FILES {
+            let name = format!("file-{index:04}.bin");
+            let bytes = (index as u64).to_be_bytes();
+            std::fs::write(source.join(&name), bytes).unwrap();
+            publications.push((committed_root.join(name), bytes));
+        }
+        let receipt_paths: Vec<_> = publications
+            .iter()
+            .map(|(path, _)| path.to_string_lossy().into_owned())
+            .collect();
+        assert!(serialized_json_size(&receipt_paths).unwrap() as u64 > MAX_FRAME_SIZE);
+        eprintln!(
+            "segmented receipt outcome entry={entry:?} files={FILES} retained={}",
+            root.display()
+        );
+        let config = TransferConfig {
+            metadata_policy: MetadataPolicy::portable(),
+            enable_delta: false,
+            accept_timeout: Duration::from_secs(30),
+            idle_timeout: Duration::from_secs(30),
+            ..TransferConfig::default()
+        };
+        let sender_config = config.clone();
+        let (address_tx, address_rx) = mpsc::channel();
+        let sender = std::thread::spawn(move || {
+            let address = address_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+            let runtime = crate::runtime::RuntimeBuilder::current_thread()
+                .build()
+                .unwrap();
+            runtime.block_on(runtime.handle().spawn(async move {
+                let cx = Cx::current().unwrap();
+                send_path(
+                    &cx,
+                    address,
+                    &source,
+                    sender_config,
+                    "segmented-proof-sender",
+                )
+                .await
+            }))
+        });
+        let witness = Arc::new(Mutex::new(Witness::default()));
+        let receiver_witness = Arc::clone(&witness);
+        let receiver_publications = publications.clone();
+        let runtime = crate::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let joined = runtime.block_on(runtime.handle().spawn(async move {
+            let cx = Cx::current().unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            address_tx.send(listener.local_addr().unwrap()).unwrap();
+            let mut receive = cx
+                .spawn(move |child| async move {
+                    let (stream, peer) = with_transport_timeout(
+                        &child,
+                        config.accept_timeout,
+                        "accept segmented receipt sender",
+                        listener.accept(),
+                    )
+                    .await?;
+                    let transport = FrameTransport::new(FailSecondProof {
+                        stream,
+                        publications: receiver_publications,
+                        witness: receiver_witness,
+                        remaining: 0,
+                        proof: false,
+                        fail: false,
+                    });
+                    if matches!(entry, ReceiveEntry::Legacy) {
+                        receive_on_transport(
+                            &child,
+                            transport,
+                            peer,
+                            &destination,
+                            config,
+                            "legacy-segmented-receiver",
+                        )
+                        .await
+                        .map(|report| ReceiveOutcome {
+                            report,
+                            receipt_error: None,
+                        })
+                    } else {
+                        receive_on_transport_with_outcome(
+                            &child,
+                            transport,
+                            peer,
+                            &destination,
+                            config,
+                            "segmented-outcome-receiver",
+                        )
+                        .await
+                    }
+                })
+                .unwrap();
+            receive.join(&cx).await
+        }));
+        let sent = sender.join().expect("real segmented sender thread");
+        let witness = witness.lock().unwrap().clone();
+        Run {
+            joined,
+            sent,
+            witness,
+            publications,
+        }
+    }
+
+    fn assert_fault_reached_after_complete_publication(run: &Run) {
+        assert!(run.witness.published_before_proof);
+        assert_eq!(run.witness.proof_frames_started, 2);
+        assert_eq!(run.witness.proof_frames_delivered, 1);
+        assert!(run.witness.total_payload_bytes as u64 > MAX_FRAME_SIZE);
+        assert!(run.sent.is_err(), "partial Proof is not sender success");
+        for (path, expected) in &run.publications {
+            assert_eq!(std::fs::read(path).unwrap(), expected.as_slice());
+        }
+        let committed_root = run.publications[0].0.parent().unwrap();
+        assert_no_staging(committed_root);
+        assert_no_staging(committed_root.parent().unwrap());
+    }
+
+    #[test]
+    fn outcome_retains_every_committed_file_after_second_proof_fragment_fails() {
+        let run = transfer(ReceiveEntry::Outcome);
+        assert_fault_reached_after_complete_publication(&run);
+        let outcome = run
+            .joined
+            .expect("receive task joined")
+            .expect("local commit");
+        assert!(outcome.report.committed);
+        assert_eq!(outcome.report.files as usize, FILES);
+        assert_eq!(outcome.report.bytes_received, (FILES * 8) as u64);
+        assert!(!outcome.report.transfer_id.is_empty());
+        assert_eq!(
+            outcome.report.committed_paths,
+            run.publications
+                .into_iter()
+                .map(|(path, _)| path)
+                .collect::<Vec<_>>()
+        );
+        assert!(matches!(
+            outcome.receipt_error.as_ref(),
+            Some(TransportError::Io(error))
+                if error.kind() == io::ErrorKind::BrokenPipe && error.to_string() == FAULT_TEXT
+        ));
+        assert!(matches!(
+            outcome.into_result(),
+            Err(TransportError::Io(error))
+                if error.kind() == io::ErrorKind::BrokenPipe && error.to_string() == FAULT_TEXT
+        ));
+    }
+
+    #[test]
+    fn legacy_receive_preserves_second_proof_fragment_error_after_complete_publication() {
+        let run = transfer(ReceiveEntry::Legacy);
+        assert_fault_reached_after_complete_publication(&run);
+        assert!(matches!(
+            run.joined,
+            Ok(Err(TransportError::Io(error)))
+                if error.kind() == io::ErrorKind::BrokenPipe && error.to_string() == FAULT_TEXT
+        ));
+    }
+}

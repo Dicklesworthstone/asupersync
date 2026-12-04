@@ -434,6 +434,44 @@ fn sender_manifest_reserves_the_negotiated_header_at_the_exact_frame_limit() {
 }
 
 #[test]
+fn receipt_preflight_accounts_for_destination_prefixes_and_json_escaping() {
+    let manifest = manifest_with((0..512).map(|index| entry(index, 1)).collect(), 512);
+    sender_manifest_frame(&manifest).expect("the source manifest fits a legacy frame");
+    let destination = PathBuf::from("prefix-".repeat(310));
+    assert!(matches!(
+        preflight_receive_receipt(&destination, &manifest, false, None),
+        Err(TransportError::Frame(message)) if message.contains("Proof") && message.contains("negotiat")
+    ));
+    preflight_receive_receipt(&destination, &manifest, true, Some(&"ab".repeat(32)))
+        .expect("negotiated segmentation accommodates the repeated destination prefix");
+
+    // A control character takes six JSON bytes. Its raw path length alone is
+    // below the frame ceiling, so only serialized-byte accounting rejects it.
+    let escaped_destination = PathBuf::from("\u{0001}".repeat(400));
+    assert!(matches!(
+        preflight_receive_receipt(&escaped_destination, &manifest, false, None),
+        Err(TransportError::Frame(_))
+    ));
+    preflight_receive_receipt(&escaped_destination, &manifest, true, None).unwrap();
+}
+
+#[test]
+fn receipt_preflight_enforces_the_aggregate_bound_before_publication() {
+    let manifest = manifest_with((0..6144).map(|index| entry(index, 0)).collect(), 0);
+    sender_manifest_frame(&manifest).expect("the mandatory source manifest still fits one frame");
+    let destination = PathBuf::from("destination-prefix/".repeat(170));
+    assert!(matches!(
+        preflight_receive_receipt(&destination, &manifest, true, None),
+        Err(TransportError::Frame(message)) if message.contains("bounded control-message limit")
+    ));
+
+    // An empty directory still publishes its root and returns that path.
+    let empty = manifest_with(Vec::new(), 0);
+    let oversized_root = PathBuf::from("x".repeat(control::MAX_CONTROL_BYTES));
+    assert!(preflight_receive_receipt(&oversized_root, &empty, true, None).is_err());
+}
+
+#[test]
 fn delta_object_request_uses_live_tcp_object_request_frame() {
     let request = DeltaObjectRequest {
         mode: DeltaWireMode::AlreadyInSync,

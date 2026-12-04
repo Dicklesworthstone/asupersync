@@ -554,6 +554,9 @@ struct FrameTransport<S> {
     /// Supplemental, negotiated v2 commitment from this transfer's manifest.
     /// Legacy payload roots and resume/delta identities remain unchanged.
     expected_merkle_v2: Option<String>,
+    /// Both peers accepted bounded segmentation of JSON control messages.
+    /// Data frames and the canonical per-frame limit remain unchanged.
+    control_segments: bool,
     /// What the sender asked for, which decides the chunks it tries to
     /// compress once a codec is agreed (br-asupersync-t1fblr.24).
     compression: CompressionMode,
@@ -583,6 +586,7 @@ where
             decode,
             chunk_codec: None,
             expected_merkle_v2: None,
+            control_segments: false,
             compression: CompressionMode::Off,
             compression_parallelism: codec::DEFAULT_COMPRESSION_PARALLELISM,
             bandwidth: BandwidthLimiter::default(),
@@ -641,6 +645,7 @@ where
                 .decode(&mut self.rbuf)
                 .map_err(|e| TransportError::Frame(e.to_string()))?
             {
+                control::validate_frame_marker(&frame, self.control_segments)?;
                 return Ok(frame);
             }
             let mut tmp = vec![0u8; 65536];
@@ -2189,6 +2194,7 @@ fn sender_manifest_payload_limit() -> Result<usize, TransportError> {
 /// Validate the chosen manifest before consuming a receiver connection. A
 /// mandatory manifest that cannot fit remains an error; optional chunk detail
 /// is declined separately rather than turning a valid full send into an error.
+#[cfg(test)]
 fn sender_manifest_frame(manifest: &TransferManifest) -> Result<Frame, TransportError> {
     let limit = sender_manifest_payload_limit()?;
     let size = serialized_json_size(manifest)?;
@@ -3045,11 +3051,84 @@ async fn append_receiver_delta_chunks(
     }
 }
 
+/// Prove that a successful receipt can be represented before accepting data or
+/// publishing files. Destination prefixes repeat in `committed_paths`, so the
+/// manifest's byte budget alone cannot bound the final Proof. Count the JSON
+/// without allocating a second list of all destination paths.
+fn preflight_receive_receipt(
+    dest_dir: &Path,
+    manifest: &TransferManifest,
+    control_segments: bool,
+    merkle_v2_root: Option<&str>,
+) -> Result<(), TransportError> {
+    let receipt = ReceiveReceipt {
+        committed: true,
+        bytes_received: manifest.total_bytes,
+        files: u32::try_from(manifest.entries.len()).unwrap_or(u32::MAX),
+        sha_ok: true,
+        merkle_ok: true,
+        symbols_accepted: 0,
+        feedback_rounds: 0,
+        decode_count: 0,
+        decode_micros: 0,
+        reason: None,
+        committed_paths: Vec::new(),
+    };
+    let mut size = serialized_json_size(&receipt)?;
+    let base = safe_base_for_root_name(dest_dir, &manifest.root_name)?;
+    let mut paths = 0usize;
+    let mut admit_path = |path: &Path| -> Result<(), TransportError> {
+        let path_size = serialized_json_size(&path.display().to_string())?;
+        size = size
+            .checked_add(path_size)
+            .and_then(|size| size.checked_add(usize::from(paths != 0)))
+            .ok_or_else(|| TransportError::Frame("Proof JSON byte count overflow".into()))?;
+        paths += 1;
+        if size > control::MAX_CONTROL_BYTES {
+            return Err(TransportError::Frame(format!(
+                "successful Proof JSON needs more than {} bytes; destination paths exceed the bounded control-message limit",
+                control::MAX_CONTROL_BYTES,
+            )));
+        }
+        Ok(())
+    };
+    if manifest.is_directory && manifest.entries.is_empty() {
+        admit_path(&base)?;
+    }
+    for entry in &manifest.entries {
+        if manifest.is_directory {
+            admit_path(&join_relative(&base, &entry.rel_path)?)?;
+        } else {
+            admit_path(&base)?;
+        }
+    }
+    if !control_segments {
+        let mut envelope = Frame::empty(FrameType::Proof)
+            .map_err(|error| TransportError::Frame(error.to_string()))?;
+        envelope.header = crate::net::atp::protocol::frames::FrameHeader::new(
+            ProtocolVersion::CURRENT,
+            FrameType::Proof,
+            size as u64,
+        )
+        .map_err(|error| TransportError::Frame(error.to_string()))?;
+        if let Some(root) = merkle_v2_root {
+            merkle::attach_root_v2(&mut envelope, root)
+                .map_err(|error| TransportError::Frame(error.to_string()))?;
+        }
+        if size.saturating_add(envelope.header.encoded_len()) as u64 > MAX_FRAME_SIZE {
+            return Err(TransportError::Frame(format!(
+                "successful Proof JSON needs {size} bytes; peer did not negotiate control segmentation"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Polls of a receipt send that keep the receive's cancellation masked.
 ///
-/// A receipt is one Proof frame of at most [`MAX_FRAME_SIZE`] bytes plus an
-/// empty Close frame, so a healthy send needs a handful of polls. Each frame's
-/// send is also bounded in time by `idle_timeout`.
+/// A receipt is one bounded logical Proof, possibly segmented after negotiation,
+/// plus an empty Close frame. The entire Proof send shares one `idle_timeout`
+/// and one cancellation mask; fragmentation never renews either budget.
 const RECEIPT_MASKED_POLLS: u32 = 1024;
 
 /// How long a receipt send may continue once the receive has been asked to
@@ -3080,13 +3159,13 @@ async fn send_receipt_and_close<S>(
 where
     S: AsyncReadExt + AsyncWriteExt + Unpin,
 {
-    let mut proof = json_frame(FrameType::Proof, receipt)?;
+    let mut proof = control::ControlMessage::new(FrameType::Proof, receipt)?;
     if receipt.committed
         && let Some(root) = transport.expected_merkle_v2.as_deref()
     {
         // A successful negotiated receipt names the commitment verified before
         // publication. A missing or different root is not success to the sender.
-        merkle::attach_root_v2(&mut proof, root)
+        merkle::attach_root_v2(&mut proof.frame, root)
             .map_err(|error| TransportError::Frame(error.to_string()))?;
     }
     let mut send = std::pin::pin!(crate::combinator::try_commit_section(
@@ -3097,7 +3176,7 @@ where
                 cx,
                 config.idle_timeout,
                 "send proof",
-                transport.send(&proof),
+                transport.send_control(&proof),
             )
             .await?;
             let close =
@@ -4219,10 +4298,10 @@ pub async fn send_path_with_options(
         delta_manifest: None,
     };
 
-    // The base manifest is mandatory. Optional delta detail must not make an
-    // otherwise valid streaming transfer exceed the control frame limit.
-    // Preflight and cache the final wire before connecting to a one-shot peer.
-    let mut manifest_frame = sender_manifest_frame(&manifest)?;
+    // Preflight the mandatory file list against the bounded logical-message
+    // limit before connecting. A peer must explicitly accept segmentation
+    // before an oversized control message is sent to it.
+    let mut manifest_control = control::ControlMessage::new(FrameType::ObjectManifest, &manifest)?;
     if config.enable_delta {
         manifest.delta_manifest = build_delta_manifest_from_entries(
             cx,
@@ -4233,7 +4312,7 @@ pub async fn send_path_with_options(
         )
         .await?;
         if manifest.delta_manifest.is_some() {
-            manifest_frame = sender_manifest_frame(&manifest)?;
+            manifest_control = control::ControlMessage::new(FrameType::ObjectManifest, &manifest)?;
         }
     }
 
@@ -4255,6 +4334,7 @@ pub async fn send_path_with_options(
         },
     )?;
     merkle::offer_v2(&mut hello);
+    control::offer(&mut hello);
     let offer = codec::local_offer(options.compression, config.chunk_size);
     transport.compression = options.compression;
     transport.compression_parallelism = options.compression_parallelism;
@@ -4292,6 +4372,7 @@ pub async fn send_path_with_options(
     }
     let merkle_v2 = merkle::accepted_v2(&ack_frame)
         .map_err(|error| TransportError::Frame(error.to_string()))?;
+    transport.control_segments = control::accepted(&ack_frame)?;
     // Compress only after an accept that fits what this sender offered.
     transport.chunk_codec = offer.and_then(|offer| {
         ack_frame
@@ -4307,7 +4388,7 @@ pub async fn send_path_with_options(
         let root = crate::net::atp::transport_common::streaming::flat_merkle_root_v2_from_digests(
             &digests,
         )?;
-        merkle::attach_root_v2(&mut manifest_frame, &root)
+        merkle::attach_root_v2(&mut manifest_control.frame, &root)
             .map_err(|error| TransportError::Frame(error.to_string()))?;
         Some(root)
     } else {
@@ -4317,23 +4398,19 @@ pub async fn send_path_with_options(
         cx,
         config.idle_timeout,
         "send manifest",
-        transport.send(&manifest_frame),
+        transport.send_control(&manifest_control),
     )
     .await?;
-    let request_frame = with_transport_timeout(
+    drop(manifest_control);
+    let request_control = with_transport_timeout(
         cx,
         config.idle_timeout,
         "receive object request",
-        transport.recv(),
+        transport.recv_control(FrameType::ObjectRequest),
     )
     .await?;
-    if request_frame.frame_type() != FrameType::ObjectRequest {
-        return Err(TransportError::Unexpected {
-            got: request_frame.frame_type(),
-            expected: "ObjectRequest",
-        });
-    }
-    let delta_request: DeltaObjectRequest = parse_json(&request_frame)?;
+    let delta_request: DeltaObjectRequest = request_control.parse()?;
+    drop(request_control);
     sender_validation::validate_request(&manifest, &delta_request)?;
 
     // Bulk data, entry by entry — second streaming pass. For a delta request,
@@ -4386,15 +4463,14 @@ pub async fn send_path_with_options(
         transport.send(&complete),
     )
     .await?;
-    let receipt_frame =
-        with_transport_timeout(cx, config.idle_timeout, "receive proof", transport.recv()).await?;
-    if receipt_frame.frame_type() != FrameType::Proof {
-        return Err(TransportError::Unexpected {
-            got: receipt_frame.frame_type(),
-            expected: "Proof receipt",
-        });
-    }
-    let receipt: ReceiveReceipt = parse_json(&receipt_frame)?;
+    let receipt_control = with_transport_timeout(
+        cx,
+        config.idle_timeout,
+        "receive proof",
+        transport.recv_control(FrameType::Proof),
+    )
+    .await?;
+    let receipt: ReceiveReceipt = receipt_control.parse()?;
 
     let close = Frame::empty(FrameType::Close).map_err(|e| TransportError::Frame(e.to_string()))?;
     let _ = with_transport_timeout(
@@ -4406,7 +4482,7 @@ pub async fn send_path_with_options(
     .await;
 
     sender_validation::validate_receipt(&manifest, bytes_sent, &receipt)?;
-    let proof_root = merkle::expected_root_v2(&receipt_frame, merkle_v2)
+    let proof_root = merkle::expected_root_v2(&receipt_control.frame, merkle_v2)
         .map_err(|error| TransportError::Frame(error.to_string()))?;
     if proof_root != expected_merkle_v2 {
         return Err(TransportError::Integrity(
@@ -4426,6 +4502,7 @@ pub async fn send_path_with_options(
     })
 }
 
+mod control;
 mod delta_manifest_validation;
 mod delta_storage;
 #[cfg(feature = "zstd")]
@@ -5041,6 +5118,7 @@ where
         },
     )?;
     let merkle_v2 = accepted && merkle::accept_v2(&hello_frame, &mut handshake_ack);
+    transport.control_segments = accepted && control::accept(&hello_frame, &mut handshake_ack);
     // Accept a compression offer this build can decode. Senders that predate
     // compression make no offer and get no accept, so they stay raw.
     if accepted {
@@ -5073,22 +5151,17 @@ where
     }
 
     // Manifest.
-    let manifest_frame = with_transport_timeout(
+    let manifest_control = with_transport_timeout(
         cx,
         config.idle_timeout,
         "receive manifest",
-        transport.recv(),
+        transport.recv_control(FrameType::ObjectManifest),
     )
     .await?;
-    if manifest_frame.frame_type() != FrameType::ObjectManifest {
-        return Err(TransportError::Unexpected {
-            got: manifest_frame.frame_type(),
-            expected: "ObjectManifest",
-        });
-    }
-    let manifest: TransferManifest = parse_json(&manifest_frame)?;
-    transport.expected_merkle_v2 = merkle::expected_root_v2(&manifest_frame, merkle_v2)
+    let manifest: TransferManifest = manifest_control.parse()?;
+    transport.expected_merkle_v2 = merkle::expected_root_v2(&manifest_control.frame, merkle_v2)
         .map_err(|error| TransportError::Frame(error.to_string()))?;
+    drop(manifest_control);
     // The manifest is attacker-controlled — validate its bounds before
     // allocating any receive buffers.
     validate_manifest(&manifest, &config)?;
@@ -5102,14 +5175,24 @@ where
         transport.expected_merkle_v2.as_deref(),
     )
     .await?;
-    let request_frame = json_frame(FrameType::ObjectRequest, &delta_state.request)?;
+    if delta_state.request.mode != DeltaWireMode::AlreadyInSync {
+        preflight_receive_receipt(
+            dest_dir,
+            &manifest,
+            transport.control_segments,
+            transport.expected_merkle_v2.as_deref(),
+        )?;
+    }
+    let request_control =
+        control::ControlMessage::new(FrameType::ObjectRequest, &delta_state.request)?;
     with_transport_timeout(
         cx,
         config.idle_timeout,
         "send object request",
-        transport.send(&request_frame),
+        transport.send_control(&request_control),
     )
     .await?;
+    drop(request_control);
     match delta_state.request.mode {
         DeltaWireMode::AlreadyInSync => {
             let complete = with_transport_timeout(

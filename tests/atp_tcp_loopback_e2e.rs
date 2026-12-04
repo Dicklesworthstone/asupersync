@@ -49,6 +49,16 @@ fn spawn_receiver(
     SocketAddr,
     thread::JoinHandle<Result<ReceiveReport, TransportError>>,
 ) {
+    spawn_receiver_with_config(dest_dir, TransferConfig::default())
+}
+
+fn spawn_receiver_with_config(
+    dest_dir: PathBuf,
+    config: TransferConfig,
+) -> (
+    SocketAddr,
+    thread::JoinHandle<Result<ReceiveReport, TransportError>>,
+) {
     let (addr_tx, addr_rx) = mpsc::channel::<SocketAddr>();
     let handle = thread::spawn(move || {
         let runtime = RuntimeBuilder::multi_thread()
@@ -59,14 +69,7 @@ fn spawn_receiver(
             let listener = TcpListener::bind("127.0.0.1:0").await?;
             let addr = listener.local_addr()?;
             addr_tx.send(addr).expect("send addr");
-            receive_once(
-                &cx,
-                &listener,
-                &dest_dir,
-                TransferConfig::default(),
-                "receiver",
-            )
-            .await
+            receive_once(&cx, &listener, &dest_dir, config, "receiver").await
         }))
     });
     let addr = addr_rx.recv().expect("receiver bound address");
@@ -89,6 +92,85 @@ fn run_sender_with_config(
         let cx = Cx::current().expect("sender cx");
         send_path(&cx, addr, &source, config, "sender").await
     }))
+}
+
+#[test]
+fn large_directory_roundtrip_segments_manifest_and_receipt() {
+    use asupersync::atp::object::MetadataPolicy;
+    use asupersync::net::atp::protocol::frames::MAX_FRAME_SIZE;
+    use std::time::Duration;
+
+    const FILES: u32 = 8192;
+    let root = unique_tmp("segmented_tree");
+    let source = root.join("project");
+    let destination = root.join("inbox");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::create_dir_all(&destination).unwrap();
+    let names: Vec<String> = (0..FILES)
+        .map(|index| format!("{index:04x}-{}.bin", "f".repeat(119)))
+        .collect();
+    assert!(names.iter().all(|name| name.len() == 128));
+    // The names alone exceed the unchanged wire-frame limit. This lower bound
+    // proves the mandatory manifest cannot fit even with portable metadata and
+    // no optional delta descriptors; it does not depend on a temporary path.
+    assert_eq!(MAX_FRAME_SIZE, 1024 * 1024);
+    assert!(serde_json::to_vec(&names).unwrap().len() as u64 > MAX_FRAME_SIZE);
+    for (index, name) in (0..FILES).zip(&names) {
+        std::fs::write(source.join(name), index.to_be_bytes()).unwrap();
+    }
+    let config = TransferConfig {
+        enable_delta: false,
+        metadata_policy: MetadataPolicy::portable(),
+        accept_timeout: Duration::from_secs(120),
+        idle_timeout: Duration::from_secs(120),
+        ..TransferConfig::default()
+    };
+    let (address, receiver) = spawn_receiver_with_config(destination.clone(), config.clone());
+    let sent = run_sender_with_config(address, source, config);
+    let received = receiver.join().expect("large-directory receiver thread");
+    let sent = sent.expect("negotiated large manifest and receipt must transfer");
+    let received = received.expect("every large-directory entry must commit");
+    assert!(sent.receipt.committed && sent.receipt.sha_ok && sent.receipt.merkle_ok);
+    assert!(received.committed);
+    assert_eq!(sent.files, FILES);
+    assert_eq!(received.files, FILES);
+    assert_eq!(sent.bytes_sent, u64::from(FILES) * 4);
+    assert_eq!(received.bytes_received, u64::from(FILES) * 4);
+    assert_eq!(sent.transfer_id, received.transfer_id);
+    // This is the actual receiver-generated receipt, so a repair that chunks
+    // only ObjectManifest still fails after publishing all of these files.
+    let receipt_bytes = serde_json::to_vec(&sent.receipt).unwrap().len();
+    assert!(receipt_bytes as u64 > MAX_FRAME_SIZE);
+    let expected_paths: Vec<PathBuf> = names
+        .iter()
+        .map(|name| destination.join("project").join(name))
+        .collect();
+    assert_eq!(received.committed_paths, expected_paths);
+    assert_eq!(
+        sent.receipt.committed_paths,
+        expected_paths
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect::<Vec<_>>(),
+    );
+    for (index, path) in (0..FILES).zip(&expected_paths) {
+        assert_eq!(std::fs::read(path).unwrap(), index.to_be_bytes());
+    }
+    assert!(std::fs::read_dir(&destination).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".atp-staging-")
+    }));
+    eprintln!(
+        "bead=asupersync-bi2462.63 scenario=large-directory-control-segmentation \
+         files={FILES} payload_bytes={} receipt_json_bytes={receipt_bytes} \
+         frame_limit={MAX_FRAME_SIZE} retained={}",
+        u64::from(FILES) * 4,
+        root.display(),
+    );
+    preserve_artifact_root(&root);
 }
 
 #[test]
