@@ -18,7 +18,8 @@
 use asupersync::Cx;
 use asupersync::net::atp::protocol::PeerId;
 use asupersync::net::atp::sdk::{
-    AtpSdk, NativeSendProgress, NativeTransferClient, NativeTransferError, SessionConfig,
+    AtpSdk, NativeReceiveOutcome, NativeReceiveOutcomeTask, NativeSendProgress,
+    NativeTransferClient, NativeTransferError, SessionConfig,
 };
 use asupersync::net::atp::transport_common::{FilterRule, FilterSet};
 use asupersync::net::atp::transport_quic::native_link::{QuicClientTls, QuicServerTls};
@@ -34,15 +35,14 @@ use std::future::Future;
 use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 #[cfg(feature = "zstd")]
 use {
     asupersync::net::atp::sdk::native::NativeUploadOptions,
     asupersync::net::atp::transport_common::CompressionMode,
-    asupersync::net::atp::transport_quic::QuicSendOptions,
-    std::sync::atomic::AtomicBool,
+    asupersync::net::atp::transport_quic::QuicSendOptions, std::sync::atomic::AtomicBool,
     std::thread::JoinHandle,
 };
 
@@ -201,7 +201,10 @@ impl ObservedProgress {
             assert_eq!(progress.total_raw_bytes, previous.total_raw_bytes);
             assert!(progress.raw_bytes_queued > previous.raw_bytes_queued);
         } else {
-            assert_eq!(progress.raw_bytes_queued, 0, "first snapshot must start at zero");
+            assert_eq!(
+                progress.raw_bytes_queued, 0,
+                "first snapshot must start at zero"
+            );
         }
         self.saw_partial |=
             progress.raw_bytes_queued > 0 && progress.raw_bytes_queued < progress.total_raw_bytes;
@@ -212,7 +215,10 @@ impl ObservedProgress {
         let latest = self.latest.expect("native stream must publish progress");
         assert_eq!(latest.raw_bytes_queued, raw_bytes);
         assert_eq!(latest.total_raw_bytes, raw_bytes);
-        assert!(self.saw_partial, "the native stream skipped intermediate progress");
+        assert!(
+            self.saw_partial,
+            "the native stream skipped intermediate progress"
+        );
     }
 }
 
@@ -245,7 +251,10 @@ async fn transfer(
         let mut observed = observed.lock().unwrap();
         if let Some(previous) = observed.latest {
             assert!(
-                snapshot.raw_bytes_queued.saturating_sub(previous.raw_bytes_queued) <= read_bound,
+                snapshot
+                    .raw_bytes_queued
+                    .saturating_sub(previous.raw_bytes_queued)
+                    <= read_bound,
                 "source-stream progress exceeded the configured read bound: {previous:?} -> {snapshot:?}, bound {read_bound}",
             );
         }
@@ -300,6 +309,254 @@ fn assert_content(report: &ReceiveReport, destination: &Path, relative: &str, by
         bytes,
         "wrong committed bytes at {path:?}"
     );
+}
+
+#[test]
+fn native_sdk_receive_outcomes_preserve_verified_reports_and_retire_admission() {
+    for (workers, scoped) in [(1, false), (2, true)] {
+        let root = fixture("receive-outcome").canonicalize().unwrap();
+        let bytes = vec![0x5a; 128 * 1024 + 17];
+        let expected_bytes = u64::try_from(bytes.len()).unwrap();
+        let source = if scoped {
+            let tree = root.join("project");
+            std::fs::create_dir_all(tree.join("nested")).unwrap();
+            std::fs::write(tree.join("payload.bin"), &bytes).unwrap();
+            std::fs::write(tree.join("nested/empty.bin"), []).unwrap();
+            tree
+        } else {
+            let file = root.join("payload.bin");
+            std::fs::write(&file, &bytes).unwrap();
+            file
+        };
+        let destination = root.join("received");
+        let receive_root = destination.clone();
+        let report = run_native(workers, async move {
+            let cx = Cx::current().unwrap();
+            let scope = cx.scope();
+            let timeout = Duration::from_secs(20);
+            let sender = native_client("outcome-sender", sender_config("localhost", timeout), 1);
+            let receiver_client = native_client("outcome-receiver", receiver_config(timeout), 1);
+            let receiver = receiver_client
+                .bind_receiver(
+                    &cx,
+                    "127.0.0.1:0".parse().unwrap(),
+                    &receive_root,
+                    QuicReceiveOptions::default(),
+                )
+                .await
+                .expect("bind admitted outcome receiver");
+            let address = receiver.local_addr();
+            assert_eq!(receiver_client.active_transfers(), 1);
+            assert!(
+                UdpSocket::bind(address).is_err(),
+                "receiver owns its live socket"
+            );
+            assert!(matches!(
+                receiver_client
+                    .bind_receiver(
+                        &cx,
+                        "127.0.0.1:0".parse().unwrap(),
+                        &receive_root,
+                        QuicReceiveOptions::default(),
+                    )
+                    .await,
+                Err(NativeTransferError::CapacityExceeded { limit: 1 }),
+            ));
+            let observed = Arc::new(AtomicU64::new(0));
+            let observer = Arc::clone(&observed);
+            let receiving_client = receiver_client.clone();
+            let observe = move |progress: NativeSendProgress| {
+                if progress.raw_bytes_queued < progress.total_raw_bytes {
+                    // The sender has not queued all source bytes yet; a
+                    // terminal receive is impossible at this witnessed state.
+                    assert_eq!(receiving_client.active_transfers(), 1);
+                    assert!(UdpSocket::bind(address).is_err());
+                    observer.fetch_add(1, Ordering::Relaxed);
+                }
+            };
+            let (sent, received) = if scoped {
+                let mut receive: NativeReceiveOutcomeTask = receiver
+                    .spawn_with_outcome(&cx, &scope)
+                    .expect("scope owns outcome receive");
+                let mut send = sender
+                    .spawn_send_path_with_progress(&cx, &scope, address, source, observe)
+                    .expect("scope owns real sender");
+                let (sent, received) = zip(send.join(&cx), receive.join(&cx)).await;
+                (
+                    sent.expect("sender joined after retirement"),
+                    received.expect("receive outcome crossed canonical join"),
+                )
+            } else {
+                let mut receiving = Box::pin(receiver.receive_with_outcome(&cx));
+                let monitored = std::future::poll_fn(|task| {
+                    let state = receiving.as_mut().poll(task);
+                    if state.is_pending() {
+                        assert_eq!(
+                            receiver_client.active_transfers(),
+                            1,
+                            "admission must survive every pending native receive stage",
+                        );
+                    } else {
+                        assert_eq!(
+                            receiver_client.active_transfers(),
+                            0,
+                            "completed receive retires admission before its future is dropped",
+                        );
+                    }
+                    state
+                });
+                zip(
+                    sender.send_path_with_progress(&cx, address, &source, observe),
+                    monitored,
+                )
+                .await
+            };
+            assert_eq!(sender.active_transfers(), 0);
+            assert_eq!(receiver_client.active_transfers(), 0);
+            let rebound = UdpSocket::bind(address)
+                .expect("terminal native receive releases its actual endpoint");
+            drop(rebound);
+            let sent = sent.expect("sender received real verified proof");
+            let outcome: NativeReceiveOutcome = received.expect("verified local publication");
+            assert!(
+                outcome.receipt_error.is_none(),
+                "clean receipt write: {outcome:?}"
+            );
+            assert!(
+                outcome.cleanup_error.is_none(),
+                "clean native drain: {outcome:?}"
+            );
+            assert!(outcome.report.committed);
+            assert!(sent.receipt.committed && sent.receipt.sha_ok && sent.receipt.merkle_ok);
+            assert_eq!(outcome.report.transfer_id, sent.transfer_id);
+            assert_eq!(outcome.report.bytes_received, expected_bytes);
+            assert_eq!(outcome.report.files, if scoped { 2 } else { 1 });
+            assert_eq!(sent.receipt.files, outcome.report.files);
+            assert_eq!(sent.receipt.bytes_received, outcome.report.bytes_received);
+            if !scoped {
+                assert!(
+                    observed.load(Ordering::Relaxed) > 0,
+                    "live stream state witnessed"
+                );
+            }
+            outcome
+                .into_result()
+                .expect("legacy projection of clean outcome")
+        });
+        let mut expected_paths = if scoped {
+            vec![
+                destination.join("project/payload.bin"),
+                destination.join("project/nested/empty.bin"),
+            ]
+        } else {
+            vec![destination.join("payload.bin")]
+        };
+        let mut committed_paths = report.committed_paths.clone();
+        expected_paths.sort();
+        committed_paths.sort();
+        assert_eq!(committed_paths, expected_paths);
+        assert_content(&report, &destination, "payload.bin", &bytes);
+        if scoped {
+            assert_content(&report, &destination, "nested/empty.bin", &[]);
+        }
+    }
+}
+
+#[test]
+fn native_sdk_receive_outcome_pre_poll_cancel_and_spawn_refusal_release_resources() {
+    let root = fixture("receive-outcome-cancel").canonicalize().unwrap();
+    let destination = root.join("unpublished");
+    run_native(1, async move {
+        let cx = Cx::current().unwrap();
+        let scope = cx.scope();
+        let client = native_client("outcome-cancel", receiver_config(Duration::from_secs(2)), 1);
+        let receiver = client
+            .bind_receiver(
+                &cx,
+                "127.0.0.1:0".parse().unwrap(),
+                &destination,
+                QuicReceiveOptions::default(),
+            )
+            .await
+            .unwrap();
+        let address = receiver.local_addr();
+        let mut receive: NativeReceiveOutcomeTask =
+            receiver.spawn_with_outcome(&cx, &scope).unwrap();
+        // This current-thread owner has not yielded after spawn: the bound
+        // endpoint and admission belong to the unpolled child factory.
+        assert_eq!(client.active_transfers(), 1);
+        let reason = CancelReason::user("receive outcome cancelled before first poll");
+        receive.abort_with_reason(reason.clone());
+        match receive.join(&cx).await {
+            Err(JoinError::Cancelled(actual)) => assert_eq!(actual, reason),
+            other => panic!("expected exact pre-poll cancellation, got {other:?}"),
+        }
+        assert_eq!(client.active_transfers(), 0);
+        assert!(!destination.exists());
+        let rebound = UdpSocket::bind(address).expect("cancelled receive released its socket");
+        drop(rebound);
+
+        let receiver = client
+            .bind_receiver(&cx, address, &destination, QuicReceiveOptions::default())
+            .await
+            .expect("same admission and endpoint can be reused after cancellation");
+        let unbacked = Cx::for_testing();
+        let unavailable_scope = unbacked.scope();
+        assert!(matches!(
+            receiver.spawn_with_outcome(&unbacked, &unavailable_scope),
+            Err(NativeTransferError::Spawn(_)),
+        ));
+        assert_eq!(client.active_transfers(), 0);
+        assert!(!destination.exists());
+        let rebound = UdpSocket::bind(address).expect("refused spawn retired captured endpoint");
+        drop(rebound);
+    });
+}
+
+#[test]
+fn native_sdk_receive_outcome_configuration_refusal_precedes_publication() {
+    let root = fixture("receive-outcome-config").canonicalize().unwrap();
+    run_native(1, async move {
+        let cx = Cx::current().unwrap();
+        let scope = cx.scope();
+        let client = native_client("outcome-config", receiver_config(Duration::from_secs(2)), 1);
+        for scoped in [false, true] {
+            let destination = root.join(if scoped { "scoped" } else { "direct" });
+            let receiver = client
+                .bind_receiver(
+                    &cx,
+                    "127.0.0.1:0".parse().unwrap(),
+                    &destination,
+                    QuicReceiveOptions::new().with_delta_chunks(true),
+                )
+                .await
+                .unwrap();
+            let address = receiver.local_addr();
+            assert_eq!(client.active_transfers(), 1);
+            let result = if scoped {
+                let mut receive = receiver.spawn_with_outcome(&cx, &scope).unwrap();
+                receive
+                    .join(&cx)
+                    .await
+                    .expect("configuration refusal joined normally")
+            } else {
+                receiver.receive_with_outcome(&cx).await
+            };
+            assert!(matches!(
+                result,
+                Err(NativeTransferError::Transport(QuicTransportError::Config(message)))
+                    if message == "QUIC changed chunks require enable_delta and a strict delta control authentication context",
+            ));
+            assert!(
+                !destination.exists(),
+                "invalid options must not publish a destination"
+            );
+            assert_eq!(client.active_transfers(), 0);
+            let rebound =
+                UdpSocket::bind(address).expect("configuration refusal releases endpoint");
+            drop(rebound);
+        }
+    });
 }
 
 #[test]
@@ -708,7 +965,11 @@ fn native_sdk_send_operation_retains_real_receipts_and_progress() {
                 assert_eq!(sent.receipt.bytes_received, received.bytes_received);
                 assert_eq!(sent.receipt.files, received.files);
                 assert!(sent.receipt.committed && sent.receipt.sha_ok && sent.receipt.merkle_ok);
-                (sent.transfer_id.clone(), sent.receipt.clone(), sent.symbols_sent)
+                (
+                    sent.transfer_id.clone(),
+                    sent.receipt.clone(),
+                    sent.symbols_sent,
+                )
             };
             assert!(received.committed);
             if !filtered {
@@ -721,7 +982,9 @@ fn native_sdk_send_operation_retains_real_receipts_and_progress() {
                 assert_eq!(progress.total_raw_bytes, size);
             }
             for _ in 0..3 {
-                let terminal = operation.terminal().expect("terminal evidence remains visible");
+                let terminal = operation
+                    .terminal()
+                    .expect("terminal evidence remains visible");
                 assert!(terminal.join.is_ok());
                 let sent = terminal.outcome.as_ref().unwrap().as_ref().unwrap();
                 assert_eq!(sent.transfer_id, transfer_id);
@@ -732,8 +995,14 @@ fn native_sdk_send_operation_retains_real_receipts_and_progress() {
             let terminal = operation
                 .cancel_and_wait(CancelReason::user("already completed send"))
                 .await;
-            assert!(terminal.join.is_ok(), "late request changed a terminal result");
-            assert_eq!(terminal.outcome.as_ref().unwrap().as_ref().unwrap().receipt, receipt);
+            assert!(
+                terminal.join.is_ok(),
+                "late request changed a terminal result"
+            );
+            assert_eq!(
+                terminal.outcome.as_ref().unwrap().as_ref().unwrap().receipt,
+                receipt
+            );
             received
         });
         assert_content(&received, &destination, "payload.bin", &bytes);
@@ -767,7 +1036,10 @@ fn native_sdk_send_operation_pre_poll_cancellation_releases_reserved_admission()
         let reason = CancelReason::user("send operation cancelled before first poll");
         let terminal = operation.cancel_and_wait(reason.clone()).await;
         assert!(matches!(&terminal.join, Err(JoinError::Cancelled(actual)) if actual == &reason));
-        assert!(terminal.outcome.is_none(), "unpolled transport cannot return a result");
+        assert!(
+            terminal.outcome.is_none(),
+            "unpolled transport cannot return a result"
+        );
         assert_eq!(sender.active_transfers(), 0);
         assert!(operation.progress().is_none());
         assert!(operation.finish().await.outcome.is_none());
@@ -775,10 +1047,19 @@ fn native_sdk_send_operation_pre_poll_cancellation_releases_reserved_admission()
         let unavailable = Cx::for_testing();
         let unavailable_scope = unavailable.scope();
         assert!(matches!(
-            sender.open_send_path(&unavailable, &unavailable_scope, address, "unavailable-spawn"),
+            sender.open_send_path(
+                &unavailable,
+                &unavailable_scope,
+                address,
+                "unavailable-spawn"
+            ),
             Err(NativeTransferError::Spawn(_))
         ));
-        assert_eq!(sender.active_transfers(), 0, "spawn refusal leaked admission");
+        assert_eq!(
+            sender.active_transfers(),
+            0,
+            "spawn refusal leaked admission"
+        );
     });
 }
 
@@ -811,7 +1092,9 @@ fn native_sdk_send_operation_retains_source_refusal_without_network_or_progress(
             assert!(terminal.join.is_ok());
             assert!(matches!(
                 terminal.outcome.as_ref(),
-                Some(Err(NativeTransferError::Transport(QuicTransportError::Source(_))))
+                Some(Err(NativeTransferError::Transport(
+                    QuicTransportError::Source(_)
+                )))
             ));
             assert!(operation.terminal().is_some());
             assert!(operation.progress().is_none());

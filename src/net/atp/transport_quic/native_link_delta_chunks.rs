@@ -8,8 +8,8 @@ use super::super::{
 use super::{
     AsyncReadExt, BTreeSet, Cx, Duration, Frame, FrameType, Instant, NEEDMORE_PTO,
     NativeQuicFrameTransport, Ordering, PROOF_WAIT_LIVENESS_MULTIPLIER, Path, QUIC_STAGING_SEQ,
-    QuicConfig, QuicLink, QuicPreparedSource, QuicReceiveOptions, QuicStagedEntryReceive,
-    QuicStagingDirGuard, QuicTransportError, ReceiveReport, SendReport,
+    QuicConfig, QuicLink, QuicPreparedSource, QuicReceiveOptions, QuicReceiveOutcome,
+    QuicStagedEntryReceive, QuicStagingDirGuard, QuicTransportError, ReceiveReport, SendReport,
     TERMINAL_PROOF_RETRANSMIT_ATTEMPTS, TransferManifest, check_source_stream_control,
     commit_staged_entries, create_quic_staging_dir_guard, drive_native_source_stream_flush,
     erase_send, keep_peer_alive_while, needmore_pto_attempt_budget, queue_source_stream_frame,
@@ -480,6 +480,8 @@ async fn send_proof(
     proof: &QuicDeltaProof,
     config: &QuicConfig,
 ) -> Result<(), QuicTransportError> {
+    #[cfg(test)]
+    link.observe_outcome_proof(cx, &proof.receipt)?;
     control.send(cx, &mut link.conn, &json_frame(FrameType::Proof, proof)?)?;
     link.flush(cx).await?;
     let frames = link.last_flushed_stream_frames();
@@ -532,7 +534,7 @@ pub(super) async fn receive(
     plan: delta::ReceivePlan,
     manifest_frame: &Frame,
     request_frame: &Frame,
-) -> Result<ReceiveReport, QuicTransportError> {
+) -> Result<QuicReceiveOutcome, QuicTransportError> {
     cx.checkpoint().map_err(|_| QuicTransportError::Cancelled)?;
     delta::validate_request(manifest, &plan.request)?;
     if super::super::resume::selected(&plan.request) != plan.resume.is_some() {
@@ -571,7 +573,7 @@ pub(super) async fn receive(
         })
         .collect();
     let mut commit_started = false;
-    let result = async {
+    let mut result = async {
         let mut received = 0u64;
         for chunk in &plan.request.missing_chunks {
             let index = usize::try_from(chunk.entry_index).map_err(|_| {
@@ -675,8 +677,7 @@ pub(super) async fn receive(
         }
         receipt.bytes_received = received;
         let proof = make_quic_delta_proof(session, manifest, receipt.clone());
-        send_proof(cx, link, control, &proof, config).await?;
-        Ok(ReceiveReport {
+        let report = ReceiveReport {
             transfer_id: manifest.transfer_id.clone(),
             bytes_received: received,
             files: receipt.files,
@@ -687,6 +688,12 @@ pub(super) async fn receive(
             decode_micros: 0,
             committed_paths,
             peer: link.peer,
+        };
+        let receipt_error = send_proof(cx, link, control, &proof, config).await.err();
+        Ok(QuicReceiveOutcome {
+            report,
+            receipt_error,
+            cleanup_error: None,
         })
     }
     .await;
@@ -706,8 +713,26 @@ pub(super) async fn receive(
     match crate::fs::remove_dir_all(&staging_dir).await {
         Ok(()) => guard.disarm(),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => guard.disarm(),
-        Err(error) if result.is_ok() => return Err(delta::io_error(cx, error)),
-        Err(_) => {}
+        Err(error) => {
+            if let Ok(outcome) = &mut result {
+                outcome.cleanup_error = Some(if outcome.receipt_error.is_none() {
+                    delta::io_error(cx, error)
+                } else {
+                    // The legacy path ignored a secondary cleanup failure and
+                    // checked cancellation only for the primary Proof error.
+                    error.into()
+                });
+            }
+        }
+    }
+    // The legacy delta path normalizes a failed terminal Proof to cancellation
+    // after cleanup when the receive was stopped. Preserve that classification
+    // inside the retained outcome as well as on earlier outer errors.
+    if let Ok(outcome) = &mut result
+        && outcome.receipt_error.is_some()
+        && cx.checkpoint().is_err()
+    {
+        outcome.receipt_error = Some(QuicTransportError::Cancelled);
     }
     result.map_err(|error| {
         if cx.checkpoint().is_err() {

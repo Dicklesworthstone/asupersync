@@ -3081,6 +3081,42 @@ pub enum QuicTransportError {
     },
 }
 
+/// A completed, verified native QUIC publication and its later terminal work.
+///
+/// The outcome-returning native UDP receive APIs yield this value only after
+/// local publication has completed. Proof delivery and staging cleanup can
+/// still fail afterwards; those failures do not erase the owned receive report.
+/// Publication is atomic per file, not across an entire directory tree. An
+/// earlier publication error still returns `Err` and does not imply rollback.
+#[derive(Debug)]
+#[must_use = "inspect the committed report and its receipt and cleanup errors"]
+pub struct QuicReceiveOutcome {
+    /// The complete local publication observed before terminal Proof work.
+    pub report: ReceiveReport,
+    /// Failure while constructing, delivering or recovering the terminal Proof.
+    ///
+    /// `None` preserves the transport's existing bounded Proof completion
+    /// semantics; it is not an independent acknowledgement from the sender.
+    pub receipt_error: Option<QuicTransportError>,
+    /// Failure of cooperative staging-directory cleanup after publication.
+    ///
+    /// Existing best-effort file-close and connection-close behavior is
+    /// unchanged. The staging guard remains the cleanup backstop on failure.
+    pub cleanup_error: Option<QuicTransportError>,
+}
+
+impl QuicReceiveOutcome {
+    /// Recover the legacy receive result and its original error precedence.
+    /// Proof failure takes precedence over a subsequent cleanup failure.
+    pub fn into_result(self) -> Result<ReceiveReport, QuicTransportError> {
+        if let Some(error) = self.receipt_error.or(self.cleanup_error) {
+            Err(error)
+        } else {
+            Ok(self.report)
+        }
+    }
+}
+
 impl From<StreamingError> for QuicTransportError {
     fn from(err: StreamingError) -> Self {
         Self::Source(err.into_message())
@@ -12863,6 +12899,52 @@ pub async fn receive_path_with_options(
     let endpoint = native_link::bind_server_endpoint(cx, listen).await?;
     native_link::receive_on_endpoint_with_options(cx, endpoint, dest_dir, &config, peer_id, options)
         .await
+}
+
+/// [`receive_path`] retaining verified local publication when later Proof
+/// delivery or staging cleanup fails. Inspect both terminal error fields.
+#[cfg(feature = "tls")]
+pub async fn receive_path_with_outcome(
+    cx: &Cx,
+    listen: SocketAddr,
+    dest_dir: &Path,
+    config: QuicConfig,
+    peer_id: &str,
+) -> Result<QuicReceiveOutcome, QuicTransportError> {
+    receive_path_with_options_and_outcome(
+        cx,
+        listen,
+        dest_dir,
+        config,
+        peer_id,
+        QuicReceiveOptions::default(),
+    )
+    .await
+}
+
+/// [`receive_path_with_outcome`] with explicit receiver-only options.
+///
+/// Once publication and cleanup have finished, terminal cancellation is
+/// acknowledged so a task join can retain the completed local evidence.
+#[cfg(feature = "tls")]
+pub async fn receive_path_with_options_and_outcome(
+    cx: &Cx,
+    listen: SocketAddr,
+    dest_dir: &Path,
+    config: QuicConfig,
+    peer_id: &str,
+    options: QuicReceiveOptions,
+) -> Result<QuicReceiveOutcome, QuicTransportError> {
+    cx.checkpoint().map_err(|_| QuicTransportError::Cancelled)?;
+    options.validate()?;
+    validate_quic_delta_chunks_option(options.delta_chunks(), &config)?;
+    config.validate()?;
+    trace_config_summary(cx, "receive_path", &config, peer_id, Some(&options));
+    let endpoint = native_link::bind_server_endpoint(cx, listen).await?;
+    native_link::receive_on_endpoint_with_options_and_outcome(
+        cx, endpoint, dest_dir, &config, peer_id, options,
+    )
+    .await
 }
 
 // ─── Public API: receive ─────────────────────────────────────────────────────

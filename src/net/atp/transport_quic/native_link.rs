@@ -104,9 +104,9 @@ use crate::types::symbol::{Symbol, SymbolId, SymbolKind};
 use super::{
     NativeQuicFrameTransport, QuicBlockRepairRequest, QuicConfig, QuicControlReply,
     QuicEntryEncoder, QuicHello, QuicHelloAck, QuicNeedMore, QuicPreparedSource,
-    QuicReceiveOptions, QuicSendLimiterReport, QuicSendStallReason, QuicSourceSymbolRequest,
-    QuicSprayPacingDecision, QuicStallSliceAccounting, QuicTransportError, ReceiveReceipt,
-    ReceiveReport, SendReport, TransferManifest, classify_blocked_flush,
+    QuicReceiveOptions, QuicReceiveOutcome, QuicSendLimiterReport, QuicSendStallReason,
+    QuicSourceSymbolRequest, QuicSprayPacingDecision, QuicStallSliceAccounting, QuicTransportError,
+    ReceiveReceipt, ReceiveReport, SendReport, TransferManifest, classify_blocked_flush,
     classify_source_stream_admission,
 };
 
@@ -1605,6 +1605,8 @@ async fn send_native_proof_until_close<T: serde::Serialize + Sync>(
     receipt: &ReceiveReceipt,
     config: &QuicConfig,
 ) -> Result<(), QuicTransportError> {
+    #[cfg(test)]
+    link.observe_outcome_proof(cx, receipt)?;
     let proof_frame = super::json_frame(FrameType::Proof, proof)?;
     control.send(cx, &mut link.conn, &proof_frame)?;
     let proof_packets = link.flush(cx).await?;
@@ -1689,6 +1691,65 @@ async fn send_native_proof_until_close<T: serde::Serialize + Sync>(
             recovery.observe_peer_packet(started.elapsed());
         }
     }
+}
+
+/// Retain a complete local publication before attempting terminal Proof I/O.
+/// Rejections preserve the existing Proof-error-before-integrity precedence.
+#[allow(clippy::too_many_arguments)]
+async fn finish_native_receive<T: serde::Serialize + Sync>(
+    cx: &Cx,
+    link: &mut QuicLink,
+    control: &mut NativeQuicFrameTransport,
+    proof: &T,
+    receipt: &ReceiveReceipt,
+    report: ReceiveReport,
+    config: &QuicConfig,
+) -> Result<QuicReceiveOutcome, QuicTransportError> {
+    let receipt_error = send_native_proof_until_close(cx, link, control, proof, receipt, config)
+        .await
+        .err();
+    if receipt_error.is_none() {
+        let _ = super::send_native_close(cx, &mut link.conn, control);
+        let _ = link.flush(cx).await;
+    }
+    if !receipt.committed {
+        if let Some(error) = receipt_error {
+            return Err(error);
+        }
+        return Err(QuicTransportError::Integrity(
+            receipt
+                .reason
+                .clone()
+                .unwrap_or_else(|| "receiver did not commit".to_string()),
+        ));
+    }
+    Ok(QuicReceiveOutcome {
+        report,
+        receipt_error,
+        cleanup_error: None,
+    })
+}
+
+/// Cleanup is attempted for success and failure alike. Preserve a complete
+/// report and its Proof error even when the staging directory cannot be removed.
+async fn cleanup_native_receive_staging(
+    staged: &mut [QuicStagedEntryReceive],
+    guard: &mut QuicStagingDirGuard,
+    mut result: Result<QuicReceiveOutcome, QuicTransportError>,
+) -> Result<QuicReceiveOutcome, QuicTransportError> {
+    for staged_entry in staged {
+        let _ = staged_entry.close_cached_staging_file().await;
+    }
+    match crate::fs::remove_dir_all(&guard.dir).await {
+        Ok(()) => guard.disarm(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => guard.disarm(),
+        Err(error) => {
+            if let Ok(outcome) = &mut result {
+                outcome.cleanup_error = Some(error.into());
+            }
+        }
+    }
+    result
 }
 
 /// Rounds a refusing receiver spends waiting for the sender's Close, each one
@@ -3220,7 +3281,13 @@ pub struct QuicLink {
     /// window's worth of credit and only when that window was loss-clean
     /// (`super::source_stream_window_request_due`).
     source_stream_window_request: Option<super::SourceStreamWindowProbe>,
+    #[cfg(test)]
+    outcome_proof_hook: Option<OutcomeProofHook>,
 }
+
+#[cfg(test)]
+type OutcomeProofHook =
+    Box<dyn FnMut(&Cx, &ReceiveReceipt) -> Result<(), QuicTransportError> + Send + Sync>;
 
 #[derive(Debug, Clone, Copy, Default)]
 struct QuicSenderHandoffStats {
@@ -3560,6 +3627,18 @@ fn native_quic_path_signal_with_observed_loss(
 }
 
 impl QuicLink {
+    #[cfg(test)]
+    fn observe_outcome_proof(
+        &mut self,
+        cx: &Cx,
+        receipt: &ReceiveReceipt,
+    ) -> Result<(), QuicTransportError> {
+        match &mut self.outcome_proof_hook {
+            Some(hook) => hook(cx, receipt),
+            None => Ok(()),
+        }
+    }
+
     fn protection_config() -> AtpPacketProtectionConfig {
         AtpPacketProtectionConfig {
             // Per-packet proof logging on the data-plane hot path is pure overhead;
@@ -6875,6 +6954,8 @@ fn link_from_handshake(
         sender_handoff: QuicSenderHandoffStats::default(),
         limiter: QuicSendLimiterReport::default(),
         source_stream_window_request: None,
+        #[cfg(test)]
+        outcome_proof_hook: None,
     })
 }
 
@@ -12001,9 +12082,9 @@ async fn write_completed_native_blocks(
     Ok(())
 }
 
-/// Drive a full ATP-over-QUIC receive over an established link: Hello+ack,
-/// manifest, then symbol rounds with fountain feedback until every entry decodes,
-/// then verify + atomic commit and return a [`ReceiveReport`].
+/// Existing direct-session tests keep the same report/error API. Production
+/// legacy entry points apply this conversion after the common accept path.
+#[cfg(test)]
 async fn run_receiver_session(
     cx: &Cx,
     link: &mut QuicLink,
@@ -12012,6 +12093,43 @@ async fn run_receiver_session(
     peer_id: &str,
     options: &QuicReceiveOptions,
 ) -> Result<ReceiveReport, QuicTransportError> {
+    erase_send(run_receiver_session_inner(
+        cx, link, dest_dir, config, peer_id, options,
+    ))
+    .await?
+    .into_result()
+}
+
+async fn run_receiver_session_with_outcome(
+    cx: &Cx,
+    link: &mut QuicLink,
+    dest_dir: &Path,
+    config: &QuicConfig,
+    peer_id: &str,
+    options: &QuicReceiveOptions,
+) -> Result<QuicReceiveOutcome, QuicTransportError> {
+    let outcome = erase_send(run_receiver_session_inner(
+        cx, link, dest_dir, config, peer_id, options,
+    ))
+    .await?;
+    // All owned decode and staging cleanup has finished, and the result is
+    // owned independently of Cx before acknowledging a pending terminal stop.
+    if cx.is_cancel_requested() {
+        let _ = cx.checkpoint();
+    }
+    Ok(outcome)
+}
+
+/// Drive an ATP-over-QUIC receive over an established link and retain its
+/// verified publication independently of terminal Proof and staging cleanup.
+async fn run_receiver_session_inner(
+    cx: &Cx,
+    link: &mut QuicLink,
+    dest_dir: &Path,
+    config: &QuicConfig,
+    peer_id: &str,
+    options: &QuicReceiveOptions,
+) -> Result<QuicReceiveOutcome, QuicTransportError> {
     let mut config = super::effective_quic_receiver_config(config)?;
     super::validate_quic_delta_chunks_option(options.delta_chunks(), &config)?;
     config.validate()?;
@@ -12448,11 +12566,7 @@ async fn run_receiver_session(
                     committed_paths: vec![committed_path.display().to_string()],
                 };
                 let proof = super::make_quic_delta_proof(session, &manifest, receipt.clone());
-                send_native_proof_until_close(cx, link, &mut control, &proof, &receipt, config)
-                    .await?;
-                let _ = super::send_native_close(cx, &mut link.conn, &mut control);
-                let _ = link.flush(cx).await;
-                return Ok(ReceiveReport {
+                let report = ReceiveReport {
                     transfer_id: manifest.transfer_id.clone(),
                     bytes_received: 0,
                     files: receipt.files,
@@ -12463,7 +12577,17 @@ async fn run_receiver_session(
                     decode_micros: 0,
                     committed_paths: vec![committed_path],
                     peer: link.peer,
-                });
+                };
+                return finish_native_receive(
+                    cx,
+                    link,
+                    &mut control,
+                    &proof,
+                    &receipt,
+                    report,
+                    config,
+                )
+                .await;
             }
             super::DeltaWireMode::DeltaChunks => {
                 let plan = changed_plan.ok_or_else(|| {
@@ -12532,7 +12656,7 @@ async fn run_receiver_session(
         let previous_paced_source_stream = link.paced_source_stream.replace(source_stream);
         link.source_stream_observed_end = 0;
         link.source_stream_observed_fin_end = None;
-        let source_receive_result: Result<ReceiveReport, QuicTransportError> = async {
+        let source_receive_result: Result<QuicReceiveOutcome, QuicTransportError> = async {
             // Boxed (one allocation per transfer) so the session's Send proof
             // does not nest through the source-stream receive and its flushes
             // (br-asupersync-c2unfu).
@@ -12573,50 +12697,31 @@ async fn run_receiver_session(
             receipt.feedback_rounds = 0;
             receipt.decode_count = decode_stats.decode_count;
             receipt.decode_micros = decode_stats.decode_micros;
-            send_native_proof_until_close(
-                cx,
-                link,
-                &mut control,
-                &receipt,
-                &receipt,
-                config,
-            )
-            .await?;
-            let _ = super::send_native_close(cx, &mut link.conn, &mut control);
-            let _ = link.flush(cx).await;
-            if !receipt.committed {
-                return Err(QuicTransportError::Integrity(
-                    receipt
-                        .reason
-                        .clone()
-                        .unwrap_or_else(|| "receiver did not commit".to_string()),
-                ));
-            }
-            Ok(ReceiveReport {
+            let report = ReceiveReport {
                 transfer_id: manifest.transfer_id.clone(),
                 bytes_received: receipt.bytes_received,
                 files: receipt.files,
-                committed: true,
+                committed: receipt.committed,
                 symbols_accepted: receipt.symbols_accepted,
                 feedback_rounds: receipt.feedback_rounds,
                 decode_count: receipt.decode_count,
                 decode_micros: receipt.decode_micros,
                 committed_paths,
                 peer: link.peer,
-            })
+            };
+            finish_native_receive(
+                cx, link, &mut control, &receipt, &receipt, report, config,
+            )
+            .await
         }
         .await;
         link.paced_source_stream = previous_paced_source_stream;
-        for staged_entry in &mut staged {
-            let _ = staged_entry.close_cached_staging_file().await;
-        }
-        match crate::fs::remove_dir_all(&staging_dir).await {
-            Ok(()) => staging_guard.disarm(),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => staging_guard.disarm(),
-            Err(error) if source_receive_result.is_ok() => return Err(error.into()),
-            Err(_) => {}
-        }
-        return source_receive_result;
+        return cleanup_native_receive_staging(
+            &mut staged,
+            &mut staging_guard,
+            source_receive_result,
+        )
+        .await;
     }
 
     let mut symbols_accepted = 0u64;
@@ -13066,7 +13171,7 @@ async fn run_receiver_session(
     }
     .await;
 
-    let receive_result: Result<ReceiveReport, QuicTransportError> = async {
+    let receive_result: Result<QuicReceiveOutcome, QuicTransportError> = async {
         if let Err(error) = intake_result {
             if !matches!(&error, QuicTransportError::Cancelled) && cx.checkpoint().is_ok() {
                 // No destination publication has been attempted. Keep local
@@ -13102,39 +13207,19 @@ async fn run_receiver_session(
         receipt.feedback_rounds = feedback_rounds;
         receipt.decode_count = decode_stats.decode_count;
         receipt.decode_micros = decode_stats.decode_micros;
-        send_native_proof_until_close(
-            cx,
-            link,
-            &mut control,
-            &receipt,
-            &receipt,
-            config,
-        )
-        .await?;
-        let _ = super::send_native_close(cx, &mut link.conn, &mut control);
-        let _ = link.flush(cx).await;
-
-        if !receipt.committed {
-            return Err(QuicTransportError::Integrity(
-                receipt
-                    .reason
-                    .clone()
-                    .unwrap_or_else(|| "receiver did not commit".to_string()),
-            ));
-        }
-
-        Ok(ReceiveReport {
+        let report = ReceiveReport {
             transfer_id: manifest.transfer_id.clone(),
             bytes_received: receipt.bytes_received,
             files: receipt.files,
-            committed: true,
+            committed: receipt.committed,
             symbols_accepted: receipt.symbols_accepted,
             feedback_rounds: receipt.feedback_rounds,
             decode_count: receipt.decode_count,
             decode_micros: receipt.decode_micros,
             committed_paths,
             peer: link.peer,
-        })
+        };
+        finish_native_receive(cx, link, &mut control, &receipt, &receipt, report, config).await
     }
     .await;
 
@@ -13143,22 +13228,13 @@ async fn run_receiver_session(
     // their physical retirement without replacing the original receive result.
     let receive_result =
         super::cancel_and_drain_quic_decodes(cx, &mut decoders, receive_result).await;
-    for staged_entry in &mut staged {
-        let _ = staged_entry.close_cached_staging_file().await;
-    }
     // Reclaim the staging directory on every exit path. A successful commit
     // renames each entry out (leaving an empty dir); a failed transfer leaves
     // orphaned partial blocks behind. Either way the receiver must not leak a
     // `.atp-quic-staging-*` directory into the destination — restoring the
     // cleanup that 2a3400567 dropped, caught by
     // atp_quic_real_udp_transfer_e2e::assert_no_staging_residue.
-    match crate::fs::remove_dir_all(&staging_dir).await {
-        Ok(()) => staging_guard.disarm(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => staging_guard.disarm(),
-        Err(error) if receive_result.is_ok() => return Err(error.into()),
-        Err(_) => {}
-    }
-    receive_result
+    cleanup_native_receive_staging(&mut staged, &mut staging_guard, receive_result).await
 }
 
 // ─── Public entry points (called by mod.rs) ─────────────────────────────────
@@ -13251,6 +13327,57 @@ pub async fn receive_on_endpoint_with_options(
     peer_id: &str,
     options: QuicReceiveOptions,
 ) -> Result<ReceiveReport, QuicTransportError> {
+    receive_on_endpoint_inner(cx, endpoint, dest_dir, config, peer_id, options, false)
+        .await?
+        .into_result()
+}
+
+/// [`receive_on_endpoint`] retaining verified local publication independently
+/// of later Proof delivery or staging-directory cleanup failures.
+pub async fn receive_on_endpoint_with_outcome(
+    cx: &Cx,
+    endpoint: QuicUdpEndpoint,
+    dest_dir: &Path,
+    config: &QuicConfig,
+    peer_id: &str,
+) -> Result<QuicReceiveOutcome, QuicTransportError> {
+    receive_on_endpoint_with_options_and_outcome(
+        cx,
+        endpoint,
+        dest_dir,
+        config,
+        peer_id,
+        QuicReceiveOptions::default(),
+    )
+    .await
+}
+
+/// [`receive_on_endpoint_with_outcome`] with explicit receiver-only options.
+///
+/// An outer `Ok` owns complete local publication evidence even if a terminal
+/// error field is populated. Earlier failures remain `Err`; they do not imply
+/// that a directory transfer rolled back every individual file publication.
+/// Pending terminal cancellation is acknowledged after owned cleanup completes.
+pub async fn receive_on_endpoint_with_options_and_outcome(
+    cx: &Cx,
+    endpoint: QuicUdpEndpoint,
+    dest_dir: &Path,
+    config: &QuicConfig,
+    peer_id: &str,
+    options: QuicReceiveOptions,
+) -> Result<QuicReceiveOutcome, QuicTransportError> {
+    receive_on_endpoint_inner(cx, endpoint, dest_dir, config, peer_id, options, true).await
+}
+
+async fn receive_on_endpoint_inner(
+    cx: &Cx,
+    endpoint: QuicUdpEndpoint,
+    dest_dir: &Path,
+    config: &QuicConfig,
+    peer_id: &str,
+    options: QuicReceiveOptions,
+    retain_outcome: bool,
+) -> Result<QuicReceiveOutcome, QuicTransportError> {
     let work = async {
         options.validate()?;
         super::validate_quic_delta_chunks_option(options.delta_chunks(), config)?;
@@ -13271,10 +13398,20 @@ pub async fn receive_on_endpoint_with_options(
         // the same bounded replay path as freshly received UDP packets instead of
         // bulk-ingesting before manifest parsing creates decoders.
         link.queue_received_packets(early_data);
-        erase_send(run_receiver_session(
-            cx, &mut link, dest_dir, config, peer_id, &options,
-        ))
-        .await
+        if retain_outcome {
+            erase_send(run_receiver_session_with_outcome(
+                cx, &mut link, dest_dir, config, peer_id, &options,
+            ))
+            .await
+        } else {
+            // Legacy receives preserve their existing task-level cancellation
+            // classification; only the opt-in outcome wrapper acknowledges a
+            // pending stop after the completed result has been retained.
+            erase_send(run_receiver_session_inner(
+                cx, &mut link, dest_dir, config, peer_id, &options,
+            ))
+            .await
+        }
     };
     if options.resume() {
         // Include staging creation, reused-chunk reads, publication, and cleanup
@@ -13299,6 +13436,10 @@ pub async fn bind_server_endpoint(
 #[cfg(test)]
 #[path = "native_link_gh67_liveness_tests_inline_tests.rs"]
 mod gh67_liveness_tests;
+
+#[cfg(test)]
+#[path = "native_link_outcome_inline_tests.rs"]
+mod outcome_tests;
 
 #[cfg(test)]
 include!("native_link_tests.rs");

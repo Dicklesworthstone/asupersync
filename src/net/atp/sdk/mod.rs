@@ -283,8 +283,9 @@ impl AtpSdk {
 pub mod native;
 #[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
 pub use native::{
-    NativeReceiveTask, NativeReceiver, NativeSendOperation, NativeSendProgress, NativeSendTask,
-    NativeSendTerminal, NativeTransferClient, NativeTransferError,
+    NativeReceiveOutcome, NativeReceiveOutcomeTask, NativeReceiveTask, NativeReceiver,
+    NativeSendOperation, NativeSendProgress, NativeSendTask, NativeSendTerminal,
+    NativeTransferClient, NativeTransferError,
 };
 
 #[cfg(all(feature = "tls", not(target_arch = "wasm32")))]

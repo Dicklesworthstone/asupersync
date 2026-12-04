@@ -12,7 +12,9 @@
 
 mod send;
 pub mod upload;
-pub use crate::net::atp::transport_quic::QuicSendProgress as NativeSendProgress;
+pub use crate::net::atp::transport_quic::{
+    QuicReceiveOutcome as NativeReceiveOutcome, QuicSendProgress as NativeSendProgress,
+};
 pub use send::{NativeSendOperation, NativeSendTerminal};
 pub use upload::{
     NativeUploadCleanupError, NativeUploadError, NativeUploadOptions, NativeUploadReport,
@@ -24,6 +26,7 @@ use crate::cx::{Cx, Scope};
 use crate::net::atp::transport_common::FilterSet;
 use crate::net::atp::transport_quic::native_link::{
     bind_server_endpoint, receive_on_endpoint_with_options,
+    receive_on_endpoint_with_options_and_outcome,
 };
 use crate::net::atp::transport_quic::{
     self, QuicConfig, QuicReceiveOptions, QuicSendOptions, QuicTransportError, ReceiveReport,
@@ -110,6 +113,12 @@ pub type NativeSendTask = TaskHandle<Result<SendReport, NativeTransferError>>;
 
 /// Canonical scope-owned receiver task, retaining its full transport result.
 pub type NativeReceiveTask = TaskHandle<Result<ReceiveReport, NativeTransferError>>;
+
+/// Scope-owned receiver task exposing completed publication independently of
+/// terminal receipt and staging-cleanup errors.
+///
+/// Task admission/join errors remain distinct from the inner native outcome.
+pub type NativeReceiveOutcomeTask = TaskHandle<Result<NativeReceiveOutcome, NativeTransferError>>;
 
 // These are postcondition checks on the native engine's reports, not
 // independent authentication or hash verification. Never discard the
@@ -644,6 +653,31 @@ impl NativeReceiver {
         .map_err(NativeTransferError::Spawn)
     }
 
+    /// Transfer this bound receiver into a scope-owned outcome-returning worker.
+    ///
+    /// The socket and its existing admission slot move into the worker exactly
+    /// as with [`Self::spawn`]. After complete verified publication, a final
+    /// receipt or staging-cleanup failure is retained alongside the report.
+    /// Join failures remain canonical runtime errors; they are not converted
+    /// into an invented transport outcome.
+    ///
+    /// # Errors
+    /// Returns the immediate runtime admission refusal, retiring the listener
+    /// and its admission slot when the receiver cannot be spawned.
+    pub fn spawn_with_outcome<P: Policy>(
+        self,
+        cx: &Cx,
+        scope: &Scope<'_, P>,
+    ) -> Result<NativeReceiveOutcomeTask, NativeTransferError> {
+        cx.spawn_in(scope, move |child| {
+            let future: Pin<
+                Box<dyn Future<Output = Result<NativeReceiveOutcome, NativeTransferError>> + Send>,
+            > = Box::pin(async move { self.receive_with_outcome(&child).await });
+            future
+        })
+        .map_err(NativeTransferError::Spawn)
+    }
+
     /// Receive, verify, and publish one transfer using the native data plane.
     ///
     /// Successful return contains the transport's actual committed paths and
@@ -672,6 +706,48 @@ impl NativeReceiver {
         )
         .await?;
         committed_receive(report)
+    }
+
+    /// Receive one transfer while retaining its complete local publication.
+    ///
+    /// An outer success contains a verified committed report even if
+    /// `receipt_error` or `cleanup_error` is present. Inspect both errors before
+    /// deciding whether to retry: receipt failure does not undo published
+    /// files, and receipt success does not independently prove the sender
+    /// observed the report. The admission slot stays held through the receipt
+    /// exchange and cleanup. The outcome path acknowledges any pending terminal
+    /// cancellation after retaining publication and draining finalization work.
+    ///
+    /// # Errors
+    /// Preserves failures before complete verified publication, including
+    /// cancellation, authentication, size, I/O and integrity errors. An outer
+    /// error may still follow partial publication; directories are not
+    /// rollback-atomic. [`Self::receive`] retains its original error contract.
+    pub async fn receive_with_outcome(
+        self,
+        cx: &Cx,
+    ) -> Result<NativeReceiveOutcome, NativeTransferError> {
+        let Self {
+            endpoint,
+            destination,
+            options,
+            admission,
+        } = self;
+        let outcome = receive_on_endpoint_with_options_and_outcome(
+            cx,
+            endpoint,
+            &destination,
+            &admission.shared.config,
+            &admission.shared.peer_label,
+            options,
+        )
+        .await?;
+        if !outcome.report.committed {
+            return Err(NativeTransferError::UncommittedReceive(Box::new(
+                outcome.report,
+            )));
+        }
+        Ok(outcome)
     }
 }
 
