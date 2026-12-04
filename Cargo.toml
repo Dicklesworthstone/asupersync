@@ -906,6 +906,11 @@ path = "tests/atp_cli_journey.rs"
 required-features = ["cli"]
 
 [[test]]
+name = "atp_cli_pull"
+path = "tests/atp_cli_pull.rs"
+required-features = ["atp-cli"]
+
+[[test]]
 name = "atp_cli_quic_loopback"
 path = "tests/atp_cli_quic_loopback.rs"
 required-features = ["atp-cli", "tls"]

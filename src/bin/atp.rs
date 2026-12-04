@@ -89,6 +89,8 @@ use zeroize::Zeroize;
 
 #[path = "atp/checkpoint.rs"]
 mod checkpoint;
+#[path = "atp/pull.rs"]
+mod pull;
 
 const RQ_AUTH_ENV: &str = "ATP_RQ_AUTH_KEY_HEX";
 const SSH_STDIN_CONFIG_CANARY_PATH: &str = "/__atp_ssh_stdin_preflight_canary__";
@@ -172,6 +174,8 @@ struct Cli {
 enum Command {
     /// Send a file or directory to a listening peer.
     Send(SendArgs),
+    /// Pull a remote file or directory through an encrypted SSH tunnel.
+    Pull(pull::PullArgs),
     /// Receive transfers into a destination directory.
     Recv(RecvArgs),
     /// Alias for `recv` that listens persistently (daemon-style).
@@ -16485,6 +16489,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
         Command::Send(args) => run_send(args),
+        Command::Pull(args) => pull::run(args),
         Command::Recv(args) => run_recv(args, false),
         Command::Serve(args) => run_recv(args, true),
         Command::Checkpoint(args) => checkpoint::run(args),
@@ -16571,7 +16576,6 @@ impl AtpServeStop {
     }
 
     /// Cancels the attached loop task's context, or has [`Self::attach`] do it.
-    #[cfg(any(unix, test))]
     fn request(&self) {
         let serve_cx = {
             let mut state = self.lock();
