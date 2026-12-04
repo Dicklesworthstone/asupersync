@@ -2175,6 +2175,7 @@ fn serialized_json_size(value: &impl Serialize) -> Result<usize, TransportError>
 /// Reserve the actual binary header, including the commitment this sender
 /// offers. At this payload ceiling the varint width is also the maximum that
 /// an admitted manifest can need. Legacy peers simply leave this space unused.
+#[cfg(test)]
 fn sender_manifest_payload_limit() -> Result<usize, TransportError> {
     let mut envelope = Frame::empty(FrameType::ObjectManifest)
         .map_err(|error| TransportError::Frame(error.to_string()))?;
@@ -4308,7 +4309,7 @@ pub async fn send_path_with_options(
             &manifest,
             &entries,
             config.chunk_size,
-            sender_manifest_payload_limit()?,
+            control::MAX_CONTROL_BYTES,
         )
         .await?;
         if manifest.delta_manifest.is_some() {
@@ -4394,6 +4395,21 @@ pub async fn send_path_with_options(
     } else {
         None
     };
+    // Optional delta geometry can use the larger negotiated message budget.
+    // An older receiver still gets the original full-transfer wire whenever
+    // the mandatory manifest fits; check after attaching the actual metadata
+    // so its header bytes cannot turn a valid fallback into a late failure.
+    if !transport.control_segments
+        && !manifest_control.fits_single_frame()?
+        && manifest.delta_manifest.is_some()
+    {
+        manifest.delta_manifest = None;
+        manifest_control = control::ControlMessage::new(FrameType::ObjectManifest, &manifest)?;
+        if let Some(root) = expected_merkle_v2.as_deref() {
+            merkle::attach_root_v2(&mut manifest_control.frame, root)
+                .map_err(|error| TransportError::Frame(error.to_string()))?;
+        }
+    }
     with_transport_timeout(
         cx,
         config.idle_timeout,

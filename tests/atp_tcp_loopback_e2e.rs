@@ -175,32 +175,46 @@ fn large_directory_roundtrip_segments_manifest_and_receipt() {
 
 #[test]
 fn oversized_optional_delta_manifest_falls_back_and_smaller_delta_still_reuses() {
+    use asupersync::atp::object::MetadataPolicy;
+    use asupersync::net::atp::transport_common::DeltaChunkWire;
+
     let root = unique_tmp("delta_manifest_budget");
     let source_dir = root.join("source");
     let destination = root.join("destination");
     std::fs::create_dir_all(&source_dir).unwrap();
     std::fs::create_dir_all(&destination).unwrap();
-    // A long valid basename makes 4096 one-byte descriptors exceed 1 MiB,
-    // without requiring a multi-GiB fixture or thousands of source files.
+    // A long valid basename makes 65536 one-byte descriptors exceed the full
+    // 16-MiB negotiated control budget while the actual file is only 64 KiB.
     let name = format!("{}.bin", "payload".repeat(13));
     let source = source_dir.join(&name);
-    let mut payload: Vec<u8> = (0..4096u32)
+    let mut payload: Vec<u8> = (0..65_536u32)
         .map(|index| ((index * 17 + index / 251) % 251) as u8)
         .collect();
+    // Every actual descriptor has at least this many JSON bytes. Count one
+    // using the public wire schema rather than allocating the declined list.
+    let smallest_chunk = DeltaChunkWire {
+        index: 0,
+        entry_index: 0,
+        rel_path: name.clone(),
+        entry_offset: 0,
+        stream_offset: 0,
+        size_bytes: 1,
+        content_id_hex: "00".repeat(32),
+    };
+    assert!(serde_json::to_vec(&smallest_chunk).unwrap().len() * payload.len() > 16 * 1024 * 1024,);
     std::fs::write(&source, &payload).unwrap();
     let send_and_verify = |chunk_size: usize, expected_bytes: u64, expected: &[u8]| {
-        let (address, receiver) = spawn_receiver(destination.clone());
-        let sent = run_sender_with_config(
-            address,
-            source.clone(),
-            TransferConfig {
-                chunk_size,
-                enable_delta: true,
-                ..TransferConfig::default()
-            },
-        )
-        .expect("bounded optional delta must not reject a valid full transfer");
+        let config = TransferConfig {
+            chunk_size,
+            enable_delta: true,
+            metadata_policy: MetadataPolicy::portable(),
+            idle_timeout: std::time::Duration::from_secs(120),
+            ..TransferConfig::default()
+        };
+        let (address, receiver) = spawn_receiver_with_config(destination.clone(), config.clone());
+        let sent = run_sender_with_config(address, source.clone(), config);
         let received = receiver.join().unwrap().expect("verified receiver commit");
+        let sent = sent.expect("bounded optional delta must not reject a valid full transfer");
         assert!(sent.receipt.committed && sent.receipt.sha_ok && sent.receipt.merkle_ok);
         assert!(received.committed);
         assert_eq!(sent.bytes_sent, expected_bytes);
@@ -218,6 +232,82 @@ fn oversized_optional_delta_manifest_falls_back_and_smaller_delta_still_reuses()
     payload[1500] ^= 0x7f;
     std::fs::write(&source, &payload).unwrap();
     send_and_verify(512, 512, &payload);
+    preserve_artifact_root(&root);
+}
+
+#[test]
+fn segmented_delta_manifest_and_request_transfer_only_missing_chunks_then_noop() {
+    use asupersync::atp::object::MetadataPolicy;
+    use asupersync::net::atp::protocol::frames::MAX_FRAME_SIZE;
+    use asupersync::net::atp::transport_common::DeltaChunkWire;
+
+    const CHUNKS: usize = 6000;
+    const CHUNK_SIZE: usize = 32;
+    let root = unique_tmp("segmented_delta");
+    let source = root.join("chunks.bin");
+    let destination = root.join("inbox");
+    std::fs::create_dir(&destination).unwrap();
+    let mut payload = vec![0x35_u8; CHUNKS * CHUNK_SIZE];
+    for (index, chunk) in payload.chunks_exact_mut(CHUNK_SIZE).enumerate() {
+        chunk[..8].copy_from_slice(&u64::try_from(index).unwrap().to_be_bytes());
+    }
+    // Both the sender's full list and the receiver's 5999 missing descriptors
+    // exceed one frame even at the smallest decimal field widths. Actual
+    // hashes retain this same 64-character length. Distinct chunk indices in
+    // the content prevent accidental CAS reuse from weakening the byte oracle.
+    let smallest_chunk = DeltaChunkWire {
+        index: 0,
+        entry_index: 0,
+        rel_path: "chunks.bin".into(),
+        entry_offset: 0,
+        stream_offset: 0,
+        size_bytes: CHUNK_SIZE as u64,
+        content_id_hex: "00".repeat(32),
+    };
+    let minimum_descriptor_bytes = serde_json::to_vec(&smallest_chunk).unwrap().len();
+    assert!(u64::try_from(minimum_descriptor_bytes * (CHUNKS - 1)).unwrap() > MAX_FRAME_SIZE);
+    let send_and_verify = |expected_bytes: u64, expected: &[u8]| {
+        let config = TransferConfig {
+            chunk_size: CHUNK_SIZE,
+            enable_delta: true,
+            metadata_policy: MetadataPolicy::portable(),
+            idle_timeout: std::time::Duration::from_secs(120),
+            ..TransferConfig::default()
+        };
+        let (address, receiver) = spawn_receiver_with_config(destination.clone(), config.clone());
+        let sent = run_sender_with_config(address, source.clone(), config);
+        let received = receiver.join().unwrap().expect("segmented delta receiver");
+        let sent = sent.expect("segmented delta sender");
+        assert!(sent.receipt.committed && sent.receipt.sha_ok && sent.receipt.merkle_ok);
+        assert!(received.committed);
+        assert_eq!(sent.files, 1);
+        assert_eq!(received.files, 1);
+        assert_eq!(sent.bytes_sent, expected_bytes);
+        assert_eq!(received.bytes_received, expected_bytes);
+        assert_eq!(sent.transfer_id, received.transfer_id);
+        assert_eq!(
+            std::fs::read(destination.join("chunks.bin")).unwrap(),
+            expected
+        );
+    };
+
+    std::fs::write(&source, &payload).unwrap();
+    send_and_verify(payload.len() as u64, &payload);
+    for chunk in payload.chunks_exact_mut(CHUNK_SIZE).skip(1) {
+        chunk[CHUNK_SIZE - 1] ^= 0x80;
+    }
+    std::fs::write(&source, &payload).unwrap();
+    // One shared chunk ensures a genuine delta is smaller than the full
+    // object. The remaining request is nevertheless larger than one frame.
+    send_and_verify(((CHUNKS - 1) * CHUNK_SIZE) as u64, &payload);
+    send_and_verify(0, &payload);
+    eprintln!(
+        "bead=asupersync-bi2462.63 scenario=segmented-large-delta \
+         chunks={CHUNKS} chunk_bytes={CHUNK_SIZE} full_bytes={} missing_bytes={} retained={}",
+        payload.len(),
+        (CHUNKS - 1) * CHUNK_SIZE,
+        root.display(),
+    );
     preserve_artifact_root(&root);
 }
 

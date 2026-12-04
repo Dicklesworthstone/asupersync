@@ -614,6 +614,142 @@ mod merkle_interop {
     }
 
     #[test]
+    fn large_optional_delta_falls_back_for_legacy_control_receiver() {
+        use crate::net::atp::transport_common::DeltaChunkWire;
+
+        const CHUNKS: usize = 6000;
+        const CHUNK_SIZE: usize = 32;
+        let root = scratch_root("large-delta-legacy");
+        let source = root.join("chunks.bin");
+        let mut expected = vec![0x35_u8; CHUNKS * CHUNK_SIZE];
+        for (index, chunk) in expected.chunks_exact_mut(CHUNK_SIZE).enumerate() {
+            chunk[..8].copy_from_slice(&u64::try_from(index).unwrap().to_be_bytes());
+        }
+        let smallest_chunk = DeltaChunkWire {
+            index: 0,
+            entry_index: 0,
+            rel_path: "chunks.bin".into(),
+            entry_offset: 0,
+            stream_offset: 0,
+            size_bytes: CHUNK_SIZE as u64,
+            content_id_hex: "00".repeat(32),
+        };
+        assert!(
+            u64::try_from(serde_json::to_vec(&smallest_chunk).unwrap().len() * CHUNKS).unwrap()
+                > MAX_FRAME_SIZE,
+        );
+        std::fs::write(&source, &expected).expect("source bytes");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind legacy peer");
+        let address = listener.local_addr().expect("legacy peer address");
+        listener.set_nonblocking(true).expect("bounded accept");
+        let receiver = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(120);
+            let stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < deadline, "delta sender never connected");
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(error) => panic!("accept delta sender: {error}"),
+                }
+            };
+            let mut peer = ScriptedPeer::new(stream);
+            let hello = peer.recv();
+            assert_eq!(hello.frame_type(), FrameType::Handshake);
+            assert_eq!(hello.header.extensions.get(&0x0107), Some(&vec![1, 24, 18]));
+            let mut acknowledgement = json_frame(
+                FrameType::HandshakeAck,
+                &HelloAck {
+                    accepted: true,
+                    peer_id: "legacy-control-receiver".into(),
+                    reason: None,
+                },
+            )
+            .expect("legacy acknowledgement");
+            // This peer understands the existing v2 commitment but predates
+            // segmented controls. Downgrading optional detail must preserve
+            // that independently negotiated integrity requirement.
+            acknowledgement
+                .header
+                .extensions
+                .insert(merkle::MERKLE_V2_ACCEPT_EXTENSION, vec![1, 2]);
+            peer.send(&acknowledgement);
+            let manifest_frame = peer.recv();
+            assert_eq!(manifest_frame.frame_type(), FrameType::ObjectManifest);
+            assert!(!manifest_frame.header.extensions.contains_key(&0x0109));
+            assert!(manifest_frame.encoded_len() as u64 <= MAX_FRAME_SIZE);
+            let manifest: TransferManifest = parse_json(&manifest_frame).expect("legacy manifest");
+            assert!(
+                manifest.delta_manifest.is_none(),
+                "oversized optional detail must be omitted for a non-negotiating peer",
+            );
+            assert_eq!(manifest.entries.len(), 1);
+            assert_eq!(manifest.total_bytes, expected.len() as u64);
+            let commitment = manifest_frame
+                .header
+                .extensions
+                .get(&merkle::MERKLE_V2_ROOT_EXTENSION)
+                .cloned()
+                .expect("downgraded manifest keeps negotiated v2 commitment");
+            assert_eq!(commitment.len(), 34);
+            assert_eq!(&commitment[..2], &[1, 2]);
+            peer.send(
+                &json_frame(FrameType::ObjectRequest, &full_request(&manifest))
+                    .expect("legacy full request"),
+            );
+            let mut received = Vec::with_capacity(expected.len());
+            loop {
+                let frame = peer.recv();
+                if frame.frame_type() == FrameType::ObjectComplete {
+                    break;
+                }
+                assert_eq!(frame.frame_type(), FrameType::ObjectData);
+                let (index, offset, bytes) = parse_data_frame(&frame).expect("legacy raw data");
+                assert_eq!(index, 0);
+                assert_eq!(offset, received.len() as u64);
+                received.extend_from_slice(bytes);
+            }
+            assert_eq!(received, expected);
+            let mut success = receipt();
+            success.files = 1;
+            success.bytes_received = received.len() as u64;
+            let mut proof = json_frame(FrameType::Proof, &success).expect("legacy proof");
+            proof
+                .header
+                .extensions
+                .insert(merkle::MERKLE_V2_ROOT_EXTENSION, commitment);
+            peer.send(&proof);
+            peer.finish();
+        });
+        let runtime = crate::runtime::RuntimeBuilder::multi_thread()
+            .build()
+            .expect("sender runtime");
+        let sent = runtime.block_on(runtime.handle().spawn(async move {
+            let cx = Cx::current().expect("sender context");
+            let config = TransferConfig {
+                chunk_size: CHUNK_SIZE,
+                enable_delta: true,
+                metadata_policy: MetadataPolicy::portable(),
+                idle_timeout: Duration::from_secs(120),
+                ..config()
+            };
+            send_path(&cx, address, &source, config, "large-delta-sender").await
+        }));
+        receiver
+            .join()
+            .expect("legacy peer received exact full bytes");
+        let sent = sent.expect("optional delta downgrade remains a successful full transfer");
+        assert_eq!(sent.bytes_sent, (CHUNKS * CHUNK_SIZE) as u64);
+        assert_eq!(sent.files, 1);
+        assert!(sent.receipt.committed && sent.receipt.sha_ok && sent.receipt.merkle_ok);
+        eprintln!(
+            "bead=asupersync-bi2462.63 scenario=large-delta-legacy-fallback retained={}",
+            root.display(),
+        );
+    }
+
+    #[test]
     fn negotiated_sender_rejects_missing_malformed_and_wrong_v2_proof() {
         for mode in [ProofMode::Missing, ProofMode::Truncated, ProofMode::Wrong] {
             let result = new_sender_to_scripted_receiver(mode);

@@ -185,15 +185,17 @@ The TCP transport independently bounds data streaming and control messages:
   the logical limit fails before connecting. Large messages require the
   explicit negotiation above; smaller messages remain compatible with older
   peers.
-- Optional fixed-chunk delta detail has its own admission within that same
-  frame budget, including escaped paths and the negotiated Merkle commitment.
+- Optional fixed-chunk delta detail is admitted within the same 16 MiB logical
+  manifest budget, including escaped paths and all mandatory file metadata.
   If it cannot fit, the sender omits the delta manifest and uses the verified
-  full-transfer stream. Large files and small configured chunks therefore do
-  not require `--no-delta` merely to fit optional control data. This check runs
-  before allocating the chunk list or reading the source a second time; the
-  selected manifest is preflighted before connecting. Mandatory file lists and
-  metadata can use negotiated segmentation independently of that optional
-  delta-detail budget.
+  full-transfer stream. Admission runs before allocating the chunk list or
+  reading the source a second time. After negotiation, an older receiver that
+  does not support segmentation still gets the original one-frame manifest:
+  the sender drops optional delta detail when necessary, including allowance
+  for negotiated header metadata. If the mandatory file list itself cannot
+  fit that legacy frame, the sender fails before file data. Large files and
+  small configured chunks therefore do not require `--no-delta` merely to fit
+  optional control data; matching peers can use larger bounded delta plans.
 - A transfer defaults to a 4 GiB total-byte ceiling. File contents stream to
   staging on disk, while data buffers stay bounded by chunk geometry. Control
   assembly grows only from actual received bytes up to its separate 16 MiB
