@@ -6,20 +6,24 @@
 //! next source read. Whole-stream success still requires the canonical worker
 //! result: neither an empty queue nor the producer disappearing means EOF.
 
-use super::{LiveStreamError, LiveStreamListener, LiveStreamReport, LiveStreamTask, authorize};
+use super::{LiveStreamError, LiveStreamListener, LiveStreamReport, authorize};
 use crate::cx::{Cx, Scope};
 use crate::io::{AsyncRead, AsyncWrite, ReadBuf};
-use crate::runtime::JoinError;
+use crate::runtime::{JoinError, TaskHandle};
 use crate::types::{CancelReason, Policy};
 use parking_lot::Mutex;
 use std::collections::VecDeque;
-use std::future::poll_fn;
+use std::future::{Future, poll_fn};
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
 /// The actual worker join and its retained protocol receipt or failure.
+///
+/// If late cancellation rejects a report the worker already returned, the join
+/// remains cancelled. [`LiveStreamReader::retained_report`] independently keeps
+/// that report, including the flushed prefix and any partial sink writes.
 pub type LiveStreamReaderTerminal = Result<LiveStreamReport, JoinError>;
 
 #[derive(Debug, Default)]
@@ -238,8 +242,10 @@ impl Drop for OutputSink {
 #[must_use = "read to EOF or cancel_and_wait; a verified prefix is not stream completion"]
 pub struct LiveStreamReader {
     output: Arc<Output>,
-    worker: LiveStreamTask,
+    worker: TaskHandle<()>,
+    completed: Arc<Mutex<Option<LiveStreamReport>>>,
     terminal: Option<LiveStreamReaderTerminal>,
+    late_report: Option<LiveStreamReport>,
 }
 
 impl LiveStreamListener {
@@ -256,16 +262,47 @@ impl LiveStreamListener {
     ) -> Result<LiveStreamReader, LiveStreamError> {
         authorize(cx)?;
         let output = Output::new(self.receiver.config.epoch_bytes);
-        let worker = self.spawn_receive_into(cx, scope, OutputSink(Arc::clone(&output)))?;
-        Ok(LiveStreamReader {
-            output,
-            worker,
-            terminal: None,
+        let mut sink = OutputSink(Arc::clone(&output));
+        LiveStreamReader::spawn_worker(cx, scope, output, move |child| async move {
+            self.receive_into(&child, &mut sink).await
         })
     }
 }
 
 impl LiveStreamReader {
+    fn spawn_worker<P, F, Fut>(
+        cx: &Cx,
+        scope: &Scope<'_, P>,
+        output: Arc<Output>,
+        receive: F,
+    ) -> Result<Self, LiveStreamError>
+    where
+        P: Policy,
+        F: FnOnce(Cx) -> Fut + Send + 'static,
+        Fut: Future<Output = LiveStreamReport> + Send + 'static,
+    {
+        let completed = Arc::new(Mutex::new(None));
+        let worker_completed = Arc::clone(&completed);
+        let worker = cx
+            .spawn_in(scope, move |child| {
+                let future: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
+                    let report = receive(child).await;
+                    // Retain observed sink effects and the final protocol
+                    // outcome even if late cancellation rejects the task value.
+                    *worker_completed.lock() = Some(report);
+                });
+                future
+            })
+            .map_err(LiveStreamError::Spawn)?;
+        Ok(Self {
+            output,
+            worker,
+            completed,
+            terminal: None,
+            late_report: None,
+        })
+    }
+
     /// Maximum unread bytes in this pipe, excluding TLS/protocol buffers.
     #[must_use]
     pub fn buffer_capacity(&self) -> usize {
@@ -304,11 +341,35 @@ impl LiveStreamReader {
         if self.terminal.is_none() {
             match self.worker.try_join() {
                 Ok(None) => {}
-                Ok(Some(report)) => self.settle(Ok(report)),
+                Ok(Some(())) => self.settle(Ok(())),
                 Err(error) => self.settle(Err(error)),
             }
         }
         self.terminal.as_ref()
+    }
+
+    /// Inspect the protocol report independently of the canonical worker join.
+    ///
+    /// Collects a ready join without blocking. A successful join exposes the
+    /// same report as [`Self::terminal`]. If late cancellation rejects the task
+    /// value, this still preserves its exact protocol result, flushed prefix
+    /// and sink-write count; cancellation does not roll back those writes.
+    /// The canonical join and `AsyncRead` continue to report cancellation, even
+    /// if a successful protocol report was retained.
+    ///
+    /// Available only after worker retirement and only when the protocol
+    /// returned a report. Admission failure, panic or hard drop before that
+    /// boundary can leave none. This does not reconstruct a lost result, infer
+    /// whole-stream success from a prefix, or establish sink durability.
+    /// Repeated calls borrow the same evidence without consuming it or payload.
+    #[must_use]
+    pub fn retained_report(&mut self) -> Option<&LiveStreamReport> {
+        let _ = self.terminal();
+        match self.terminal.as_ref() {
+            Some(Ok(report)) => Some(report),
+            Some(Err(_)) => self.late_report.as_ref(),
+            None => None,
+        }
     }
 
     /// Await and retain the actual protocol result without consuming payload.
@@ -326,6 +387,8 @@ impl LiveStreamReader {
     /// Already delivered prefixes and the exact terminal report remain available.
     /// Cancellation is cooperative; it cannot preempt nonreturning user code.
     /// A worker that completed first keeps its original successful receipt.
+    /// Inspect [`Self::retained_report`] after a cancelled join for protocol
+    /// results and sink effects that were already known when cancellation won.
     pub async fn cancel_and_wait(&mut self, reason: CancelReason) -> &LiveStreamReaderTerminal {
         if self.terminal().is_none() {
             // Publish cancellation attribution before the sink observes abort.
@@ -335,8 +398,15 @@ impl LiveStreamReader {
         self.wait_terminal().await
     }
 
-    fn settle(&mut self, terminal: LiveStreamReaderTerminal) {
-        self.terminal = Some(terminal);
+    fn settle(&mut self, join: Result<(), JoinError>) {
+        let report = self.completed.lock().take();
+        self.terminal = Some(match join {
+            Ok(()) => Ok(report.expect("live receiver worker returned without a report")),
+            Err(error) => {
+                self.late_report = report;
+                Err(error)
+            }
+        });
         self.output.clear_reader_waker();
     }
 

@@ -140,3 +140,227 @@ fn wraparound_reads_preserve_order_and_the_byte_bound() {
     assert_eq!(output.state.lock().high_water, 7);
     ready(output.poll_flush(&mut ctx));
 }
+
+// br-asupersync-bi2462.57: these controlled results exercise the native
+// spawn/join boundary used by open_reader. Actual TCP/TLS and verified-byte
+// delivery remain covered by the public journeys in atp_live_stream.rs.
+fn run_reader_runtime(workers: usize, future: impl Future<Output = ()> + Send + 'static) {
+    use crate::runtime::RuntimeBuilder;
+    use std::time::{Duration, Instant};
+
+    let runtime = if workers == 1 {
+        RuntimeBuilder::current_thread()
+    } else {
+        RuntimeBuilder::multi_thread()
+            .worker_threads(workers)
+            .with_sharded_state(true)
+    }
+    .build()
+    .expect("native live reader runtime");
+    let future: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(future);
+    runtime.block_on(runtime.handle().spawn(future));
+    let started = Instant::now();
+    while !runtime.is_quiescent() {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "live reader worker must drain"
+        );
+        runtime.block_on(crate::runtime::yield_now());
+    }
+    assert!(
+        runtime
+            .task_inspector(Default::default())
+            .list_tasks()
+            .is_empty()
+    );
+    assert!(runtime.diagnostics().find_leaked_obligations().is_empty());
+    assert!(runtime.shutdown_timeout(Duration::from_secs(10)));
+}
+
+fn completed_report(success: bool) -> LiveStreamReport {
+    let prefix = super::super::LiveStreamPrefix {
+        stream_nonce: [0x69; 32],
+        epochs: 2,
+        bytes: 13,
+        chain: [0x96; 32],
+    };
+    LiveStreamReport {
+        outcome: if success {
+            Ok(super::super::LiveStreamReceipt {
+                prefix: prefix.clone(),
+                source_sha256: [0x5a; 32],
+            })
+        } else {
+            Err(LiveStreamError::Io(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "sink failed after a partial epoch",
+            )))
+        },
+        prefix: Some(prefix),
+        sink_written_bytes: if success { 13 } else { 17 },
+    }
+}
+
+fn assert_retained_report(report: &LiveStreamReport, success: bool) {
+    let expected = completed_report(success);
+    assert_eq!(report.prefix, expected.prefix);
+    assert_eq!(report.sink_written_bytes, expected.sink_written_bytes);
+    if success {
+        assert_eq!(
+            report.outcome.as_ref().expect("final protocol result retained"),
+            expected.outcome.as_ref().unwrap()
+        );
+    } else {
+        match report.outcome.as_ref().unwrap_err() {
+            LiveStreamError::Io(error) => {
+                assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+                assert_eq!(error.to_string(), "sink failed after a partial epoch");
+            }
+            other => panic!("original sink failure was lost: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn live_reader_retains_protocol_report_when_late_cancellation_wins_the_join() {
+    use crate::io::AsyncReadExt;
+    use crate::sync::Notify;
+    use std::time::Duration;
+
+    for workers in [1, 2] {
+        for success in [false, true] {
+            run_reader_runtime(workers, async move {
+                let cx = Cx::current().expect("live reader owner");
+                let scope = cx.scope();
+                let admission = Arc::new(super::super::Admission {
+                    active: AtomicUsize::new(0),
+                    capacity: 1,
+                });
+                let permit = admission.reserve().unwrap();
+                let parked = Arc::new(Notify::new());
+                let release = Arc::new(Notify::new());
+                let worker_parked = Arc::clone(&parked);
+                let worker_release = Arc::clone(&release);
+                let mut reader = LiveStreamReader::spawn_worker(
+                    &cx,
+                    &scope,
+                    Output::new(1),
+                    move |_child| async move {
+                        // The result and sink-write accounting are known before
+                        // cancellation. Park without acknowledging it, as a
+                        // completing wire operation can race a late abort.
+                        let report = completed_report(success);
+                        let mut waiting = Box::pin(worker_release.notified());
+                        poll_fn(|ctx| {
+                            assert!(waiting.as_mut().poll(ctx).is_pending());
+                            worker_parked.notify_one();
+                            Poll::Ready(())
+                        })
+                        .await;
+                        waiting.await;
+                        drop(permit);
+                        report
+                    },
+                )
+                .unwrap();
+                crate::time::timeout(cx.now(), Duration::from_secs(10), parked.notified())
+                    .await
+                    .expect("worker reached protocol result boundary");
+                assert_eq!(admission.active.load(Ordering::Relaxed), 1);
+                assert!(reader.terminal().is_none());
+                assert!(reader.retained_report().is_none());
+                let reason = CancelReason::user("cancel after live receiver result");
+                {
+                    let mut cancelled = Box::pin(reader.cancel_and_wait(reason.clone()));
+                    assert!(
+                        cancelled
+                            .as_mut()
+                            .poll(&mut Context::from_waker(Waker::noop()))
+                            .is_pending()
+                    );
+                    release.notify_one();
+                    let terminal =
+                        crate::time::timeout(cx.now(), Duration::from_secs(10), cancelled)
+                            .await
+                            .expect("cancelled live receiver retires");
+                    assert!(
+                        matches!(terminal, Err(JoinError::Cancelled(actual)) if actual == &reason)
+                    );
+                }
+                assert_eq!(admission.active.load(Ordering::Relaxed), 0);
+                for _ in 0..3 {
+                    assert!(
+                        matches!(reader.wait_terminal().await, Err(JoinError::Cancelled(actual)) if actual == &reason)
+                    );
+                    assert_retained_report(reader.retained_report().unwrap(), success);
+                }
+                let mut byte = [0];
+                assert_eq!(
+                    reader.read(&mut byte).await.unwrap_err().kind(),
+                    io::ErrorKind::Interrupted,
+                    "a retained report must not turn cancelled reads into EOF"
+                );
+                assert_retained_report(reader.retained_report().unwrap(), success);
+            });
+        }
+    }
+}
+
+#[test]
+fn live_reader_retained_report_preserves_successful_terminal_results() {
+    use crate::io::AsyncReadExt;
+
+    for workers in [1, 2] {
+        run_reader_runtime(workers, async {
+            let cx = Cx::current().unwrap();
+            let scope = cx.scope();
+            let mut reader = LiveStreamReader::spawn_worker(
+                &cx,
+                &scope,
+                Output::new(1),
+                |_child| async { completed_report(true) },
+            )
+            .unwrap();
+            for _ in 0..3 {
+                let terminal: &Result<LiveStreamReport, JoinError> = reader.wait_terminal().await;
+                assert_retained_report(terminal.as_ref().unwrap(), true);
+                assert_retained_report(reader.retained_report().unwrap(), true);
+                assert!(reader.terminal().unwrap().is_ok());
+            }
+            let mut byte = [0];
+            assert_eq!(reader.read(&mut byte).await.unwrap(), 0);
+        });
+    }
+}
+
+#[test]
+fn live_reader_does_not_invent_a_report_when_the_worker_panics() {
+    for workers in [1, 2] {
+        run_reader_runtime(workers, async {
+            let cx = Cx::current().unwrap();
+            let scope = cx.scope();
+            let mut reader = LiveStreamReader::spawn_worker(
+                &cx,
+                &scope,
+                Output::new(1),
+                |_child| async {
+                    poll_fn(|_| -> Poll<LiveStreamReport> {
+                        panic!("live receiver panicked before returning its report")
+                    })
+                    .await
+                },
+            )
+            .unwrap();
+            for _ in 0..3 {
+                match reader.wait_terminal().await {
+                    Err(JoinError::Panicked(payload)) => assert_eq!(
+                        payload.message(),
+                        "live receiver panicked before returning its report"
+                    ),
+                    other => panic!("receiver panic attribution was lost: {other:?}"),
+                }
+                assert!(reader.retained_report().is_none());
+            }
+        });
+    }
+}
