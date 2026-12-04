@@ -1867,6 +1867,58 @@ pub struct StreamingRawBody {
     inner: IncomingRequestBody,
 }
 
+/// Observe the explicit extractor owner while a different body owner is
+/// parked. Checking only before awaiting a frame misses cancellation of a
+/// non-current context; the frame future may never become ready again.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) struct StreamingBodyCancellation<'a> {
+    cx: &'a Cx,
+    token: Option<crate::cx::CancelWakerToken>,
+    deadline: Option<crate::time::Sleep>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<'a> StreamingBodyCancellation<'a> {
+    pub(super) fn new(cx: &'a Cx) -> Self {
+        Self {
+            cx,
+            token: None,
+            deadline: cx.budget_deadline_sleep(),
+        }
+    }
+
+    pub(super) fn poll_cancelled(&mut self, task: &mut Context<'_>) -> Option<IncomingBodyError> {
+        // Enroll before the checkpoint so a cancellation racing a quiet body
+        // read always has a wake target. Keep the deadline on this owner's
+        // clock even when the polling task uses another timer driver.
+        self.token = Some(self.cx.refresh_cancel_waker(self.token, task.waker()));
+        // A driverless owner's checkpoint falls back to wall_now. Installing
+        // that owner prevents the fallback from borrowing a foreign task's
+        // logical clock; this guard ends before polling the body itself.
+        let _owner = Cx::set_current(Some(self.cx.clone()));
+        if let Some(deadline) = self.deadline.as_mut()
+            && Pin::new(deadline).poll_deadline(task).is_ready()
+        {
+            self.deadline = None;
+        }
+        self.cx.checkpoint().err().map(|_| IncomingBodyError::Cancelled {
+            kind: self
+                .cx
+                .cancel_reason()
+                .map_or(CancelKind::User, |reason| reason.kind()),
+        })
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for StreamingBodyCancellation<'_> {
+    fn drop(&mut self) {
+        if let Some(token) = self.token.take() {
+            self.cx.clear_cancel_waker(token);
+        }
+    }
+}
+
 /// Contiguous collection storage whose retained capacity is within the
 /// caller's byte budget after each successful append.
 ///
@@ -2057,19 +2109,18 @@ impl StreamingRawBody {
         let mut body = Limited::new(self, max_bytes_u64);
         let mut data = BoundedCollectionBuffer::new(max_bytes);
         let mut trailers = None;
+        let mut cancellation = cx.map(StreamingBodyCancellation::new);
         loop {
-            if let Some(cx) = cx
-                && cx.checkpoint().is_err()
-            {
-                let kind = cx
-                    .cancel_reason()
-                    .map_or(CancelKind::User, |reason| reason.kind());
-                return Err(StreamingRawBodyCollectError::Body(
-                    IncomingBodyError::Cancelled { kind },
-                ));
-            }
             let frame =
-                match std::future::poll_fn(|poll_cx| Pin::new(&mut body).poll_frame(poll_cx)).await
+                match std::future::poll_fn(|poll_cx| {
+                    if let Some(observer) = cancellation.as_mut()
+                        && let Some(error) = observer.poll_cancelled(poll_cx)
+                    {
+                        return Poll::Ready(Some(Err(LimitedError::Inner(error))));
+                    }
+                    Pin::new(&mut body).poll_frame(poll_cx)
+                })
+                .await
                 {
                     Some(Ok(frame)) => frame,
                     Some(Err(LimitedError::LengthLimit)) => {

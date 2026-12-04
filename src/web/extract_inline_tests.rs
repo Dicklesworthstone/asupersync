@@ -9,6 +9,362 @@
 use super::*;
 
 #[cfg(not(target_arch = "wasm32"))]
+mod native_streaming_owner {
+    use super::*;
+    use crate::cx::cap;
+    use crate::runtime::{RootDrainOutcome, RuntimeBuilder, RuntimeHandle};
+    use crate::time::{TimeSource, TimerDriverHandle, VirtualClock};
+    use crate::types::{Budget, CancelReason, Time};
+    use crate::web::multipart::{
+        Multipart, StreamingMultipart, StreamingMultipartError, StreamingMultipartErrorKind,
+    };
+    use crate::web::response::StatusCode;
+    use std::future::{Future, poll_fn};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Wake, Waker};
+    use std::time::Duration;
+
+    fn native<F, Fut>(scenario: F)
+    where
+        F: Fn(Cx, RuntimeHandle, Arc<VirtualClock>) -> Fut + Copy + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let (send, receive) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                for workers in [1, 2] {
+                    let body_clock = Arc::new(VirtualClock::starting_at(Time::from_secs(80_000)));
+                    let builder = if workers == 1 {
+                        RuntimeBuilder::current_thread()
+                    } else {
+                        RuntimeBuilder::multi_thread()
+                            .worker_threads(workers)
+                            .with_sharded_state(true)
+                    };
+                    let runtime = builder
+                        .with_timer_driver(TimerDriverHandle::with_virtual_clock(body_clock.clone()))
+                        .build()
+                        .unwrap();
+                    let owner_clock = Arc::new(VirtualClock::starting_at(Time::from_secs(1_000)));
+                    let owner_runtime = RuntimeBuilder::current_thread()
+                        .with_timer_driver(TimerDriverHandle::with_virtual_clock(owner_clock.clone()))
+                        .build()
+                        .unwrap();
+                    let owner_handle = owner_runtime.handle();
+                    let future: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
+                        scenario(Cx::current().unwrap(), owner_handle, owner_clock).await;
+                    });
+                    runtime.block_on(runtime.handle().spawn(future));
+                    assert_eq!(body_clock.now(), Time::from_secs(80_000));
+                    let report = runtime.shutdown_drained(Duration::from_secs(5));
+                    assert_eq!(report.outcome, RootDrainOutcome::Quiescent, "{report:?}");
+                    assert_eq!(report.live_tasks, 0);
+                    assert_eq!(report.pending_spawns, 0);
+                    assert_eq!(report.pending_obligations, 0);
+                    let owner_report = owner_runtime.shutdown_drained(Duration::from_secs(5));
+                    assert_eq!(owner_report.outcome, RootDrainOutcome::Quiescent, "{owner_report:?}");
+                    assert_eq!(owner_report.live_tasks, 0);
+                    assert_eq!(owner_report.pending_obligations, 0);
+                }
+            }));
+            let _ = send.send(result);
+        });
+        // A watchdog only: every cancellation below follows an observed
+        // Pending frame read, never a sleep or a scheduling assumption.
+        let result = receive
+            .recv_timeout(Duration::from_secs(30))
+            .expect("native extraction must terminate and drain");
+        thread.join().unwrap();
+        if let Err(payload) = result {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    fn owner(
+        runtime: &RuntimeHandle,
+        clock: &Arc<VirtualClock>,
+        deadline: bool,
+        restrict_time: bool,
+    ) -> (Cx, TimerDriverHandle) {
+        let budget = if deadline {
+            Budget::INFINITE.with_deadline(clock.now() + Duration::from_secs(1))
+        } else {
+            Budget::INFINITE
+        };
+        // Public request contexts are not scheduler tasks: this constructor
+        // does not arm their budget deadline. The extractor must do so.
+        let cx = runtime.request_cx_with_budget(budget);
+        let timer = cx.timer_driver().unwrap();
+        let cx = if restrict_time {
+            let _restricted = cx.restrict::<cap::None>().set_current_restricted();
+            Cx::current().unwrap()
+        } else {
+            cx
+        };
+        assert_eq!(cx.timer_driver().is_none(), restrict_time);
+        (cx, timer)
+    }
+
+    struct ForwardWake {
+        target: Waker,
+        wakes: Arc<AtomicUsize>,
+    }
+
+    impl Wake for ForwardWake {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.wakes.fetch_add(1, Ordering::SeqCst);
+            self.target.wake_by_ref();
+        }
+    }
+
+    async fn witness_pending<F: Future>(
+        mut future: Pin<&mut F>,
+    ) -> (Waker, Arc<AtomicUsize>) {
+        poll_fn(|task| {
+            let wakes = Arc::new(AtomicUsize::new(0));
+            let waker = Waker::from(Arc::new(ForwardWake {
+                target: task.waker().clone(),
+                wakes: wakes.clone(),
+            }));
+            assert!(future.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
+            Poll::Ready((waker, wakes))
+        })
+        .await
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Shape {
+        RawStream,
+        Json,
+        Form,
+        Multipart,
+        MultipartField,
+        MultipartChunk,
+    }
+
+    const SHAPES: [Shape; 6] = [
+        Shape::RawStream,
+        Shape::Json,
+        Shape::Form,
+        Shape::Multipart,
+        Shape::MultipartField,
+        Shape::MultipartChunk,
+    ];
+
+    #[derive(Debug)]
+    enum Failure {
+        Raw(StreamingRawBodyCollectError),
+        Extract(ExtractionError),
+        Multipart(StreamingMultipartError),
+    }
+
+    async fn extract(shape: Shape, cx: &Cx, request: Request) -> Result<(), Failure> {
+        match shape {
+            Shape::RawStream => StreamingRawBody::from_request(request)
+                .unwrap()
+                .collect_bounded_with_cx(cx, 1024)
+                .await
+                .map(|_| ())
+                .map_err(Failure::Raw),
+            Shape::Json => Json::<serde_json::Value>::from_request_with_cx(cx, request)
+                .await
+                .map(|_| ())
+                .map_err(Failure::Extract),
+            Shape::Form => Form::<HashMap<String, String>>::from_request_with_cx(cx, request)
+                .await
+                .map(|_| ())
+                .map_err(Failure::Extract),
+            Shape::Multipart => Multipart::from_request_with_cx(cx, request)
+                .await
+                .map(|_| ())
+                .map_err(Failure::Extract),
+            Shape::MultipartField | Shape::MultipartChunk => {
+                let mut multipart = StreamingMultipart::from_request(request).unwrap();
+                let field = multipart.next_field(cx).await.map_err(Failure::Multipart)?;
+                if matches!(shape, Shape::MultipartChunk) {
+                    let mut field = field.expect("the complete field header was queued");
+                    assert_eq!(field.name(), "file");
+                    field.next_chunk(cx).await.map_err(Failure::Multipart)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn assert_failure(shape: Shape, failure: Failure, kind: CancelKind) {
+        let deadline = kind == CancelKind::Deadline;
+        let status = if deadline {
+            StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            StatusCode::CLIENT_CLOSED_REQUEST
+        };
+        match failure {
+            Failure::Raw(StreamingRawBodyCollectError::Body(actual)) => {
+                assert!(matches!(shape, Shape::RawStream));
+                assert_eq!(actual, IncomingBodyError::Cancelled { kind });
+            }
+            Failure::Extract(error) => {
+                assert_eq!(error.status, status, "{shape:?}");
+                let name = match shape {
+                    Shape::Json => "JSON",
+                    Shape::Form => "form",
+                    Shape::Multipart => "multipart",
+                    _ => panic!("wrong extraction error for {shape:?}"),
+                };
+                let expected = if deadline {
+                    format!("[ASUP-E501] server request budget deadline exceeded: {name} request body unavailable")
+                } else {
+                    format!("{name} request body cancelled")
+                };
+                assert_eq!(error.message, expected);
+            }
+            Failure::Multipart(error) => {
+                assert!(matches!(shape, Shape::MultipartField | Shape::MultipartChunk));
+                assert_eq!(error.kind(), StreamingMultipartErrorKind::Cancelled);
+                assert_eq!(error.cancel_kind(), Some(kind));
+                assert_eq!(error.status(), status);
+                assert_eq!(error.diagnostic_code(), if deadline { "ASUP-E501" } else { "ASUP-E504" });
+            }
+            other => panic!("wrong terminal result for {shape:?}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parked_streaming_extractors_observe_explicit_cancel_and_owner_clock_deadline() {
+        native(|driver, owners, clock| async move {
+            for shape in SHAPES {
+                for deadline in [false, true] {
+                    for restrict_time in [false, true] {
+                        let (owner, timer) = owner(&owners, &clock, deadline, restrict_time);
+                        let owner_deadline = owner.budget().deadline;
+                        let media_type = match shape {
+                            Shape::Json => "application/json",
+                            Shape::Form => "application/x-www-form-urlencoded",
+                            _ => "multipart/form-data; boundary=X",
+                        };
+                        let (mut writer, request, control) = streaming_extractor_request(
+                            &driver, BodyKind::ContentLength(1024), media_type, 1024,
+                        );
+                        if matches!(shape, Shape::MultipartChunk) {
+                            writer.push_bytes(&driver,
+                                b"--X\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\n")
+                                .await.unwrap();
+                        }
+                        let mut operation = Box::pin(extract(shape, &owner, request));
+                        let wakes = Arc::new(AtomicUsize::new(0));
+                        let mut triggered = false;
+                        let kind = if deadline {
+                            CancelKind::Deadline
+                        } else {
+                            CancelKind::User
+                        };
+                        let result = poll_fn(|task| {
+                            if triggered {
+                                return operation.as_mut().poll(task);
+                            }
+                            let waker = Waker::from(Arc::new(ForwardWake {
+                                target: task.waker().clone(),
+                                wakes: wakes.clone(),
+                            }));
+                            assert!(operation.as_mut()
+                                .poll(&mut Context::from_waker(&waker)).is_pending());
+                            assert!(!writer.consumer_dropped());
+                            assert_eq!(owner.inner.read().cancel_waker_registrations.len(), 1);
+                            assert_eq!(timer.next_deadline(), owner_deadline);
+                            let before = wakes.load(Ordering::SeqCst);
+                            triggered = true;
+                            if deadline {
+                                clock.advance_to(owner_deadline.unwrap());
+                                timer.process_timers();
+                            } else {
+                                owner.cancel_with_reason(CancelReason::user("stop parked extraction"));
+                            }
+                            assert!(wakes.load(Ordering::SeqCst) > before,
+                                "{shape:?}: explicit owner must wake a parked reader");
+                            // The native task really parks. Only the observed
+                            // owner wake can schedule the next operation poll.
+                            Poll::Pending
+                        }).await;
+                        assert_failure(shape, result.unwrap_err(), kind);
+                        assert!(writer.consumer_dropped(), "{shape:?}");
+                        assert!(owner.inner.read().cancel_waker_registrations.is_empty());
+                        assert!(timer.is_empty());
+                        assert!(!driver.is_cancel_requested());
+                        assert_eq!(driver.now(), Time::from_secs(80_000));
+                        drop(control);
+                        drop(writer);
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn streaming_collector_retirement_preserves_unrelated_waiters() {
+        native(|driver, owners, clock| async move {
+            for complete in [false, true] {
+                let (owner, timer) = owner(&owners, &clock, true, false);
+                let unrelated = owner.refresh_cancel_waker(None, Waker::noop());
+                let (mut writer, request, control) = streaming_extractor_request(
+                    &driver, BodyKind::ContentLength(4), "application/octet-stream", 4,
+                );
+                let mut operation = Box::pin(
+                    StreamingRawBody::from_request(request).unwrap().collect_bounded_with_cx(&owner, 4),
+                );
+                witness_pending(operation.as_mut()).await;
+                assert_eq!(owner.inner.read().cancel_waker_registrations.len(), 2);
+                if complete {
+                    writer.push_bytes(&driver, b"done").await.unwrap();
+                    writer.finish(&driver).unwrap();
+                    assert_eq!(operation.await.unwrap().data().as_ref(), b"done");
+                    assert!(!writer.consumer_dropped());
+                } else {
+                    drop(operation);
+                    assert!(writer.consumer_dropped());
+                }
+                assert_eq!(owner.inner.read().cancel_waker_registrations.len(), 1);
+                assert!(timer.is_empty());
+                owner.clear_cancel_waker(unrelated);
+                assert!(owner.inner.read().cancel_waker_registrations.is_empty());
+                drop(control);
+                drop(writer);
+            }
+        });
+    }
+
+    #[test]
+    fn parked_streaming_collector_keeps_cancellation_mask_until_unmask() {
+        native(|driver, owners, clock| async move {
+            let (owner, _) = owner(&owners, &clock, false, false);
+            let (writer, request, control) = streaming_extractor_request(
+                &driver, BodyKind::ContentLength(1), "application/octet-stream", 1,
+            );
+            let mut operation = Box::pin(extract(Shape::RawStream, &owner, request));
+            let (waker, wakes) = witness_pending(operation.as_mut()).await;
+            let before = wakes.load(Ordering::SeqCst);
+            owner.masked(|| {
+                owner.cancel_with_reason(CancelReason::user("cancel while extraction masked"));
+                assert!(operation.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
+                assert!(!owner.inner.read().cancel_acknowledged);
+                assert_eq!(owner.inner.read().cancel_waker_registrations.len(), 1);
+                assert!(!writer.consumer_dropped());
+            });
+            assert!(wakes.load(Ordering::SeqCst) > before);
+            assert_failure(Shape::RawStream, operation.await.unwrap_err(), CancelKind::User);
+            assert!(owner.inner.read().cancel_waker_registrations.is_empty());
+            assert!(writer.consumer_dropped());
+            assert!(!driver.is_cancel_requested());
+            drop(control);
+            drop(writer);
+        });
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn block_on<F: std::future::Future>(future: F) -> F::Output {
     let waker = std::task::Waker::noop().clone();
     let mut task_cx = Context::from_waker(&waker);

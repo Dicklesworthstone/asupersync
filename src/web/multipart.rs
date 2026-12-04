@@ -31,7 +31,7 @@ use super::extract::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use super::extract::{
-    StreamingRawBody, StreamingRawBodyCollectError, StreamingRawBodySlot,
+    StreamingBodyCancellation, StreamingRawBody, StreamingRawBodyCollectError, StreamingRawBodySlot,
     reject_buffered_extractor_on_streaming_request, streaming_extraction_error,
 };
 use super::response::StatusCode;
@@ -39,8 +39,6 @@ use crate::Cx;
 use crate::bytes::Bytes;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::bytes::{Buf, BytesCursor};
-#[cfg(not(target_arch = "wasm32"))]
-use crate::channel::oneshot;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::http::body::{Body, Frame};
 #[cfg(not(target_arch = "wasm32"))]
@@ -1121,6 +1119,7 @@ impl StreamingMultipart {
     }
 
     async fn read_more(&mut self, cx: &Cx) -> Result<(), StreamingMultipartError> {
+        let mut cancellation = StreamingBodyCancellation::new(cx);
         loop {
             self.check_live(cx)?;
             if let Some(input) = self.input.as_mut() {
@@ -1156,34 +1155,26 @@ impl StreamingMultipart {
             let body = self.body.as_mut().ok_or_else(|| {
                 ExtractionError::bad_request("multipart field stream body is unavailable")
             })?;
-            let timed_read = crate::time::timeout_at(
+            let read = crate::time::timeout_at(
                 deadline,
                 std::future::poll_fn(|poll_cx| Pin::new(&mut *body).poll_frame(poll_cx)),
             );
-            let next = match futures_lite::future::race(
-                async { StreamingMultipartRead::Frame(timed_read.await) },
-                async {
-                    wait_for_streaming_multipart_cancellation(cx).await;
-                    StreamingMultipartRead::Cancelled
-                },
-            )
-            .await
-            {
-                StreamingMultipartRead::Frame(result) => result.map_err(|_| {
-                    StreamingMultipartError::with_diagnostic(
-                        StreamingMultipartErrorKind::Timeout,
-                        StatusCode::REQUEST_TIMEOUT,
-                        super::WebBodyDiagnostic::Timeout,
-                        "multipart request body timed out",
-                    )
-                })?,
-                StreamingMultipartRead::Cancelled => {
-                    let kind = cx
-                        .cancel_reason()
-                        .map_or(CancelKind::User, |reason| reason.kind());
-                    return Err(StreamingMultipartError::cancelled(kind));
+            let mut read = std::pin::pin!(read);
+            let next = std::future::poll_fn(|poll_cx| {
+                if let Some(error) = cancellation.poll_cancelled(poll_cx) {
+                    return std::task::Poll::Ready(Ok(Some(Err(error))));
                 }
-            };
+                std::future::Future::poll(read.as_mut(), poll_cx)
+            })
+            .await
+            .map_err(|_| {
+                StreamingMultipartError::with_diagnostic(
+                    StreamingMultipartErrorKind::Timeout,
+                    StatusCode::REQUEST_TIMEOUT,
+                    super::WebBodyDiagnostic::Timeout,
+                    "multipart request body timed out",
+                )
+            })?;
             match next {
                 Some(Ok(Frame::Data(data))) => {
                     if !data.has_remaining() {
@@ -1213,7 +1204,13 @@ impl StreamingMultipart {
     fn check_live(&self, cx: &Cx) -> Result<(), StreamingMultipartError> {
         const NANOS_PER_SECOND: u64 = 1_000_000_000;
 
-        if cx.checkpoint().is_err() {
+        let cancelled = {
+            // Keep a driverless explicit owner's checkpoint on its own
+            // fallback clock, not the task currently polling this parser.
+            let _owner = Cx::set_current(Some(cx.clone()));
+            cx.checkpoint().is_err()
+        };
+        if cancelled {
             let kind = cx
                 .cancel_reason()
                 .map_or(CancelKind::User, |reason| reason.kind());
@@ -1361,22 +1358,6 @@ impl StreamingMultipart {
         self.buffer.clear();
         drop(self.body.take());
     }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-enum StreamingMultipartRead<T> {
-    Frame(T),
-    Cancelled,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-async fn wait_for_streaming_multipart_cancellation(cx: &Cx) {
-    if cx.checkpoint().is_err() {
-        return;
-    }
-    let (sender, mut receiver) = oneshot::channel::<()>();
-    let _ = receiver.recv(cx).await;
-    drop(sender);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2111,23 +2092,23 @@ async fn extract_streaming_multipart(cx: &Cx, req: Request) -> Result<Multipart,
     let boundary = validate_multipart_content_type(&req)?;
     let mut body = StreamingRawBody::from_request(req)?;
     let mut decoder = StreamingMultipartDecoder::new(&boundary, limits, expected_length)?;
+    let mut cancellation = StreamingBodyCancellation::new(cx);
 
     loop {
-        if cx.checkpoint().is_err() {
-            let kind = cx
-                .cancel_reason()
-                .map_or(CancelKind::User, |reason| reason.kind());
-            return Err(streaming_extraction_error(
-                "multipart",
-                StreamingRawBodyCollectError::Body(IncomingBodyError::Cancelled { kind }),
-            ));
-        }
-
         let deadline = decoder.read_deadline();
-        let next = crate::time::timeout_at(
+        let read = crate::time::timeout_at(
             deadline,
             std::future::poll_fn(|poll_cx| Pin::new(&mut body).poll_frame(poll_cx)),
-        )
+        );
+        let mut read = std::pin::pin!(read);
+        let next = std::future::poll_fn(|poll_cx| {
+            // Explicit cancellation keeps its existing precedence over the
+            // multipart parser timeout, including after a parked frame wait.
+            if let Some(error) = cancellation.poll_cancelled(poll_cx) {
+                return std::task::Poll::Ready(Ok(Some(Err(error))));
+            }
+            std::future::Future::poll(read.as_mut(), poll_cx)
+        })
         .await
         .map_err(|_| multipart_timeout_error("multipart request body timed out"))?;
         let Some(frame) = next else {
