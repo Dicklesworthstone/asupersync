@@ -9,7 +9,9 @@
 
 use asupersync::Cx;
 use asupersync::io::AsyncWrite;
-use asupersync::net::atp::sdk::native_auth::live::service::{LiveStreamCompletion, LiveStreamPeer};
+use asupersync::net::atp::sdk::native_auth::live::service::{
+    LiveStreamCompletion, LiveStreamPeer, LiveStreamServiceControl,
+};
 use asupersync::net::atp::sdk::native_auth::live::{
     LiveStreamConfig, LiveStreamError, LiveStreamReceiver, LiveStreamSender,
 };
@@ -27,7 +29,7 @@ use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
 fn fixtures() -> serde_json::Value {
@@ -701,4 +703,186 @@ fn cancelled_manager_joins_its_children_before_publishing_its_domain_result() {
         assert_eq!(receive.active_streams(), 0);
         assert!(sending.join(&cx).await.unwrap().outcome.is_err());
     });
+}
+
+fn broken_service_waker(control: LiveStreamServiceControl) -> (Waker, Arc<AtomicUsize>) {
+    struct BrokenWake {
+        control: LiveStreamServiceControl,
+        calls: Arc<AtomicUsize>,
+    }
+    impl Wake for BrokenWake {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            // The control mutex must already be released before notification.
+            let _ = self.control.is_stopping();
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            panic!("broken live service notification");
+        }
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let waker = Waker::from(Arc::new(BrokenWake {
+        control,
+        calls: Arc::clone(&calls),
+    }));
+    (waker, calls)
+}
+
+#[test]
+fn idle_stop_closes_the_listener_after_a_broken_control_wake() {
+    for workers in [1, 2] {
+        run(workers, async {
+            let cx = Cx::current().unwrap();
+            let scope = cx.scope();
+            let (receive, _) = receiver(1);
+            let mut service = receive
+                .bind_service(&cx, "127.0.0.1:0".parse().unwrap(), 1)
+                .await
+                .unwrap();
+            let address = service.local_addr();
+            let store = Store::new(true);
+            let (waker, calls) = broken_service_waker(service.control());
+            {
+                let mut next = Box::pin(service.next(&cx, &scope, store.factory()));
+                assert!(
+                    next.as_mut()
+                        .poll(&mut Context::from_waker(&waker))
+                        .is_pending()
+                );
+            }
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    service.stop_accepting();
+                }))
+                .is_ok()
+            );
+            assert!(calls.load(Ordering::SeqCst) >= 1);
+            assert!(service.is_drained());
+            assert_eq!(receive.active_streams(), 0);
+            assert!(service.drain_next().await.is_none());
+            let rebound = std::net::TcpListener::bind(address)
+                .expect("stop must release the listener despite a broken notification");
+            drop(rebound);
+        });
+    }
+}
+
+#[test]
+fn broken_control_wake_cannot_skip_cancelling_either_parked_worker() {
+    for workers in [1, 2] {
+        run(workers, async {
+            let cx = Cx::current().unwrap();
+            let scope = cx.scope();
+            let (receive, _) = receiver(2);
+            let mut service = receive
+                .bind_service(&cx, "127.0.0.1:0".parse().unwrap(), 2)
+                .await
+                .unwrap();
+            let store = Store::new(false);
+            let send = sender("allowed");
+            let mut senders = Vec::new();
+            for _ in 0..2 {
+                senders.push(
+                    send.spawn_send_reader(&cx, &scope, service.local_addr(), b"first".as_slice())
+                        .unwrap(),
+                );
+            }
+            or(
+                async {
+                    let premature = service.next(&cx, &scope, store.factory()).await;
+                    panic!("both sink flushes must remain pending: {premature:?}");
+                },
+                witness(&cx, || store.parked() == 2),
+            )
+            .await;
+            assert_eq!(service.in_flight(), 2);
+            let (waker, calls) = broken_service_waker(service.control());
+            {
+                let mut next = Box::pin(service.next(&cx, &scope, store.factory()));
+                assert!(
+                    next.as_mut()
+                        .poll(&mut Context::from_waker(&waker))
+                        .is_pending()
+                );
+            }
+            let reason = CancelReason::user("cancel both after broken wake");
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    service.cancel(reason.clone());
+                }))
+                .is_ok()
+            );
+            assert!(calls.load(Ordering::SeqCst) >= 1);
+            let mut connections = Vec::new();
+            for _ in 0..2 {
+                let completion = asupersync::time::timeout(
+                    cx.now(),
+                    Duration::from_secs(5),
+                    service.drain_next(),
+                )
+                .await
+                .expect("every parked worker must observe cancellation")
+                .expect("each retained worker must publish its own completion");
+                connections.push(completion.connection);
+                assert_cancelled(completion, &reason);
+            }
+            connections.sort_unstable();
+            assert_eq!(connections, [0, 1]);
+            assert!(service.drain_next().await.is_none());
+            assert!(service.is_drained());
+            assert_eq!(receive.active_streams(), 0);
+            assert_eq!(store.entries().len(), 2);
+            assert!(
+                store
+                    .entries()
+                    .iter()
+                    .all(|(_, state)| state.dropped.load(Ordering::SeqCst))
+            );
+            for sender in &mut senders {
+                assert!(sender.join(&cx).await.unwrap().outcome.is_err());
+            }
+        });
+    }
+}
+
+#[test]
+fn service_drop_during_unwind_keeps_the_primary_failure_and_closes_admission() {
+    for workers in [1, 2] {
+        run(workers, async {
+            let cx = Cx::current().unwrap();
+            let scope = cx.scope();
+            let (receive, _) = receiver(1);
+            let mut service = receive
+                .bind_service(&cx, "127.0.0.1:0".parse().unwrap(), 1)
+                .await
+                .unwrap();
+            let address = service.local_addr();
+            let store = Store::new(true);
+            let (waker, calls) = broken_service_waker(service.control());
+            {
+                let mut next = Box::pin(service.next(&cx, &scope, store.factory()));
+                assert!(
+                    next.as_mut()
+                        .poll(&mut Context::from_waker(&waker))
+                        .is_pending()
+                );
+            }
+            let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let _service = service;
+                panic!("original service owner failure");
+            }))
+            .expect_err("dropping a service must not replace its owner's failure");
+            assert_eq!(
+                failure.downcast_ref::<&str>(),
+                Some(&"original service owner failure")
+            );
+            assert!(calls.load(Ordering::SeqCst) >= 1);
+            assert_eq!(receive.active_streams(), 0);
+            let rebound = std::net::TcpListener::bind(address)
+                .expect("unwinding service owner must release its listener");
+            drop(rebound);
+        });
+    }
 }

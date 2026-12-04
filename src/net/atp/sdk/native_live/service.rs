@@ -82,6 +82,32 @@ struct ControlState {
     waiter: Option<Waker>,
 }
 
+// A control notification must not interrupt listener closure, worker
+// cancellation, or terminal-result delivery (br-asupersync-bi2462.57).
+// Retire each foreign callback outside the control lock. Keep the Waker alive
+// across wake unwinding so its final destructor cannot cause a double panic.
+fn retire_waiter(waiter: Option<Waker>) {
+    if let Some(waiter) = waiter {
+        if let Err(payload) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(waiter)))
+        {
+            // A panic payload may itself panic on Drop.
+            std::mem::forget(payload);
+        }
+    }
+}
+
+fn wake_waiter(waiter: Option<Waker>) {
+    if let Some(waiter) = waiter.as_ref() {
+        if let Err(payload) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waiter.wake_by_ref()))
+        {
+            std::mem::forget(payload);
+        }
+    }
+    retire_waiter(waiter);
+}
+
 /// Cloneable shutdown request handle. It cannot create a connection or sink.
 /// Requests wake an idle service; they do not themselves run the drain loop.
 #[derive(Debug, Clone, Default)]
@@ -123,9 +149,7 @@ impl LiveStreamServiceControl {
             (retired, state.waiter.take())
         };
         drop(retired);
-        if let Some(wake) = wake {
-            wake.wake();
-        }
+        wake_waiter(wake);
     }
 
     fn register(&self, waker: &Waker) {
@@ -143,7 +167,7 @@ impl LiveStreamServiceControl {
                 state.waiter.replace(candidate)
             }
         };
-        drop(retired);
+        retire_waiter(retired);
     }
 
     fn snapshot(&self) -> StopRequest {
@@ -152,7 +176,7 @@ impl LiveStreamServiceControl {
 
     fn clear_waiter(&self) {
         let retired = self.state.lock().waiter.take();
-        drop(retired);
+        retire_waiter(retired);
     }
 }
 
