@@ -10,8 +10,10 @@
 //! client authorization, and multi-entry publication is not rollback-atomic.
 //! This is the ATP-specific wire protocol, not generic QUIC interoperability.
 
+mod send;
 pub mod upload;
 pub use crate::net::atp::transport_quic::QuicSendProgress as NativeSendProgress;
+pub use send::{NativeSendOperation, NativeSendTerminal};
 pub use upload::{
     NativeUploadCleanupError, NativeUploadError, NativeUploadOptions, NativeUploadReport,
     NativeUploadTask,

@@ -613,6 +613,218 @@ fn native_sdk_filtered_scoped_admission_is_reserved_and_pre_poll_cancel_drains_i
     });
 }
 
+/// Beads: asupersync-bi2462.53/.54. The operation exposes the actual peer
+/// receipt repeatedly, independently of polling its single progress snapshot.
+#[test]
+fn native_sdk_send_operation_retains_real_receipts_and_progress() {
+    for (workers, filtered) in [(1, false), (2, true)] {
+        let root = fixture("send-operation");
+        let bytes = vec![0x5a; 128 * 1024 + 17];
+        let size = u64::try_from(bytes.len()).unwrap();
+        let source = if filtered {
+            let source = root.join("project");
+            std::fs::create_dir(&source).unwrap();
+            std::fs::write(source.join("payload.bin"), &bytes).unwrap();
+            // This excluded file also exceeds the entire admitted byte limit.
+            std::fs::write(source.join("private.bin"), vec![0xa5; 256 * 1024]).unwrap();
+            source
+        } else {
+            let source = root.join("payload.bin");
+            std::fs::write(&source, &bytes).unwrap();
+            source
+        };
+        let destination = root.join("received");
+        let receive_root = destination.clone();
+        let received = run_native(workers, async move {
+            let cx = Cx::current().unwrap();
+            let scope = cx.scope();
+            let timeout = Duration::from_secs(20);
+            let mut config = sender_config("localhost", timeout);
+            config.max_transfer_bytes = size;
+            let sender = native_client("send-operation-sender", config, 1);
+            let mut config = receiver_config(timeout);
+            config.max_transfer_bytes = size;
+            let receiver_client = native_client("send-operation-receiver", config, 1);
+            let receiver = receiver_client
+                .bind_receiver(
+                    &cx,
+                    "127.0.0.1:0".parse().unwrap(),
+                    receive_root,
+                    QuicReceiveOptions::default(),
+                )
+                .await
+                .unwrap();
+            let address = receiver.local_addr();
+            let mut receive = receiver.spawn(&cx, &scope).unwrap();
+            let mut operation = if filtered {
+                sender.open_send_path_filtered(
+                    &cx,
+                    &scope,
+                    address,
+                    source,
+                    FilterSet::with_rules(vec![FilterRule::exclude("private.bin")]),
+                )
+            } else {
+                sender.open_send_path(&cx, &scope, address, source)
+            }
+            .expect("admit native send operation");
+            let mut previous: Option<NativeSendProgress> = None;
+            asupersync::time::timeout(cx.now(), Duration::from_secs(30), async {
+                loop {
+                    if let Some(progress) = operation.progress() {
+                        assert!(progress.raw_bytes_queued <= progress.total_raw_bytes);
+                        if let Some(previous) = previous {
+                            assert_eq!(progress.total_raw_bytes, previous.total_raw_bytes);
+                            assert!(progress.raw_bytes_queued >= previous.raw_bytes_queued);
+                        }
+                        // A snapshot observer may skip or repeat updates. It
+                        // must never consume completion evidence as it polls.
+                        previous = Some(progress);
+                    }
+                    if operation.terminal().is_some() {
+                        break;
+                    }
+                    asupersync::runtime::yield_now().await;
+                }
+            })
+            .await
+            .expect("native operation must reach canonical retirement");
+            let received = receive.join(&cx).await;
+            assert_eq!(sender.active_transfers(), 0);
+            assert_eq!(receiver_client.active_transfers(), 0);
+            let received = received.unwrap().expect("actual receiver publication");
+            let (transfer_id, receipt, symbols) = {
+                let terminal = operation.finish().await;
+                assert!(terminal.join.is_ok(), "canonical send join: {terminal:?}");
+                let sent = terminal
+                    .outcome
+                    .as_ref()
+                    .expect("retained transport outcome")
+                    .as_ref()
+                    .expect("actual peer commit receipt");
+                assert_eq!(sent.transfer_id, received.transfer_id);
+                assert_eq!(sent.bytes_sent, size);
+                assert_eq!(sent.files, 1);
+                assert_eq!(sent.receipt.bytes_received, received.bytes_received);
+                assert_eq!(sent.receipt.files, received.files);
+                assert!(sent.receipt.committed && sent.receipt.sha_ok && sent.receipt.merkle_ok);
+                (sent.transfer_id.clone(), sent.receipt.clone(), sent.symbols_sent)
+            };
+            assert!(received.committed);
+            if !filtered {
+                assert_eq!(symbols, 0, "single-file fixture must stream");
+            }
+            let progress = operation.progress();
+            if symbols == 0 {
+                let progress = progress.expect("reliable stream snapshot retained");
+                assert_eq!(progress.raw_bytes_queued, size);
+                assert_eq!(progress.total_raw_bytes, size);
+            }
+            for _ in 0..3 {
+                let terminal = operation.terminal().expect("terminal evidence remains visible");
+                assert!(terminal.join.is_ok());
+                let sent = terminal.outcome.as_ref().unwrap().as_ref().unwrap();
+                assert_eq!(sent.transfer_id, transfer_id);
+                assert_eq!(sent.receipt, receipt);
+                assert!(operation.finish().await.join.is_ok());
+                assert_eq!(operation.progress(), progress);
+            }
+            let terminal = operation
+                .cancel_and_wait(CancelReason::user("already completed send"))
+                .await;
+            assert!(terminal.join.is_ok(), "late request changed a terminal result");
+            assert_eq!(terminal.outcome.as_ref().unwrap().as_ref().unwrap().receipt, receipt);
+            received
+        });
+        assert_content(&received, &destination, "payload.bin", &bytes);
+        assert_eq!(received.bytes_received, size);
+        if filtered {
+            assert!(!destination.join("project/private.bin").exists());
+        }
+    }
+}
+
+#[test]
+fn native_sdk_send_operation_pre_poll_cancellation_releases_reserved_admission() {
+    run_native(1, async {
+        let cx = Cx::current().unwrap();
+        let scope = cx.scope();
+        let sender = native_client(
+            "send-operation-pre-poll",
+            sender_config("localhost", Duration::from_secs(2)),
+            1,
+        );
+        let address = "127.0.0.1:9".parse().unwrap();
+        let mut operation = sender
+            .open_send_path(&cx, &scope, address, "never-read-source")
+            .unwrap();
+        assert_eq!(sender.active_transfers(), 1);
+        assert!(matches!(
+            sender.open_send_path(&cx, &scope, address, "also-never-read"),
+            Err(NativeTransferError::CapacityExceeded { limit: 1 })
+        ));
+        assert!(operation.progress().is_none());
+        let reason = CancelReason::user("send operation cancelled before first poll");
+        let terminal = operation.cancel_and_wait(reason.clone()).await;
+        assert!(matches!(&terminal.join, Err(JoinError::Cancelled(actual)) if actual == &reason));
+        assert!(terminal.outcome.is_none(), "unpolled transport cannot return a result");
+        assert_eq!(sender.active_transfers(), 0);
+        assert!(operation.progress().is_none());
+        assert!(operation.finish().await.outcome.is_none());
+
+        let unavailable = Cx::for_testing();
+        let unavailable_scope = unavailable.scope();
+        assert!(matches!(
+            sender.open_send_path(&unavailable, &unavailable_scope, address, "unavailable-spawn"),
+            Err(NativeTransferError::Spawn(_))
+        ));
+        assert_eq!(sender.active_transfers(), 0, "spawn refusal leaked admission");
+    });
+}
+
+#[test]
+fn native_sdk_send_operation_retains_source_refusal_without_network_or_progress() {
+    let root = fixture("send-operation-refusal");
+    let source = root.join("secret.bin");
+    std::fs::write(&source, b"must never leave the sender").unwrap();
+    run_native(1, async move {
+        let cx = Cx::current().unwrap();
+        let scope = cx.scope();
+        let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+        silent.set_nonblocking(true).unwrap();
+        let sender = native_client(
+            "send-operation-refusal",
+            sender_config("localhost", Duration::from_millis(250)),
+            1,
+        );
+        let mut operation = sender
+            .open_send_path_filtered(
+                &cx,
+                &scope,
+                silent.local_addr().unwrap(),
+                source,
+                FilterSet::with_rules(vec![FilterRule::exclude("secret.bin")]),
+            )
+            .unwrap();
+        for _ in 0..3 {
+            let terminal = operation.finish().await;
+            assert!(terminal.join.is_ok());
+            assert!(matches!(
+                terminal.outcome.as_ref(),
+                Some(Err(NativeTransferError::Transport(QuicTransportError::Source(_))))
+            ));
+            assert!(operation.terminal().is_some());
+            assert!(operation.progress().is_none());
+        }
+        assert_eq!(sender.active_transfers(), 0);
+        let mut datagram = [0; 1500];
+        assert_eq!(
+            silent.recv(&mut datagram).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    });
+}
+
 #[test]
 fn native_sdk_direct_empty_file_still_requires_a_peer_commit() {
     let root = fixture("empty");
