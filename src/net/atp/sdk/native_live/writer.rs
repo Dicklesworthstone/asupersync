@@ -6,12 +6,11 @@
 //! substituted for remote acknowledgement.
 
 use super::{
-    LiveStreamError, LiveStreamReport, LiveStreamSender, LiveStreamTask, Progress, SendObserver,
-    authorize,
+    LiveStreamError, LiveStreamReport, LiveStreamSender, Progress, SendObserver, authorize,
 };
 use crate::cx::{Cx, Scope};
 use crate::io::{AsyncRead, AsyncWrite, ReadBuf};
-use crate::runtime::JoinError;
+use crate::runtime::{JoinError, TaskHandle};
 use crate::types::{CancelReason, Policy};
 use parking_lot::Mutex;
 use std::collections::VecDeque;
@@ -23,6 +22,10 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
 /// The canonical worker join and its retained whole-stream receipt or failure.
+///
+/// If late cancellation rejects a report the worker already returned, the join
+/// remains cancelled. [`LiveStreamWriter::retained_report`] independently keeps
+/// that report, including a known final peer Proof or acknowledged prefix.
 pub type LiveStreamWriterTerminal = Result<LiveStreamReport, JoinError>;
 
 #[derive(Debug, Default)]
@@ -264,8 +267,10 @@ impl Drop for InputReader {
 #[must_use = "finish or cancel_and_wait; successful writes are not peer delivery"]
 pub struct LiveStreamWriter {
     input: Arc<Input>,
-    worker: LiveStreamTask,
+    worker: TaskHandle<()>,
+    completed: Arc<Mutex<Option<LiveStreamReport>>>,
     terminal: Option<LiveStreamWriterTerminal>,
+    late_report: Option<LiveStreamReport>,
 }
 
 impl LiveStreamSender {
@@ -287,40 +292,63 @@ impl LiveStreamSender {
         let observer = Arc::clone(&input);
         let mut reader = InputReader(Arc::clone(&input));
         let sender = self.clone();
-        let worker = cx
-            .spawn_in(scope, move |child| {
-                let future: Pin<Box<dyn Future<Output = LiveStreamReport> + Send>> =
-                    Box::pin(async move {
-                        let _permit = permit;
-                        let mut progress = Progress::default();
-                        let outcome = match authorize(&child) {
-                            Ok(()) => {
-                                sender
-                                    .send_inner(
-                                        &child,
-                                        remote,
-                                        &mut reader,
-                                        &mut progress,
-                                        Some(observer.as_ref()),
-                                    )
-                                    .await
-                            }
-                            Err(error) => Err(error),
-                        };
-                        progress.report(outcome)
-                    });
-                future
-            })
-            .map_err(LiveStreamError::Spawn)?;
-        Ok(LiveStreamWriter {
-            input,
-            worker,
-            terminal: None,
+        LiveStreamWriter::spawn_worker(cx, scope, input, move |child| async move {
+            let _permit = permit;
+            let mut progress = Progress::default();
+            let outcome = match authorize(&child) {
+                Ok(()) => {
+                    sender
+                        .send_inner(
+                            &child,
+                            remote,
+                            &mut reader,
+                            &mut progress,
+                            Some(observer.as_ref()),
+                        )
+                        .await
+                }
+                Err(error) => Err(error),
+            };
+            progress.report(outcome)
         })
     }
 }
 
 impl LiveStreamWriter {
+    fn spawn_worker<P, F, Fut>(
+        cx: &Cx,
+        scope: &Scope<'_, P>,
+        input: Arc<Input>,
+        send: F,
+    ) -> Result<Self, LiveStreamError>
+    where
+        P: Policy,
+        F: FnOnce(Cx) -> Fut + Send + 'static,
+        Fut: Future<Output = LiveStreamReport> + Send + 'static,
+    {
+        let completed = Arc::new(Mutex::new(None));
+        let worker_completed = Arc::clone(&completed);
+        let worker = cx
+            .spawn_in(scope, move |child| {
+                let future: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
+                    let report = send(child).await;
+                    // A cancellation that races the final wire operation can
+                    // reject the task value after the peer Proof is known.
+                    // Keep the report outside TaskHandle's classification.
+                    *worker_completed.lock() = Some(report);
+                });
+                future
+            })
+            .map_err(LiveStreamError::Spawn)?;
+        Ok(Self {
+            input,
+            worker,
+            completed,
+            terminal: None,
+            late_report: None,
+        })
+    }
+
     /// Maximum unread input bytes, excluding the protocol's in-flight epoch.
     #[must_use]
     pub fn buffer_capacity(&self) -> usize {
@@ -358,11 +386,34 @@ impl LiveStreamWriter {
         if self.terminal.is_none() {
             match self.worker.try_join() {
                 Ok(None) => {}
-                Ok(Some(report)) => self.settle(Ok(report)),
+                Ok(Some(())) => self.settle(Ok(())),
                 Err(error) => self.settle(Err(error)),
             }
         }
         self.terminal.as_ref()
+    }
+
+    /// Inspect the actual protocol report independently of the worker join.
+    ///
+    /// Collects a ready join without blocking. A successful join exposes the
+    /// same report as [`Self::terminal`]. If late cancellation rejects the task
+    /// value, the join remains cancelled while this accessor preserves the
+    /// final peer Proof or failure and its last acknowledged prefix. A known
+    /// peer result is not undone by cancellation; inspect both before retrying.
+    ///
+    /// Reports are available only after the worker retires and only if the
+    /// protocol returned one. Admission failure, panic or hard drop before
+    /// that boundary can leave no report. No receipt is reconstructed, and a
+    /// verified flush acknowledgement is not a durability guarantee. Repeated
+    /// calls borrow the same evidence without consuming it.
+    #[must_use]
+    pub fn retained_report(&mut self) -> Option<&LiveStreamReport> {
+        let _ = self.terminal();
+        match self.terminal.as_ref() {
+            Some(Ok(report)) => Some(report),
+            Some(Err(_)) => self.late_report.as_ref(),
+            None => None,
+        }
     }
 
     /// Close input, transmit its remaining bytes and retain the final peer Proof.
@@ -377,6 +428,8 @@ impl LiveStreamWriter {
     /// Discard pending input, request cancellation and retain the actual join.
     /// Already acknowledged prefixes remain recorded. A peer may have consumed
     /// more than it acknowledged; cancellation is not rollback or retry authority.
+    /// Inspect [`Self::retained_report`] even after a cancelled join: a late
+    /// cancellation can coexist with an already validated final peer Proof.
     pub async fn cancel_and_wait(&mut self, reason: CancelReason) -> &LiveStreamWriterTerminal {
         if self.terminal().is_none() {
             self.worker.abort_with_reason(reason);
@@ -386,8 +439,15 @@ impl LiveStreamWriter {
         self.terminal.as_ref().expect("joined live stream sender")
     }
 
-    fn settle(&mut self, terminal: LiveStreamWriterTerminal) {
-        self.terminal = Some(terminal);
+    fn settle(&mut self, join: Result<(), JoinError>) {
+        let report = self.completed.lock().take();
+        self.terminal = Some(match join {
+            Ok(()) => Ok(report.expect("live sender worker returned without a report")),
+            Err(error) => {
+                self.late_report = report;
+                Err(error)
+            }
+        });
         self.input.clear_writer_waker();
     }
 
