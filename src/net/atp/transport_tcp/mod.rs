@@ -502,6 +502,42 @@ pub struct ReceiveReport {
     pub peer: SocketAddr,
 }
 
+/// A verified local publication and the independent result of writing its receipt.
+///
+/// The outcome-returning receive APIs produce this value only after the entire
+/// local publication succeeds. [`Self::receipt_error`] can still contain a
+/// network error, timeout, or cancellation: losing the receipt does not undo the
+/// committed files. A successful receipt write means the local transport
+/// accepted the Proof bytes; it does not establish that the sender received or
+/// accepted them.
+///
+/// Inspect both fields, or use [`Self::into_result`] for the legacy receive
+/// behavior. An error returned before this outcome is available does not imply
+/// rollback: publication of a multi-entry transfer remains non-atomic.
+#[derive(Debug)]
+#[must_use = "inspect the local report and receipt_error, or call into_result"]
+pub struct ReceiveOutcome {
+    /// The complete, integrity-verified local publication report.
+    pub report: ReceiveReport,
+    /// Failure to write the final Proof after local publication succeeded.
+    /// `None` does not constitute an acknowledgement from the sender.
+    pub receipt_error: Option<TransportError>,
+}
+
+impl ReceiveOutcome {
+    /// Return the original receipt-delivery error, or the successful report.
+    ///
+    /// This preserves the result contract of [`receive_once`] and
+    /// [`receive_connection`]. Inspect or retain [`Self::report`] first when
+    /// the local commit must remain visible after a receipt-delivery error.
+    pub fn into_result(self) -> Result<ReceiveReport, TransportError> {
+        match self.receipt_error {
+            Some(error) => Err(error),
+            None => Ok(self.report),
+        }
+    }
+}
+
 // ─── Frame transport: codec over a byte stream ───────────────────────────────
 
 /// A length-delimited [`Frame`] transport over an async byte stream, using the
@@ -3100,6 +3136,39 @@ where
     sent
 }
 
+/// Retain an already-complete local publication independently of Proof I/O.
+/// Rejected transfers keep the legacy error precedence: a failed rejection
+/// receipt is returned before its integrity error, and never yields an outcome.
+async fn finish_receive_with_outcome<S>(
+    cx: &Cx,
+    transport: &mut FrameTransport<S>,
+    config: &TransferConfig,
+    receipt: ReceiveReceipt,
+    report: ReceiveReport,
+    integrity_reason: &'static str,
+) -> Result<ReceiveOutcome, TransportError>
+where
+    S: AsyncReadExt + AsyncWriteExt + Unpin,
+{
+    let receipt_error = send_receipt_and_close(cx, transport, config, &receipt)
+        .await
+        .err();
+    if !report.committed {
+        if let Some(error) = receipt_error {
+            return Err(error);
+        }
+        return Err(TransportError::Integrity(
+            receipt
+                .reason
+                .unwrap_or_else(|| integrity_reason.to_string()),
+        ));
+    }
+    Ok(ReceiveOutcome {
+        report,
+        receipt_error,
+    })
+}
+
 async fn create_directory_metadata_paths(
     base: &Path,
     manifest: &TransferManifest,
@@ -4390,6 +4459,30 @@ pub async fn receive_once(
     receive_connection(cx, stream, peer, dest_dir, config, peer_id).await
 }
 
+/// Receive once while retaining a verified local commit if its receipt fails.
+///
+/// `Ok` means local publication completed; inspect
+/// [`ReceiveOutcome::receipt_error`] separately before treating the protocol as
+/// successful. Cancellation during final receipt delivery is acknowledged only
+/// after the local report and receipt error have been captured, so an ordinary
+/// task join can retain that completed outcome. The receive still bounds its
+/// cancellation grace and joins no background receipt writer.
+///
+/// Errors before complete publication retain the existing error model. They do
+/// not promise that the destination was untouched or that a partial publication
+/// was rolled back.
+pub async fn receive_once_with_outcome(
+    cx: &Cx,
+    listener: &TcpListener,
+    dest_dir: &Path,
+    config: TransferConfig,
+    peer_id: &str,
+) -> Result<ReceiveOutcome, TransportError> {
+    let (stream, peer) =
+        with_transport_timeout(cx, config.accept_timeout, "accept", listener.accept()).await?;
+    receive_connection_with_outcome(cx, stream, peer, dest_dir, config, peer_id).await
+}
+
 /// RAII backstop that reclaims a receive staging directory if the
 /// `receive_connection` future is dropped before reaching one of its
 /// cooperative cleanup paths — for example when an outer race/select drops the
@@ -4519,7 +4612,7 @@ async fn receive_delta_chunks_and_commit<S>(
     manifest: &TransferManifest,
     baseline: &ReceiverDeltaBaseline,
     request: &DeltaObjectRequest,
-) -> Result<ReceiveReport, TransportError>
+) -> Result<ReceiveOutcome, TransportError>
 where
     S: AsyncReadExt + AsyncWriteExt + Unpin,
 {
@@ -4792,16 +4885,7 @@ where
             .map(|p| p.display().to_string())
             .collect(),
     };
-    send_receipt_and_close(cx, transport, config, &receipt).await?;
-    if !committed {
-        return Err(TransportError::Integrity(
-            receipt
-                .reason
-                .unwrap_or_else(|| "delta verification failed".to_string()),
-        ));
-    }
-
-    Ok(ReceiveReport {
+    let report = ReceiveReport {
         transfer_id: manifest.transfer_id.clone(),
         bytes_received: received,
         files: u32::try_from(manifest.entries.len()).unwrap_or(u32::MAX),
@@ -4812,7 +4896,16 @@ where
         decode_micros: 0,
         committed_paths,
         peer,
-    })
+    };
+    finish_receive_with_outcome(
+        cx,
+        transport,
+        config,
+        receipt,
+        report,
+        "delta verification failed",
+    )
+    .await
 }
 
 /// Drive a single accepted connection through the receive protocol.
@@ -4835,14 +4928,79 @@ pub async fn receive_connection(
     .await
 }
 
+/// Drive an accepted connection while preserving a completed local publication.
+///
+/// Like [`receive_once_with_outcome`], outer `Ok` confirms local publication,
+/// independently of [`ReceiveOutcome::receipt_error`]. Receipt transmission
+/// does not establish sender acknowledgement. The existing
+/// [`receive_connection`] API continues to return receipt failures as errors.
+pub async fn receive_connection_with_outcome(
+    cx: &Cx,
+    stream: TcpStream,
+    peer: SocketAddr,
+    dest_dir: &Path,
+    config: TransferConfig,
+    peer_id: &str,
+) -> Result<ReceiveOutcome, TransportError> {
+    receive_on_transport_with_outcome(
+        cx,
+        FrameTransport::new(stream),
+        peer,
+        dest_dir,
+        config,
+        peer_id,
+    )
+    .await
+}
+
 async fn receive_on_transport<S>(
+    cx: &Cx,
+    transport: FrameTransport<S>,
+    peer: SocketAddr,
+    dest_dir: &Path,
+    config: TransferConfig,
+    peer_id: &str,
+) -> Result<ReceiveReport, TransportError>
+where
+    S: AsyncReadExt + AsyncWriteExt + Unpin,
+{
+    // Keep the legacy result and cancellation acknowledgement behavior. Only
+    // the opt-in outcome API acknowledges a completed, undelivered receipt.
+    receive_on_transport_inner(cx, transport, peer, dest_dir, config, peer_id)
+        .await?
+        .into_result()
+}
+
+async fn receive_on_transport_with_outcome<S>(
+    cx: &Cx,
+    transport: FrameTransport<S>,
+    peer: SocketAddr,
+    dest_dir: &Path,
+    config: TransferConfig,
+    peer_id: &str,
+) -> Result<ReceiveOutcome, TransportError>
+where
+    S: AsyncReadExt + AsyncWriteExt + Unpin,
+{
+    let outcome =
+        receive_on_transport_inner(cx, transport, peer, dest_dir, config, peer_id).await?;
+    // The report and the actual receipt failure are owned before acknowledging
+    // cancellation. Publication and bounded receipt work have both finished;
+    // there is no pending protocol work to abandon or retry here.
+    if cx.is_cancel_requested() {
+        let _ = cx.checkpoint();
+    }
+    Ok(outcome)
+}
+
+async fn receive_on_transport_inner<S>(
     cx: &Cx,
     mut transport: FrameTransport<S>,
     peer: SocketAddr,
     dest_dir: &Path,
     config: TransferConfig,
     peer_id: &str,
-) -> Result<ReceiveReport, TransportError>
+) -> Result<ReceiveOutcome, TransportError>
 where
     S: AsyncReadExt + AsyncWriteExt + Unpin,
 {
@@ -4987,8 +5145,7 @@ where
                 reason: None,
                 committed_paths: Vec::new(),
             };
-            send_receipt_and_close(cx, &mut transport, &config, &receipt).await?;
-            return Ok(ReceiveReport {
+            let report = ReceiveReport {
                 transfer_id: manifest.transfer_id,
                 bytes_received: 0,
                 files: u32::try_from(manifest.entries.len()).unwrap_or(u32::MAX),
@@ -4999,7 +5156,16 @@ where
                 decode_micros: 0,
                 committed_paths: Vec::new(),
                 peer,
-            });
+            };
+            return finish_receive_with_outcome(
+                cx,
+                &mut transport,
+                &config,
+                receipt,
+                report,
+                "verification failed",
+            )
+            .await;
         }
         DeltaWireMode::DeltaChunks => {
             let baseline = delta_state.baseline.as_ref().ok_or_else(|| {
@@ -5459,17 +5625,7 @@ where
             .map(|p| p.display().to_string())
             .collect(),
     };
-    send_receipt_and_close(cx, &mut transport, &config, &receipt).await?;
-
-    if !committed {
-        return Err(TransportError::Integrity(
-            receipt
-                .reason
-                .unwrap_or_else(|| "verification failed".to_string()),
-        ));
-    }
-
-    Ok(ReceiveReport {
+    let report = ReceiveReport {
         transfer_id: manifest.transfer_id,
         bytes_received: received,
         files: u32::try_from(manifest.entries.len()).unwrap_or(u32::MAX),
@@ -5480,7 +5636,16 @@ where
         decode_micros: 0,
         committed_paths,
         peer,
-    })
+    };
+    finish_receive_with_outcome(
+        cx,
+        &mut transport,
+        &config,
+        receipt,
+        report,
+        "verification failed",
+    )
+    .await
 }
 
 /// Join `base` with a forward-slash relative path, rejecting any component that

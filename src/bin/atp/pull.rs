@@ -311,16 +311,19 @@ impl PullReceiver {
                     ready_tx
                         .send(Ok(bound))
                         .map_err(|_| "pull receiver owner disappeared".to_string())?;
-                    let report =
-                        transport_tcp::receive_once(&cx, &listener, &dest, config, "atp-pull")
-                            .await
-                            .map_err(|error| error.to_string())?;
-                    // Keep an authoritative local receipt even if SSH exits badly
-                    // just after commit and cancellation wins the task join race.
+                    let outcome = transport_tcp::receive_once_with_outcome(
+                        &cx, &listener, &dest, config, "atp-pull",
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?;
+                    // Publication and receipt delivery are separate facts.
+                    // Preserve verified local publication before propagating a
+                    // failed receipt write or a late SSH/cancellation failure.
                     *worker_retained
                         .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(report.clone());
-                    Ok(report)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some(outcome.report.clone());
+                    outcome.into_result().map_err(|error| error.to_string())
                 }))
             })
             .map_err(|error| format!("start pull receiver: {error}"))?;

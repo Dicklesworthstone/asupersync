@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "receive_outcome_inline_tests.rs"]
+mod receive_outcome;
+
 #[test]
 fn filtered_single_file_refuses_before_connecting() {
     let root = tempfile::tempdir().unwrap();
