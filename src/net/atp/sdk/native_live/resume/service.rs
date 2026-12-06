@@ -22,7 +22,12 @@ use super::{
     RESUMABLE_LIVE_ALPN, ResumeError, ResumeReport, decode_offer, peer_certificate,
     validate_attempts,
 };
+use super::status::{
+    self, MAX_STATUS_FRAME_BYTES, RESUME_STATUS_ALPN, ResumeStatusError, ResumeStatusReport,
+    ResumeStatusState,
+};
 use crate::cx::{Cx, Scope};
+use crate::io::{AsyncRead, AsyncWrite};
 use crate::net::atp::protocol::frames::FrameType;
 use crate::net::{TcpListener, TcpStream};
 use crate::runtime::{JoinError, SpawnError, TaskHandle};
@@ -183,6 +188,31 @@ pub struct ResumeServiceCompletion {
     pub outcome: ResumeServiceOutcome,
 }
 
+/// One collected read-only request; no transfer or publication is implied.
+#[derive(Debug)]
+#[must_use = "inspect the actual query result"]
+pub struct ResumeStatusCompletion {
+    /// Monotonic connection number from the same listener as transfers.
+    pub connection: u64,
+    /// Actual peer address, used only for diagnostics.
+    pub address: SocketAddr,
+    /// Present only after a valid request and authenticated owner were bound.
+    pub session: Option<ResumeSessionKey>,
+    /// Snapshot whose response write completed, or the original failure.
+    pub outcome: Result<ResumeStatusReport, ResumeStatusError>,
+}
+
+/// Additive event stream for an explicitly status-enabled shared listener.
+/// Existing transfer-only completion enums and entry points are unchanged.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum ResumeServiceEvent {
+    /// Existing transfer or connection-rejection result.
+    Transfer(ResumeServiceCompletion),
+    /// A distinct read-only exchange, never transfer activity or final Proof.
+    Status(ResumeStatusCompletion),
+}
+
 /// Explicit retirement refusal. Active sinks cannot be removed from their worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ResumeRetireError {
@@ -211,12 +241,37 @@ struct Authenticated {
     _capacity: Arc<Capacity>,
 }
 
+struct AuthenticatedStatus {
+    key: ResumeSessionKey,
+    request: status::Request,
+    wire: Wire<TlsStream<TcpStream>>,
+    _capacity: Arc<Capacity>,
+}
+
+struct StatusResponse<S> {
+    key: ResumeSessionKey,
+    wire: Wire<S>,
+    bytes: Vec<u8>,
+    report: Result<ResumeStatusReport, ResumeStatusError>,
+    capacity: Arc<Capacity>,
+}
+
+enum AuthenticatedRequest {
+    Transfer(Authenticated),
+    Status(AuthenticatedStatus),
+    StatusFailed(ResumeStatusError),
+}
+
 type WorkerResult<W> = Result<(ServiceReceiver<W>, ResumeReport), ResumeServiceRejection>;
 enum JobKind<W> {
-    Handshake(TaskHandle<Result<Authenticated, ResumeError>>),
+    Handshake(TaskHandle<Result<AuthenticatedRequest, ResumeError>>),
     Transfer {
         key: ResumeSessionKey,
         task: TaskHandle<WorkerResult<W>>,
+    },
+    Status {
+        key: ResumeSessionKey,
+        task: TaskHandle<Result<ResumeStatusReport, ResumeStatusError>>,
     },
 }
 struct Job<W> {
@@ -225,10 +280,14 @@ struct Job<W> {
     kind: JobKind<W>,
 }
 enum FinishedKind<W> {
-    Handshake(Result<Result<Authenticated, ResumeError>, JoinError>),
+    Handshake(Result<Result<AuthenticatedRequest, ResumeError>, JoinError>),
     Transfer {
         key: ResumeSessionKey,
         result: Result<WorkerResult<W>, JoinError>,
+    },
+    Status {
+        key: ResumeSessionKey,
+        result: Result<Result<ResumeStatusReport, ResumeStatusError>, JoinError>,
     },
 }
 struct Finished<W> {
@@ -284,6 +343,35 @@ impl LiveStreamReceiver {
         address: SocketAddr,
         config: ResumeServiceConfig,
     ) -> Result<ResumableService<W>, LiveStreamError> {
+        self.bind_resumable_service_inner(cx, address, config, false)
+            .await
+    }
+
+    /// Bind the same shared resume listener with opt-in owner-only status queries.
+    ///
+    /// The additional ALPN uses fresh mandatory mTLS and existing connection
+    /// bounds. Queries never invoke a sink/recovery factory, consume session
+    /// attempts, refresh retention or consult unloaded durable history. Drive
+    /// the event methods to observe query diagnostics separately from transfers.
+    /// Leave connection headroom for queries; a fully occupied listener can
+    /// delay them until their client operation deadline expires.
+    pub async fn bind_resumable_service_with_status<W: super::LiveStreamCommitSink + Unpin>(
+        &self,
+        cx: &Cx,
+        address: SocketAddr,
+        config: ResumeServiceConfig,
+    ) -> Result<ResumableService<W>, LiveStreamError> {
+        self.bind_resumable_service_inner(cx, address, config, true)
+            .await
+    }
+
+    async fn bind_resumable_service_inner<W: super::LiveStreamCommitSink + Unpin>(
+        &self,
+        cx: &Cx,
+        address: SocketAddr,
+        config: ResumeServiceConfig,
+        status_queries: bool,
+    ) -> Result<ResumableService<W>, LiveStreamError> {
         authorize(cx)?;
         config.validate(self.admission.capacity)?;
         let mut permits = Vec::new();
@@ -298,6 +386,9 @@ impl LiveStreamReceiver {
         }
         let mut tls = (**self.acceptor.config()).clone();
         tls.alpn_protocols = vec![RESUMABLE_LIVE_ALPN.to_vec()];
+        if status_queries {
+            tls.alpn_protocols.push(RESUME_STATUS_ALPN.to_vec());
+        }
         let listener = bounded(
             cx,
             self.config.operation_timeout,
@@ -406,6 +497,7 @@ impl<W> ResumableService<W> {
             match &job.kind {
                 JobKind::Handshake(task) => task.abort_with_reason(reason.clone()),
                 JobKind::Transfer { task, .. } => task.abort_with_reason(reason.clone()),
+                JobKind::Status { task, .. } => task.abort_with_reason(reason.clone()),
             }
         }
         self.release_if_drained();
@@ -448,6 +540,10 @@ impl<W> ResumableService<W> {
                 JobKind::Transfer { key, task } => match task.poll_join(ctx) {
                     Poll::Pending => continue,
                     Poll::Ready(result) => FinishedKind::Transfer { key: *key, result },
+                },
+                JobKind::Status { key, task } => match task.poll_join(ctx) {
+                    Poll::Pending => continue,
+                    Poll::Ready(result) => FinishedKind::Status { key: *key, result },
                 },
             };
             let job = self.jobs.swap_remove(index);
@@ -499,30 +595,69 @@ impl<W> ResumableService<W> {
     ///
     /// Repeat until None. A dropped Pending wait loses no jobs or terminal reports.
     /// When drained, all idle sinks and tombstones are dropped without file deletion.
+    /// On a status-enabled listener this compatibility adapter joins status jobs
+    /// but omits their diagnostics; use [drain_next_event](Self::drain_next_event)
+    /// to observe both kinds of result.
     pub async fn drain_next(&mut self) -> Option<ResumeServiceCompletion> {
+        loop {
+            match self.drain_next_event().await? {
+                ResumeServiceEvent::Transfer(completion) => return Some(completion),
+                ResumeServiceEvent::Status(_) => {}
+            }
+        }
+    }
+
+    /// Drain transfer and status children, independent of a cancelled manager Cx.
+    /// No response worker is detached or discarded by the transfer-only adapter.
+    pub async fn drain_next_event(&mut self) -> Option<ResumeServiceEvent> {
         self.stop_accepting();
         poll_fn(|ctx| {
             if let Poll::Ready(finished) = self.poll_finished(ctx) {
-                let (session, outcome) = match finished.kind {
-                    FinishedKind::Transfer { key, result } => {
-                        (Some(key), self.completed_transfer(key, result))
-                    }
+                let event = match finished.kind {
+                    FinishedKind::Transfer { key, result } => transfer_event(
+                        finished.connection,
+                        finished.address,
+                        Some(key),
+                        self.completed_transfer(key, result),
+                    ),
+                    FinishedKind::Status { key, result } => status_event(
+                        finished.connection,
+                        finished.address,
+                        Some(key),
+                        result.unwrap_or_else(|error| Err(ResumeStatusError::Join(error))),
+                    ),
                     FinishedKind::Handshake(result) => match result {
-                        Ok(Ok(auth)) => (
+                        Ok(Ok(AuthenticatedRequest::Transfer(auth))) => transfer_event(
+                            finished.connection,
+                            finished.address,
                             Some(auth.key),
                             ResumeServiceOutcome::Rejected(ResumeServiceRejection::Stopping),
                         ),
-                        Ok(Err(error)) => (None, ResumeServiceOutcome::Rejected(error.into())),
-                        Err(error) => (None, ResumeServiceOutcome::JoinFailed(error)),
+                        Ok(Ok(AuthenticatedRequest::Status(auth))) => status_event(
+                            finished.connection,
+                            finished.address,
+                            Some(auth.key),
+                            Err(ResumeStatusError::Stopping),
+                        ),
+                        Ok(Ok(AuthenticatedRequest::StatusFailed(error))) => {
+                            status_event(finished.connection, finished.address, None, Err(error))
+                        }
+                        Ok(Err(error)) => transfer_event(
+                            finished.connection,
+                            finished.address,
+                            None,
+                            ResumeServiceOutcome::Rejected(error.into()),
+                        ),
+                        Err(error) => transfer_event(
+                            finished.connection,
+                            finished.address,
+                            None,
+                            ResumeServiceOutcome::JoinFailed(error),
+                        ),
                     },
                 };
                 self.release_if_drained();
-                return Poll::Ready(Some(ResumeServiceCompletion {
-                    connection: finished.connection,
-                    address: finished.address,
-                    session,
-                    outcome,
-                }));
+                return Poll::Ready(Some(event));
             }
             self.release_if_drained();
             if self.jobs.is_empty() {
@@ -535,6 +670,34 @@ impl<W> ResumableService<W> {
     }
 }
 
+fn transfer_event(
+    connection: u64,
+    address: SocketAddr,
+    session: Option<ResumeSessionKey>,
+    outcome: ResumeServiceOutcome,
+) -> ResumeServiceEvent {
+    ResumeServiceEvent::Transfer(ResumeServiceCompletion {
+        connection,
+        address,
+        session,
+        outcome,
+    })
+}
+
+fn status_event(
+    connection: u64,
+    address: SocketAddr,
+    session: Option<ResumeSessionKey>,
+    outcome: Result<ResumeStatusReport, ResumeStatusError>,
+) -> ResumeServiceEvent {
+    ResumeServiceEvent::Status(ResumeStatusCompletion {
+        connection,
+        address,
+        session,
+        outcome,
+    })
+}
+
 impl<W: super::LiveStreamCommitSink + Unpin + Send + 'static> ResumableService<W> {
     /// Accept and route one terminal result while owning all intervening workers.
     ///
@@ -543,6 +706,9 @@ impl<W: super::LiveStreamCommitSink + Unpin + Send + 'static> ResumableService<W
     /// on successive calls; existing sessions keep their original sink. Idle listening
     /// has no deadline; pending TLS, hello, factory and transfers use operation limits.
     /// Manager cancellation requests child cancellation; drain_next must still run.
+    /// On an explicitly status-enabled listener, query jobs are driven and joined
+    /// but their diagnostics are consumed by this transfer-only adapter. Use
+    /// [next_event](Self::next_event) to observe both kinds of result.
     pub async fn next<P, F, Fut>(
         &mut self,
         cx: &Cx,
@@ -555,6 +721,27 @@ impl<W: super::LiveStreamCommitSink + Unpin + Send + 'static> ResumableService<W
         Fut: Future<Output = io::Result<W>> + Send + 'static,
     {
         self.next_restoring(cx, scope, move |child, key| {
+            let future = make_sink(child, key);
+            async move { future.await.map(ResumeSessionInit::Fresh) }
+        })
+        .await
+    }
+
+    /// Collect either a transfer result or a distinct read-only status result.
+    /// Status requests use the same listener/connection budget, but never call
+    /// this factory or change retained transfer/session/attempt state.
+    pub async fn next_event<P, F, Fut>(
+        &mut self,
+        cx: &Cx,
+        scope: &Scope<'_, P>,
+        make_sink: F,
+    ) -> Result<Option<ResumeServiceEvent>, LiveStreamError>
+    where
+        P: Policy,
+        F: Fn(Cx, ResumeSessionKey) -> Fut + Clone + Send + Sync + 'static,
+        Fut: Future<Output = io::Result<W>> + Send + 'static,
+    {
+        self.next_restoring_event(cx, scope, move |child, key| {
             let future = make_sink(child, key);
             async move { future.await.map(ResumeSessionInit::Fresh) }
         })
@@ -583,6 +770,26 @@ impl<W: super::LiveStreamCommitSink + Unpin + Send + 'static> ResumableService<W
         Fut: Future<Output = io::Result<ResumeSessionInit<W>>> + Send + 'static,
     {
         self.next_initialized(cx, scope, move |child, key| {
+            let future = make_sink(child, key);
+            async move { future.await.map(ServiceInit::Existing) }
+        })
+        .await
+    }
+
+    /// Event-returning form of [next_restoring](Self::next_restoring).
+    /// A status query never calls the history/recovery factory.
+    pub async fn next_restoring_event<P, F, Fut>(
+        &mut self,
+        cx: &Cx,
+        scope: &Scope<'_, P>,
+        make_sink: F,
+    ) -> Result<Option<ResumeServiceEvent>, LiveStreamError>
+    where
+        P: Policy,
+        F: Fn(Cx, ResumeSessionKey) -> Fut + Clone + Send + Sync + 'static,
+        Fut: Future<Output = io::Result<ResumeSessionInit<W>>> + Send + 'static,
+    {
+        self.next_initialized_event(cx, scope, move |child, key| {
             let future = make_sink(child, key);
             async move { future.await.map(ServiceInit::Existing) }
         })
@@ -619,12 +826,55 @@ impl<W: super::LiveStreamCommitSink + Unpin + Send + 'static> ResumableService<W
         .await
     }
 
+    /// Event-returning form of [next_journaled](Self::next_journaled).
+    /// Queries observe only collected registry state, never unloaded disk history.
+    pub async fn next_journaled_event<P, F, Fut>(
+        &mut self,
+        cx: &Cx,
+        scope: &Scope<'_, P>,
+        make_session: F,
+    ) -> Result<Option<ResumeServiceEvent>, LiveStreamError>
+    where
+        P: Policy,
+        F: Fn(Cx, ResumeSessionKey) -> Fut + Clone + Send + Sync + 'static,
+        Fut: Future<Output = io::Result<JournaledSession<W>>> + Send + 'static,
+    {
+        self.next_initialized_event(cx, scope, move |child, key| {
+            let future = make_session(child, key);
+            async move { future.await.map(ServiceInit::Journaled) }
+        })
+        .await
+    }
+
     async fn next_initialized<P, F, Fut>(
         &mut self,
         cx: &Cx,
         scope: &Scope<'_, P>,
         make_sink: F,
     ) -> Result<Option<ResumeServiceCompletion>, LiveStreamError>
+    where
+        P: Policy,
+        F: Fn(Cx, ResumeSessionKey) -> Fut + Clone + Send + Sync + 'static,
+        Fut: Future<Output = io::Result<ServiceInit<W>>> + Send + 'static,
+    {
+        loop {
+            match self
+                .next_initialized_event(cx, scope, make_sink.clone())
+                .await?
+            {
+                Some(ResumeServiceEvent::Transfer(completion)) => return Ok(Some(completion)),
+                Some(ResumeServiceEvent::Status(_)) => {}
+                None => return Ok(None),
+            }
+        }
+    }
+
+    async fn next_initialized_event<P, F, Fut>(
+        &mut self,
+        cx: &Cx,
+        scope: &Scope<'_, P>,
+        make_sink: F,
+    ) -> Result<Option<ResumeServiceEvent>, LiveStreamError>
     where
         P: Policy,
         F: Fn(Cx, ResumeSessionKey) -> Fut + Clone + Send + Sync + 'static,
@@ -642,17 +892,56 @@ impl<W: super::LiveStreamCommitSink + Unpin + Send + 'static> ResumableService<W
                 return Poll::Ready(Err(error));
             }
             if let Poll::Ready(finished) = self.poll_finished(ctx) {
-                let (session, outcome) = match finished.kind {
-                    FinishedKind::Transfer { key, result } => {
-                        (Some(key), self.completed_transfer(key, result))
+                let event = match finished.kind {
+                    FinishedKind::Transfer { key, result } => transfer_event(
+                        finished.connection,
+                        finished.address,
+                        Some(key),
+                        self.completed_transfer(key, result),
+                    ),
+                    FinishedKind::Status { key, result } => status_event(
+                        finished.connection,
+                        finished.address,
+                        Some(key),
+                        result.unwrap_or_else(|error| Err(ResumeStatusError::Join(error))),
+                    ),
+                    FinishedKind::Handshake(Err(error)) => transfer_event(
+                        finished.connection,
+                        finished.address,
+                        None,
+                        ResumeServiceOutcome::JoinFailed(error),
+                    ),
+                    FinishedKind::Handshake(Ok(Err(error))) => transfer_event(
+                        finished.connection,
+                        finished.address,
+                        None,
+                        ResumeServiceOutcome::Rejected(error.into()),
+                    ),
+                    FinishedKind::Handshake(Ok(Ok(AuthenticatedRequest::StatusFailed(error)))) => {
+                        status_event(finished.connection, finished.address, None, Err(error))
                     }
-                    FinishedKind::Handshake(Err(error)) => {
-                        (None, ResumeServiceOutcome::JoinFailed(error))
+                    FinishedKind::Handshake(Ok(Ok(AuthenticatedRequest::Status(auth)))) => {
+                        let key = auth.key;
+                        match self.route_status(
+                            cx,
+                            scope,
+                            finished.connection,
+                            finished.address,
+                            auth,
+                        ) {
+                            Ok(()) => {
+                                ctx.waker().wake_by_ref();
+                                return Poll::Pending;
+                            }
+                            Err(error) => status_event(
+                                finished.connection,
+                                finished.address,
+                                Some(key),
+                                Err(error),
+                            ),
+                        }
                     }
-                    FinishedKind::Handshake(Ok(Err(error))) => {
-                        (None, ResumeServiceOutcome::Rejected(error.into()))
-                    }
-                    FinishedKind::Handshake(Ok(Ok(auth))) => {
+                    FinishedKind::Handshake(Ok(Ok(AuthenticatedRequest::Transfer(auth)))) => {
                         let key = auth.key;
                         match self.route(
                             cx,
@@ -666,17 +955,17 @@ impl<W: super::LiveStreamCommitSink + Unpin + Send + 'static> ResumableService<W
                                 ctx.waker().wake_by_ref();
                                 return Poll::Pending;
                             }
-                            Err(error) => (Some(key), ResumeServiceOutcome::Rejected(error)),
+                            Err(error) => transfer_event(
+                                finished.connection,
+                                finished.address,
+                                Some(key),
+                                ResumeServiceOutcome::Rejected(error),
+                            ),
                         }
                     }
                 };
                 self.release_if_drained();
-                return Poll::Ready(Ok(Some(ResumeServiceCompletion {
-                    connection: finished.connection,
-                    address: finished.address,
-                    session,
-                    outcome,
-                })));
+                return Poll::Ready(Ok(Some(event)));
             }
             self.release_if_drained();
             let Some(listener) = &self.listener else {
@@ -709,19 +998,52 @@ impl<W: super::LiveStreamCommitSink + Unpin + Send + 'static> ResumableService<W
             let capacity = Arc::clone(self.capacity.as_ref().expect("open service capacity"));
             let task = cx.spawn_in(scope, move |child| {
                 let future: Pin<
-                    Box<dyn Future<Output = Result<Authenticated, ResumeError>> + Send>,
+                    Box<dyn Future<Output = Result<AuthenticatedRequest, ResumeError>> + Send>,
                 > = Box::pin(async move {
                     let _capacity = capacity;
                     authorize(&child)?;
                     let tls =
                         bounded(&child, timeout, "shared resume TLS", acceptor.accept(tcp)).await?;
+                    if tls.alpn_protocol() == Some(RESUME_STATUS_ALPN) {
+                        let client = match status::peer_certificate(&tls) {
+                            Ok(client) => client,
+                            Err(error) => return Ok(AuthenticatedRequest::StatusFailed(error)),
+                        };
+                        let mut wire = Wire::with_max_frame_size(tls, MAX_STATUS_FRAME_BYTES);
+                        let frame = match bounded(
+                            &child,
+                            timeout,
+                            "resume status request",
+                            wire.receive(),
+                        )
+                        .await
+                        {
+                            Ok(frame) => frame,
+                            Err(error) => {
+                                return Ok(AuthenticatedRequest::StatusFailed(error.into()));
+                            }
+                        };
+                        let request = match status::decode_request(&frame) {
+                            Ok(request) => request,
+                            Err(error) => return Ok(AuthenticatedRequest::StatusFailed(error)),
+                        };
+                        return Ok(AuthenticatedRequest::Status(AuthenticatedStatus {
+                            key: ResumeSessionKey {
+                                client,
+                                nonce: request.nonce,
+                            },
+                            request,
+                            wire,
+                            _capacity,
+                        }));
+                    }
                     let client = NativeClientCertificateId::from_sha256(peer_certificate(&tls)?);
                     let mut wire = Wire::new(tls);
                     let frame =
                         bounded(&child, timeout, "shared resume hello", wire.receive()).await?;
                     let offered = expect(&frame, FrameType::Handshake)?;
                     let hello = decode_offer(offered)?;
-                    Ok(Authenticated {
+                    Ok(AuthenticatedRequest::Transfer(Authenticated {
                         key: ResumeSessionKey {
                             client,
                             nonce: hello.nonce,
@@ -729,7 +1051,7 @@ impl<W: super::LiveStreamCommitSink + Unpin + Send + 'static> ResumableService<W
                         wire,
                         offered: offered.to_vec(),
                         _capacity,
-                    })
+                    }))
                 });
                 future
             });
@@ -748,6 +1070,106 @@ impl<W: super::LiveStreamCommitSink + Unpin + Send + 'static> ResumableService<W
             Poll::Pending
         })
         .await
+    }
+
+    fn status_snapshot(&self, key: ResumeSessionKey) -> Result<ResumeStatusReport, ResumeStatusError> {
+        // A completed TLS handshake may have waited while policy tightened.
+        // Check both authority dimensions before even looking up the registry.
+        if self.is_client_revoked(&key.client) || self.is_session_revoked(&key) {
+            return Err(ResumeStatusError::Denied);
+        }
+        let (state, snapshot) = match self.entries.get(&key) {
+            None => (ResumeStatusState::Unknown, None),
+            Some(entry) => (
+                match entry.status {
+                    ResumeSessionStatus::Active => ResumeStatusState::Active,
+                    ResumeSessionStatus::Idle => ResumeStatusState::Idle,
+                    ResumeSessionStatus::Retired => ResumeStatusState::Retired,
+                },
+                entry.snapshot.clone(),
+            ),
+        };
+        Ok(ResumeStatusReport {
+            stream_nonce: key.nonce,
+            state,
+            snapshot,
+        })
+    }
+
+    fn route_status<P: Policy>(
+        &mut self,
+        cx: &Cx,
+        scope: &Scope<'_, P>,
+        connection: u64,
+        address: SocketAddr,
+        auth: AuthenticatedStatus,
+    ) -> Result<(), ResumeStatusError> {
+        if self.listener.is_none() {
+            return Err(ResumeStatusError::Stopping);
+        }
+        let key = auth.key;
+        let report = self.status_snapshot(key);
+        let bytes = status::encode_response(&auth.request, report.as_ref().ok());
+        self.spawn_status_response(
+            cx,
+            scope,
+            connection,
+            address,
+            StatusResponse {
+                key,
+                wire: auth.wire,
+                bytes,
+                report,
+                capacity: auth._capacity,
+            },
+        )
+    }
+
+    fn spawn_status_response<P, S>(
+        &mut self,
+        cx: &Cx,
+        scope: &Scope<'_, P>,
+        connection: u64,
+        address: SocketAddr,
+        response: StatusResponse<S>,
+    ) -> Result<(), ResumeStatusError>
+    where
+        P: Policy,
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let key = response.key;
+        let timeout = self.receiver.config.operation_timeout;
+        let task = cx.spawn_in(scope, move |child| {
+            let future: Pin<
+                Box<dyn Future<Output = Result<ResumeStatusReport, ResumeStatusError>> + Send>,
+            > = Box::pin(async move {
+                let _capacity = response.capacity;
+                let mut wire = response.wire;
+                authorize(&child)?;
+                bounded(
+                    &child,
+                    timeout,
+                    "resume status response",
+                    wire.send(FrameType::HandshakeAck, response.bytes),
+                )
+                .await?;
+                response.report
+            });
+            future
+        });
+        match task {
+            Ok(task) => {
+                self.jobs.push(Job {
+                    connection,
+                    address,
+                    kind: JobKind::Status { key, task },
+                });
+                Ok(())
+            }
+            // A query created no transfer effects. Refused response admission
+            // must not retire unrelated sessions or close this listener.
+            Err(error) => Err(ResumeStatusError::Spawn(error)),
+        }
     }
 
     fn route<P, F, Fut>(
@@ -891,3 +1313,7 @@ impl<W> Drop for ResumableService<W> {
 #[cfg(test)]
 #[path = "service_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "status_service_inline_tests.rs"]
+mod status_tests;

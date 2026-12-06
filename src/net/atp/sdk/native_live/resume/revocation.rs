@@ -25,8 +25,8 @@ pub const MAX_REVOKED_RESUME_SESSIONS: usize = 1024;
 pub struct ResumeClientRevocation {
     /// False when this certificate was already revoked; the operation is idempotent.
     pub newly_revoked: bool,
-    /// Routed workers signalled, including uncollected terminal results. Their
-    /// actual cancellation, commit, or success results still come from next/drain.
+    /// Routed transfer/status workers signalled, including uncollected results.
+    /// Their actual cancellation, commit, or query results still come from next/drain.
     pub signalled_connections: usize,
     /// Active and idle session owners retained for this client. No sink is
     /// destroyed and no storage or resident allowance is refunded by revocation.
@@ -40,7 +40,8 @@ pub struct ResumeClientRevocation {
 pub struct ResumeSessionRevocation {
     /// False when this exact key was already denied.
     pub newly_revoked: bool,
-    /// Routed workers signalled. At most one worker can own this exact key.
+    /// Routed transfer/status workers signalled. At most one transfer owns the
+    /// key; read-only response workers never own or mutate its receiver.
     pub signalled_connections: usize,
     /// Active or idle owners retained for this key, either zero or one.
     pub retained_sessions: usize,
@@ -187,19 +188,25 @@ impl<W> ResumableService<W> {
         let mut signalled_connections = 0;
         let mut first_panic = None;
         for job in &self.jobs {
-            if let JobKind::Transfer { key, task } = &job.kind {
-                if prepared.clients.contains(&key.client) || prepared.sessions.contains(key) {
-                    signalled_connections += 1;
-                    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
-                        task.abort_with_reason(reason.clone());
-                    })) {
-                        if first_panic.is_none() {
-                            first_panic = Some(payload);
-                        } else {
-                            // A secondary panic payload can have a panicking
-                            // destructor; do not let it interrupt the fan-out.
-                            std::mem::forget(payload);
-                        }
+            let key = match &job.kind {
+                JobKind::Transfer { key, .. } | JobKind::Status { key, .. } => key,
+                // The manager rechecks policy before routing an authenticated
+                // request, including one whose handshake is already complete.
+                JobKind::Handshake(_) => continue,
+            };
+            if prepared.clients.contains(&key.client) || prepared.sessions.contains(key) {
+                signalled_connections += 1;
+                if let Err(payload) = catch_unwind(AssertUnwindSafe(|| match &job.kind {
+                    JobKind::Transfer { task, .. } => task.abort_with_reason(reason.clone()),
+                    JobKind::Status { task, .. } => task.abort_with_reason(reason.clone()),
+                    JobKind::Handshake(_) => unreachable!("routed job checked above"),
+                })) {
+                    if first_panic.is_none() {
+                        first_panic = Some(payload);
+                    } else {
+                        // A secondary panic payload can have a panicking
+                        // destructor; do not let it interrupt the fan-out.
+                        std::mem::forget(payload);
                     }
                 }
             }

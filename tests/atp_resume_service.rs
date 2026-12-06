@@ -6,6 +6,9 @@
     not(target_arch = "wasm32")
 ))]
 
+#[path = "atp_resume_service/status.rs"]
+mod status;
+
 use asupersync::Cx;
 use asupersync::bytes::BytesMut;
 use asupersync::codec::Decoder;

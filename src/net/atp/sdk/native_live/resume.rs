@@ -272,6 +272,16 @@ impl LiveStreamSender {
 }
 
 impl<R: AsyncRead + Unpin> ResumableSender<R> {
+    /// Locally selected continuity nonce, available before the first attempt.
+    ///
+    /// Retain it to query this identity's session while another task drives the
+    /// sender. It grants no authority and does not imply receiver admission or
+    /// publication. Status queries still need client/server connection headroom.
+    #[must_use]
+    pub const fn stream_nonce(&self) -> [u8; 32] {
+        self.offered.nonce
+    }
+
     /// Last prefix acknowledged by the authenticated receiver, not whole-stream success.
     #[must_use]
     pub fn acknowledged_prefix(&self) -> Option<&LiveStreamPrefix> {
@@ -946,6 +956,10 @@ impl<W: LiveStreamCommitSink + Unpin> ResumableReceiver<W> {
 /// Shared-port, bounded routing of authenticated retained resume sessions.
 #[path = "resume/service.rs"]
 pub mod service;
+
+/// Owner-bound, read-only status on an explicitly enabled shared receiver.
+#[path = "resume/status.rs"]
+pub mod status;
 
 /// Persist source-EOF state before finalization and recover Proof without the source.
 #[path = "resume/finalization.rs"]
