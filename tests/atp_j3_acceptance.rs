@@ -12,10 +12,15 @@ use std::time::{Duration, SystemTime};
 #[cfg(test)]
 mod tests {
     use super::*;
-    use asupersync::atp::cache::{AtpCache, CacheConfig, CacheKey, EvictionPolicy};
+    use asupersync::atp::cache::{AtpCache, CacheConfig, CacheError, CacheKey, EvictionPolicy};
     use asupersync::atp::seeding::{
         AtpSeedingService, ManifestAuthorization, SeedingConfig, SeedingError,
     };
+    use sha2::{Digest, Sha256};
+
+    fn content_hash(content: &[u8]) -> String {
+        hex::encode(Sha256::digest(content))
+    }
 
     /// Test that atpd can seed authorized manifests
     #[test]
@@ -289,6 +294,182 @@ mod tests {
                     || e.to_string().contains("verification")
             );
         }
+    }
+
+    /// ATP-J3 / br-asupersync-vqk3c4: insertion verification must not authorize
+    /// bytes changed in backing storage before a later read.
+    #[test]
+    fn test_cache_revalidates_disk_content_and_recovers_after_corruption() {
+        let content = vec![0x5a; 64 * 1024 + 1];
+        let hash = content_hash(&content);
+        let mut changed = content.clone();
+        changed[32 * 1024] ^= 1;
+
+        for (case, damaged) in [
+            ("same-length mutation", changed),
+            ("truncation", content[..content.len() / 2].to_vec()),
+            ("empty file", Vec::new()),
+        ] {
+            let root = tempfile::tempdir().expect("create cache root");
+            let mut cache = AtpCache::new(CacheConfig {
+                storage_root: root.path().to_path_buf(),
+                ..CacheConfig::default()
+            });
+            let key = CacheKey::new("disk-corruption".to_string(), hash.clone(), None);
+            let backing = root.path().join(format!("{hash}.cache"));
+            cache.put(key.clone(), &content).expect("cache valid content");
+            assert_eq!(std::fs::read(&backing).unwrap(), content, "{case}");
+            assert_eq!(cache.get(&key).unwrap(), Some(content.clone()), "{case}");
+            assert_eq!(cache.metrics().hits, 1);
+
+            std::fs::write(&backing, damaged).expect("damage cached file");
+            assert!(
+                matches!(cache.get(&key), Err(CacheError::VerificationFailed(_))),
+                "{case} must not return corrupted bytes"
+            );
+            assert_eq!(cache.metrics().verification_failures, 1, "{case}");
+            assert_eq!(cache.metrics().hits, 1, "{case}");
+            assert_eq!(cache.metrics().entry_count, 0, "{case}");
+            assert_eq!(cache.metrics().total_bytes, 0, "{case}");
+            assert!(!backing.exists(), "{case}: retire corrupt backing storage");
+            assert!(cache.get(&key).unwrap().is_none(), "{case}");
+            assert_eq!(cache.metrics().verification_failures, 1, "{case}");
+
+            cache.put(key.clone(), &content).expect("replace corrupt content");
+            assert_eq!(cache.get(&key).unwrap(), Some(content.clone()), "{case}");
+            assert_eq!(cache.metrics().hits, 2, "{case}");
+            assert_eq!(cache.metrics().entry_count, 1, "{case}");
+            assert_eq!(cache.metrics().total_bytes, content.len() as u64, "{case}");
+        }
+    }
+
+    #[test]
+    fn test_cache_corruption_preserves_authorization_and_shared_file_ownership() {
+        use asupersync::atp::cache::trust::TrustPolicy;
+
+        let root = tempfile::tempdir().expect("create cache root");
+        let mut policy = TrustPolicy::local();
+        policy.add_authorized_scope("team:a".to_string());
+        policy.add_authorized_scope("team:b".to_string());
+        let mut cache = AtpCache::with_trust_policy(
+            CacheConfig {
+                storage_root: root.path().to_path_buf(),
+                ..CacheConfig::default()
+            },
+            policy,
+        )
+        .unwrap();
+        let content = vec![0x3c; 64 * 1024 + 1];
+        let hash = content_hash(&content);
+        let first = CacheKey::new(
+            "first-manifest".to_string(),
+            hash.clone(),
+            Some("team:a".to_string()),
+        );
+        let second = CacheKey::new(
+            "second-manifest".to_string(),
+            hash.clone(),
+            Some("team:b".to_string()),
+        );
+        cache.put(first.clone(), &content).unwrap();
+        cache.put(second.clone(), &content).unwrap();
+        let backing = root.path().join(format!("{hash}.cache"));
+        assert_eq!(std::fs::read(&backing).unwrap(), content);
+        std::fs::write(&backing, b"corrupt shared backing file").unwrap();
+
+        let mut unauthorized = first.clone();
+        unauthorized.grant_scope = Some("other:team".to_string());
+        assert!(matches!(
+            cache.get(&unauthorized),
+            Err(CacheError::TrustViolation(_))
+        ));
+        assert_eq!(cache.metrics().verification_failures, 0);
+        assert_eq!(cache.metrics().entry_count, 2);
+        assert_eq!(cache.metrics().hits, 0);
+
+        assert!(matches!(
+            cache.get(&first),
+            Err(CacheError::VerificationFailed(_))
+        ));
+        assert_eq!(cache.metrics().entry_count, 1);
+        assert_eq!(cache.metrics().total_bytes, content.len() as u64);
+        assert!(backing.exists(), "another grant still owns this file");
+        assert!(matches!(
+            cache.get(&second),
+            Err(CacheError::VerificationFailed(_))
+        ));
+        assert_eq!(cache.metrics().verification_failures, 2);
+        assert_eq!(cache.metrics().entry_count, 0);
+        assert_eq!(cache.metrics().total_bytes, 0);
+        assert_eq!(cache.metrics().hits, 0);
+        assert!(!backing.exists());
+    }
+
+    #[test]
+    fn test_seeding_propagates_cache_corruption_without_serving_unverified_bytes() {
+        use asupersync::atp::cache::trust::TrustPolicy;
+
+        let root = tempfile::tempdir().expect("create cache root");
+        let scope = "team:seed";
+        let manifest = "seeded-manifest";
+        let mut policy = TrustPolicy::local();
+        policy.add_authorized_scope(scope.to_string());
+        let cache = AtpCache::with_trust_policy(
+            CacheConfig {
+                storage_root: root.path().to_path_buf(),
+                ..CacheConfig::default()
+            },
+            policy,
+        )
+        .unwrap();
+        let mut service = AtpSeedingService::new(
+            SeedingConfig {
+                enabled: true,
+                ..SeedingConfig::default()
+            },
+            cache,
+        );
+        service
+            .authorize_manifest(manifest.to_string(), scope.to_string(), "high".to_string())
+            .unwrap();
+        let content = vec![0x6e; 64 * 1024 + 1];
+        let hash = content_hash(&content);
+        let grants = vec![scope.to_string()];
+        service.add_seeded_content(manifest, &hash, &content).unwrap();
+        let backing = root.path().join(format!("{hash}.cache"));
+        assert_eq!(std::fs::read(&backing).unwrap(), content);
+        assert_eq!(
+            service.get_seeded_content(manifest, &hash, &grants).unwrap(),
+            Some(content.clone())
+        );
+        assert_eq!(service.metrics().chunks_served, 1);
+        assert_eq!(service.metrics().bytes_served, content.len() as u64);
+        std::fs::write(&backing, b"corrupted seeded payload").unwrap();
+
+        assert!(matches!(
+            service.get_seeded_content(manifest, &hash, &[]),
+            Err(SeedingError::InsufficientGrants(_))
+        ));
+        assert!(backing.exists(), "authorization must precede storage access");
+        assert!(matches!(
+            service.get_seeded_content(manifest, &hash, &grants),
+            Err(SeedingError::CacheError(CacheError::VerificationFailed(_)))
+        ));
+        assert_eq!(service.metrics().chunks_served, 1);
+        assert_eq!(service.metrics().bytes_served, content.len() as u64);
+        assert!(
+            service
+                .get_seeded_content(manifest, &hash, &grants)
+                .unwrap()
+                .is_none()
+        );
+        service.add_seeded_content(manifest, &hash, &content).unwrap();
+        assert_eq!(
+            service.get_seeded_content(manifest, &hash, &grants).unwrap(),
+            Some(content.clone())
+        );
+        assert_eq!(service.metrics().chunks_served, 2);
+        assert_eq!(service.metrics().bytes_served, 2 * content.len() as u64);
     }
 
     /// Test comprehensive seeding metrics

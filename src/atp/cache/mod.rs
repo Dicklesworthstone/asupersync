@@ -353,6 +353,10 @@ impl AtpCache {
     }
 
     /// Get cached content if available and authorized.
+    ///
+    /// Returned bytes are verified against the key's content hash, including
+    /// after reading backing storage. Corrupt content is retired and reported
+    /// as [`CacheError::VerificationFailed`] instead of a cache hit.
     pub fn get(&mut self, key: &CacheKey) -> Result<Option<Vec<u8>>, CacheError> {
         if self.strict_authorization {
             self.trust_policy.check_access(key)?;
@@ -408,6 +412,16 @@ impl AtpCache {
         };
 
         if let Some(content) = content {
+            // Verification at insertion does not cover later backing-file
+            // corruption. Never expose changed bytes as verified cached data.
+            if self.compute_content_hash(&content) != key.content_hash {
+                self.metrics.verification_failures =
+                    self.metrics.verification_failures.saturating_add(1);
+                self.remove(key)?;
+                return Err(CacheError::VerificationFailed(
+                    "Content hash mismatch on cache read".to_string(),
+                ));
+            }
             self.update_access(&index_key);
             self.metrics.record_hit();
             Ok(Some(content))
