@@ -10132,12 +10132,17 @@ fn run_recv(mut args: RecvArgs, persistent: bool) -> Result<(), String> {
                 eprintln!("atp: tcp listening on {bound}, dest {}", dest.display());
                 if one_shot {
                     let start = Instant::now();
-                    let report: ReceiveReport =
-                        transport_tcp::receive_once(&cx, &listener, &dest, cfg, &peer_id)
+                    let outcome =
+                        transport_tcp::receive_once_with_outcome(&cx, &listener, &dest, cfg, &peer_id)
                             .await
                             .map_err(|e| e.to_string())?;
+                    let report = &outcome.report;
                     let elapsed = start.elapsed();
-                    handle_post_receive_delta(&dest, delta_enabled, max_bytes)?;
+                    let post_receive_error = if outcome.receipt_error.is_none() {
+                        handle_post_receive_delta(&dest, delta_enabled, max_bytes).err()
+                    } else {
+                        None
+                    };
                     print_atp_metrics_line(
                         "receive",
                         Transport::Tcp,
@@ -10149,19 +10154,37 @@ fn run_recv(mut args: RecvArgs, persistent: bool) -> Result<(), String> {
                         1,
                         Some(elapsed),
                     );
-                    print_json(&tcp_recv_json(&report, Some(elapsed)));
-                    Ok::<(), String>(())
+                    let mut json = tcp_recv_json(report, Some(elapsed));
+                    let result = annotate_receive_errors(
+                        &mut json,
+                        outcome.receipt_error.as_ref().map(ToString::to_string),
+                        None,
+                        post_receive_error,
+                    );
+                    print_json(&json);
+                    result
                 } else {
                     let delta_dest = dest.clone();
                     let _serving = stop.attach(&cx);
-                    transport_tcp::serve(&cx, listener, dest.clone(), cfg, peer_id.clone(), |o| {
-                        match o {
-                            Ok(r) => {
-                                if let Err(err) =
-                                    handle_post_receive_delta(&delta_dest, delta_enabled, max_bytes)
-                                {
-                                    eprintln!("atp: delta receiver failed: {err}");
-                                }
+                    transport_tcp::serve_with_outcome(
+                        &cx,
+                        listener,
+                        dest.clone(),
+                        cfg,
+                        peer_id.clone(),
+                        |o| match o {
+                            Ok(outcome) => {
+                                let r = &outcome.report;
+                                let post_receive_error = if outcome.receipt_error.is_none() {
+                                    handle_post_receive_delta(
+                                        &delta_dest,
+                                        delta_enabled,
+                                        max_bytes,
+                                    )
+                                    .err()
+                                } else {
+                                    None
+                                };
                                 print_atp_metrics_line(
                                     "receive",
                                     Transport::Tcp,
@@ -10173,11 +10196,21 @@ fn run_recv(mut args: RecvArgs, persistent: bool) -> Result<(), String> {
                                     1,
                                     None,
                                 );
-                                print_json(&tcp_recv_json(&r, None));
+                                let mut json = tcp_recv_json(r, None);
+                                let result = annotate_receive_errors(
+                                    &mut json,
+                                    outcome.receipt_error.as_ref().map(ToString::to_string),
+                                    None,
+                                    post_receive_error,
+                                );
+                                print_json(&json);
+                                if let Err(error) = result {
+                                    stop.report_failed(&error);
+                                }
                             }
                             Err(e) => stop.report_failed(&e),
-                        }
-                    })
+                        },
+                    )
                     .await
                     .map_err(|e| e.to_string())
                     .and_then(|()| stop.stopped(Transport::Tcp, bound))
@@ -10218,7 +10251,7 @@ fn run_recv(mut args: RecvArgs, persistent: bool) -> Result<(), String> {
                 );
                 if one_shot {
                     let start = Instant::now();
-                    let report = transport_rq::receive_once_with_options(
+                    let outcome = transport_rq::receive_once_with_options_and_outcome(
                         &cx,
                         &listener,
                         &udp_bind_ip,
@@ -10229,8 +10262,15 @@ fn run_recv(mut args: RecvArgs, persistent: bool) -> Result<(), String> {
                     )
                     .await
                     .map_err(|e| e.to_string())?;
+                    let report = &outcome.report;
                     let elapsed = start.elapsed();
-                    handle_post_receive_delta(&dest, delta_enabled, max_bytes)?;
+                    let post_receive_error = if outcome.receipt_error.is_none()
+                        && outcome.cleanup_error.is_none()
+                    {
+                        handle_post_receive_delta(&dest, delta_enabled, max_bytes).err()
+                    } else {
+                        None
+                    };
                     print_atp_metrics_line(
                         "receive",
                         Transport::Rq,
@@ -10242,12 +10282,19 @@ fn run_recv(mut args: RecvArgs, persistent: bool) -> Result<(), String> {
                         chosen_fanout,
                         Some(elapsed),
                     );
-                    print_json(&rq_recv_json(&report, chosen_fanout, Some(elapsed)));
-                    Ok::<(), String>(())
+                    let mut json = rq_recv_json(report, chosen_fanout, Some(elapsed));
+                    let result = annotate_receive_errors(
+                        &mut json,
+                        outcome.receipt_error.as_ref().map(ToString::to_string),
+                        outcome.cleanup_error.as_ref().map(ToString::to_string),
+                        post_receive_error,
+                    );
+                    print_json(&json);
+                    result
                 } else {
                     let delta_dest = dest.clone();
                     let _serving = stop.attach(&cx);
-                    transport_rq::serve_with_options(
+                    transport_rq::serve_with_options_and_outcome(
                         &cx,
                         listener,
                         udp_bind_ip.clone(),
@@ -10256,12 +10303,20 @@ fn run_recv(mut args: RecvArgs, persistent: bool) -> Result<(), String> {
                         peer_id.clone(),
                         receive_options,
                         |o| match o {
-                            Ok(r) => {
-                                if let Err(err) =
-                                    handle_post_receive_delta(&delta_dest, delta_enabled, max_bytes)
+                            Ok(outcome) => {
+                                let r = &outcome.report;
+                                let post_receive_error = if outcome.receipt_error.is_none()
+                                    && outcome.cleanup_error.is_none()
                                 {
-                                    eprintln!("atp: delta receiver failed: {err}");
-                                }
+                                    handle_post_receive_delta(
+                                        &delta_dest,
+                                        delta_enabled,
+                                        max_bytes,
+                                    )
+                                    .err()
+                                } else {
+                                    None
+                                };
                                 print_atp_metrics_line(
                                     "receive",
                                     Transport::Rq,
@@ -10273,7 +10328,17 @@ fn run_recv(mut args: RecvArgs, persistent: bool) -> Result<(), String> {
                                     chosen_fanout,
                                     None,
                                 );
-                                print_json(&rq_recv_json(&r, chosen_fanout, None));
+                                let mut json = rq_recv_json(r, chosen_fanout, None);
+                                let result = annotate_receive_errors(
+                                    &mut json,
+                                    outcome.receipt_error.as_ref().map(ToString::to_string),
+                                    outcome.cleanup_error.as_ref().map(ToString::to_string),
+                                    post_receive_error,
+                                );
+                                print_json(&json);
+                                if let Err(error) = result {
+                                    stop.report_failed(&error);
+                                }
                             }
                             Err(e) => stop.report_failed(&e),
                         },
@@ -10293,7 +10358,7 @@ fn run_recv(mut args: RecvArgs, persistent: bool) -> Result<(), String> {
                 let chosen_fanout = cfg.datagram_fanout.max(1);
                 runtime.block_on(runtime.handle().spawn(async move {
                     use asupersync::net::atp::transport_quic::native_link::{
-                        bind_server_endpoint, receive_on_endpoint_with_options,
+                        bind_server_endpoint, receive_on_endpoint_with_options_and_outcome,
                     };
                     let cx = Cx::current().expect("receiver cx");
                     if one_shot {
@@ -10307,7 +10372,7 @@ fn run_recv(mut args: RecvArgs, persistent: bool) -> Result<(), String> {
                             dest.display()
                         );
                         let start = Instant::now();
-                        let report = receive_on_endpoint_with_options(
+                        let outcome = receive_on_endpoint_with_options_and_outcome(
                             &cx,
                             endpoint,
                             &dest,
@@ -10317,8 +10382,15 @@ fn run_recv(mut args: RecvArgs, persistent: bool) -> Result<(), String> {
                         )
                         .await
                         .map_err(|e| e.to_string())?;
+                        let report = &outcome.report;
                         let elapsed = start.elapsed();
-                        handle_post_receive_delta(&dest, delta_enabled, max_bytes)?;
+                        let post_receive_error = if outcome.receipt_error.is_none()
+                            && outcome.cleanup_error.is_none()
+                        {
+                            handle_post_receive_delta(&dest, delta_enabled, max_bytes).err()
+                        } else {
+                            None
+                        };
                         print_atp_metrics_line(
                             "receive",
                             Transport::Quic,
@@ -10330,8 +10402,15 @@ fn run_recv(mut args: RecvArgs, persistent: bool) -> Result<(), String> {
                             chosen_fanout,
                             Some(elapsed),
                         );
-                        print_json(&quic_recv_json(&report, chosen_fanout, Some(elapsed)));
-                        Ok::<(), String>(())
+                        let mut json = quic_recv_json(report, chosen_fanout, Some(elapsed));
+                        let result = annotate_receive_errors(
+                            &mut json,
+                            outcome.receipt_error.as_ref().map(ToString::to_string),
+                            outcome.cleanup_error.as_ref().map(ToString::to_string),
+                            post_receive_error,
+                        );
+                        print_json(&json);
+                        result
                     } else {
                         let first_endpoint = bind_server_endpoint(&cx, listen)
                             .await
@@ -10345,7 +10424,7 @@ fn run_recv(mut args: RecvArgs, persistent: bool) -> Result<(), String> {
                             stop.next_quic_endpoint(&cx, &mut endpoint, bound).await?
                         {
                             let heard = current.metrics();
-                            match receive_on_endpoint_with_options(
+                            match receive_on_endpoint_with_options_and_outcome(
                                 &cx,
                                 current,
                                 &dest,
@@ -10355,12 +10434,20 @@ fn run_recv(mut args: RecvArgs, persistent: bool) -> Result<(), String> {
                             )
                             .await
                             {
-                                Ok(r) => {
-                                    if let Err(err) =
-                                        handle_post_receive_delta(&dest, delta_enabled, max_bytes)
+                                Ok(outcome) => {
+                                    let r = &outcome.report;
+                                    let post_receive_error = if outcome.receipt_error.is_none()
+                                        && outcome.cleanup_error.is_none()
                                     {
-                                        eprintln!("atp: delta receiver failed: {err}");
-                                    }
+                                        handle_post_receive_delta(
+                                            &dest,
+                                            delta_enabled,
+                                            max_bytes,
+                                        )
+                                        .err()
+                                    } else {
+                                        None
+                                    };
                                     print_atp_metrics_line(
                                         "receive",
                                         Transport::Quic,
@@ -10372,7 +10459,17 @@ fn run_recv(mut args: RecvArgs, persistent: bool) -> Result<(), String> {
                                         chosen_fanout,
                                         None,
                                     );
-                                    print_json(&quic_recv_json(&r, chosen_fanout, None));
+                                    let mut json = quic_recv_json(r, chosen_fanout, None);
+                                    let result = annotate_receive_errors(
+                                        &mut json,
+                                        outcome.receipt_error.as_ref().map(ToString::to_string),
+                                        outcome.cleanup_error.as_ref().map(ToString::to_string),
+                                        post_receive_error,
+                                    );
+                                    print_json(&json);
+                                    if let Err(error) = result {
+                                        stop.report_failed(&error);
+                                    }
                                 }
                                 Err(e) => stop.report_failed_unless_idle(&e, &heard),
                             }
@@ -10387,6 +10484,38 @@ fn run_recv(mut args: RecvArgs, persistent: bool) -> Result<(), String> {
                 Err("this atp binary was built without TLS (non-standard: the required atp-cli feature always bundles it) — rebuild with --features atp-cli".to_string())
             }
         }
+    }
+}
+
+/// Keep completed publication visible even when later receipt or cleanup work
+/// fails. `committed` and the paths describe the local filesystem; `error`
+/// keeps existing report consumers from treating the whole operation as clean.
+/// Successful reports retain their existing JSON shape.
+fn annotate_receive_errors(
+    report: &mut serde_json::Value,
+    receipt_error: Option<String>,
+    cleanup_error: Option<String>,
+    post_receive_error: Option<String>,
+) -> Result<(), String> {
+    let primary_error = receipt_error
+        .as_ref()
+        .or(cleanup_error.as_ref())
+        .or(post_receive_error.as_ref())
+        .cloned();
+    for (field, error) in [
+        ("receipt_error", receipt_error),
+        ("cleanup_error", cleanup_error),
+        ("post_receive_error", post_receive_error),
+    ] {
+        if let Some(error) = error {
+            report[field] = serde_json::Value::String(error);
+        }
+    }
+    if let Some(error) = primary_error {
+        report["error"] = serde_json::Value::String(error.clone());
+        Err(error)
+    } else {
+        Ok(())
     }
 }
 
@@ -10790,6 +10919,76 @@ fn print_quic_limiter_line(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn retained_receive_report() -> ReceiveReport {
+        ReceiveReport {
+            transfer_id: "retained-local-commit".to_string(),
+            bytes_received: 17,
+            files: 1,
+            committed: true,
+            symbols_accepted: 0,
+            feedback_rounds: 0,
+            decode_count: 0,
+            decode_micros: 0,
+            committed_paths: vec![PathBuf::from("inbox/payload.bin")],
+            peer: "127.0.0.1:8472".parse().unwrap(),
+        }
+    }
+
+    #[test]
+    fn receive_json_preserves_success_shape_without_terminal_errors() {
+        let expected = tcp_recv_json(&retained_receive_report(), None);
+        let mut observed = expected.clone();
+        assert!(annotate_receive_errors(&mut observed, None, None, None).is_ok());
+        assert_eq!(observed, expected);
+        assert!(observed.get("error").is_none());
+    }
+
+    #[test]
+    fn receive_json_retains_published_paths_without_hiding_terminal_failures() {
+        for (field, receipt, cleanup, post_receive) in [
+            ("receipt_error", Some("receipt lost"), None, None),
+            ("cleanup_error", None, Some("staging cleanup failed"), None),
+            ("post_receive_error", None, None, Some("delta refresh failed")),
+        ] {
+            let mut report = tcp_recv_json(&retained_receive_report(), None);
+            let error = annotate_receive_errors(
+                &mut report,
+                receipt.map(str::to_string),
+                cleanup.map(str::to_string),
+                post_receive.map(str::to_string),
+            )
+            .expect_err("late failure must keep a nonzero one-shot result");
+            assert_eq!(report["committed"], true);
+            assert_eq!(
+                report["committed_paths"],
+                serde_json::json!(["inbox/payload.bin"])
+            );
+            assert_eq!(report["transfer_id"], "retained-local-commit");
+            assert_eq!(report["bytes_received"], 17);
+            assert_eq!(report["files"], 1);
+            assert_eq!(report["error"], error);
+            assert_eq!(report[field], report["error"]);
+        }
+    }
+
+    #[test]
+    fn receive_json_keeps_all_late_errors_with_original_receipt_precedence() {
+        let mut report = tcp_recv_json(&retained_receive_report(), None);
+        let error = annotate_receive_errors(
+            &mut report,
+            Some("receipt lost".to_string()),
+            Some("cleanup failed".to_string()),
+            Some("delta refresh failed".to_string()),
+        )
+        .unwrap_err();
+        assert_eq!(error, "receipt lost");
+        assert_eq!(report["error"], "receipt lost");
+        assert_eq!(report["receipt_error"], "receipt lost");
+        assert_eq!(report["cleanup_error"], "cleanup failed");
+        assert_eq!(report["post_receive_error"], "delta refresh failed");
+        assert_eq!(report["committed"], true);
+    }
 
     /// asupersync-bi2462.126: plaintext tcp is refused toward or on a non-loopback
     /// address unless the caller opts in; loopback and other transports are unaffected.
