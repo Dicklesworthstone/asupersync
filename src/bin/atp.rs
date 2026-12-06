@@ -31,6 +31,10 @@
 //! atp send ./my-folder user@receiver:/srv/inbox --transport rq --prefer tailscale
 //! ```
 
+// The shared live command includes scope-owned checkpoint/recovery futures,
+// with the same trait-proof depth as the standalone atpd-live executable.
+#![recursion_limit = "256"]
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
@@ -91,6 +95,9 @@ use zeroize::Zeroize;
 mod checkpoint;
 #[path = "atp/pull.rs"]
 mod pull;
+#[cfg(all(unix, feature = "tls", not(target_arch = "wasm32")))]
+#[path = "atpd_live/mod.rs"]
+mod live;
 
 const RQ_AUTH_ENV: &str = "ATP_RQ_AUTH_KEY_HEX";
 const SSH_STDIN_CONFIG_CANARY_PATH: &str = "/__atp_ssh_stdin_preflight_canary__";
@@ -182,6 +189,9 @@ enum Command {
     Serve(RecvArgs),
     /// Prepare, send, inspect, or revoke a durable local upload checkpoint.
     Checkpoint(checkpoint::CheckpointArgs),
+    /// Authenticated live transfers, durable sessions and recovery (Unix).
+    #[cfg(all(unix, feature = "tls", not(target_arch = "wasm32")))]
+    Live(live::Cli),
     /// Donate this host's byte-identical copy as one donor of a bonded
     /// multi-donor transfer (RQ symbols; run one instance per donor host).
     #[command(name = "bond-donate")]
@@ -11042,6 +11052,33 @@ mod tests {
         assert!(send.allow_plaintext);
     }
 
+    #[cfg(all(unix, feature = "tls", not(target_arch = "wasm32")))]
+    #[test]
+    fn live_commands_require_explicit_configuration_and_keep_bulk_pull_distinct() {
+        for command in ["serve", "serve-resumable"] {
+            let mut args = vec!["atp", "live", command, "--config", "receiver.json"];
+            if command == "serve-resumable" {
+                args.extend([
+                    "--max-sessions", "2", "--max-sessions-per-client", "1",
+                    "--max-session-keys", "8", "--attempts-per-session", "3",
+                ]);
+            }
+            let parsed = Cli::try_parse_from(args).expect("shared live receiver command");
+            assert!(matches!(parsed.command, Command::Live(_)));
+            assert!(Cli::try_parse_from(["atp", "live", command]).is_err());
+        }
+        let parsed = Cli::try_parse_from([
+            "atp", "live", "send", "--config", "sender.json", "--input", "source.bin",
+        ])
+        .expect("shared live sender command");
+        assert!(matches!(parsed.command, Command::Live(_)));
+        assert!(Cli::try_parse_from(["atp", "live", "send", "--input", "source.bin"]).is_err());
+        assert!(Cli::try_parse_from(["atp", "live", "send", "--config", "sender.json"]).is_err());
+        let bulk = Cli::try_parse_from(["atp", "pull", "user@host:/source", "destination"])
+            .expect("existing SSH pull remains unchanged");
+        assert!(matches!(bulk.command, Command::Pull(_)));
+    }
+
     #[cfg(feature = "tls")]
     #[test]
     fn quic_limiter_json_names_the_dominant_stall_and_lists_every_reason() {
@@ -16692,6 +16729,8 @@ fn main() -> ExitCode {
         Command::Recv(args) => run_recv(args, false),
         Command::Serve(args) => run_recv(args, true),
         Command::Checkpoint(args) => checkpoint::run(args),
+        #[cfg(all(unix, feature = "tls", not(target_arch = "wasm32")))]
+        Command::Live(args) => live::run_cli(args).map_err(|error| error.to_string()),
         Command::BondDonate(args) => run_bond_donate(args),
         Command::BondRecv(args) => run_bond_recv(args),
         Command::BondPull(args) => run_bond_pull(args),

@@ -46,7 +46,7 @@ use std::time::Duration;
     version,
     about = "Foreground mTLS live transfer with explicit committed inboxes"
 )]
-struct Cli {
+pub(crate) struct Cli {
     #[command(subcommand)]
     command: Command,
 }
@@ -241,8 +241,14 @@ enum Command {
     },
 }
 
+// The standalone atp binary embeds this application through run_cli instead.
+#[allow(dead_code)]
 pub fn run() -> io::Result<()> {
-    match Cli::parse().command {
+    run_cli(Cli::parse())
+}
+
+pub(crate) fn run_cli(cli: Cli) -> io::Result<()> {
+    match cli.command {
         Command::ServeJournaled {
             config,
             catalog,
