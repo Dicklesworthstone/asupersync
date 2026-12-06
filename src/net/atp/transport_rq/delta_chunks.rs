@@ -10,8 +10,9 @@ use super::{
     Cx, DeltaChunkWire, DeltaObjectRequest, DeltaWireMode, Digest, EntryDecoder, EntryDigest,
     Frame, FrameTransport, FrameType, Path, PathBuf, PersistentChunkManifest, ProtocolVersion,
     RQ_DELTA_MAX_MANIFEST_CHUNKS, ReceiveReceipt, ReceiveReport, RqConfig, RqDeltaSessionContext,
-    RqError, RqReceiveOptions, RqSourceEntry, SecurityContext, SendReport, Sha256, SocketAddr,
-    TransferManifest, UdpSendAccelerationReport, create_receive_staging_guard, entry_object_id,
+    RqError, RqReceiveOptions, RqReceiveOutcome, RqSourceEntry, SecurityContext, SendReport,
+    Sha256, SocketAddr, TransferManifest, UdpSendAccelerationReport, cleanup_receive_staging,
+    create_receive_staging_guard, entry_object_id,
     flat_merkle_root_from_digests, json_frame, parse_json, recv_delta_control_frame,
     reject_destination_symlink_prefix, reject_existing_symlink, rq_decode_delta_root,
     rq_delta_manifest_entry, rq_plan_delta_chunks, safe_base_for_root_name,
@@ -775,11 +776,11 @@ pub(super) async fn receive<S>(
     peer: SocketAddr,
     options: RqReceiveOptions,
     plan: ReceivePlan,
-) -> Result<ReceiveReport, RqError>
+) -> Result<RqReceiveOutcome, RqError>
 where
     S: AsyncReadExt + AsyncWriteExt + Unpin,
 {
-    let mut guard = create_receive_staging_guard(dest_dir, &manifest.transfer_id).await?;
+    let guard = create_receive_staging_guard(dest_dir, &manifest.transfer_id).await?;
     let staging_dir = guard.dir().to_path_buf();
     let mut decoder = staging_decoder(manifest, &staging_dir)?;
     let result = async {
@@ -871,17 +872,7 @@ where
         // As on signed no-op, receiver-local paths stay out of plaintext proof.
         receipt.bytes_received = plan.request.missing_bytes;
         receipt.committed_paths.clear();
-        let proof = control.proof_frame(&receipt, receipt.committed)?;
-        send_delta_control_frame(
-            cx,
-            control,
-            &proof,
-            config.delta_control_timeout,
-            "send verified changed-chunk proof",
-        )
-        .await?;
-        super::drain_sender_close_after_proof(cx, control, "changed-chunks").await;
-        Ok(ReceiveReport {
+        let report = ReceiveReport {
             transfer_id: manifest.transfer_id.clone(),
             bytes_received: receipt.bytes_received,
             files: receipt.files,
@@ -890,19 +881,32 @@ where
             feedback_rounds: 0,
             committed_paths,
             peer,
+        };
+        let receipt_result = async {
+            let proof = control.proof_frame(&receipt, receipt.committed)?;
+            send_delta_control_frame(
+                cx,
+                control,
+                &proof,
+                config.delta_control_timeout,
+                "send verified changed-chunk proof",
+            )
+            .await?;
+            super::drain_sender_close_after_proof(cx, control, "changed-chunks").await;
+            Ok(())
+        }
+        .await;
+        Ok(RqReceiveOutcome {
+            report,
+            receipt_error: receipt_result.err(),
+            cleanup_error: None,
         })
     }
     .await;
     // Closing handles first preserves cleanup on Windows too. The armed guard
     // is the cancellation backstop until cooperative cleanup succeeds.
     drop(decoder);
-    match crate::fs::remove_dir_all(&staging_dir).await {
-        Ok(()) => guard.disarm(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => guard.disarm(),
-        Err(error) if result.is_ok() => return Err(error.into()),
-        Err(_) => {}
-    }
-    result
+    cleanup_receive_staging(guard, result).await
 }
 
 #[cfg(test)]

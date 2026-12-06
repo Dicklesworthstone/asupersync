@@ -3485,6 +3485,42 @@ pub struct ReceiveReport {
     pub peer: SocketAddr,
 }
 
+/// A verified local RQ publication and the independent results of terminal work.
+///
+/// Outcome-returning receive APIs retain this report after final Proof delivery
+/// or staging cleanup fails. The signed already-in-sync path reports the
+/// destination it revalidated, with zero transferred bytes. A successful Proof
+/// write does not independently establish that the sender accepted the receipt.
+///
+/// Publication remains atomic per file, not across a directory tree. An outer
+/// error before this value is available does not imply rollback of earlier
+/// entries. Inspect both error fields before treating the protocol as successful.
+#[derive(Debug)]
+#[must_use = "inspect the committed report and its receipt and cleanup errors"]
+pub struct RqReceiveOutcome {
+    /// The complete local publication, or the verified already-in-sync object.
+    pub report: ReceiveReport,
+    /// Failure to construct or deliver the final Proof, or to receive the
+    /// required Close on the authenticated already-in-sync path.
+    ///
+    /// Existing receipt timeouts and best-effort Close draining are unchanged.
+    pub receipt_error: Option<RqError>,
+    /// Failure of cooperative staging-directory cleanup after publication.
+    /// The armed staging guard remains the cleanup backstop on failure.
+    pub cleanup_error: Option<RqError>,
+}
+
+impl RqReceiveOutcome {
+    /// Recover the original receive contract, with receipt failure taking
+    /// precedence over a later cleanup failure.
+    pub fn into_result(self) -> Result<ReceiveReport, RqError> {
+        match self.receipt_error.or(self.cleanup_error) {
+            Some(error) => Err(error),
+            None => Ok(self.report),
+        }
+    }
+}
+
 /// Outcome of a bonded donor's one-way symbol spray.
 ///
 /// This is the B1 donor-side data-path report: the donor has proven its local
@@ -12425,6 +12461,91 @@ pub async fn receive_once_with_options(
     peer_id: &str,
     options: RqReceiveOptions,
 ) -> Result<ReceiveReport, RqError> {
+    receive_once_retaining_outcome(
+        cx,
+        control_listener,
+        udp_bind_ip,
+        dest_dir,
+        config,
+        peer_id,
+        options,
+    )
+    .await?
+    .into_result()
+}
+
+/// [`receive_once`] retaining verified local publication when later receipt
+/// delivery or staging cleanup fails. Inspect both terminal error fields.
+pub async fn receive_once_with_outcome(
+    cx: &Cx,
+    control_listener: &TcpListener,
+    udp_bind_ip: &str,
+    dest_dir: &Path,
+    config: RqConfig,
+    peer_id: &str,
+) -> Result<RqReceiveOutcome, RqError> {
+    receive_once_with_options_and_outcome(
+        cx,
+        control_listener,
+        udp_bind_ip,
+        dest_dir,
+        config,
+        peer_id,
+        RqReceiveOptions::default(),
+    )
+    .await
+}
+
+/// [`receive_once_with_outcome`] with explicit receiver-only options.
+///
+/// Once a complete local report and cooperative cleanup are available, a late
+/// cancellation is acknowledged so an ordinary task join can retain the report.
+/// Receipt I/O keeps the existing transport's timeout and cancellation behavior.
+pub async fn receive_once_with_options_and_outcome(
+    cx: &Cx,
+    control_listener: &TcpListener,
+    udp_bind_ip: &str,
+    dest_dir: &Path,
+    config: RqConfig,
+    peer_id: &str,
+    options: RqReceiveOptions,
+) -> Result<RqReceiveOutcome, RqError> {
+    acknowledge_receive_outcome(
+        cx,
+        receive_once_retaining_outcome(
+            cx,
+            control_listener,
+            udp_bind_ip,
+            dest_dir,
+            config,
+            peer_id,
+            options,
+        )
+        .await,
+    )
+}
+
+fn acknowledge_receive_outcome(
+    cx: &Cx,
+    result: Result<RqReceiveOutcome, RqError>,
+) -> Result<RqReceiveOutcome, RqError> {
+    if result.is_ok() && cx.is_cancel_requested() {
+        // Publication and terminal cleanup have finished. Preserve this actual
+        // outcome independently of an acknowledged late cancellation request.
+        let _ = cx.checkpoint();
+    }
+    result
+}
+
+async fn receive_once_retaining_outcome(
+    cx: &Cx,
+    control_listener: &TcpListener,
+    udp_bind_ip: &str,
+    dest_dir: &Path,
+    config: RqConfig,
+    peer_id: &str,
+    options: RqReceiveOptions,
+) -> Result<RqReceiveOutcome, RqError> {
     options.validate()?;
     if options.authenticated_control() {
         validate_authenticated_control_config(&config)?;
@@ -12445,7 +12566,7 @@ pub async fn receive_once_with_options(
             )));
         }
     };
-    receive_connection_with_options(
+    receive_connection_retaining_outcome(
         cx,
         stream,
         peer,
@@ -12524,6 +12645,71 @@ pub async fn receive_connection_with_options(
     peer_id: &str,
     options: RqReceiveOptions,
 ) -> Result<ReceiveReport, RqError> {
+    receive_connection_retaining_outcome(
+        cx, stream, peer, udp_bind_ip, dest_dir, config, peer_id, options,
+    )
+    .await?
+    .into_result()
+}
+
+/// [`receive_connection`] retaining the complete local report independently
+/// of later receipt or staging-cleanup errors.
+pub async fn receive_connection_with_outcome(
+    cx: &Cx,
+    stream: TcpStream,
+    peer: SocketAddr,
+    udp_bind_ip: &str,
+    dest_dir: &Path,
+    config: RqConfig,
+    peer_id: &str,
+) -> Result<RqReceiveOutcome, RqError> {
+    receive_connection_with_options_and_outcome(
+        cx,
+        stream,
+        peer,
+        udp_bind_ip,
+        dest_dir,
+        config,
+        peer_id,
+        RqReceiveOptions::default(),
+    )
+    .await
+}
+
+/// [`receive_connection_with_outcome`] with explicit receiver-only options.
+/// Late cancellation is acknowledged only after complete publication and
+/// cooperative cleanup, as in [`receive_once_with_options_and_outcome`].
+#[allow(clippy::too_many_arguments)]
+pub async fn receive_connection_with_options_and_outcome(
+    cx: &Cx,
+    stream: TcpStream,
+    peer: SocketAddr,
+    udp_bind_ip: &str,
+    dest_dir: &Path,
+    config: RqConfig,
+    peer_id: &str,
+    options: RqReceiveOptions,
+) -> Result<RqReceiveOutcome, RqError> {
+    acknowledge_receive_outcome(
+        cx,
+        receive_connection_retaining_outcome(
+            cx, stream, peer, udp_bind_ip, dest_dir, config, peer_id, options,
+        )
+        .await,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn receive_connection_retaining_outcome(
+    cx: &Cx,
+    stream: TcpStream,
+    peer: SocketAddr,
+    udp_bind_ip: &str,
+    dest_dir: &Path,
+    config: RqConfig,
+    peer_id: &str,
+    options: RqReceiveOptions,
+) -> Result<RqReceiveOutcome, RqError> {
     options.validate()?;
     if options.authenticated_control() {
         validate_authenticated_control_config(&config)?;
@@ -12533,13 +12719,40 @@ pub async fn receive_connection_with_options(
             "RQ delta_control_timeout must be greater than zero".to_string(),
         ));
     }
-    let mut symbol_auth = config.symbol_auth_context()?;
-    let symbol_auth_enabled = symbol_auth.is_some();
+    config.validate_symbol_auth_mode()?;
     let should_tune_for_bulk_source = near_clean_control_source_stream_round0(&config);
     if should_tune_for_bulk_source {
         tune_control_stream_for_bulk_source(&stream);
     }
-    let mut control = FrameTransport::new(stream);
+    receive_on_transport_with_options(
+        cx,
+        FrameTransport::new(stream),
+        peer,
+        udp_bind_ip,
+        dest_dir,
+        config,
+        peer_id,
+        options,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn receive_on_transport_with_options<S>(
+    cx: &Cx,
+    mut control: FrameTransport<S>,
+    peer: SocketAddr,
+    udp_bind_ip: &str,
+    dest_dir: &Path,
+    config: RqConfig,
+    peer_id: &str,
+    options: RqReceiveOptions,
+) -> Result<RqReceiveOutcome, RqError>
+where
+    S: AsyncReadExt + AsyncWriteExt + Unpin + Send,
+{
+    let mut symbol_auth = config.symbol_auth_context()?;
+    let symbol_auth_enabled = symbol_auth.is_some();
 
     // Handshake.
     let hello_frame =
@@ -12891,33 +13104,10 @@ pub async fn receive_connection_with_options(
                     // the plaintext control stream.
                     committed_paths: Vec::new(),
                 };
-                let proof = make_rq_delta_proof(context, session, &envelope.manifest, receipt)?;
-                let proof_frame = control.proof_frame(&proof, true)?;
-                send_delta_control_frame(
-                    cx,
-                    &mut control,
-                    &proof_frame,
-                    config.delta_control_timeout,
-                    "send authenticated no-op proof",
-                )
-                .await?;
-                let close = recv_delta_control_frame(
-                    cx,
-                    &mut control,
-                    config.delta_control_timeout,
-                    "receive authenticated delta close",
-                )
-                .await?;
-                if close.frame_type() != FrameType::Close {
-                    return Err(RqError::Unexpected {
-                        got: close.frame_type(),
-                        expected: "Close",
-                    });
-                }
                 let committed_path =
                     safe_base_for_root_name(dest_dir, &envelope.manifest.root_name)?;
-                return Ok(ReceiveReport {
-                    transfer_id: envelope.manifest.transfer_id,
+                let report = ReceiveReport {
+                    transfer_id: envelope.manifest.transfer_id.clone(),
                     bytes_received: 0,
                     files: 1,
                     committed: true,
@@ -12925,6 +13115,38 @@ pub async fn receive_connection_with_options(
                     feedback_rounds: 0,
                     committed_paths: vec![committed_path],
                     peer,
+                };
+                let receipt_result = async {
+                    let proof = make_rq_delta_proof(context, session, &envelope.manifest, receipt)?;
+                    let proof_frame = control.proof_frame(&proof, true)?;
+                    send_delta_control_frame(
+                        cx,
+                        &mut control,
+                        &proof_frame,
+                        config.delta_control_timeout,
+                        "send authenticated no-op proof",
+                    )
+                    .await?;
+                    let close = recv_delta_control_frame(
+                        cx,
+                        &mut control,
+                        config.delta_control_timeout,
+                        "receive authenticated delta close",
+                    )
+                    .await?;
+                    if close.frame_type() != FrameType::Close {
+                        return Err(RqError::Unexpected {
+                            got: close.frame_type(),
+                            expected: "Close",
+                        });
+                    }
+                    Ok(())
+                }
+                .await;
+                return Ok(RqReceiveOutcome {
+                    report,
+                    receipt_error: receipt_result.err(),
+                    cleanup_error: None,
                 });
             }
             DeltaWireMode::DeltaChunks => {
@@ -12991,7 +13213,7 @@ pub async fn receive_connection_with_options(
             manifest.total_bytes
         )));
     }
-    let mut staging_guard = create_receive_staging_guard(dest_dir, &manifest.transfer_id).await?;
+    let staging_guard = create_receive_staging_guard(dest_dir, &manifest.transfer_id).await?;
     let staging_dir = staging_guard.dir().to_path_buf();
     let single_file_fragment_staging = single_file_fragment_staging_path(&manifest, &staging_dir);
     let source_streaming = config.repair_overhead <= 1.0 && config.source_retransmit_rounds > 0;
@@ -13017,7 +13239,7 @@ pub async fn receive_connection_with_options(
         })
         .collect::<Result<Vec<_>, RqError>>()?;
 
-    let receive_result: Result<ReceiveReport, RqError> = async {
+    let receive_result: Result<RqReceiveOutcome, RqError> = async {
         if control_source_stream {
             return erase_send(receive_control_source_stream(
                 cx,
@@ -13239,28 +13461,22 @@ pub async fn receive_connection_with_options(
                         control.expected_merkle_v2(),
                     ))
                     .await?;
-                    let proof = control.proof_frame(&receipt, receipt.committed)?;
-                    control.send(&proof).await?;
-                    drain_sender_close_after_proof(cx, &mut control, "udp-round").await;
-                    if !receipt.committed {
-                        return Err(RqError::Integrity(
-                            receipt
-                                .reason
-                                .unwrap_or_else(|| "verification failed".to_string()),
-                        ));
-                    }
                     let committed_paths: Vec<PathBuf> =
                         receipt.committed_paths.iter().map(PathBuf::from).collect();
-                    return Ok(ReceiveReport {
+                    let report = ReceiveReport {
                         transfer_id: manifest.transfer_id,
                         bytes_received: receipt.bytes_received,
                         files: receipt.files,
-                        committed: true,
+                        committed: receipt.committed,
                         symbols_accepted,
                         feedback_rounds,
                         committed_paths,
                         peer,
-                    });
+                    };
+                    return finish_receive_with_outcome(
+                        cx, &mut control, receipt, report, "udp-round",
+                    )
+                    .await;
                 }
 
                 // Ask for more symbols for the pending entries.
@@ -13407,13 +13623,55 @@ pub async fn receive_connection_with_options(
     // guard remains a cancellation/error backstop if Windows AV or sharing
     // contention still makes this explicit cleanup fail.
     drop(decoders);
-    match crate::fs::remove_dir_all(&staging_dir).await {
-        Ok(()) => staging_guard.disarm(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => staging_guard.disarm(),
-        Err(error) if receive_result.is_ok() => return Err(RqError::Io(error)),
-        Err(_) => {}
+    cleanup_receive_staging(staging_guard, receive_result).await
+}
+
+/// Preserve complete publication before attempting any terminal Proof work.
+/// Rejected receipts keep the original write-error-before-integrity precedence.
+async fn finish_receive_with_outcome<S>(
+    cx: &Cx,
+    control: &mut FrameTransport<S>,
+    receipt: ReceiveReceipt,
+    report: ReceiveReport,
+    phase: &str,
+) -> Result<RqReceiveOutcome, RqError>
+where
+    S: AsyncReadExt + AsyncWriteExt + Unpin,
+{
+    let receipt_result = async {
+        let proof = control.proof_frame(&receipt, receipt.committed)?;
+        control.send(&proof).await?;
+        drain_sender_close_after_proof(cx, control, phase).await;
+        Ok(())
     }
-    receive_result
+    .await;
+    if !receipt.committed {
+        receipt_result?;
+        return Err(RqError::Integrity(
+            receipt.reason.unwrap_or_else(|| "verification failed".to_string()),
+        ));
+    }
+    Ok(RqReceiveOutcome {
+        report,
+        receipt_error: receipt_result.err(),
+        cleanup_error: None,
+    })
+}
+
+async fn cleanup_receive_staging(
+    mut guard: RqStagingDirGuard,
+    mut result: Result<RqReceiveOutcome, RqError>,
+) -> Result<RqReceiveOutcome, RqError> {
+    match crate::fs::remove_dir_all(guard.dir()).await {
+        Ok(()) => guard.disarm(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => guard.disarm(),
+        Err(error) => {
+            if let Ok(outcome) = &mut result {
+                outcome.cleanup_error = Some(RqError::Io(error));
+            }
+        }
+    }
+    result
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -13513,7 +13771,7 @@ async fn receive_control_source_stream<S>(
     dest_dir: &Path,
     peer: SocketAddr,
     options: RqReceiveOptions,
-) -> Result<ReceiveReport, RqError>
+) -> Result<RqReceiveOutcome, RqError>
 where
     S: AsyncReadExt + AsyncWriteExt + Unpin,
 {
@@ -13588,33 +13846,28 @@ where
                     control.expected_merkle_v2(),
                 )
                 .await?;
-                let proof = control.proof_frame(&receipt, receipt.committed)?;
-                control.send(&proof).await?;
-                drain_sender_close_after_proof(cx, control, "control-source").await;
-                if !receipt.committed {
-                    return Err(RqError::Integrity(
-                        receipt
-                            .reason
-                            .unwrap_or_else(|| "verification failed".to_string()),
-                    ));
-                }
+                let committed_paths: Vec<PathBuf> =
+                    receipt.committed_paths.iter().map(PathBuf::from).collect();
+                let report = ReceiveReport {
+                    transfer_id: manifest.transfer_id.clone(),
+                    bytes_received: receipt.bytes_received,
+                    files: receipt.files,
+                    committed: receipt.committed,
+                    symbols_accepted: 0,
+                    feedback_rounds: 0,
+                    committed_paths,
+                    peer,
+                };
+                let outcome = finish_receive_with_outcome(
+                    cx, control, receipt, report, "control-source",
+                )
+                .await?;
                 rqtrace!(
                     "receiver: control_source_stream committed chunks={} bytes={}",
                     chunks,
                     bytes_streamed
                 );
-                let committed_paths: Vec<PathBuf> =
-                    receipt.committed_paths.iter().map(PathBuf::from).collect();
-                return Ok(ReceiveReport {
-                    transfer_id: manifest.transfer_id.clone(),
-                    bytes_received: receipt.bytes_received,
-                    files: receipt.files,
-                    committed: true,
-                    symbols_accepted: 0,
-                    feedback_rounds: 0,
-                    committed_paths,
-                    peer,
-                });
+                return Ok(outcome);
             }
             FrameType::KeepAlive => {
                 control
@@ -18560,6 +18813,90 @@ pub async fn serve_with_options<F>(
 where
     F: FnMut(Result<ReceiveReport, RqError>),
 {
+    serve_retaining_outcomes(
+        cx,
+        control_listener,
+        udp_bind_ip,
+        dest_dir,
+        config,
+        peer_id,
+        options,
+        |result| on_result(result.and_then(RqReceiveOutcome::into_result)),
+    )
+    .await
+}
+
+/// [`serve`] retaining each complete local report independently of later
+/// receipt and staging-cleanup errors. Inspect both fields in each callback.
+pub async fn serve_with_outcome<F>(
+    cx: &Cx,
+    control_listener: TcpListener,
+    udp_bind_ip: String,
+    dest_dir: PathBuf,
+    config: RqConfig,
+    peer_id: String,
+    on_result: F,
+) -> Result<(), RqError>
+where
+    F: FnMut(Result<RqReceiveOutcome, RqError>),
+{
+    serve_with_options_and_outcome(
+        cx,
+        control_listener,
+        udp_bind_ip,
+        dest_dir,
+        config,
+        peer_id,
+        RqReceiveOptions::default(),
+        on_result,
+    )
+    .await
+}
+
+/// [`serve_with_outcome`] with explicit receiver-only options. A late
+/// cancellation is acknowledged after publication and cleanup, before the
+/// final callback; the accept loop then follows its existing stop behavior.
+#[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
+pub async fn serve_with_options_and_outcome<F>(
+    cx: &Cx,
+    control_listener: TcpListener,
+    udp_bind_ip: String,
+    dest_dir: PathBuf,
+    config: RqConfig,
+    peer_id: String,
+    options: RqReceiveOptions,
+    mut on_result: F,
+) -> Result<(), RqError>
+where
+    F: FnMut(Result<RqReceiveOutcome, RqError>),
+{
+    serve_retaining_outcomes(
+        cx,
+        control_listener,
+        udp_bind_ip,
+        dest_dir,
+        config,
+        peer_id,
+        options,
+        |result| on_result(acknowledge_receive_outcome(cx, result)),
+    )
+    .await
+}
+
+#[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
+async fn serve_retaining_outcomes<F>(
+    cx: &Cx,
+    control_listener: TcpListener,
+    udp_bind_ip: String,
+    dest_dir: PathBuf,
+    config: RqConfig,
+    peer_id: String,
+    options: RqReceiveOptions,
+    mut on_result: F,
+) -> Result<(), RqError>
+where
+    F: FnMut(Result<RqReceiveOutcome, RqError>),
+{
     options.validate()?;
     if options.authenticated_control() {
         validate_authenticated_control_config(&config)?;
@@ -18576,7 +18913,7 @@ where
             Err(_) if cx.is_cancel_requested() => return Ok(()),
             Err(error) => return Err(error.into()),
         };
-        let result = receive_connection_with_options(
+        let result = receive_connection_retaining_outcome(
             cx,
             stream,
             peer,
@@ -18598,3 +18935,7 @@ mod tests;
 #[cfg(test)]
 #[path = "source_filter_tests.rs"]
 mod source_filter_tests;
+
+#[cfg(test)]
+#[path = "receive_outcome_inline_tests.rs"]
+mod receive_outcome_tests;
