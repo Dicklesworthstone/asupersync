@@ -129,21 +129,22 @@ impl Fixture {
     }
 
     fn spawn(&self, operation: &str, config: &Path, input: Option<&Path>) -> Process {
+        let mut command = Command::new(BINARY);
+        command.args([operation, "--config"]).arg(config);
+        if let Some(input) = input {
+            command.arg("--input").arg(input);
+        }
+        self.spawn_command(command)
+    }
+
+    fn spawn_command(&self, mut command: Command) -> Process {
         let stderr = self.unique("stderr");
         let error_log = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&stderr)
             .unwrap();
-        let mut command = Command::new(BINARY);
-        command
-            .args([operation, "--config"])
-            .arg(config)
-            .stdout(Stdio::piped())
-            .stderr(error_log);
-        if let Some(input) = input {
-            command.arg("--input").arg(input);
-        }
+        command.stdout(Stdio::piped()).stderr(error_log);
         let mut child = command.spawn().unwrap();
         let output = child.stdout.take().unwrap();
         let (sender, events) = mpsc::channel();
@@ -467,6 +468,9 @@ fn executable_sender_requires_a_real_handshake_not_merely_a_listening_socket() {
 // Retained-session executable recovery tests share the existing fixtures.
 #[path = "atpd_live_cli/resume.rs"]
 mod resume;
+
+#[path = "atpd_live_cli/pull.rs"]
+mod pull;
 // Durable admission and receipt recovery use independent process/wire witnesses.
 #[path = "atpd_live_cli/ledger.rs"]
 mod ledger;

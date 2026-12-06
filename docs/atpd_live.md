@@ -1,15 +1,18 @@
-# Foreground authenticated live-transfer command
+# Foreground authenticated live transfer in ATP
 
-`atpd-live` connects the native live-stream sender, reusable receiver, and
-application-committing file sink in one executable. It is a separate opt-in
-foreground profile, **not** a replacement for `atpd start` or its configuration,
-PID-file, diagnostics HTTP, identity-store, or RPC protocols. It does not start
-the legacy plaintext listener or the QUIC bulk-transfer listener.
+`atp live` connects the native live-stream sender, reusable receiver, and
+application-committing file sink in the standalone ATP executable on native
+Unix. The source-tree `atpd-live` binary invokes the same implementation; every
+`atpd-live COMMAND` example below also works as `atp live COMMAND`. This is an
+explicit foreground profile with its own configuration. It does not start
+`atpd start`, its PID/RPC/diagnostics services, the legacy plaintext listener, or
+the QUIC bulk-transfer listener.
 
-The source-tree binary is automatically discovered at `src/bin/atpd-live.rs`.
-Enable `atp-cli` on a native Unix target; that feature already enables TLS and
-Clap. Use the repository-authorized RCH build/test route. Unsupported targets
-or missing features get an explicit nonzero-exit stub, not a pretend listener.
+The shared application is in `src/bin/atpd_live/`; its source-tree wrapper is
+automatically discovered at `src/bin/atpd-live.rs`. Enable `atp-cli` on a native
+Unix target; that feature already enables TLS and Clap. Use the
+repository-authorized RCH build/test route. Unsupported targets do not expose
+`atp live`; the separate wrapper fails explicitly when its features are absent.
 The implementation and tests were added without an available Rust/RCH runner;
 this document is an interface description, **not release-validation evidence**.
 
@@ -18,8 +21,8 @@ this document is an interface description, **not release-validation evidence**.
 Once the feature-enabled binary has been built:
 
 ```sh
-atpd-live serve --config /srv/atp/receiver.json
-atpd-live send --config /srv/atp/sender.json --input /srv/atp/input.bin
+atp live serve --config /srv/atp/receiver.json
+atp live send --config /srv/atp/sender.json --input /srv/atp/input.bin
 ```
 
 `serve` stays in the foreground for an external process supervisor. A `ready`
@@ -119,6 +122,76 @@ receiver may narrow the sender's epoch and total-byte limits. The protocol
 keeps one epoch in flight, waiting for its sink-flush acknowledgment before the
 next source read. This is bounded read-ahead, not a throughput benchmark.
 
+## Destination-initiated authenticated download
+
+The destination can initiate the connection and request the source that the
+remote operator has explicitly selected:
+
+```sh
+# On the source host: one locally selected file and one connection attempt.
+atp live serve-source --config /srv/atp/source.json --input /srv/atp/export.bin
+
+# On the destination host: establish outbound mutual TLS and publish a new file.
+atp live pull --config /srv/atp/download.json --output /srv/atp/downloads/export.bin
+```
+
+`source.json` uses the unchanged receiver configuration above: its `bind`,
+server identity, client CA, and exact client certificate selectors authorize
+downloads. All schema fields remain required. The client inbox paths and
+retained-storage quotas are unused by this read-only source command: it does
+not create, scan, lock, or publish into those inboxes. The operator's `--input`
+is the sole source path. It must be a regular, non-symlink file within the
+configured transfer limit. Its retained handle is opened before binding, but
+source content is read only after mutual TLS, the exact pull protocol, and the
+bounded stream hello exchange succeed. Do not modify it during the transfer.
+
+`download.json` uses the unchanged sender configuration above: `remote` routes
+to the source listener, `server_name` verifies its TLS identity, `server_ca`
+supplies explicit trust, and the client identity must be allowed by the source.
+The destination chooses `--output` locally. No wire field names a remote path,
+directory, or object. `atp-live-pull/1` is a distinct TLS application protocol;
+neither endpoint falls back to the push or resume listener.
+
+The output must be an absolute, new path in an existing private Unix directory.
+Its filename is 1..=200 ASCII letters, digits, `.`, `_`, or `-`; `.` and `..` and
+the reserved `.atp-live-` prefix are refused. Existing files and symlinks are
+rejected before connecting, and final publication is independently no-clobber
+to cover races. The existing `LiveFileSink` verifies the actual staging bytes,
+synchronizes the file, creates the final hard link, and synchronizes the
+directory before sending the final Proof. The destination retains its private
+staging alias, including on failure. Authentication refusal may leave an empty
+local staging file; it cannot publish a successful destination or disclose the
+source contents. Protect retained aliases as described below.
+
+The source emits `ready` only after binding, with `one_attempt: true` and the
+actual address. It serves one connection attempt, including a refused client,
+and then closes. The configured operation timeout also bounds waiting for that
+connection. There is no source pool, implicit reconnect, retry, resume, or
+remote file-selection service. Launch another explicit source command for a
+subsequent download. `max_connections` remains validated as part of the reused
+configuration, but a single source command consumes only one source slot.
+
+`source_result` and `pull_result` contain the retained `transfer` report,
+`succeeded`, `worker_retired`, `worker_join_ok`, and `runtime_drained`. The pull
+result also carries `publication.state`, `publication.error`, the destination,
+and its retained staging path. A successful pull requires a complete verified
+transfer, a durable publication, a successful worker join, and runtime drain.
+The pull's `final_proof_direction: "written_not_peer_acknowledged"` identifies
+its local Proof-write boundary. The source's `"received"` direction means a
+successful source result requires receipt of that exact Proof. The two complete
+reports carry matching stream nonce, bytes, chain, and hash. A connection failure
+can leave a durable destination while the source has no final Proof; inspect
+both reports before deciding what to do next.
+
+SIGINT or SIGTERM requests immediate cancellation of the one owned attempt;
+the source does not continue accepting throughout `shutdown_grace_secs`.
+Both commands retain and join their actual worker before reporting retirement.
+An admitted application commit is drained and its actual publication state is
+preserved, so cancellation or a failed final Proof is never described as a
+rollback. A failed or interrupted attempt exits nonzero even if a complete
+local file remains. `stopped` with `drained: true` follows the terminal result
+only after confirmed runtime shutdown.
+
 ## Retention admission and restart
 
 The service holds an exclusive `.atpd-live.lock` in each inbox until the
@@ -192,8 +265,8 @@ before failure exit. Output retention and log rotation are external concerns.
 
 ## Shutdown and remaining boundaries
 
-The first observed SIGINT or SIGTERM closes admission and begins graceful
-drain. A later observed shutdown signal or expiry of `shutdown_grace_secs`
+For the reusable `serve` listener, the first observed SIGINT or SIGTERM closes
+admission and begins graceful drain. A later observed shutdown signal or expiry of `shutdown_grace_secs`
 requests attributed cancellation of remaining children. Idle signal checks use
 a 50 ms timer, without a detached signal thread; OS signals may coalesce.
 
@@ -203,11 +276,12 @@ filesystem operation cannot be safely undone by abandoning its waiter. An
 external hard kill forfeits terminal evidence and requires reconciliation of
 retained staging/destination files on restart. There is no automatic rollback.
 
-This profile does not implement legacy daemon RPC, peer discovery, hot reload,
-remote-offset resume, live-stream continuation after process failure, mailbox
-semantics, or exactly-once publication after a lost acknowledgment. It is
-Unix-only and uses the existing `atp-live/1` TCP/mTLS wire profile, not the QUIC
-bulk-transfer protocol.
+The basic `serve`/`send` pair does not implement legacy daemon RPC, peer
+discovery, hot reload, remote-offset resume, live-stream continuation after
+process failure, mailbox semantics, or exactly-once publication after a lost
+acknowledgment. It is Unix-only and uses the `atp-live/1` TCP/mTLS wire profile.
+The explicit pull pair uses `atp-live-pull/1`; neither uses the QUIC bulk-transfer
+protocol.
 
 ## Executable test coverage (not execution evidence)
 
@@ -216,6 +290,10 @@ checks real bytes, hashes, and inode identity. It includes current-thread and
 sharded runtime configurations, repeated delivery, refused client/name checks,
 retention refusal after restart, concurrent inbox-owner refusal, configuration
 failure, SIGTERM drain, and a silent peer that actually receives TLS bytes.
+`tests/atpd_live_cli/pull.rs` exercises the shipped `atp live pull` command,
+matching source/download receipts and actual published bytes, empty files,
+retained inode aliases, authorization/name refusal, no-clobber preflight,
+receiver limits, ALPN separation, and cancellation after observed TLS output.
 Unit tests in `src/bin/atpd_live/tests.rs` cover bounded configuration and
 retention arithmetic. All fixtures/logs are retained. These tests must be run
 through the authorized Rust/RCH lane before claiming runtime validation.

@@ -471,14 +471,38 @@ impl LiveStreamSender {
             self.connector.connect(&self.domain, tcp),
         )
         .await?;
-        check_alpn(&tls)?;
+        Self::send_authenticated(
+            cx,
+            tls,
+            &self.config,
+            reader,
+            progress,
+            observer,
+            LIVE_STREAM_ALPN,
+        )
+        .await
+    }
+
+    // The data source's protocol role is independent of the TLS connection
+    // direction. Push clients and pull servers share exactly one epoch driver.
+    async fn send_authenticated<R: AsyncRead + Unpin>(
+        cx: &Cx,
+        tls: TlsStream<TcpStream>,
+        config: &LiveStreamConfig,
+        reader: &mut R,
+        progress: &mut Progress,
+        observer: Option<&dyn SendObserver>,
+        alpn: &[u8],
+    ) -> Result<LiveStreamReceipt, LiveStreamError> {
+        let timeout = config.operation_timeout;
+        check_alpn_for(&tls, alpn)?;
         let mut wire = Wire::new(tls);
         let mut nonce = [0; 32];
         cx.random_bytes(&mut nonce);
         let offered = Hello {
             nonce,
-            epoch_bytes: self.config.epoch_bytes,
-            max_bytes: self.config.max_bytes,
+            epoch_bytes: config.epoch_bytes,
+            max_bytes: config.max_bytes,
         };
         bounded(
             cx,
@@ -675,9 +699,31 @@ impl LiveStreamReceiver {
         progress: &mut Progress,
         require_commit: bool,
     ) -> Result<LiveStreamReceipt, LiveStreamError> {
-        let config = &self.config;
+        Self::receive_authenticated_profile(
+            cx,
+            tls,
+            &self.config,
+            sink,
+            progress,
+            require_commit,
+            LIVE_STREAM_ALPN,
+        )
+        .await
+    }
+
+    // A pull client is the same verified sink as a push receiver; only the TLS
+    // connection direction and explicit negotiated profile differ.
+    async fn receive_authenticated_profile<W: commit::LiveStreamCommitSink + Unpin>(
+        cx: &Cx,
+        tls: TlsStream<TcpStream>,
+        config: &LiveStreamConfig,
+        sink: &mut W,
+        progress: &mut Progress,
+        require_commit: bool,
+        alpn: &[u8],
+    ) -> Result<LiveStreamReceipt, LiveStreamError> {
         let timeout = config.operation_timeout;
-        check_alpn(&tls)?;
+        check_alpn_for(&tls, alpn)?;
         let mut wire = Wire::new(tls);
         let hello = bounded(cx, timeout, "hello read", wire.receive()).await?;
         let mut agreed = Hello::decode(expect(&hello, FrameType::Handshake)?)?;
@@ -754,6 +800,10 @@ impl LiveStreamReceiver {
 #[path = "native_live/commit.rs"]
 pub mod commit;
 
+/// Outbound downloads from an explicitly authorized, locally selected source.
+#[path = "native_live/pull.rs"]
+pub mod pull;
+
 /// Reusable, bounded, scope-owned live receiver service.
 #[path = "native_live/service.rs"]
 pub mod service;
@@ -789,7 +839,11 @@ async fn write_epoch<W: AsyncWrite + Unpin>(
 }
 
 fn check_alpn(tls: &TlsStream<TcpStream>) -> Result<(), LiveStreamError> {
-    if tls.alpn_protocol() != Some(LIVE_STREAM_ALPN) {
+    check_alpn_for(tls, LIVE_STREAM_ALPN)
+}
+
+fn check_alpn_for(tls: &TlsStream<TcpStream>, alpn: &[u8]) -> Result<(), LiveStreamError> {
+    if tls.alpn_protocol() != Some(alpn) {
         return Err(LiveStreamError::Protocol("live ALPN was not negotiated"));
     }
     Ok(())
@@ -799,19 +853,25 @@ struct Wire<S> {
     stream: S,
     codec: AtpFrameCodec,
     buffer: BytesMut,
+    max_bytes: usize,
 }
 impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
     fn new(stream: S) -> Self {
+        Self::with_max_frame_size(stream, MAX_WIRE_BYTES)
+    }
+
+    fn with_max_frame_size(stream: S, max_bytes: usize) -> Self {
         Self {
             stream,
-            codec: AtpFrameCodec::with_max_frame_size(MAX_WIRE_BYTES as u64),
+            codec: AtpFrameCodec::with_max_frame_size(max_bytes as u64),
             buffer: BytesMut::new(),
+            max_bytes,
         }
     }
     async fn send(&mut self, kind: FrameType, payload: Vec<u8>) -> Result<(), LiveStreamError> {
         let frame = Frame::new(ProtocolVersion::V0, kind, payload)?;
         let encoded = frame.to_wire_bytes()?;
-        if encoded.len() > MAX_WIRE_BYTES {
+        if encoded.len() > self.max_bytes {
             return Err(LiveStreamError::Protocol("oversized outbound frame"));
         }
         self.stream.write_all(&encoded).await?;
@@ -826,11 +886,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
                 }
                 return Ok(frame);
             }
-            if self.buffer.len() >= MAX_WIRE_BYTES {
+            if self.buffer.len() >= self.max_bytes {
                 return Err(LiveStreamError::Protocol("incomplete oversized frame"));
             }
             let mut bytes = [0; 4096];
-            let window = bytes.len().min(MAX_WIRE_BYTES - self.buffer.len());
+            let window = bytes.len().min(self.max_bytes - self.buffer.len());
             let count = self.stream.read(&mut bytes[..window]).await?;
             if count == 0 {
                 return Err(io::Error::new(

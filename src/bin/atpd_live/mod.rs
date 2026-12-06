@@ -4,6 +4,7 @@
 mod journal_catalog;
 mod ledger;
 mod ledger_sink;
+mod pull;
 mod receiver_journal;
 mod resume;
 mod sender_checkpoint;
@@ -53,6 +54,24 @@ pub(crate) struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Serve one locally selected file to one explicitly authorized downloader.
+    ServeSource {
+        /// Existing receiver configuration supplies TLS, client policy and bind address.
+        #[arg(long)]
+        config: PathBuf,
+        /// Local regular, non-symlink file. The remote peer cannot select a path.
+        #[arg(long)]
+        input: PathBuf,
+    },
+    /// Download from an authenticated source into a new, durably published file.
+    Pull {
+        /// Existing sender configuration supplies the source endpoint and mutual TLS.
+        #[arg(long)]
+        config: PathBuf,
+        /// New absolute path in an existing private directory; never overwritten.
+        #[arg(long)]
+        output: PathBuf,
+    },
     /// Multi-client receiving with persistent partial-session restoration.
     ServeJournaled {
         #[arg(long)]
@@ -249,6 +268,10 @@ pub fn run() -> io::Result<()> {
 
 pub(crate) fn run_cli(cli: Cli) -> io::Result<()> {
     match cli.command {
+        Command::ServeSource { config, input } => {
+            pull::serve_source(settings::load(&config)?, input)
+        }
+        Command::Pull { config, output } => pull::pull(settings::load(&config)?, output),
         Command::ServeJournaled {
             config,
             catalog,
