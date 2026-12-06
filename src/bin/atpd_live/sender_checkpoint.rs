@@ -68,6 +68,7 @@ enum Transfer {
 struct Work {
     transfer: Transfer,
     journal: FinalProofFile,
+    stream_nonce: [u8; 32],
 }
 impl Work {
     async fn attempt(&mut self, cx: &Cx) -> ResumeReport {
@@ -214,19 +215,25 @@ fn execute(
     let result = runtime(config.workers, async move {
         let cx =
             Cx::current().ok_or_else(|| io::Error::other("missing checkpoint sender context"))?;
-        let transfer = match start {
+        let (transfer, stream_nonce) = match start {
             Start::Upload(source) => sender
                 .resumable_reader(&cx, config.remote, File::from_std(source), options.attempts)
-                .map(|sender| Transfer::Upload(Box::new(sender))),
-            Start::Recover(saved) => sender
-                .restore_final_proof(&cx, config.remote, *saved, options.attempts)
-                .map(|sender| Transfer::Recover(Box::new(sender))),
+                .map(|sender| {
+                    let nonce = sender.stream_nonce();
+                    (Transfer::Upload(Box::new(sender)), nonce)
+                }),
+            Start::Recover(saved) => {
+                let nonce = saved.intent().prefix.stream_nonce;
+                sender
+                    .restore_final_proof(&cx, config.remote, *saved, options.attempts)
+                    .map(|sender| (Transfer::Recover(Box::new(sender)), nonce))
+            }
         }
         .map_err(|_| invalid("checkpoint sender admission, endpoint or current policy refused"))?;
         drive(
             &cx,
             options,
-            Work { transfer, journal },
+            Work { transfer, journal, stream_nonce },
             signals,
             source_free,
         )
@@ -269,7 +276,11 @@ async fn drive(
         signals,
         reason: None,
     };
-    let mut last = json!({"status": "cancelled", "receipt": null, "attempts": 0});
+    // Copy the already chosen/checkpointed identity outside the moved worker so
+    // a canonical cancellation still tells the operator what session to query.
+    let stream_nonce = work.stream_nonce;
+    let mut last = json!({"status": "cancelled", "receipt": null, "attempts": 0,
+        "stream_nonce": settings::hex(&stream_nonce)});
     loop {
         control.observe(cx);
         if control.reason.is_some() {
@@ -295,7 +306,8 @@ async fn drive(
             Ok(task) => task,
             Err(_) => {
                 return Ok(ResultRecord {
-                    transfer: json!({"status": "spawn_failed", "receipt": null, "previous_attempt": last}),
+                    transfer: json!({"status": "spawn_failed", "receipt": null, "previous_attempt": last,
+                        "stream_nonce": settings::hex(&stream_nonce)}),
                     persisted: None,
                     received: false,
                     stopping: control.reason.is_some(),
@@ -311,7 +323,8 @@ async fn drive(
                     JoinError::PolledAfterCompletion => "join_failed",
                 };
                 return Ok(ResultRecord {
-                    transfer: json!({"status": status, "receipt": null, "previous_attempt": last}),
+                    transfer: json!({"status": status, "receipt": null, "previous_attempt": last,
+                        "stream_nonce": settings::hex(&stream_nonce)}),
                     persisted: None,
                     received: false,
                     stopping: control.reason.is_some(),
@@ -322,6 +335,9 @@ async fn drive(
         let received = report.outcome.is_ok();
         let retryable = report.outcome.as_ref().err().is_some_and(retryable);
         last = transfer_json(&report);
+        if last["stream_nonce"].is_null() {
+            last["stream_nonce"] = json!(settings::hex(&stream_nonce));
+        }
         // No active child remains when output is written. An output failure can
         // therefore terminate the manager without abandoning its attempt.
         emit(
@@ -396,6 +412,7 @@ fn transfer_json(report: &ResumeReport) -> Value {
         _ => None,
     };
     json!({"status": status, "receipt": report.outcome.as_ref().ok().map(receipt_json),
+        "stream_nonce": super::status::report_nonce(report).map(|nonce| settings::hex(&nonce)),
         "completed_receipt": report.completed.as_ref().map(receipt_json),
         "acknowledged_prefix_bytes": report.prefix.as_ref().map(|prefix| prefix.bytes),
         "attempts": report.attempts, "receipt_reused": report.receipt_reused,

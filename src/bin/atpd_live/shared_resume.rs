@@ -8,7 +8,7 @@
 use super::ledger::{self, Ledger};
 use super::ledger_sink::LedgerSink;
 use super::settings::{self, ServeConfig, hex, invalid};
-use super::{INBOX_OWNERSHIP, emit, receipt_json, runtime, storage};
+use super::{INBOX_OWNERSHIP, emit, receipt_json, runtime, status, storage};
 use asupersync::Cx;
 use asupersync::net::atp::sdk::NativeClientAuthorization;
 use asupersync::net::atp::sdk::native_auth::live::commit::LiveStreamCommitError;
@@ -16,7 +16,8 @@ use asupersync::net::atp::sdk::native_auth::live::commit::file::{
     LiveFilePublication, LiveFileSink, LiveFileState,
 };
 use asupersync::net::atp::sdk::native_auth::live::commit::resume::service::{
-    ResumableService, ResumeServiceCompletion, ResumeServiceConfig, ResumeServiceOutcome,
+    ResumableService, ResumeServiceCompletion, ResumeServiceConfig, ResumeServiceEvent,
+    ResumeServiceOutcome,
     ResumeServiceRejection, ResumeSessionInit, ResumeSessionKey, ResumeSessionSnapshot,
     ResumeSessionStatus,
 };
@@ -47,6 +48,9 @@ type Publications = Arc<Mutex<BTreeMap<ResumeSessionKey, LiveFilePublication>>>;
 /// Explicit connection, resident-sink, lifetime-key, and retention budgets.
 #[derive(Args, Clone, Copy, Debug)]
 pub(super) struct Options {
+    /// Opt into authenticated, owner-bound read-only queries on the same listener.
+    #[arg(long)]
+    allow_status_queries: bool,
     /// Resident sinks, including completed sinks retained for lost-Proof recovery.
     #[arg(long)]
     max_sessions: usize,
@@ -271,10 +275,16 @@ async fn serve_loop(
 ) -> io::Result<()> {
     let cx = Cx::current().ok_or_else(|| io::Error::other("missing shared resume context"))?;
     let scope = cx.scope();
-    let mut service = receiver
-        .bind_resumable_service::<LedgerSink>(&cx, config.bind, limits)
-        .await
-        .map_err(|_| io::Error::other("shared resumable listener could not bind"))?;
+    let mut service = if options.allow_status_queries {
+        receiver
+            .bind_resumable_service_with_status::<LedgerSink>(&cx, config.bind, limits)
+            .await
+    } else {
+        receiver
+            .bind_resumable_service::<LedgerSink>(&cx, config.bind, limits)
+            .await
+    }
+    .map_err(|_| io::Error::other("shared resumable listener could not bind"))?;
     if let Some(policy) = &revocation_policy {
         policy.install(&mut service)?;
     }
@@ -336,6 +346,7 @@ async fn serve_loop(
         json!({"schema_version": 1, "event": "ready", "address": service.local_addr(),
         "pid": std::process::id(), "profile": String::from_utf8_lossy(RESUMABLE_LIVE_ALPN),
         "mode": "shared", "application_commit": true, "session_preallocated": false,
+        "allow_status_queries": options.allow_status_queries,
         "durable_session_ledger": durable, "maximum_durable_keys": maximum_durable_keys,
         "continuation_restored": false, "committed_proof_recovery": recover_committed,
         "revocation_generation": revocation_policy.as_ref().map(RevocationPolicy::generation),
@@ -429,7 +440,7 @@ async fn serve_loop(
             }
         }
         let completion = if stopping_at.is_some() {
-            match asupersync::time::timeout(cx.now(), CONTROL_TICK, service.drain_next()).await {
+            match asupersync::time::timeout(cx.now(), CONTROL_TICK, service.drain_next_event()).await {
                 Ok(completion) => completion,
                 Err(_) => continue,
             }
@@ -437,7 +448,7 @@ async fn serve_loop(
             match asupersync::time::timeout(
                 cx.now(),
                 CONTROL_TICK,
-                service.next_restoring(&cx, &scope, factory.clone()),
+                service.next_restoring_event(&cx, &scope, factory.clone()),
             )
             .await
             {
@@ -454,8 +465,32 @@ async fn serve_loop(
                 }
             }
         };
-        let Some(completion) = completion else {
+        let Some(event) = completion else {
             break;
+        };
+        let completion = match event {
+            ResumeServiceEvent::Transfer(completion) => completion,
+            ResumeServiceEvent::Status(completion) => {
+                if output_open {
+                    if let Err(error) = emit(status::completion_event(&completion)) {
+                        output_open = false;
+                        failure.get_or_insert(error);
+                        service.cancel(CancelReason::user("shared resume status output failed"));
+                        stopping_at.get_or_insert(now);
+                        cancelling = true;
+                    }
+                }
+                // An observation cannot refresh retention, open a sink, or
+                // mutate a durable claim. Only transfers enter the code below.
+                continue;
+            }
+            _ => {
+                failure.get_or_insert_with(|| io::Error::other("unsupported shared resume event"));
+                service.cancel(CancelReason::user("unsupported shared resume event"));
+                stopping_at.get_or_insert(now);
+                cancelling = true;
+                continue;
+            }
         };
         let publication = completion
             .session
@@ -696,6 +731,7 @@ fn report_json(report: &ResumeReport) -> Value {
         Err(_) => "transfer_failed",
     };
     json!({"status": status, "receipt": report.outcome.as_ref().ok().map(receipt_json),
+        "stream_nonce": status::report_nonce(report).map(|nonce| hex(&nonce)),
         "completed_receipt": report.completed.as_ref().map(receipt_json),
         "flushed_prefix_bytes": report.prefix.as_ref().map(|prefix| prefix.bytes),
         "sink_written_bytes": report.sink_written_bytes,

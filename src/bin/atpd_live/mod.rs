@@ -10,6 +10,7 @@ mod resume;
 mod sender_checkpoint;
 mod settings;
 mod shared_resume;
+mod status;
 mod storage;
 
 use asupersync::Cx;
@@ -54,6 +55,15 @@ pub(crate) struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Query only this client's retained session on an explicitly enabled receiver.
+    Status {
+        /// Existing sender configuration supplies endpoint, server trust and client identity.
+        #[arg(long)]
+        config: PathBuf,
+        /// Exact 64-digit nonce from a resumable attempt or retained receipt.
+        #[arg(long, value_parser = status::parse_nonce)]
+        stream_nonce: [u8; 32],
+    },
     /// Serve one locally selected file to one explicitly authorized downloader.
     ServeSource {
         /// Existing receiver configuration supplies TLS, client policy and bind address.
@@ -268,6 +278,9 @@ pub fn run() -> io::Result<()> {
 
 pub(crate) fn run_cli(cli: Cli) -> io::Result<()> {
     match cli.command {
+        Command::Status { config, stream_nonce } => {
+            status::query(settings::load(&config)?, stream_nonce)
+        }
         Command::ServeSource { config, input } => {
             pull::serve_source(settings::load(&config)?, input)
         }

@@ -447,6 +447,10 @@ fn sender_process_dies_before_eof_and_resumes_into_the_same_receiver_inode() {
             );
             let receive_failure = receiver.event("resume_completion");
             assert_eq!(
+                failed["transfer"]["stream_nonce"],
+                receive_failure["session"]["stream_nonce"]
+            );
+            assert_eq!(
                 receive_failure["transfer"]["flushed_prefix_bytes"],
                 threshold
             );
@@ -474,6 +478,11 @@ fn sender_process_dies_before_eof_and_resumes_into_the_same_receiver_inode() {
             let refusal = refused.result();
             assert!(!refused.exit().success());
             assert_eq!(refusal["transfer"]["status"], "preparation_refused");
+            assert_eq!(
+                refusal["transfer"]["stream_nonce"],
+                failed["transfer"]["stream_nonce"],
+                "source revalidation failure must retain the saved session identity"
+            );
             assert_eq!(refusal["transfer"]["network_attempt_started"], false);
             assert_eq!(relay.count.load(Ordering::SeqCst), 1);
             assert_eq!(std::fs::read(&journal).unwrap(), before);

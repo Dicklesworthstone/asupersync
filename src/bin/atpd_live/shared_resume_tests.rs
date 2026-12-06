@@ -7,6 +7,7 @@ use clap::Parser;
 
 fn options() -> Options {
     Options {
+        allow_status_queries: false,
         max_sessions: 4,
         max_sessions_per_client: 2,
         max_session_keys: 8,
@@ -127,6 +128,7 @@ fn shared_command_requires_explicit_budgets_and_keeps_existing_commands() {
     let cli = Cli::try_parse_from(args).unwrap();
     match cli.command {
         Command::ServeResumable { options, .. } => {
+            assert!(!options.allow_status_queries);
             assert_eq!(options.config(2).unwrap().max_sessions, 4);
             assert_eq!(
                 (options.idle_retention_secs, options.proof_recovery_secs),
@@ -136,6 +138,11 @@ fn shared_command_requires_explicit_budgets_and_keeps_existing_commands() {
         _ => panic!("new command was not selected"),
     }
     assert!(Cli::try_parse_from(&args[..args.len() - 2]).is_err());
+    let enabled = Cli::try_parse_from(args.into_iter().chain(["--allow-status-queries"])).unwrap();
+    assert!(matches!(
+        enabled.command,
+        Command::ServeResumable { options, .. } if options.allow_status_queries
+    ));
     assert!(matches!(
         Cli::try_parse_from(["atpd-live", "serve", "--config", "receiver.json"])
             .unwrap()

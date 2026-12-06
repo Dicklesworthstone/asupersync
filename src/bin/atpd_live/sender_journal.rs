@@ -19,6 +19,7 @@ use asupersync::net::atp::sdk::native_auth::live::commit::resume::{
 use asupersync::net::atp::sdk::native_auth::live::{LiveStreamError, LiveStreamSender};
 use asupersync::runtime::JoinError;
 use clap::Args;
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 use signal_hook::consts::signal::{SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
@@ -70,6 +71,8 @@ struct Work {
     initial: Option<Initial>,
     session: Option<ResumableSender<File>>,
     journal: SenderJournalFile,
+    // The manager retains this observation even if cancellation wins task join.
+    nonce: Arc<Mutex<Option<[u8; 32]>>>,
 }
 
 impl Work {
@@ -91,6 +94,7 @@ impl Work {
             });
         }
         let session = self.session.as_mut().ok_or(ResumeError::LocalFailure)?;
+        *self.nonce.lock() = Some(session.stream_nonce());
         Ok(session.send_journaled(cx, &mut self.journal).await)
     }
 }
@@ -161,6 +165,11 @@ fn execute(
     signals: Signals,
 ) -> io::Result<()> {
     let resumed = saved.is_some();
+    // Recovery already knows this identity before source revalidation. Retain
+    // it even if restoration fails before constructing a live sender session.
+    let saved_nonce = saved
+        .as_ref()
+        .map(|checkpoint| checkpoint.acknowledged_prefix().stream_nonce);
     let work = Work {
         initial: Some(Initial {
             authority,
@@ -171,6 +180,7 @@ fn execute(
         }),
         session: None,
         journal,
+        nonce: Arc::new(Mutex::new(saved_nonce)),
     };
     let result = runtime(config.workers, async move {
         let cx = Cx::current().ok_or_else(|| io::Error::other("missing journal sender context"))?;
@@ -211,6 +221,10 @@ fn journal_json(journal: &SenderJournalFile) -> Value {
         "saved_pending_bytes": saved.as_ref().map(SenderCheckpoint::pending_bytes)})
 }
 
+fn known_nonce(nonce: &Mutex<Option<[u8; 32]>>) -> Option<String> {
+    (*nonce.lock()).map(|nonce| settings::hex(&nonce))
+}
+
 fn report_json(report: &ResumeReport) -> Value {
     let mut result = transfer_json(report);
     if let Err(ResumeError::Journal(error)) = &report.outcome {
@@ -239,7 +253,9 @@ async fn drive(
         signals,
         reason: None,
     };
-    let mut last = json!({"status": "cancelled", "receipt": null});
+    let nonce = Arc::clone(&work.nonce);
+    let mut last = json!({"status": "cancelled", "receipt": null,
+        "stream_nonce": known_nonce(&nonce)});
     loop {
         control.observe(cx);
         if control.reason.is_some() {
@@ -266,7 +282,8 @@ async fn drive(
             Ok(task) => task,
             Err(_) => {
                 return Ok(ResultRecord {
-                    transfer: json!({"status": "spawn_failed", "receipt": null, "previous_attempt": last}),
+                    transfer: json!({"status": "spawn_failed", "receipt": null, "previous_attempt": last,
+                        "stream_nonce": known_nonce(&nonce)}),
                     journal: None,
                     stopping: control.reason.is_some(),
                     received: false,
@@ -280,7 +297,7 @@ async fn drive(
                     transfer: json!({"status": match error {
                     JoinError::Cancelled(_) => "join_cancelled", JoinError::Panicked(_) => "join_panicked",
                     JoinError::PolledAfterCompletion => "join_failed",
-                }, "receipt": null, "previous_attempt": last}),
+                }, "receipt": null, "previous_attempt": last, "stream_nonce": known_nonce(&nonce)}),
                     journal: None,
                     stopping: control.reason.is_some(),
                     received: false,
@@ -293,6 +310,7 @@ async fn drive(
             Err(error) => {
                 return Ok(ResultRecord {
                     transfer: json!({"status": "preparation_refused", "receipt": null,
+                    "stream_nonce": known_nonce(&nonce),
                     "attempts_exhausted": matches!(error, ResumeError::AttemptsExhausted),
                     "network_attempt_started": false}),
                     journal: Some(journal_json(&work.journal)),
@@ -304,6 +322,9 @@ async fn drive(
         let received = report.outcome.is_ok();
         let retry = report.outcome.as_ref().err().is_some_and(retryable);
         last = report_json(&report);
+        if last["stream_nonce"].is_null() {
+            last["stream_nonce"] = json!(known_nonce(&nonce));
+        }
         emit(
             json!({"schema_version": 1, "event": "journal_attempt", "resumed": resumed,
             "transfer": last, "journal": journal_json(&work.journal),

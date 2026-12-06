@@ -6,7 +6,7 @@ use super::super::journal_catalog::{
     Catalog, Entry, FilePolicy, FileProfile, Retirement, recorded_directory_matches,
 };
 use super::super::settings::{self, ServeConfig, invalid};
-use super::super::{INBOX_OWNERSHIP, emit, receipt_json, runtime, storage};
+use super::super::{INBOX_OWNERSHIP, emit, receipt_json, runtime, status, storage};
 use super::{
     CONTROL_TICK, Options, Retention, RevocationPolicy, completion_event, deadline, key_json,
     snapshot_json,
@@ -20,7 +20,8 @@ use asupersync::net::atp::sdk::native_auth::live::commit::resume::receiver_journ
     ReceiverCheckpoint, ReceiverCheckpointPhase,
 };
 use asupersync::net::atp::sdk::native_auth::live::commit::resume::service::{
-    ResumableService, ResumeServiceCompletion, ResumeServiceConfig, ResumeServiceOutcome,
+    ResumableService, ResumeServiceCompletion, ResumeServiceConfig, ResumeServiceEvent,
+    ResumeServiceOutcome,
     ResumeSessionKey, ResumeSessionStatus,
 };
 use asupersync::net::atp::sdk::native_auth::live::commit::resume::{
@@ -314,10 +315,16 @@ async fn serve_loop(
             journal.into_service_session().await
         }
     };
-    let mut service = authority
-        .bind_resumable_service::<_>(&cx, config.bind, limits)
-        .await
-        .map_err(|_| io::Error::other("journaled shared listener could not bind"))?;
+    let mut service = if options.allow_status_queries {
+        authority
+            .bind_resumable_service_with_status::<_>(&cx, config.bind, limits)
+            .await
+    } else {
+        authority
+            .bind_resumable_service::<_>(&cx, config.bind, limits)
+            .await
+    }
+    .map_err(|_| io::Error::other("journaled shared listener could not bind"))?;
     if let Some(policy) = &revocations {
         policy.install(&mut service)?;
     }
@@ -326,6 +333,7 @@ async fn serve_loop(
         "address": service.local_addr(), "pid": std::process::id(),
         "profile": String::from_utf8_lossy(RESUMABLE_LIVE_ALPN), "atomic_publication": false,
         "partial_restoration": true, "session_preallocated": false,
+        "allow_status_queries": options.allow_status_queries,
         "maximum_catalog_keys": catalog.maximum_keys(), "maximum_total_journal_bytes": catalog.maximum_wal(),
         "new_session_journal_profile": policy.profile.label(),
         "max_connections": limits.max_connections, "max_sessions": limits.max_sessions,
@@ -440,7 +448,7 @@ async fn serve_loop(
             }
         }
         let next = if stopping.is_some() {
-            match asupersync::time::timeout(cx.now(), CONTROL_TICK, service.drain_next()).await {
+            match asupersync::time::timeout(cx.now(), CONTROL_TICK, service.drain_next_event()).await {
                 Ok(completion) => completion,
                 Err(_) => continue,
             }
@@ -448,7 +456,7 @@ async fn serve_loop(
             match asupersync::time::timeout(
                 cx.now(),
                 CONTROL_TICK,
-                service.next_journaled(&cx, &scope, factory.clone()),
+                service.next_journaled_event(&cx, &scope, factory.clone()),
             )
             .await
             {
@@ -465,8 +473,32 @@ async fn serve_loop(
                 }
             }
         };
-        let Some(completion) = next else {
+        let Some(event) = next else {
             break;
+        };
+        let completion = match event {
+            ResumeServiceEvent::Transfer(completion) => completion,
+            ResumeServiceEvent::Status(completion) => {
+                if output_open {
+                    if let Err(error) = emit(status::completion_event(&completion)) {
+                        output_open = false;
+                        failure.get_or_insert(error);
+                        service.cancel(CancelReason::user("shared journal status output failed"));
+                        stopping.get_or_insert(now);
+                        cancelling = true;
+                    }
+                }
+                // Queries observe the current registry only. Do not invoke the
+                // catalog, update retention, or treat a query as a transfer.
+                continue;
+            }
+            _ => {
+                failure.get_or_insert_with(|| io::Error::other("unsupported shared journal event"));
+                service.cancel(CancelReason::user("unsupported shared journal event"));
+                stopping.get_or_insert(now);
+                cancelling = true;
+                continue;
+            }
         };
         let observation = completion
             .session

@@ -126,6 +126,7 @@ fn failed_proof_keeps_a_local_receipt_without_claiming_received_proof() {
     };
     let json = report_json(&report);
     assert_eq!(json["status"], "committed_without_proof");
+    assert_eq!(json["stream_nonce"], "01".repeat(32));
     assert!(json["receipt"].is_null());
     assert_eq!(json["completed_receipt"], receipt_json(&committed));
     assert!(!json.to_string().contains("secret-peer-payload"));

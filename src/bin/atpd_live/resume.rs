@@ -255,6 +255,7 @@ fn report_json(report: &ResumeReport) -> Value {
         Err(_) => "transfer_failed",
     };
     json!({"status": status,
+        "stream_nonce": super::status::report_nonce(report).map(|nonce| settings::hex(&nonce)),
         "receipt": report.outcome.as_ref().ok().map(receipt_json),
         "completed_receipt": report.completed.as_ref().map(receipt_json),
         "flushed_prefix_bytes": report.prefix.as_ref().map(|prefix| prefix.bytes),
@@ -308,12 +309,15 @@ pub(super) fn send(config: SendConfig, input: PathBuf, options: Options) -> io::
         let mut session = sender
             .resumable_reader(&cx, config.remote, File::from_std(file), options.attempts)
             .map_err(|_| io::Error::other("resumable sender admission failed"))?;
+        // Preserve the chosen identity even if TLS fails before a prefix exists.
+        let stream_nonce = session.stream_nonce();
         let mut stop = Stop::new(signals, Duration::ZERO);
         for _ in 0..options.attempts {
             stop.observe(&cx);
             if stop.stopping() {
                 emit(json!({"schema_version": 1, "event": "send_result",
-                    "transfer": {"status": "cancelled", "receipt": null, "attempts": 0},
+                    "transfer": {"status": "cancelled", "receipt": null, "attempts": 0,
+                        "stream_nonce": settings::hex(&stream_nonce)},
                     "final_proof_direction": "not_received"}))?;
                 return Err(io::Error::from(io::ErrorKind::Interrupted));
             }
@@ -330,26 +334,42 @@ pub(super) fn send(config: SendConfig, input: PathBuf, options: Options) -> io::
                     future
                 })
                 .map_err(|_| io::Error::other("resumable sender worker admission failed"))?;
-            let (returned, report) = join_attempt(&cx, &mut task, &mut stop, &entered)
-                .await
-                .map_err(|_| {
-                    io::Error::other("resumable sender worker did not return its session")
-                })?;
+            let (returned, report) = match join_attempt(&cx, &mut task, &mut stop, &entered).await {
+                Ok(result) => result,
+                Err(error) => {
+                    let status = match error {
+                        JoinError::Cancelled(_) => "join_cancelled",
+                        JoinError::Panicked(_) => "join_panicked",
+                        JoinError::PolledAfterCompletion => "join_failed",
+                    };
+                    emit(json!({"schema_version": 1, "event": "send_result",
+                        "transfer": {"status": status, "receipt": null,
+                            "stream_nonce": settings::hex(&stream_nonce)},
+                        "final_proof_direction": "not_received"}))?;
+                    return Err(io::Error::other(
+                        "resumable sender worker did not return its session",
+                    ));
+                }
+            };
             session = returned;
             let retryable = report.outcome.as_ref().err().is_some_and(sender_retryable);
+            let mut transfer = report_json(&report);
+            if transfer["stream_nonce"].is_null() {
+                transfer["stream_nonce"] = json!(settings::hex(&stream_nonce));
+            }
             emit(
                 json!({"schema_version": 1, "event": "resume_attempt", "direction": "send",
-                "transfer": report_json(&report), "retry_eligible": retryable,
+                "transfer": transfer, "retry_eligible": retryable,
                 "stopping": stop.stopping()}),
             )?;
             if report.outcome.is_ok() {
                 emit(json!({"schema_version": 1, "event": "send_result",
-                    "transfer": report_json(&report), "final_proof_direction": "received"}))?;
+                    "transfer": transfer, "final_proof_direction": "received"}))?;
                 return Ok(());
             }
             if stop.stopping() || !retryable || report.attempts >= options.attempts {
                 emit(json!({"schema_version": 1, "event": "send_result",
-                    "transfer": report_json(&report), "final_proof_direction": "not_received"}))?;
+                    "transfer": transfer, "final_proof_direction": "not_received"}))?;
                 return Err(io::Error::other(
                     "retained-session send did not receive final peer Proof",
                 ));
@@ -357,7 +377,7 @@ pub(super) fn send(config: SendConfig, input: PathBuf, options: Options) -> io::
             delay(&cx, &mut stop, options.retry_delay).await;
             if stop.stopping() {
                 emit(json!({"schema_version": 1, "event": "send_result",
-                    "transfer": report_json(&report), "stopping": true,
+                    "transfer": transfer, "stopping": true,
                     "final_proof_direction": "not_received"}))?;
                 return Err(io::Error::from(io::ErrorKind::Interrupted));
             }

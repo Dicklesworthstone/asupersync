@@ -937,6 +937,11 @@ path = "tests/atp_live_commit.rs"
 required-features = ["test-internals", "tls"]
 
 [[test]]
+name = "atp_live_pull"
+path = "tests/atp_live_pull.rs"
+required-features = ["test-internals", "tls"]
+
+[[test]]
 name = "atp_live_resume"
 path = "tests/atp_live_resume.rs"
 required-features = ["test-internals", "tls"]

@@ -148,6 +148,7 @@ fn successful_storage_after_timeout_is_not_a_delivery_receipt_or_retry_permissio
     assert!(!retryable(&failed));
     let value = transfer_json(&report(Err(failed)));
     assert_eq!(value["status"], "checkpoint_blocked");
+    assert_eq!(value["stream_nonce"], "01".repeat(32));
     assert!(value["receipt"].is_null());
     assert!(value["completed_receipt"].is_null());
     assert_eq!(value["persistence"]["stored"], true);

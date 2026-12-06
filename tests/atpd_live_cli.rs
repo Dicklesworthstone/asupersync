@@ -471,6 +471,9 @@ mod resume;
 
 #[path = "atpd_live_cli/pull.rs"]
 mod pull;
+
+#[path = "atpd_live_cli/status.rs"]
+mod status;
 // Durable admission and receipt recovery use independent process/wire witnesses.
 #[path = "atpd_live_cli/ledger.rs"]
 mod ledger;

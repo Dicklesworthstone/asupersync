@@ -192,6 +192,90 @@ rollback. A failed or interrupted attempt exits nonzero even if a complete
 local file remains. `stopped` with `drained: true` follows the terminal result
 only after confirmed runtime shutdown.
 
+## Authenticated retained-session status
+
+A shared resumable receiver can explicitly enable read-only queries on its
+existing authenticated listener:
+
+```sh
+atp live serve-resumable --config /srv/atp/receiver.json \
+  --max-sessions 32 --max-sessions-per-client 16 \
+  --max-session-keys 128 --attempts-per-session 8 --allow-status-queries
+
+atp live status --config /srv/atp/sender.json --stream-nonce STREAM_NONCE_HEX
+```
+
+Replace `STREAM_NONCE_HEX` with the exact 64 hexadecimal digits from the
+original resumable operation. `--allow-status-queries` also works with
+`serve-durable` and `serve-journaled`, alongside their existing required
+ledger/catalog options. It defaults to false; existing configurations and
+listener defaults do not change. The status command uses the unchanged sender
+configuration, including explicit server roots/name and the client identity.
+
+The distinct `atp-live-status/1` TLS protocol shares the resume listener's bound
+port and connection budget. Leave connection headroom if operators need to
+query while transfer workers are active; all occupied slots can delay or time
+out a query. The ordinary push, one-session receiver, and pull listeners do not
+offer status, and there is no protocol fallback or additional daemon/port.
+
+The receiver selects a key from the verified client certificate and the
+requested nonce. An allowed client cannot inspect another certificate's
+session by copying its nonce: it receives the same `unknown` observation as an
+absent key. Current authorization and revocation policy still apply. No query
+runs a sink factory, allocates a session key, consumes a transfer attempt,
+opens a saved session from disk, changes a ledger/catalog, or extends a
+retention deadline.
+
+A confirmed query exits zero and emits `status_result` with
+`succeeded: true`, `status: "complete"`, and an `observation`. Here
+`complete` means the query received an authenticated response; it does not
+mean the transfer completed. The observation states:
+
+| State | Meaning in the current receiver process |
+| --- | --- |
+| `unknown` | This certificate/nonce has no loaded registry entry. It may still have durable history from another process. |
+| `active` | A worker owns the session, including a terminal result not yet collected. Any snapshot is the last collected observation. |
+| `idle` | The receiver retains the session between attempts. Inspect its snapshot for prefix or local commit evidence. |
+| `retired` | A refusal tombstone prevents recreating this key in the current process. |
+
+Snapshots report the acknowledged `flushed_prefix` (nonce, byte/epoch counts,
+and chain), separate `sink_written_bytes`, attempt count, local failure state,
+and any `completed_receipt`. An active worker may have progressed beyond its
+snapshot, and a snapshot may be absent. A completed receipt is receiver-local
+application-commit evidence. The observation explicitly records
+`current_process_only: true` and `sender_receipt_observed: false`: a query is
+not the sender's final Proof, a retry permission, or evidence that an unknown
+session was never accepted. After receiver restart, read-only status does not
+restore ledger or journal history. Use the original recovery workflow and
+identity; do not interpret `unknown` as permission to create a duplicate.
+
+The receiver emits `status_query_completion` separately from transfer
+completions. Queries bypass transfer publication, retention, and catalog
+handling, including during shutdown. The status client requests cancellation
+on SIGINT/SIGTERM, joins its owned query worker, retains any actual observation,
+and emits `stopped` only after confirmed runtime drain. TLS/name/policy errors,
+malformed responses, cancellation, and unconfirmed joins exit nonzero.
+
+### Finding the original stream nonce
+
+Resumable `resume_attempt`/`send_result`, `checkpoint_attempt`, and
+`journal_attempt` transfer objects now include an additive `stream_nonce`
+field, as do shared transfer reports. For example, extract the last recorded
+identifier from retained sender JSON lines:
+
+```sh
+jq -r 'select(.transfer.stream_nonce != null) | .transfer.stream_nonce' /srv/atp/attempts.jsonl
+```
+
+The field retains the chosen sender identity even when TLS fails before the
+first acknowledged prefix. Sender cancellation/join-failure output preserves
+the identifier without inventing a receipt. Final-Proof recovery reports use
+the nonce from the original saved intent, and journal senders retain their
+chosen nonce outside the worker through cancellation. The field is null when
+that report has no known identity; never substitute a newly generated nonce.
+A successful receipt also carries the same `stream_nonce`. Status applies to
+shared resumable sessions, not ordinary `send` or `pull` attempts.
+
 ## Retention admission and restart
 
 The service holds an exclusive `.atpd-live.lock` in each inbox until the
@@ -294,6 +378,10 @@ failure, SIGTERM drain, and a silent peer that actually receives TLS bytes.
 matching source/download receipts and actual published bytes, empty files,
 retained inode aliases, authorization/name refusal, no-clobber preflight,
 receiver limits, ALPN separation, and cancellation after observed TLS output.
+`tests/atpd_live_cli/status.rs` launches shipped status clients against all
+three shared receiver modes, checks owner isolation and unchanged durable
+history, rejects queries without opt-in, and retains nonce/query evidence after
+cancellation witnessed by actual TLS output.
 Unit tests in `src/bin/atpd_live/tests.rs` cover bounded configuration and
 retention arithmetic. All fixtures/logs are retained. These tests must be run
 through the authorized Rust/RCH lane before claiming runtime validation.
