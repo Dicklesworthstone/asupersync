@@ -12,14 +12,36 @@ use std::time::{Duration, SystemTime};
 #[cfg(test)]
 mod tests {
     use super::*;
+    use asupersync::atp::cache::trust::TrustPolicy;
     use asupersync::atp::cache::{AtpCache, CacheConfig, CacheError, CacheKey, EvictionPolicy};
+    use asupersync::atp::manifest::{
+        EncryptionAlgorithm, EncryptionPolicy, KeyDerivation, KeyDerivationFunction,
+    };
+    use asupersync::atp::object::ObjectKind;
     use asupersync::atp::seeding::{
         AtpSeedingService, ManifestAuthorization, SeedingConfig, SeedingError,
     };
+    use asupersync::net::atp::crypto::{EncryptionEngine, EncryptionError, KeyMaterial};
     use sha2::{Digest, Sha256};
 
     fn content_hash(content: &[u8]) -> String {
         hex::encode(Sha256::digest(content))
+    }
+
+    fn encryption_fixture(algorithm: EncryptionAlgorithm) -> (EncryptionPolicy, KeyMaterial) {
+        let derivation = KeyDerivation {
+            kdf: KeyDerivationFunction::Direct,
+            salt: vec![],
+            iterations: None,
+        };
+        let policy = EncryptionPolicy {
+            algorithm,
+            key_derivation: derivation.clone(),
+            apply_to_kinds: vec![ObjectKind::FileObject],
+            encrypt_metadata: false,
+        };
+        let key = KeyMaterial::new(vec![0x42; 32], "test-key".to_string(), 1, derivation);
+        (policy, key)
     }
 
     /// Test that atpd can seed authorized manifests
@@ -470,6 +492,392 @@ mod tests {
         );
         assert_eq!(service.metrics().chunks_served, 2);
         assert_eq!(service.metrics().bytes_served, 2 * content.len() as u64);
+    }
+
+    /// br-asupersync-28i28f: only a real AEAD operation can mint the opaque
+    /// content accepted by a cache with authenticated encryption requirements.
+    #[test]
+    fn test_authenticated_encryption_round_trips_through_strict_cache() {
+        for algorithm in [
+            EncryptionAlgorithm::ChaCha20Poly1305,
+            EncryptionAlgorithm::Aes256Gcm,
+        ] {
+            for size in [0, 17, 64 * 1024 + 1] {
+                let root = tempfile::tempdir().unwrap();
+                let (policy, key_material) = encryption_fixture(algorithm);
+                let plaintext = vec![0x64; size];
+                let encrypted = EncryptionEngine::encrypt_authenticated(
+                    &plaintext,
+                    ObjectKind::FileObject,
+                    &policy,
+                    None,
+                    &key_material,
+                    None,
+                )
+                .unwrap();
+                assert_eq!(encrypted.metadata().algorithm, algorithm);
+                let hash = hex::encode(encrypted.ciphertext_hash());
+                assert_eq!(hash, content_hash(encrypted.ciphertext()));
+                let mut trust = TrustPolicy::shared();
+                trust.add_authorized_scope("team:private".to_string());
+                let mut cache = AtpCache::with_authenticated_encryption(
+                    CacheConfig {
+                        storage_root: root.path().to_path_buf(),
+                        ..CacheConfig::default()
+                    },
+                    trust,
+                )
+                .unwrap();
+                let key = CacheKey::new(
+                    "encrypted-manifest".to_string(),
+                    hash.clone(),
+                    Some("team:private".to_string()),
+                );
+
+                // Even genuine ciphertext supplied as raw bytes has no authority.
+                assert!(matches!(
+                    cache.put(key.clone(), encrypted.ciphertext()),
+                    Err(CacheError::TrustViolation(_))
+                ));
+                assert_eq!(cache.metrics().entry_count, 0);
+                cache.put_encrypted(key.clone(), &encrypted).unwrap();
+                let stored = cache.get(&key).unwrap().unwrap();
+                assert_eq!(stored, encrypted.ciphertext());
+                if size > 64 * 1024 {
+                    assert_eq!(
+                        std::fs::read(root.path().join(format!("{hash}.cache"))).unwrap(),
+                        stored
+                    );
+                }
+                let exported = encrypted.export();
+                let restored =
+                    EncryptionEngine::decrypt(&stored, &exported.metadata, &key_material).unwrap();
+                assert!(restored.authenticated);
+                assert_eq!(restored.plaintext, plaintext);
+                assert_eq!(cache.metrics().hits, 1);
+
+                let mut wrong_key = key_material.clone();
+                wrong_key.key[0] ^= 1;
+                assert!(matches!(
+                    EncryptionEngine::decrypt(&stored, &exported.metadata, &wrong_key),
+                    Err(EncryptionError::AuthenticationFailed)
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn test_authenticated_encryption_export_cannot_change_trusted_bytes() {
+        let (policy, key_material) = encryption_fixture(EncryptionAlgorithm::Aes256Gcm);
+        let encrypted = EncryptionEngine::encrypt_authenticated(
+            b"private export",
+            ObjectKind::FileObject,
+            &policy,
+            None,
+            &key_material,
+            None,
+        )
+        .unwrap();
+        let original = encrypted.export();
+        let mut exported = encrypted.export();
+        exported.ciphertext[0] ^= 1;
+        exported.metadata.iv[0] ^= 1;
+        exported.metadata.auth_tag[0] ^= 1;
+        exported.auth_tag[0] ^= 1;
+        exported.ciphertext_hash[0] ^= 1;
+        exported.plaintext_hash[0] ^= 1;
+        assert_eq!(encrypted.export(), original);
+        assert_ne!(encrypted.export(), exported);
+
+        let mut altered_metadata = encrypted.metadata().clone();
+        altered_metadata.auth_tag[0] ^= 1;
+        assert!(matches!(
+            EncryptionEngine::decrypt(encrypted.ciphertext(), &altered_metadata, &key_material),
+            Err(EncryptionError::AuthenticationFailed)
+        ));
+        let restored = EncryptionEngine::decrypt(
+            encrypted.ciphertext(),
+            encrypted.metadata(),
+            &key_material,
+        )
+        .unwrap();
+        assert_eq!(restored.plaintext, b"private export");
+        assert_eq!(
+            content_hash(encrypted.ciphertext()),
+            hex::encode(encrypted.ciphertext_hash())
+        );
+    }
+
+    #[test]
+    fn test_authenticated_encryption_rejects_none_and_invalid_keys() {
+        let (mut policy, mut key_material) =
+            encryption_fixture(EncryptionAlgorithm::ChaCha20Poly1305);
+        policy.algorithm = EncryptionAlgorithm::None;
+        policy.apply_to_kinds.clear();
+        key_material.key.clear();
+        assert!(matches!(
+            EncryptionEngine::encrypt_authenticated(
+                b"must remain private",
+                ObjectKind::FileObject,
+                &policy,
+                None,
+                &key_material,
+                None,
+            ),
+            Err(EncryptionError::PolicyViolation(_))
+        ));
+
+        let (policy, mut key_material) = encryption_fixture(EncryptionAlgorithm::Aes256Gcm);
+        key_material.key.truncate(31);
+        assert!(matches!(
+            EncryptionEngine::encrypt_authenticated(
+                b"invalid key",
+                ObjectKind::FileObject,
+                &policy,
+                None,
+                &key_material,
+                None,
+            ),
+            Err(EncryptionError::InvalidKey(_))
+        ));
+    }
+
+    #[test]
+    fn test_authenticated_cache_rejects_forged_envelopes_without_evicting_content() {
+        let mut trust = TrustPolicy::shared();
+        trust.add_authorized_scope("team:private".to_string());
+        let mut cache = AtpCache::with_authenticated_encryption(
+            CacheConfig {
+                max_entries: 1,
+                ..CacheConfig::default()
+            },
+            trust.clone(),
+        )
+        .unwrap();
+        let (policy, key_material) = encryption_fixture(EncryptionAlgorithm::ChaCha20Poly1305);
+        let encrypted = EncryptionEngine::encrypt_authenticated(
+            b"keep this entry",
+            ObjectKind::FileObject,
+            &policy,
+            None,
+            &key_material,
+            None,
+        )
+        .unwrap();
+        let key = CacheKey::new(
+            "valid-manifest".to_string(),
+            hex::encode(encrypted.ciphertext_hash()),
+            Some("team:private".to_string()),
+        );
+        cache.put_encrypted(key.clone(), &encrypted).unwrap();
+        let forged = br#"{
+            "algorithm": "aes-256-gcm",
+            "nonce": "000000000000000000000000",
+            "ciphertext": "cHJpdmF0ZSBwbGFpbnRleHQ=",
+            "tag": "00000000000000000000000000000000"
+        }"#;
+        let forged_key = CacheKey::new(
+            "forged-manifest".to_string(),
+            content_hash(forged),
+            Some("team:private".to_string()),
+        );
+        assert!(matches!(
+            cache.put(forged_key.clone(), forged),
+            Err(CacheError::TrustViolation(_))
+        ));
+        assert_eq!(cache.metrics().entry_count, 1);
+        assert_eq!(cache.metrics().evictions, 0);
+        assert_eq!(
+            cache.metrics().total_bytes,
+            encrypted.ciphertext().len() as u64
+        );
+        assert_eq!(cache.get(&key).unwrap().unwrap(), encrypted.ciphertext());
+
+        // Compatibility boundary only: this old constructor still trusts shape.
+        // Successful storage here must never be advertised as confidentiality.
+        let mut legacy = AtpCache::with_trust_policy(CacheConfig::default(), trust).unwrap();
+        legacy.put(forged_key.clone(), forged).unwrap();
+        assert_eq!(legacy.get(&forged_key).unwrap().unwrap(), forged);
+    }
+
+    #[test]
+    fn test_authenticated_cache_checks_hash_and_grants_before_storage() {
+        let root = tempfile::tempdir().unwrap();
+        let mut trust = TrustPolicy::shared();
+        trust.add_authorized_scope("team:private".to_string());
+        let mut cache = AtpCache::with_authenticated_encryption(
+            CacheConfig {
+                storage_root: root.path().to_path_buf(),
+                ..CacheConfig::default()
+            },
+            trust,
+        )
+        .unwrap();
+        let (policy, key_material) = encryption_fixture(EncryptionAlgorithm::Aes256Gcm);
+        let encrypted = EncryptionEngine::encrypt_authenticated(
+            &vec![0x43; 64 * 1024 + 1],
+            ObjectKind::FileObject,
+            &policy,
+            None,
+            &key_material,
+            None,
+        )
+        .unwrap();
+        let key = CacheKey::new(
+            "private-manifest".to_string(),
+            hex::encode(encrypted.ciphertext_hash()),
+            Some("team:private".to_string()),
+        );
+        let mut bad_hash = key.clone();
+        bad_hash.content_hash = "wrong-content-hash".to_string();
+        assert!(matches!(
+            cache.put_encrypted(bad_hash.clone(), &encrypted),
+            Err(CacheError::VerificationFailed(_))
+        ));
+        bad_hash.grant_scope = Some("other:team".to_string());
+        assert!(matches!(
+            cache.put_encrypted(bad_hash, &encrypted),
+            Err(CacheError::TrustViolation(_))
+        ));
+        let mut unscoped = key.clone();
+        unscoped.grant_scope = None;
+        assert!(matches!(
+            cache.put_encrypted(unscoped, &encrypted),
+            Err(CacheError::TrustViolation(_))
+        ));
+        assert_eq!(cache.metrics().entry_count, 0);
+        assert_eq!(cache.metrics().total_bytes, 0);
+        assert!(root.path().read_dir().unwrap().next().is_none());
+        cache.put_encrypted(key.clone(), &encrypted).unwrap();
+        assert_eq!(cache.get(&key).unwrap().unwrap(), encrypted.ciphertext());
+    }
+
+    #[test]
+    fn test_authenticated_cache_preserves_explicit_public_policy_and_validation() {
+        let mut cache = AtpCache::with_authenticated_encryption(
+            CacheConfig::default(),
+            TrustPolicy::shared_with_public(),
+        )
+        .unwrap();
+        let content = b"explicitly public artifact";
+        let key = CacheKey::new(
+            "public-manifest".to_string(),
+            content_hash(content),
+            Some("public".to_string()),
+        );
+        cache.put(key.clone(), content).unwrap();
+        assert_eq!(cache.get(&key).unwrap().unwrap(), content);
+
+        let mut conflicting = TrustPolicy::shared();
+        conflicting.allow_public_content = true;
+        assert!(matches!(
+            AtpCache::with_authenticated_encryption(CacheConfig::default(), conflicting),
+            Err(CacheError::TrustViolation(_))
+        ));
+    }
+
+    #[test]
+    fn test_authenticated_encrypted_seeding_enforces_manifest_and_read_grants() {
+        let root = tempfile::tempdir().unwrap();
+        let mut trust = TrustPolicy::shared();
+        trust.add_authorized_scope("team:private".to_string());
+        let cache = AtpCache::with_authenticated_encryption(
+            CacheConfig {
+                storage_root: root.path().to_path_buf(),
+                ..CacheConfig::default()
+            },
+            trust,
+        )
+        .unwrap();
+        let mut service = AtpSeedingService::new(
+            SeedingConfig {
+                enabled: true,
+                ..SeedingConfig::default()
+            },
+            cache,
+        );
+        let (policy, key_material) = encryption_fixture(EncryptionAlgorithm::ChaCha20Poly1305);
+        let plaintext = vec![0x4a; 64 * 1024 + 1];
+        let encrypted = EncryptionEngine::encrypt_authenticated(
+            &plaintext,
+            ObjectKind::FileObject,
+            &policy,
+            None,
+            &key_material,
+            None,
+        )
+        .unwrap();
+        let hash = hex::encode(encrypted.ciphertext_hash());
+        assert!(matches!(
+            service.add_encrypted_seeded_content("manifest", &hash, &encrypted),
+            Err(SeedingError::UnauthorizedManifest(_))
+        ));
+        service
+            .authorize_manifest(
+                "manifest".to_string(),
+                "team:private".to_string(),
+                "high".to_string(),
+            )
+            .unwrap();
+        assert!(matches!(
+            service.add_encrypted_seeded_content("manifest", "wrong-hash", &encrypted),
+            Err(SeedingError::CacheError(CacheError::VerificationFailed(_)))
+        ));
+        assert!(matches!(
+            service.add_seeded_content("manifest", &hash, encrypted.ciphertext()),
+            Err(SeedingError::CacheError(CacheError::TrustViolation(_)))
+        ));
+        service
+            .authorize_manifest(
+                "foreign-manifest".to_string(),
+                "other:team".to_string(),
+                "high".to_string(),
+            )
+            .unwrap();
+        assert!(matches!(
+            service.add_encrypted_seeded_content("foreign-manifest", &hash, &encrypted),
+            Err(SeedingError::CacheError(CacheError::TrustViolation(_)))
+        ));
+        assert_eq!(service.metrics().chunks_stored, 0);
+        assert_eq!(service.metrics().bytes_stored, 0);
+        service
+            .add_encrypted_seeded_content("manifest", &hash, &encrypted)
+            .unwrap();
+        assert_eq!(service.metrics().chunks_stored, 1);
+        assert_eq!(
+            service.metrics().bytes_stored,
+            encrypted.ciphertext().len() as u64
+        );
+        assert_eq!(
+            std::fs::read(root.path().join(format!("{hash}.cache"))).unwrap(),
+            encrypted.ciphertext()
+        );
+        assert!(matches!(
+            service.get_seeded_content("manifest", &hash, &[]),
+            Err(SeedingError::InsufficientGrants(_))
+        ));
+        assert_eq!(service.metrics().chunks_served, 0);
+        assert_eq!(service.metrics().bytes_served, 0);
+        let grants = vec!["team:private".to_string()];
+        let stored = service
+            .get_seeded_content("manifest", &hash, &grants)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored, encrypted.ciphertext());
+        assert_eq!(
+            EncryptionEngine::decrypt(&stored, encrypted.metadata(), &key_material)
+                .unwrap()
+                .plaintext,
+            plaintext
+        );
+        assert_eq!(service.metrics().chunks_served, 1);
+        assert_eq!(service.metrics().bytes_served, stored.len() as u64);
+        service.revoke_manifest("manifest").unwrap();
+        assert!(matches!(
+            service.add_encrypted_seeded_content("manifest", &hash, &encrypted),
+            Err(SeedingError::UnauthorizedManifest(_))
+        ));
+        assert_eq!(service.metrics().chunks_stored, 1);
     }
 
     /// Test comprehensive seeding metrics

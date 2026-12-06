@@ -6,6 +6,7 @@
 
 use crate::atp::cache::{AtpCache, CacheError, CacheKey};
 use crate::atp::identity::IdentityError;
+use crate::net::atp::crypto::EncryptedContent;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -265,13 +266,56 @@ impl AtpSeedingService {
         }
     }
 
-    /// Add content to the seeding cache.
+    /// Add caller-supplied bytes to the seeding cache.
+    ///
+    /// A cache configured with authenticated encryption refuses raw private
+    /// writes. Use [`add_encrypted_seeded_content`](Self::add_encrypted_seeded_content)
+    /// for that cache; legacy caches keep their established behavior.
     pub fn add_seeded_content(
         &mut self,
         manifest_hash: &str,
         content_hash: &str,
         content: &[u8],
     ) -> Result<(), SeedingError> {
+        let cache_key = self.authorized_cache_key(manifest_hash, content_hash)?;
+
+        self.cache
+            .put(cache_key, content)
+            .map_err(SeedingError::CacheError)?;
+
+        self.metrics.chunks_stored += 1;
+        self.metrics.bytes_stored += content.len() as u64;
+        Ok(())
+    }
+
+    /// Add actual encryptor output to an authorized manifest's seeding cache.
+    ///
+    /// `content_hash` must be the hexadecimal SHA-256 ciphertext hash. The
+    /// manifest's grant still needs authorization in the cache's trust policy.
+    /// Readers receive ciphertext through [`get_seeded_content`](Self::get_seeded_content);
+    /// supply its encryption metadata through an authenticated manifest or
+    /// another trusted channel. Only successful storage updates seeding metrics.
+    pub fn add_encrypted_seeded_content(
+        &mut self,
+        manifest_hash: &str,
+        content_hash: &str,
+        content: &EncryptedContent,
+    ) -> Result<(), SeedingError> {
+        let cache_key = self.authorized_cache_key(manifest_hash, content_hash)?;
+        self.cache
+            .put_encrypted(cache_key, content)
+            .map_err(SeedingError::CacheError)?;
+
+        self.metrics.chunks_stored += 1;
+        self.metrics.bytes_stored += content.ciphertext().len() as u64;
+        Ok(())
+    }
+
+    fn authorized_cache_key(
+        &self,
+        manifest_hash: &str,
+        content_hash: &str,
+    ) -> Result<CacheKey, SeedingError> {
         // Check if manifest is authorized
         let auth = self
             .authorizations
@@ -284,23 +328,11 @@ impl AtpSeedingService {
             ));
         }
 
-        // Create cache key with grant scope
-        let cache_key = CacheKey::new(
+        Ok(CacheKey::new(
             manifest_hash.to_string(),
             content_hash.to_string(),
             Some(auth.grant_scope.clone()),
-        );
-
-        // Store in cache
-        self.cache
-            .put(cache_key, content)
-            .map_err(SeedingError::CacheError)?;
-
-        // Update metrics
-        self.metrics.chunks_stored += 1;
-        self.metrics.bytes_stored += content.len() as u64;
-
-        Ok(())
+        ))
     }
 
     /// Start a seeding session for a peer.

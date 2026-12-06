@@ -9,6 +9,7 @@ pub mod storage;
 pub mod trust;
 
 use crate::atp::identity::IdentityError;
+use crate::net::atp::crypto::EncryptedContent;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -84,6 +85,9 @@ pub struct CacheEntry {
     /// Time-to-live for this entry.
     pub ttl: Duration,
     /// Whether this content is encrypted.
+    ///
+    /// Legacy cache constructors also infer this flag from JSON envelope shape;
+    /// the flag alone is not cryptographic evidence.
     pub encrypted: bool,
     /// Storage location (file path, in-memory, etc.).
     pub storage_location: StorageLocation,
@@ -172,9 +176,10 @@ fn derive_cache_entry_encryption_status(_key: &CacheKey, content: &[u8]) -> bool
     // on an encryption-required shared/relay/CDN cache. Only a real AEAD envelope
     // counts here; `CacheKey::declares_encrypted_content()` stays a public
     // advisory predicate but is no longer proof and no longer gates storage.
-    // NOTE: this byte heuristic is still not a cryptographic proof — the full fix
-    // (28i28f mitigation (c)) is an authenticated encryption status bound to the
-    // actual encryption operation, which this does not yet provide.
+    // This legacy byte heuristic is not cryptographic proof. It remains only
+    // for compatibility; with_authenticated_encryption never uses it to admit
+    // a raw write. That constructor requires put_encrypted and an opaque value
+    // minted by the real encryptor when the trust policy requires encryption.
     content_has_encrypted_envelope(content)
 }
 
@@ -307,6 +312,8 @@ pub struct AtpCache {
     trust_policy: trust::TrustPolicy,
     /// Explicit-policy caches authorize even misses and removals before lookup.
     strict_authorization: bool,
+    /// Raw bytes cannot satisfy encryption requirements in this mode.
+    authenticated_encryption_only: bool,
 }
 
 impl AtpCache {
@@ -320,8 +327,14 @@ impl AtpCache {
     /// The policy is owned by this cache. Scoped entries follow its allowlist
     /// and established public-scope rules; providing a scope in a [`CacheKey`]
     /// does not authorize it. Unauthorized reads, writes and removals fail
-    /// before entry lookup, including cache misses. Shared-cache encryption requirements are
-    /// still enforced by [`put`](Self::put).
+    /// before entry lookup, including cache misses.
+    ///
+    /// For compatibility, this constructor retains the legacy JSON-envelope
+    /// encryption heuristic in [`put`](Self::put). A forged envelope can satisfy
+    /// that heuristic without encrypting its content. Use
+    /// [`with_authenticated_encryption`](Self::with_authenticated_encryption)
+    /// and [`put_encrypted`](Self::put_encrypted) for authenticated encryption
+    /// enforcement in shared caches.
     ///
     /// This is a local authorization boundary, not a remote grant verifier or
     /// filesystem access-control mechanism. The storage root must be private to
@@ -334,6 +347,65 @@ impl AtpCache {
             .validate()
             .map_err(|error| CacheError::TrustViolation(error.to_string()))?;
         Ok(Self::build(config, policy, true))
+    }
+
+    /// Create a cache whose encryption requirements need actual encryptor output.
+    ///
+    /// Authorization follows [`with_trust_policy`](Self::with_trust_policy).
+    /// Whenever `policy` requires encryption, raw [`put`](Self::put) calls are
+    /// refused even if the bytes look like an encrypted envelope. Only
+    /// [`put_encrypted`](Self::put_encrypted) can satisfy that requirement. A
+    /// policy that explicitly permits plaintext still permits plaintext; use
+    /// [`TrustPolicy::shared`](trust::TrustPolicy::shared) for private shared
+    /// storage. Existing constructors keep their legacy behavior.
+    ///
+    /// The cache stores ciphertext, not keys or encryption metadata. Retain the
+    /// metadata in an authenticated manifest or another trusted location for
+    /// recipients. The storage root must still be private to its owner. This
+    /// constructor does not authenticate remote peers or remote attestations.
+    ///
+    /// ```
+    /// use asupersync::atp::cache::{AtpCache, CacheConfig, CacheKey};
+    /// use asupersync::atp::cache::trust::TrustPolicy;
+    /// use asupersync::atp::manifest::{EncryptionAlgorithm, EncryptionPolicy};
+    /// use asupersync::atp::object::ObjectKind;
+    /// use asupersync::net::atp::crypto::{EncryptionEngine, KeyMaterial};
+    ///
+    /// # fn example(key_material: &KeyMaterial) -> Result<(), Box<dyn std::error::Error>> {
+    /// // The caller supplies secret key material and its derivation.
+    /// let policy = EncryptionPolicy {
+    ///     algorithm: EncryptionAlgorithm::ChaCha20Poly1305,
+    ///     key_derivation: key_material.derivation.clone(),
+    ///     apply_to_kinds: vec![ObjectKind::FileObject],
+    ///     encrypt_metadata: false,
+    /// };
+    /// let encrypted = EncryptionEngine::encrypt_authenticated(
+    ///     b"private artifact", ObjectKind::FileObject, &policy,
+    ///     None, key_material, None,
+    /// )?;
+    /// let exported = encrypted.export(); // Detached ciphertext and metadata.
+    /// let mut trust = TrustPolicy::shared();
+    /// trust.add_authorized_scope("team:build".to_string());
+    /// let mut cache = AtpCache::with_authenticated_encryption(CacheConfig::default(), trust)?;
+    /// let key = CacheKey::new(
+    ///     "manifest-root".to_string(), hex::encode(encrypted.ciphertext_hash()),
+    ///     Some("team:build".to_string()),
+    /// );
+    /// cache.put_encrypted(key.clone(), &encrypted)?;
+    /// let ciphertext = cache.get(&key)?.expect("content was cached");
+    /// let restored = EncryptionEngine::decrypt(&ciphertext, &exported.metadata, key_material)?;
+    /// assert!(restored.authenticated);
+    /// assert_eq!(restored.plaintext, b"private artifact");
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_authenticated_encryption(
+        config: CacheConfig,
+        policy: trust::TrustPolicy,
+    ) -> Result<Self, CacheError> {
+        let mut cache = Self::with_trust_policy(config, policy)?;
+        cache.authenticated_encryption_only = true;
+        Ok(cache)
     }
 
     fn build(
@@ -349,6 +421,7 @@ impl AtpCache {
             metrics: CacheMetrics::default(),
             trust_policy,
             strict_authorization,
+            authenticated_encryption_only: false,
         }
     }
 
@@ -430,8 +503,37 @@ impl AtpCache {
         }
     }
 
-    /// Store content in cache with verification.
+    /// Store caller-supplied bytes in cache with content-hash verification.
+    ///
+    /// With [`with_authenticated_encryption`](Self::with_authenticated_encryption),
+    /// raw bytes never satisfy a policy requiring encryption. Use
+    /// [`put_encrypted`](Self::put_encrypted) for those writes. Legacy constructors
+    /// retain the forgeable JSON-envelope heuristic for compatibility; successful
+    /// insertion through that path is not evidence of confidentiality.
     pub fn put(&mut self, key: CacheKey, content: &[u8]) -> Result<(), CacheError> {
+        self.put_content(key, content, false)
+    }
+
+    /// Store immutable ciphertext produced by the authenticated encryptor.
+    ///
+    /// The key must contain the hexadecimal SHA-256 ciphertext hash, and its
+    /// scope must be authorized by this cache. No key or decryption metadata is
+    /// stored here; retain [`EncryptedContent::metadata`] separately. Hash and
+    /// policy checks run before eviction or storage changes.
+    pub fn put_encrypted(
+        &mut self,
+        key: CacheKey,
+        content: &EncryptedContent,
+    ) -> Result<(), CacheError> {
+        self.put_content(key, content.ciphertext(), true)
+    }
+
+    fn put_content(
+        &mut self,
+        key: CacheKey,
+        content: &[u8],
+        authenticated_encryption: bool,
+    ) -> Result<(), CacheError> {
         if self.strict_authorization {
             self.trust_policy.check_access(&key)?;
         }
@@ -443,7 +545,9 @@ impl AtpCache {
             ));
         }
 
-        let encrypted = derive_cache_entry_encryption_status(&key, content);
+        let encrypted = authenticated_encryption
+            || (!self.authenticated_encryption_only
+                && derive_cache_entry_encryption_status(&key, content));
 
         // Check trust policy for storage before mutating cache state.
         self.trust_policy.check_storage(&key, encrypted)?;

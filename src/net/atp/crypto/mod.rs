@@ -22,6 +22,10 @@ pub mod policy;
 pub use policy::*;
 
 /// Encryption result with metadata for verification.
+///
+/// These fields remain public and mutable for compatibility. This value alone
+/// is not evidence that encryption ran; use [`EncryptedContent`] when a cache
+/// must distinguish actual encryptor output from caller-supplied bytes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EncryptionResult {
     /// Encrypted data.
@@ -34,6 +38,64 @@ pub struct EncryptionResult {
     pub ciphertext_hash: [u8; 32],
     /// Authentication tag (if AEAD).
     pub auth_tag: Vec<u8>,
+}
+
+/// Immutable output of a successful authenticated encryption operation.
+///
+/// Only [`EncryptionEngine::encrypt_authenticated`] constructs this value, after
+/// applying a supported AEAD algorithm with a fresh nonce. The ciphertext,
+/// metadata and content hash stay bound together: accessors borrow them
+/// immutably, and [`export`](Self::export) returns a detached copy.
+///
+/// This is local, in-process provenance, not a remote attestation or a grant.
+/// It has no deserialization or conversion from [`EncryptionResult`]; importing
+/// arbitrary ciphertext or metadata cannot mint encryption authority. The
+/// caller still owns key management and must retain the metadata needed to
+/// decrypt cached ciphertext. Neither the cache nor a recipient learns the key
+/// from this object.
+///
+/// A mutable result cannot be wrapped into trusted content:
+///
+/// ```compile_fail
+/// use asupersync::net::atp::crypto::{EncryptedContent, EncryptionResult};
+/// fn forge(result: EncryptionResult) -> EncryptedContent {
+///     EncryptedContent { result }
+/// }
+/// ```
+#[derive(Debug, Clone)]
+pub struct EncryptedContent {
+    result: EncryptionResult,
+}
+
+impl EncryptedContent {
+    /// Borrow the exact bytes produced by the authenticated encryptor.
+    #[must_use]
+    pub fn ciphertext(&self) -> &[u8] {
+        &self.result.ciphertext
+    }
+
+    /// Borrow the algorithm, nonce, authentication tag and key derivation.
+    #[must_use]
+    pub fn metadata(&self) -> &EncryptionMetadata {
+        &self.result.metadata
+    }
+
+    /// Borrow the SHA-256 digest of [`ciphertext`](Self::ciphertext).
+    #[must_use]
+    pub fn ciphertext_hash(&self) -> &[u8; 32] {
+        &self.result.ciphertext_hash
+    }
+
+    /// Export ciphertext and metadata as a detached, mutable result.
+    ///
+    /// The copy can be used by existing manifest, transport or serialization
+    /// code. Changing it never changes this trusted object. The exported value
+    /// does not carry encryption authority and cannot be imported back into
+    /// [`EncryptedContent`].
+    #[must_use]
+    pub fn export(&self) -> EncryptionResult {
+        self.result.clone()
+    }
 }
 
 /// Decryption result with verification data.
@@ -153,6 +215,38 @@ impl EncryptionEngine {
     const CHACHA20POLY1305_TAG_LEN: usize = 16;
     const AES256GCM_NONCE_LEN: usize = 12;
     const AES256GCM_TAG_LEN: usize = 16;
+
+    /// Encrypt and retain immutable evidence of the actual AEAD operation.
+    ///
+    /// This applies the same policy, domain, key and transform-order checks as
+    /// [`encrypt`](Self::encrypt), but refuses [`EncryptionAlgorithm::None`].
+    /// The returned content can satisfy the authenticated encryption requirement
+    /// of [`AtpCache::put_encrypted`](crate::atp::cache::AtpCache::put_encrypted)
+    /// without trusting a caller-supplied flag or JSON envelope.
+    pub fn encrypt_authenticated(
+        data: &[u8],
+        object_kind: ObjectKind,
+        policy: &EncryptionPolicy,
+        domain: Option<&EncryptionDomain>,
+        key_material: &KeyMaterial,
+        transform_order: Option<&TransformOrder>,
+    ) -> Result<EncryptedContent, EncryptionError> {
+        if matches!(policy.algorithm, EncryptionAlgorithm::None) {
+            return Err(EncryptionError::PolicyViolation(
+                "authenticated encrypted content requires an AEAD algorithm".to_string(),
+            ));
+        }
+
+        let result = Self::encrypt(
+            data,
+            object_kind,
+            policy,
+            domain,
+            key_material,
+            transform_order,
+        )?;
+        Ok(EncryptedContent { result })
+    }
 
     /// Apply encryption according to policy and domain.
     pub fn encrypt(
