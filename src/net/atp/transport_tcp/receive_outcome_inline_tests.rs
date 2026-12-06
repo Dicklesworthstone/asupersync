@@ -25,6 +25,8 @@ enum ReceiveEntry {
     Outcome,
     Legacy,
     PublicOnce,
+    PublicServe,
+    ServeOutcome,
 }
 
 #[derive(Clone, Default)]
@@ -233,6 +235,70 @@ fn transfer(
                         "outcome-receiver",
                     )
                     .await;
+                }
+                if matches!(entry, ReceiveEntry::PublicServe | ReceiveEntry::ServeOutcome) {
+                    let stop = child.clone();
+                    let fault_cx = child.clone();
+                    let mut observed = None;
+                    let on_result = |result| {
+                        assert!(observed.is_none(), "one result per accepted connection");
+                        observed = Some(result);
+                        stop.cancel_with(
+                            crate::types::CancelKind::User,
+                            Some("stop after collecting the retained receive outcome"),
+                        );
+                    };
+                    if matches!(entry, ReceiveEntry::PublicServe) {
+                        serve_with_outcome(
+                            &child,
+                            listener,
+                            destination_root,
+                            config,
+                            "outcome-server".to_string(),
+                            on_result,
+                        )
+                        .await?;
+                    } else {
+                        serve_with_receiver(
+                            &child,
+                            listener,
+                            destination_root,
+                            config,
+                            "outcome-server".to_string(),
+                            on_result,
+                            move |worker, stream, peer, dest_dir, config, peer_id| {
+                                let faulted = ReceiptFaultStream {
+                                    stream,
+                                    // Cancel the server at the actual Proof write.
+                                    // Its shutdown drain must abort and join this
+                                    // parked receive before delivering the report.
+                                    cx: fault_cx.clone(),
+                                    destination: receiver_destination.clone(),
+                                    expected: receiver_expected.clone(),
+                                    fault,
+                                    witness: Arc::clone(&receiver_witness),
+                                    remaining: 0,
+                                    proof: false,
+                                };
+                                async move {
+                                    receive_on_transport_with_outcome(
+                                        &worker,
+                                        FrameTransport::new(faulted),
+                                        peer,
+                                        &dest_dir,
+                                        config,
+                                        &peer_id,
+                                    )
+                                    .await
+                                }
+                            },
+                        )
+                        .await?;
+                    }
+                    // The fixture's server is now drained; retain its callback
+                    // result through the outer ordinary task join too.
+                    let _ = child.checkpoint();
+                    return observed.expect("server delivered the accepted receive result");
                 }
                 let (stream, peer) = with_transport_timeout(
                     &child,
@@ -443,6 +509,63 @@ fn public_once_outcome_delivers_a_real_receipt_for_a_successful_transfer() {
     assert!(outcome.report.committed);
     assert_eq!(outcome.report.transfer_id, sent.transfer_id);
     assert!(sent.receipt.committed && sent.receipt.sha_ok && sent.receipt.merkle_ok);
+    assert_eq!(std::fs::read(&run.destination).unwrap(), run.expected);
+    assert_no_staging(run.destination.parent().unwrap());
+}
+
+#[test]
+fn public_serve_outcome_reports_a_committed_transfer_before_shutdown() {
+    let run = transfer(
+        DeltaWireMode::FullObject,
+        ReceiptFault::None,
+        ReceiveEntry::PublicServe,
+        false,
+    );
+    let outcome = run.joined.unwrap().unwrap();
+    let sent = run.sent.expect("sender received the real server Proof");
+    assert!(outcome.report.committed && outcome.receipt_error.is_none());
+    assert_eq!(outcome.report.transfer_id, sent.transfer_id);
+    assert_eq!(outcome.report.committed_paths, vec![run.destination.clone()]);
+    assert_eq!(std::fs::read(&run.destination).unwrap(), run.expected);
+    assert_no_staging(run.destination.parent().unwrap());
+}
+
+#[test]
+fn serve_outcome_keeps_a_local_commit_when_the_receipt_write_fails() {
+    let run = transfer(
+        DeltaWireMode::FullObject,
+        ReceiptFault::BrokenPipe,
+        ReceiveEntry::ServeOutcome,
+        false,
+    );
+    let outcome = run.joined.unwrap().unwrap();
+    assert!(outcome.report.committed);
+    assert!(matches!(
+        outcome.receipt_error,
+        Some(TransportError::Io(error)) if error.kind() == io::ErrorKind::BrokenPipe
+    ));
+    assert!(run.witness.receipt.unwrap().committed);
+    assert!(run.sent.is_err());
+    assert_eq!(std::fs::read(&run.destination).unwrap(), run.expected);
+    assert_no_staging(run.destination.parent().unwrap());
+}
+
+#[test]
+fn serve_shutdown_drains_a_parked_receipt_and_reports_the_committed_outcome() {
+    let run = transfer(
+        DeltaWireMode::FullObject,
+        ReceiptFault::CancelAndPark,
+        ReceiveEntry::ServeOutcome,
+        false,
+    );
+    let outcome = run
+        .joined
+        .expect("server completed its shutdown drain")
+        .expect("server callback retained the already committed receive");
+    assert!(outcome.report.committed);
+    assert!(matches!(outcome.receipt_error, Some(TransportError::Cancelled)));
+    assert!(run.witness.receipt.unwrap().committed);
+    assert!(run.sent.is_err());
     assert_eq!(std::fs::read(&run.destination).unwrap(), run.expected);
     assert_no_staging(run.destination.parent().unwrap());
 }

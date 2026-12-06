@@ -3782,7 +3782,7 @@ fn trace_entry_metadata_result(
     }
 }
 
-type ReceiveTaskHandle = crate::runtime::TaskHandle<Result<ReceiveReport, TransportError>>;
+type ReceiveTaskHandle<T = ReceiveReport> = crate::runtime::TaskHandle<Result<T, TransportError>>;
 
 fn receive_task_join_error(err: crate::runtime::JoinError) -> TransportError {
     match err {
@@ -3794,9 +3794,9 @@ fn receive_task_join_error(err: crate::runtime::JoinError) -> TransportError {
     }
 }
 
-fn drain_finished_receive_tasks<F>(active: &mut Vec<ReceiveTaskHandle>, on_result: &mut F)
+fn drain_finished_receive_tasks<T, F>(active: &mut Vec<ReceiveTaskHandle<T>>, on_result: &mut F)
 where
-    F: FnMut(Result<ReceiveReport, TransportError>),
+    F: FnMut(Result<T, TransportError>),
 {
     let mut idx = 0;
     while idx < active.len() {
@@ -3821,12 +3821,12 @@ where
     }
 }
 
-async fn abort_and_drain_receive_tasks<F>(
+async fn abort_and_drain_receive_tasks<T, F>(
     cx: &Cx,
-    active: &mut Vec<ReceiveTaskHandle>,
+    active: &mut Vec<ReceiveTaskHandle<T>>,
     on_result: &mut F,
 ) where
-    F: FnMut(Result<ReceiveReport, TransportError>),
+    F: FnMut(Result<T, TransportError>),
 {
     for handle in active.iter() {
         handle.abort_with_reason(crate::types::CancelReason::parent_cancelled());
@@ -6369,10 +6369,80 @@ pub async fn serve<F>(
     dest_dir: PathBuf,
     config: TransferConfig,
     peer_id: String,
-    mut on_result: F,
+    on_result: F,
 ) -> Result<(), TransportError>
 where
     F: FnMut(Result<ReceiveReport, TransportError>),
+{
+    serve_with_receiver(
+        cx,
+        listener,
+        dest_dir,
+        config,
+        peer_id,
+        on_result,
+        |child, stream, peer, dest_dir, config, peer_id| async move {
+            receive_connection(&child, stream, peer, &dest_dir, config, &peer_id).await
+        },
+    )
+    .await
+}
+
+/// Run a persistent receiver while retaining each verified local publication
+/// independently of a later receipt-delivery failure.
+///
+/// The callback receives the same outcomes as [`receive_connection_with_outcome`].
+/// Inspect [`ReceiveOutcome::receipt_error`] as well as the committed report;
+/// an outer `Ok` does not establish that the sender received its Proof.
+/// Connection-level failures do not stop admission. On cancellation, all owned
+/// receives are cancelled and drained before returning, including completed
+/// publications whose terminal receipt was interrupted.
+///
+/// The existing [`serve`] API keeps its original receive-error and task-level
+/// cancellation behavior. Both entry points share admission and result draining.
+pub async fn serve_with_outcome<F>(
+    cx: &Cx,
+    listener: TcpListener,
+    dest_dir: PathBuf,
+    config: TransferConfig,
+    peer_id: String,
+    on_result: F,
+) -> Result<(), TransportError>
+where
+    F: FnMut(Result<ReceiveOutcome, TransportError>),
+{
+    serve_with_receiver(
+        cx,
+        listener,
+        dest_dir,
+        config,
+        peer_id,
+        on_result,
+        |child, stream, peer, dest_dir, config, peer_id| async move {
+            receive_connection_with_outcome(&child, stream, peer, &dest_dir, config, &peer_id)
+                .await
+        },
+    )
+    .await
+}
+
+async fn serve_with_receiver<T, F, R, Fut>(
+    cx: &Cx,
+    listener: TcpListener,
+    dest_dir: PathBuf,
+    config: TransferConfig,
+    peer_id: String,
+    mut on_result: F,
+    receive: R,
+) -> Result<(), TransportError>
+where
+    T: Send + 'static,
+    F: FnMut(Result<T, TransportError>),
+    R: Fn(Cx, TcpStream, SocketAddr, PathBuf, TransferConfig, String) -> Fut
+        + Clone
+        + Send
+        + 'static,
+    Fut: Future<Output = Result<T, TransportError>> + Send + 'static,
 {
     let mut consecutive_failures: u32 = 0;
     let max_active_connections = config.max_active_connections.max(1);
@@ -6386,7 +6456,7 @@ where
     } else {
         config.accept_timeout
     };
-    let mut active: Vec<ReceiveTaskHandle> = Vec::new();
+    let mut active: Vec<ReceiveTaskHandle<T>> = Vec::new();
     loop {
         drain_finished_receive_tasks(&mut active, &mut on_result);
         if cx.is_cancel_requested() {
@@ -6418,8 +6488,9 @@ where
                 let dest_dir = dest_dir.clone();
                 let peer_id = peer_id.clone();
                 let config = config.clone();
-                match cx.spawn(move |child| async move {
-                    receive_connection(&child, stream, peer, &dest_dir, config, &peer_id).await
+                let receive = receive.clone();
+                match cx.spawn(move |child| {
+                    receive(child, stream, peer, dest_dir, config, peer_id)
                 }) {
                     Ok(handle) => active.push(handle),
                     Err(err) => on_result(Err(TransportError::Frame(format!(
