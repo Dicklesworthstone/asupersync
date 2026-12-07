@@ -74,6 +74,7 @@ pub(crate) mod io_gate;
 pub mod macaroon;
 mod owned_join;
 pub mod policy_region;
+mod registered_region_context;
 pub mod registry;
 #[cfg(feature = "full-runtime")]
 pub mod resource_bracket;
@@ -140,6 +141,7 @@ pub use macaroon::{
 pub use policy_region::{
     PolicyRegion, PolicyRegionClose, PolicyRegionReport, PolicyRegionSpawnError,
 };
+pub use registered_region_context::{RegisterRegionContextError, RegisteredRegionContext};
 pub use registry::{
     NameLease, NameLeaseError, NameRegistry, RegistryCap, RegistryEvent, RegistryHandle,
 };

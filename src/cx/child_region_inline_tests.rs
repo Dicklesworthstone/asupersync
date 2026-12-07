@@ -1926,3 +1926,360 @@ mod close_clock_tests {
         release_and_drain(&mut lab, &gate, &close_state);
     }
 }
+
+mod registered_context_tests {
+    use super::*;
+    use crate::channel::mpsc;
+    use crate::cx::{RegisterRegionContextError, RegisteredRegionContext, cap};
+    use crate::lab::{LabConfig, LabRuntime};
+    use crate::record::region::RegionLimits;
+    use crate::record::{ObligationAbortReason, ObligationKind};
+    use crate::runtime::JoinError;
+    use crate::runtime::obligation_mailbox::ObligationAdmissionError;
+    #[cfg(not(target_arch = "wasm32"))]
+    use crate::runtime::{RootDrainOutcome, Runtime};
+    use crate::sync::Semaphore;
+    use crate::sync::semaphore::CheckedAcquireError;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn bounded(test: impl FnOnce() + Send + 'static) {
+        let (send, receive) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(test));
+            let _ = send.send(result);
+        });
+        let result = receive
+            .recv_timeout(Duration::from_secs(45))
+            .expect("registered-context native scenario terminates");
+        worker.join().unwrap();
+        if let Err(payload) = result {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn native_runtime(workers: usize, sharded: bool) -> Runtime {
+        let builder = if workers == 1 {
+            RuntimeBuilder::current_thread()
+        } else {
+            RuntimeBuilder::new().worker_threads(workers)
+        };
+        builder.with_sharded_state(sharded).build().unwrap()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn drained(runtime: &Runtime) {
+        let report = runtime.shutdown_drained(Duration::from_secs(5));
+        assert_eq!(report.outcome, RootDrainOutcome::Quiescent, "{report:?}");
+        assert_eq!(report.live_tasks, 0);
+        assert_eq!(report.pending_spawns, 0);
+        assert_eq!(report.pending_obligations, 0);
+        assert!(!report.has_pending_obligation_posts);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn native_registered_context_owns_checked_primitives_and_revokes_clones() {
+        bounded(|| {
+            for (workers, sharded) in [(1, false), (2, false), (2, true)] {
+                let runtime = native_runtime(workers, sharded);
+                runtime.block_on(async {
+                    let parent = Cx::current().unwrap();
+                    let child = parent
+                        .open_child_region(ChildRegionSpec::inherit())
+                        .await
+                        .unwrap();
+                    let semaphore = Semaphore::new(2);
+                    assert!(matches!(
+                        semaphore.try_acquire_checked(child.cx(), 1),
+                        Err(CheckedAcquireError::Admission(
+                            ObligationAdmissionError::HolderNotLive
+                        ))
+                    ));
+                    let owner = child.register_context().await.unwrap();
+                    let cx = owner.cx();
+                    assert_eq!(cx.region_id(), child.region_id());
+                    assert_ne!(cx.task_id(), child.cx().task_id());
+                    assert_eq!(cx.runtime_mask, child.cx().runtime_mask);
+                    assert_eq!(cx.capability_budget(), child.cx().capability_budget());
+                    let token = cx
+                        .try_register_obligation_checked(ObligationKind::Lease, cx.task_id())
+                        .unwrap()
+                        .expect("registration carries tracked holder authority");
+                    assert_eq!(token.holder(), cx.task_id());
+                    assert_eq!(token.region(), child.region_id());
+                    assert!(token.abort(ObligationAbortReason::Explicit));
+                    let permit = semaphore.try_acquire_checked(cx, 1).unwrap();
+                    assert_eq!(semaphore.available_permits(), 1);
+                    drop(permit);
+                    assert_eq!(semaphore.available_permits(), 2);
+                    let (send, mut receive) = mpsc::channel(1);
+                    send.try_reserve_checked(cx).unwrap().try_send(73_u8).unwrap();
+                    assert_eq!(receive.try_recv().unwrap(), 73);
+                    let retained = cx.clone();
+                    owner.close().await.unwrap();
+                    assert!(matches!(
+                        semaphore.try_acquire_checked(&retained, 1),
+                        Err(CheckedAcquireError::Admission(
+                            ObligationAdmissionError::HolderNotLive
+                        ))
+                    ));
+                    assert_eq!(semaphore.available_permits(), 2);
+                    child.close().await.unwrap();
+
+                    // The same API preserves compile-time and runtime
+                    // restrictions, while generic checked primitives remain
+                    // available to the admitted holder.
+                    type SpawnOnly = cap::CapSet<true, false, false, false, false>;
+                    let mut restricted: Cx<SpawnOnly> = parent.restrict();
+                    restricted.runtime_mask = <SpawnOnly as cap::CapSetRuntimeMask>::MASK;
+                    let child = restricted
+                        .open_child_region(ChildRegionSpec::inherit())
+                        .await
+                        .unwrap();
+                    let owner: RegisteredRegionContext<'_, SpawnOnly> =
+                        child.register_context().await.unwrap();
+                    let cx: &Cx<SpawnOnly> = owner.cx();
+                    assert_eq!(cx.runtime_mask, restricted.runtime_mask);
+                    assert!(!cx.runtime_mask.has(cap::CapMask::IO));
+                    drop(semaphore.try_acquire_checked(cx, 1).unwrap());
+                    owner.close().await.unwrap();
+                    child.close().await.unwrap();
+                });
+                drained(&runtime);
+            }
+        });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn ancestor_cancel_keeps_the_registered_holder_parked_until_release() {
+        bounded(|| {
+            for (workers, sharded) in [(1, false), (2, false), (2, true)] {
+                let runtime = native_runtime(workers, sharded);
+                let child = runtime.block_on(async {
+                    Cx::current()
+                        .unwrap()
+                        .open_child_region(ChildRegionSpec::inherit())
+                        .await
+                        .unwrap()
+                });
+                let owner = runtime.block_on(child.register_context()).unwrap();
+                let cx = owner.cx().clone();
+                let holder = cx.task_id();
+                let semaphore = Semaphore::new(1);
+                let permit = semaphore.try_acquire_checked(&cx, 1).unwrap();
+                let inspector =
+                    runtime.task_inspector(crate::observability::TaskInspectorConfig::default());
+                runtime.block_on(async {
+                    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                    while inspector.inspect_task(holder).unwrap().poll_count == 0 {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "holder must actually return Pending before cancellation"
+                        );
+                        crate::runtime::yield_now().await;
+                    }
+                });
+                let report = runtime.shutdown_drained(Duration::from_millis(20));
+                assert_eq!(report.outcome, RootDrainOutcome::TimedOut, "{report:?}");
+                assert_eq!(report.live_tasks, 1);
+                assert_eq!(report.pending_obligations, 1);
+                assert_eq!(
+                    cx.cancel_reason().unwrap().kind,
+                    crate::types::CancelKind::Shutdown
+                );
+                let before = inspector.inspect_task(holder).unwrap().poll_count;
+                let second = runtime.shutdown_drained(Duration::from_millis(20));
+                let after = inspector.inspect_task(holder).unwrap().poll_count;
+                assert_eq!(second.outcome, RootDrainOutcome::TimedOut, "{second:?}");
+                assert_eq!(second.live_tasks, 1);
+                assert_eq!(second.pending_obligations, 1);
+                assert!(
+                    after.saturating_sub(before) <= 8,
+                    "acknowledged holder cancellation must park: {before} -> {after}"
+                );
+                assert_eq!(semaphore.available_permits(), 0);
+                drop(permit);
+                drop(owner);
+                drop(child);
+                drained(&runtime);
+                assert_eq!(semaphore.available_permits(), 1);
+            }
+        });
+    }
+
+    fn opened_child(seed: u64) -> (LabRuntime, RegionId, ChildRegion) {
+        let mut lab = LabRuntime::new(LabConfig::new(seed).max_steps(4096));
+        let root = lab.state.create_root_region(Budget::INFINITE);
+        let opened = Arc::new(Mutex::new(None));
+        let publication = Arc::clone(&opened);
+        let (opener, mut joined) = lab
+            .state
+            .create_task(root, Budget::INFINITE, async move {
+                let cx = Cx::current().unwrap();
+                let child = cx
+                    .open_child_region(ChildRegionSpec::inherit())
+                    .await
+                    .unwrap();
+                *publication.lock() = Some(child);
+            })
+            .unwrap();
+        lab.scheduler.lock().schedule(opener, 0);
+        lab.run_until_idle();
+        assert!(joined.try_join().unwrap().is_some());
+        let child = opened.lock().take().expect("real child region admitted");
+        assert_eq!(lab.state.live_task_count(), 0);
+        (lab, root, child)
+    }
+
+    fn register<'a>(lab: &mut LabRuntime, child: &'a ChildRegion) -> RegisteredRegionContext<'a> {
+        let mut registration = Box::pin(child.register_context());
+        let mut task = Context::from_waker(std::task::Waker::noop());
+        assert!(registration.as_mut().poll(&mut task).is_pending());
+        lab.run_until_idle();
+        match registration.as_mut().poll(&mut task) {
+            Poll::Ready(Ok(owner)) => owner,
+            other => panic!("holder admission must publish its context: {other:?}"),
+        }
+    }
+
+    fn close_child(lab: &mut LabRuntime, root: RegionId, child: ChildRegion) {
+        let mut closing = Box::pin(child.close());
+        let mut task = Context::from_waker(std::task::Waker::noop());
+        assert!(closing.as_mut().poll(&mut task).is_pending());
+        lab.run_until_idle();
+        assert!(matches!(
+            closing.as_mut().poll(&mut task),
+            Poll::Ready(Ok(()))
+        ));
+        drop(closing);
+        lab.state
+            .close_region_command(root, &CancelReason::user("registered context test done"));
+        lab.run_until_idle();
+        assert_eq!(lab.state.live_task_count(), 0);
+        assert_eq!(lab.state.pending_obligation_count(), 0);
+        assert!(lab.state.region(root).is_none());
+    }
+
+    #[test]
+    fn registration_uses_real_task_and_obligation_quotas_and_revokes_before_retirement() {
+        let (mut lab, root, child) = opened_child(0x34_C601);
+        let region = child.region_id();
+        assert!(lab.state.set_region_limits(
+            region,
+            RegionLimits {
+                max_tasks: Some(1),
+                max_obligations: Some(1),
+                ..RegionLimits::UNLIMITED
+            }
+        ));
+        let owner = register(&mut lab, &child);
+        let holder = owner.cx().task_id();
+        assert_eq!(lab.state.region(region).unwrap().task_ids(), vec![holder]);
+        let mut rejected = Box::pin(child.register_context());
+        let mut task = Context::from_waker(std::task::Waker::noop());
+        assert!(rejected.as_mut().poll(&mut task).is_pending());
+        lab.run_until_idle();
+        assert!(matches!(
+            rejected.as_mut().poll(&mut task),
+            Poll::Ready(Err(RegisterRegionContextError::Task(JoinError::Cancelled(
+                _
+            ))))
+        ));
+        drop(rejected);
+        assert_eq!(lab.state.region(region).unwrap().task_count(), 1);
+        let semaphore = Semaphore::new(1);
+        let permit = semaphore.try_acquire_checked(owner.cx(), 1).unwrap();
+        let (send, mut receive) = mpsc::channel(1);
+        assert!(matches!(
+            send.try_reserve_checked(owner.cx()),
+            Err(mpsc::CheckedSendError::Admission {
+                error: ObligationAdmissionError::LimitReached { limit: 1, live: 1 },
+                ..
+            })
+        ));
+        drop(permit);
+        send.try_reserve_checked(owner.cx())
+            .unwrap()
+            .try_send(91_u8)
+            .unwrap();
+        assert_eq!(receive.try_recv().unwrap(), 91);
+        let retained = owner.cx().clone();
+        let restricted: Cx<cap::None> = retained.restrict();
+        drop(owner);
+        assert_eq!(
+            lab.state.live_task_count(),
+            1,
+            "holder has not been polled yet"
+        );
+        for refused in [
+            retained.try_register_obligation_checked(ObligationKind::Lease, holder),
+            restricted.try_register_obligation_checked(ObligationKind::Lease, holder),
+        ] {
+            assert!(matches!(refused, Err(ObligationAdmissionError::HolderNotLive)));
+        }
+        lab.run_until_idle();
+        assert_eq!(lab.state.live_task_count(), 0);
+        assert_eq!(lab.state.pending_obligation_count(), 0);
+        assert_eq!(lab.state.leak_count(), 0);
+        close_child(&mut lab, root, child);
+        assert!(lab.run_until_quiescent_with_report().lab_test_passed());
+    }
+
+    #[test]
+    fn dropping_registration_before_or_after_context_publication_retires_the_holder() {
+        for after_publication in [false, true] {
+            let (mut lab, root, child) = opened_child(0x34_C602);
+            let region = child.region_id();
+            let mut registration = Box::pin(child.register_context());
+            let mut task = Context::from_waker(std::task::Waker::noop());
+            assert!(registration.as_mut().poll(&mut task).is_pending());
+            assert_eq!(lab.state.region(region).unwrap().pending_spawn_count(), 1);
+            if after_publication {
+                lab.run_until_idle();
+                assert_eq!(lab.state.live_task_count(), 1);
+                let holder = lab.state.region(region).unwrap().task_ids()[0];
+                assert!(lab.state.task(holder).unwrap().total_polls > 0);
+                // The caller has not polled its admission receiver again: its
+                // real Cx remains buffered while the holder is parked.
+            }
+            drop(registration);
+            lab.run_until_idle();
+            assert_eq!(lab.state.live_task_count(), 0);
+            assert_eq!(lab.state.region(region).unwrap().pending_spawn_count(), 0);
+            assert_eq!(lab.state.pending_obligation_count(), 0);
+            assert_eq!(lab.state.leak_count(), 0);
+            close_child(&mut lab, root, child);
+            assert!(lab.run_until_quiescent_with_report().lab_test_passed());
+        }
+    }
+
+    #[test]
+    fn releasing_with_a_live_obligation_preserves_the_existing_leak_policy() {
+        let (mut lab, root, child) = opened_child(0x34_C603);
+        lab.state
+            .set_obligation_leak_response(crate::runtime::config::ObligationLeakResponse::Log);
+        let owner = register(&mut lab, &child);
+        let token = owner
+            .cx()
+            .try_register_obligation_checked(ObligationKind::Lease, owner.cx().task_id())
+            .unwrap()
+            .unwrap();
+        drop(owner);
+        lab.run_until_idle();
+        assert_eq!(lab.state.live_task_count(), 0);
+        assert_eq!(
+            lab.state.leak_count(),
+            1,
+            "release must not manufacture a commit or abort"
+        );
+        assert!(
+            !token.commit(),
+            "the completion audit already settled this leaked credit"
+        );
+        lab.run_until_idle();
+        assert_eq!(lab.state.leak_count(), 1);
+        close_child(&mut lab, root, child);
+    }
+}

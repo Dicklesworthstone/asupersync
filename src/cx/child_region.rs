@@ -291,7 +291,9 @@ impl<Caps> Drop for ChildRegionOpening<Caps> {
 /// identity, effective (met) budget, and pending-spawn credits, so body work
 /// spawned through it rides the standard admission path. Handlers that need
 /// checkpoint-observable cancellation should run as spawned tasks — each
-/// gets its own admission-built context wired to a real record.
+/// gets its own admission-built context wired to a real record. Borrowed
+/// caller work can use [`ChildRegion::register_context`] to retain a real
+/// child-region holder for checked primitives without a `'static` task body.
 ///
 /// `Caps` is the opener's compile-time capability set (`cap::All` for an
 /// unrestricted opener), so [`ChildRegion::cx`] never exceeds it.
@@ -347,6 +349,10 @@ impl<Caps> ChildRegion<Caps> {
     }
 
     /// Principal capability context for spawning body work into this region.
+    ///
+    /// This principal has no task record and cannot hold checked obligations.
+    /// Use a spawned task's context, or [`Self::register_context`] for borrowed
+    /// caller work that needs checked channels, permits, pools, or leases.
     #[must_use]
     pub fn cx(&self) -> &crate::cx::Cx<Caps> {
         &self.cx
