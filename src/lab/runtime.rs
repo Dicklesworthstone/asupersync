@@ -3717,19 +3717,22 @@ impl LabRuntime {
     /// task, command or obligation post can run before it, and returns whether
     /// time moved. The next step fires what is due.
     pub(crate) fn advance_idle_time(&mut self) -> bool {
+        let Some(deadline) = self.idle_time_advance_target() else {
+            return false;
+        };
+        self.advance_time_to(deadline);
+        true
+    }
+
+    fn idle_time_advance_target(&self) -> Option<Time> {
         if !self.scheduler.lock().is_empty()
             || self.has_pending_dispatch_commands()
             || self.state.has_pending_obligation_posts()
         {
-            return false;
+            return None;
         }
-        match self.next_auto_advance_deadline() {
-            Some(deadline) if deadline > self.virtual_time => {
-                self.advance_time_to(deadline);
-                true
-            }
-            _ => false,
-        }
+        self.next_auto_advance_deadline()
+            .filter(|&deadline| deadline > self.virtual_time)
     }
 
     /// Runs until there are no runnable tasks in the scheduler.
@@ -6366,6 +6369,10 @@ impl LabRuntime {
 /// [`LabRunReport`]. Any failed lab-test contract attempts to write an automatic
 /// crashpack before panicking when auto-artifacts are enabled.
 ///
+/// This helper leaves virtual time under manual control. For a body that
+/// awaits timers, use [`run_async_under_lab_with_config`] with
+/// [`LabConfig::with_auto_advance`].
+///
 /// # Panics
 ///
 /// Panics if the task cannot be spawned, does not finish after the lab run, is
@@ -6475,10 +6482,23 @@ where
     let output = match handle.try_join() {
         Ok(Some(output)) => output,
         Ok(None) => {
-            let cause = format!(
+            let mut cause = format!(
                 "lab task did not finish for seed {seed}: quiescent={}, steps_total={}",
                 report.quiescent, report.steps_total
             );
+            if !runtime.config.auto_advance_time
+                && !runtime.replay_stopped()
+                && let Some(deadline) = runtime.idle_time_advance_target()
+            {
+                use std::fmt::Write as _;
+                let _ = write!(
+                    cause,
+                    "; virtual time is {} ns and the next timer or I/O event is at {} ns. \
+                     auto_advance_time is false (use LabConfig::with_auto_advance or #[lab_test(auto_advance)])",
+                    report.now_nanos,
+                    deadline.as_nanos(),
+                );
+            }
             let artifact = runtime.write_auto_crashpack_for_task_failure(
                 test_name,
                 &report,

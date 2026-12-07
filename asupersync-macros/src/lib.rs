@@ -476,6 +476,10 @@ pub fn conformance(attr: TokenStream, item: TokenStream) -> TokenStream {
 
 /// Runs a deterministic lab-runtime test with optional seed matrices.
 ///
+/// Add `auto_advance` to advance virtual time to the next timer or simulated
+/// I/O event when the lab is idle. The default leaves virtual time under
+/// manual control.
+///
 /// Supported function shapes:
 ///
 /// ```ignore

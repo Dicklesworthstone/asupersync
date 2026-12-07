@@ -9,6 +9,7 @@ use syn::{
 
 #[derive(Debug, Clone, Copy)]
 struct LabTestArgs {
+    auto_advance: bool,
     seed_start: u64,
     seed_end: u64,
     chaos: bool,
@@ -26,6 +27,7 @@ struct ExploreSeedsArgs {
 impl Default for LabTestArgs {
     fn default() -> Self {
         Self {
+            auto_advance: false,
             seed_start: 0,
             seed_end: 1,
             chaos: false,
@@ -51,6 +53,7 @@ impl Parse for LabTestArgs {
         while !input.is_empty() {
             let key: Ident = input.parse()?;
             match key.to_string().as_str() {
+                "auto_advance" => args.auto_advance = true,
                 "chaos" => args.chaos = true,
                 "seeds" => {
                     input.parse::<Token![=]>()?;
@@ -217,7 +220,7 @@ fn expand_lab_test(args: LabTestArgs, mut item: ItemFn) -> Result<proc_macro2::T
     let chaos = args.chaos;
     let test_name_text = test_name.to_string();
     let runner = lab_runner_tokens(signature, &inner_name);
-    let support_fns = lab_support_tokens();
+    let support_fns = lab_support_tokens(args.auto_advance);
 
     Ok(quote! {
         #(#wrapper_attrs)*
@@ -619,13 +622,14 @@ fn explore_seeds_support_tokens() -> proc_macro2::TokenStream {
     }
 }
 
-fn lab_support_tokens() -> proc_macro2::TokenStream {
+fn lab_support_tokens(auto_advance: bool) -> proc_macro2::TokenStream {
+    let clock = auto_advance.then(|| quote!(.with_auto_advance()));
     quote! {
         fn __asupersync_lab_config(
             seed: u64,
             chaos: bool,
         ) -> ::asupersync::lab::LabConfig {
-            let config = ::asupersync::lab::LabConfig::new(seed);
+            let config = ::asupersync::lab::LabConfig::new(seed) #clock;
             let config = if chaos {
                 config.with_light_chaos()
             } else {

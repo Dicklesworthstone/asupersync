@@ -16,6 +16,62 @@ static EXPLORE_REPLAY_OVERRIDE_RUNS: AtomicUsize = AtomicUsize::new(0);
 #[lab_test]
 fn runtime_form_gets_seed_zero(lab: &mut LabRuntime) {
     assert_eq!(lab.config().seed, 0);
+    assert!(!lab.config().auto_advance_time);
+}
+
+#[lab_test(seeds = 2..5, auto_advance)]
+async fn timer_driven_body_advances_to_each_deadline(cx: &Cx) {
+    let start = cx.now();
+    for millis in [1, 7] {
+        let delay = std::time::Duration::from_millis(millis);
+        let now = cx.now();
+        asupersync::time::sleep(now, delay).await;
+        assert_eq!(cx.now(), now + delay);
+    }
+    assert_eq!(cx.now(), start + std::time::Duration::from_millis(8));
+}
+
+#[test]
+fn unfinished_lab_suggests_auto_advance_only_for_an_idle_future_deadline() {
+    use asupersync::lab::{LabConfig, run_async_under_lab_with_config};
+    use std::future::{Future as _, poll_fn};
+    use std::task::Poll;
+    use std::time::Duration;
+
+    for (seed, arm_timer, keep_runnable) in
+        [(101, true, false), (102, false, false), (103, true, true)]
+    {
+        let panic = capture_panic(|| {
+            let config = LabConfig::new(seed).max_steps(5);
+            let _ = run_async_under_lab_with_config(config, move |cx| async move {
+                let mut timer = std::pin::pin!(async {
+                    asupersync::time::sleep(cx.now(), Duration::from_millis(7)).await;
+                });
+                poll_fn(|context| {
+                    if arm_timer {
+                        assert!(timer.as_mut().poll(context).is_pending());
+                    }
+                    if keep_runnable {
+                        context.waker().wake_by_ref();
+                    }
+                    Poll::<()>::Pending
+                })
+                .await;
+            });
+        });
+        assert!(panic.contains("lab task did not finish"), "{panic}");
+        let expect_hint = arm_timer && !keep_runnable;
+        let hint = "virtual time is 0 ns and the next timer or I/O event is at 7000000 ns";
+        assert_eq!(panic.contains(hint), expect_hint, "{panic}");
+        assert_eq!(
+            panic.contains("#[lab_test(auto_advance)]"),
+            expect_hint,
+            "{panic}"
+        );
+        let pack =
+            std::fs::read_to_string(crashpack_path(&panic)).expect("read unfinished crashpack");
+        assert_eq!(pack.contains(hint), expect_hint, "{pack}");
+    }
 }
 
 #[lab_test(seeds = 2..5)]
@@ -209,7 +265,7 @@ fn auto_crashpack_env_zero_disables_failure_artifact_tail() {
     assert!(!combined.contains("replay: "));
 }
 
-fn capture_panic(test: fn()) -> String {
+fn capture_panic(test: impl FnOnce() + std::panic::UnwindSafe) -> String {
     let payload = std::panic::catch_unwind(test).expect_err("test should panic");
     payload
         .downcast_ref::<&str>()
