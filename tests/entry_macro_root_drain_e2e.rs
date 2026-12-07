@@ -704,10 +704,12 @@ mod owned_region_finalizers {
     use super::{Gate, Released, release};
     use asupersync::channel::oneshot;
     use asupersync::cx::cap::{CapSet, CapSetRuntimeMask, HasSpawn};
-    use asupersync::cx::{ChildRegion, ChildRegionError, ChildRegionSpec, Cx};
+    use asupersync::cx::{
+        ChildRegion, ChildRegionCompletion, ChildRegionError, ChildRegionSpec, Cx,
+    };
     use asupersync::runtime::region_table::RegionCreateError;
-    use asupersync::runtime::{RootDrainOutcome, RuntimeBuilder, yield_now};
-    use asupersync::types::CancelReason;
+    use asupersync::runtime::{JoinError, RootDrainOutcome, RuntimeBuilder, yield_now};
+    use asupersync::types::{CancelReason, Outcome};
     use std::future::{Future, poll_fn};
     use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
     use std::pin::pin;
@@ -1182,5 +1184,316 @@ mod owned_region_finalizers {
             let report = runtime.shutdown_drained(Duration::from_secs(5));
             assert_eq!(report.outcome, RootDrainOutcome::Quiescent, "{report:?}");
         });
+    }
+
+    async fn completion_retains_finalizer_panic(cx: Cx, _: bool) {
+        const MESSAGE: &str = "owned finalizer completion panic";
+        for asynchronous_panic in [false, true] {
+            let child = cx
+                .open_child_region(ChildRegionSpec::inherit())
+                .await
+                .unwrap();
+            let region = child.region_id();
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let (ready, mut parked) = oneshot::channel();
+            let (resume, mut resumed) = oneshot::channel();
+            let older_events = Arc::clone(&events);
+            child
+                .defer_async(async move {
+                    let cleanup = Cx::current().unwrap();
+                    older_events.lock().unwrap().push("older-start");
+                    witness_pending(resumed.recv(&cleanup), ready)
+                        .await
+                        .unwrap();
+                    older_events.lock().unwrap().push("older-done");
+                })
+                .await
+                .unwrap();
+
+            let panic_events = Arc::clone(&events);
+            if asynchronous_panic {
+                child
+                    .defer_async(async move {
+                        yield_now().await;
+                        panic_events.lock().unwrap().push("panic");
+                        panic!("{MESSAGE}");
+                    })
+                    .await
+                    .unwrap();
+            } else {
+                child
+                    .defer_sync(move || {
+                        panic_events.lock().unwrap().push("panic");
+                        panic!("{MESSAGE}");
+                    })
+                    .await
+                    .unwrap();
+            }
+            let newest_events = Arc::clone(&events);
+            child
+                .defer_sync(move || newest_events.lock().unwrap().push("newest"))
+                .await
+                .unwrap();
+
+            let mut closer = cx.spawn(move |_| child.close_with_result()).unwrap();
+            parked.recv(&cx).await.unwrap();
+            assert_eq!(
+                *events.lock().unwrap(),
+                ["newest", "panic", "older-start"]
+            );
+            assert!(
+                !closer.is_finished(),
+                "a cleanup panic must not publish before older cleanup drains"
+            );
+            resume.send_blocking(()).unwrap();
+            let completion: ChildRegionCompletion = closer.join(&cx).await.unwrap().unwrap();
+            assert_eq!(completion.region, region);
+            assert!(
+                matches!(&completion.outcome, Outcome::Panicked(payload) if payload.message() == MESSAGE)
+            );
+            assert!(
+                matches!(&completion.cleanup_outcome, Some(Outcome::Panicked(payload)) if payload.message() == MESSAGE)
+            );
+            assert_eq!(
+                completion.descendant_panic.as_ref().map(|payload| payload.message()),
+                Some(MESSAGE)
+            );
+            assert_eq!(
+                *events.lock().unwrap(),
+                ["newest", "panic", "older-start", "older-done"]
+            );
+        }
+    }
+
+    #[test]
+    fn completion_retains_sync_and_async_panics_after_remaining_lifo_cleanup() {
+        native(completion_retains_finalizer_panic);
+    }
+
+    async fn completion_propagates_descendant_panic(cx: Cx, _: bool) {
+        const MESSAGE: &str = "nested body completion panic";
+        let outer = cx
+            .open_child_region(ChildRegionSpec::inherit())
+            .await
+            .unwrap();
+        let middle = outer
+            .cx()
+            .open_child_region(ChildRegionSpec::inherit())
+            .await
+            .unwrap();
+        let leaf = middle
+            .cx()
+            .open_child_region(ChildRegionSpec::inherit())
+            .await
+            .unwrap();
+        let regions = [outer.region_id(), middle.region_id(), leaf.region_id()];
+        let cleaned = Arc::new(AtomicUsize::new(0));
+        let cleanup_count = Arc::clone(&cleaned);
+        outer
+            .defer_sync(move || {
+                cleanup_count.fetch_add(1, Ordering::SeqCst);
+            })
+            .await
+            .unwrap();
+        let mut panicking: asupersync::runtime::TaskHandle<()> = leaf
+            .cx()
+            .spawn(|_| async { panic!("{MESSAGE}") })
+            .unwrap();
+        assert!(
+            matches!(panicking.join(&cx).await, Err(JoinError::Panicked(payload)) if payload.message() == MESSAGE)
+        );
+
+        // The join and each close are retirement barriers, so no flag or
+        // scheduling delay stands in for completed descendant propagation.
+        let leaf_completion = leaf.close_with_result().await.unwrap();
+        assert_eq!(leaf_completion.region, regions[2]);
+        assert!(
+            matches!(&leaf_completion.outcome, Outcome::Panicked(payload) if payload.message() == MESSAGE)
+        );
+        assert!(leaf_completion.cleanup_outcome.is_none());
+        assert_eq!(
+            leaf_completion.descendant_panic.as_ref().map(|payload| payload.message()),
+            Some(MESSAGE)
+        );
+
+        let middle_completion = middle.close_with_result().await.unwrap();
+        let outer_completion = outer.close_with_result().await.unwrap();
+        for (completion, region) in [
+            (&middle_completion, regions[1]),
+            (&outer_completion, regions[0]),
+        ] {
+            assert_eq!(completion.region, region);
+            assert!(
+                !completion.outcome.is_panicked(),
+                "the parent aggregate does not fold descendant task outcomes"
+            );
+            assert_eq!(
+                completion.descendant_panic.as_ref().map(|payload| payload.message()),
+                Some(MESSAGE)
+            );
+        }
+        assert!(middle_completion.cleanup_outcome.is_none());
+        assert!(matches!(
+            &outer_completion.cleanup_outcome,
+            Some(Outcome::Ok(()))
+        ));
+        assert_eq!(cleaned.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn completion_carries_descendant_panic_separately_from_parent_aggregate() {
+        native(completion_propagates_descendant_panic);
+    }
+
+    async fn completion_separates_body_cancellation(cx: Cx, _: bool) {
+        for with_cleanup in [false, true] {
+            let child = cx
+                .open_child_region(ChildRegionSpec::inherit())
+                .await
+                .unwrap();
+            let region = child.region_id();
+            let cleaned = Arc::new(AtomicUsize::new(0));
+            if with_cleanup {
+                let cleanup_count = Arc::clone(&cleaned);
+                child
+                    .defer_async(async move {
+                        let cleanup = Cx::current().unwrap();
+                        cleanup.checkpoint().expect("cleanup has a masked context");
+                        yield_now().await;
+                        cleanup_count.fetch_add(1, Ordering::SeqCst);
+                    })
+                    .await
+                    .unwrap();
+            }
+            let (ready, mut parked) = oneshot::channel();
+            let observed = Arc::new(AtomicBool::new(false));
+            let body_observed = Arc::clone(&observed);
+            let mut body = child
+                .cx()
+                .spawn(move |body| async move {
+                    witness_pending(body.cancelled(), ready).await;
+                    body_observed.store(true, Ordering::SeqCst);
+                    // cancelled() observes without acknowledging. Returning
+                    // here deliberately retains a Cancelled body terminal.
+                })
+                .unwrap();
+            parked.recv(&cx).await.unwrap();
+            child
+                .cancel(CancelReason::user("separate body and cleanup outcomes"))
+                .unwrap();
+            assert!(matches!(
+                body.join(&cx).await,
+                Err(JoinError::Cancelled(_))
+            ));
+            assert!(observed.load(Ordering::SeqCst));
+
+            // The close receipt survives even when cancellation already
+            // finished and retired this region before the close request.
+            let completion = child.close_with_result().await.unwrap();
+            assert_eq!(completion.region, region);
+            assert!(completion.outcome.is_cancelled());
+            assert!(completion.descendant_panic.is_none());
+            if with_cleanup {
+                assert!(matches!(
+                    &completion.cleanup_outcome,
+                    Some(Outcome::Ok(()))
+                ));
+                assert_eq!(cleaned.load(Ordering::SeqCst), 1);
+            } else {
+                assert!(completion.cleanup_outcome.is_none());
+                assert_eq!(cleaned.load(Ordering::SeqCst), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn completion_distinguishes_successful_or_absent_cleanup_from_body_cancellation() {
+        native(completion_separates_body_cancellation);
+    }
+
+    async fn cancelled_completion_wait(cx: Cx, _: bool) {
+        let (ready, mut closing) = oneshot::channel();
+        let (observed, mut cancelled) = oneshot::channel();
+        let (cleanup_ready, mut cleanup_parked) = oneshot::channel();
+        let (resume, mut resumed) = oneshot::channel();
+        let returned = Arc::new(AtomicBool::new(false));
+        let owner_returned = Arc::clone(&returned);
+        let cleaned = Arc::new(AtomicBool::new(false));
+        let finalizer_cleaned = Arc::clone(&cleaned);
+        let mut owner = cx
+            .spawn(move |owner| async move {
+                let child = owner
+                    .open_child_region(ChildRegionSpec::inherit())
+                    .await
+                    .unwrap();
+                let region = child.region_id();
+                child
+                    .defer_async(async move {
+                        let cleanup = Cx::current().unwrap();
+                        witness_pending(resumed.recv(&cleanup), cleanup_ready)
+                            .await
+                            .unwrap();
+                        finalizer_cleaned.store(true, Ordering::SeqCst);
+                    })
+                    .await
+                    .unwrap();
+                let mut close = pin!(child.close_with_result());
+                let mut ready = Some(ready);
+                let mut observed = Some(observed);
+                let completion = poll_fn(|task| {
+                    let acknowledge = owner.is_cancel_requested() && observed.is_some();
+                    if acknowledge {
+                        owner
+                            .checkpoint()
+                            .expect_err("acknowledge cancellation while awaiting completion");
+                    }
+                    let result = close.as_mut().poll(task);
+                    if acknowledge {
+                        assert!(
+                            result.is_pending(),
+                            "cancellation cannot publish while the finalizer is parked"
+                        );
+                        observed.take().unwrap().send_blocking(()).unwrap();
+                    }
+                    if result.is_pending()
+                        && let Some(ready) = ready.take()
+                    {
+                        ready.send_blocking(region).unwrap();
+                    }
+                    result
+                })
+                .await
+                .unwrap();
+                owner_returned.store(true, Ordering::SeqCst);
+                completion
+            })
+            .unwrap();
+
+        let region = closing.recv(&cx).await.unwrap();
+        cleanup_parked.recv(&cx).await.unwrap();
+        owner.abort_with_reason(CancelReason::user("cancel a completion receipt wait"));
+        // This acknowledgement is sent only after the cancelled owner has
+        // repolled the actual close future and observed another Pending.
+        cancelled.recv(&cx).await.unwrap();
+        assert!(!returned.load(Ordering::SeqCst));
+        assert!(!cleaned.load(Ordering::SeqCst));
+        resume.send_blocking(()).unwrap();
+        let completion = owner
+            .join(&cx)
+            .await
+            .expect("acknowledged cancellation preserves the completed receipt");
+        assert_eq!(completion.region, region);
+        assert!(returned.load(Ordering::SeqCst));
+        assert!(cleaned.load(Ordering::SeqCst));
+        assert!(matches!(
+            &completion.cleanup_outcome,
+            Some(Outcome::Ok(()))
+        ));
+        assert!(completion.descendant_panic.is_none());
+    }
+
+    #[test]
+    fn cancelling_completion_wait_cannot_publish_before_finalizer_quiescence() {
+        native(cancelled_completion_wait);
     }
 }

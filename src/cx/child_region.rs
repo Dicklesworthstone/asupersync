@@ -23,6 +23,9 @@
 //!   protocol (cancel remaining children, run finalizers) and resolves only
 //!   when the region reaches `Closed` — no live children, finalizers done.
 //!   Dropping the handle requests the same close best-effort.
+//! - **Completion evidence:** [`ChildRegion::close_with_result`] preserves
+//!   the recorded runtime outcome, cleanup outcome, and retained subtree
+//!   panic after observing quiescence.
 //! - **Bounded close:** [`ChildRegion::close_within`] begins the same close
 //!   but waits at most a bound on the runtime's clock. On timeout it reports
 //!   the tasks still running instead of waiting forever for one that never
@@ -168,6 +171,41 @@ pub struct ChildRegionCloseReport {
     /// quiescent. A straggler that finishes between the timeout and this
     /// snapshot is not listed.
     pub stragglers: Vec<TaskId>,
+}
+
+/// Runtime completion evidence retained after an owned region reaches quiescence.
+///
+/// This exposes the runtime's existing outcome records. Typed task return
+/// values remain available through their task handles or a policy-region
+/// report. Inspect all fields: ordinary shutdown can record cancellation,
+/// and a descendant panic can be separate from the region's aggregate.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+#[must_use = "inspect the runtime, cleanup, and retained panic outcomes"]
+pub struct ChildRegionCompletion {
+    /// Identity of the region whose closure was observed.
+    pub region: RegionId,
+    /// The region's recorded aggregate runtime outcome.
+    ///
+    /// This combines directly owned terminal task outcomes under the
+    /// existing runtime rules. Ordinary close may contribute cancellation;
+    /// descendant-region aggregates and typed application return values
+    /// are not all folded into this value.
+    pub outcome: crate::record::task::TaskOutcome,
+    /// Recorded finalizer/cleanup outcome, including propagated descendant
+    /// cleanup, when present.
+    ///
+    /// Body-task cancellation is recorded independently. `None` means that
+    /// no cleanup outcome was recorded. Separately handled resource
+    /// destructor panics can be logged without appearing in this record.
+    pub cleanup_outcome: Option<crate::record::task::TaskOutcome>,
+    /// A panic retained from this region or its descendants.
+    ///
+    /// This region's aggregate panic takes precedence; otherwise this is
+    /// the first panic propagated from a descendant. The payload preserves
+    /// one runtime panic message, rather than every panic or the original
+    /// type-erased unwind object.
+    pub descendant_panic: Option<crate::types::PanicPayload>,
 }
 
 impl From<RegionCreateError> for ChildRegionError {
@@ -617,10 +655,46 @@ impl<Caps> ChildRegion<Caps> {
             .ok_or(ChildRegionError::RuntimeUnavailable)
     }
 
+    /// Closes this region and returns its retained runtime completion evidence.
+    ///
+    /// Like [`Self::close`], this waits for actual quiescence: remaining
+    /// body work is cancelled and drained, descendants close, finalizers
+    /// finish, and registered obligations are resolved.
+    ///
+    /// `Ok(report)` confirms that this method observed closure and retrieved
+    /// its retained evidence. Inspect all report fields to assess work and
+    /// cleanup: ordinary shutdown can record task cancellation, and a
+    /// descendant panic can remain separate from the region's aggregate.
+    /// Typed application return values stay with their task handles.
+    ///
+    /// Caller cancellation does not interrupt this wait. After the close
+    /// request is enqueued, dropping this future abandons observation while
+    /// the runtime continues the region-owned close protocol. As with
+    /// [`Self::close`], work and cleanup must make progress for closure to
+    /// complete.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the runtime cannot accept the close request, quiescence
+    /// cannot be observed, or the retained receipt is unavailable. An error
+    /// does not establish that closure completed.
+    pub async fn close_with_result(self) -> Result<ChildRegionCompletion, ChildRegionError> {
+        let region = self.region_id;
+        let receipt = self.close_with_outcome().await?;
+        Ok(ChildRegionCompletion {
+            region,
+            outcome: receipt.outcome,
+            cleanup_outcome: receipt.cleanup_outcome,
+            descendant_panic: receipt.descendant_panic,
+        })
+    }
+
     /// Begins the close protocol and awaits quiescence.
     ///
     /// Resolves only after the region reaches `Closed`: body work finished,
     /// remaining children cancelled and drained, finalizers complete.
+    /// Use [`Self::close_with_result`] to also inspect the retained runtime
+    /// and cleanup outcomes after that barrier.
     ///
     /// # Errors
     ///

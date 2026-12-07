@@ -255,6 +255,13 @@ future; a captured body context keeps its original cancellation state.
 Admission does not guarantee that an arbitrary cleanup future will terminate,
 and cleanup remains subject to the region's shutdown budget.
 
+Use `ChildRegion::close_with_result` to inspect recorded failures after the
+same close barrier. Its `ChildRegionCompletion` reports the region's runtime
+outcome, a separate finalizer/cleanup outcome, and a retained subtree panic.
+Inspect all three: ordinary shutdown can record task cancellation while
+cleanup succeeds, and a descendant panic can remain separate from the
+region's aggregate. Typed task return values stay with their task handles.
+
 ### 2. Cancellation as a First-Class Protocol
 
 Cancellation is request, acknowledgement, drain, and finalization—not a silent

@@ -112,6 +112,11 @@ artifacts.
 
 ### Added
 
+- **Owned child-region close exposes recorded failures.**
+  `ChildRegion::close_with_result` returns a `ChildRegionCompletion` after
+  actual quiescence, retaining the runtime aggregate, finalizer/cleanup
+  outcome, and subtree panic independently. Existing `close()` and
+  `close_within()` behavior is unchanged; typed task values remain on handles.
 - **Owned child regions can register synchronous and asynchronous cleanup.**
   `ChildRegion::defer_sync` and `defer_async` acknowledge admission through
   the runtime gateway. Accepted cleanup follows body and descendant drain
