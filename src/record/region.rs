@@ -16,6 +16,10 @@ use crate::types::{
 use std::cell::Cell;
 use std::sync::{Arc, Weak};
 
+#[path = "region_heap_access.rs"]
+mod heap_access;
+pub use heap_access::{RegionHeapAccess, RegionHeapAllocError, RegionHeapAllocFailure};
+
 // Thread-local flag to detect reentrant calls and prevent deadlock
 thread_local! {
     static IN_REGION_WITH_CALL: Cell<bool> = const { Cell::new(false) };
@@ -1241,6 +1245,12 @@ impl RegionRecord {
 
     pub(crate) fn revoke_obligation_handles(&self) {
         self.inner.write().obligation_handles_live = false;
+    }
+
+    /// Mints access while the admitted record is still authoritative. The
+    /// weak handle shares record-removal revocation with checked admission.
+    pub(crate) fn heap_access(&self) -> RegionHeapAccess {
+        RegionHeapAccess::new(self)
     }
 
     /// Checked admission accepted before its terminal arena projection.

@@ -326,7 +326,7 @@ fn reclaim_all_preserves_generation_aba_safety() {
 fn stats_tracking() {
     let mut heap = RegionHeap::new();
 
-    heap.alloc(42u32);
+    let first = heap.alloc(42u32);
     heap.alloc("hello".to_string());
 
     let stats = heap.stats();
@@ -334,16 +334,58 @@ fn stats_tracking() {
     assert_eq!(stats.live, 2);
     assert_eq!(stats.reclaimed, 0);
 
-    heap.dealloc(HeapIndex {
-        index: 0,
-        generation: 0,
-        type_id: TypeId::of::<u32>(),
-    });
+    heap.dealloc(first);
 
     let stats = heap.stats();
     assert_eq!(stats.allocations, 2);
     assert_eq!(stats.live, 1);
     assert_eq!(stats.reclaimed, 1);
+}
+
+#[test]
+fn heap_identity_rejects_foreign_reads_mutations_and_deallocation() {
+    let mut left = RegionHeap::new();
+    let mut right = RegionHeap::new();
+    let left_index = left.alloc(17_u64);
+    let right_index = right.alloc(29_u64);
+    assert_eq!(left_index.index(), right_index.index());
+    assert_eq!(left_index.generation(), right_index.generation());
+    assert_ne!(left_index, right_index);
+    assert_eq!(format!("{left_index:?}"), format!("{right_index:?}"));
+    assert_eq!(
+        std::collections::HashSet::from([left_index, right_index]).len(),
+        2
+    );
+    assert!(left.get::<u64>(right_index).is_none());
+    assert!(left.get_mut::<u64>(right_index).is_none());
+    assert!(!left.contains(right_index));
+    assert!(!left.dealloc(right_index));
+    assert!(right.get::<u64>(left_index).is_none());
+    assert!(right.get_mut::<u64>(left_index).is_none());
+    assert!(!right.contains(left_index));
+    assert!(!right.dealloc(left_index));
+    assert_eq!(left.get::<u64>(left_index), Some(&17));
+    assert_eq!(right.get::<u64>(right_index), Some(&29));
+    assert_eq!(left.stats().live, 1);
+    assert_eq!(right.stats().live, 1);
+
+    let namespace = left_index.namespace;
+    left.reclaim_all();
+    let replacement = left.alloc(41_u64);
+    assert_eq!(replacement.namespace, namespace);
+    assert_ne!(replacement.generation(), left_index.generation());
+    assert!(left.get::<u64>(left_index).is_none());
+    assert!(right.get::<u64>(replacement).is_none());
+    assert_eq!(left.get::<u64>(replacement), Some(&41));
+}
+
+#[test]
+fn heap_namespace_exhaustion_never_wraps_or_reissues_an_identity() {
+    let counter = AtomicU64::new(u64::MAX - 1);
+    assert_eq!(next_heap_namespace(&counter), Some(u64::MAX - 1));
+    assert_eq!(next_heap_namespace(&counter), None);
+    assert_eq!(next_heap_namespace(&counter), None);
+    assert_eq!(counter.load(Ordering::Relaxed), u64::MAX);
 }
 
 #[test]

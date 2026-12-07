@@ -8,27 +8,31 @@
 //! `RRef<T>` is a smart reference that:
 //! - Stores a `RegionId` and `HeapIndex` for runtime lookup
 //! - Is `Send + Sync` when `T: Send + Sync`
-//! - Requires passing the `RegionRecord` to access the underlying value
+//! - Uses a region heap capability or `RegionRecord` to access the value
 //! - Validates region and allocation validity at access time
 //!
-//! The key invariant is that region heap allocations remain valid for all
-//! tasks owned by the region. Since tasks cannot outlive their owning region
-//! (structured concurrency guarantee), `RRef`s held by tasks are always valid
-//! while those tasks are running.
+//! Region-owned tasks and finalizers keep their data available until they
+//! finish and the region reaches quiescence. Copies of an `RRef` can escape
+//! that scope, but do not retain ownership: later access refuses if the
+//! allocation's region has closed or been removed.
 //!
 //! # Example
 //!
-//! ```ignore
-//! // In region context
-//! let data = region.heap_alloc(vec![1, 2, 3]).expect("heap alloc");
-//! let rref = RRef::<Vec<i32>>::new(region_id, data);
+//! ```no_run
+//! use asupersync::{Cx, cx::ChildRegionSpec, types::RRefAccess};
 //!
-//! // Pass to spawned task
-//! spawn(async move {
-//!     // Access via region reference
-//!     let value = rref.get(&runtime_state, region_id)?;
-//!     println!("data: {:?}", value);
-//! });
+//! async fn region_data(cx: &Cx) {
+//!     let child = cx.open_child_region(ChildRegionSpec::inherit())
+//!         .await.expect("child admission");
+//!     let data = child.heap_alloc([1_u64, 2, 3]).expect("data admission");
+//!     let heap = child.heap().clone();
+//!     let mut task = child.cx().spawn(move |_| async move {
+//!         heap.rref_with(&data, |values| values.iter().sum::<u64>())
+//!             .expect("owned task retains its region data")
+//!     }).expect("task admission");
+//!     assert_eq!(task.join(cx).await.expect("task completes"), 6);
+//!     child.close().await.expect("data reclaimed");
+//! }
 //! ```
 //!
 //! # Safety
@@ -47,7 +51,8 @@ use std::marker::PhantomData;
 /// A region-owned reference to heap-allocated data.
 ///
 /// `RRef<T>` allows tasks to hold references to data allocated in a region's
-/// heap. The reference is valid as long as the owning region is open.
+/// heap. Existing values remain accessible while the owning region drains
+/// and runs finalizers. Once it closes or is removed, access is refused.
 ///
 /// # Send/Sync
 ///
@@ -164,17 +169,17 @@ impl<T: Send + Sync + 'static> RRef<T> {
     /// the LabIoCap (asupersync-plm0gr) and ArenaIndex (asupersync-3zljmn)
     /// surfaces fixed earlier this session.
     ///
-    /// The constructor is now crate-internal: only the runtime's
-    /// runtime can mint an RRef, for a `HeapIndex` that a successful
-    /// `heap_alloc` returned. No production path does so yet: there
-    /// is no public region-heap allocation API (`asupersync-bi2462.39`).
+    /// The constructor is crate-internal. [`crate::cx::ChildRegion::heap_alloc`]
+    /// and [`crate::cx::RegionHeapAccess::try_alloc`] mint references only for
+    /// successfully admitted values. The underlying index also identifies its
+    /// heap, preventing equal numeric region IDs in separate runtimes from
+    /// resolving each other's allocations.
     ///
     /// Tests that need to construct an RRef (e.g., for table-lookup
     /// fixtures) opt in via the `test-internals` feature gate, which
     /// is enabled in the project's default feature set.
     #[inline]
     #[must_use]
-    #[allow(dead_code)]
     pub(crate) const fn new(region_id: RegionId, index: HeapIndex) -> Self {
         Self {
             region_id,

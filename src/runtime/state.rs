@@ -6825,6 +6825,10 @@ impl RuntimeState {
                 .region(child_region)
                 .expect("child region record was minted above")
                 .close_receipt_handle(),
+            heap: self
+                .region(child_region)
+                .expect("child region record was minted above")
+                .heap_access(),
         })
     }
 

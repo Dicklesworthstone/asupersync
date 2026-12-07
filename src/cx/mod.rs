@@ -112,6 +112,7 @@ pub use child_region::{
     ChildRegion, ChildRegionCloseOutcome, ChildRegionCloseReport, ChildRegionCompletion,
     ChildRegionError, ChildRegionOpening, ChildRegionSpec,
 };
+pub use crate::record::region::{RegionHeapAccess, RegionHeapAllocError, RegionHeapAllocFailure};
 pub(crate) use cx::CancelWakerToken;
 pub use cx::{
     BudgetStats, CapabilityLayerSnapshot, CapabilitySnapshot, CostBudgetStats, Cx,

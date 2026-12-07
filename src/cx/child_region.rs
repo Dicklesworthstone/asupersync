@@ -348,6 +348,7 @@ pub struct ChildRegion<Caps = crate::cx::cap::All> {
     cx: crate::cx::Cx<Caps>,
     close_notify: Arc<Mutex<RegionCloseState>>,
     close_receipt: Arc<Mutex<Option<crate::record::region::RegionCloseOutcome>>>,
+    heap: crate::record::region::RegionHeapAccess,
     gateway: Option<Arc<SpawnGateway>>,
     /// Set once a structured close has been requested for this handle
     /// ([`Self::close`]); defuses the [`Drop`] backstop so a completed close
@@ -440,6 +441,7 @@ impl<Caps> ChildRegion<Caps> {
             cx: admitted.cx.retype(),
             close_notify: admitted.close_notify,
             close_receipt: admitted.close_receipt,
+            heap: admitted.heap,
             gateway: handles,
             closed: false,
         }
@@ -464,6 +466,36 @@ impl<Caps> ChildRegion<Caps> {
     #[must_use]
     pub fn cx(&self) -> &crate::cx::Cx<Caps> {
         &self.cx
+    }
+
+    /// Access to data owned by this region, without borrowing runtime state.
+    ///
+    /// Clone this weak capability into child tasks or region finalizers and
+    /// use [`crate::types::RRefAccess`] to read allocated values. A retained
+    /// clone never delays region close or keeps the heap alive after close.
+    #[must_use]
+    pub fn heap(&self) -> &crate::record::region::RegionHeapAccess {
+        &self.heap
+    }
+
+    /// Allocates data reclaimed by this region's structured close.
+    ///
+    /// Admission uses the region's `max_heap_bytes` limit and accepts values
+    /// only while the region is open. On refusal the error returns the exact
+    /// submitted value. Allocation charges `size_of::<T>()`; separate backing
+    /// allocations of containers are not included. This is region-owned data,
+    /// not placement of a task future in the region heap.
+    ///
+    /// Values are destroyed before close is published. The existing close
+    /// path may hold runtime state/table locks while destroying values, so
+    /// destructors must not synchronously reacquire those locks through a
+    /// runtime API. Reentering [`Self::heap`]'s weak capability is supported
+    /// and refuses after close; see [`crate::cx::RegionHeapAccess`].
+    pub fn heap_alloc<T: Send + Sync + 'static>(
+        &self,
+        value: T,
+    ) -> Result<crate::types::RRef<T>, crate::record::region::RegionHeapAllocError<T>> {
+        self.heap.try_alloc(value)
     }
 
     /// Registers synchronous cleanup owned by this region.

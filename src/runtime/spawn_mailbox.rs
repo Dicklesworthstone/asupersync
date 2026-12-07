@@ -1755,6 +1755,7 @@ pub struct AdmittedRegion {
     pub(crate) cx: crate::cx::Cx,
     pub(crate) close_notify: Arc<Mutex<crate::record::region::RegionCloseState>>,
     pub(crate) close_receipt: Arc<Mutex<Option<crate::record::region::RegionCloseOutcome>>>,
+    pub(crate) heap: crate::record::region::RegionHeapAccess,
 }
 
 /// The sealed child region admission minted for one race branch

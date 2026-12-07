@@ -38,7 +38,8 @@
 //!
 //! 3. *Closing requires quiescence.* Each transition is guarded:
 //!    - `begin_close()`: sets state to `Closing`, after which all admission
-//!      paths (`add_task`, `add_child`, `try_reserve_obligation`, `heap_alloc`)
+//!      paths (`add_task`, `add_child`, `try_reserve_obligation`, and
+//!      `RegionHeapAccess::try_alloc`)
 //!      return `Err(AdmissionError::Closed)`. No new work can enter.
 //!    - `begin_drain()`: transitions `Closing → Draining` only when invoked.
 //!      The runtime invokes this only after propagating cancel to all children.
@@ -54,8 +55,9 @@
 //!      `Err(AllocationInvalid)`.
 //!    - Within the same heap, `HeapIndex` carries a generation counter so
 //!      that slot reuse by a later allocation prevents access (intra-heap ABA
-//!      safety). Across different heaps or regions, `RRef` checks the region ID
-//!      to prevent cross-region access.
+//!      safety). An opaque heap identity rejects indices from other heaps,
+//!      including equal numeric region IDs in separate runtimes. `RRef` also
+//!      checks the owning region ID.
 //!
 //! 5. *Global counter conservation.* Every `alloc()` increments
 //!    `GLOBAL_ALLOC_COUNT` and every `dealloc()` / `reclaim_all()` / `Drop`
@@ -108,6 +110,27 @@ pub struct HeapStats {
 /// allowing tests to verify that region close reclaims all memory.
 static GLOBAL_ALLOC_COUNT: AtomicU64 = AtomicU64::new(0);
 
+// RegionIds and slot generations are local to a runtime. A copied HeapIndex
+// must not resolve against an unrelated heap whose first slot has the same
+// index, generation and type. Keep this namespace opaque in diagnostics; it
+// is an ownership discriminator, not a replay-visible allocation identifier.
+static NEXT_HEAP_NAMESPACE: AtomicU64 = AtomicU64::new(1);
+
+fn next_heap_namespace(counter: &AtomicU64) -> Option<u64> {
+    counter
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+            next.checked_add(1)
+        })
+        .ok()
+}
+
+/// Failure before a heap allocation takes ownership of its value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeapAllocationFailure {
+    NamespaceExhausted,
+    CapacityExhausted,
+}
+
 /// Returns the current global allocation count.
 ///
 /// Useful for tests to verify memory reclamation.
@@ -116,15 +139,28 @@ pub fn global_alloc_count() -> u64 {
     GLOBAL_ALLOC_COUNT.load(Ordering::Relaxed)
 }
 
-/// An index into the region heap with a generation counter.
+/// An index into one region heap with a generation counter.
 ///
 /// This provides a stable handle to an allocation that doesn't expose
-/// memory addresses, maintaining determinism.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// memory addresses. Equality and hashing also include an opaque heap
+/// identity, so equal slot numbers in distinct heaps never alias. Diagnostics
+/// retain only the replay-stable slot, generation and type fields.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HeapIndex {
     index: u32,
     generation: u32,
     type_id: TypeId,
+    namespace: u64,
+}
+
+impl std::fmt::Debug for HeapIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeapIndex")
+            .field("index", &self.index)
+            .field("generation", &self.generation)
+            .field("type_id", &self.type_id)
+            .finish()
+    }
 }
 
 impl HeapIndex {
@@ -189,6 +225,9 @@ pub struct RegionHeap {
     len: usize,
     /// Allocation statistics.
     stats: HeapStats,
+    /// Assigned only when the first allocation is admitted. Zero is never
+    /// issued in an index, and reclamation does not change the namespace.
+    namespace: u64,
 }
 
 /// Next generation for a freed slot, or `None` when the slot must be retired.
@@ -228,6 +267,7 @@ impl RegionHeap {
             free_head: None,
             len: 0,
             stats: HeapStats::default(),
+            namespace: 0,
         }
     }
 
@@ -256,8 +296,32 @@ impl RegionHeap {
     ///
     /// # Panics
     ///
-    /// Panics if the heap exceeds `u32::MAX` allocations.
+    /// Panics if the heap exceeds `u32::MAX` allocations or the process-wide
+    /// heap namespace is exhausted.
     pub fn alloc<T: Send + Sync + 'static>(&mut self, value: T) -> HeapIndex {
+        match self.try_alloc(value) {
+            Ok(index) => index,
+            Err((failure, _value)) => panic!("region heap allocation failed: {failure:?}"),
+        }
+    }
+
+    /// Admits an allocation without dropping a rejected caller value. All
+    /// finite-identity checks precede boxing and mutation of the heap.
+    pub(crate) fn try_alloc<T: Send + Sync + 'static>(
+        &mut self,
+        value: T,
+    ) -> Result<HeapIndex, (HeapAllocationFailure, T)> {
+        if self.free_head.is_none() && u32::try_from(self.slots.len()).is_err() {
+            return Err((HeapAllocationFailure::CapacityExhausted, value));
+        }
+        let namespace = if self.namespace == 0 {
+            let Some(namespace) = next_heap_namespace(&NEXT_HEAP_NAMESPACE) else {
+                return Err((HeapAllocationFailure::NamespaceExhausted, value));
+            };
+            namespace
+        } else {
+            self.namespace
+        };
         let size_hint = std::mem::size_of::<T>();
         let type_id = TypeId::of::<T>();
         let entry_value: Box<dyn Any + Send + Sync> = Box::new(value);
@@ -283,6 +347,7 @@ impl RegionHeap {
                         index: free_index,
                         generation: generation_value,
                         type_id,
+                        namespace,
                     }
                 }
                 HeapSlot::Occupied(_) => unreachable!("free list pointed to occupied slot"),
@@ -299,10 +364,12 @@ impl RegionHeap {
                 index,
                 generation: 0,
                 type_id,
+                namespace,
             }
         };
 
         // Update statistics only after slot insertion succeeds.
+        self.namespace = namespace;
         self.len += 1;
         self.stats.allocations += 1;
         self.stats.live += 1;
@@ -310,7 +377,7 @@ impl RegionHeap {
         self.stats.bytes_live += size_hint as u64;
         GLOBAL_ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
 
-        heap_index
+        Ok(heap_index)
     }
 
     /// Returns a reference to the value at the given index.
@@ -321,7 +388,7 @@ impl RegionHeap {
     /// - The type doesn't match
     #[must_use]
     pub fn get<T: 'static>(&self, index: HeapIndex) -> Option<&T> {
-        if TypeId::of::<T>() != index.type_id {
+        if index.namespace != self.namespace || TypeId::of::<T>() != index.type_id {
             return None;
         }
 
@@ -340,7 +407,7 @@ impl RegionHeap {
     /// - The slot is vacant
     /// - The type doesn't match
     pub fn get_mut<T: 'static>(&mut self, index: HeapIndex) -> Option<&mut T> {
-        if TypeId::of::<T>() != index.type_id {
+        if index.namespace != self.namespace || TypeId::of::<T>() != index.type_id {
             return None;
         }
 
@@ -355,6 +422,9 @@ impl RegionHeap {
     /// Checks if an index is valid (points to a live allocation).
     #[must_use]
     pub fn contains(&self, index: HeapIndex) -> bool {
+        if index.namespace != self.namespace {
+            return false;
+        }
         match self.slots.get(index.index as usize) {
             Some(HeapSlot::Occupied(entry)) => entry.generation == index.generation,
             _ => false,
@@ -369,6 +439,9 @@ impl RegionHeap {
     ///
     /// Returns `true` if the index was valid and the value was deallocated.
     pub fn dealloc(&mut self, index: HeapIndex) -> bool {
+        if index.namespace != self.namespace {
+            return false;
+        }
         let Some(slot) = self.slots.get_mut(index.index as usize) else {
             return false;
         };
