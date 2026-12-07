@@ -31,6 +31,11 @@
       "import": "./dist/fetch-events.js",
       "default": "./dist/fetch-events.js"
     },
+    "./uploads": {
+      "types": "./dist/fetch-multipart.d.ts",
+      "import": "./dist/fetch-multipart.js",
+      "default": "./dist/fetch-multipart.js"
+    },
     "./batch": {
       "types": "./dist/fetch-batch.d.ts",
       "import": "./dist/fetch-batch.js",
