@@ -6,9 +6,13 @@
 use asupersync::channel::oneshot;
 use asupersync::cx::{ChildRegionSpec, Cx};
 use asupersync::observability::TaskInspectorConfig;
-use asupersync::runtime::{JoinError, RootDrainOutcome, Runtime, RuntimeBuilder, yield_now};
+use asupersync::runtime::blocking_pool::{BlockingAdmissionPolicy, BlockingSpawnErrorKind};
+use asupersync::runtime::{
+    DrainedBlockingSubmitError, JoinError, RootDrainOutcome, Runtime, RuntimeBuilder, yield_now,
+};
 use asupersync::types::{Budget, CancelKind, CancelReason};
 use std::future::{Future, poll_fn};
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::task::Poll;
@@ -735,5 +739,344 @@ fn cancellable_drained_join_ready_result_precedes_caller_cancellation() {
             });
             drained(&runtime);
         }
+    });
+}
+
+fn charged_runtime(workers: usize) -> Runtime {
+    let builder = if workers == 1 {
+        RuntimeBuilder::current_thread()
+    } else {
+        RuntimeBuilder::new().worker_threads(workers)
+    };
+    builder
+        .blocking_threads(1, 1)
+        .blocking_admission_policy(BlockingAdmissionPolicy::BoundedBytes {
+            max_queued: NonZeroUsize::new(2).unwrap(),
+            max_live_bytes: NonZeroUsize::new(65_536).unwrap(),
+        })
+        .build()
+        .unwrap()
+}
+
+#[test]
+fn charged_drained_scope_keeps_bytes_and_result_through_running_cancellation() {
+    bounded(|| {
+        for workers in [1, 2] {
+            let runtime = charged_runtime(workers);
+            let pool = runtime.blocking_handle().unwrap();
+            runtime.block_on(async {
+                let cx = Cx::current().unwrap();
+                let region = cx
+                    .open_child_region(ChildRegionSpec::inherit())
+                    .await
+                    .unwrap();
+                let expected_region = region.region_id();
+                let scope = region.cx().scope();
+                let bytes = vec![7_u8; 4096];
+                let declared = bytes.capacity();
+                let (started, mut start) = oneshot::channel();
+                let (release, wait_release) = mpsc::channel();
+                let mut task = cx
+                    .submit_blocking_drained_charged_in(&scope, declared, move |child| {
+                        assert_eq!(child.region_id(), expected_region);
+                        started.send_blocking(()).unwrap();
+                        wait_release.recv_timeout(Duration::from_secs(10)).unwrap();
+                        assert!(child.checkpoint().is_err());
+                        bytes.len()
+                    })
+                    .await
+                    .unwrap();
+                start.recv(&cx).await.unwrap();
+                assert_eq!(pool.charged_declared_bytes(), declared);
+                assert!(pool.charged_storage_bytes() > 0);
+                let observer = Cx::detached_cancel_context();
+                let reason = CancelReason::user("interrupt charged join");
+                observer.cancel_with_reason(reason.clone());
+                assert_eq!(
+                    task.join_cancellable(&observer).await,
+                    Err(JoinError::Cancelled(reason))
+                );
+                assert!(!task.is_finished());
+                let mut closing = Box::pin(region.close());
+                poll_fn(|poll_cx| {
+                    assert!(closing.as_mut().poll(poll_cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                assert_eq!(pool.charged_declared_bytes(), declared);
+                release.send(()).unwrap();
+                closing.await.unwrap();
+                assert_eq!(task.join().await.unwrap(), 4096);
+                assert_eq!(pool.charged_bytes(), 0);
+                assert_eq!(pool.quarantined_bytes(), 0);
+            });
+            drained(&runtime);
+        }
+    });
+}
+
+#[test]
+fn dropping_byte_saturated_submission_keeps_captures_owned_until_pool_disposal() {
+    bounded(|| {
+        for workers in [1, 2] {
+            let runtime = charged_runtime(workers);
+            let pool = runtime.blocking_handle().unwrap();
+            let (occupied, wait_occupied) = mpsc::channel();
+            let (release_pool, pool_gate) = mpsc::channel();
+            let occupying_bytes = vec![0_u8; 50_000];
+            let occupying = pool
+                .try_spawn_charged(
+                    move || {
+                        occupied.send(()).unwrap();
+                        pool_gate.recv_timeout(Duration::from_secs(10)).unwrap();
+                        drop(occupying_bytes);
+                    },
+                    50_000,
+                )
+                .unwrap();
+            wait_occupied.recv_timeout(Duration::from_secs(5)).unwrap();
+            let initial_charge = pool.charged_bytes();
+            let (capture, dropping, release_drop, dropped) = parked_drop();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let called = Arc::clone(&calls);
+            let bytes = vec![1_u8; 20_000];
+            runtime.block_on(async {
+                let cx = Cx::current().unwrap();
+                let mut submission = Box::pin(cx.submit_blocking_drained_charged(
+                    bytes.capacity(),
+                    move |_| {
+                        called.fetch_add(1, Ordering::SeqCst);
+                        drop(capture);
+                        bytes.len()
+                    },
+                ));
+                poll_fn(|poll_cx| {
+                    assert!(submission.as_mut().poll(poll_cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                let inspector = runtime.task_inspector(TaskInspectorConfig::default());
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !inspector
+                    .by_region(cx.region_id())
+                    .iter()
+                    .any(|task| task.id != cx.task_id() && task.poll_count > 0)
+                {
+                    assert!(
+                        Instant::now() < deadline,
+                        "controller reaches byte admission"
+                    );
+                    yield_now().await;
+                }
+                assert_eq!(
+                    pool.pending_count(),
+                    0,
+                    "queue has room; bytes are saturated"
+                );
+                assert_eq!(pool.charged_bytes(), initial_charge);
+                drop(submission);
+            });
+            assert_owned_timeout(&runtime);
+            assert_eq!(dropped.load(Ordering::SeqCst), 0);
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            release_pool.send(()).unwrap();
+            dropping.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(pool.charged_declared_bytes(), 20_000);
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                0,
+                "cancelled job never starts"
+            );
+            assert_owned_timeout(&runtime);
+            release_drop.send(()).unwrap();
+            drained(&runtime);
+            assert!(occupying.wait_timeout(Duration::from_secs(1)));
+            assert_eq!(dropped.load(Ordering::SeqCst), 1);
+            assert_eq!(pool.charged_bytes(), 0);
+        }
+    });
+}
+
+#[test]
+fn charged_drained_panic_waits_for_payload_destruction_before_join_and_byte_release() {
+    bounded(|| {
+        for workers in [1, 2] {
+            let runtime = charged_runtime(workers);
+            let pool = runtime.blocking_handle().unwrap();
+            let (payload, dropping, release_drop, dropped) = parked_drop();
+            let bytes = vec![2_u8; 4096];
+            let handle = runtime.handle();
+            let mut task = runtime
+                .block_on(handle.submit_blocking_drained_charged(
+                    bytes.capacity(),
+                    move |_| -> () { std::panic::panic_any((payload, bytes)) },
+                ))
+                .unwrap();
+            dropping.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(pool.charged_declared_bytes(), 4096);
+            assert!(!task.is_finished());
+            runtime.block_on(async {
+                let mut joining = Box::pin(task.join());
+                poll_fn(|poll_cx| {
+                    assert!(joining.as_mut().poll(poll_cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+            });
+            assert_owned_timeout(&runtime);
+            assert_eq!(dropped.load(Ordering::SeqCst), 0);
+            release_drop.send(()).unwrap();
+            drained(&runtime);
+            assert!(matches!(
+                futures_lite::future::block_on(task.join()),
+                Err(JoinError::Panicked(payload)) if payload.message() == "unknown panic"
+            ));
+            assert_eq!(dropped.load(Ordering::SeqCst), 1);
+            assert_eq!(pool.charged_bytes(), 0);
+            assert_eq!(pool.quarantined_bytes(), 0);
+        }
+    });
+}
+
+struct QuarantinedPayload {
+    bytes: Vec<u8>,
+    drops: Arc<AtomicUsize>,
+}
+
+impl Drop for QuarantinedPayload {
+    fn drop(&mut self) {
+        self.drops.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(self.bytes.len(), 32_768);
+        panic!("charged payload destructor sentinel");
+    }
+}
+
+struct PanickingChargedResult {
+    bytes: Vec<u8>,
+    result_drops: Arc<AtomicUsize>,
+    payload_drops: Arc<AtomicUsize>,
+}
+
+impl Drop for PanickingChargedResult {
+    fn drop(&mut self) {
+        self.result_drops.fetch_add(1, Ordering::SeqCst);
+        std::panic::panic_any(QuarantinedPayload {
+            bytes: std::mem::take(&mut self.bytes),
+            drops: Arc::clone(&self.payload_drops),
+        });
+    }
+}
+
+#[test]
+fn charged_abandoned_result_panic_quarantines_the_reservation_exactly_once() {
+    bounded(|| {
+        for workers in [1, 2] {
+            let runtime = charged_runtime(workers);
+            let pool = runtime.blocking_handle().unwrap();
+            let result_drops = Arc::new(AtomicUsize::new(0));
+            let payload_drops = Arc::new(AtomicUsize::new(0));
+            let result = PanickingChargedResult {
+                bytes: vec![3_u8; 32_768],
+                result_drops: Arc::clone(&result_drops),
+                payload_drops: Arc::clone(&payload_drops),
+            };
+            let (started, wait_started) = mpsc::channel();
+            let (release, wait_release) = mpsc::channel();
+            let task = runtime
+                .block_on(runtime.submit_blocking_drained_charged(
+                    result.bytes.capacity(),
+                    move |_| {
+                        started.send(()).unwrap();
+                        wait_release.recv_timeout(Duration::from_secs(10)).unwrap();
+                        result
+                    },
+                ))
+                .unwrap();
+            wait_started.recv_timeout(Duration::from_secs(5)).unwrap();
+            let reserved = pool.charged_bytes();
+            assert!(reserved >= 32_768);
+            drop(task);
+            release.send(()).unwrap();
+            let error = runtime
+                .block_on(runtime.submit_blocking_drained_charged(40_000, |_| -> u8 {
+                    panic!("quarantined byte capacity must not admit this job")
+                }))
+                .unwrap_err();
+            assert!(matches!(
+                error,
+                DrainedBlockingSubmitError::Admission(BlockingSpawnErrorKind::ByteBudgetQuarantined)
+            ));
+            assert_eq!(result_drops.load(Ordering::SeqCst), 1);
+            assert_eq!(payload_drops.load(Ordering::SeqCst), 1);
+            assert_eq!(pool.quarantined_bytes(), reserved);
+            assert_eq!(pool.charged_bytes(), reserved);
+            drained(&runtime);
+        }
+    });
+}
+
+struct CountedChargedCapture {
+    drops: Arc<AtomicUsize>,
+    panic_on_drop: bool,
+}
+
+impl Drop for CountedChargedCapture {
+    fn drop(&mut self) {
+        self.drops.fetch_add(1, Ordering::SeqCst);
+        assert!(!self.panic_on_drop, "refused charged capture sentinel");
+    }
+}
+
+#[test]
+fn charged_drained_refusal_reports_policy_and_capture_panics_without_a_charge() {
+    bounded(|| {
+        for panic_on_drop in [false, true] {
+            let runtime = charged_runtime(1);
+            let pool = runtime.blocking_handle().unwrap();
+            let drops = Arc::new(AtomicUsize::new(0));
+            let capture = CountedChargedCapture {
+                drops: Arc::clone(&drops),
+                panic_on_drop,
+            };
+            let error = runtime
+                .block_on(runtime.submit_blocking_drained_charged(
+                    usize::MAX,
+                    move |_| -> u8 {
+                        drop(capture);
+                        panic!("oversized charged closure must not execute");
+                    },
+                ))
+                .unwrap_err();
+            if panic_on_drop {
+                assert!(matches!(
+                    error,
+                    DrainedBlockingSubmitError::Task(JoinError::Panicked(payload))
+                        if payload.message() == "refused charged capture sentinel"
+                ));
+            } else {
+                assert!(matches!(
+                    error,
+                    DrainedBlockingSubmitError::Admission(BlockingSpawnErrorKind::ChargeTooLarge)
+                ));
+            }
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+            assert_eq!(pool.charged_bytes(), 0);
+            drained(&runtime);
+        }
+        let runtime = RuntimeBuilder::current_thread()
+            .blocking_threads(1, 1)
+            .blocking_admission_policy(BlockingAdmissionPolicy::Forbidden)
+            .build()
+            .unwrap();
+        let error = runtime
+            .block_on(runtime.submit_blocking_drained_charged(0, |_| -> u8 {
+                panic!("forbidden blocking work must not execute")
+            }))
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            DrainedBlockingSubmitError::Admission(BlockingSpawnErrorKind::Forbidden)
+        ));
+        drained(&runtime);
     });
 }

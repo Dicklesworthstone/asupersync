@@ -5810,6 +5810,31 @@ impl Runtime {
             .spawn_blocking_drained(f)
     }
 
+    /// Admit charged blocking work owned by this runtime's root region.
+    ///
+    /// Waits for queue and byte capacity and reports permanent pool refusal
+    /// explicitly. Root drain retains the controller through capture and
+    /// panic-payload destruction and pool byte retirement, including after
+    /// the submission or returned handle is dropped. See
+    /// [`crate::cx::Cx::submit_blocking_drained_charged`] for the charge and
+    /// cancellation contract.
+    pub async fn submit_blocking_drained_charged<F, T>(
+        &self,
+        declared_heap_bytes: usize,
+        f: F,
+    ) -> Result<
+        crate::runtime::spawn_blocking::DrainedBlockingHandle<T>,
+        crate::runtime::DrainedBlockingSubmitError,
+    >
+    where
+        F: FnOnce(crate::cx::Cx) -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        self.request_cx_with_budget(Budget::INFINITE)
+            .submit_blocking_drained_charged(declared_heap_bytes, f)
+            .await
+    }
+
     /// Returns a handle to the blocking pool, if configured.
     #[must_use]
     pub fn blocking_handle(&self) -> Option<crate::runtime::blocking_pool::BlockingPoolHandle> {
@@ -6223,6 +6248,27 @@ impl RuntimeHandle {
     {
         self.try_request_cx_with_budget(Budget::INFINITE)?
             .spawn_blocking_drained(f)
+    }
+
+    /// Root-region-owned counterpart of
+    /// [`Runtime::submit_blocking_drained_charged`]. A stale runtime handle
+    /// returns a spawn error; the controller retains root ownership after
+    /// this handle or the pending submission is dropped.
+    pub async fn submit_blocking_drained_charged<F, T>(
+        &self,
+        declared_heap_bytes: usize,
+        f: F,
+    ) -> Result<
+        crate::runtime::spawn_blocking::DrainedBlockingHandle<T>,
+        crate::runtime::DrainedBlockingSubmitError,
+    >
+    where
+        F: FnOnce(crate::cx::Cx) -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        self.try_request_cx_with_budget(Budget::INFINITE)?
+            .submit_blocking_drained_charged(declared_heap_bytes, f)
+            .await
     }
 }
 

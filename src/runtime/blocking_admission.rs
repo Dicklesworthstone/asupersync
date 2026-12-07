@@ -30,8 +30,8 @@
 //! heap shared through `Arc`s are not counted).
 
 use super::{
-    BlockingPool, BlockingPoolHandle, BlockingPoolInner, BlockingTask, BlockingTaskCompletion,
-    BlockingTaskHandle, enqueue_task_locked, maybe_spawn_thread_on_inner,
+    BlockingPanicReport, BlockingPool, BlockingPoolHandle, BlockingPoolInner, BlockingTask,
+    BlockingTaskCompletion, BlockingTaskHandle, enqueue_task_locked, maybe_spawn_thread_on_inner,
 };
 use crate::sync::pl::Mutex;
 use std::collections::BTreeMap;
@@ -576,6 +576,20 @@ fn try_spawn<F>(
 where
     F: FnOnce() + Send + 'static,
 {
+    try_spawn_observed(inner, work, priority, preferred_cohort, declared, None)
+}
+
+fn try_spawn_observed<F>(
+    inner: &Arc<BlockingPoolInner>,
+    work: F,
+    priority: u8,
+    preferred_cohort: Option<usize>,
+    declared: Option<usize>,
+    panic_report: Option<&BlockingPanicReport>,
+) -> Result<BlockingTaskHandle, BlockingSpawnError<F>>
+where
+    F: FnOnce() + Send + 'static,
+{
     let request = declared.map(ByteRequest::of::<F>);
     let guard = inner.mutex.lock();
     if let Some(kind) = inner.admission.refusal(inner, request) {
@@ -592,7 +606,9 @@ where
         .map(|request| inner.admission.reserve(request));
     let work: Box<dyn FnOnce() + Send + 'static> = Box::new(work);
     let cancelled = Arc::new(AtomicBool::new(false));
-    let completion = Arc::new(BlockingTaskCompletion::new(inner.time_getter));
+    let mut completion = BlockingTaskCompletion::new(inner.time_getter);
+    completion.panic_report = panic_report.cloned();
+    let completion = Arc::new(completion);
     let handle = BlockingTaskHandle {
         task_id: inner.next_task_id.fetch_add(1, Ordering::Relaxed),
         cancelled: Arc::clone(&cancelled),
@@ -780,6 +796,9 @@ pub struct BlockingSubmission<F> {
     // Heap the submitter declared for the captures; reserved (with the closure's
     // storage) only at admission.
     declared: Option<usize>,
+    // Used only by the region-owned charged adapter. The original payload
+    // stays with the pool until it is destroyed or its charge is quarantined.
+    panic_report: Option<BlockingPanicReport>,
     // Allocated only if this submission must wait. Its stable, live allocation
     // is a unique key even after arbitrarily many waiter registrations.
     waiter_key: Option<Box<u8>>,
@@ -822,6 +841,7 @@ impl<F> BlockingSubmission<F> {
             priority,
             preferred_cohort,
             declared,
+            panic_report: None,
             waiter_key: None,
         }
     }
@@ -839,12 +859,13 @@ where
             .work
             .take()
             .expect("blocking submission polled after completion");
-        match try_spawn(
+        match try_spawn_observed(
             &this.pool.inner,
             work,
             this.priority,
             this.preferred_cohort,
             this.declared,
+            this.panic_report.as_ref(),
         ) {
             Ok(handle) => {
                 this.remove_waiter();
@@ -878,12 +899,13 @@ where
             .work
             .take()
             .expect("waiting submission retains its closure");
-        match try_spawn(
+        match try_spawn_observed(
             &this.pool.inner,
             work,
             this.priority,
             this.preferred_cohort,
             this.declared,
+            this.panic_report.as_ref(),
         ) {
             Ok(handle) => {
                 this.remove_waiter();
@@ -1180,6 +1202,29 @@ impl BlockingPoolHandle {
         F: FnOnce() + Send + 'static,
     {
         BlockingSubmission::new(self.clone(), work, 128, None, Some(declared_heap_bytes))
+    }
+
+    /// Charged admission for the structured adapter, with a diagnostic that
+    /// does not intercept the worker's payload disposal or byte retirement.
+    pub(crate) fn submit_charged_observed<F>(
+        &self,
+        work: F,
+        declared_heap_bytes: usize,
+        priority: u8,
+        panic_report: BlockingPanicReport,
+    ) -> BlockingSubmission<F>
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        let mut submission = BlockingSubmission::new(
+            self.clone(),
+            work,
+            priority,
+            None,
+            Some(declared_heap_bytes),
+        );
+        submission.panic_report = Some(panic_report);
+        submission
     }
 
     /// Closure storage plus declared heap of live jobs and of pinned reservations; see

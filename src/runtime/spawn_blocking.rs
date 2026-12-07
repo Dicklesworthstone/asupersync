@@ -37,6 +37,10 @@ use std::thread;
 mod fallback_admission;
 use fallback_admission::FallbackAdmission;
 
+mod charged;
+pub use charged::DrainedBlockingSubmitError;
+pub(crate) use charged::{drive_drained_blocking_charged, finish_charged_submission};
+
 /// A blocking operation whose runtime task retains ownership until the pool
 /// has finished the closure and destroyed its captures.
 ///

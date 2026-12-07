@@ -6216,6 +6216,108 @@ where
         ))
     }
 
+    /// Admit blocking work with an explicit heap charge while retaining
+    /// ownership in this Cx's region through actual pool retirement.
+    ///
+    /// This is the charged counterpart of [`Self::spawn_blocking_drained`].
+    /// It works with [`crate::runtime::blocking_pool::BlockingAdmissionPolicy::BoundedBytes`]
+    /// and waits for both queue capacity and byte capacity before returning
+    /// the handle. `declared_heap_bytes` describes heap owned by the closure's
+    /// captures behind pointers; use 0 when there is none. The pool separately
+    /// measures the entire queued closure's inline storage, including this
+    /// adapter. Shared heap, waiting submissions, runtime metadata, and a
+    /// result transferred to its live handle are outside the pool's bound.
+    /// The pending submission owns that handle before returning it. Once a
+    /// result is published to the live handle, dropping the submission or
+    /// handle destroys that caller-owned result on the caller's thread.
+    ///
+    /// Once this future is polled, its region owns a controller. Cancelling
+    /// or dropping the pending submission requests cancellation but retains
+    /// that controller: a saturated submission still waits for a pool worker
+    /// to destroy its captures. An admitted job retains its charge until its
+    /// closure, captures, and any panic payload retire. If a panic payload's
+    /// destructor panics, the pool quarantines its reservation. Joining the
+    /// returned handle and closing the region wait for that same boundary.
+    /// Running synchronous work must cooperate with its own `Cx` to stop.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::runtime::DrainedBlockingSubmitError`] distinguishes controller
+    /// spawn failure, permanent pool refusal, and caller cancellation or task
+    /// panic. A permanent refusal has no worker or byte reservation; its
+    /// captures are destroyed on the controller task before the refusal is
+    /// returned. The closure is never executed inline as a fallback.
+    pub async fn submit_blocking_drained_charged<F, R>(
+        &self,
+        declared_heap_bytes: usize,
+        f: F,
+    ) -> Result<
+        crate::runtime::spawn_blocking::DrainedBlockingHandle<R>,
+        crate::runtime::DrainedBlockingSubmitError,
+    >
+    where
+        F: FnOnce(Cx<Caps>) -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        let pool = self
+            .blocking_pool_handle()
+            .ok_or(crate::runtime::SpawnError::RuntimeUnavailable)?;
+        let state = crate::runtime::spawn_blocking::DrainedBlockingState::new();
+        let publication = Arc::clone(&state);
+        let (admitted, receipt) = crate::channel::oneshot::channel();
+        let task = self.spawn(move |child| {
+            crate::runtime::spawn_blocking::drive_drained_blocking_charged(
+                child,
+                pool,
+                declared_heap_bytes,
+                f,
+                publication,
+                admitted,
+            )
+        })?;
+        let handle = crate::runtime::spawn_blocking::DrainedBlockingHandle::new(task, state);
+        crate::runtime::spawn_blocking::finish_charged_submission(self, handle, receipt).await
+    }
+
+    /// Scope-targeting counterpart of [`Self::submit_blocking_drained_charged`].
+    ///
+    /// The controller belongs to `scope` and inherits its budgets; capability
+    /// and pool selection come from this Cx. Cancellation interrupts admission
+    /// waiting without allowing this scope to close over unfinished work.
+    pub async fn submit_blocking_drained_charged_in<F, R, P>(
+        &self,
+        scope: &crate::cx::Scope<'_, P>,
+        declared_heap_bytes: usize,
+        f: F,
+    ) -> Result<
+        crate::runtime::spawn_blocking::DrainedBlockingHandle<R>,
+        crate::runtime::DrainedBlockingSubmitError,
+    >
+    where
+        P: crate::types::Policy,
+        F: FnOnce(Cx<Caps>) -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        let pool = self
+            .blocking_pool_handle()
+            .ok_or(crate::runtime::SpawnError::RuntimeUnavailable)?;
+        let state = crate::runtime::spawn_blocking::DrainedBlockingState::new();
+        let publication = Arc::clone(&state);
+        let (admitted, receipt) = crate::channel::oneshot::channel();
+        let task = self.spawn_in(scope, move |child| {
+            crate::runtime::spawn_blocking::drive_drained_blocking_charged(
+                child,
+                pool,
+                declared_heap_bytes,
+                f,
+                publication,
+                admitted,
+            )
+        })?;
+        let handle = crate::runtime::spawn_blocking::DrainedBlockingHandle::new(task, state);
+        crate::runtime::spawn_blocking::finish_charged_submission(self, handle, receipt).await
+    }
+
     /// Spawns a `!Send` task into **this Cx's own region**, pinned to the
     /// current worker thread (br-asupersync-i9y5wb / A2.2a).
     ///

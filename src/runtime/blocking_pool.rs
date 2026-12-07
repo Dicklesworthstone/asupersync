@@ -169,7 +169,7 @@ fn join_thread_handles(handles: Vec<ThreadJoinHandle<()>>) {
 /// `panic_isolation`'s `discard_panic_payload`) and the result is `false`: what it still owns is unknown and not
 /// bounded by anything, so a caller that holds a byte reservation for it must not return the reservation
 /// ([`retire_charge`]).
-fn discard_panic_payload(payload: Box<dyn std::any::Any + Send>) -> bool {
+pub(crate) fn discard_panic_payload(payload: Box<dyn std::any::Any + Send>) -> bool {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(payload))) {
         Ok(()) => true,
         Err(secondary) => {
@@ -488,6 +488,11 @@ struct BlockingTask {
     charge: Option<admission::ByteCharge>,
 }
 
+/// An opt-in diagnostic for a region-owned adapter. The pool retains custody
+/// of the original panic payload and its byte charge; only its message leaves
+/// the worker before payload destruction has completed.
+pub(crate) type BlockingPanicReport = Arc<Mutex<Option<crate::types::PanicPayload>>>;
+
 /// Completion tracking for a blocking task.
 struct BlockingTaskCompletion {
     /// Whether the task has completed.
@@ -499,6 +504,8 @@ struct BlockingTaskCompletion {
     mutex: Mutex<Option<Waker>>,
     /// Time source for timeout accounting.
     time_getter: TimeGetter,
+    /// Optional diagnostic sink; never contains the user-owned panic payload.
+    panic_report: Option<BlockingPanicReport>,
 }
 
 impl BlockingTaskCompletion {
@@ -508,7 +515,18 @@ impl BlockingTaskCompletion {
             condvar: Condvar::new(),
             mutex: Mutex::new(None),
             time_getter,
+            panic_report: None,
         }
+    }
+
+    fn discard_task_panic(&self, payload: Box<dyn std::any::Any + Send>) -> bool {
+        if let Some(report) = self.panic_report.as_ref() {
+            let diagnostic = crate::types::PanicPayload::new(crate::cx::scope::payload_to_string(
+                &payload,
+            ));
+            *report.lock() = Some(diagnostic);
+        }
+        discard_panic_payload(payload)
     }
 
     fn signal_done(&self) {
@@ -1603,7 +1621,7 @@ impl StrandedBlockingTasks {
             let resolved =
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(work))) {
                     Ok(()) => true,
-                    Err(payload) => discard_panic_payload(payload),
+                    Err(payload) => completion.discard_task_panic(payload),
                 };
             retire_charge(charge, resolved);
             completion.signal_done();
@@ -1949,7 +1967,7 @@ fn blocking_worker_loop(inner: &BlockingPoolInner, assigned_cohort: Option<usize
                     move || drop(work),
                 )) {
                     Ok(()) => true,
-                    Err(payload) => discard_panic_payload(payload),
+                    Err(payload) => completion.discard_task_panic(payload),
                 };
                 inner.busy_threads.fetch_sub(1, Ordering::Relaxed);
                 // The closure, its captures, its box allocation and any payload are gone: only now do their bytes
@@ -1975,7 +1993,7 @@ fn blocking_worker_loop(inner: &BlockingPoolInner, assigned_cohort: Option<usize
             // instead of unwinding the worker and the jobs queued behind it, and pins the reservation.
             let resolved = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
                 Ok(()) => true,
-                Err(payload) => discard_panic_payload(payload),
+                Err(payload) => completion.discard_task_panic(payload),
             };
             inner.busy_threads.fetch_sub(1, Ordering::Relaxed);
 
