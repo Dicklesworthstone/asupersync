@@ -31,6 +31,13 @@ struct HashState {
     sha: Sha256,
     cid: ContentIdHasher,
     size: u64,
+    reused: Option<Box<ReusedVerification>>,
+}
+
+struct ReusedVerification {
+    guard: super::metadata::ReusedFileGuard,
+    size: u64,
+    sha256: [u8; 32],
 }
 
 impl HashState {
@@ -41,6 +48,23 @@ impl HashState {
             sha: Sha256::new(),
             cid: ContentId::streaming(),
             size: 0,
+            reused: None,
+        })
+    }
+
+    fn open_reused(path: PathBuf, size: u64, sha256: [u8; 32]) -> io::Result<Self> {
+        let (file, guard) = super::metadata::ReusedFileGuard::open_and_sync(path)?;
+        Ok(Self {
+            file: Some(file),
+            buffer: vec![0; MAX_BATCH_BYTES],
+            sha: Sha256::new(),
+            cid: ContentId::streaming(),
+            size: 0,
+            reused: Some(Box::new(ReusedVerification {
+                guard,
+                size,
+                sha256,
+            })),
         })
     }
 
@@ -51,6 +75,24 @@ impl HashState {
             self.sha.update(chunk);
             self.cid.update(chunk);
             self.size = self.size.saturating_add(filled as u64);
+            if let Some(reused) = &self.reused {
+                if self.size > reused.size {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "reused destination exceeds its manifest length",
+                    ));
+                }
+                if eof {
+                    reused.guard.check(file)?;
+                    let digest: [u8; 32] = self.sha.clone().finalize().into();
+                    if self.size != reused.size || digest != reused.sha256 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "reused destination content changed before proof",
+                        ));
+                    }
+                }
+            }
             if eof {
                 // Close the source on the pool worker, not the async worker.
                 self.file = None;
@@ -94,6 +136,25 @@ pub(super) async fn hash_file_batched(
         state = source_io::run(path, "fs::File::read", move || state.read_batch()).await?;
     }
     Ok(state.finish())
+}
+
+/// The no-op receive path needs durable bytes as well as a matching digest.
+/// Sync and hash the same descriptor, retaining the ordinary source job's
+/// cancellation/authority checks and bounded read batches.
+pub(super) async fn verify_reused_file_batched(
+    path: &Path,
+    size: u64,
+    sha256: [u8; 32],
+) -> Result<(), StreamingError> {
+    let owned_path = path.to_path_buf();
+    let mut state = source_io::run(path, "fs::File::sync_all", move || {
+        HashState::open_reused(owned_path, size, sha256)?.read_batch()
+    })
+    .await?;
+    while state.file.is_some() {
+        state = source_io::run(path, "fs::File::read", move || state.read_batch()).await?;
+    }
+    Ok(())
 }
 
 /// A short read is not EOF. Exhausting the attempt budget (including EINTR)

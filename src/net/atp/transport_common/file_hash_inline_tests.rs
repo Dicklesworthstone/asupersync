@@ -213,3 +213,93 @@ fn public_hash_preserves_path_errors_and_io_authority() {
         "restriction must not leak into the next caller"
     );
 }
+
+#[test]
+fn reused_file_verification_hashes_exact_bytes_in_bounded_batches() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("reused");
+    for length in [0, 1, MAX_BATCH_BYTES, 2 * MAX_BATCH_BYTES + 17] {
+        let bytes: Vec<u8> = (0..length).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let digest = Sha256::digest(&bytes).into();
+        let mut state = HashState::open_reused(path.clone(), length as u64, digest).unwrap();
+        let allocation = state.buffer.as_ptr();
+        assert_eq!(state.buffer.len(), MAX_BATCH_BYTES);
+        while state.file.is_some() {
+            let before = state.size;
+            state = state.read_batch().unwrap();
+            assert!(state.size - before <= MAX_BATCH_BYTES as u64);
+            assert_eq!(state.buffer.as_ptr(), allocation);
+        }
+        assert_eq!(state.size, length as u64);
+        futures_lite::future::block_on(verify_reused_file_batched(&path, length as u64, digest))
+            .unwrap();
+    }
+}
+
+#[test]
+fn reused_file_verification_refuses_wrong_manifest_length_or_digest() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("reused");
+    let bytes = b"durable but must match the manifest";
+    std::fs::write(&path, bytes).unwrap();
+    let digest: [u8; 32] = Sha256::digest(bytes).into();
+    let mut wrong_digest = digest;
+    wrong_digest[0] ^= 1;
+    for (size, expected) in [
+        (bytes.len() as u64 - 1, digest),
+        (bytes.len() as u64 + 1, digest),
+        (bytes.len() as u64, wrong_digest),
+    ] {
+        let error =
+            futures_lite::future::block_on(verify_reused_file_batched(&path, size, expected))
+                .unwrap_err();
+        assert!(error.message().contains("reused destination"));
+        assert!(error.message().contains(&path.display().to_string()));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn reused_file_verification_rejects_mutation_after_the_synced_batch() {
+    use std::io::{Seek as _, Write as _};
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("reused");
+    let bytes = vec![0x71; MAX_BATCH_BYTES + 17];
+    std::fs::write(&path, &bytes).unwrap();
+    let digest: [u8; 32] = Sha256::digest(&bytes).into();
+    let state = HashState::open_reused(path.clone(), bytes.len() as u64, digest)
+        .unwrap()
+        .read_batch()
+        .unwrap();
+    assert_eq!(state.size, MAX_BATCH_BYTES as u64);
+    assert!(state.file.is_some());
+    let mut writer = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    // Modify bytes already hashed. The final digest alone would still match;
+    // the retained descriptor's change metadata must reject this proof.
+    writer.seek(io::SeekFrom::Start(0)).unwrap();
+    writer.write_all(b"x").unwrap();
+    let later = writer.metadata().unwrap().modified().unwrap() + std::time::Duration::from_secs(2);
+    writer.set_modified(later).unwrap();
+    let result = state.read_batch();
+    assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::InvalidData));
+}
+
+#[test]
+fn reused_file_verification_keeps_the_callers_io_authority() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("reused");
+    let bytes = b"payload";
+    std::fs::write(&path, bytes).unwrap();
+    let digest = Sha256::digest(bytes).into();
+    let cx = crate::cx::Cx::for_testing().restrict::<crate::cx::cap::None>();
+    let error = futures_lite::future::block_on(cx.with_ambient(verify_reused_file_batched(
+        &path,
+        bytes.len() as u64,
+        digest,
+    )))
+    .unwrap_err();
+    assert!(error.message().contains("[ASUP-E009]"));
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
+}

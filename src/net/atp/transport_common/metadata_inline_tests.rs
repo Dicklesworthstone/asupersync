@@ -508,6 +508,94 @@ fn data_sync_refuses_fifo_and_symlink_without_opening_them() {
 }
 
 #[test]
+fn reused_sync_retains_the_verified_regular_file() {
+    use std::io::Read as _;
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("reused");
+    std::fs::write(&path, b"already present payload").unwrap();
+    let (mut file, guard) = ReusedFileGuard::open_and_sync(path.clone()).unwrap();
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).unwrap();
+    guard.check(&file).unwrap();
+    assert_eq!(bytes, b"already present payload");
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn reused_sync_propagates_a_real_kernel_sync_refusal() {
+    // Reading procfs succeeds, but fsync is unsupported. This must fail at
+    // the durability barrier even if a caller already verified its bytes.
+    let path = Path::new("/proc/version");
+    assert!(std::fs::symlink_metadata(path).unwrap().is_file());
+    assert!(!std::fs::read(path).unwrap().is_empty());
+    let error = ReusedFileGuard::open_and_sync(path.to_path_buf()).unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::EINVAL));
+}
+
+#[cfg(unix)]
+#[test]
+fn reused_sync_rejects_nonregular_leaves_without_waiting_for_a_writer() {
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("target");
+    std::fs::write(&target, b"target").unwrap();
+    let link = root.path().join("link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let fifo = root.path().join("fifo");
+    nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRUSR).unwrap();
+    for path in [link, fifo, root.path().to_path_buf()] {
+        let error = ReusedFileGuard::open_and_sync(path).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn reused_sync_guard_rejects_same_content_replacement_and_symlink() {
+    let root = tempfile::tempdir().unwrap();
+    for link in [false, true] {
+        let path = root.path().join(format!("reused-{link}"));
+        let replacement = root.path().join(format!("replacement-{link}"));
+        std::fs::write(&path, b"same bytes").unwrap();
+        std::fs::write(&replacement, b"same bytes").unwrap();
+        let (file, guard) = ReusedFileGuard::open_and_sync(path.clone()).unwrap();
+        if link {
+            let alias = root.path().join("alias");
+            std::os::unix::fs::symlink(&replacement, &alias).unwrap();
+            std::fs::rename(alias, &path).unwrap();
+        } else {
+            std::fs::rename(&replacement, &path).unwrap();
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"same bytes");
+        let error = guard.check(&file).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn reused_sync_preserves_readonly_and_denies_concurrent_data_mutation() {
+    let root = tempfile::tempdir().unwrap();
+    for readonly in [false, true] {
+        let path = root.path().join(format!("reused-{readonly}"));
+        std::fs::write(&path, b"durable data").unwrap();
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(readonly);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        let (file, guard) = ReusedFileGuard::open_and_sync(path.clone()).unwrap();
+        assert_eq!(file.metadata().unwrap().permissions().readonly(), readonly);
+        assert!(std::fs::OpenOptions::new().write(true).open(&path).is_err());
+        guard.check(&file).unwrap();
+        drop(file);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().readonly(),
+            readonly
+        );
+    }
+}
+
+#[test]
 fn transactional_regular_metadata_verifier_refuses_before_publication() {
     fn planted_refusal(
         _staging_path: &Path,

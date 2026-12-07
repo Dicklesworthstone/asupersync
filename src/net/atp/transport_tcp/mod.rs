@@ -5253,10 +5253,50 @@ where
             let base = safe_base_for_root_name(dest_dir, &manifest.root_name)?;
             reject_manifest_destination_link_prefixes(dest_dir, &base, &manifest).await?;
             let mut parent_syncs = DeferredParentSyncs::default();
+            // Reused bytes were not written by this receive. Sync and hash
+            // each actual destination before asserting durable commitment,
+            // retaining at most one native descriptor and bounded scratch.
+            for entry in &manifest.entries {
+                cx.checkpoint().map_err(|_| TransportError::Cancelled)?;
+                let path = if manifest.is_directory {
+                    join_relative(&base, &entry.rel_path)?
+                } else {
+                    base.clone()
+                };
+                let expected_sha = decode_hex_32(&entry.sha256_hex, "reused file SHA-256")?;
+                with_transport_timeout(
+                    cx,
+                    config.idle_timeout,
+                    "sync and verify delta noop destination",
+                    async {
+                        crate::net::atp::transport_common::metadata::verify_reused_regular_file(
+                            &path,
+                            entry.size,
+                            expected_sha,
+                        )
+                        .await?;
+                        let observed = read_entry_metadata(&path, &config.metadata_policy).await?;
+                        let expected = entry.metadata.clone().unwrap_or_default();
+                        if !receiver_materializable_metadata_matches(&expected, &observed) {
+                            return Err(TransportError::Integrity(
+                                "destination metadata changed before TCP delta no-op proof"
+                                    .to_string(),
+                            ));
+                        }
+                        Ok(())
+                    },
+                )
+                .await?;
+                if let Some(parent) = path.parent() {
+                    parent_syncs.create_dir_all(parent).await?;
+                }
+            }
+            cx.checkpoint().map_err(|_| TransportError::Cancelled)?;
             create_directory_metadata_paths(&base, &manifest, &mut parent_syncs).await?;
             parent_syncs.sync().await?;
             mirror_committed_manifest(cx, dest_dir, &manifest, config.mirror_policy).await?;
             apply_directory_metadata_best_effort(cx, &base, &manifest).await?;
+            cx.checkpoint().map_err(|_| TransportError::Cancelled)?;
             let receipt = ReceiveReceipt {
                 committed: true,
                 bytes_received: 0,

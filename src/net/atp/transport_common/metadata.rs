@@ -1083,6 +1083,113 @@ impl StagedFileSync {
     }
 }
 
+/// A reused destination's native handle remains open from data sync through
+/// the final bounded hash. This checks one file's observed identity and change
+/// metadata; callers still own the destination tree exclusively. It does not
+/// lock an entire tree or prevent later changes after verification returns.
+#[derive(Debug)]
+pub(super) struct ReusedFileGuard {
+    path: PathBuf,
+    original: std::fs::Metadata,
+}
+
+impl ReusedFileGuard {
+    pub(super) fn open_and_sync(path: PathBuf) -> io::Result<(std::fs::File, Self)> {
+        if !std::fs::symlink_metadata(&path)?.is_file() {
+            return Err(reused_file_changed());
+        }
+        #[cfg(not(windows))]
+        let file = open_staged_sync_handle(&path)?;
+        #[cfg(windows)]
+        let file = open_reused_sync_handle(&path)?;
+        let original = file.metadata()?;
+        let guard = Self { path, original };
+        guard.check(&file)?;
+        // Sync the descriptor that the caller will hash, never a later reopen
+        // of the destination path. A sync refusal prevents a committed Proof.
+        file.sync_all()?;
+        guard.check(&file)?;
+        Ok((file, guard))
+    }
+
+    pub(super) fn check(&self, file: &std::fs::File) -> io::Result<()> {
+        let held = file.metadata()?;
+        let named = std::fs::symlink_metadata(&self.path)?;
+        if !same_reused_file(&self.original, &held) || !same_reused_file(&self.original, &named) {
+            return Err(reused_file_changed());
+        }
+        Ok(())
+    }
+}
+
+fn reused_file_changed() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "reused destination is not the unchanged regular file synced for proof",
+    )
+}
+
+fn same_reused_file(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
+    if !before.is_file() || !after.is_file() || before.len() != after.len() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        before.dev() == after.dev()
+            && before.ino() == after.ino()
+            && before.mtime() == after.mtime()
+            && before.mtime_nsec() == after.mtime_nsec()
+            && before.ctime() == after.ctime()
+            && before.ctime_nsec() == after.ctime_nsec()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        // The held handle denies writes and deletion while it is open. Check
+        // attributes too, including reparse points, without following them.
+        !windows_attributes_contain_reparse_point(after.file_attributes())
+            && before.file_attributes() == after.file_attributes()
+            && before.creation_time() == after.creation_time()
+            && before.last_write_time() == after.last_write_time()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        matches!((before.modified(), after.modified()), (Ok(a), Ok(b)) if a == b)
+    }
+}
+
+#[cfg(windows)]
+fn open_reused_sync_handle(path: &Path) -> io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
+
+    let restore = clear_windows_readonly(path)?;
+    let opened = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path);
+    if let Some(restore) = restore {
+        restore.restore()?;
+    }
+    let file = opened?;
+    reject_windows_reparse_handle(&file.metadata()?)?;
+    Ok(file)
+}
+
+/// Sync and verify an existing regular destination before acknowledging reuse.
+/// One descriptor and a bounded scratch buffer remain owned across cancellable
+/// blocking-pool batches; no complete file is buffered or republished.
+pub(crate) async fn verify_reused_regular_file(
+    path: &Path,
+    size: u64,
+    sha256: [u8; 32],
+) -> Result<(), StreamingError> {
+    super::file_hash::verify_reused_file_batched(path, size, sha256).await
+}
+
 #[cfg(not(windows))]
 fn open_staged_sync_handle(path: &Path) -> io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
