@@ -294,6 +294,9 @@ pub(crate) enum SpawnCompletionPolicy {
     /// task-level attribution.
     PreserveAcknowledgedCancellationResult,
     CancellationDominant,
+    /// Soft blocking wrappers may retire while a pool closure is still running.
+    /// A pending pool wait is cancelled cooperatively at its wrapper boundary.
+    CancelPendingBlocking,
 }
 
 /// Classifies a successfully returned user value before terminal publication.
@@ -318,7 +321,8 @@ pub(crate) fn classify_spawn_completion<T>(
                     || !cancellation_acknowledged
                     || !cancellation_is_attributed
             }
-            SpawnCompletionPolicy::CancellationDominant => true,
+            SpawnCompletionPolicy::CancellationDominant
+            | SpawnCompletionPolicy::CancelPendingBlocking => true,
         };
         if cancellation_dominates {
             // v0.4.3 reported a closed result channel when its public
@@ -333,8 +337,8 @@ pub(crate) fn classify_spawn_completion<T>(
     Ok(value)
 }
 
-/// A user future's returned value plus the cancellation facts observed at its
-/// polling boundary.
+/// A user future's returned value and cancellation facts, or a soft blocking
+/// wrapper's interrupted wait.
 ///
 /// Cancellation state is always sampled at the terminal user-future poll. For
 /// the ordinary-spawn acknowledgement policy it is also sampled at the first
@@ -344,13 +348,16 @@ pub(crate) fn classify_spawn_completion<T>(
 /// classification boundary immediately after `Poll::Ready`, so an abort
 /// observed before that sample participates in classification while a later
 /// abort cannot rewrite it.
-pub(crate) struct ObservedSpawnCompletion<T> {
-    value: T,
-    policy: SpawnCompletionPolicy,
-    cancel_reason_at_completion: Option<CancelReason>,
-    cancelled_before_first_poll: bool,
-    cancellation_acknowledged: bool,
-    cancellation_requested_at_completion: bool,
+pub(crate) enum ObservedSpawnCompletion<T> {
+    Returned {
+        value: T,
+        policy: SpawnCompletionPolicy,
+        cancel_reason_at_completion: Option<CancelReason>,
+        cancelled_before_first_poll: bool,
+        cancellation_acknowledged: bool,
+        cancellation_requested_at_completion: bool,
+    },
+    Cancelled(CancelReason),
 }
 
 impl<T> ObservedSpawnCompletion<T> {
@@ -359,14 +366,24 @@ impl<T> ObservedSpawnCompletion<T> {
     /// user future's terminal poll. Once that snapshot is taken, a later abort
     /// cannot overwrite the already-classified value.
     pub(crate) fn classify(self) -> Result<T, JoinError> {
-        classify_spawn_completion(
-            self.policy,
-            self.cancelled_before_first_poll,
-            self.cancellation_acknowledged,
-            self.cancellation_requested_at_completion,
-            self.cancel_reason_at_completion,
-            self.value,
-        )
+        match self {
+            Self::Returned {
+                value,
+                policy,
+                cancel_reason_at_completion,
+                cancelled_before_first_poll,
+                cancellation_acknowledged,
+                cancellation_requested_at_completion,
+            } => classify_spawn_completion(
+                policy,
+                cancelled_before_first_poll,
+                cancellation_acknowledged,
+                cancellation_requested_at_completion,
+                cancel_reason_at_completion,
+                value,
+            ),
+            Self::Cancelled(reason) => Err(JoinError::Cancelled(reason)),
+        }
     }
 }
 
@@ -418,8 +435,17 @@ pub(crate) fn observe_spawn_completion<F, T>(
 where
     F: std::future::Future<Output = T>,
 {
+    // Keep the cancellation registration out of ordinary task storage. Only
+    // soft blocking wrappers allocate it; structured drains use their futures'
+    // own cooperative cancellation and always await actual retirement.
+    let cancellation = (policy == SpawnCompletionPolicy::CancelPendingBlocking).then(|| {
+        Box::new(crate::channel::OwnedCancelRegistration::new(
+            completion_cx.clone(),
+        ))
+    });
     SpawnCompletionObserver {
         future: Some(future),
+        cancellation,
         completion_cx,
         policy,
         cancelled_before_first_poll: None,
@@ -433,6 +459,7 @@ where
 // also supports the non-Send futures accepted by local spawn APIs.
 pub(crate) struct SpawnCompletionObserver<F> {
     future: Option<F>,
+    cancellation: Option<Box<crate::channel::OwnedCancelRegistration>>,
     completion_cx: Cx,
     policy: SpawnCompletionPolicy,
     cancelled_before_first_poll: Option<bool>,
@@ -441,6 +468,7 @@ pub(crate) struct SpawnCompletionObserver<F> {
 
 struct SpawnCompletionObserverProj<'a, F> {
     future: std::pin::Pin<&'a mut Option<F>>,
+    cancellation: &'a mut Option<Box<crate::channel::OwnedCancelRegistration>>,
     completion_cx: &'a mut Cx,
     policy: &'a mut SpawnCompletionPolicy,
     cancelled_before_first_poll: &'a mut Option<bool>,
@@ -454,6 +482,7 @@ impl<F> SpawnCompletionObserver<F> {
         let this = unsafe { self.get_unchecked_mut() };
         SpawnCompletionObserverProj {
             future: unsafe { std::pin::Pin::new_unchecked(&mut this.future) },
+            cancellation: &mut this.cancellation,
             completion_cx: &mut this.completion_cx,
             policy: &mut this.policy,
             cancelled_before_first_poll: &mut this.cancelled_before_first_poll,
@@ -474,9 +503,22 @@ impl<F: std::future::Future> std::future::Future for SpawnCompletionObserver<F> 
             this.policy,
             SpawnCompletionPolicy::PreserveAcknowledgedCancellationResult
         );
-        if track_cancellation_acknowledgement && this.cancelled_before_first_poll.is_none() {
+        if this.cancelled_before_first_poll.is_none()
+            && (track_cancellation_acknowledgement || this.cancellation.is_some())
+        {
             *this.cancelled_before_first_poll =
                 Some(this.completion_cx.inner.read().is_cancel_requested());
+            if this.cancellation.is_some()
+                && let Err(cancelled) = this.completion_cx.checkpoint()
+            {
+                // Do not dispatch an already-cancelled closure to the pool.
+                let reason = cancelled
+                    .cancel_reason()
+                    .cloned()
+                    .unwrap_or_else(|| CancelReason::user("blocking task cancelled"));
+                this.future.set(None);
+                return std::task::Poll::Ready(ObservedSpawnCompletion::Cancelled(reason));
+            }
         }
         let poll = this
             .future
@@ -484,6 +526,25 @@ impl<F: std::future::Future> std::future::Future for SpawnCompletionObserver<F> 
             .as_pin_mut()
             .expect("spawn completion observer polled after completion")
             .poll(poll_cx);
+        if poll.is_pending()
+            && let Some(cancellation) = this.cancellation.as_mut()
+        {
+            // Register before rechecking so cancellation is sufficient to wake
+            // a wrapper whose blocking closure never completes. A mask keeps
+            // this subscription live and redelivers the wake on unmask.
+            cancellation.refresh(poll_cx.waker());
+            if let Err(cancelled) = this.completion_cx.checkpoint() {
+                let reason = cancelled
+                    .cancel_reason()
+                    .cloned()
+                    .unwrap_or_else(|| CancelReason::user("blocking task cancelled"));
+                // Drop cancels a queued pool envelope. A claimed closure stays
+                // on its worker and owns destruction of its eventual result.
+                this.future.set(None);
+                cancellation.clear();
+                return std::task::Poll::Ready(ObservedSpawnCompletion::Cancelled(reason));
+            }
+        }
         let mut cancellation_requested_at_completion = false;
         let mut cancel_reason_at_completion = None;
         // Healthy tasks pay one stable atomic load rather than acquiring the
@@ -515,7 +576,7 @@ impl<F: std::future::Future> std::future::Future for SpawnCompletionObserver<F> 
             // Pin::set drops in place and supports !Unpin user futures.
             this.future.set(None);
         }
-        poll.map(|value| ObservedSpawnCompletion {
+        poll.map(|value| ObservedSpawnCompletion::Returned {
             value,
             policy: *this.policy,
             cancel_reason_at_completion,

@@ -5679,11 +5679,10 @@ where
         )
     }
 
-    /// Internal own-region variant for wrappers whose documented contract
-    /// discards a value produced after cancellation (for example,
-    /// [`Self::spawn_blocking`]).
-    fn spawn_cancellation_dominant<F, Fut>(
+    /// Internal own-region variant with an explicit terminal policy.
+    fn spawn_with_completion_policy<F, Fut>(
         &self,
+        completion_policy: crate::runtime::task_handle::SpawnCompletionPolicy,
         f: F,
     ) -> Result<crate::runtime::TaskHandle<Fut::Output>, crate::runtime::state::SpawnError>
     where
@@ -5703,7 +5702,7 @@ where
             self.capability_budget(),
             &gateway,
             &pending,
-            crate::runtime::task_handle::SpawnCompletionPolicy::CancellationDominant,
+            completion_policy,
             f,
         )
     }
@@ -5942,6 +5941,25 @@ where
         Fut: Future + Send + 'static,
         Fut::Output: Send + 'static,
     {
+        self.spawn_in_with_completion_policy(
+            scope,
+            crate::runtime::task_handle::SpawnCompletionPolicy::CancellationDominant,
+            f,
+        )
+    }
+
+    fn spawn_in_with_completion_policy<F, Fut, P>(
+        &self,
+        scope: &crate::cx::Scope<'_, P>,
+        completion_policy: crate::runtime::task_handle::SpawnCompletionPolicy,
+        f: F,
+    ) -> Result<crate::runtime::TaskHandle<Fut::Output>, crate::runtime::state::SpawnError>
+    where
+        P: crate::types::Policy,
+        F: FnOnce(Cx<Caps>) -> Fut + Send + 'static,
+        Fut: Future + Send + 'static,
+        Fut::Output: Send + 'static,
+    {
         let Some(gateway) = self.spawn_gateway_handle() else {
             return Err(crate::runtime::state::SpawnError::RuntimeUnavailable);
         };
@@ -5959,7 +5977,7 @@ where
             scope.capability_budget(),
             &gateway,
             &pending,
-            crate::runtime::task_handle::SpawnCompletionPolicy::CancellationDominant,
+            completion_policy,
             f,
         )
     }
@@ -6008,8 +6026,8 @@ where
     /// touching the `RuntimeState` lock (br-asupersync-wwyi9k / A2.2b).
     ///
     /// Admission runs through the same producer-side gateway as
-    /// [`Cx::spawn`], so the blocking work is owned by a real region task
-    /// (region close waits for it; pending-spawn accounting applies) and
+    /// [`Cx::spawn`], so its async wrapper is owned by a real region task
+    /// (region close waits for wrapper retirement; pending-spawn accounting applies) and
     /// the closure receives its own child [`Cx`] carrying this parent's
     /// inherited capabilities and budget. Execution dispatches to the
     /// runtime blocking pool when this context carries a pool handle;
@@ -6023,7 +6041,12 @@ where
     /// Cancelling the owning region cancels the *wrapper task*; a closure
     /// already running on the pool is not preempted (its result is
     /// discarded), matching the documented `spawn_blocking` semantics.
-    /// A panic inside the closure resolves the handle as
+    /// The pending pool wait observes cancellation, so an ordinary
+    /// [`TaskHandle::join`](crate::runtime::TaskHandle::join) receives
+    /// `JoinError::Cancelled` after wrapper retirement even if the closure
+    /// remains blocked. Use [`Self::spawn_blocking_drained`] when region close
+    /// must also wait for the closure and its captures to retire.
+    /// A panic observed from the closure resolves the handle as
     /// `JoinError::Panicked` and the task outcome as `Panicked`.
     ///
     /// # Errors
@@ -6051,15 +6074,18 @@ where
         {
             return Err(crate::runtime::state::SpawnError::RuntimeUnavailable);
         }
-        self.spawn_cancellation_dominant(move |child| async move {
-            match pool {
-                Some(pool) => {
-                    crate::runtime::spawn_blocking::spawn_blocking_on_pool(pool, move || f(child))
-                        .await
+        self.spawn_with_completion_policy(
+            crate::runtime::task_handle::SpawnCompletionPolicy::CancelPendingBlocking,
+            move |child| async move {
+                match pool {
+                    Some(pool) => {
+                        crate::runtime::spawn_blocking::spawn_blocking_on_pool(pool, move || f(child))
+                            .await
+                    }
+                    None => f(child),
                 }
-                None => f(child),
-            }
-        })
+            },
+        )
     }
 
     /// Spawns a blocking closure into **`scope`'s region** without touching
@@ -6068,7 +6094,9 @@ where
     /// The scope-targeting sibling of [`Cx::spawn_blocking`]: region
     /// ownership, budget, and pending-spawn accounting come from `scope`
     /// exactly as in [`Cx::spawn_in`]; pool dispatch and the deterministic
-    /// inline fallback match [`Cx::spawn_blocking`].
+    /// inline fallback match [`Cx::spawn_blocking`]. The wrapper's pending pool
+    /// wait responds to cancellation of the targeted region. Use
+    /// [`Self::spawn_blocking_drained_in`] for actual closure retirement.
     ///
     /// # Errors
     ///
@@ -6096,15 +6124,19 @@ where
         {
             return Err(crate::runtime::state::SpawnError::RuntimeUnavailable);
         }
-        self.spawn_in_cancellation_dominant(scope, move |child| async move {
-            match pool {
-                Some(pool) => {
-                    crate::runtime::spawn_blocking::spawn_blocking_on_pool(pool, move || f(child))
-                        .await
+        self.spawn_in_with_completion_policy(
+            scope,
+            crate::runtime::task_handle::SpawnCompletionPolicy::CancelPendingBlocking,
+            move |child| async move {
+                match pool {
+                    Some(pool) => {
+                        crate::runtime::spawn_blocking::spawn_blocking_on_pool(pool, move || f(child))
+                            .await
+                    }
+                    None => f(child),
                 }
-                None => f(child),
-            }
-        })
+            },
+        )
     }
 
     /// Spawn a blocking closure with a region-owned retirement wait.

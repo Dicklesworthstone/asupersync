@@ -176,6 +176,120 @@ fn completion_state_is_frozen_after_terminal_observation() {
 }
 
 #[test]
+fn soft_blocking_completion_releases_pending_wait_on_cancellation() {
+    struct PendingWait(Arc<std::sync::atomic::AtomicUsize>);
+    impl Future for PendingWait {
+        type Output = u8;
+
+        fn poll(self: std::pin::Pin<&mut Self>, _: &mut Context<'_>) -> Poll<u8> {
+            Poll::Pending
+        }
+    }
+    impl Drop for PendingWait {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    struct WakeCount(std::sync::atomic::AtomicUsize);
+    impl std::task::Wake for WakeCount {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    for masked in [false, true] {
+        let cx = test_cx();
+        let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wake_count = Arc::new(WakeCount(std::sync::atomic::AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&wake_count));
+        let mut task = Context::from_waker(&waker);
+        let mut operation = Box::pin(observe_spawn_completion(
+            PendingWait(Arc::clone(&dropped)),
+            cx.clone(),
+            SpawnCompletionPolicy::CancelPendingBlocking,
+        ));
+        assert!(operation.as_mut().poll(&mut task).is_pending());
+        let reason = CancelReason::user("blocked endpoint cancelled");
+        if masked {
+            cx.masked(|| {
+                cx.cancel_with_reason(reason.clone());
+                assert!(operation.as_mut().poll(&mut task).is_pending());
+                assert_eq!(dropped.load(Ordering::SeqCst), 0);
+            });
+        } else {
+            cx.cancel_with_reason(reason.clone());
+        }
+        assert!(wake_count.0.load(Ordering::SeqCst) > 0);
+        let Poll::Ready(terminal) = operation.as_mut().poll(&mut task) else {
+            panic!("cancellation must release the pending blocking wait");
+        };
+        assert_eq!(terminal.classify(), Err(JoinError::Cancelled(reason)));
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[test]
+fn soft_blocking_completion_skips_cancelled_dispatch_and_retains_poll_panics() {
+    let cx = test_cx();
+    let reason = CancelReason::user("cancel before dispatch");
+    cx.cancel_with_reason(reason.clone());
+    let calls = std::cell::Cell::new(0);
+    let skipped = std::future::poll_fn(|_| {
+        calls.set(calls.get() + 1);
+        Poll::Ready(9_u8)
+    });
+    let terminal = block_on(observe_spawn_completion(
+        skipped,
+        cx,
+        SpawnCompletionPolicy::CancelPendingBlocking,
+    ));
+    assert_eq!(terminal.classify(), Err(JoinError::Cancelled(reason)));
+    assert_eq!(calls.get(), 0);
+
+    let cx = test_cx();
+    let mut polled = false;
+    let panicking = std::future::poll_fn(|_| -> Poll<u8> {
+        assert!(!polled, "completed blocking operation panicked");
+        polled = true;
+        Poll::Pending
+    });
+    let mut operation = Box::pin(observe_spawn_completion(
+        panicking,
+        cx.clone(),
+        SpawnCompletionPolicy::CancelPendingBlocking,
+    ));
+    let mut task = Context::from_waker(Waker::noop());
+    assert!(operation.as_mut().poll(&mut task).is_pending());
+    cx.cancel_with_reason(CancelReason::user("cancel after pool completion"));
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            operation.as_mut().poll(&mut task)
+        }))
+        .is_err(),
+        "a completed pool panic retains precedence over cancellation"
+    );
+}
+
+#[test]
+fn ordinary_and_structured_spawn_completion_still_await_pending_futures() {
+    for policy in [
+        SpawnCompletionPolicy::PreserveAcknowledgedCancellationResult,
+        SpawnCompletionPolicy::CancellationDominant,
+    ] {
+        let cx = test_cx();
+        let mut operation = Box::pin(observe_spawn_completion(
+            std::future::pending::<u8>(),
+            cx.clone(),
+            policy,
+        ));
+        let mut task = Context::from_waker(Waker::noop());
+        assert!(operation.as_mut().poll(&mut task).is_pending());
+        cx.cancel_with_reason(CancelReason::user("cooperative cleanup requested"));
+        assert!(operation.as_mut().poll(&mut task).is_pending());
+    }
+}
+
+#[test]
 fn task_handle_basic() {
     init_test("task_handle_basic");
     crate::test_section!("setup");
