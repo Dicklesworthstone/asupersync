@@ -454,10 +454,10 @@ impl PendingRequest {
     }
 
     #[cfg(feature = "http2-streaming")]
-    fn publish_head(&mut self, response: &mut ResponseState) {
+    fn publish_head(&mut self, response: &mut ResponseState, end_stream: bool) {
         let Some(streaming) = &self.streaming else { return; };
         let Some(sender) = self.sender.take() else { return; };
-        let body = Http2SessionBody::new(Arc::clone(streaming), response);
+        let body = Http2SessionBody::new(Arc::clone(streaming), response, end_stream);
         let head = Http2Response {
             status: response.response.status,
             headers: std::mem::take(&mut response.response.headers),
@@ -894,7 +894,7 @@ where T: AsyncRead + AsyncWrite + Unpin,
                     return;
                 }
             }
-            active.pending.publish_head(&mut active.response);
+            active.pending.publish_head(&mut active.response, *done);
         }
         match result {
             Ok(false) => {}

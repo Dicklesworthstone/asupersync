@@ -61,6 +61,8 @@ mod proxy;
 pub use proxy::HttpConnectProxy;
 #[cfg(not(target_arch = "wasm32"))]
 mod session;
+#[cfg(all(feature = "http2-streaming", not(target_arch = "wasm32")))]
+pub use session::GrpcSessionResponseStream;
 #[cfg(not(target_arch = "wasm32"))]
 mod unary_admission;
 #[cfg(not(target_arch = "wasm32"))]

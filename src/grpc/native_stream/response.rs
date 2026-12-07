@@ -3,7 +3,7 @@
 use super::{Bytes, Code, GrpcError, Header, Metadata, Status};
 use base64::Engine as _;
 
-pub(super) struct ResponseHead {
+pub(crate) struct ResponseHead {
     pub initial: Option<Metadata>,
     pub trailers: Option<Metadata>,
     pub encoding: Option<String>,

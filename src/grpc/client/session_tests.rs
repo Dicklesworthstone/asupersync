@@ -842,6 +842,600 @@ fn shared_unary_negotiates_gzip_with_the_same_framed_codec() {
     peer.join().unwrap();
 }
 
+#[cfg(feature = "http2-streaming")]
+mod server_streaming {
+    use super::*;
+
+    impl Peer {
+        fn stream_head(&mut self, id: u32, headers: Vec<Header>) {
+            self.connection.send_headers(id, headers, false).unwrap();
+            self.flush();
+        }
+
+        fn stream_data(&mut self, id: u32, data: Bytes) {
+            self.connection.send_data(id, data, false).unwrap();
+            self.flush();
+        }
+
+        fn reset(&mut self, expected: u32) {
+            assert!(
+                matches!(self.event(), ReceivedFrame::Reset {
+                    stream_id,
+                    error_code: ErrorCode::Cancel,
+                } if stream_id == expected),
+                "only the abandoned gRPC stream must reset"
+            );
+        }
+    }
+
+    async fn park_after_partial_prefix<T, C>(
+        driver: &mut Pin<Box<Http2SessionDriver<T>>>,
+        stream: &mut GrpcSessionResponseStream<C>,
+    ) where
+        T: AsyncRead + AsyncWrite + Unpin,
+        C: Codec,
+    {
+        drive(
+            driver,
+            std::future::poll_fn(|task| {
+                assert!(stream.poll_message(task).is_pending());
+                if stream.pending.len() == 2 {
+                    Poll::Ready(())
+                } else {
+                    task.waker().wake_by_ref();
+                    Poll::Pending
+                }
+            }),
+        )
+        .await;
+        let mut borrowing_wait = Box::pin(stream.message());
+        std::future::poll_fn(|task| {
+            assert!(borrowing_wait.as_mut().poll(task).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        drop(borrowing_wait);
+        assert_eq!(stream.pending.as_ref(), &[0, 0]);
+    }
+
+    #[test]
+    fn messages_arrive_before_fin_and_unary_siblings_share_the_connection() {
+        for workers in [1, 2] {
+            let (listener, address) = listener();
+            let (resume, resumed) = std::sync::mpsc::channel();
+            let peer = std::thread::spawn(move || {
+                let mut peer = Peer::accept(listener);
+                let watch = peer.requests(1).pop().unwrap();
+                assert_eq!(watch.id, 1);
+                assert_eq!(watch.body.as_slice(), framed(b"watch").as_ref());
+                assert!(watch.headers.iter().any(|h| h.name == "x-owner"));
+                let mut headers = grpc_headers();
+                headers.push(Header::new("x-initial", "ready"));
+                peer.stream_head(watch.id, headers);
+                let first = framed(b"first");
+                peer.stream_data(watch.id, first.slice(..2));
+                resumed.recv_timeout(WATCHDOG).unwrap();
+                peer.stream_data(watch.id, first.slice(2..));
+
+                // This request arrives while the watch is still open and its
+                // consumer is idle. It must use the same TCP connection.
+                let sibling = peer.requests(1).pop().unwrap();
+                assert_eq!(sibling.id, 3);
+                peer.echo(sibling);
+                peer.stream_data(watch.id, framed(b"second"));
+                peer.connection
+                    .send_headers(
+                        watch.id,
+                        vec![
+                            Header::new("grpc-status", "0"),
+                            Header::new("x-terminal", "verified"),
+                            Header::new("x-terminal-bin", "AQID"),
+                        ],
+                        true,
+                    )
+                    .unwrap();
+                peer.flush();
+                peer.closed();
+            });
+            run_native(workers, move |owner, watch_cx, sibling_cx| async move {
+                let url = format!("http://{address}");
+                let (session, driver) = Http2Client::new()
+                    .timeout(WATCHDOG)
+                    .connect_session(&owner, &url, session_config())
+                    .await
+                    .unwrap();
+                let mut driver = Box::pin(driver);
+                let channel = Channel::builder(&url)
+                    .timeout(WATCHDOG)
+                    .max_recv_message_size(16)
+                    .connect()
+                    .await
+                    .unwrap();
+                let calls = Arc::new(AtomicUsize::new(0));
+                let mut client = GrpcClient::with_codec(
+                    channel.clone(),
+                    OwnerCodec {
+                        owner: watch_cx.task_id(),
+                        calls: Arc::clone(&calls),
+                    },
+                )
+                .with_interceptor(OwnerInterceptor(watch_cx.task_id()));
+                let mut stream = drive(
+                    &mut driver,
+                    client.server_streaming_on_session(
+                        &watch_cx,
+                        &session,
+                        PATH,
+                        Request::new(Bytes::from_static(b"watch")),
+                    ),
+                )
+                .await
+                .unwrap();
+                assert!(matches!(
+                    stream.initial_metadata().get("x-initial"),
+                    Some(MetadataValue::Ascii(value)) if value == "ready"
+                ));
+                assert!(stream.trailing_metadata().is_none());
+                park_after_partial_prefix(&mut driver, &mut stream).await;
+                resume.send(()).unwrap();
+                assert_eq!(
+                    drive(&mut driver, stream.message()).await.unwrap().unwrap().as_ref(),
+                    b"first"
+                );
+                assert!(stream.terminal_status().is_none());
+                let mut sibling = GrpcClient::new(channel);
+                let reply = drive(
+                    &mut driver,
+                    sibling.unary_on_session(
+                        &sibling_cx,
+                        &session,
+                        PATH,
+                        Request::new(Bytes::from_static(b"sibling")),
+                    ),
+                )
+                .await
+                .unwrap();
+                assert_eq!(reply.into_inner().as_ref(), b"sibling");
+                assert_eq!(
+                    drive(&mut driver, stream.message()).await.unwrap().unwrap().as_ref(),
+                    b"second"
+                );
+                assert!(drive(&mut driver, stream.message()).await.unwrap().is_none());
+                assert_eq!(stream.terminal_status().unwrap().code(), Code::Ok);
+                assert!(matches!(
+                    stream.trailing_metadata().unwrap().get("x-terminal-bin"),
+                    Some(MetadataValue::Binary(value)) if value.as_ref() == [1, 2, 3]
+                ));
+                assert_eq!(calls.load(Ordering::SeqCst), 3);
+                assert!(watch_cx.inner.read().cancel_waker_registrations.is_empty());
+                session.close();
+                driver.await.unwrap();
+            });
+            peer.join().unwrap();
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Stop {
+        Drop,
+        Cancel,
+        OwnerCancel,
+        Deadline,
+    }
+
+    #[test]
+    fn parked_drop_cancel_and_owner_deadline_reset_only_their_stream() {
+        for workers in [1, 2] {
+            for stop in [Stop::Drop, Stop::Cancel, Stop::OwnerCancel, Stop::Deadline] {
+                let (listener, address) = listener();
+                let peer = std::thread::spawn(move || {
+                    let mut peer = Peer::accept(listener);
+                    let watch = peer.requests(1).pop().unwrap();
+                    peer.stream_head(watch.id, grpc_headers());
+                    peer.stream_data(watch.id, Bytes::from_static(&[0, 0]));
+                    peer.reset(watch.id);
+                    let next = peer.requests(1).pop().unwrap();
+                    assert_eq!(next.id, 3);
+                    peer.echo(next);
+                    peer.closed();
+                });
+                run_native(workers, move |owner, native_cx, sibling_cx| async move {
+                    let url = format!("http://{address}");
+                    let (session, driver) = Http2Client::new()
+                        .timeout(WATCHDOG)
+                        .connect_session(&owner, &url, session_config())
+                        .await
+                        .unwrap();
+                    let mut driver = Box::pin(driver);
+                    let channel = Channel::builder(&url)
+                        .timeout(WATCHDOG)
+                        .connect()
+                        .await
+                        .unwrap();
+                    let (timed, clock, timer) = virtual_owner(920);
+                    let cx = if matches!(stop, Stop::Deadline) { timed } else { native_cx };
+                    let mut request = Request::new(Bytes::new());
+                    if matches!(stop, Stop::Deadline) {
+                        assert!(request.metadata_mut().insert("grpc-timeout", "10n"));
+                    }
+                    let mut client = GrpcClient::new(channel);
+                    let mut stream = drive(
+                        &mut driver,
+                        client.server_streaming_on_session(&cx, &session, PATH, request),
+                    )
+                    .await
+                    .unwrap();
+                    park_after_partial_prefix(&mut driver, &mut stream).await;
+                    match stop {
+                        Stop::Drop => drop(stream),
+                        Stop::Cancel => {
+                            stream.cancel();
+                            assert_eq!(stream.terminal_status().unwrap().code(), Code::Cancelled);
+                            assert!(stream.message().await.unwrap().is_none());
+                            drop(stream);
+                        }
+                        Stop::OwnerCancel | Stop::Deadline => {
+                            let expected = if matches!(stop, Stop::Deadline) {
+                                clock.advance(10);
+                                timer.process_timers();
+                                Code::DeadlineExceeded
+                            } else {
+                                let cancelled = cx.clone();
+                                std::thread::spawn(move || {
+                                    cancelled.cancel_with(
+                                        CancelKind::User,
+                                        Some("stop only watch"),
+                                    );
+                                })
+                                .join()
+                                .unwrap();
+                                Code::Cancelled
+                            };
+                            assert_eq!(
+                                drive(&mut driver, stream.message()).await.unwrap_err().code(),
+                                expected
+                            );
+                            assert!(stream.message().await.unwrap().is_none());
+                            drop(stream);
+                        }
+                    }
+                    let reply = drive(
+                        &mut driver,
+                        client.unary_on_session(
+                            &sibling_cx,
+                            &session,
+                            PATH,
+                            Request::new(Bytes::from_static(b"alive")),
+                        ),
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(reply.into_inner().as_ref(), b"alive");
+                    assert!(cx.inner.read().cancel_waker_registrations.is_empty());
+                    assert!(timer.is_empty());
+                    assert!(!session.is_closed());
+                    session.close();
+                    driver.await.unwrap();
+                });
+                peer.join().unwrap();
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Reply {
+        TerminalOk,
+        TerminalError,
+        NonterminalStatus,
+        MissingStatus,
+        TruncatedMessage,
+        OversizedPrefix,
+    }
+
+    #[test]
+    fn terminal_provenance_and_message_failures_preserve_the_session() {
+        for case in [
+            Reply::TerminalOk,
+            Reply::TerminalError,
+            Reply::NonterminalStatus,
+            Reply::MissingStatus,
+            Reply::TruncatedMessage,
+            Reply::OversizedPrefix,
+        ] {
+            let (listener, address) = listener();
+            let peer = std::thread::spawn(move || {
+                let mut peer = Peer::accept(listener);
+                let id = peer.requests(1).pop().unwrap().id;
+                let mut headers = grpc_headers();
+                match case {
+                    Reply::TerminalOk | Reply::TerminalError => {
+                        headers.push(Header::new(
+                            "grpc-status",
+                            if matches!(case, Reply::TerminalOk) { "0" } else { "7" },
+                        ));
+                        headers.push(Header::new("grpc-message", "permission%20denied"));
+                        headers.push(Header::new("grpc-status-details-bin", "AQID"));
+                        headers.push(Header::new("x-terminal", "head"));
+                        peer.reply(id, headers, Bytes::new(), Vec::new());
+                    }
+                    Reply::NonterminalStatus => {
+                        headers.push(Header::new("grpc-status", "0"));
+                        peer.stream_head(id, headers);
+                        // Never send FIN: status in nonterminal HEADERS must
+                        // fail immediately, not be mistaken for trailers-only.
+                        peer.reset(id);
+                    }
+                    Reply::MissingStatus => {
+                        peer.reply(id, headers, framed(b"message"), Vec::new());
+                    }
+                    Reply::TruncatedMessage => {
+                        peer.reply(
+                            id,
+                            headers,
+                            Bytes::from_static(&[0, 0, 0, 0, 2, b'x']),
+                            vec![Header::new("grpc-status", "0")],
+                        );
+                    }
+                    Reply::OversizedPrefix => {
+                        peer.stream_head(id, headers);
+                        peer.stream_data(id, Bytes::from_static(&[0, 0, 0, 0, 65]));
+                        peer.reset(id);
+                    }
+                }
+                let survivor = peer.requests(1).pop().unwrap();
+                peer.echo(survivor);
+                peer.closed();
+            });
+            run_native(1, move |owner, caller, sibling| async move {
+                let url = format!("http://{address}");
+                let (session, driver) = Http2Client::new()
+                    .timeout(WATCHDOG)
+                    .connect_session(&owner, &url, session_config())
+                    .await
+                    .unwrap();
+                let mut driver = Box::pin(driver);
+                let channel = Channel::builder(&url)
+                    .timeout(WATCHDOG)
+                    .max_recv_message_size(64)
+                    .connect()
+                    .await
+                    .unwrap();
+                let mut client = GrpcClient::new(channel);
+                let started = drive(
+                    &mut driver,
+                    client.server_streaming_on_session(
+                        &caller, &session, PATH, Request::new(Bytes::new()),
+                    ),
+                )
+                .await;
+                if matches!(case, Reply::NonterminalStatus) {
+                    assert_eq!(started.unwrap_err().code(), Code::Internal);
+                } else {
+                    let mut stream = started.unwrap();
+                    let mut messages = 0;
+                    let terminal = loop {
+                        match drive(&mut driver, stream.message()).await {
+                            Ok(Some(message)) => {
+                                assert_eq!(message.as_ref(), b"message");
+                                messages += 1;
+                            }
+                            Ok(None) => break Code::Ok,
+                            Err(status) => break status.code(),
+                        }
+                    };
+                    let expected = match case {
+                        Reply::TerminalOk => Code::Ok,
+                        Reply::TerminalError => Code::PermissionDenied,
+                        Reply::MissingStatus => Code::Unknown,
+                        Reply::TruncatedMessage | Reply::NonterminalStatus => Code::Internal,
+                        Reply::OversizedPrefix => Code::ResourceExhausted,
+                    };
+                    assert_eq!(terminal, expected, "{case:?}");
+                    assert_eq!(stream.terminal_status().unwrap().code(), expected);
+                    assert_eq!(messages, usize::from(matches!(case, Reply::MissingStatus)));
+                    if matches!(case, Reply::TerminalOk | Reply::TerminalError) {
+                        assert!(stream.initial_metadata().is_empty());
+                        assert!(matches!(
+                            stream.trailing_metadata().unwrap().get("x-terminal"),
+                            Some(MetadataValue::Ascii(value)) if value == "head"
+                        ));
+                        assert_eq!(
+                            stream.terminal_status().unwrap().details().unwrap().as_ref(),
+                            &[1, 2, 3],
+                        );
+                    }
+                    assert!(stream.message().await.unwrap().is_none());
+                }
+                let reply = drive(
+                    &mut driver,
+                    client.unary_on_session(
+                        &sibling, &session, PATH, Request::new(Bytes::from_static(b"ok")),
+                    ),
+                )
+                .await
+                .unwrap();
+                assert_eq!(reply.into_inner().as_ref(), b"ok");
+                assert!(!session.is_closed());
+                session.close();
+                driver.await.unwrap();
+            });
+            peer.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn aggregate_session_limit_survives_incremental_message_consumption() {
+        let (listener, address) = listener();
+        let (more, ready) = std::sync::mpsc::channel();
+        let peer = std::thread::spawn(move || {
+            let mut peer = Peer::accept(listener);
+            let watch = peer.requests(1).pop().unwrap();
+            peer.stream_head(watch.id, grpc_headers());
+            peer.stream_data(watch.id, framed(b"firstone"));
+            ready.recv_timeout(WATCHDOG).unwrap();
+            peer.stream_data(watch.id, framed(b"second!!"));
+            peer.reset(watch.id);
+            let sibling = peer.requests(1).pop().unwrap();
+            peer.echo(sibling);
+            peer.closed();
+        });
+        run_native(1, move |owner, caller, sibling| async move {
+            let url = format!("http://{address}");
+            let (session, driver) = Http2Client::new()
+                .timeout(WATCHDOG)
+                .max_response_body(20)
+                .connect_session(&owner, &url, session_config())
+                .await
+                .unwrap();
+            let mut driver = Box::pin(driver);
+            let channel = Channel::builder(&url)
+                .timeout(WATCHDOG)
+                .max_recv_message_size(64)
+                .connect()
+                .await
+                .unwrap();
+            let mut client = GrpcClient::new(channel);
+            let mut stream = drive(
+                &mut driver,
+                client.server_streaming_on_session(
+                    &caller, &session, PATH, Request::new(Bytes::new()),
+                ),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                drive(&mut driver, stream.message()).await.unwrap().unwrap().as_ref(),
+                b"firstone"
+            );
+            more.send(()).unwrap();
+            assert_eq!(
+                drive(&mut driver, stream.message()).await.unwrap_err().code(),
+                Code::ResourceExhausted
+            );
+            let reply = drive(
+                &mut driver,
+                client.unary_on_session(
+                    &sibling, &session, PATH, Request::new(Bytes::from_static(b"ok")),
+                ),
+            )
+            .await
+            .unwrap();
+            assert_eq!(reply.into_inner().as_ref(), b"ok");
+            session.close();
+            driver.await.unwrap();
+        });
+        peer.join().unwrap();
+    }
+
+    #[cfg(feature = "compression")]
+    #[test]
+    fn negotiated_gzip_accepts_flag_zero_and_bounds_inflation_per_message() {
+        fn gzip_frame(payload: &[u8]) -> Bytes {
+            let compressed = crate::grpc::codec::gzip_frame_compress(
+                Bytes::copy_from_slice(payload),
+            )
+            .unwrap();
+            let mut frame = vec![1];
+            frame.extend_from_slice(&u32::try_from(compressed.len()).unwrap().to_be_bytes());
+            frame.extend_from_slice(&compressed);
+            Bytes::from(frame)
+        }
+
+        let (listener, address) = listener();
+        let peer = std::thread::spawn(move || {
+            let mut peer = Peer::accept(listener);
+            let first = peer.requests(1).pop().unwrap();
+            assert_eq!(first.body[0], 1);
+            assert!(first.headers.iter().any(|h| {
+                h.name == "grpc-accept-encoding" && h.value.contains("gzip")
+            }));
+            let mut headers = grpc_headers();
+            headers.push(Header::new("grpc-encoding", "gzip"));
+            peer.reply(
+                first.id,
+                headers.clone(),
+                Bytes::from([
+                    framed(b"").as_ref(),
+                    gzip_frame(&[b'x'; 32]).as_ref(),
+                    framed(b"plain").as_ref(),
+                ].concat()),
+                vec![Header::new("grpc-status", "0")],
+            );
+            let oversized = peer.requests(1).pop().unwrap();
+            let bomb = gzip_frame(&[b'y'; 4096]);
+            assert!(bomb.len() - 5 <= 64, "exercise decoded rather than wire limit");
+            peer.stream_head(oversized.id, headers);
+            peer.stream_data(oversized.id, bomb);
+            peer.reset(oversized.id);
+            let sibling = peer.requests(1).pop().unwrap();
+            peer.reply(
+                sibling.id,
+                grpc_headers(),
+                framed(b"ok"),
+                vec![Header::new("grpc-status", "0")],
+            );
+            peer.closed();
+        });
+        run_native(1, move |owner, caller, sibling| async move {
+            let url = format!("http://{address}");
+            let (session, driver) = Http2Client::new()
+                .timeout(WATCHDOG)
+                .connect_session(&owner, &url, session_config())
+                .await
+                .unwrap();
+            let mut driver = Box::pin(driver);
+            let channel = Channel::builder(&url)
+                .timeout(WATCHDOG)
+                .max_recv_message_size(64)
+                .send_compression(CompressionEncoding::Gzip)
+                .accept_compression(CompressionEncoding::Gzip)
+                .connect()
+                .await
+                .unwrap();
+            let mut client = GrpcClient::new(channel);
+            let mut stream = drive(
+                &mut driver,
+                client.server_streaming_on_session(
+                    &caller, &session, PATH, Request::new(Bytes::new()),
+                ),
+            )
+            .await
+            .unwrap();
+            for expected in [Vec::new(), vec![b'x'; 32], b"plain".to_vec()] {
+                assert_eq!(
+                    drive(&mut driver, stream.message()).await.unwrap().unwrap().as_ref(),
+                    expected.as_slice()
+                );
+            }
+            assert!(drive(&mut driver, stream.message()).await.unwrap().is_none());
+            let mut oversized = drive(
+                &mut driver,
+                client.server_streaming_on_session(
+                    &caller, &session, PATH, Request::new(Bytes::new()),
+                ),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                drive(&mut driver, oversized.message()).await.unwrap_err().code(),
+                Code::ResourceExhausted
+            );
+            let reply = drive(
+                &mut driver,
+                client.unary_on_session(
+                    &sibling, &session, PATH, Request::new(Bytes::from_static(b"ok")),
+                ),
+            )
+            .await
+            .unwrap();
+            assert_eq!(reply.into_inner().as_ref(), b"ok");
+            session.close();
+            driver.await.unwrap();
+        });
+        peer.join().unwrap();
+    }
+}
+
 fn virtual_owner(
     task: u32,
 ) -> (

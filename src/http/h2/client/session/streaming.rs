@@ -152,6 +152,16 @@ impl fmt::Debug for Http2SessionStreamingResponse {
 }
 
 impl Http2SessionStreamingResponse {
+    /// Whether the final response HEADERS carried END_STREAM.
+    ///
+    /// This records the wire boundary at publication; later DATA or trailers
+    /// cannot change it. Protocol adapters use it to distinguish a genuine
+    /// headers-only result from status fields sent before the body ends.
+    #[must_use]
+    pub fn headers_end_stream(&self) -> bool {
+        self.body.headers_end_stream
+    }
+
     /// Return the first final response field with this case-insensitive name.
     #[must_use]
     pub fn header(&self, name: &str) -> Option<&str> {
@@ -253,6 +263,7 @@ impl StreamingState {
 /// or dropped. A fully received body remains readable after session shutdown.
 #[must_use = "consume or drop the body to release its admission credit"]
 pub struct Http2SessionBody {
+    headers_end_stream: bool,
     shared: Option<Arc<StreamingState>>,
     credit_due: u32,
     remaining: Option<u64>,
@@ -270,8 +281,13 @@ impl fmt::Debug for Http2SessionBody {
 }
 
 impl Http2SessionBody {
-    pub(super) fn new(shared: Arc<StreamingState>, response: &ResponseState) -> Self {
+    pub(super) fn new(
+        shared: Arc<StreamingState>,
+        response: &ResponseState,
+        headers_end_stream: bool,
+    ) -> Self {
         Self {
+            headers_end_stream,
             shared: Some(shared), credit_due: 0,
             remaining: if response.bodyless() { Some(0) } else { response.content_length },
             limit: response.limit, delivered: 0,

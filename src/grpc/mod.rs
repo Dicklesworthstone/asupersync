@@ -102,6 +102,8 @@ pub mod web_handler;
 pub const DEFAULT_MAX_MESSAGE_SIZE: usize = 4 * 1024 * 1024;
 
 // Re-export commonly used types
+#[cfg(all(feature = "http2-streaming", not(target_arch = "wasm32")))]
+pub use client::GrpcSessionResponseStream;
 #[cfg(not(target_arch = "wasm32"))]
 pub use client::{
     BalancedChannel, BalancedGrpcClient, DiscoveredChannel, DiscoveredGrpcClient,

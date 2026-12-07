@@ -71,7 +71,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 mod response;
-use response::ResponseHead;
+pub(crate) use response::ResponseHead;
 pub(crate) use response::http_fallback;
 mod connect;
 pub(crate) use connect::DialedStream;
@@ -505,6 +505,14 @@ impl CallDeadline {
             let _ = metadata.insert_or_replace("grpc-timeout", format_grpc_timeout(remaining));
         }
         Ok(())
+    }
+
+    /// Retain this absolute deadline and clock after returning an owned stream.
+    #[cfg(feature = "http2-streaming")]
+    pub(crate) fn timer(&self) -> Option<Sleep> {
+        self.at
+            .zip(self.clock.as_ref())
+            .map(|(at, clock)| Sleep::with_timer_driver(at, clock.clone()))
     }
 
     /// Keep the same timer authority around an admitted unary exchange. The
