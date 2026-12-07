@@ -506,10 +506,7 @@ impl<'scope, P: Policy> Scope<'scope, P> {
         Fut::Output: Send + 'static,
     {
         // Create task record
-        if !cx.runtime_mask.has(cap::CapMask::SPAWN) {
-            return Err(SpawnError::RuntimeUnavailable);
-        }
-        state.verify_required_spawn_authorization(cx, self.region, self.budget)?;
+        self.verify_spawn_access(state, cx)?;
         let task_id = self.create_task_record(state)?;
 
         let (child_cx, child_cx_full) = self.build_child_task_cx(state, cx, task_id);
@@ -1636,6 +1633,21 @@ impl<'scope, P: Policy> Scope<'scope, P> {
         let child_cx_full = child_cx.retype::<cap::All>();
 
         (child_cx, child_cx_full)
+    }
+
+    /// Checks caller authority before a scope producer allocates resources or
+    /// invokes user code. Actor and server producers share this boundary with
+    /// ordinary scope tasks; holding the state does not exempt these APIs from
+    /// the runtime's explicitly required spawn policy.
+    pub(crate) fn verify_spawn_access<Caps>(
+        &self,
+        state: &RuntimeState,
+        cx: &Cx<Caps>,
+    ) -> Result<(), SpawnError> {
+        if !cx.runtime_mask.has(cap::CapMask::SPAWN) {
+            return Err(SpawnError::RuntimeUnavailable);
+        }
+        state.verify_required_spawn_authorization(cx, self.region, self.budget)
     }
 
     /// Creates a task record in the runtime state.

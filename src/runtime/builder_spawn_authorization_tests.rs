@@ -1,13 +1,18 @@
 //! Actual native admission journeys for the opt-in strict spawn policy.
 
 use super::{Runtime, RuntimeBuilder};
+use crate::actor::Actor;
 use crate::cx::macaroon::{CaveatPredicate, MacaroonToken};
 use crate::cx::{ChildRegionSpec, Cx, SpawnBatchError};
+use crate::gen_server::{CastOverflowPolicy, GenServer, Reply};
 use crate::runtime::{JoinError, SpawnError};
 use crate::security::key::AuthKey;
+use crate::supervision::SupervisionStrategy;
 use crate::time::{TimerDriverHandle, VirtualClock};
 use crate::types::{Budget, Time};
 use std::cell::Cell;
+use std::future::Future;
+use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
@@ -37,6 +42,294 @@ fn denied<T>(result: Result<T, SpawnError>) {
         result,
         Err(SpawnError::AuthorizationDenied { .. })
     ));
+}
+
+#[derive(Debug)]
+struct ScopeServiceProbe {
+    callbacks: Arc<AtomicUsize>,
+    total: u32,
+    stopped: bool,
+    inherited_token: bool,
+}
+
+impl ScopeServiceProbe {
+    fn new(callbacks: &Arc<AtomicUsize>) -> Self {
+        Self {
+            callbacks: Arc::clone(callbacks),
+            total: 0,
+            stopped: false,
+            inherited_token: false,
+        }
+    }
+}
+
+impl Actor for ScopeServiceProbe {
+    type Message = u32;
+
+    fn on_start(&mut self, cx: &Cx) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        self.callbacks.fetch_add(1, Ordering::SeqCst);
+        self.inherited_token = cx.macaroon().is_some();
+        Box::pin(async {})
+    }
+
+    fn handle(&mut self, _: &Cx, msg: u32) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        self.callbacks.fetch_add(1, Ordering::SeqCst);
+        self.total += msg;
+        Box::pin(async {})
+    }
+
+    fn on_stop(&mut self, _: &Cx) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        self.callbacks.fetch_add(1, Ordering::SeqCst);
+        self.stopped = true;
+        Box::pin(async {})
+    }
+}
+
+impl GenServer for ScopeServiceProbe {
+    type Call = ();
+    type Reply = u32;
+    type Cast = u32;
+    type Info = ();
+
+    fn handle_call(
+        &mut self,
+        _: &Cx,
+        (): (),
+        reply: Reply<u32>,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        assert!(matches!(
+            reply.send(self.total),
+            crate::gen_server::ReplyOutcome::Committed(_)
+        ));
+        Box::pin(async {})
+    }
+
+    fn handle_cast(&mut self, cx: &Cx, msg: u32) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Actor::handle(self, cx, msg)
+    }
+
+    fn on_start(&mut self, cx: &Cx) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Actor::on_start(self, cx)
+    }
+
+    fn on_stop(&mut self, cx: &Cx) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Actor::on_stop(self, cx)
+    }
+
+    fn cast_overflow_policy(&self) -> CastOverflowPolicy {
+        self.callbacks.fetch_add(1, Ordering::SeqCst);
+        CastOverflowPolicy::Reject
+    }
+}
+
+fn assert_scope_service_refusals(runtime: &Runtime, cx: &Cx, expected: &SpawnError) {
+    fn refused<T>(result: Result<T, SpawnError>, expected: &SpawnError) {
+        let Err(error) = result else {
+            panic!("scope service spawn must be refused before task creation");
+        };
+        assert_eq!(&error, expected);
+    }
+
+    let scope = cx.scope();
+    let callbacks = Arc::new(AtomicUsize::new(0));
+    let factories = Arc::new(AtomicUsize::new(0));
+    let mut state = runtime.inner.state.lock().unwrap();
+    let before = (
+        state.live_task_count(),
+        state.region(scope.region_id()).unwrap().task_count(),
+        state.pending_obligation_count(),
+    );
+    // Zero capacity would panic if mailbox construction preceded admission.
+    for capacity in [0, 4] {
+        refused(
+            scope.spawn_actor(&mut state, cx, ScopeServiceProbe::new(&callbacks), capacity),
+            expected,
+        );
+        let factory_calls = Arc::clone(&factories);
+        let actor_callbacks = Arc::clone(&callbacks);
+        refused(
+            scope.spawn_supervised_actor(
+                &mut state,
+                cx,
+                move || {
+                    factory_calls.fetch_add(1, Ordering::SeqCst);
+                    ScopeServiceProbe::new(&actor_callbacks)
+                },
+                SupervisionStrategy::Stop,
+                capacity,
+            ),
+            expected,
+        );
+        refused(
+            scope.spawn_gen_server(&mut state, cx, ScopeServiceProbe::new(&callbacks), capacity),
+            expected,
+        );
+        assert_eq!(
+            (
+                state.live_task_count(),
+                state.region(scope.region_id()).unwrap().task_count(),
+                state.pending_obligation_count(),
+            ),
+            before,
+            "refusal must not mint tasks or leave region bookkeeping behind"
+        );
+        assert_eq!(callbacks.load(Ordering::SeqCst), 0);
+        assert_eq!(factories.load(Ordering::SeqCst), 0);
+        assert_eq!(cx.pending_spawn_counter_handle().unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn scope_service_spawns_refuse_missing_or_invalid_authority_before_effects() {
+    for (current_thread, sharded) in MODES {
+        let key = AuthKey::from_seed(111);
+        let runtime = builder(current_thread, sharded)
+            .require_spawn_authorization(key.clone())
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let root = Cx::current().unwrap();
+            let expected = SpawnError::AuthorizationDenied {
+                region: root.region_id(),
+                cx_id: format!("{:?}", root.task_id()),
+            };
+            assert_scope_service_refusals(&runtime, &root, &expected);
+            let wrong_key = root
+                .clone()
+                .with_macaroon(token(&AuthKey::from_seed(112), &root));
+            assert_scope_service_refusals(&runtime, &wrong_key, &expected);
+            let wrong_operation = root.clone().with_macaroon(
+                token(&key, &root)
+                    .add_caveat(CaveatPredicate::Custom("operation".into(), "read".into())),
+            );
+            assert_scope_service_refusals(&runtime, &wrong_operation, &expected);
+        });
+        assert!(runtime.is_quiescent());
+    }
+}
+
+#[test]
+fn scope_service_spawns_cannot_escape_the_ambient_spawn_restriction() {
+    for (current_thread, sharded) in MODES {
+        for strict in [false, true] {
+            let key = AuthKey::from_seed(113);
+            let config = builder(current_thread, sharded);
+            let config = if strict {
+                config.require_spawn_authorization(key.clone())
+            } else {
+                config
+            };
+            let runtime = config.build().unwrap();
+            runtime.block_on(async {
+                let root = Cx::current().unwrap();
+                let authorized = root.clone().with_macaroon(token(&key, &root));
+                let restricted = {
+                    let _guard = authorized
+                        .restrict::<crate::cx::cap::None>()
+                        .set_current_restricted();
+                    Cx::current().unwrap()
+                };
+                assert_scope_service_refusals(
+                    &runtime,
+                    &restricted,
+                    &SpawnError::RuntimeUnavailable,
+                );
+            });
+            assert!(runtime.is_quiescent());
+        }
+    }
+}
+
+#[test]
+fn scope_service_spawns_accept_valid_authority_and_preserve_legacy_mode() {
+    // Legacy state-threaded producers register in the unified task table.
+    // Refusal above is exercised in all four modes before table selection.
+    for current_thread in [false, true] {
+        for policy in ["unconfigured", "legacy", "required"] {
+            let key = AuthKey::from_seed(114);
+            let config = builder(current_thread, false);
+            let config = match policy {
+                "required" => config.require_spawn_authorization(key.clone()),
+                "legacy" => config.with_spawn_authorization_key(key.clone()),
+                _ => config,
+            };
+            let runtime = config.build().unwrap();
+            let callbacks = Arc::new(AtomicUsize::new(0));
+            let factories = Arc::new(AtomicUsize::new(0));
+            runtime.block_on(async {
+                let root = Cx::current().unwrap();
+                let region = root
+                    .open_child_region(ChildRegionSpec::inherit())
+                    .await
+                    .unwrap();
+                let caller = if policy == "required" {
+                    region.cx().clone().with_macaroon(token(&key, region.cx()))
+                } else {
+                    region.cx().clone()
+                };
+                let scope = caller.scope();
+                let (mut actor, mut supervised, mut server) = {
+                    let mut state = runtime.inner.state.lock().unwrap();
+                    let (actor, stored) = scope
+                        .spawn_actor(&mut state, &caller, ScopeServiceProbe::new(&callbacks), 4)
+                        .unwrap();
+                    state.store_spawned_task(actor.task_id(), stored);
+                    let factory_calls = Arc::clone(&factories);
+                    let actor_callbacks = Arc::clone(&callbacks);
+                    let (supervised, stored) = scope
+                        .spawn_supervised_actor(
+                            &mut state,
+                            &caller,
+                            move || {
+                                factory_calls.fetch_add(1, Ordering::SeqCst);
+                                ScopeServiceProbe::new(&actor_callbacks)
+                            },
+                            SupervisionStrategy::Stop,
+                            4,
+                        )
+                        .unwrap();
+                    state.store_spawned_task(supervised.task_id(), stored);
+                    let (server, stored) = scope
+                        .spawn_gen_server(
+                            &mut state,
+                            &caller,
+                            ScopeServiceProbe::new(&callbacks),
+                            4,
+                        )
+                        .unwrap();
+                    state.store_spawned_task(server.task_id(), stored);
+                    (actor, supervised, server)
+                };
+                actor.try_send(7).unwrap();
+                supervised.try_send(11).unwrap();
+                server.try_cast(13).unwrap();
+                actor.stop();
+                supervised.stop();
+                server.stop();
+                for task_id in [actor.task_id(), supervised.task_id(), server.task_id()] {
+                    runtime
+                        .inner
+                        .scheduler
+                        .inject_ready(task_id, scope.budget().priority);
+                }
+                let results = [
+                    actor.join(&root).await.unwrap(),
+                    supervised.join(&root).await.unwrap(),
+                    server.join(&root).await.unwrap(),
+                ];
+                for (result, total) in results.into_iter().zip([7, 11, 13]) {
+                    assert_eq!(result.total, total);
+                    assert!(result.stopped);
+                    assert_eq!(result.inherited_token, policy == "required");
+                }
+                region.close().await.unwrap();
+            });
+            assert_eq!(factories.load(Ordering::SeqCst), 1);
+            // Init, one message and stop per service, plus the server policy.
+            assert_eq!(callbacks.load(Ordering::SeqCst), 10);
+            assert!(runtime.is_quiescent());
+        }
+    }
 }
 
 #[test]

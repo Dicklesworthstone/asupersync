@@ -156,6 +156,13 @@ artifacts.
 
 ### Fixed
 
+- **Scope actor and server spawns enforce spawn authority.**
+  `Scope::spawn_actor`, `spawn_supervised_actor`, and `spawn_gen_server` now
+  share ordinary scope spawning's runtime capability and opt-in strict
+  macaroon checks. Refused calls cannot allocate a task or invoke actor
+  factories or server policy callbacks. Authorized calls and runtimes that
+  have not enabled strict authorization retain their existing execution
+  paths.
 - **PostgreSQL transaction helpers permit healthy session changes.**
   A transaction using `SET LOCAL` can commit while its connection remains
   excluded from pool reuse. The helpers and direct transaction commit now

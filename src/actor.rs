@@ -1851,6 +1851,8 @@ impl<P: crate::types::Policy> crate::cx::Scope<'_, P> {
         use crate::runtime::stored_task::StoredTask;
         use crate::tracing_compat::{debug, debug_span};
 
+        self.verify_spawn_access(state, cx)?;
+
         // Create the actor's mailbox
         let (msg_tx, msg_rx) = mpsc::channel::<A::Message>(mailbox_capacity);
 
@@ -1986,6 +1988,8 @@ impl<P: crate::types::Policy> crate::cx::Scope<'_, P> {
         use crate::runtime::stored_task::StoredTask;
         use crate::supervision::Supervisor;
         use crate::tracing_compat::{debug, debug_span};
+
+        self.verify_spawn_access(state, cx)?;
 
         let (msg_tx, msg_rx) = mpsc::channel::<A::Message>(mailbox_capacity);
         let (result_tx, result_rx) = oneshot::channel::<Result<A, JoinError>>();

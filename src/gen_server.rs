@@ -2659,6 +2659,8 @@ impl<P: crate::types::Policy> crate::cx::Scope<'_, P> {
         use crate::runtime::stored_task::StoredTask;
         use crate::tracing_compat::{debug, debug_span};
 
+        self.verify_spawn_access(state, cx)?;
+
         let overflow_policy = server.cast_overflow_policy();
         let (msg_tx, msg_rx) = mpsc::channel::<Envelope<S>>(mailbox_capacity);
         let (result_tx, result_rx) = oneshot::channel::<Result<S, JoinError>>();
