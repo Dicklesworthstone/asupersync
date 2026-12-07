@@ -41,6 +41,8 @@ const BLOCKED_WRITE_EVENTS: usize = 32;
 /// delivered complete messages; missing status, truncated framing and malformed
 /// metadata never become successful EOF. A terminal error is returned once,
 /// followed by `Ok(None)`. `terminal_status()` retains the final classification.
+/// Peer-closed write/flush failures first drain buffered frames and bounded
+/// immediately available input; recovery never waits for new socket readiness.
 ///
 /// A dropped borrowing `message()` future retains all partial reads and writes
 /// in this owner. Dropping the owner closes its dedicated connection; it does
@@ -59,6 +61,9 @@ pub struct NativeServerStream<IO, C: Codec> {
     // A read can deliver response bytes and a terminal transport error together.
     // Drain those bytes before exposing the error; the peer's status may win.
     read_failure: Option<Status>,
+    // A closed peer may already have sent its final response. Stop writing and
+    // drain immediately available frames before reporting the write failure.
+    write_failure: Option<Status>,
     connection: Connection,
     frames: FrameCodec,
     inbound: BytesMut,
@@ -217,6 +222,7 @@ where
         Ok(Self {
             io: Some(Box::pin(transport)),
             read_failure: None,
+            write_failure: None,
             connection,
             frames: FrameCodec::new(),
             inbound: BytesMut::new(),
@@ -296,6 +302,7 @@ where
         self.terminal = Some(status);
         drop(self.io.take());
         self.read_failure = None;
+        self.write_failure = None;
         self.inbound = BytesMut::new();
         self.outbound = BytesMut::new();
         self.body = BytesMut::new();
@@ -411,19 +418,26 @@ where
     // Pending. Connection::next_frame may return None for flow-blocked DATA:
     // that is the signal to read WINDOW_UPDATE, not end the RPC.
     fn poll_writes(&mut self, task: &mut Context<'_>) -> Poll<Result<(), Status>> {
-        // The transport is retired, but buffered response frames still belong
-        // to the caller. No write or probe may replace their terminal status.
-        if self.read_failure.is_some() {
+        // No write or probe may replace a response already sent by the peer.
+        // A read failure retires the whole transport; a peer-closed write
+        // leaves only a bounded, nonblocking response drain.
+        if self.read_failure.is_some() || self.write_failure.is_some() {
             return Poll::Ready(Ok(()));
         }
         for _ in 0..POLL_STEPS {
-            let io = self.io.as_mut().expect("live transport");
             if self.written < self.outbound.len() {
-                let remaining = &self.outbound[self.written..];
-                match io.as_mut().poll_write(task, remaining) {
+                let remaining = self.outbound.len() - self.written;
+                let result = self
+                    .io
+                    .as_mut()
+                    .expect("live transport")
+                    .as_mut()
+                    .poll_write(task, &self.outbound[self.written..]);
+                self.check_stop(task)?;
+                match result {
                     Poll::Pending => return Poll::Pending,
-                    Poll::Ready(Err(error)) => return Poll::Ready(Err(io_status(error))),
-                    Poll::Ready(Ok(n)) if n == 0 || n > remaining.len() => {
+                    Poll::Ready(Err(error)) => return Poll::Ready(Err(self.write_failed(error))),
+                    Poll::Ready(Ok(n)) if n == 0 || n > remaining => {
                         return Poll::Ready(Err(Status::unavailable(
                             "invalid transport write progress",
                         )));
@@ -456,10 +470,14 @@ where
                     .encode(&mut self.outbound)
                     .map_err(|_| Status::internal("cannot encode outbound HTTP/2 frame"))?;
             } else {
-                return io
+                let result = self
+                    .io
                     .as_mut()
-                    .poll_flush(task)
-                    .map(|result| result.map_err(io_status));
+                    .expect("live transport")
+                    .as_mut()
+                    .poll_flush(task);
+                self.check_stop(task)?;
+                return result.map(|result| result.map_err(|error| self.write_failed(error)));
             }
         }
         task.waker().wake_by_ref();
@@ -489,9 +507,12 @@ where
             // envelopes return here only after new DATA, avoiding a busy loop.
             let writes_pending = match self.poll_writes(task) {
                 Poll::Ready(Ok(())) => {
-                    self.unflushed_events = 0;
+                    if self.write_failure.is_none() {
+                        self.unflushed_events = 0;
+                    }
                     false
                 }
+                Poll::Ready(Err(_)) if self.write_failure.is_some() => false,
                 Poll::Ready(Err(status)) => return Poll::Ready(Err(status)),
                 Poll::Pending => true,
             };
@@ -519,9 +540,13 @@ where
     fn poll_received(&mut self, task: &mut Context<'_>) -> Poll<Result<(), Status>> {
         // This also bounds the expiry-recovery read pass, which intentionally
         // does not write and must not grow an unbounded control-reply queue.
-        if self.read_failure.is_none() && self.unflushed_events >= BLOCKED_WRITE_EVENTS {
+        if self.read_failure.is_none()
+            && self.write_failure.is_none()
+            && self.unflushed_events >= BLOCKED_WRITE_EVENTS
+        {
             return Poll::Pending;
         }
+        let mut read_progress = false;
         for _ in 0..POLL_STEPS {
             self.check_stop(task)?;
             if let Some(frame) = self
@@ -543,6 +568,15 @@ where
                 return Poll::Ready(Ok(()));
             }
             if let Some(error) = &self.read_failure {
+                return Poll::Ready(Err(error.clone()));
+            }
+            // Once writes have failed, no reply will ever be flushed. Drain
+            // complete frames already in the bounded input buffer first, then
+            // limit further reads instead of accumulating control replies or
+            // parking forever at the ordinary blocked-writer admission cap.
+            if self.unflushed_events >= BLOCKED_WRITE_EVENTS
+                && let Some(error) = &self.write_failure
+            {
                 return Poll::Ready(Err(error.clone()));
             }
             let mut chunk = [0_u8; 8192];
@@ -573,6 +607,7 @@ where
             // Pending prefix loses bytes and can park server_streaming_on
             // forever (br-asupersync-grpc-client-server-audit-jq0c7j follow-up).
             self.inbound.extend_from_slice(received);
+            read_progress |= !received.is_empty();
             match result {
                 Poll::Ready(Ok(())) if received.is_empty() => {
                     self.read_failed(Status::unavailable(
@@ -585,20 +620,50 @@ where
                     self.read_failed(io_status(error));
                     return Poll::Ready(Ok(()));
                 }
-                Poll::Pending if received.is_empty() => return Poll::Pending,
+                Poll::Pending if received.is_empty() => {
+                    return self
+                        .write_failure
+                        .as_ref()
+                        .map_or(Poll::Pending, |error| Poll::Ready(Err(error.clone())));
+                }
                 Poll::Pending | Poll::Ready(Ok(())) => {}
             }
         }
-        task.waker().wake_by_ref();
-        Poll::Pending
+        if !read_progress && let Some(error) = &self.write_failure
+        {
+            // Even a transport that repeatedly interrupts without producing
+            // bytes cannot keep a known failed call alive by retrying.
+            Poll::Ready(Err(error.clone()))
+        } else {
+            task.waker().wake_by_ref();
+            Poll::Pending
+        }
     }
 
     fn read_failed(&mut self, status: Status) {
-        self.read_failure = Some(status);
+        self.read_failure = Some(self.write_failure.clone().unwrap_or(status));
         self.outbound = BytesMut::new();
         self.written = 0;
         self.keepalive = None;
         drop(self.io.take());
+    }
+
+    fn write_failed(&mut self, error: std::io::Error) -> Status {
+        let peer_closed = matches!(
+            error.kind(),
+            std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+        );
+        let status = io_status(error);
+        if peer_closed {
+            self.write_failure = Some(status.clone());
+            self.outbound = BytesMut::new();
+            self.written = 0;
+            self.keepalive = None;
+            // Preserve backoff until buffered GOAWAY has been observed.
+        }
+        status
     }
 
     fn observe(&mut self, event: ReceivedFrame) -> Result<(), Status> {

@@ -18,10 +18,19 @@ enum ReadFinish {
     Cancel(Cx),
 }
 
+#[derive(Clone)]
+struct OutputFailure {
+    flush: bool,
+    after_reads: usize,
+    kind: io::ErrorKind,
+    cancel: Option<Cx>,
+}
+
 #[derive(Default)]
 struct Wire {
     input: Mutex<VecDeque<u8>>,
     read_steps: Mutex<VecDeque<(usize, ReadFinish)>>,
+    output_failure: Mutex<Option<OutputFailure>>,
     output: Mutex<Vec<u8>>,
     reader: Mutex<Option<Waker>>,
     writer: Mutex<Option<Waker>>,
@@ -29,6 +38,8 @@ struct Wire {
     flush_blocked: AtomicBool,
     write_credit: AtomicUsize,
     reads: AtomicUsize,
+    output_polls: AtomicUsize,
+    failed_output: AtomicUsize,
     drops: AtomicUsize,
 }
 
@@ -55,6 +66,28 @@ impl Wire {
         if let Some(wake) = wake {
             wake.wake();
         }
+    }
+
+    fn fail_output(&self, flush: bool, after_reads: usize, kind: io::ErrorKind) {
+        *self.output_failure.lock().unwrap() = Some(OutputFailure {
+            flush,
+            after_reads,
+            kind,
+            cancel: None,
+        });
+    }
+
+    fn output_error(&self, flush: bool) -> Option<io::Error> {
+        self.output_polls.fetch_add(1, Ordering::SeqCst);
+        let failure = self.output_failure.lock().unwrap().clone()?;
+        if failure.flush != flush || self.reads.load(Ordering::SeqCst) < failure.after_reads {
+            return None;
+        }
+        self.failed_output.fetch_add(1, Ordering::SeqCst);
+        if let Some(owner) = failure.cancel {
+            owner.cancel_with(CancelKind::User, Some("cancel inside transport output"));
+        }
+        Some(io::Error::new(failure.kind, "scripted output error"))
     }
 }
 
@@ -105,6 +138,9 @@ impl AsyncWrite for ScriptIo {
         cx: &mut Context<'_>,
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
+        if let Some(error) = self.0.output_error(false) {
+            return Poll::Ready(Err(error));
+        }
         let credit = self.0.write_credit.load(Ordering::SeqCst);
         if credit == 0 {
             *self.0.writer.lock().unwrap() = Some(cx.waker().clone());
@@ -116,6 +152,9 @@ impl AsyncWrite for ScriptIo {
         Poll::Ready(Ok(n))
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let Some(error) = self.0.output_error(true) {
+            return Poll::Ready(Err(error));
+        }
         if self.0.flush_blocked.load(Ordering::SeqCst) {
             *self.0.writer.lock().unwrap() = Some(cx.waker().clone());
             Poll::Pending
@@ -1521,4 +1560,285 @@ fn supplied_stream_keepalive_recovery_delivers_data_before_read_failure() {
         assert!(complete(client.message()).unwrap().is_none());
         assert_eq!(wire.drops.load(Ordering::SeqCst), 1);
     }
+}
+
+// br-asupersync-244ump: the supplied-transport lane must also observe a
+// response sent before the peer closed the connection and failed our output.
+#[test]
+fn supplied_stream_peer_closed_output_preserves_messages_and_terminal_status() {
+    for flush in [false, true] {
+        for kind in [
+            io::ErrorKind::BrokenPipe,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionAborted,
+        ] {
+            for (terminal, expected) in [("0", Code::Ok), ("7", Code::PermissionDenied)] {
+                let clock = Arc::new(VirtualClock::new());
+                let cx = context(&clock);
+                let mut bytes = initial();
+                let mut messages = envelope(b"first");
+                messages.extend(envelope(b"second"));
+                bytes.extend(frame(0, 0, 1, &messages));
+                bytes.extend(header_block(&[("grpc-status", terminal)], true));
+                let wire = Wire::new(bytes);
+                // Fail the SETTINGS acknowledgement write/flush after the
+                // first read supplied all the peer's response bytes.
+                wire.fail_output(flush, 1, kind);
+                let mut client = open_on(&keepalive_channel(), &wire, &cx);
+                assert_eq!(wire.failed_output.load(Ordering::SeqCst), 1);
+                let output_polls = wire.output_polls.load(Ordering::SeqCst);
+                clock.advance_to(Time::from_secs(30));
+
+                for message in [b"first".as_slice(), b"second".as_slice()] {
+                    assert_eq!(
+                        complete(client.message()).unwrap().unwrap().as_ref(),
+                        message
+                    );
+                }
+                if expected == Code::Ok {
+                    assert!(complete(client.message()).unwrap().is_none());
+                } else {
+                    assert_eq!(complete(client.message()).unwrap_err().code(), expected);
+                }
+                assert_eq!(client.terminal_status().unwrap().code(), expected);
+                assert!(complete(client.message()).unwrap().is_none());
+                assert_eq!(wire.reads.load(Ordering::SeqCst), 1);
+                assert_eq!(wire.output_polls.load(Ordering::SeqCst), output_polls);
+                assert_eq!(wire.drops.load(Ordering::SeqCst), 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn supplied_stream_trailers_only_response_survives_failed_setup_flush() {
+    for (terminal, expected) in [("0", Code::Ok), ("7", Code::PermissionDenied)] {
+        let cx = context(&Arc::new(VirtualClock::new()));
+        let mut bytes = frame(4, 0, 0, &[]);
+        bytes.extend(header_block(
+            &[
+                (":status", "200"),
+                ("content-type", "application/grpc"),
+                ("grpc-status", terminal),
+            ],
+            true,
+        ));
+        let wire = Wire::new(bytes);
+        wire.fail_output(true, 1, io::ErrorKind::BrokenPipe);
+        let mut client = open(&wire, &cx);
+        if expected == Code::Ok {
+            assert!(complete(client.message()).unwrap().is_none());
+        } else {
+            assert_eq!(complete(client.message()).unwrap_err().code(), expected);
+        }
+        assert_eq!(client.terminal_status().unwrap().code(), expected);
+        assert!(complete(client.message()).unwrap().is_none());
+        assert_eq!(wire.failed_output.load(Ordering::SeqCst), 1);
+        assert_eq!(wire.drops.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[test]
+fn supplied_stream_failed_output_reports_original_error_after_complete_messages() {
+    for finish in ["pending", "eof", "read-error", "interrupted"] {
+        let cx = context(&Arc::new(VirtualClock::new()));
+        let mut bytes = initial();
+        let mut messages = envelope(b"received");
+        messages.extend_from_slice(&envelope(b"incomplete")[..7]);
+        bytes.extend(frame(0, 0, 1, &messages));
+        let wire = Wire::new(bytes);
+        wire.fail_output(false, 1, io::ErrorKind::BrokenPipe);
+        let mut client = open(&wire, &cx);
+        assert_eq!(
+            complete(client.message()).unwrap().unwrap().as_ref(),
+            b"received"
+        );
+        let next = match finish {
+            "pending" => ReadFinish::Pending,
+            "eof" => ReadFinish::Ready,
+            "read-error" => ReadFinish::Error(io::ErrorKind::TimedOut),
+            _ => ReadFinish::Error(io::ErrorKind::Interrupted),
+        };
+        wire.read_steps.lock().unwrap().push_back((0, next));
+        if finish == "interrupted" {
+            wire.read_steps.lock().unwrap().extend(
+                (1..POLL_STEPS).map(|_| (0, ReadFinish::Error(io::ErrorKind::Interrupted))),
+            );
+        }
+        let before = wire.reads.load(Ordering::SeqCst);
+        let output_polls = wire.output_polls.load(Ordering::SeqCst);
+        let count = Arc::new(CountWake::default());
+        let waker = Waker::from(Arc::clone(&count));
+        let Poll::Ready(Some(Err(error))) = poll_client(&mut client, &waker) else {
+            panic!("a known failed write must not park on {finish}");
+        };
+        let expected = io_status(io::ErrorKind::BrokenPipe.into());
+        assert_eq!(error.code(), expected.code());
+        assert_eq!(error.message(), expected.message());
+        assert_eq!(
+            wire.reads.load(Ordering::SeqCst) - before,
+            if finish == "interrupted" { POLL_STEPS } else { 1 }
+        );
+        assert_eq!(count.0.load(Ordering::SeqCst), 0);
+        assert!(complete(client.message()).unwrap().is_none());
+        assert_eq!(wire.output_polls.load(Ordering::SeqCst), output_polls);
+        assert_eq!(wire.failed_output.load(Ordering::SeqCst), 1);
+        assert_eq!(wire.drops.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[test]
+fn supplied_stream_failed_output_preserves_fragments_at_the_poll_limit() {
+    for one_byte_reads in [false, true] {
+        let cx = context(&Arc::new(VirtualClock::new()));
+        let wire = Wire::new(initial());
+        wire.fail_output(false, 1, io::ErrorKind::BrokenPipe);
+        let mut client = open(&wire, &cx);
+        let terminal = header_block(&[("grpc-status", "0")], true);
+        assert!(terminal.len() > POLL_STEPS);
+        wire.append(&terminal);
+        let first = if one_byte_reads {
+            1
+        } else {
+            terminal.len() - (POLL_STEPS - 1)
+        };
+        wire.read_steps
+            .lock()
+            .unwrap()
+            .push_back((first, ReadFinish::Ready));
+        wire.read_steps
+            .lock()
+            .unwrap()
+            .extend((first..terminal.len()).map(|_| (1, ReadFinish::Ready)));
+        let count = Arc::new(CountWake::default());
+        let waker = Waker::from(Arc::clone(&count));
+        let before = wire.reads.load(Ordering::SeqCst);
+
+        assert!(poll_client(&mut client, &waker).is_pending());
+        assert_eq!(wire.reads.load(Ordering::SeqCst) - before, POLL_STEPS);
+        assert!(count.0.load(Ordering::SeqCst) > 0);
+        assert!(complete(client.message()).unwrap().is_none());
+        assert_eq!(client.terminal_status().unwrap().code(), Code::Ok);
+        assert_eq!(wire.failed_output.load(Ordering::SeqCst), 1);
+        assert_eq!(wire.drops.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[test]
+fn supplied_stream_failed_output_drains_buffered_controls_but_bounds_further_reads() {
+    for buffered in [false, true] {
+        let cx = context(&Arc::new(VirtualClock::new()));
+        let mut bytes = initial();
+        let initial_bytes = bytes.len();
+        let ping = frame(6, 0, 0, &7_u64.to_be_bytes());
+        for _ in 0..BLOCKED_WRITE_EVENTS + POLL_STEPS {
+            bytes.extend_from_slice(&ping);
+        }
+        bytes.extend(header_block(&[("grpc-status", "0")], true));
+        let wire = Wire::new(bytes);
+        wire.fail_output(false, 1, io::ErrorKind::BrokenPipe);
+        if !buffered {
+            wire.read_steps
+                .lock()
+                .unwrap()
+                .push_back((initial_bytes, ReadFinish::Ready));
+            wire.read_steps.lock().unwrap().extend(
+                (0..BLOCKED_WRITE_EVENTS + POLL_STEPS).map(|_| (ping.len(), ReadFinish::Ready)),
+            );
+        }
+        let mut client = open(&wire, &cx);
+        let output_polls = wire.output_polls.load(Ordering::SeqCst);
+        if buffered {
+            assert!(complete(client.message()).unwrap().is_none());
+            assert_eq!(client.terminal_status().unwrap().code(), Code::Ok);
+            assert_eq!(wire.reads.load(Ordering::SeqCst), 1);
+        } else {
+            let error = complete(client.message()).unwrap_err();
+            let expected = io_status(io::ErrorKind::BrokenPipe.into());
+            assert_eq!(error.code(), expected.code());
+            assert_eq!(error.message(), expected.message());
+            assert!(wire.reads.load(Ordering::SeqCst) <= BLOCKED_WRITE_EVENTS);
+            assert!(!wire.input.lock().unwrap().is_empty());
+        }
+        assert!(complete(client.message()).unwrap().is_none());
+        assert_eq!(wire.output_polls.load(Ordering::SeqCst), output_polls);
+        assert_eq!(wire.failed_output.load(Ordering::SeqCst), 1);
+        assert_eq!(wire.drops.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[test]
+fn supplied_stream_output_callback_cancellation_wins_over_buffered_response() {
+    for flush in [false, true] {
+        let cx = context(&Arc::new(VirtualClock::new()));
+        let mut bytes = initial();
+        bytes.extend(header_block(&[("grpc-status", "0")], true));
+        let wire = Wire::new(bytes);
+        wire.fail_output(flush, 1, io::ErrorKind::BrokenPipe);
+        wire.output_failure.lock().unwrap().as_mut().unwrap().cancel = Some(cx.clone());
+        let error = complete(channel().server_streaming_on(
+            &cx,
+            ScriptIo(Arc::clone(&wire)),
+            "/s/Watch",
+            Request::new(Bytes::new()),
+            IdentityCodec,
+        ))
+        .unwrap_err();
+        assert_eq!(error.code(), Code::Cancelled);
+        assert_eq!(wire.reads.load(Ordering::SeqCst), 1);
+        assert_eq!(wire.failed_output.load(Ordering::SeqCst), 1);
+        assert_eq!(wire.drops.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[test]
+fn supplied_stream_other_output_errors_do_not_enter_response_drain() {
+    for flush in [false, true] {
+        let cx = context(&Arc::new(VirtualClock::new()));
+        let mut bytes = initial();
+        bytes.extend(header_block(&[("grpc-status", "0")], true));
+        let wire = Wire::new(bytes);
+        wire.fail_output(flush, 1, io::ErrorKind::TimedOut);
+        let error = complete(channel().server_streaming_on(
+            &cx,
+            ScriptIo(Arc::clone(&wire)),
+            "/s/Watch",
+            Request::new(Bytes::new()),
+            IdentityCodec,
+        ))
+        .unwrap_err();
+        assert_eq!(error.code(), Code::DeadlineExceeded);
+        assert_eq!(wire.reads.load(Ordering::SeqCst), 1);
+        assert_eq!(wire.failed_output.load(Ordering::SeqCst), 1);
+        assert_eq!(wire.drops.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[test]
+fn supplied_stream_failed_output_still_observes_peer_keepalive_backoff() {
+    let cx = context(&Arc::new(VirtualClock::new()));
+    let channel = keepalive_channel().with_keepalive_backoff();
+    let mut bytes = initial();
+    let mut rejection = 1_u32.to_be_bytes().to_vec();
+    rejection.extend_from_slice(&u32::from(ErrorCode::EnhanceYourCalm).to_be_bytes());
+    rejection.extend_from_slice(b"too_many_pings");
+    bytes.extend(frame(7, 0, 0, &rejection));
+    let wire = Wire::new(bytes);
+    wire.fail_output(false, 1, io::ErrorKind::BrokenPipe);
+    let mut client = open_on(&channel, &wire, &cx);
+
+    let error = complete(client.message()).unwrap_err();
+    assert_eq!(error.code(), Code::Unavailable);
+    assert!(error.message().contains("GOAWAY"));
+    assert_eq!(
+        channel.effective_keepalive_interval(),
+        Some(Duration::from_secs(4))
+    );
+    assert!(complete(client.message()).unwrap().is_none());
+    assert_eq!(
+        channel.effective_keepalive_interval(),
+        Some(Duration::from_secs(4))
+    );
+    assert_eq!(wire.failed_output.load(Ordering::SeqCst), 1);
+    assert_eq!(wire.drops.load(Ordering::SeqCst), 1);
 }
