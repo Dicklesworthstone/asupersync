@@ -9,6 +9,8 @@
 //! [`PgReplicationConfig::streaming`] negotiates version 2 and delivers changes
 //! from large in-progress transactions before commit. [`PgReplicationConfig::two_phase`]
 //! opts into version 3 to follow prepared transactions through commit or rollback.
+//! [`PgReplicationConfig::parallel_streaming`] opts into version 4 and exposes
+//! abort WAL coordinates for applications that manage parallel transaction apply.
 //! [`PgReplicationStream`]
 //! owns its socket and retains the
 //! starting context's authority, cancellation, and deadline across calls.
@@ -103,6 +105,7 @@ pub struct PgReplicationConfig {
     binary: bool,
     messages: bool,
     streaming: bool,
+    parallel_streaming: bool,
     two_phase: bool,
 }
 
@@ -147,6 +150,7 @@ impl PgReplicationConfig {
             binary: false,
             messages: false,
             streaming: false,
+            parallel_streaming: false,
             two_phase: false,
         };
         config.start_command()?;
@@ -192,9 +196,33 @@ impl PgReplicationConfig {
     /// Use one [`Self::pgoutput_decoder`] for all events on this connection and
     /// [`PgReplicationEvent::pgoutput_with`] to decode the conditional XID fields.
     /// The stateless version-1 helpers must not decode these streamed payloads.
+    /// This setter selects ordinary streaming and clears parallel mode, including
+    /// when disabling streaming after [`Self::parallel_streaming`].
     #[must_use]
     pub fn streaming(mut self, enabled: bool) -> Self {
         self.streaming = enabled;
+        self.parallel_streaming = false;
+        self
+    }
+
+    /// Request parallel streaming metadata using pgoutput version 4.
+    ///
+    /// Requires PostgreSQL 16 or later and sends `streaming = parallel` without
+    /// silent fallback. Aborts include WAL positions and timestamps, allowing
+    /// the application to coordinate its own parallel apply workers. This does
+    /// not spawn workers or acknowledge WAL automatically. Use the decoder from
+    /// [`Self::pgoutput_decoder`] to distinguish the extended abort format.
+    ///
+    /// Enabling this option also enables streaming. Disabling it preserves the
+    /// current streaming setting, with ordinary aborts when streaming stays on.
+    /// Use [`Self::streaming`] with `false` to disable both modes.
+    /// This option composes with [`Self::two_phase`].
+    #[must_use]
+    pub fn parallel_streaming(mut self, enabled: bool) -> Self {
+        self.parallel_streaming = enabled;
+        if enabled {
+            self.streaming = true;
+        }
         self
     }
 
@@ -203,7 +231,8 @@ impl PgReplicationConfig {
     /// Use a logical slot configured for two-phase decoding. A prepared
     /// transaction can still roll back. Keep its changes associated with the
     /// global transaction ID until the publisher reports its final outcome.
-    /// Feedback remains explicit. This option composes with [`Self::streaming`].
+    /// Feedback remains explicit. This option composes with [`Self::streaming`]
+    /// and [`Self::parallel_streaming`].
     #[must_use]
     pub fn two_phase(mut self, enabled: bool) -> Self {
         self.two_phase = enabled;
@@ -212,7 +241,9 @@ impl PgReplicationConfig {
 
     const fn protocol_version(&self) -> super::pgoutput::PgOutputProtocolVersion {
         use super::pgoutput::PgOutputProtocolVersion;
-        if self.two_phase {
+        if self.parallel_streaming {
+            PgOutputProtocolVersion::V4
+        } else if self.two_phase {
             PgOutputProtocolVersion::V3
         } else if self.streaming {
             PgOutputProtocolVersion::V2
@@ -227,7 +258,11 @@ impl PgReplicationConfig {
     /// not recreate it for each event or attach it midway through a segment.
     #[must_use]
     pub const fn pgoutput_decoder(&self) -> super::pgoutput::PgOutputDecoder {
-        super::pgoutput::PgOutputDecoder::with_streaming(self.protocol_version(), self.streaming)
+        if self.parallel_streaming {
+            super::pgoutput::PgOutputDecoder::new_parallel()
+        } else {
+            super::pgoutput::PgOutputDecoder::with_streaming(self.protocol_version(), self.streaming)
+        }
     }
 
     fn start_command(&self) -> Result<String, PgError> {
@@ -247,6 +282,7 @@ impl PgReplicationConfig {
                 super::pgoutput::PgOutputProtocolVersion::V1 => 1,
                 super::pgoutput::PgOutputProtocolVersion::V2 => 2,
                 super::pgoutput::PgOutputProtocolVersion::V3 => 3,
+                super::pgoutput::PgOutputProtocolVersion::V4 => 4,
             },
             names.replace('\'', "''"),
         );
@@ -258,7 +294,9 @@ impl PgReplicationConfig {
             if self.messages {
                 command.push_str(", messages 'true'");
             }
-            if self.streaming {
+            if self.parallel_streaming {
+                command.push_str(", streaming 'parallel'");
+            } else if self.streaming {
                 command.push_str(", streaming 'on'");
             }
             if self.two_phase {

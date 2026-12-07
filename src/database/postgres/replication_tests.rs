@@ -140,6 +140,15 @@ fn start_streaming(socket: &mut TcpStream) {
     socket.write_all(&frame(b'W', &[0, 0, 0])).unwrap();
 }
 
+fn start_parallel_streaming(socket: &mut TcpStream) {
+    startup(socket);
+    authenticate(socket);
+    let (tag, data) = receive(socket);
+    assert_eq!(tag, b'Q');
+    assert_eq!(data, b"START_REPLICATION SLOT \"slot_1\" LOGICAL 0/10 (proto_version '4', publication_names '\"pub\"', streaming 'parallel')\0");
+    socket.write_all(&frame(b'W', &[0, 0, 0])).unwrap();
+}
+
 fn config() -> PgReplicationConfig {
     PgReplicationConfig::new("slot_1", ["pub"], PgLsn::new(0x10)).unwrap()
 }
@@ -281,6 +290,81 @@ fn lsn_configuration_and_feedback_validate_without_sql_injection() {
     );
     assert!(PgReplicationFeedback::new(PgLsn::new(1), PgLsn::new(2), PgLsn::new(0)).is_err());
     assert!(PgReplicationFeedback::new(PgLsn::new(2), PgLsn::new(1), PgLsn::new(2)).is_err());
+}
+
+#[test]
+fn parallel_replication_configuration_selects_exact_wire_mode_and_composes_with_two_phase() {
+    let parallel = config().parallel_streaming(true);
+    let decoder = parallel.pgoutput_decoder();
+    assert_eq!(decoder.protocol_version(), PgOutputProtocolVersion::V4);
+    assert!(decoder.is_parallel_streaming());
+    assert_eq!(
+        parallel.start_command().unwrap(),
+        "START_REPLICATION SLOT \"slot_1\" LOGICAL 0/10 (proto_version '4', publication_names '\"pub\"', streaming 'parallel')"
+    );
+
+    let all = parallel.clone().two_phase(true).binary(true).messages(true);
+    assert_eq!(
+        all.start_command().unwrap(),
+        "START_REPLICATION SLOT \"slot_1\" LOGICAL 0/10 (proto_version '4', publication_names '\"pub\"', binary 'true', messages 'true', streaming 'parallel', two_phase 'on')"
+    );
+    assert!(all.pgoutput_decoder().is_parallel_streaming());
+    assert_eq!(
+        config()
+            .two_phase(true)
+            .parallel_streaming(true)
+            .two_phase(false)
+            .start_command()
+            .unwrap(),
+        parallel.start_command().unwrap()
+    );
+
+    // The latest streaming selector wins; disabling parallel retains streaming.
+    for ordinary in [
+        parallel.clone().parallel_streaming(false),
+        parallel.clone().streaming(true),
+    ] {
+        assert_eq!(
+            ordinary.start_command().unwrap(),
+            config().streaming(true).start_command().unwrap()
+        );
+        assert!(!ordinary.pgoutput_decoder().is_parallel_streaming());
+    }
+    for disabled in [
+        config().parallel_streaming(false),
+        parallel.clone().streaming(false),
+    ] {
+        assert_eq!(
+            disabled.start_command().unwrap(),
+            config().start_command().unwrap()
+        );
+        assert_eq!(
+            disabled.pgoutput_decoder().protocol_version(),
+            PgOutputProtocolVersion::V1
+        );
+        assert!(!disabled.pgoutput_decoder().is_parallel_streaming());
+    }
+    assert_eq!(
+        parallel
+            .clone()
+            .two_phase(true)
+            .parallel_streaming(false)
+            .start_command()
+            .unwrap(),
+        config()
+            .streaming(true)
+            .two_phase(true)
+            .start_command()
+            .unwrap()
+    );
+    assert_eq!(
+        parallel
+            .two_phase(true)
+            .streaming(false)
+            .start_command()
+            .unwrap(),
+        config().two_phase(true).start_command().unwrap()
+    );
 }
 
 #[test]
@@ -462,11 +546,15 @@ fn native_replication_negotiates_mode_decodes_changes_and_acknowledges_only_conf
 
 #[test]
 fn native_streamed_replication_preserves_abort_ownership_and_explicit_commit_feedback() {
-    for workers in [1, 2] {
+    for (workers, parallel) in [(1, false), (2, false), (1, true), (2, true)] {
         let (listener, url) = listener();
         let peer = std::thread::spawn(move || {
             let mut socket = accept(&listener);
-            start_streaming(&mut socket);
+            if parallel {
+                start_parallel_streaming(&mut socket);
+            } else {
+                start_streaming(&mut socket);
+            }
             let mut data = wal(b"S\0\0\0\x2a\x01");
             // XID 44 owns this provisional row inside top-level XID 42.
             data.extend(wal(b"I\0\0\0\x2c\0\0\0\x07N\0\x01t\0\0\0\x03old"));
@@ -476,8 +564,18 @@ fn native_streamed_replication_preserves_abort_ownership_and_explicit_commit_fee
             assert_feedback(&mut socket, [0, 0, 0]);
 
             // Abort only subtransaction 44; the next segment of 42 survives.
-            let mut data = wal(b"A\0\0\0\x2a\0\0\0\x2c");
-            data.extend(wal(b"S\0\0\0\x2a\0"));
+            let abort = if parallel {
+                b"A\0\0\0\x2a\0\0\0\x2c\0\0\0\0\0\0\0\x50\xff\xff\xff\xff\xff\xff\xff\xfe".as_slice()
+            } else {
+                b"A\0\0\0\x2a\0\0\0\x2c".as_slice()
+            };
+            let mut data = wal(abort);
+            data.extend(keepalive(0x200, true));
+            socket.write_all(&data).unwrap();
+            // Abort metadata also carries no implicit durability acknowledgment.
+            assert_feedback(&mut socket, [0, 0, 0]);
+
+            let mut data = wal(b"S\0\0\0\x2a\0");
             data.extend(wal(b"I\0\0\0\x2a\0\0\0\x07N\0\x01t\0\0\0\x03new"));
             data.extend(wal(b"E"));
             data.extend(wal(b"c\0\0\0\x2a\0\0\0\0\0\0\0\0\x80\0\0\0\0\0\0\0\x90\xff\xff\xff\xff\xff\xff\xff\xff"));
@@ -492,8 +590,9 @@ fn native_streamed_replication_preserves_abort_ownership_and_explicit_commit_fee
         let cx = runtime.block_on(async {
             let cx = Cx::current().unwrap();
             let driver_wake = cancel_waker_tokens(&cx);
-            let config = config().streaming(true);
+            let config = config().streaming(true).parallel_streaming(parallel);
             let mut decoder = config.pgoutput_decoder();
+            assert_eq!(decoder.is_parallel_streaming(), parallel);
             let connection = ok(PgReplicationConnection::connect(&cx, &url).await);
             let mut stream = ok(connection.start(&cx, config).await);
             let expected = [
@@ -511,10 +610,20 @@ fn native_streamed_replication_preserves_abort_ownership_and_explicit_commit_fee
                 }),
                 Some(PgOutputEvent::StreamStop { xid: 42 }),
                 None,
-                Some(PgOutputEvent::StreamAbort {
-                    xid: 42,
-                    subxid: 44,
+                Some(if parallel {
+                    PgOutputEvent::StreamAbortParallel {
+                        xid: 42,
+                        subxid: 44,
+                        abort_lsn: PgLsn::new(0x50),
+                        abort_time_micros: -2,
+                    }
+                } else {
+                    PgOutputEvent::StreamAbort {
+                        xid: 42,
+                        subxid: 44,
+                    }
                 }),
+                None,
                 Some(PgOutputEvent::StreamStart {
                     xid: 42,
                     first_segment: false,
@@ -695,12 +804,23 @@ fn native_partial_wal_wait_can_be_dropped_to_send_feedback_then_resumed() {
 
 #[test]
 fn native_parked_replication_retains_original_owner_cancellation_and_delivers_cancel_request() {
-    for (workers, streaming) in [(1, false), (2, false), (1, true), (2, true)] {
+    for (workers, streaming, parallel) in [
+        (1, false, false),
+        (2, false, false),
+        (1, true, false),
+        (2, true, false),
+        (1, true, true),
+        (2, true, true),
+    ] {
         let (listener, url) = listener();
         let peer = std::thread::spawn(move || {
             let mut socket = accept(&listener);
             if streaming {
-                start_streaming(&mut socket);
+                if parallel {
+                    start_parallel_streaming(&mut socket);
+                } else {
+                    start_streaming(&mut socket);
+                }
                 socket.write_all(&wal(b"S\0\0\0\x2a\x01")).unwrap();
             } else {
                 start(&mut socket);
@@ -735,8 +855,9 @@ fn native_parked_replication_retains_original_owner_cancellation_and_delivers_ca
                 "the drive registers only its caller wake"
             );
             let connection = ok(PgReplicationConnection::connect(&owner, &url).await);
-            let config = config().streaming(streaming);
+            let config = config().streaming(streaming).parallel_streaming(parallel);
             let mut decoder = config.pgoutput_decoder();
+            assert_eq!(decoder.is_parallel_streaming(), parallel);
             let mut stream = ok(connection.start(&owner, config).await);
             if streaming {
                 let event = ok(stream.next(&poller).await).unwrap();

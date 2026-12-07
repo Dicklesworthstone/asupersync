@@ -1,4 +1,4 @@
-//! Borrowing decoders for PostgreSQL's `pgoutput` protocol versions 1 through 3.
+//! Borrowing decoders for PostgreSQL's `pgoutput` protocol versions 1 through 4.
 //!
 //! Decode the `data` portion of a replication `XLogData` event, after its WAL
 //! envelope has been removed. Names and tuple payloads borrow that buffer;
@@ -13,7 +13,8 @@
 //! Stream Abort can discard a whole transaction or one of its subtransactions.
 //! The consumer owns relation metadata, transaction assembly, and the decision
 //! to acknowledge WAL progress. Version 3 exposes prepared transactions and
-//! their later commit or rollback. Version 4 parallel apply remains unsupported.
+//! their later commit or rollback. Version 4 with parallel streaming additionally
+//! exposes abort WAL positions and timestamps for caller-managed parallel apply.
 //!
 //! Wire reference: <https://www.postgresql.org/docs/current/protocol-logicalrep-message-formats.html>.
 
@@ -279,6 +280,8 @@ pub enum PgOutputProtocolVersion {
     V2,
     /// Supports two-phase transaction decoding (PostgreSQL 15 or later).
     V3,
+    /// Supports parallel streaming metadata (PostgreSQL 16 or later).
+    V4,
 }
 
 /// WAL coordinates and transaction identity carried by a pgoutput prepare.
@@ -377,6 +380,20 @@ pub enum PgOutputEvent<'a> {
         /// Aborted subtransaction, equal to `xid` for a top-level abort.
         subxid: u32,
     },
+    /// Abort metadata sent when `streaming = parallel` is negotiated.
+    ///
+    /// These coordinates do not themselves establish application durability.
+    /// The consumer must discard the aborted changes before acknowledging WAL.
+    StreamAbortParallel {
+        /// Top-level transaction ID.
+        xid: u32,
+        /// Aborted subtransaction, equal to `xid` for a top-level abort.
+        subxid: u32,
+        /// Position of the transaction or subtransaction's abort record.
+        abort_lsn: PgLsn,
+        /// Abort timestamp in microseconds since the PostgreSQL epoch.
+        abort_time_micros: i64,
+    },
 }
 
 /// Stateful borrowing decoder for one ordered pgoutput connection.
@@ -395,20 +412,41 @@ pub enum PgOutputEvent<'a> {
 pub struct PgOutputDecoder {
     version: PgOutputProtocolVersion,
     streaming: bool,
+    parallel_streaming: bool,
     stream_xid: Option<u32>,
 }
 
 impl PgOutputDecoder {
-    /// Create a decoder matching the protocol negotiated with the publisher.
+    /// Create a decoder for ordinary streaming with the negotiated version.
+    ///
+    /// Version 1 disables streaming. Versions 2 through 4 assume `streaming = on`;
+    /// version 4 alone does not select the extended parallel abort format. Use
+    /// [`Self::new_parallel`] for `streaming = parallel`, or obtain the matching
+    /// decoder from [`super::replication::PgReplicationConfig::pgoutput_decoder`].
     #[must_use]
     pub const fn new(version: PgOutputProtocolVersion) -> Self {
         Self::with_streaming(version, !matches!(version, PgOutputProtocolVersion::V1))
+    }
+
+    /// Create a version-4 decoder for negotiated `streaming = parallel`.
+    ///
+    /// The publisher must be PostgreSQL 16 or later. Parallel streaming adds
+    /// abort coordinates; the caller still owns transaction assembly and apply.
+    #[must_use]
+    pub const fn new_parallel() -> Self {
+        Self {
+            version: PgOutputProtocolVersion::V4,
+            streaming: true,
+            parallel_streaming: true,
+            stream_xid: None,
+        }
     }
 
     pub(super) const fn with_streaming(version: PgOutputProtocolVersion, streaming: bool) -> Self {
         Self {
             version,
             streaming,
+            parallel_streaming: false,
             stream_xid: None,
         }
     }
@@ -417,6 +455,12 @@ impl PgOutputDecoder {
     #[must_use]
     pub const fn protocol_version(&self) -> PgOutputProtocolVersion {
         self.version
+    }
+
+    /// Whether aborts include the coordinates negotiated by parallel streaming.
+    #[must_use]
+    pub const fn is_parallel_streaming(&self) -> bool {
+        self.parallel_streaming
     }
 
     /// Top-level XID of the segment currently being decoded, if any.
@@ -460,7 +504,10 @@ impl PgOutputDecoder {
         let boundary_error = |reason| PgOutputError::Invalid { offset: 0, reason };
         let event = match tag {
             b'b' | b'P' | b'p' | b'K' | b'r' => {
-                if self.version != PgOutputProtocolVersion::V3 {
+                if !matches!(
+                    self.version,
+                    PgOutputProtocolVersion::V3 | PgOutputProtocolVersion::V4
+                ) {
                     return Err(PgOutputError::UnsupportedMessage { offset: 0, tag });
                 }
                 if tag == b'p' && !self.streaming {
@@ -541,9 +588,17 @@ impl PgOutputDecoder {
                 if self.stream_xid.is_some() {
                     return Err(boundary_error("Stream Abort before Stream Stop"));
                 }
-                PgOutputEvent::StreamAbort {
-                    xid: input.u32()?,
-                    subxid: input.u32()?,
+                let xid = input.u32()?;
+                let subxid = input.u32()?;
+                if self.parallel_streaming {
+                    PgOutputEvent::StreamAbortParallel {
+                        xid,
+                        subxid,
+                        abort_lsn: input.lsn()?,
+                        abort_time_micros: input.i64()?,
+                    }
+                } else {
+                    PgOutputEvent::StreamAbort { xid, subxid }
                 }
             }
             _ => {
@@ -1423,6 +1478,115 @@ mod tests {
     }
 
     #[test]
+    fn pgoutput_v4_parallel_abort_preserves_coordinates_and_segment_state() {
+        let wire = b"A\0\0\0\x2a\0\0\0\x2b\x80\0\0\0\0\0\0\x10\xff\xff\xff\xff\xff\xff\xff\xfe";
+        let expected = PgOutputEvent::StreamAbortParallel {
+            xid: 42,
+            subxid: 43,
+            abort_lsn: PgLsn::new(0x8000_0000_0000_0010),
+            abort_time_micros: -2,
+        };
+        let mut decoder = PgOutputDecoder::new_parallel();
+        assert_eq!(decoder.protocol_version(), PgOutputProtocolVersion::V4);
+        assert!(decoder.is_parallel_streaming());
+        for end in 0..wire.len() {
+            assert!(matches!(
+                decoder.decode(&wire[..end]),
+                Err(PgOutputError::Truncated { .. })
+            ));
+            assert_eq!(decoder.active_stream_xid(), None);
+        }
+        assert_eq!(decoder.decode(wire).unwrap(), expected);
+
+        let start = b"S\0\0\0\x2a\x01";
+        let mut batch = wire.to_vec();
+        batch.extend_from_slice(start);
+        assert_eq!(
+            decoder.decode(&batch),
+            Err(PgOutputError::TrailingBytes {
+                offset: wire.len(),
+                remaining: start.len(),
+            })
+        );
+        assert_eq!(decoder.active_stream_xid(), None);
+        let (event, consumed) = decoder.decode_prefix(&batch).unwrap();
+        assert_eq!(event, expected);
+        assert_eq!(consumed, wire.len());
+        assert_eq!(
+            decoder.decode(&batch[consumed..]).unwrap(),
+            PgOutputEvent::StreamStart {
+                xid: 42,
+                first_segment: true,
+            }
+        );
+        assert!(matches!(
+            decoder.decode(wire),
+            Err(PgOutputError::Invalid { .. })
+        ));
+        assert_eq!(decoder.active_stream_xid(), Some(42));
+        assert_eq!(
+            decoder.decode(b"E").unwrap(),
+            PgOutputEvent::StreamStop { xid: 42 }
+        );
+
+        // A top-level abort carries the same metadata, with equal XIDs.
+        let mut top_level = wire.to_vec();
+        top_level[5..9].copy_from_slice(&42u32.to_be_bytes());
+        assert_eq!(
+            decoder.decode(&top_level).unwrap(),
+            PgOutputEvent::StreamAbortParallel {
+                xid: 42,
+                subxid: 42,
+                abort_lsn: PgLsn::new(0x8000_0000_0000_0010),
+                abort_time_micros: -2,
+            }
+        );
+        assert_eq!(decoder.active_stream_xid(), None);
+    }
+
+    #[test]
+    fn pgoutput_v4_abort_format_depends_on_streaming_mode_not_only_version() {
+        let ordinary = b"A\0\0\0\x2a\0\0\0\x2b";
+        let parallel = b"A\0\0\0\x2a\0\0\0\x2b\0\0\0\0\0\0\0\x10\0\0\0\0\0\0\0\x20";
+        for version in [
+            PgOutputProtocolVersion::V2,
+            PgOutputProtocolVersion::V3,
+            PgOutputProtocolVersion::V4,
+        ] {
+            let mut decoder = PgOutputDecoder::new(version);
+            assert!(!decoder.is_parallel_streaming());
+            assert_eq!(
+                decoder.decode(ordinary).unwrap(),
+                PgOutputEvent::StreamAbort {
+                    xid: 42,
+                    subxid: 43,
+                }
+            );
+            assert_eq!(
+                decoder.decode(parallel),
+                Err(PgOutputError::TrailingBytes {
+                    offset: ordinary.len(),
+                    remaining: 16,
+                })
+            );
+        }
+        let mut decoder = PgOutputDecoder::new_parallel();
+        assert!(matches!(
+            decoder.decode(ordinary),
+            Err(PgOutputError::Truncated { offset: 9, .. })
+        ));
+        assert_eq!(
+            decoder.decode(parallel).unwrap(),
+            PgOutputEvent::StreamAbortParallel {
+                xid: 42,
+                subxid: 43,
+                abort_lsn: PgLsn::new(16),
+                abort_time_micros: 32,
+            }
+        );
+    }
+
+    #[test]
     fn pgoutput_v3_preserves_each_prepared_transaction_boundary() {
         // Independently assembled PostgreSQL wire fields, including negative
         // timestamps, a high-bit LSN and a GID distinct from the numeric XID.
@@ -1466,6 +1630,16 @@ mod tests {
             }
             frame.extend_from_slice(identity);
             assert_eq!(decoder.decode(&frame).unwrap(), expected);
+            assert_eq!(
+                PgOutputDecoder::new(PgOutputProtocolVersion::V4)
+                    .decode(&frame)
+                    .unwrap(),
+                expected
+            );
+            assert_eq!(
+                PgOutputDecoder::new_parallel().decode(&frame).unwrap(),
+                expected
+            );
             for end in 0..frame.len() {
                 assert!(decoder.decode(&frame[..end]).is_err());
             }
