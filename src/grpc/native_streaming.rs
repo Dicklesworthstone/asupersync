@@ -56,6 +56,9 @@ const BLOCKED_WRITE_EVENTS: usize = 32;
 /// This is bounded read-ahead, not exact zero-prefetch byte-credit admission.
 pub struct NativeServerStream<IO, C: Codec> {
     io: Option<Pin<Box<IO>>>,
+    // A read can deliver response bytes and a terminal transport error together.
+    // Drain those bytes before exposing the error; the peer's status may win.
+    read_failure: Option<Status>,
     connection: Connection,
     frames: FrameCodec,
     inbound: BytesMut,
@@ -213,6 +216,7 @@ where
         owner.trace("grpc.client_stream.request_queued");
         Ok(Self {
             io: Some(Box::pin(transport)),
+            read_failure: None,
             connection,
             frames: FrameCodec::new(),
             inbound: BytesMut::new(),
@@ -291,6 +295,7 @@ where
         ));
         self.terminal = Some(status);
         drop(self.io.take());
+        self.read_failure = None;
         self.inbound = BytesMut::new();
         self.outbound = BytesMut::new();
         self.body = BytesMut::new();
@@ -375,6 +380,12 @@ where
                 Poll::Ready(Err(status)) => return Err(status),
                 Poll::Pending => break,
             }
+            // A failed read may have supplied complete messages or trailers.
+            // Let the decoder drain them before exposing the deferred failure;
+            // the expired probe no longer owns this closed transport.
+            if self.read_failure.is_some() {
+                return Ok(());
+            }
             if recover_ack && self.keepalive.as_ref().is_some_and(Keepalive::is_idle) {
                 return Ok(());
             }
@@ -400,6 +411,11 @@ where
     // Pending. Connection::next_frame may return None for flow-blocked DATA:
     // that is the signal to read WINDOW_UPDATE, not end the RPC.
     fn poll_writes(&mut self, task: &mut Context<'_>) -> Poll<Result<(), Status>> {
+        // The transport is retired, but buffered response frames still belong
+        // to the caller. No write or probe may replace their terminal status.
+        if self.read_failure.is_some() {
+            return Poll::Ready(Ok(()));
+        }
         for _ in 0..POLL_STEPS {
             let io = self.io.as_mut().expect("live transport");
             if self.written < self.outbound.len() {
@@ -503,10 +519,11 @@ where
     fn poll_received(&mut self, task: &mut Context<'_>) -> Poll<Result<(), Status>> {
         // This also bounds the expiry-recovery read pass, which intentionally
         // does not write and must not grow an unbounded control-reply queue.
-        if self.unflushed_events >= BLOCKED_WRITE_EVENTS {
+        if self.read_failure.is_none() && self.unflushed_events >= BLOCKED_WRITE_EVENTS {
             return Poll::Pending;
         }
         for _ in 0..POLL_STEPS {
+            self.check_stop(task)?;
             if let Some(frame) = self
                 .frames
                 .decode(&mut self.inbound)
@@ -525,27 +542,63 @@ where
                 }
                 return Poll::Ready(Ok(()));
             }
+            if let Some(error) = &self.read_failure {
+                return Poll::Ready(Err(error.clone()));
+            }
             let mut chunk = [0_u8; 8192];
+            let offered = chunk.len();
+            let start = chunk.as_ptr();
             let mut read = ReadBuf::new(&mut chunk);
-            match self
+            let result = self
                 .io
                 .as_mut()
                 .expect("live transport")
                 .as_mut()
-                .poll_read(task, &mut read)
-            {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(io_status(error))),
-                Poll::Ready(Ok(())) if read.filled().is_empty() => {
-                    return Poll::Ready(Err(Status::unavailable(
+                .poll_read(task, &mut read);
+            // User transport callbacks may cancel the owner or exhaust its
+            // deadline. Observe that before publishing bytes or retrying I/O.
+            self.check_stop(task)?;
+            if !crate::io::transfer_session::filled_in_place(read.filled(), start, offered) {
+                return Poll::Ready(Err(Status::internal(
+                    "transport replaced the HTTP/2 response read buffer",
+                )));
+            }
+            let received = read.filled();
+            if self.inbound.len().saturating_add(received.len()) > 2 * FRAME_BYTES {
+                return Poll::Ready(Err(Status::resource_exhausted(
+                    "native HTTP/2 input buffer bound exceeded",
+                )));
+            }
+            // ReadBuf progress is independent of readiness/error. Discarding a
+            // Pending prefix loses bytes and can park server_streaming_on
+            // forever (br-asupersync-grpc-client-server-audit-jq0c7j follow-up).
+            self.inbound.extend_from_slice(received);
+            match result {
+                Poll::Ready(Ok(())) if received.is_empty() => {
+                    self.read_failed(Status::unavailable(
                         "HTTP/2 EOF before gRPC terminal status",
-                    )));
+                    ));
+                    return Poll::Ready(Ok(()));
                 }
-                Poll::Ready(Ok(())) => self.inbound.extend_from_slice(read.filled()),
+                Poll::Ready(Err(error)) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Poll::Ready(Err(error)) => {
+                    self.read_failed(io_status(error));
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Pending if received.is_empty() => return Poll::Pending,
+                Poll::Pending | Poll::Ready(Ok(())) => {}
             }
         }
         task.waker().wake_by_ref();
         Poll::Pending
+    }
+
+    fn read_failed(&mut self, status: Status) {
+        self.read_failure = Some(status);
+        self.outbound = BytesMut::new();
+        self.written = 0;
+        self.keepalive = None;
+        drop(self.io.take());
     }
 
     fn observe(&mut self, event: ReceivedFrame) -> Result<(), Status> {
