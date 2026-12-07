@@ -29,6 +29,7 @@
 //! }
 //! ```
 
+use super::listener::AcceptWaiters;
 use super::traits::{TcpListenerApi, TcpStreamApi};
 use crate::io::{AsyncRead, AsyncWrite, ReadBuf};
 use crate::sync::pl::Mutex;
@@ -45,55 +46,14 @@ use std::task::{Context, Poll, Waker};
 const VIRTUAL_TCP_CHANNEL_CAPACITY_BYTES: usize = 64 * 1024;
 const VIRTUAL_TCP_ACCEPT_QUEUE_CAPACITY: usize = 16;
 
-#[derive(Debug, Default)]
-struct AcceptWaiters {
-    waiters: Mutex<Vec<Waker>>,
+struct VirtualAcceptRegistration<'a> {
+    waiters: &'a AcceptWaiters,
+    owner: u64,
 }
 
-impl AcceptWaiters {
-    fn register(&self, waker: &Waker) {
-        let mut waiters = self.waiters.lock();
-        if waiters.iter().any(|existing| existing.will_wake(waker)) {
-            return;
-        }
-        if waiters.len() >= 32 {
-            let evicted = waiters.remove(0);
-            evicted.wake();
-        }
-        waiters.push(waker.clone());
-    }
-
-    fn wake_all(&self) {
-        let waiters = {
-            let mut guard = self.waiters.lock();
-            std::mem::take(&mut *guard)
-        };
-        for waiter in waiters {
-            waiter.wake();
-        }
-    }
-
-    fn wake_others(&self, current: &Waker) {
-        let waiters = {
-            let mut guard = self.waiters.lock();
-            std::mem::take(&mut *guard)
-        };
-        for waiter in waiters {
-            if !waiter.will_wake(current) {
-                waiter.wake();
-            }
-        }
-    }
-}
-
-use std::task::Wake;
-impl Wake for AcceptWaiters {
-    fn wake(self: Arc<Self>) {
-        self.wake_all();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.wake_all();
+impl Drop for VirtualAcceptRegistration<'_> {
+    fn drop(&mut self) {
+        self.waiters.remove_virtual(self.owner);
     }
 }
 
@@ -521,12 +481,16 @@ impl VirtualTcpListener {
 
     /// Close the listener, causing future `accept()` calls to return an error.
     pub fn close(&self) {
-        {
+        let connections = {
             let mut state = self.state.lock();
             state.closed = true;
-            state.connections.clear();
-        }
-        self.accept_waiters.wake_all();
+            std::mem::take(&mut state.connections)
+        };
+        // A queued stream's drop can wake its peer and re-enter this listener.
+        crate::runtime::io_driver::run_callbacks_then_wake(
+            || drop(connections),
+            std::iter::once(Waker::from(Arc::clone(&self.accept_waiters))),
+        );
     }
 
     /// Returns a handle that can inject connections from another thread.
@@ -579,8 +543,12 @@ thread_local! {
 fn poll_accept_queue(
     state: &Mutex<VirtualListenerState>,
     accept_waiters: &AcceptWaiters,
+    owner: Option<u64>,
     cx: &Context<'_>,
 ) -> Poll<io::Result<(VirtualTcpStream, SocketAddr)>> {
+    if crate::cx::Cx::with_current(|c| c.checkpoint().is_err()).unwrap_or(false) {
+        return Poll::Ready(Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled")));
+    }
     for registered in [false, true] {
         let mut guard = state.lock();
         if guard.closed {
@@ -606,7 +574,7 @@ fn poll_accept_queue(
                 hook();
             }
         });
-        accept_waiters.register(cx.waker());
+        accept_waiters.register(owner, cx.waker());
     }
     Poll::Pending
 }
@@ -629,28 +597,25 @@ impl TcpListenerApi for VirtualTcpListener {
     fn accept(
         &self,
     ) -> impl std::future::Future<Output = io::Result<(Self::Stream, SocketAddr)>> + Send {
-        let state = Arc::clone(&self.state);
-        let accept_waiters = Arc::clone(&self.accept_waiters);
         async move {
+            let registration = VirtualAcceptRegistration {
+                waiters: &self.accept_waiters,
+                owner: self.accept_waiters.next_owner(),
+            };
             std::future::poll_fn(|cx| {
-                // Cancellation-aware like poll_accept (br-asupersync-8vrx8q).
-                if crate::cx::Cx::with_current(|c| c.checkpoint().is_err()).unwrap_or(false) {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::Interrupted,
-                        "cancelled",
-                    )));
-                }
-                poll_accept_queue(&state, &accept_waiters, cx)
+                poll_accept_queue(
+                    &self.state,
+                    registration.waiters,
+                    Some(registration.owner),
+                    cx,
+                )
             })
             .await
         }
     }
 
     fn poll_accept(&self, cx: &mut Context<'_>) -> Poll<io::Result<(Self::Stream, SocketAddr)>> {
-        if crate::cx::Cx::with_current(|c| c.checkpoint().is_err()).unwrap_or(false) {
-            return Poll::Ready(Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled")));
-        }
-        poll_accept_queue(&self.state, &self.accept_waiters, cx)
+        poll_accept_queue(&self.state, &self.accept_waiters, None, cx)
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {

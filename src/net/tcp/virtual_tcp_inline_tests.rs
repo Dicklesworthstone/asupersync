@@ -10,7 +10,7 @@ use super::*;
 use crate::io::{AsyncRead, AsyncWrite, ReadBuf};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Waker};
+use std::task::{Context, Wake, Waker};
 
 fn noop_waker() -> Waker {
     std::task::Waker::noop().clone()
@@ -199,6 +199,91 @@ fn virtual_listener_wakes_all_pending_accept_waiters() {
     listener.inject_connection(server2, addr("127.0.0.1:9001"));
 
     assert_eq!(hits1.0.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn owned_accepts_park_without_eviction_and_unregister_on_drop() {
+    let listener = VirtualTcpListener::new(addr("127.0.0.1:8080"));
+    let mut parked = Vec::new();
+    for _ in 0..40 {
+        let (counter, waker) = count_waker();
+        let mut accept = Box::pin(listener.accept());
+        assert!(
+            accept
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        parked.push((accept, counter));
+    }
+    let (abandoned, retired) = parked.pop().unwrap();
+    drop(abandoned);
+    assert_eq!(
+        Arc::strong_count(&retired),
+        1,
+        "dropped accept retained a waker"
+    );
+    for (_, counter) in &parked {
+        assert_eq!(
+            counter.0.load(Ordering::Relaxed),
+            0,
+            "idle acceptor woke a peer"
+        );
+    }
+    let (_client, stream) =
+        VirtualTcpStream::pair(addr("127.0.0.1:9000"), listener.local_addr().unwrap());
+    listener.inject_connection(stream, addr("127.0.0.1:9000"));
+    assert!(
+        parked
+            .iter()
+            .all(|(_, counter)| counter.0.load(Ordering::Relaxed) == 1)
+    );
+    assert_eq!(retired.0.load(Ordering::Relaxed), 0);
+    assert!(
+        parked[0]
+            .0
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_ready()
+    );
+    assert_eq!(listener.pending_count(), 0);
+}
+
+#[test]
+fn closing_queued_connections_releases_listener_state_before_peer_wake() {
+    struct CheckClosed(Arc<Mutex<VirtualListenerState>>);
+    impl Wake for CheckClosed {
+        fn wake(self: Arc<Self>) {
+            let state = self
+                .0
+                .try_lock()
+                .expect("peer woke under the listener lock");
+            assert!(state.closed && state.connections.is_empty());
+        }
+    }
+    let listener = VirtualTcpListener::new(addr("127.0.0.1:8080"));
+    let peer = addr("127.0.0.1:9000");
+    let (mut client, stream) = VirtualTcpStream::pair(peer, listener.local_addr().unwrap());
+    let waker = Waker::from(Arc::new(CheckClosed(Arc::clone(&listener.state))));
+    let mut storage = [0; 1];
+    assert!(
+        Pin::new(&mut client)
+            .poll_read(
+                &mut Context::from_waker(&waker),
+                &mut ReadBuf::new(&mut storage)
+            )
+            .is_pending()
+    );
+    listener.inject_connection(stream, peer);
+    listener.close();
+    assert!(
+        Pin::new(&mut client)
+            .poll_read(
+                &mut Context::from_waker(&waker),
+                &mut ReadBuf::new(&mut storage)
+            )
+            .is_ready()
+    );
 }
 
 /// A connection injected between an accept's empty-queue check and its

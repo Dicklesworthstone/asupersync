@@ -71,7 +71,7 @@ fn listener_now() -> Time {
 }
 
 #[derive(Debug, Default)]
-struct AcceptWaiters {
+pub(super) struct AcceptWaiters {
     waiters: Mutex<Vec<AcceptWaiter>>,
     next_owner: AtomicU64,
 }
@@ -86,11 +86,11 @@ struct AcceptWaiter {
 }
 
 impl AcceptWaiters {
-    fn next_owner(&self) -> u64 {
+    pub(super) fn next_owner(&self) -> u64 {
         self.next_owner.fetch_add(1, AtomicOrdering::Relaxed)
     }
 
-    fn register(&self, owner: Option<u64>, waker: &Waker) {
+    pub(super) fn register(&self, owner: Option<u64>, waker: &Waker) {
         {
             let waiters = self.waiters.lock();
             if waiters
@@ -169,7 +169,20 @@ impl AcceptWaiters {
         );
     }
 
-    fn wake_all(&self) {
+    /// A virtual listener has no shared reactor registration that needs
+    /// re-arming when an accept is dropped. Leave surviving waiters parked.
+    pub(super) fn remove_virtual(&self, owner: u64) {
+        let retired = {
+            let mut waiters = self.waiters.lock();
+            waiters
+                .iter()
+                .position(|entry| entry.owner == Some(owner))
+                .map(|index| waiters.remove(index))
+        };
+        drop(retired);
+    }
+
+    pub(super) fn wake_all(&self) {
         let waiters = {
             let mut guard = self.waiters.lock();
             std::mem::take(&mut *guard)
@@ -177,7 +190,7 @@ impl AcceptWaiters {
         crate::runtime::io_driver::wake_each(waiters.into_iter().map(|entry| entry.waker));
     }
 
-    fn wake_others(&self, current: &Waker) {
+    pub(super) fn wake_others(&self, current: &Waker) {
         let waiters = {
             let mut guard = self.waiters.lock();
             std::mem::take(&mut *guard)
