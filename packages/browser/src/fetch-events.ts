@@ -1,6 +1,6 @@
 /** Structured response decoding for an already-authorized, scope-owned fetch. */
 import type { Outcome } from "@asupersync/browser-core";
-import type { BrowserFetchOptions, BrowserFetchResponse, FetchStreamHandle } from "./fetch.js";
+import { browserFetchFailedInTransport, type BrowserFetchOptions, type BrowserFetchResponse, type FetchStreamHandle } from "./fetch.js";
 import type { BrowserOperationHandle } from "./index.js";
 import { createFetchRecordStream, positiveLimit, recordError, recordException, recordFailure, requireMediaType,
   type FetchRecordStream } from "./fetch-records.js";
@@ -67,6 +67,13 @@ export interface ReconnectingServerSentEventOptions extends ServerSentEventOptio
   minRetryDelayMs?: number;
   /** Clamp server retry fields to at most this many milliseconds. Default 30000. */
   maxRetryDelayMs?: number;
+  /**
+   * Opt into retrying host fetch/response-reader failures from an unwrapped SDK
+   * fetch handle after successful retirement. Default false. Local limits,
+   * protocol/parsing failures, admission refusal and cancellation stay terminal.
+   * The fresh-request factory and finite maxAttempts budget still apply.
+   */
+  reconnectOnTransportError?: boolean;
 }
 
 export interface ReconnectingServerSentEventStream extends ServerSentEventStream {
@@ -79,6 +86,12 @@ const reconnectSeverity = (outcome: ReconnectFailure): number => outcome.outcome
   : outcome.outcome === "cancelled" ? 2 : 1;
 const reconnectOk = <T>(value: T): Outcome<T> => Object.freeze({ outcome: "ok", value });
 const reconnectFailure = (message: string): ReconnectFailure => recordFailure(message, "compatibility_rejected");
+function sameReconnectError(left: Outcome<unknown> | undefined, right: Outcome<unknown>): boolean {
+  return left?.outcome === "err" && right.outcome === "err"
+    && left.failure.code === right.failure.code
+    && left.failure.recoverability === right.failure.recoverability
+    && left.failure.message === right.failure.message;
+}
 const reconnectCancelled = (): ReconnectFailure => Object.freeze({ outcome: "cancelled", cancellation: Object.freeze({
   kind: "server_sent_event_cancel", phase: "completed", origin_region: "browser-server-sent-events",
   origin_task: null, timestamp_nanos: 0, message: "Server-sent event session cancelled.", truncated: false,
@@ -165,12 +178,13 @@ function validateEventCursor(initialLastEventId: string, maxLineBytes: number): 
  * caller. The factory must explicitly set any permitted Last-Event-ID header.
  * Its optional signal is combined with the supervisor's signal, never replaced.
  *
- * Only clean EOF reconnects, after the prior parser and independent fetch
- * retire() receipt settle successfully. All non-ok source outcomes, parser or
- * protocol failures, admission refusals, cancellation and failed retirement
- * are terminal. The source's transient classification includes local failures
- * and therefore cannot grant permission to retry. HTTP204 ends successfully.
- * Exhausting maxAttempts at EOF is an error, not silent successful completion.
+ * Clean EOF reconnects after successful parser and independent fetch retire()
+ * receipts. reconnectOnTransportError additionally permits SDK-observed host
+ * fetch/reader failures, after the failed attempt has fully retired. Parser or
+ * protocol failures, local limits, admission refusals, cancellation and failed
+ * retirement are terminal. A provider's transient classification cannot grant
+ * retry permission. HTTP204 ends successfully. Exhausting maxAttempts is an
+ * error, not silent successful completion.
  * This is not an exactly-once delivery or replay protocol.
  *
  * There is no event prefetch: first connection, reads, delay and reconnection
@@ -197,6 +211,10 @@ export function reconnectingServerSentEvents(
       return reconnectFailure("reconnecting server-sent events require a fetch scope, runTask and request factory");
     }
     const maxAttempts = positiveLimit(options.maxAttempts, SERVER_SENT_EVENT_RECONNECT_LIMITS.maxAttempts, "maxAttempts");
+    const { reconnectOnTransportError = false } = options;
+    if (typeof reconnectOnTransportError !== "boolean") {
+      return reconnectFailure("reconnectOnTransportError must be a boolean");
+    }
     const maxLineBytes = positiveLimit(options.maxLineBytes ?? SERVER_SENT_EVENT_LIMITS.maxLineBytes,
       SERVER_SENT_EVENT_LIMITS.maxConfiguredLineBytes, "maxLineBytes");
     const maxEventChars = positiveLimit(options.maxEventChars ?? SERVER_SENT_EVENT_LIMITS.maxEventChars,
@@ -227,6 +245,9 @@ export function reconnectingServerSentEvents(
       parser?: ServerSentEventStream;
       reader?: ReadableStreamDefaultReader<ServerSentEvent>;
       parserTerminal?: Outcome<void>;
+      parserFailure?: { localFailure: boolean };
+      protocolAccepted?: boolean;
+      retryTransport?: boolean;
       cleanup?: Promise<Outcome<void>>;
     };
     let current: Attempt | undefined;
@@ -267,7 +288,7 @@ export function reconnectingServerSentEvents(
       lastEventId = attempt.parser.lastEventId;
       if (attempt.parser.retry !== null) retry = attempt.parser.retry;
     }
-    function cleanup(attempt: Attempt): Promise<Outcome<void>> {
+    function cleanup(attempt: Attempt, connectionOutcome?: Outcome<void>): Promise<Outcome<void>> {
       return attempt.cleanup ??= Promise.resolve().then(async () => {
         // Initiate both independently: either provider can need the other path
         // to start before a pending read or its cleanup can settle.
@@ -289,14 +310,23 @@ export function reconnectingServerSentEvents(
         }
         const outcome = retirement.outcome !== "ok" ? retirement
           : cancellationResult.rejected ? cancellationResult.outcome : reconnectOk(undefined);
+        const retryTransport = reconnectOnTransportError && !stopped && outcome.outcome === "ok"
+          && (!attempt.parser || attempt.protocolAccepted === true)
+          && !attempt.parserFailure?.localFailure
+          && browserFetchFailedInTransport(attempt.source)
+          && sameReconnectError(connectionOutcome, terminal)
+          && (cancellationResult.outcome.outcome === "ok"
+            || sameReconnectError(cancellationResult.outcome, terminal));
+        attempt.retryTransport = retryTransport;
+        if (connectionOutcome && !retryTransport) rememberFailure(connectionOutcome);
         rememberFailure(outcome);
         // Expected cancellation is merely an acknowledgement of this cleanup.
         // Failed publication/parsing remains authoritative even if it arrives
         // after stop, or a weaker retirement receipt settles first.
-        if (cancellationResult.outcome.outcome === "err" || cancellationResult.outcome.outcome === "panicked") {
+        if (!retryTransport && (cancellationResult.outcome.outcome === "err" || cancellationResult.outcome.outcome === "panicked")) {
           rememberFailure(cancellationResult.outcome);
         }
-        if (terminal.outcome === "err" || terminal.outcome === "panicked") rememberFailure(terminal);
+        if (!retryTransport && (terminal.outcome === "err" || terminal.outcome === "panicked")) rememberFailure(terminal);
         return outcome;
       });
     }
@@ -424,12 +454,19 @@ export function reconnectingServerSentEvents(
               : terminal.outcome === "err" || terminal.outcome === "panicked" ? terminal : reconnectOk(undefined);
             current = undefined; break;
           } else {
+            if (reconnectOnTransportError) {
+              // Validate independently for retry eligibility: an idle source
+              // error can settle the parser before its async header check.
+              try { requireMediaType(response.value, ["text/event-stream"]); attempt.protocolAccepted = true; }
+              catch { /* The normal decoder retains its existing terminal policy. */ }
+            }
+            attempt.parserFailure = { localFailure: false };
             const decoded = decodeServerSentEvents({
               closed: attempt.terminal, response: attempt.response,
               toReadableStream: () => Reflect.apply(attempt.convert!, attempt.source, []),
               read: () => attempt.source.read(), cancel: reason => Reflect.apply(attempt.cancel!, attempt.source, [reason]),
               retire: attempt.retire,
-            }, { initialLastEventId: lastEventId, maxLineBytes, maxEventChars }, true);
+            }, { initialLastEventId: lastEventId, maxLineBytes, maxEventChars }, true, attempt.parserFailure);
             if (decoded.outcome !== "ok") { outcome = decoded; break; }
             attempt.parser = decoded.value;
             attempt.reader = Reflect.apply(EVENT_GET_READER!, decoded.value.readable, []) as ReadableStreamDefaultReader<ServerSentEvent>;
@@ -449,13 +486,14 @@ export function reconnectingServerSentEvents(
             if (stopped) { outcome = sessionCancellation; break; }
             connectionOutcome = await decoded.value.closed;
           }
-          rememberFailure(connectionOutcome);
-          const retired = await cleanup(attempt), terminal = await attempt.terminal;
+          if (!reconnectOnTransportError) rememberFailure(connectionOutcome);
+          const retired = await cleanup(attempt, connectionOutcome), terminal = await attempt.terminal;
+          if (!attempt.retryTransport) rememberFailure(connectionOutcome);
           current = undefined;
           if (stopped) { outcome = sessionCancellation; break; }
           if (retired.outcome !== "ok") { outcome = retired; break; }
-          if (connectionOutcome.outcome !== "ok") { outcome = connectionOutcome; break; }
-          if (terminal.outcome !== "ok") { outcome = terminal; break; }
+          if (connectionOutcome.outcome !== "ok" && !attempt.retryTransport) { outcome = connectionOutcome; break; }
+          if (terminal.outcome !== "ok" && !attempt.retryTransport) { outcome = terminal; break; }
           if (attempts >= maxAttempts) {
             outcome = Object.freeze({ outcome: "err", failure: Object.freeze({
               code: "internal_failure", recoverability: "permanent", message: `Server-sent event maxAttempts exhausted after ${attempts} attempts.`,
@@ -604,7 +642,8 @@ export function serverSentEvents(fetch: FetchStreamHandle, options: ServerSentEv
 }
 
 /** Only the reconnect owner may pass a cursor committed by this parser. */
-function decodeServerSentEvents(fetch: FetchStreamHandle, options: ServerSentEventOptions, trustedCursor: boolean): Outcome<ServerSentEventStream> {
+function decodeServerSentEvents(fetch: FetchStreamHandle, options: ServerSentEventOptions, trustedCursor: boolean,
+  failureWitness?: { localFailure: boolean }): Outcome<ServerSentEventStream> {
   try {
     const maxLineBytes = positiveLimit(options.maxLineBytes ?? SERVER_SENT_EVENT_LIMITS.maxLineBytes,
       SERVER_SENT_EVENT_LIMITS.maxConfiguredLineBytes, "maxLineBytes");
@@ -624,6 +663,7 @@ function decodeServerSentEvents(fetch: FetchStreamHandle, options: ServerSentEve
     const clearEvent = () => { data = []; chars = 0; type = ""; };
     const result = createFetchRecordStream<ServerSentEvent>(fetch, {
       maxLineBytes, crLines: true, fatalUtf8: false,
+      failureWitness,
       validate: (head) => requireMediaType(head, ["text/event-stream"]),
       parser: {
         line(line) {

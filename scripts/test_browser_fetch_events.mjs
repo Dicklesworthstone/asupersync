@@ -58,7 +58,7 @@ async function fixture(t, options = {}) {
   const origin = options.origin ?? "https://example.test";
   const grant = { rootKey: "runtime:1", authority: prepareBrowserFetchAuthority({ allowedOrigins: [origin], allowedMethods: ["GET", "POST"], maxHeaderCount: 2 }) };
   const manager = createBrowserFetchManager({ lookup: (key) => key === scopeKey ? grant : null, isClosing: () => false,
-    globalObject: () => ({ AbortController, fetch(url, init) {
+    globalObject: () => ({ AbortController: options.Controller ?? AbortController, fetch(url, init) {
       calls.fetch.push({ url, init });
       return options.fetch ? options.fetch(url, init) : new Response(options.body ?? bodyOf(["data: test\n\n"]), {
         status: options.status ?? 200, headers: options.headers ?? { "content-type": "text/event-stream" },
@@ -705,6 +705,262 @@ for (const phase of ["headers", "body"]) {
     assert.equal(owner.live.size, 0);
   });
 }
+
+for (const phase of ["headers", "body"]) {
+  test(`opted-in SSE resumes after a transport ${phase} failure with a fresh bounded request`, { timeout: 3000 }, async (t) => {
+    const clock = retryClock(), contexts = [];
+    let attempt = 0, pulls = 0;
+    const f = await fixture(t, { globals: clock, fetch: () => {
+      if (++attempt > 1) return new Response(null, { status: 204 });
+      if (phase === "headers") throw new TypeError("connection interrupted");
+      return new Response(new ReadableStream({ pull(controller) {
+        if (pulls++ === 0) controller.enqueue(bytes("id:committed\nretry:19\ndata:first\n\n"));
+        else controller.error(new TypeError("connection interrupted"));
+      } }, { highWaterMark: 0 }), { headers: { "content-type": "text/event-stream" } });
+    } });
+    const owner = reconnectScope(f), events = reconnect(f, owner.scope, context => {
+      contexts.push({ attempt: context.attempt, cursor: context.lastEventId });
+      return { url: "https://example.test/events", method: "POST", body: bytes(`attempt=${context.attempt}`) };
+    }, { reconnectOnTransportError: true, retryDelayMs: 11, initialLastEventId: "initial" });
+    const reader = events.readable.getReader();
+    if (phase === "body") assert.equal((await reader.read()).value.data, "first");
+    const next = reader.read();
+    await turn();
+    assert.equal(f.calls.join.length, 1, "the failed fetch has published before retry scheduling");
+    assert.equal(f.calls.fetch.length, 1);
+    assert.deepEqual(clock.scheduled, [phase === "body" ? 19 : 11]);
+    clock.fireNext();
+    assert.equal((await next).done, true);
+    assert.equal((await events.closed).outcome, "ok");
+    assert.deepEqual(contexts, [{ attempt: 1, cursor: "initial" },
+      { attempt: 2, cursor: phase === "body" ? "committed" : "initial" }]);
+    assert.deepEqual(f.calls.fetch.map(call => new TextDecoder().decode(call.init.body)), ["attempt=1", "attempt=2"]);
+    assert.equal(f.calls.join.length, 2);
+    assert.equal(owner.live.size, 0);
+  });
+}
+
+test("opted-in SSE resumes a severed real HTTP body with its committed cursor and fresh POST", { timeout: 5000 }, async (t) => {
+  const requests = [];
+  let firstResponse;
+  const server = createServer(async (request, response) => {
+    let body = "";
+    for await (const chunk of request) body += chunk.toString();
+    requests.push({ method: request.method, id: request.headers["last-event-id"], body });
+    if (requests.length === 3) { response.writeHead(204); response.end(); return; }
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    if (requests.length === 1) {
+      firstResponse = response;
+      response.write("id:checkpoint\ndata:before-loss\n\nid:uncommitted");
+    } else response.end("id:resumed\ndata:after-loss\n\n");
+  });
+  await new Promise((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
+  t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); });
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const f = await fixture(t, { origin, fetch: (url, init) => fetch(url, init) });
+  const owner = reconnectScope(f), events = reconnect(f, owner.scope, ({ attempt, lastEventId }) => ({
+    url: `${origin}/events`, method: "POST", body: bytes(`fresh-${attempt}`),
+    headers: lastEventId ? { "Last-Event-ID": lastEventId } : undefined,
+  }), { reconnectOnTransportError: true });
+  const reader = events.readable.getReader();
+  assert.equal((await reader.read()).value.data, "before-loss");
+  firstResponse.destroy();
+  assert.equal((await reader.read()).value.data, "after-loss");
+  assert.equal((await reader.read()).done, true);
+  assert.equal((await events.closed).outcome, "ok");
+  assert.deepEqual(requests, [
+    { method: "POST", id: undefined, body: "fresh-1" },
+    { method: "POST", id: "checkpoint", body: "fresh-2" },
+    { method: "POST", id: "resumed", body: "fresh-3" },
+  ]);
+  assert.equal(events.attempts, 3);
+  assert.equal(f.calls.join.length, 3);
+  assert.equal(owner.live.size, 0);
+});
+
+test("transport recovery waits for actual host cleanup before a timer or replacement", { timeout: 3000 }, async (t) => {
+  const clock = retryClock(), gate = deferred();
+  let aborts = 0;
+  class SlowAbortController extends AbortController {
+    abort(reason) { super.abort(reason); aborts += 1; return gate.promise; }
+  }
+  const f = await fixture(t, { globals: clock, Controller: SlowAbortController,
+    fetch: () => { throw new TypeError("connection failed"); } });
+  f.cleanups.push(gate.resolve);
+  const owner = reconnectScope(f), events = reconnect(f, owner.scope, undefined, { reconnectOnTransportError: true });
+  const next = events.readable.getReader().read();
+  const rejected = assert.rejects(next);
+  await turn();
+  assert.equal(aborts, 1, "actual SDK cleanup is parked inside the host abort");
+  assert.equal(f.calls.join.length, 0);
+  assert.equal(clock.pending.size, 0);
+  assert.equal(f.calls.fetch.length, 1);
+  gate.resolve();
+  await turn();
+  assert.equal(f.calls.join.length, 1);
+  assert.equal(clock.pending.size, 1);
+  assert.equal((await events.cancel()).outcome, "cancelled");
+  await rejected;
+  assert.equal(clock.pending.size, 0);
+  assert.equal(f.calls.fetch.length, 1);
+  assert.equal(owner.live.size, 0);
+});
+
+test("persistent transport errors exhaust the same finite attempt budget", { timeout: 3000 }, async (t) => {
+  const clock = retryClock(), f = await fixture(t, { globals: clock,
+    fetch: () => { throw new TypeError("connection failed"); } });
+  const owner = reconnectScope(f), events = reconnect(f, owner.scope, undefined,
+    { reconnectOnTransportError: true, maxAttempts: 2 });
+  const rejected = expectFailure(events.readable.getReader().read(), /maxAttempts exhausted after 2/, "internal_failure");
+  await turn();
+  assert.equal(clock.pending.size, 1);
+  clock.fireNext();
+  await rejected;
+  assert.equal((await events.closed).outcome, "err");
+  assert.equal(events.attempts, 2);
+  assert.equal(f.calls.fetch.length, 2);
+  assert.equal(f.calls.join.length, 2);
+  assert.equal(clock.pending.size, 0);
+  assert.equal(clock.scheduled.length, 1);
+  assert.equal(owner.live.size, 0);
+});
+
+test("idle transport loss drains without prefetching or starting a retry timer", { timeout: 3000 }, async (t) => {
+  const clock = retryClock();
+  let bodyController;
+  const f = await fixture(t, { globals: clock, body: new ReadableStream({
+    start(controller) { bodyController = controller; },
+    pull(controller) { controller.enqueue(bytes("data:first\n\n")); },
+  }, { highWaterMark: 0 }) });
+  const owner = reconnectScope(f), events = reconnect(f, owner.scope, undefined, { reconnectOnTransportError: true });
+  const reader = events.readable.getReader();
+  assert.equal((await reader.read()).value.data, "first");
+  bodyController.error(new TypeError("idle connection lost"));
+  await turn();
+  assert.equal(f.calls.join.length, 1);
+  assert.equal(clock.scheduled.length, 0);
+  assert.equal(f.calls.fetch.length, 1);
+  assert.equal(owner.live.size, 1, "supervisor remains owned while waiting for demand");
+  await reader.cancel();
+  assert.equal((await events.closed).outcome, "cancelled");
+  assert.equal(owner.live.size, 0);
+});
+
+for (const failure of ["response cap", "line cap", "event cap", "HTTP status", "media type"]) {
+  test(`transport opt-in keeps ${failure} terminal`, { timeout: 3000 }, async (t) => {
+    const clock = retryClock(), f = await fixture(t, { globals: clock,
+      ...(failure === "HTTP status" ? { status: 503 } : {}),
+      ...(failure === "media type" ? { headers: { "content-type": "application/json" } } : {}),
+    });
+    const owner = reconnectScope(f), events = reconnect(f, owner.scope, () => ({
+      url: "https://example.test/events", ...(failure === "response cap" ? { maxResponseBytes: 1 } : {}),
+    }), { reconnectOnTransportError: true,
+      ...(failure === "line cap" ? { maxLineBytes: 1 } : {}),
+      ...(failure === "event cap" ? { maxEventChars: 1 } : {}),
+    });
+    await assert.rejects(events.readable.getReader().read());
+    assert.equal((await events.closed).outcome, "err");
+    assert.equal(events.attempts, 1);
+    assert.equal(f.calls.join.length, 1);
+    assert.equal(clock.scheduled.length, 0);
+    assert.equal(owner.live.size, 0);
+  });
+}
+
+test("transport retry permission does not transfer to a copied provider handle", { timeout: 3000 }, async (t) => {
+  const clock = retryClock(), f = await fixture(t, { globals: clock,
+    fetch: () => { throw new TypeError("connection failed"); } });
+  const owner = reconnectScope(f, request => {
+    const result = f.start(request);
+    return result.outcome === "ok" ? ok({ ...result.value }) : result;
+  });
+  const events = reconnect(f, owner.scope, undefined, { reconnectOnTransportError: true });
+  await expectFailure(events.readable.getReader().read(), /connection failed/, "internal_failure");
+  assert.equal((await events.closed).outcome, "err");
+  assert.equal(f.calls.fetch.length, 1);
+  assert.equal(clock.scheduled.length, 0);
+  assert.equal(owner.live.size, 0);
+});
+
+for (const response of [{ status: 503 }, { headers: { "content-type": "application/json" } }]) {
+  test(`invalid SSE headers remain terminal when an idle host error wins ${JSON.stringify(response)}`, { timeout: 3000 }, async (t) => {
+    const clock = retryClock(), body = new ReadableStream({
+      start(controller) { controller.error(new TypeError("early host failure")); },
+    });
+    const f = await fixture(t, { globals: clock, body, ...response });
+    const owner = reconnectScope(f), events = reconnect(f, owner.scope, undefined, { reconnectOnTransportError: true });
+    await assert.rejects(events.readable.getReader().read());
+    assert.equal((await events.closed).outcome, "err");
+    assert.equal(f.calls.fetch.length, 1);
+    assert.equal(clock.scheduled.length, 0);
+    assert.equal(owner.live.size, 0);
+  });
+}
+
+test("a local parser error cannot become retryable when a host error overtakes its receipt", { timeout: 3000 }, async (t) => {
+  const clock = retryClock();
+  let bodyController;
+  class FailingDecoder extends TextDecoder {
+    decode() {
+      bodyController.error(new TypeError("concurrent host failure"));
+      throw new Error("local parser failure");
+    }
+  }
+  const f = await fixture(t, { globals: { ...clock, TextDecoder: FailingDecoder },
+    body: new ReadableStream({ start(controller) { bodyController = controller; },
+      pull(controller) { controller.enqueue(bytes("data:first\n\n")); },
+    }, { highWaterMark: 0 }),
+  });
+  const owner = reconnectScope(f), events = reconnect(f, owner.scope, undefined, { reconnectOnTransportError: true });
+  await assert.rejects(events.readable.getReader().read());
+  assert.equal((await events.closed).outcome, "err");
+  assert.equal(f.calls.fetch.length, 1);
+  assert.equal(clock.scheduled.length, 0);
+  assert.equal(owner.live.size, 0);
+});
+
+test("a malformed host reader cannot claim transport retry permission", { timeout: 3000 }, async (t) => {
+  const clock = retryClock(), readerClosed = deferred();
+  const f = await fixture(t, { globals: clock, fetch: () => ({
+    status: 200, statusText: "OK", url: "https://example.test/events",
+    headers: new Headers({ "content-type": "text/event-stream" }),
+    body: { getReader: () => ({ read: null, closed: readerClosed.promise,
+      cancel() { readerClosed.resolve(); }, releaseLock() {},
+    }) },
+  }) });
+  const owner = reconnectScope(f), events = reconnect(f, owner.scope, undefined, { reconnectOnTransportError: true });
+  await expectFailure(events.readable.getReader().read(), /reader read is unavailable/, "internal_failure");
+  assert.equal((await events.closed).outcome, "err");
+  assert.equal(f.calls.fetch.length, 1);
+  assert.equal(clock.scheduled.length, 0);
+  assert.equal(owner.live.size, 0);
+});
+
+test("transport retry refuses failed independent host cleanup", { timeout: 3000 }, async (t) => {
+  class FailedAbortController extends AbortController {
+    abort(reason) { super.abort(reason); throw new Error("abort cleanup failed"); }
+  }
+  const clock = retryClock(), f = await fixture(t, { globals: clock, Controller: FailedAbortController,
+    fetch: () => { throw new TypeError("connection failed"); } });
+  const owner = reconnectScope(f), events = reconnect(f, owner.scope, undefined, { reconnectOnTransportError: true });
+  await assert.rejects(events.readable.getReader().read());
+  assert.equal((await events.closed).outcome, "err");
+  assert.equal(f.calls.fetch.length, 1);
+  assert.equal(clock.scheduled.length, 0);
+  assert.equal(owner.live.size, 0);
+});
+
+test("transport recovery requires an explicit boolean before supervisor admission", async (t) => {
+  const f = await fixture(t), owner = reconnectScope(f);
+  for (const reconnectOnTransportError of [null, 1, "yes", {}]) {
+    const result = f.reconnectingServerSentEvents(owner.scope, () => ({ url: "https://example.test/events" }),
+      { maxAttempts: 2, reconnectOnTransportError });
+    assert.equal(result.outcome, "err");
+    assert.equal(result.failure.code, "compatibility_rejected");
+  }
+  assert.equal(owner.owners.length, 0);
+  assert.equal(f.calls.spawn.length, 0);
+});
 
 test("reconnecting SSE does not replay a deterministic response byte-cap failure", { timeout: 3000 }, async (t) => {
   const clock = retryClock(), f = await fixture(t, { globals: clock }), owner = reconnectScope(f);

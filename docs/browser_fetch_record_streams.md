@@ -101,8 +101,9 @@ be forcibly drained by JavaScript.
 
 ## Bounded reconnection and resume
 
-Use `reconnectingServerSentEvents` when an endpoint deliberately ends response
-bodies and clients need to resume from the last committed event ID. It admits
+Use `reconnectingServerSentEvents` when clients need to resume from the last
+committed event ID after response EOF or an explicitly opted-in transport
+failure. It admits
 one `scope.runTask` supervisor immediately; the first fetch starts only when
 the consumer asks for an event. The same task owns idle waits, each active
 connection, and the delay between connections. `scope.closeAsync()` therefore
@@ -123,6 +124,7 @@ const started = reconnectingServerSentEvents(scope, ({ attempt, lastEventId, sig
   maxResponseBytes: 16_777_216,
 }), {
   maxAttempts: 8,        // Required; includes the initial request.
+  reconnectOnTransportError: true, // Optional; default false. Authorizes fresh requests after host failures.
   retryDelayMs: 1_000,   // Used until a valid SSE retry field is received.
   minRetryDelayMs: 100,
   maxRetryDelayMs: 30_000,
@@ -164,19 +166,33 @@ The supervisor retains those already bounded parser cursors across attempts
 without imposing a second raw-byte limit on their re-encoding. An externally
 supplied `initialLastEventId` keeps the public parser's strict UTF-8 byte limit.
 
-Reconnection currently requires **clean response EOF**, a successful parser
+By default, reconnection requires **clean response EOF**, a successful parser
 receipt, and a successful independent `fetch.retire()` receipt. Both receipts
 settle before a timer is created or another request is admitted. HTTP204 stops
-successfully after cleanup. Non-200 responses other than 204, wrong media
-types, parsing failures, request refusal, cancellation, failed retirement and
-all non-ok transport outcomes end the session. Even a source error marked
-`transient` is terminal: the fetch adapter currently uses that classification
-for some deterministic local failures too, so it is not reliable evidence
-that retrying is appropriate. Earlier or third-party fetch handles without
-independent `retire()` are cancelled and refused.
+successfully after cleanup.
+
+Set `reconnectOnTransportError: true` to also resume after a host fetch or
+response-reader failure. The adapter accepts this retry permission only from
+the original, unwrapped SDK fetch handle: private provenance must identify the
+host failure, and independent retirement must succeed. A copied handle or an
+arbitrary provider error marked `transient` does not supply that evidence.
+The source and parser outcomes must agree, and any observed local parsing or
+cleanup failure prevents recovery. Already received headers must pass the SSE
+status and media-type checks before a body failure can be retried.
+
+Non-200 responses other than 204, wrong media types, local byte/line/event
+limits, parsing failures, request refusal, cancellation, timeouts, failed
+retirement and publication failures remain terminal with this option enabled.
+Earlier or third-party fetch handles without independent `retire()` are
+cancelled and refused. Host fetch rejections can also reflect persistent CORS
+or redirect restrictions; the option does not promise that another attempt
+will succeed. The finite budget and fresh-request factory apply to every retry.
+Deciding whether to resend a request and how to deduplicate resumed events
+remains the application's responsibility; reconnection does not establish
+exactly-once delivery.
 
 `maxAttempts` is required and must be an integer from 1 through 64. Reaching
-that limit at EOF produces an `internal_failure` outcome with an explicit
+that limit after EOF or a retryable transport failure produces an `internal_failure` outcome with an explicit
 attempt-budget message; an exhausted session cannot look like uninterrupted
 success. `attempts` counts factory invocations, including an attempt refused
 by fetch admission. `lastEventId` includes ID-only dispatch boundaries, retains

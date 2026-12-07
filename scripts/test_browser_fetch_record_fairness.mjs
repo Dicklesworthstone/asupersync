@@ -39,9 +39,11 @@ async function decoders(globals = {}) {
     clearTimeout(timer) { if (timers.delete(timer)) state.cleared += 1; clearTimeout(timer); },
     ...globals,
   });
-  const limits = new SyntheticModule(["BROWSER_FETCH_LIMITS"], function () {
+  const limits = new SyntheticModule(["BROWSER_FETCH_LIMITS", "browserFetchFailedInTransport"], function () {
     // Exact maxChunkBytes of the fetch adapter; the parser is the system under test.
     this.setExport("BROWSER_FETCH_LIMITS", Object.freeze({ maxChunkBytes: 1_048_576 }));
+    // These explicit provider doubles carry no SDK transport provenance.
+    this.setExport("browserFetchFailedInTransport", () => false);
   }, { context });
   const modules = Object.fromEntries(names.map(name => [name, new SourceTextModule(code[name], { context, identifier: name })]));
   await modules["fetch-events"].link(name => name === "./fetch.js" ? limits : modules[name.slice(2, -3)]);

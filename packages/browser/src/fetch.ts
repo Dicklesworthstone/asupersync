@@ -122,6 +122,12 @@ export interface FetchStreamHandle {
 type Failure = Exclude<Outcome<never>, { outcome: "ok" }>;
 type Deferred<T> = { promise: Promise<T>; resolve(value: T): void };
 const LOCAL_FAILURES = new WeakSet<object>();
+const TRANSPORT_FAILURE_SOURCES = new WeakMap<object, () => boolean>();
+
+/** Internal provenance for retry adapters; provider envelopes cannot grant replay permission. */
+export function browserFetchFailedInTransport(source: FetchStreamHandle): boolean {
+  return TRANSPORT_FAILURE_SOURCES.get(source)?.() ?? false;
+}
 
 function deferred<T>(): Deferred<T> {
   let resolve!: (value: T) => void;
@@ -613,6 +619,7 @@ export function createBrowserFetchManager(dependencies: {
     ownerReleased = false;
     received = 0;
     terminalFailure: Failure | null = null;
+    transportFailure: Failure | null = null;
     creditHeld = true;
     cancelling: Promise<Outcome<void>> | null = null;
     retirement: Promise<Outcome<void>> | null = null;
@@ -630,10 +637,24 @@ export function createBrowserFetchManager(dependencies: {
     }
 
     handle(): FetchStreamHandle {
-      return Object.freeze({ closed: this.closed.promise, response: () => this.head.promise,
+      const handle = Object.freeze({ closed: this.closed.promise, response: () => this.head.promise,
         read: () => this.read(), toReadableStream: () => this.toReadableStream(),
         cancel: (reason?: string) => this.cancel(reason),
         retire: (reason?: string) => this.retireAndJoin(reason) });
+      TRANSPORT_FAILURE_SOURCES.set(handle, () => this.completed && !this.ownerReleased
+        && !this.creditHeld && !this.cleanupFailure && this.transportFailure?.outcome === "err"
+        && this.terminalFailure === this.transportFailure);
+      return handle;
+    }
+
+    stopTransport(error: unknown): void {
+      if (this.stopped || this.completed) return;
+      const outcome = asFailure(error);
+      // Error presentation can re-enter cancellation. Only the first stop's
+      // actual host-call provenance may authorize an explicitly chosen retry.
+      if (this.stopped || this.completed) return;
+      this.transportFailure = outcome;
+      this.stop(outcome);
     }
 
     noteCleanup(text: string): void {
@@ -943,13 +964,18 @@ export function createBrowserFetchManager(dependencies: {
         if (typeof fetch !== "function") throw new TypeError("browser fetch is unavailable");
         const signal = this.controller.signal;
         if (this.stopped) return;
-        response = await Reflect.apply(fetch, host, [this.request.url, {
-          method: this.request.method, headers: this.request.headers,
-          body: this.upload?.body ?? this.request.body,
-          ...(this.upload ? { duplex: "half" } : {}),
-          credentials: this.request.credentials ? "include" : "omit",
-          redirect: "error", signal,
-        }]) as Response;
+        try {
+          response = await Reflect.apply(fetch, host, [this.request.url, {
+            method: this.request.method, headers: this.request.headers,
+            body: this.upload?.body ?? this.request.body,
+            ...(this.upload ? { duplex: "half" } : {}),
+            credentials: this.request.credentials ? "include" : "omit",
+            redirect: "error", signal,
+          }]) as Response;
+        } catch (error) {
+          this.stopTransport(error);
+          return;
+        }
         this.request.body = undefined;
         // Browser fetch is half-duplex. On a host that exposes an early final
         // response, retire the remaining upload before publishing its headers.
@@ -1002,7 +1028,7 @@ export function createBrowserFetchManager(dependencies: {
             return;
           }
           const readerClosed = this.reader.closed;
-          void Promise.resolve(readerClosed).catch((error) => this.stop(asFailure(error)));
+          void Promise.resolve(readerClosed).catch((error) => this.stopTransport(error));
           if (this.stopped) return;
         }
         this.head.resolve(Object.freeze(Outcomes.ok(Object.freeze({ status, statusText, url, headers: Object.freeze(headers) }))));
@@ -1034,7 +1060,10 @@ export function createBrowserFetchManager(dependencies: {
         const reader = this.reader;
         const read = reader.read;
         if (this.stopped) return this.stopped;
-        const result = await Reflect.apply(read, reader, []);
+        if (typeof read !== "function") throw new TypeError("fetch response reader read is unavailable");
+        let result: ReadableStreamReadResult<Uint8Array>;
+        try { result = await Reflect.apply(read, reader, []); }
+        catch (error) { this.stopTransport(error); throw error; }
         if (this.stopped) return this.stopped;
         const done = result.done;
         if (this.stopped) return this.stopped;

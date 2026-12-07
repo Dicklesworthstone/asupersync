@@ -15,7 +15,11 @@ console.log(JSON.stringify({ scenario_id: "fetch-record-lifecycle", source_sha25
   evidence_scope: "actual record owner and SSE/JSON-lines parsers; native Streams; explicit fetch and limit doubles" }));
 const context = createContext({ ReadableStream, ReadableStreamDefaultReader, TextDecoder, Uint8Array, ArrayBuffer });
 const modules = Object.fromEntries(Object.entries(sources).map(([name, text]) => [name, new SourceTextModule(stripTypeScriptTypes(text, { mode: "transform" }), { context })]));
-const limits = new SyntheticModule(["BROWSER_FETCH_LIMITS"], function () { this.setExport("BROWSER_FETCH_LIMITS", { maxChunkBytes: 1_048_576 }); }, { context });
+const limits = new SyntheticModule(["BROWSER_FETCH_LIMITS", "browserFetchFailedInTransport"], function () {
+  this.setExport("BROWSER_FETCH_LIMITS", { maxChunkBytes: 1_048_576 });
+  // These explicit provider doubles carry no SDK transport provenance.
+  this.setExport("browserFetchFailedInTransport", () => false);
+}, { context });
 await modules["fetch-events"].link(name => name === "./fetch.js" ? limits : modules[name.replace(/^\.\//, "").replace(/\.js$/, "")]);
 await modules["fetch-events"].evaluate();
 const api = modules["fetch-events"].namespace;

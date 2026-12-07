@@ -120,6 +120,8 @@ export interface RecordConfig<T> {
   fatalUtf8: boolean;
   validate(response: BrowserFetchResponse): void;
   parser: RecordParser<T>;
+  /** Internal reconnect owner witness; a source error cannot erase a local parser failure. */
+  failureWitness?: { localFailure: boolean };
 }
 
 /**
@@ -158,6 +160,11 @@ export function createFetchRecordStream<T>(fetch: FetchStreamHandle, config: Rec
   let workBytes = 0;
   let hostTurn: HostTurn | undefined;
   let schedulingFailure: Failure | undefined;
+  let sourceReadFailed = false;
+
+  function noteLocalFailure() {
+    if (config.failureWitness) config.failureWitness.localFailure = true;
+  }
 
   function clearHostTurn() {
     const wait = hostTurn;
@@ -166,6 +173,7 @@ export function createFetchRecordStream<T>(fetch: FetchStreamHandle, config: Rec
     try {
       if (wait.timer !== undefined) Reflect.apply(UNSCHEDULE!, globalThis, [wait.timer]);
     } catch {
+      noteLocalFailure();
       schedulingFailure = recordFailure("fetch record host scheduling cleanup failed", "compatibility_rejected");
     } finally {
       // A cleared callback will never run. Release its awaiting pull as well;
@@ -250,6 +258,7 @@ export function createFetchRecordStream<T>(fetch: FetchStreamHandle, config: Rec
         // than inventing a second failure from the cancellation attempt.
         const terminal = await readerTerminal;
         cleanupFailed = !terminal || terminal.error !== error;
+        if (cleanupFailed) noteLocalFailure();
       }
       try {
         // The fetch's terminal receipt, not an arbitrary rejection's .cause,
@@ -270,6 +279,7 @@ export function createFetchRecordStream<T>(fetch: FetchStreamHandle, config: Rec
             || severity(cleanup) === severity(outcome) && outcome !== terminal)) outcome = cleanup;
         if (!outcome && (cleanupFailed || unexpected)) outcome = recordFailure("fetch record stream failed");
       } catch {
+        noteLocalFailure();
         const cleanup = recordFailure("fetch record cleanup failed");
         if (!outcome || severity(cleanup) >= severity(outcome)) outcome = cleanup;
       }
@@ -335,7 +345,9 @@ export function createFetchRecordStream<T>(fetch: FetchStreamHandle, config: Rec
         }
       }
       pending = null;
-      const result = await Reflect.apply(read, reader, []);
+      let result: ReadableStreamReadResult<Uint8Array>;
+      try { result = await Reflect.apply(read, reader, []); }
+      catch (error) { sourceReadFailed = true; throw error; }
       if (stopping || ended) return { tail: undefined };
       if (result.done) {
         const tail = lineLength ? text(lineBuffer.subarray(0, lineLength)) : undefined;
@@ -388,7 +400,10 @@ export function createFetchRecordStream<T>(fetch: FetchStreamHandle, config: Rec
             }
             const record = config.parser.line(next.line);
             if (record !== null) { controller.enqueue(record); return; }
-          } catch (error) { await stop(localOutcome(error), "fetch record decoding failed", true); }
+          } catch (error) {
+            if (!sourceReadFailed) noteLocalFailure();
+            await stop(localOutcome(error), "fetch record decoding failed", true);
+          }
         }
       },
       async cancel(reason) {
@@ -409,7 +424,10 @@ export function createFetchRecordStream<T>(fetch: FetchStreamHandle, config: Rec
         if (stopping || ended) return;
         if (head.outcome !== "ok") { await stop(head, "fetch response failed"); return; }
         config.validate(head.value);
-      } catch (error) { await stop(recordException(error, "fetch response rejected"), "fetch response rejected"); }
+      } catch (error) {
+        noteLocalFailure();
+        await stop(recordException(error, "fetch response rejected"), "fetch response rejected");
+      }
     });
     // Observe idle network errors and external cancellation; successful reader
     // closure is NOT parser EOF, since an unconsumed chunk can still be owned.
