@@ -32,7 +32,7 @@
 use super::listener::AcceptWaiters;
 use super::traits::{TcpListenerApi, TcpStreamApi};
 use crate::io::{AsyncRead, AsyncWrite, ReadBuf};
-use crate::sync::pl::Mutex;
+use crate::sync::pl::{Mutex, MutexGuard};
 use std::collections::VecDeque;
 use std::io;
 use std::net::{Shutdown, SocketAddr, ToSocketAddrs};
@@ -84,6 +84,41 @@ impl ChannelHalf {
 
     fn take_wakers(&mut self) -> (Option<Waker>, Option<Waker>) {
         (self.waker.take(), self.write_waker.take())
+    }
+}
+
+/// Return the locked half if the operation can progress. Otherwise install
+/// its waker while observing the same state that made it wait. Executor
+/// clone/drop callbacks may run peer I/O, so prepare and retire wakers
+/// outside the lock and retry after preparing a replacement.
+fn lock_ready_half<'a>(
+    shared: &'a Mutex<ChannelHalf>,
+    waker: &Waker,
+    wait_slot: impl Fn(&mut ChannelHalf) -> Option<&mut Option<Waker>>,
+) -> Option<MutexGuard<'a, ChannelHalf>> {
+    let mut prepared = None;
+    loop {
+        let mut half = shared.lock();
+        let Some(slot) = wait_slot(&mut half) else {
+            if prepared.is_none() {
+                return Some(half);
+            }
+            // Readiness changed during clone. Its drop can change it again.
+            drop(half);
+            drop(prepared.take());
+            continue;
+        };
+        if slot.as_ref().is_some_and(|old| old.will_wake(waker)) {
+            return None;
+        }
+        if let Some(replacement) = prepared.take() {
+            let retired = slot.replace(replacement);
+            drop(half);
+            drop(retired);
+            return None;
+        }
+        drop(half);
+        prepared = Some(waker.clone());
     }
 }
 
@@ -163,21 +198,16 @@ impl AsyncRead for VirtualTcpStream {
             return Poll::Ready(Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled")));
         }
         let this = self.get_mut();
-        let mut half = this.read_half.lock();
-
-        if half.read_shutdown {
+        if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-
-        if half.buf.is_empty() {
-            if half.closed {
-                // EOF: peer closed their write side
-                return Poll::Ready(Ok(()));
-            }
-            if !half.waker.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
-                half.waker = Some(cx.waker().clone());
-            }
+        let Some(mut half) = lock_ready_half(&this.read_half, cx.waker(), |half| {
+            (half.buf.is_empty() && !half.closed && !half.read_shutdown).then_some(&mut half.waker)
+        }) else {
             return Poll::Pending;
+        };
+        if half.read_shutdown || half.buf.is_empty() {
+            return Poll::Ready(Ok(()));
         }
 
         let unfilled = buf.unfilled();
@@ -218,7 +248,15 @@ impl AsyncWrite for VirtualTcpStream {
             )));
         }
 
-        let mut half = this.write_half.lock();
+        let Some(mut half) = lock_ready_half(&this.write_half, cx.waker(), |half| {
+            (!buf.is_empty()
+                && half.buf.len() >= VIRTUAL_TCP_CHANNEL_CAPACITY_BYTES
+                && !half.closed
+                && !half.read_shutdown)
+                .then_some(&mut half.write_waker)
+        }) else {
+            return Poll::Pending;
+        };
         if half.closed {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
@@ -235,20 +273,6 @@ impl AsyncWrite for VirtualTcpStream {
 
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
-        }
-
-        // Enforce backpressure: if the buffer is at capacity, register a
-        // waker and return Pending so flow-control bugs surface under
-        // virtual TCP just as they would with real sockets.
-        if half.buf.len() >= VIRTUAL_TCP_CHANNEL_CAPACITY_BYTES {
-            if !half
-                .write_waker
-                .as_ref()
-                .is_some_and(|w| w.will_wake(cx.waker()))
-            {
-                half.write_waker = Some(cx.waker().clone());
-            }
-            return Poll::Pending;
         }
 
         // Accept up to the remaining capacity, matching real TCP partial-write semantics.

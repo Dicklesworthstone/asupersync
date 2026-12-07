@@ -551,6 +551,88 @@ fn virtual_stream_zero_len_write_on_full_buffer_is_ready() {
 }
 
 #[test]
+fn zero_length_read_neither_parks_nor_claims_capacity_was_freed() {
+    let (mut reader, mut writer) =
+        VirtualTcpStream::pair(addr("127.0.0.1:1000"), addr("127.0.0.1:2000"));
+    let (reader_wakes, reader_waker) = count_waker();
+    let (writer_wakes, writer_waker) = count_waker();
+    let mut read_cx = Context::from_waker(&reader_waker);
+    let mut write_cx = Context::from_waker(&writer_waker);
+    assert!(matches!(
+        Pin::new(&mut reader).poll_read(&mut read_cx, &mut ReadBuf::new(&mut [])),
+        Poll::Ready(Ok(()))
+    ));
+    let data = vec![0; VIRTUAL_TCP_CHANNEL_CAPACITY_BYTES];
+    assert!(
+        matches!(Pin::new(&mut writer).poll_write(&mut write_cx, &data),
+                     Poll::Ready(Ok(n)) if n == data.len())
+    );
+    assert_eq!(reader_wakes.0.load(Ordering::Relaxed), 0);
+    assert!(
+        Pin::new(&mut writer)
+            .poll_write(&mut write_cx, b"x")
+            .is_pending()
+    );
+    assert!(matches!(
+        Pin::new(&mut reader).poll_read(&mut read_cx, &mut ReadBuf::new(&mut [])),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(writer_wakes.0.load(Ordering::Relaxed), 0);
+    assert!(matches!(
+        Pin::new(&mut reader).poll_read(&mut read_cx, &mut ReadBuf::new(&mut [0])),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(writer_wakes.0.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn replacing_stream_waiters_retires_the_old_executor_outside_the_buffer_lock() {
+    struct CheckRetire(Arc<Mutex<ChannelHalf>>);
+    impl Wake for CheckRetire {
+        fn wake(self: Arc<Self>) {}
+    }
+    impl Drop for CheckRetire {
+        fn drop(&mut self) {
+            assert!(
+                self.0.try_lock().is_some(),
+                "executor retired under buffer lock"
+            );
+        }
+    }
+    let (mut reader, mut writer) =
+        VirtualTcpStream::pair(addr("127.0.0.1:1000"), addr("127.0.0.1:2000"));
+    let half = Arc::clone(&reader.read_half);
+    let mut buf = [0; 1];
+    let replacement = Waker::noop();
+    let task = &mut Context::from_waker(replacement);
+    {
+        let old = Waker::from(Arc::new(CheckRetire(Arc::clone(&half))));
+        assert!(
+            Pin::new(&mut reader)
+                .poll_read(&mut Context::from_waker(&old), &mut ReadBuf::new(&mut buf))
+                .is_pending()
+        );
+    }
+    assert!(
+        Pin::new(&mut reader)
+            .poll_read(task, &mut ReadBuf::new(&mut buf))
+            .is_pending()
+    );
+    let data = vec![0; VIRTUAL_TCP_CHANNEL_CAPACITY_BYTES];
+    assert!(matches!(Pin::new(&mut writer).poll_write(task, &data),
+                     Poll::Ready(Ok(n)) if n == data.len()));
+    {
+        let old = Waker::from(Arc::new(CheckRetire(half)));
+        assert!(
+            Pin::new(&mut writer)
+                .poll_write(&mut Context::from_waker(&old), b"z")
+                .is_pending()
+        );
+    }
+    assert!(Pin::new(&mut writer).poll_write(task, b"z").is_pending());
+}
+
+#[test]
 fn virtual_stream_drop_wakes_blocked_writer() {
     let (mut a, b) = VirtualTcpStream::pair(addr("127.0.0.1:1000"), addr("127.0.0.1:2000"));
 
