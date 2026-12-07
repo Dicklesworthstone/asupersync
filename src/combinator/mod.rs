@@ -207,9 +207,10 @@ pub use race::{
     race_all_to_result, race2_outcomes, race2_to_result,
 };
 pub use rate_limit::{
-    FixedWindowRateLimitPermit, FixedWindowRateLimiter, RateLimitAcquireError, RateLimitAlgorithm,
-    RateLimitError, RateLimitMetrics, RateLimitPolicy, RateLimitPolicyBuilder, RateLimiter,
-    RateLimiterRegistry, SlidingWindowRateLimitPermit, SlidingWindowRateLimiter, WaitStrategy,
+    ConfiguredRateLimitPermit, ConfiguredRateLimiter, FixedWindowRateLimitPermit,
+    FixedWindowRateLimiter, RateLimitAcquireError, RateLimitAlgorithm, RateLimitError,
+    RateLimitMetrics, RateLimitPolicy, RateLimitPolicyBuilder, RateLimiter, RateLimiterRegistry,
+    SlidingWindowRateLimitPermit, SlidingWindowRateLimiter, WaitStrategy,
 };
 pub use retry::{
     AlwaysRetry, NeverRetry, RateLimitedRetryPolicy, Retry, RetryBudget, RetryError, RetryFailure,

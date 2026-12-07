@@ -1,8 +1,8 @@
 //! Rate limiting combinator for throughput control.
 //!
-//! The rate_limit combinator enforces throughput limits on operations using a
-//! token bucket algorithm. This prevents overwhelming downstream services and
-//! helps stay within API quotas.
+//! Token-bucket, sliding-window, and fixed-window limiters enforce throughput
+//! limits on operations. [`ConfiguredRateLimiter`] selects an algorithm from
+//! a policy; [`RateLimiter`] retains its token-bucket contract.
 //!
 //! # Example
 //!
@@ -73,8 +73,8 @@ pub struct RateLimitPolicy {
     /// Cost per operation (default 1, allows weighted operations).
     pub default_cost: u32,
 
-    /// Algorithm variant. [`RateLimiter`] runs a token bucket whichever
-    /// variant is set; see [`RateLimitAlgorithm`].
+    /// Algorithm selected by [`ConfiguredRateLimiter`]. [`RateLimiter`]
+    /// preserves its token-bucket behavior whichever variant is set.
     pub algorithm: RateLimitAlgorithm,
 }
 
@@ -98,6 +98,8 @@ pub enum WaitStrategy {
 /// runs a token bucket for the other variants too. For a sliding window use
 /// [`SlidingWindowRateLimiter`], whose window is the policy's `period`, or
 /// [`FixedWindowRateLimiter`] for epoch-aligned fixed windows.
+/// [`ConfiguredRateLimiter`] selects the implementation from this enum and
+/// uses `window_size` for the sliding-window period.
 #[derive(Clone, Debug, Default)]
 pub enum RateLimitAlgorithm {
     /// Classic token bucket.
@@ -107,7 +109,8 @@ pub enum RateLimitAlgorithm {
     /// Sliding window log (more memory, smoother). Not implemented by
     /// [`RateLimiter`]; see the type docs.
     SlidingWindowLog {
-        /// Window size for the sliding window. Not read.
+        /// Window size used by [`ConfiguredRateLimiter`]. The explicit
+        /// [`SlidingWindowRateLimiter`] uses `RateLimitPolicy::period` instead.
         window_size: Duration,
     },
 
@@ -2828,6 +2831,245 @@ impl<E: fmt::Display> fmt::Display for RateLimitError<E> {
 impl<E: fmt::Debug + fmt::Display> std::error::Error for RateLimitError<E> {}
 
 // =========================================================================
+// Policy-Selected Implementation
+// =========================================================================
+
+/// A rate limiter that honors [`RateLimitPolicy::algorithm`].
+///
+/// Token buckets use `rate`, `period`, and `burst`. Fixed windows allow `rate`
+/// units per epoch-aligned `period`, and sliding windows allow `rate` units
+/// in the algorithm's `window_size`. Both window algorithms ignore `burst`.
+/// [`Self::policy`] exposes the effective policy, with its `period` set to
+/// `window_size` for a sliding window. Zero periods retain the implementations'
+/// nonrefilling quota semantics; fractional periods round up to milliseconds.
+///
+/// All timed calls must share a clock domain. Bounded async admission uses
+/// the caller's authorized timer, preserves FIFO order, and refunds abandoned
+/// reservations. This additive type leaves [`RateLimiter::new`] and the
+/// explicit window constructors unchanged.
+///
+/// # Example
+///
+/// ```
+/// use asupersync::combinator::{RateLimitAlgorithm, RateLimitPolicyBuilder};
+/// use asupersync::types::Time;
+/// use std::time::Duration;
+///
+/// let limiter = RateLimitPolicyBuilder::new()
+///     .rate(10)
+///     .algorithm(RateLimitAlgorithm::SlidingWindowLog {
+///         window_size: Duration::from_secs(60),
+///     })
+///     .build_configured();
+/// assert!(limiter.try_acquire(10, Time::ZERO));
+/// assert!(!limiter.try_acquire(1, Time::from_secs(30)));
+/// assert!(limiter.try_acquire(1, Time::from_secs(60)));
+/// ```
+pub struct ConfiguredRateLimiter {
+    inner: ConfiguredRateLimiterInner,
+}
+
+enum ConfiguredRateLimiterInner {
+    TokenBucket(RateLimiter),
+    SlidingWindow(SlidingWindowRateLimiter),
+    FixedWindow(FixedWindowRateLimiter),
+}
+
+/// A reservation from the algorithm selected by [`ConfiguredRateLimiter`].
+///
+/// Drop refunds quota according to the originating algorithm's window and
+/// reset generation. [`Self::commit`] consumes the reservation. Keeping a
+/// window permit across expiry does not move its charge into a later window.
+#[must_use = "dropping the permit refunds its unexpired reservation"]
+pub struct ConfiguredRateLimitPermit<'a> {
+    inner: ConfiguredRateLimitPermitInner<'a>,
+}
+
+enum ConfiguredRateLimitPermitInner<'a> {
+    TokenBucket(RateLimitPermit<'a>),
+    SlidingWindow(SlidingWindowRateLimitPermit<'a>),
+    FixedWindow(FixedWindowRateLimitPermit<'a>),
+}
+
+impl ConfiguredRateLimitPermit<'_> {
+    /// Consume the reservation for the protected operation.
+    pub fn commit(self) {
+        match self.inner {
+            ConfiguredRateLimitPermitInner::TokenBucket(permit) => permit.commit(),
+            ConfiguredRateLimitPermitInner::SlidingWindow(permit) => permit.commit(),
+            ConfiguredRateLimitPermitInner::FixedWindow(permit) => permit.commit(),
+        }
+    }
+}
+
+impl ConfiguredRateLimiter {
+    /// Construct the algorithm named by the policy without reading a clock.
+    #[must_use]
+    pub fn new(mut policy: RateLimitPolicy) -> Self {
+        let inner = match policy.algorithm {
+            RateLimitAlgorithm::TokenBucket => {
+                ConfiguredRateLimiterInner::TokenBucket(RateLimiter::new(policy))
+            }
+            RateLimitAlgorithm::SlidingWindowLog { window_size } => {
+                policy.period = window_size;
+                ConfiguredRateLimiterInner::SlidingWindow(SlidingWindowRateLimiter::new(policy))
+            }
+            RateLimitAlgorithm::FixedWindow => {
+                ConfiguredRateLimiterInner::FixedWindow(FixedWindowRateLimiter::new(policy))
+            }
+        };
+        Self { inner }
+    }
+
+    /// Inspect the effective policy, including the selected window period.
+    #[must_use]
+    pub fn policy(&self) -> &RateLimitPolicy {
+        match &self.inner {
+            ConfiguredRateLimiterInner::TokenBucket(limiter) => &limiter.policy,
+            ConfiguredRateLimiterInner::SlidingWindow(limiter) => &limiter.policy,
+            ConfiguredRateLimiterInner::FixedWindow(limiter) => &limiter.policy,
+        }
+    }
+
+    /// Get the policy name.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.policy().name
+    }
+
+    /// Immediately consume weighted quota, independently of the wait strategy.
+    #[must_use]
+    pub fn try_acquire(&self, cost: u32, now: Time) -> bool {
+        match self.acquire_permit(cost, now) {
+            Ok(permit) => {
+                permit.commit();
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Immediately consume the policy's default operation cost.
+    #[must_use]
+    pub fn try_acquire_default(&self, now: Time) -> bool {
+        self.try_acquire(self.policy().default_cost, now)
+    }
+
+    /// Reserve refundable quota without waiting or partially admitting work.
+    pub fn acquire_permit(
+        &self,
+        cost: u32,
+        now: Time,
+    ) -> Result<ConfiguredRateLimitPermit<'_>, RateLimitError<()>> {
+        let inner = match &self.inner {
+            ConfiguredRateLimiterInner::TokenBucket(limiter) => {
+                ConfiguredRateLimitPermitInner::TokenBucket(limiter.acquire_permit(cost, now)?)
+            }
+            ConfiguredRateLimiterInner::SlidingWindow(limiter) => {
+                ConfiguredRateLimitPermitInner::SlidingWindow(limiter.acquire_permit(cost, now)?)
+            }
+            ConfiguredRateLimiterInner::FixedWindow(limiter) => {
+                ConfiguredRateLimitPermitInner::FixedWindow(limiter.acquire_permit(cost, now)?)
+            }
+        };
+        Ok(ConfiguredRateLimitPermit { inner })
+    }
+
+    /// Acquire refundable quota with cancellation-aware bounded FIFO waiting.
+    ///
+    /// The selected implementation honors `wait_strategy`. Use the same
+    /// `max_queued` for every caller to bound retained queue entries. Dropping
+    /// a pending future retires its queue entry and any unclaimed reservation.
+    /// Cancellation is checked before handoff and honors the context's mask.
+    /// Without an authorized timer, existing quota can be claimed but waiting
+    /// returns [`RateLimitAcquireError::TimerUnavailable`].
+    pub async fn acquire_async_bounded<Caps>(
+        &self,
+        cx: &Cx<Caps>,
+        cost: u32,
+        max_queued: usize,
+    ) -> Result<ConfiguredRateLimitPermit<'_>, RateLimitAcquireError>
+    where
+        Caps: HasTime,
+    {
+        let inner = match &self.inner {
+            ConfiguredRateLimiterInner::TokenBucket(limiter) => {
+                ConfiguredRateLimitPermitInner::TokenBucket(
+                    limiter.acquire_async_bounded(cx, cost, max_queued).await?,
+                )
+            }
+            ConfiguredRateLimiterInner::SlidingWindow(limiter) => {
+                ConfiguredRateLimitPermitInner::SlidingWindow(
+                    limiter.acquire_async_bounded(cx, cost, max_queued).await?,
+                )
+            }
+            ConfiguredRateLimiterInner::FixedWindow(limiter) => {
+                ConfiguredRateLimitPermitInner::FixedWindow(
+                    limiter.acquire_async_bounded(cx, cost, max_queued).await?,
+                )
+            }
+        };
+        Ok(ConfiguredRateLimitPermit { inner })
+    }
+
+    /// Estimate the time until the requested quota is available.
+    ///
+    /// This retains the selected algorithm's retry estimate and queue rules.
+    /// Refunds or reset may make admission possible earlier.
+    #[must_use]
+    pub fn retry_after(&self, cost: u32, now: Time) -> Duration {
+        match &self.inner {
+            ConfiguredRateLimiterInner::TokenBucket(limiter) => limiter.retry_after(cost, now),
+            ConfiguredRateLimiterInner::SlidingWindow(limiter) => limiter.retry_after(cost, now),
+            ConfiguredRateLimiterInner::FixedWindow(limiter) => limiter.retry_after(cost, now),
+        }
+    }
+
+    /// Estimate the wait for the policy's default cost.
+    #[must_use]
+    pub fn retry_after_default(&self, now: Time) -> Duration {
+        self.retry_after(self.policy().default_cost, now)
+    }
+
+    /// Read the selected implementation's metrics without advancing time.
+    #[must_use]
+    pub fn metrics(&self) -> RateLimitMetrics {
+        match &self.inner {
+            ConfiguredRateLimiterInner::TokenBucket(limiter) => limiter.metrics(),
+            ConfiguredRateLimiterInner::SlidingWindow(limiter) => limiter.metrics(),
+            ConfiguredRateLimiterInner::FixedWindow(limiter) => limiter.metrics(),
+        }
+    }
+
+    /// Retained queue entries, including grants and timeouts not yet claimed.
+    #[must_use]
+    pub fn queued_count(&self) -> usize {
+        match &self.inner {
+            ConfiguredRateLimiterInner::TokenBucket(limiter) => limiter.wait_queue.read().len(),
+            ConfiguredRateLimiterInner::SlidingWindow(limiter) => limiter.queued_count(),
+            ConfiguredRateLimiterInner::FixedWindow(limiter) => limiter.queued_count(),
+        }
+    }
+
+    /// Reset quota and invalidate queued acquisitions and old refund rights.
+    pub fn reset(&self) {
+        match &self.inner {
+            ConfiguredRateLimiterInner::TokenBucket(limiter) => limiter.reset(),
+            ConfiguredRateLimiterInner::SlidingWindow(limiter) => limiter.reset(),
+            ConfiguredRateLimiterInner::FixedWindow(limiter) => limiter.reset(),
+        }
+    }
+}
+
+impl fmt::Debug for ConfiguredRateLimiter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConfiguredRateLimiter")
+            .field("policy", self.policy())
+            .finish_non_exhaustive()
+    }
+}
+
+// =========================================================================
 // Builder Pattern
 // =========================================================================
 
@@ -2886,8 +3128,8 @@ impl RateLimitPolicyBuilder {
         self
     }
 
-    /// Set the algorithm. [`RateLimiter`] runs a token bucket for every
-    /// variant; see [`RateLimitAlgorithm`].
+    /// Set the algorithm used by [`Self::build_configured`]. [`RateLimiter`]
+    /// preserves its token-bucket behavior for every variant.
     #[must_use]
     pub fn algorithm(mut self, algorithm: RateLimitAlgorithm) -> Self {
         self.policy.algorithm = algorithm;
@@ -2898,6 +3140,12 @@ impl RateLimitPolicyBuilder {
     #[must_use]
     pub fn build(self) -> RateLimitPolicy {
         self.policy
+    }
+
+    /// Build a limiter that honors the selected algorithm and window size.
+    #[must_use]
+    pub fn build_configured(self) -> ConfiguredRateLimiter {
+        ConfiguredRateLimiter::new(self.policy)
     }
 }
 

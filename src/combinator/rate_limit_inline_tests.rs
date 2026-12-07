@@ -2217,6 +2217,107 @@ mod fixed_window_tests {
     }
 }
 
+mod configured_tests {
+    use super::*;
+
+    #[test]
+    fn configured_builder_runs_distinct_algorithm_boundaries() {
+        let build = |algorithm| {
+            RateLimitPolicyBuilder::new()
+                .name("configured-api")
+                .rate(2)
+                .burst(2)
+                .default_cost(2)
+                .period(Duration::from_millis(100))
+                .algorithm(algorithm)
+                .build_configured()
+        };
+        let token = build(RateLimitAlgorithm::TokenBucket);
+        let fixed = build(RateLimitAlgorithm::FixedWindow);
+        let sliding = build(RateLimitAlgorithm::SlidingWindowLog {
+            window_size: Duration::from_millis(250),
+        });
+        for limiter in [&token, &fixed, &sliding] {
+            assert_eq!(limiter.name(), "configured-api");
+            assert!(limiter.try_acquire_default(Time::from_millis(90)));
+        }
+
+        assert!(fixed.try_acquire_default(Time::from_millis(100)));
+        assert!(!token.try_acquire(1, Time::from_millis(100)));
+        assert!(!sliding.try_acquire(1, Time::from_millis(100)));
+        assert!(token.try_acquire(1, Time::from_millis(140)));
+        assert!(!sliding.try_acquire_default(Time::from_millis(339)));
+        assert_eq!(
+            sliding.retry_after_default(Time::from_millis(339)),
+            Duration::from_millis(1)
+        );
+        assert!(sliding.try_acquire_default(Time::from_millis(340)));
+        assert_eq!(sliding.policy().period, Duration::from_millis(250));
+        assert_eq!(sliding.metrics().total_allowed, 2);
+        assert_eq!(sliding.metrics().total_rejected, 2);
+    }
+
+    #[test]
+    fn configured_selection_preserves_legacy_constructor_contracts() {
+        let policy = RateLimitPolicy {
+            rate: 2,
+            burst: 0,
+            period: Duration::from_millis(100),
+            algorithm: RateLimitAlgorithm::FixedWindow,
+            ..Default::default()
+        };
+        let legacy = RateLimiter::new(policy.clone());
+        let configured = ConfiguredRateLimiter::new(policy);
+        assert!(!legacy.try_acquire(1, Time::ZERO));
+        assert!(configured.try_acquire(2, Time::ZERO));
+
+        let policy = RateLimitPolicy {
+            rate: 1,
+            period: Duration::from_millis(100),
+            algorithm: RateLimitAlgorithm::SlidingWindowLog {
+                window_size: Duration::from_millis(250),
+            },
+            ..Default::default()
+        };
+        let explicit = SlidingWindowRateLimiter::new(policy.clone());
+        let configured = ConfiguredRateLimiter::new(policy);
+        assert!(explicit.try_acquire(1, Time::ZERO));
+        assert!(configured.try_acquire(1, Time::ZERO));
+        assert!(explicit.try_acquire(1, Time::from_millis(100)));
+        assert!(!configured.try_acquire(1, Time::from_millis(100)));
+    }
+
+    #[test]
+    fn configured_permits_refund_commit_and_preserve_reset_ownership() {
+        for algorithm in [
+            RateLimitAlgorithm::TokenBucket,
+            RateLimitAlgorithm::FixedWindow,
+            RateLimitAlgorithm::SlidingWindowLog {
+                window_size: Duration::ZERO,
+            },
+        ] {
+            let limiter = ConfiguredRateLimiter::new(RateLimitPolicy {
+                rate: 2,
+                burst: 2,
+                period: Duration::ZERO,
+                algorithm,
+                ..Default::default()
+            });
+            let held = limiter.acquire_permit(2, Time::ZERO).unwrap();
+            assert!(!limiter.try_acquire(1, Time::ZERO));
+            drop(held);
+            let old = limiter.acquire_permit(2, Time::ZERO).unwrap();
+            limiter.reset();
+            limiter.acquire_permit(2, Time::ZERO).unwrap().commit();
+            drop(old);
+            assert!(!limiter.try_acquire(1, Time::MAX));
+            assert_eq!(limiter.retry_after(1, Time::MAX), Duration::MAX);
+            assert_eq!(limiter.metrics().total_allowed, 3);
+            assert_eq!(limiter.metrics().total_rejected, 2);
+        }
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 mod async_admission_tests {
     use super::*;
@@ -2272,6 +2373,107 @@ mod async_admission_tests {
             wait_strategy: WaitStrategy::Block,
             ..Default::default()
         })
+    }
+
+    fn configured_stalled(algorithm: RateLimitAlgorithm) -> ConfiguredRateLimiter {
+        ConfiguredRateLimiter::new(RateLimitPolicy {
+            rate: 1,
+            burst: 1,
+            period: Duration::ZERO,
+            algorithm,
+            ..Default::default()
+        })
+    }
+
+    fn configured_waiters(limiter: &ConfiguredRateLimiter) -> usize {
+        match &limiter.inner {
+            ConfiguredRateLimiterInner::TokenBucket(limiter) => limiter.changed.waiter_count(),
+            ConfiguredRateLimiterInner::SlidingWindow(limiter) => limiter.changed.waiter_count(),
+            ConfiguredRateLimiterInner::FixedWindow(limiter) => limiter.changed.waiter_count(),
+        }
+    }
+
+    #[test]
+    fn configured_async_bounds_and_dropped_waiters_hold_for_every_algorithm() {
+        for algorithm in [
+            RateLimitAlgorithm::TokenBucket,
+            RateLimitAlgorithm::FixedWindow,
+            RateLimitAlgorithm::SlidingWindowLog {
+                window_size: Duration::ZERO,
+            },
+        ] {
+            let (cx, _) = virtual_context(Budget::INFINITE);
+            let limiter = configured_stalled(algorithm);
+            let held = limiter.acquire_permit(1, Time::ZERO).unwrap();
+            let mut task = Context::from_waker(Waker::noop());
+            let mut waiting = Box::pin(limiter.acquire_async_bounded(&cx, 1, 1));
+            assert!(waiting.as_mut().poll(&mut task).is_pending());
+            assert_eq!(limiter.queued_count(), 1);
+            assert_eq!(configured_waiters(&limiter), 1);
+            let mut overflow = Box::pin(limiter.acquire_async_bounded(&cx, 1, 1));
+            assert!(matches!(
+                overflow.as_mut().poll(&mut task),
+                Poll::Ready(Err(RateLimitAcquireError::Admission(
+                    RateLimitError::RateLimitExceeded
+                )))
+            ));
+            drop(overflow);
+            drop(waiting);
+            assert_eq!(limiter.queued_count(), 0);
+            assert_eq!(configured_waiters(&limiter), 0);
+            drop(held);
+            let mut next = Box::pin(limiter.acquire_async_bounded(&cx, 1, 0));
+            match next.as_mut().poll(&mut task) {
+                Poll::Ready(Ok(permit)) => permit.commit(),
+                _ => panic!("refunded quota must admit without queue capacity"),
+            }
+            drop(next);
+            assert!(!limiter.try_acquire(1, Time::ZERO));
+        }
+    }
+
+    #[test]
+    fn configured_native_cancellation_retires_a_parked_owner_for_every_algorithm() {
+        for workers in [1, 2] {
+            native(workers, |cx| async move {
+                for algorithm in [
+                    RateLimitAlgorithm::TokenBucket,
+                    RateLimitAlgorithm::FixedWindow,
+                    RateLimitAlgorithm::SlidingWindowLog {
+                        window_size: Duration::ZERO,
+                    },
+                ] {
+                    let limiter = Arc::new(configured_stalled(algorithm));
+                    let held = limiter.acquire_permit(1, cx.now()).unwrap();
+                    let child_limiter = Arc::clone(&limiter);
+                    let mut child = cx
+                        .spawn(move |owner| async move {
+                            assert!(matches!(
+                                child_limiter.acquire_async_bounded(&owner, 1, 1).await,
+                                Err(RateLimitAcquireError::Cancelled(reason))
+                                    if reason.kind == CancelKind::User
+                            ));
+                        })
+                        .unwrap();
+                    while configured_waiters(&limiter) != 1 {
+                        yield_now().await;
+                    }
+                    assert_eq!(limiter.queued_count(), 1);
+                    child = std::thread::spawn(move || {
+                        child.abort();
+                        child
+                    })
+                    .join()
+                    .unwrap();
+                    child.join(&cx).await.unwrap();
+                    assert_eq!(limiter.queued_count(), 0);
+                    assert_eq!(configured_waiters(&limiter), 0);
+                    drop(held);
+                    assert!(limiter.try_acquire(1, cx.now()));
+                    assert_eq!(limiter.metrics().total_waited, 1);
+                }
+            });
+        }
     }
 
     async fn wait_parked(limiter: &RateLimiter, count: usize) {
