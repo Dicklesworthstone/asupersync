@@ -5224,6 +5224,32 @@ where
                     expected: "ObjectComplete",
                 });
             }
+            // ObjectRequest described the destination before the peer's final
+            // message. Revalidate after it arrives: the retained baseline is
+            // not a filesystem snapshot and cannot authorize a stale Proof.
+            // Drop its potentially large chunk maps before rebuilding them.
+            drop(delta_state);
+            cx.checkpoint().map_err(|_| TransportError::Cancelled)?;
+            let revalidated_mode = with_transport_timeout(
+                cx,
+                config.idle_timeout,
+                "revalidate delta noop destination",
+                build_receiver_delta_state(
+                    dest_dir,
+                    &manifest,
+                    &config,
+                    transport.expected_merkle_v2.as_deref(),
+                ),
+            )
+            .await?
+            .request
+            .mode;
+            cx.checkpoint().map_err(|_| TransportError::Cancelled)?;
+            if revalidated_mode != DeltaWireMode::AlreadyInSync {
+                return Err(TransportError::Integrity(
+                    "destination changed before TCP delta no-op proof".to_string(),
+                ));
+            }
             let base = safe_base_for_root_name(dest_dir, &manifest.root_name)?;
             reject_manifest_destination_link_prefixes(dest_dir, &base, &manifest).await?;
             let mut parent_syncs = DeferredParentSyncs::default();

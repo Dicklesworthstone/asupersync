@@ -1042,3 +1042,241 @@ fn native_tcp_delta_rejects_baseline_substitution_after_request_without_publicat
         "failed receive must reclaim its spool and staging"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn native_tcp_already_in_sync_revalidates_destination_after_complete() {
+    use super::super as tcp;
+    use crate::runtime::RuntimeBuilder;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Change {
+        Unchanged,
+        SameLengthBytes,
+        SameContentSymlink,
+    }
+
+    for change in [
+        Change::Unchanged,
+        Change::SameLengthBytes,
+        Change::SameContentSymlink,
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let root_path = root.path().canonicalize().unwrap();
+        let destination = root_path.join("destination");
+        std::fs::create_dir(&destination).unwrap();
+        let received_path = destination.join("payload");
+        let held_path = root_path.join("held-baseline");
+        let source_path = root_path.join("source");
+        let mut baseline = vec![1u8; 3 * 4096];
+        baseline[4096..8192].fill(2);
+        baseline[8192..].fill(3);
+        let changed = vec![9u8; baseline.len()];
+        std::fs::write(&received_path, &baseline).unwrap();
+        std::fs::write(&source_path, &baseline).unwrap();
+        let config = tcp::TransferConfig {
+            chunk_size: 4096,
+            idle_timeout: Duration::from_secs(5),
+            accept_timeout: Duration::from_secs(5),
+            ..tcp::TransferConfig::default()
+        };
+        let receive_config = config.clone();
+        let receiver_destination = destination.clone();
+        let (address_tx, address_rx) = mpsc::channel();
+        let receiver = std::thread::spawn(move || {
+            let runtime = RuntimeBuilder::multi_thread().build().unwrap();
+            runtime.block_on(runtime.handle().spawn(async move {
+                let cx = Cx::current().unwrap();
+                let listener = crate::net::TcpListener::bind("127.0.0.1:0").await?;
+                address_tx.send(listener.local_addr()?).unwrap();
+                tcp::receive_once(
+                    &cx,
+                    &listener,
+                    &receiver_destination,
+                    receive_config,
+                    "receiver",
+                )
+                .await
+            }))
+        });
+        let address = match address_rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(address) => address,
+            Err(error) => {
+                let result = receiver.join();
+                panic!("receiver failed to publish its address: {error}; {result:?}");
+            }
+        };
+        let switched_path = received_path.clone();
+        let saved_path = held_path.clone();
+        let replacement_bytes = changed.clone();
+        let runtime = RuntimeBuilder::multi_thread().build().unwrap();
+        let peer = runtime.block_on(runtime.handle().spawn(async move {
+            let cx = Cx::current().unwrap();
+            let (size, content_id, content_sha256) =
+                tcp::hash_file_streaming(&source_path, &mut vec![0; 4096]).await?;
+            let digest = tcp::EntryDigest {
+                rel_path: "payload".into(),
+                size,
+                content_id,
+                content_sha256,
+            };
+            let content_root = tcp::flat_merkle_root_from_digests(&[digest]);
+            let entries = [tcp::SourceEntry {
+                rel_path: "payload".into(),
+                abs_path: source_path,
+            }];
+            let mut manifest = tcp::TransferManifest {
+                transfer_id: tcp::transfer_id_hex(&content_root, size, 1),
+                root_name: "payload".into(),
+                is_directory: false,
+                total_bytes: size,
+                merkle_root_hex: content_root,
+                metadata_root_hex: None,
+                directory_metadata: None,
+                entries: vec![tcp::ManifestEntry {
+                    index: 0,
+                    rel_path: "payload".into(),
+                    size,
+                    sha256_hex: tcp::hex_encode(&content_sha256),
+                    metadata: None,
+                    members: Vec::new(),
+                }],
+                delta_manifest: None,
+            };
+            manifest.delta_manifest = tcp::build_delta_manifest_from_entries(
+                &cx,
+                &manifest,
+                &entries,
+                4096,
+                tcp::sender_manifest_payload_limit()?,
+            )
+            .await?;
+            assert!(manifest.delta_manifest.is_some(), "small delta fits");
+            let stream = crate::net::TcpStream::connect(address).await?;
+            let mut wire = tcp::FrameTransport::new(stream);
+            let hello = tcp::json_frame(
+                tcp::FrameType::Handshake,
+                &tcp::Hello {
+                    protocol: tcp::ATP_TCP_PROTOCOL,
+                    role: "sender".into(),
+                    peer_id: "already-in-sync-guard-test".into(),
+                },
+            )?;
+            tcp::with_transport_timeout(&cx, config.idle_timeout, "test hello", wire.send(&hello))
+                .await?;
+            let ack =
+                tcp::with_transport_timeout(&cx, config.idle_timeout, "test ack", wire.recv())
+                    .await?;
+            assert_eq!(ack.frame_type(), tcp::FrameType::HandshakeAck);
+            assert!(tcp::parse_json::<tcp::HelloAck>(&ack)?.accepted);
+            let frame = tcp::json_frame(tcp::FrameType::ObjectManifest, &manifest)?;
+            tcp::with_transport_timeout(
+                &cx,
+                config.idle_timeout,
+                "test manifest",
+                wire.send(&frame),
+            )
+            .await?;
+            let frame =
+                tcp::with_transport_timeout(&cx, config.idle_timeout, "test request", wire.recv())
+                    .await?;
+            assert_eq!(frame.frame_type(), tcp::FrameType::ObjectRequest);
+            let request: tcp::DeltaObjectRequest = tcp::parse_json(&frame)?;
+            tcp::sender_validation::validate_request(&manifest, &request)?;
+            assert_eq!(request.mode, tcp::DeltaWireMode::AlreadyInSync);
+            assert_eq!(request.missing_bytes, 0);
+            assert!(request.missing_chunks.is_empty());
+
+            // ObjectRequest proves the receiver indexed the original file.
+            // Only now change it, then finish the no-DATA protocol journey.
+            match change {
+                Change::Unchanged => {}
+                Change::SameLengthBytes => std::fs::write(&switched_path, &replacement_bytes)?,
+                Change::SameContentSymlink => {
+                    std::fs::rename(&switched_path, &saved_path)?;
+                    std::os::unix::fs::symlink(&saved_path, &switched_path)?;
+                }
+            }
+            let complete = tcp::Frame::empty(tcp::FrameType::ObjectComplete)
+                .map_err(|error| TransportError::Frame(error.to_string()))?;
+            tcp::with_transport_timeout(
+                &cx,
+                config.idle_timeout,
+                "test complete",
+                wire.send(&complete),
+            )
+            .await?;
+            if change == Change::Unchanged {
+                let proof = tcp::with_transport_timeout(
+                    &cx,
+                    config.idle_timeout,
+                    "test proof",
+                    wire.recv_control(tcp::FrameType::Proof),
+                )
+                .await?;
+                let receipt: tcp::ReceiveReceipt = proof.parse()?;
+                assert!(receipt.committed && receipt.sha_ok && receipt.merkle_ok);
+                assert_eq!(receipt.bytes_received, 0);
+                assert_eq!(receipt.files, 1);
+                let close = tcp::with_transport_timeout(
+                    &cx,
+                    config.idle_timeout,
+                    "test close",
+                    wire.recv(),
+                )
+                .await?;
+                assert_eq!(close.frame_type(), tcp::FrameType::Close);
+                return Ok(());
+            }
+            match tcp::with_transport_timeout(
+                &cx,
+                config.idle_timeout,
+                "test rejection",
+                wire.recv(),
+            )
+            .await
+            {
+                Err(TransportError::Io(error))
+                    if error.kind() == std::io::ErrorKind::UnexpectedEof =>
+                {
+                    Ok(())
+                }
+                Err(error) => Err(error),
+                Ok(_) => Err(TransportError::Frame(
+                    "changed no-op destination produced a protocol success frame".into(),
+                )),
+            }
+        }));
+        let received = receiver.join().expect("receiver thread must retire");
+        peer.unwrap_or_else(|error| panic!("{change:?}: peer failed: {error}"));
+        match change {
+            Change::Unchanged => {
+                let report = received.expect("unchanged destination receives a valid proof");
+                assert!(report.committed);
+                assert_eq!(report.bytes_received, 0);
+                assert_eq!(std::fs::read(&received_path).unwrap(), baseline);
+            }
+            Change::SameLengthBytes => {
+                assert!(matches!(received, Err(TransportError::Integrity(message))
+                    if message == "destination changed before TCP delta no-op proof"));
+                assert_eq!(std::fs::read(&received_path).unwrap(), changed);
+            }
+            Change::SameContentSymlink => {
+                assert!(received.is_err(), "substituted path must not be approved");
+                assert_eq!(std::fs::read_link(&received_path).unwrap(), held_path);
+                assert_eq!(std::fs::read(&held_path).unwrap(), baseline);
+            }
+        }
+        let entries: Vec<_> = std::fs::read_dir(&destination)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            entries,
+            vec![std::ffi::OsString::from("payload")],
+            "{change:?}: receive must reclaim its spool and staging"
+        );
+    }
+}
