@@ -68,8 +68,9 @@ pub use postgres::{
 #[cfg(feature = "mysql")]
 pub use mysql::{
     MySqlColumn, MySqlConnectOptions, MySqlConnection, MySqlConnectionManager, MySqlCursor,
-    MySqlError, MySqlExecResult, MySqlPreparedCacheStats, MySqlRow, MySqlTransaction, MySqlValue,
-    SslMode as MySqlSslMode, column_type as mysql_column_type,
+    MySqlError, MySqlExecResult, MySqlLongData, MySqlLongDataParam, MySqlPreparedCacheStats,
+    MySqlRow, MySqlTransaction, MySqlValue, SslMode as MySqlSslMode,
+    column_type as mysql_column_type,
 };
 
 /// Remaining wall/virtual time before the ambient [`Cx`] budget deadline.

@@ -4953,6 +4953,502 @@ mod tests {
         write_response_packet(peer, 1, ok_packet_payload(0, 2));
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    mod long_data_uploads {
+        use super::*;
+
+        const SQL: &str = "INSERT INTO blobs(data) VALUES (?)";
+        const STATEMENT_ID: u32 = 7;
+
+        fn with_peer<F, Fut>(
+            handler: impl FnOnce(&mut std::net::TcpStream) + Send + 'static,
+            body: F,
+        ) where
+            F: FnOnce(MySqlConnectOptions, Cx) -> Fut + Send + 'static,
+            Fut: std::future::Future<Output = ()> + Send + 'static,
+        {
+            let peer = PoolResetPeer::start(handler);
+            let options = peer.options(None);
+            let runtime = pool_reset_runtime(1);
+            runtime.block_on(runtime.handle().spawn(async move {
+                let cx = Cx::current().expect("native upload owner");
+                crate::time::timeout(cx.now(), Duration::from_secs(30), body(options, cx))
+                    .await
+                    .expect("bounded native long-data journey");
+            }));
+            peer.finish();
+            assert_pool_reset_drained(&runtime);
+        }
+
+        fn prepare(peer: &mut std::net::TcpStream, sql: &str, parameters: u16) {
+            pool_reset_peer_auth(peer, false);
+            pool_reset_peer_command(peer, command::COM_STMT_PREPARE, sql.as_bytes());
+            let mut response = prepare_ok_payload(STATEMENT_ID);
+            response[7..9].copy_from_slice(&parameters.to_le_bytes());
+            write_response_packet(peer, 1, response);
+            for parameter in 0..parameters {
+                write_response_packet(
+                    peer,
+                    2 + parameter as u8,
+                    column_definition_payload(&format!("p{parameter}")),
+                );
+            }
+            if parameters > 0 {
+                write_response_packet(peer, 2 + parameters as u8, eof_packet_payload(2));
+            }
+        }
+
+        fn chunk(peer: &mut std::net::TcpStream, parameter: u16, bytes: &[u8]) {
+            let mut body = STATEMENT_ID.to_le_bytes().to_vec();
+            body.extend_from_slice(&parameter.to_le_bytes());
+            body.extend_from_slice(bytes);
+            pool_reset_peer_command(peer, command::COM_STMT_SEND_LONG_DATA, &body);
+            // Deliberately no response: a client that tries to read an
+            // acknowledgment cannot progress to the next command.
+        }
+
+        fn execute(peer: &mut std::net::TcpStream, bindings: &[u8]) {
+            let mut body = STATEMENT_ID.to_le_bytes().to_vec();
+            body.extend_from_slice(&[0, 1, 0, 0, 0]); // flags and iteration count
+            body.extend_from_slice(bindings);
+            pool_reset_peer_command(peer, command::COM_STMT_EXECUTE, &body);
+        }
+
+        fn finish_clean(peer: &mut std::net::TcpStream) {
+            pool_reset_peer_command(peer, command::COM_PING, &[]);
+            write_response_packet(peer, 1, ok_packet_payload(0, 2));
+            pool_reset_peer_command(peer, command::COM_QUIT, &[]);
+            pool_reset_peer_eof(peer);
+        }
+
+        #[test]
+        fn long_data_native_chunks_preserve_mixed_bindings_and_generated_id() {
+            const MIXED_SQL: &str = "INSERT INTO blobs VALUES (?, ?, ?, ?, ?, ?)";
+            with_peer(
+                |peer| {
+                    prepare(peer, MIXED_SQL, 6);
+                    chunk(peer, 1, &vec![0xA5; 64 * 1024]);
+                    chunk(peer, 1, &[0xA5; 3]);
+                    chunk(peer, 2, b"first");
+                    chunk(peer, 1, b"tail");
+                    chunk(peer, 2, b" second");
+                    chunk(peer, 5, b"");
+                    // NULL at index 3, unsigned u64 and u32 type flags,
+                    // no inline bytes for the three uploaded parameters,
+                    // and one inline empty Text value at index 4.
+                    let mut bindings = vec![
+                        0x08, 1, 8, 0x80, 252, 0, 253, 0, 3, 0x80, 253, 0, 252, 0,
+                    ];
+                    bindings.extend_from_slice(&u64::MAX.to_le_bytes());
+                    bindings.push(0);
+                    execute(peer, &bindings);
+                    write_response_packet(peer, 1, vec![0, 2, 41, 2, 0, 0, 0]);
+                    finish_clean(peer);
+                },
+                |options, cx| async move {
+                    let mut connection = MySqlConnection::connect_with_options(&cx, options)
+                        .await
+                        .unwrap();
+                    let statement = connection.prepare(&cx, MIXED_SQL).await.unwrap();
+                    let mut upload = connection
+                        .long_data(
+                            &cx,
+                            &statement,
+                            &[
+                                MySqlLongDataParam::Value(&u64::MAX),
+                                MySqlLongDataParam::Binary,
+                                MySqlLongDataParam::Text,
+                                MySqlLongDataParam::Value(&None::<u32>),
+                                MySqlLongDataParam::Text,
+                                MySqlLongDataParam::Binary,
+                            ],
+                        )
+                        .await
+                        .unwrap();
+                    assert!(matches!(
+                        upload.send(&cx, 0, b"not a streamed parameter").await,
+                        Outcome::Err(MySqlError::InvalidParameter(_))
+                    ));
+                    upload.send(&cx, 1, &vec![0xA5; 64 * 1024 + 3]).await.unwrap();
+                    upload.send(&cx, 2, b"first").await.unwrap();
+                    upload.send(&cx, 1, b"tail").await.unwrap();
+                    upload.send(&cx, 2, b" second").await.unwrap();
+                    upload.send(&cx, 5, b"").await.unwrap();
+                    let result = upload.execute_result(&cx).await.unwrap();
+                    assert_eq!(result.affected_rows, 2);
+                    assert_eq!(result.last_insert_id, 41);
+                    assert!(!connection.inner.closed);
+                    connection.ping(&cx).await.unwrap();
+                    connection.close().await.unwrap();
+                },
+            );
+        }
+
+        #[test]
+        fn long_data_native_untouched_values_query_as_empty_and_drop_without_io() {
+            with_peer(
+                |peer| {
+                    prepare(peer, "SELECT ?", 1);
+                    execute(peer, &[0, 1, 253, 0, 0]);
+                    write_response_packet(peer, 1, vec![1]);
+                    write_response_packet(peer, 2, column_definition_payload("value"));
+                    write_response_packet(peer, 3, eof_packet_payload(2));
+                    write_response_packet(peer, 4, vec![0, 0, 0]);
+                    write_response_packet(peer, 5, eof_packet_payload(2));
+                    finish_clean(peer);
+                },
+                |options, cx| async move {
+                    let mut connection = MySqlConnection::connect_with_options(&cx, options)
+                        .await
+                        .unwrap();
+                    let statement = connection.prepare(&cx, "SELECT ?").await.unwrap();
+                    let unused = connection
+                        .long_data(&cx, &statement, &[MySqlLongDataParam::Binary])
+                        .await
+                        .unwrap();
+                    drop(unused);
+                    assert!(!connection.inner.closed);
+                    let rows = connection
+                        .long_data(&cx, &statement, &[MySqlLongDataParam::Text])
+                        .await
+                        .unwrap()
+                        .query(&cx)
+                        .await
+                        .unwrap();
+                    assert_eq!(rows.len(), 1);
+                    assert_eq!(rows[0].get_idx(0).unwrap(), &MySqlValue::Text(String::new()));
+                    connection.ping(&cx).await.unwrap();
+                    connection.close().await.unwrap();
+                },
+            );
+        }
+
+        #[test]
+        fn long_data_native_abort_waits_for_reset_ok_before_reusing_statement() {
+            let reset_seen = Arc::new(crate::sync::Notify::new());
+            let peer_reset_seen = Arc::clone(&reset_seen);
+            let (release, released) = mpsc::channel();
+            with_peer(
+                move |peer| {
+                    prepare(peer, SQL, 1);
+                    chunk(peer, 0, b"discard me");
+                    pool_reset_peer_command(
+                        peer,
+                        command::COM_STMT_RESET,
+                        &STATEMENT_ID.to_le_bytes(),
+                    );
+                    peer_reset_seen.notify_one();
+                    released.recv_timeout(Duration::from_secs(30)).unwrap();
+                    write_response_packet(peer, 1, ok_packet_payload(0, 2));
+                    execute(peer, &[0, 1, 3, 0x80, 17, 0, 0, 0]);
+                    write_response_packet(peer, 1, ok_packet_payload(1, 2));
+                    finish_clean(peer);
+                },
+                move |options, cx| async move {
+                    let mut connection = MySqlConnection::connect_with_options(&cx, options)
+                        .await
+                        .unwrap();
+                    let statement = connection.prepare(&cx, SQL).await.unwrap();
+                    let mut upload = connection
+                        .long_data(&cx, &statement, &[MySqlLongDataParam::Binary])
+                        .await
+                        .unwrap();
+                    upload.send(&cx, 0, b"discard me").await.unwrap();
+                    let mut abort = Box::pin(upload.abort(&cx));
+                    let mut observed = Box::pin(reset_seen.notified());
+                    std::future::poll_fn(|task_cx| {
+                        assert!(abort.as_mut().poll(task_cx).is_pending());
+                        observed.as_mut().poll(task_cx)
+                    })
+                    .await;
+                    release.send(()).unwrap();
+                    abort.await.unwrap();
+                    assert!(!connection.inner.closed);
+                    assert_eq!(
+                        connection.execute_prepared(&cx, &statement, &[&17_u32]).await.unwrap(),
+                        1
+                    );
+                    connection.ping(&cx).await.unwrap();
+                    connection.close().await.unwrap();
+                },
+            );
+        }
+
+        #[test]
+        fn long_data_native_pending_reset_cancel_or_drop_never_restores_reuse() {
+            for cancel in [false, true] {
+                let reset_seen = Arc::new(crate::sync::Notify::new());
+                let peer_reset_seen = Arc::clone(&reset_seen);
+                with_peer(
+                    move |peer| {
+                        prepare(peer, SQL, 1);
+                        chunk(peer, 0, b"unacknowledged reset");
+                        pool_reset_peer_command(
+                            peer,
+                            command::COM_STMT_RESET,
+                            &STATEMENT_ID.to_le_bytes(),
+                        );
+                        peer_reset_seen.notify_one();
+                        pool_reset_peer_eof(peer);
+                    },
+                    move |options, cx| async move {
+                        let mut connection =
+                            MySqlConnection::connect_with_options(&cx, options).await.unwrap();
+                        let statement = connection.prepare(&cx, SQL).await.unwrap();
+                        let mut upload = connection
+                            .long_data(&cx, &statement, &[MySqlLongDataParam::Binary])
+                            .await
+                            .unwrap();
+                        upload.send(&cx, 0, b"unacknowledged reset").await.unwrap();
+                        let caller = Cx::for_testing();
+                        let reason = CancelReason::user("cancel long-data reset")
+                            .with_cause(CancelReason::shutdown());
+                        let mut abort = Box::pin(upload.abort(&caller));
+                        let mut observed = Box::pin(reset_seen.notified());
+                        std::future::poll_fn(|task_cx| {
+                            assert!(abort.as_mut().poll(task_cx).is_pending());
+                            observed.as_mut().poll(task_cx)
+                        })
+                        .await;
+                        if cancel {
+                            caller.cancel_with_reason(reason.clone());
+                            assert!(matches!(
+                                abort.await,
+                                Outcome::Cancelled(actual) if actual == reason
+                            ));
+                        } else {
+                            drop(abort);
+                        }
+                        assert!(connection.inner.closed);
+                        assert!(matches!(
+                            connection.ping(&cx).await,
+                            Outcome::Err(MySqlError::ConnectionClosed)
+                        ));
+                        drop(connection);
+                    },
+                );
+            }
+        }
+
+        #[test]
+        fn long_data_native_drop_or_forget_keeps_uploaded_session_poisoned() {
+            for forget in [false, true] {
+                with_peer(
+                    |peer| {
+                        prepare(peer, SQL, 1);
+                        chunk(peer, 0, b"");
+                        pool_reset_peer_eof(peer);
+                    },
+                    move |options, cx| async move {
+                        let mut connection =
+                            MySqlConnection::connect_with_options(&cx, options).await.unwrap();
+                        let statement = connection.prepare(&cx, SQL).await.unwrap();
+                        let mut upload = connection
+                            .long_data(&cx, &statement, &[MySqlLongDataParam::Binary])
+                            .await
+                            .unwrap();
+                        upload.send(&cx, 0, b"").await.unwrap();
+                        if forget {
+                            std::mem::forget(upload);
+                        } else {
+                            drop(upload);
+                        }
+                        assert!(connection.inner.closed);
+                        assert!(matches!(
+                            connection.ping(&cx).await,
+                            Outcome::Err(MySqlError::ConnectionClosed)
+                        ));
+                        drop(connection);
+                    },
+                );
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn long_data_native_partial_send_cancel_or_drop_cannot_be_reset() {
+            for cancel in [false, true] {
+                let first_chunk = Arc::new(crate::sync::Notify::new());
+                let peer_first_chunk = Arc::clone(&first_chunk);
+                let (release, released) = mpsc::channel();
+                with_peer(
+                    move |peer| {
+                        socket2::SockRef::from(&*peer).set_recv_buffer_size(4096).unwrap();
+                        prepare(peer, SQL, 1);
+                        chunk(peer, 0, &vec![0x5A; 64 * 1024]);
+                        peer_first_chunk.notify_one();
+                        // Stop consuming after one complete command. The
+                        // bounded socket queues make the next commands park.
+                        released.recv_timeout(Duration::from_secs(30)).unwrap();
+                        let mut buffer = [0; 8192];
+                        loop {
+                            match peer.read(&mut buffer) {
+                                Ok(0) => break,
+                                Ok(_) => {}
+                                Err(error)
+                                    if matches!(
+                                        error.kind(),
+                                        io::ErrorKind::ConnectionReset
+                                            | io::ErrorKind::ConnectionAborted
+                                    ) => break,
+                                Err(error) => panic!("drain abandoned upload: {error}"),
+                            }
+                        }
+                    },
+                    move |options, cx| async move {
+                        let mut connection =
+                            MySqlConnection::connect_with_options(&cx, options).await.unwrap();
+                        match &connection.inner.stream {
+                            MySqlStream::Plain(stream) => {
+                                socket2::SockRef::from(stream)
+                                    .set_send_buffer_size(4096)
+                                    .unwrap();
+                            }
+                            _ => panic!("native upload fixture uses plain TCP"),
+                        }
+                        let statement = connection.prepare(&cx, SQL).await.unwrap();
+                        let mut upload = connection
+                            .long_data(&cx, &statement, &[MySqlLongDataParam::Binary])
+                            .await
+                            .unwrap();
+                        let caller = Cx::for_testing();
+                        let reason = CancelReason::user("cancel partial long-data send");
+                        let bytes = vec![0x5A; 4 * 1024 * 1024];
+                        let mut sending = Box::pin(upload.send(&caller, 0, &bytes));
+                        let mut observed = Box::pin(first_chunk.notified());
+                        std::future::poll_fn(|task_cx| {
+                            assert!(sending.as_mut().poll(task_cx).is_pending());
+                            observed.as_mut().poll(task_cx)
+                        })
+                        .await;
+                        if cancel {
+                            caller.cancel_with_reason(reason.clone());
+                            assert!(matches!(
+                                sending.await,
+                                Outcome::Cancelled(actual) if actual == reason
+                            ));
+                        } else {
+                            drop(sending);
+                        }
+                        assert!(matches!(
+                            upload.abort(&cx).await,
+                            Outcome::Err(MySqlError::ConnectionClosed)
+                        ));
+                        assert!(connection.inner.closed);
+                        assert!(matches!(
+                            connection.ping(&cx).await,
+                            Outcome::Err(MySqlError::ConnectionClosed)
+                        ));
+                        release.send(()).unwrap();
+                        drop(connection);
+                    },
+                );
+            }
+        }
+
+        #[test]
+        fn long_data_native_deferred_error_or_nonterminal_reset_closes_session() {
+            for bad_reset in [false, true] {
+                with_peer(
+                    move |peer| {
+                        prepare(peer, SQL, 1);
+                        chunk(peer, 0, b"too much for server policy");
+                        if bad_reset {
+                            pool_reset_peer_command(
+                                peer,
+                                command::COM_STMT_RESET,
+                                &STATEMENT_ID.to_le_bytes(),
+                            );
+                            write_response_packet(peer, 1, ok_packet_payload(0, 2 | 0x08));
+                        } else {
+                            execute(peer, &[0, 1, 252, 0]);
+                            write_response_packet(
+                                peer,
+                                1,
+                                error_packet_payload(1153, "08S01", "max_allowed_packet exceeded"),
+                            );
+                        }
+                        pool_reset_peer_eof(peer);
+                    },
+                    move |options, cx| async move {
+                        let mut connection =
+                            MySqlConnection::connect_with_options(&cx, options).await.unwrap();
+                        let statement = connection.prepare(&cx, SQL).await.unwrap();
+                        let mut upload = connection
+                            .long_data(&cx, &statement, &[MySqlLongDataParam::Binary])
+                            .await
+                            .unwrap();
+                        upload.send(&cx, 0, b"too much for server policy").await.unwrap();
+                        if bad_reset {
+                            assert!(matches!(
+                                upload.abort(&cx).await,
+                                Outcome::Err(MySqlError::Protocol(_))
+                            ));
+                        } else {
+                            assert!(matches!(
+                                upload.execute(&cx).await,
+                                Outcome::Err(MySqlError::Server { code: 1153, .. })
+                            ));
+                        }
+                        assert!(connection.inner.closed);
+                        assert!(matches!(
+                            connection.ping(&cx).await,
+                            Outcome::Err(MySqlError::ConnectionClosed)
+                        ));
+                        drop(connection);
+                    },
+                );
+            }
+        }
+
+        #[test]
+        fn long_data_rejects_foreign_handles_counts_and_encoders_before_io() {
+            struct BadEncoding;
+            impl ToSql for BadEncoding {
+                fn to_sql(&self) -> Result<Vec<u8>, MySqlError> {
+                    Err(MySqlError::InvalidParameter("encoding refused".to_string()))
+                }
+
+                fn mysql_type_code(&self) -> u8 {
+                    mysql_type::MYSQL_TYPE_BLOB
+                }
+            }
+
+            let (mut connection, mut peer) = make_test_connection_with_peer();
+            let statement = MySqlStatement {
+                statement_id: STATEMENT_ID,
+                owner_connection_id: connection.inner.connection_id,
+                owner_prepared_statement_epoch: connection.inner.prepared_statement_epoch,
+                owner_origin: Arc::clone(&connection.inner.prepared_cache.origin),
+                param_count: 1,
+                column_count: 0,
+                params: Vec::new(),
+                columns: Vec::new(),
+            };
+            let mut foreign = statement.clone();
+            foreign.owner_origin = Arc::new(());
+            let cx = Cx::for_testing();
+            assert!(matches!(
+                run(connection.long_data(&cx, &foreign, &[MySqlLongDataParam::Binary])),
+                Outcome::Err(MySqlError::InvalidParameter(_))
+            ));
+            assert!(matches!(
+                run(connection.long_data(&cx, &statement, &[])),
+                Outcome::Err(MySqlError::InvalidParameter(_))
+            ));
+            assert!(matches!(
+                run(connection.long_data(
+                    &cx,
+                    &statement,
+                    &[MySqlLongDataParam::Value(&BadEncoding)],
+                )),
+                Outcome::Err(MySqlError::InvalidParameter(message)) if message == "encoding refused"
+            ));
+            assert!(!connection.inner.closed);
+            assert_prepared_origin_wire_idle(&mut peer);
+        }
+    }
+
     // Additive prepared-stream parity coverage. These are real authenticated
     // loopback sessions on native runtimes; a MySQL daemon is not required.
     #[cfg(not(target_arch = "wasm32"))]

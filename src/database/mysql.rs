@@ -2141,7 +2141,9 @@ fn caching_sha2_auth(password: &str, nonce: &[u8]) -> Result<Vec<u8>, MySqlError
 // Connection URL Parsing
 // ============================================================================
 
+mod long_data;
 mod multi_result;
+pub use long_data::{MySqlLongData, MySqlLongDataParam};
 pub use multi_result::{
     MySqlMultiResultConnection, MySqlMultiResultConnectionManager, MySqlMultiResultEvent,
     MySqlMultiResultLimits, MySqlMultiResultStream, MySqlMultiResultStreamConfig, MySqlResultSet,
