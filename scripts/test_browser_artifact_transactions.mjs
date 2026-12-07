@@ -58,7 +58,7 @@ console.log(JSON.stringify({
 }));
 
 const globals = {
-  AbortController, ArrayBuffer, DataView, Uint8Array, URL, TextEncoder, TextDecoder,
+  AbortController, AbortSignal, EventTarget, ArrayBuffer, DataView, Uint8Array, URL, TextEncoder, TextDecoder,
   ReadableStream, WritableStream, WebAssembly, Error, TypeError, RangeError,
   DOMException, Blob, structuredClone, queueMicrotask, setTimeout, clearTimeout, setImmediate,
   window: {}, document: {}, isSecureContext: true,
@@ -145,6 +145,8 @@ async function environment(backend) {
   let failSet;
   let mutationObserver;
   let readObserver;
+  let writeObserver;
+  let transactionObserver;
   let abortPut;
   let storageQuota = Infinity;
   const localStorage = {
@@ -173,11 +175,17 @@ async function environment(backend) {
     const idb = await independentIndexedDb();
     host.indexedDB = new idb.IDBFactory();
     host.IDBKeyRange = idb.IDBKeyRange;
+    const originalTransaction = idb.IDBDatabase.prototype.transaction;
+    idb.IDBDatabase.prototype.transaction = function (...arguments_) {
+      const transaction = originalTransaction.apply(this, arguments_);
+      transactionObserver?.(transaction, arguments_[1]);
+      return transaction;
+    };
     const originalGet = idb.IDBObjectStore.prototype.get;
     idb.IDBObjectStore.prototype.get = function (key) {
       if (failGet?.(logicalKey(key))) { failGet = undefined; throw new DOMException("injected read failure", "UnknownError"); }
       const request = originalGet.call(this, key);
-      request.addEventListener("success", () => readObserver?.(logicalKey(key)));
+      request.addEventListener("success", () => readObserver?.(logicalKey(key), this.transaction));
       return request;
     };
     const originalDelete = idb.IDBObjectStore.prototype.delete;
@@ -189,6 +197,7 @@ async function environment(backend) {
     idb.IDBObjectStore.prototype.put = function (value, key) {
       if (failSet?.(logicalKey(key))) { failSet = undefined; throw new DOMException("injected write failure", "QuotaExceededError"); }
       const request = originalPut.call(this, value, key);
+      request.addEventListener("success", () => writeObserver?.(logicalKey(key), this.transaction));
       if (abortPut?.(logicalKey(key))) {
         abortPut = undefined;
         request.addEventListener("success", () => this.transaction.abort());
@@ -207,6 +216,8 @@ async function environment(backend) {
     failSet: (predicate) => { failSet = predicate; },
     observeMutations: (observer) => { mutationObserver = observer; },
     observeReads: (observer) => { readObserver = observer; },
+    observeWrites: (observer) => { writeObserver = observer; },
+    observeTransactions: (observer) => { transactionObserver = observer; },
     abortAfterPut: (predicate) => { abortPut = predicate; },
     setStorageQuota: (quota) => { storageQuota = quota; },
   };
@@ -2111,4 +2122,418 @@ test("localstorage: oversized stored values fail before base64 decoding", async 
   }));
   await assert.rejects(storage.get("policy", "key"), storagePolicyError("value_too_large"));
   assert.equal(decoded, 0);
+});
+
+function exchangeError(reason) {
+  return (error) => {
+    assert.equal(error.code, "ASUPERSYNC_BROWSER_STORAGE_EXCHANGE_FAILED");
+    assert.equal(error.reason, reason);
+    if (reason === "cancelled") assert.equal(error.name, "AbortError");
+    return true;
+  };
+}
+
+function exchangeStorage(env, options = {}) {
+  return new env.api.BrowserStorage({ backend: "indexeddb", globalObject: env.host, ...options });
+}
+
+function openExchangeDatabase(env, storage) {
+  return new Promise((resolve, reject) => {
+    const request = env.host.indexedDB.open(storage.dbName, storage.version);
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
+
+test("storage exchange: one commit replaces, inserts and deletes with owned observations", async () => {
+  const env = await environment("indexeddb");
+  const storage = exchangeStorage(env);
+  await storage.set("exchanges", "replace", [1, 2]);
+  await storage.set("exchanges", "remove", [3]);
+  await storage.set("exchanges", "empty", []);
+  await storage.set("unrelated", "replace", [8]);
+  const result = await storage.compareExchange(" exchanges ", [
+    { key: "replace", expected: [1, 2], replacement: [4] },
+    { key: "insert", expected: null, replacement: [5, 6] },
+    { key: "remove", expected: [3], replacement: null },
+    { key: "empty", expected: [], replacement: [7] },
+  ]);
+  assert.equal(result.exchanged, true);
+  assert.deepEqual(Array.from(result.previous, bytes => bytes === null ? null : Array.from(bytes)), [[1, 2], null, [3], []]);
+  assert.equal(Object.isFrozen(result), true);
+  assert.equal(Object.isFrozen(result.previous), true);
+  result.previous[0][0] = 99;
+  assert.deepEqual(Array.from(await storage.get("exchanges", "replace")), [4]);
+  assert.deepEqual(Array.from(await storage.get("exchanges", "insert")), [5, 6]);
+  assert.equal(await storage.get("exchanges", "remove"), null);
+  assert.deepEqual(Array.from(await storage.get("exchanges", "empty")), [7]);
+  assert.deepEqual(Array.from(await storage.get("unrelated", "replace")), [8]);
+});
+
+test("storage exchange: any mismatch leaves the whole batch unchanged and absence differs from empty", async () => {
+  const env = await environment("indexeddb");
+  const storage = exchangeStorage(env);
+  await storage.set("exchanges", "a", [1]);
+  await storage.set("exchanges", "empty", []);
+  const result = await storage.compareExchange("exchanges", [
+    { key: "a", expected: [1], replacement: [2] },
+    { key: "empty", expected: null, replacement: [3] },
+    { key: "missing", expected: [], replacement: [4] },
+  ]);
+  assert.equal(result.exchanged, false);
+  assert.deepEqual(Array.from(result.previous, bytes => bytes === null ? null : Array.from(bytes)), [[1], [], null]);
+  result.previous[0][0] = 9;
+  assert.deepEqual(Array.from(await storage.get("exchanges", "a")), [1]);
+  assert.deepEqual(Array.from(await storage.get("exchanges", "empty")), []);
+  assert.equal(await storage.get("exchanges", "missing"), null);
+});
+
+for (const malformed of [null, undefined]) {
+  test(`storage exchange: a present raw ${String(malformed)} record cannot satisfy absence`, async () => {
+    const env = await environment("indexeddb");
+    const storage = exchangeStorage(env);
+    await storage.set("exchanges", "guard", [1]);
+    await storage.set("exchanges", "malformed", [2]);
+    const database = await openExchangeDatabase(env, storage);
+    let malformedKey;
+    try {
+      await new Promise((resolve, reject) => {
+        const transaction = database.transaction(storage.storeName, "readwrite");
+        transaction.oncomplete = resolve;
+        transaction.onabort = () => reject(transaction.error);
+        const objectStore = transaction.objectStore(storage.storeName);
+        const keys = objectStore.getAllKeys();
+        keys.onsuccess = () => {
+          malformedKey = keys.result.find(key => logicalKey(key) === "malformed");
+          assert.ok(malformedKey);
+          objectStore.put(malformed, malformedKey);
+        };
+      });
+      await assert.rejects(storage.compareExchange("exchanges", [
+        { key: "guard", expected: [1], replacement: [3] },
+        { key: "malformed", expected: null, replacement: [4] },
+      ]), exchangeError("transaction_failed"));
+      assert.deepEqual(Array.from(await storage.get("exchanges", "guard")), [1]);
+      await new Promise((resolve, reject) => {
+        const transaction = database.transaction(storage.storeName, "readonly");
+        transaction.oncomplete = resolve;
+        transaction.onabort = () => reject(transaction.error);
+        const objectStore = transaction.objectStore(storage.storeName);
+        const presence = objectStore.getKey(malformedKey);
+        presence.onsuccess = () => assert.equal(presence.result, malformedKey, "the malformed record remains present");
+        const value = objectStore.get(malformedKey);
+        value.onsuccess = () => assert.equal(value.result, malformed, "the failed batch must not replace malformed data");
+      });
+    } finally { database.close(); }
+  });
+}
+
+test("storage exchange: independent SDK realms cannot both replace the same multi-key snapshot", async () => {
+  const env = await environment("indexeddb");
+  const first = exchangeStorage(env);
+  const otherApi = await sdk(env.host);
+  const second = new otherApi.BrowserStorage({ backend: "indexeddb", globalObject: env.host });
+  await first.set("exchanges", "revision", [0]);
+  await first.set("exchanges", "payload", [0]);
+  const attempt = (storage, token) => storage.compareExchange("exchanges", [
+    { key: "revision", expected: [0], replacement: [token] },
+    { key: "payload", expected: [0], replacement: [token] },
+  ]);
+  const results = await Promise.all([attempt(first, 1), attempt(second, 2)]);
+  assert.equal(results.filter(result => result.exchanged).length, 1);
+  const winner = results[0].exchanged ? 1 : 2;
+  const loser = results.find(result => !result.exchanged);
+  assert.deepEqual(Array.from(loser.previous, value => Array.from(value)), [[winner], [winner]]);
+  assert.deepEqual(Array.from(await first.get("exchanges", "revision")), [winner]);
+  assert.deepEqual(Array.from(await second.get("exchanges", "payload")), [winner]);
+});
+
+test("storage exchange: invalid batches, options and duplicate normalized keys fail before host access", async () => {
+  const api = await sdk({});
+  let touched = 0;
+  const host = new Proxy({}, { get() { touched += 1; throw new Error("unexpected host access"); } });
+  const storage = new api.BrowserStorage({ globalObject: host });
+  const entry = { key: "a", expected: null, replacement: [1] };
+  for (const batch of [[], null, {}, new Array(65), [null], [{ ...entry, expected: undefined }],
+    [{ ...entry, key: "bad\ud800" }], [{ ...entry, replacement: [256] }],
+    [entry, { ...entry, key: " a " }]]) {
+    await assert.rejects(storage.compareExchange("exchanges", batch), TypeError);
+  }
+  for (const options of [null, [], { maxExchanges: 0 }, { maxExchanges: 1025 }, { maxExchanges: 1.5 },
+    { maxValueBytes: -1 }, { maxValueBytes: 16_777_217 }, { maxTotalBytes: Infinity },
+    { maxTotalBytes: NaN }, { maxTotalBytes: 67_108_865 }, { signal: {} }]) {
+    await assert.rejects(storage.compareExchange("exchanges", [entry], options), TypeError);
+  }
+  assert.equal(touched, 0);
+});
+
+test("storage exchange: batch and value lengths are captured once before bounded copying", async () => {
+  const env = await environment("indexeddb");
+  const storage = exchangeStorage(env);
+  let lengthReads = 0;
+  const batch = new Proxy([{ key: "a", expected: null, replacement: [1] }], {
+    get(target, key, receiver) {
+      if (key === "length") return ++lengthReads === 1 ? 1 : Infinity;
+      return Reflect.get(target, key, receiver);
+    },
+  });
+  assert.equal((await storage.compareExchange("exchanges", batch)).exchanged, true);
+  assert.equal(lengthReads, 1, "a changing Proxy length cannot enlarge the admitted batch");
+  let valueLengthReads = 0;
+  const value = new Proxy([2, 3], {
+    get(target, key, receiver) {
+      if (key === "length") return ++valueLengthReads === 1 ? 1 : 2;
+      return Reflect.get(target, key, receiver);
+    },
+  });
+  const restricted = exchangeStorage(env, { policy: storagePolicy("indexeddb", ["exchanges"], ["get", "set"], { maxValueBytes: 1 }) });
+  await restricted.compareExchange("exchanges", [{ key: "b", expected: null, replacement: value }]);
+  assert.equal(valueLengthReads, 1);
+  assert.deepEqual(Array.from(await storage.get("exchanges", "b")), [2]);
+});
+
+test("storage exchange: value and aggregate budgets include inputs, UTF-8 names and observations", async () => {
+  const env = await environment("indexeddb");
+  const storage = exchangeStorage(env);
+  await storage.set("c", "a", [1]);
+  const entry = { key: "a", expected: [1], replacement: [2] };
+  await assert.rejects(storage.compareExchange("c", [entry], { maxTotalBytes: 4 }), exchangeError("bytes_exceeded"));
+  assert.deepEqual(Array.from(await storage.get("c", "a")), [1]);
+  assert.equal((await storage.compareExchange("c", [entry], { maxTotalBytes: 5 })).exchanged, true);
+  await assert.rejects(storage.compareExchange("c", [{ key: "a", expected: null, replacement: null }], {
+    maxValueBytes: 0,
+  }), exchangeError("value_too_large"));
+  await assert.rejects(storage.compareExchange("é", [{ key: "a", expected: null, replacement: [] }], {
+    maxTotalBytes: 2,
+  }), exchangeError("bytes_exceeded"));
+  assert.equal((await storage.compareExchange("é", [{ key: "a", expected: null, replacement: [] }], {
+    maxTotalBytes: 3, maxValueBytes: 0,
+  })).exchanged, true);
+  let readElement = false;
+  const oversized = new Array(2);
+  Object.defineProperty(oversized, "0", { get() { readElement = true; throw new Error("must inspect length first"); } });
+  await assert.rejects(storage.compareExchange("c", [{ key: "a", expected: oversized, replacement: null }], {
+    maxValueBytes: 1,
+  }), exchangeError("value_too_large"));
+  assert.equal(readElement, false);
+});
+
+test("storage exchange: policy preflights every read and write grant using its retained target", async () => {
+  const env = await environment("indexeddb");
+  let transactions = 0;
+  env.observeTransactions((_transaction, mode) => { if (mode === "readwrite") transactions += 1; });
+  const first = { key: "a", expected: null, replacement: [1] };
+  const second = { key: "b", expected: null, replacement: null };
+  for (const operations of [["get", "set"], ["set", "delete"], ["get", "delete"]]) {
+    const denied = exchangeStorage(env, { policy: storagePolicy("indexeddb", ["policy"], operations) });
+    await assert.rejects(denied.compareExchange("policy", [first, second]), storagePolicyError("operation_denied"));
+  }
+  assert.equal(transactions, 0);
+  const allowed = exchangeStorage(env, { policy: storagePolicy("indexeddb", ["policy"], ["get", "set", "delete"]) });
+  allowed.backend = "localstorage";
+  allowed.globalObject = new Proxy({}, { get() { throw new Error("must use retained target"); } });
+  allowed.policy = {};
+  assert.equal((await allowed.compareExchange("policy", [first, second])).exchanged, true);
+  assert.deepEqual(Array.from(await allowed.get("policy", "a")), [1]);
+  await assert.rejects(allowed.compareExchange("other", [first]), storagePolicyError("namespace_denied"));
+});
+
+test("storage exchange: post-write namespace quotas abort all mutations while deletion can recover", async () => {
+  const env = await environment("indexeddb");
+  const observer = exchangeStorage(env);
+  await observer.set("policy", "a", [1]);
+  await observer.set("policy", "b", [2]);
+  const limited = exchangeStorage(env, { policy: storagePolicy("indexeddb", ["policy"], ["get", "set", "delete"], {
+    maxBytesPerNamespace: 17, maxEntriesPerNamespace: 2,
+  }) });
+  await assert.rejects(limited.compareExchange("policy", [
+    { key: "a", expected: [1], replacement: [3, 3] },
+    { key: "b", expected: [2], replacement: [4, 4] },
+  ]), storagePolicyError("bytes_exceeded"));
+  await assert.rejects(limited.compareExchange("policy", [
+    { key: "a", expected: [1], replacement: [3] },
+    { key: "c", expected: null, replacement: [4] },
+  ]), storagePolicyError("entries_exceeded"));
+  assert.deepEqual(Array.from(await observer.get("policy", "a")), [1]);
+  assert.deepEqual(Array.from(await observer.get("policy", "b")), [2]);
+  assert.equal(await observer.get("policy", "c"), null);
+  const removal = exchangeStorage(env, { policy: storagePolicy("indexeddb", ["policy"], ["get", "delete"], {
+    maxBytesPerNamespace: 0, maxEntriesPerNamespace: 0,
+  }) });
+  assert.equal((await removal.compareExchange("policy", [
+    { key: "a", expected: [1], replacement: null },
+    { key: "b", expected: [2], replacement: null },
+  ])).exchanged, true);
+  assert.deepEqual(Array.from(await observer.listKeys("policy")), []);
+});
+
+test("storage exchange: localStorage is explicitly unsupported even with Web Locks", async () => {
+  const env = await environment("localstorage");
+  env.host.navigator = { locks };
+  let touched = 0;
+  Object.defineProperty(env.host, "localStorage", { get() { touched += 1; throw new Error("no localStorage transaction emulation"); } });
+  const storage = new env.api.BrowserStorage({ backend: "localstorage", globalObject: env.host });
+  await assert.rejects(storage.compareExchange("exchanges", [{ key: "a", expected: null, replacement: [1] }]), exchangeError("unsupported_backend"));
+  assert.equal(touched, 0);
+});
+
+test("storage exchange: snapshots visible input bytes and descriptors before blocked database open", async () => {
+  const env = await environment("indexeddb");
+  const observer = exchangeStorage(env, { dbName: "exchange-snapshot" });
+  await observer.set("exchanges", "a", [1, 2]);
+  const blocker = await openExchangeDatabase(env, observer);
+  let notifyBlocked;
+  const blocked = new Promise(resolve => { notifyBlocked = resolve; });
+  const storage = exchangeStorage(env, { dbName: observer.dbName, version: 2, onIndexedDbBlocked: notifyBlocked });
+  const expectedBuffer = Uint8Array.of(99, 1, 2, 99);
+  const replacementBuffer = Uint8Array.of(88, 3, 4, 88);
+  const entry = { key: "a", expected: new DataView(expectedBuffer.buffer, 1, 2), replacement: replacementBuffer.subarray(1, 3) };
+  const batch = [entry];
+  const exchange = storage.compareExchange("exchanges", batch);
+  await blocked;
+  expectedBuffer.fill(7);
+  replacementBuffer.fill(8);
+  structuredClone(replacementBuffer.buffer, { transfer: [replacementBuffer.buffer] });
+  entry.key = "changed";
+  entry.expected = null;
+  entry.replacement = null;
+  batch.length = 0;
+  blocker.close();
+  const result = await exchange;
+  assert.equal(result.exchanged, true);
+  assert.deepEqual(Array.from(result.previous[0]), [1, 2]);
+  assert.equal(result.previous[0].buffer.byteLength, 2);
+  assert.deepEqual(Array.from(await storage.get("exchanges", "a")), [3, 4]);
+  assert.equal(await storage.get("exchanges", "changed"), null);
+});
+
+test("storage exchange: pre-cancelled native signals never touch the host", async () => {
+  const api = await sdk({});
+  let touched = 0;
+  const host = new Proxy({}, { get() { touched += 1; throw new Error("unexpected host access"); } });
+  const storage = new api.BrowserStorage({ globalObject: host });
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(storage.compareExchange("exchanges", [{ key: "a", expected: null, replacement: [1] }], {
+    signal: controller.signal,
+  }), exchangeError("cancelled"));
+  assert.equal(touched, 0);
+});
+
+test("storage exchange: cancellation owns a blocked open until its late connection closes", async () => {
+  const env = await environment("indexeddb");
+  const observer = exchangeStorage(env, { dbName: "exchange-cancel-open" });
+  await observer.set("exchanges", "a", [1]);
+  const blocker = await openExchangeDatabase(env, observer);
+  let notifyBlocked;
+  const blocked = new Promise(resolve => { notifyBlocked = resolve; });
+  let closed = 0, transactions = 0;
+  const originalOpen = env.host.indexedDB.open;
+  env.host.indexedDB.open = function (...arguments_) {
+    const request = originalOpen.apply(this, arguments_);
+    request.addEventListener("success", () => {
+      const database = request.result;
+      const originalClose = database.close;
+      database.close = function () { closed += 1; return originalClose.call(this); };
+    });
+    return request;
+  };
+  env.observeTransactions((_transaction, mode) => { if (mode === "readwrite") transactions += 1; });
+  const storage = exchangeStorage(env, { dbName: observer.dbName, version: 2, onIndexedDbBlocked: notifyBlocked });
+  const controller = new AbortController();
+  let settled = false;
+  const exchange = storage.compareExchange("exchanges", [{ key: "a", expected: [1], replacement: [2] }], { signal: controller.signal });
+  const rejection = assert.rejects(exchange, exchangeError("cancelled")).then(() => { settled = true; });
+  await blocked;
+  controller.abort();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(settled, false, "an uncancellable native open remains owned while blocked");
+  assert.equal(closed, 0);
+  blocker.close();
+  await rejection;
+  assert.equal(closed, 1);
+  assert.equal(transactions, 0, "the late connection never admits the cancelled exchange");
+  assert.deepEqual(Array.from(await storage.get("exchanges", "a")), [1]);
+});
+
+test("storage exchange: cancellation during a read drains the native abort without publishing", async () => {
+  const env = await environment("indexeddb");
+  const storage = exchangeStorage(env);
+  await storage.set("exchanges", "a", [1]);
+  const controller = new AbortController();
+  controller.signal.addEventListener("abort", event => event.stopImmediatePropagation());
+  let aborted = false, settled = false, read = false;
+  env.observeTransactions(transaction => transaction.addEventListener("abort", () => { aborted = true; }));
+  env.observeReads(() => {
+    read = true;
+    controller.abort();
+    queueMicrotask(() => assert.equal(settled, false, "request success is not abort acknowledgement"));
+  });
+  await assert.rejects(storage.compareExchange("exchanges", [{ key: "a", expected: [1], replacement: [2] }], {
+    signal: controller.signal,
+  }).finally(() => { settled = true; }), exchangeError("cancelled"));
+  assert.equal(read, true);
+  assert.equal(aborted, true);
+  env.observeReads(undefined);
+  assert.deepEqual(Array.from(await storage.get("exchanges", "a")), [1]);
+});
+
+test("storage exchange: cancellation after a successful put rolls back and waits for abort", async () => {
+  const env = await environment("indexeddb");
+  const storage = exchangeStorage(env);
+  await storage.set("exchanges", "a", [1]);
+  await storage.set("exchanges", "b", [2]);
+  const controller = new AbortController();
+  let wrote = false, aborted = false;
+  env.observeTransactions(transaction => transaction.addEventListener("abort", () => { aborted = true; }));
+  env.observeWrites(() => { wrote = true; controller.abort(); });
+  await assert.rejects(storage.compareExchange("exchanges", [
+    { key: "a", expected: [1], replacement: [3] },
+    { key: "b", expected: [2], replacement: [4] },
+  ], { signal: controller.signal }), exchangeError("cancelled"));
+  assert.equal(wrote, true);
+  assert.equal(aborted, true);
+  assert.deepEqual(Array.from(await storage.get("exchanges", "a")), [1]);
+  assert.deepEqual(Array.from(await storage.get("exchanges", "b")), [2]);
+});
+
+test("storage exchange: native commit wins over cancellation before its completion handler", async () => {
+  const env = await environment("indexeddb");
+  const storage = exchangeStorage(env);
+  const controller = new AbortController();
+  let complete = false;
+  env.observeTransactions((transaction, mode) => {
+    if (mode === "readwrite") transaction.addEventListener("complete", () => {
+      complete = true;
+      controller.abort();
+    });
+  });
+  const result = await storage.compareExchange("exchanges", [{ key: "a", expected: null, replacement: [1] }], {
+    signal: controller.signal,
+  });
+  assert.equal(complete, true);
+  assert.equal(controller.signal.aborted, true);
+  assert.equal(result.exchanged, true, "do not report cancellation after a native commit has won");
+  assert.deepEqual(Array.from(await storage.get("exchanges", "a")), [1]);
+});
+
+test("storage exchange: request failure and host abort roll back earlier successful writes", async () => {
+  const env = await environment("indexeddb");
+  const storage = exchangeStorage(env);
+  await storage.set("exchanges", "a", [1]);
+  await storage.set("exchanges", "b", [2]);
+  const batch = [
+    { key: "a", expected: [1], replacement: [3] },
+    { key: "b", expected: [2], replacement: [4] },
+  ];
+  let aborted = 0;
+  env.observeTransactions(transaction => transaction.addEventListener("abort", () => { aborted += 1; }));
+  env.failSet(key => key === "b");
+  await assert.rejects(storage.compareExchange("exchanges", batch), exchangeError("transaction_failed"));
+  assert.equal(aborted, 1);
+  env.abortAfterPut(key => key === "a");
+  await assert.rejects(storage.compareExchange("exchanges", batch), exchangeError("transaction_failed"));
+  assert.equal(aborted, 2);
+  assert.deepEqual(Array.from(await storage.get("exchanges", "a")), [1]);
+  assert.deepEqual(Array.from(await storage.get("exchanges", "b")), [2]);
 });

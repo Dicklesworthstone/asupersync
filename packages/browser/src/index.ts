@@ -666,6 +666,53 @@ export interface BrowserStorageOptions {
 
 export type BrowserStorageValue = Uint8Array | ArrayBuffer | ArrayBufferView | number[];
 
+export interface BrowserStorageExchange {
+  readonly key: string;
+  /** null requires an absent key; an empty byte value requires a present key. */
+  readonly expected: BrowserStorageValue | null;
+  /** null deletes the key after every expectation in the batch matches. */
+  readonly replacement: BrowserStorageValue | null;
+}
+
+export interface BrowserStorageExchangeOptions {
+  readonly signal?: AbortSignal | null;
+  /** 1..1024 exchanges; defaults to 64. Empty batches are rejected. */
+  readonly maxExchanges?: number;
+  /** 0..16 MiB for each expected, replacement and observed value; defaults to 1 MiB. */
+  readonly maxValueBytes?: number;
+  /**
+   * 1..64 MiB for input/observed bytes plus UTF-8 namespace and key per exchange;
+   * defaults to 8 MiB. Namespace policy checks have their own retained limits.
+   */
+  readonly maxTotalBytes?: number;
+}
+
+export const BROWSER_STORAGE_EXCHANGE_DEFAULTS = Object.freeze({
+  maxExchanges: 64,
+  maxValueBytes: 1_048_576,
+  maxTotalBytes: 8_388_608,
+});
+
+export interface BrowserStorageExchangeResult {
+  /** True only after the native transaction commits every replacement. */
+  readonly exchanged: boolean;
+  /** Owned observations in input order, also returned when a predicate mismatches. */
+  readonly previous: readonly (Uint8Array | null)[];
+}
+
+export type BrowserStorageExchangeFailureReason =
+  | "unsupported_backend" | "value_too_large" | "bytes_exceeded"
+  | "cancelled" | "transaction_failed";
+
+export class BrowserStorageExchangeError extends Error {
+  readonly code = "ASUPERSYNC_BROWSER_STORAGE_EXCHANGE_FAILED";
+  constructor(readonly reason: BrowserStorageExchangeFailureReason, cause?: unknown) {
+    super("Browser storage exchange failed: " + reason + ".");
+    this.name = reason === "cancelled" ? "AbortError" : "BrowserStorageExchangeError";
+    if (cause !== undefined) Object.defineProperty(this, "cause", { value: cause, configurable: true });
+  }
+}
+
 export type BrowserStorageOperation = "get" | "set" | "delete" | "list_keys" | "clear_namespace";
 
 export type BrowserStorageOperationFailureReason =
@@ -10649,6 +10696,80 @@ function checkStoragePolicyCount(policy: ResolvedBrowserStoragePolicy, count: nu
   if (count > policy.limits.maxEntriesPerNamespace) throw new BrowserStoragePolicyError("entries_exceeded");
 }
 
+interface BrowserStorageExchangeReadLimits {
+  readonly maxValueBytes: number;
+  readonly remainingBytes: number;
+}
+
+function snapshotStorageExchangeValue(
+  value: BrowserStorageValue, limits: BrowserStorageExchangeReadLimits,
+  policy?: ResolvedBrowserStoragePolicy, policyRemainingBytes = Number.MAX_SAFE_INTEGER,
+): Uint8Array {
+  // Inspect native byte lengths before copying, including subviews and foreign
+  // realm buffers. Plain arrays are copied by bounded index, without iterators.
+  const length = storagePolicyValueLength(value);
+  if (!Number.isSafeInteger(length) || length < 0) throw new TypeError("storage exchange requires a finite byte length");
+  if (policy && length > policy.limits.maxValueBytes) throw new BrowserStoragePolicyError("value_too_large");
+  if (length > policyRemainingBytes) throw new BrowserStoragePolicyError("bytes_exceeded");
+  if (length > limits.maxValueBytes) throw new BrowserStorageExchangeError("value_too_large");
+  if (length > limits.remainingBytes) throw new BrowserStorageExchangeError("bytes_exceeded");
+  if (Array.isArray(value)) {
+    const bytes = new Uint8Array(length);
+    for (let index = 0; index < length; index += 1) {
+      const byte = value[index];
+      if (!Number.isInteger(byte) || byte! < 0 || byte! > 255) throw new TypeError("storage exchange requires byte values");
+      bytes[index] = byte!;
+    }
+    return bytes;
+  }
+  const normalized = normalizeBrowserStorageValue(value);
+  // A resizable buffer must not enlarge the admitted copy between inspection
+  // and normalization. The owned result never exposes its backing prefix/tail.
+  if (normalized.byteLength !== length) throw new TypeError("storage exchange value changed byte length");
+  return new Uint8Array(normalized);
+}
+
+interface BrowserStorageTransactionCancellation {
+  cancelled: boolean;
+  abort: (() => void) | undefined;
+  readonly error: BrowserStorageExchangeError;
+  check(): boolean;
+  dispose(): void;
+}
+
+function storageExchangeCancellation(signal: AbortSignal | null | undefined): BrowserStorageTransactionCancellation {
+  const state: BrowserStorageTransactionCancellation = {
+    cancelled: false, abort: undefined,
+    error: new BrowserStorageExchangeError("cancelled"),
+    check: () => state.cancelled,
+    dispose() {},
+  };
+  if (signal === undefined || signal === null) return state;
+  const signalClass = typeof AbortSignal === "function" ? AbortSignal : null;
+  const aborted = signalClass && Object.getOwnPropertyDescriptor(signalClass.prototype, "aborted")?.get;
+  const target = typeof EventTarget === "function" ? EventTarget.prototype : null;
+  if (!signalClass || !aborted || !target) throw new TypeError("storage exchange signal requires a native AbortSignal");
+  // Use native brand checks and event methods, never caller-supplied accessors.
+  Reflect.apply(aborted, signal, []);
+  const observed = typeof signalClass.any === "function"
+    ? Reflect.apply(signalClass.any, signalClass, [[signal]]) as AbortSignal : signal;
+  const add = target.addEventListener, remove = target.removeEventListener;
+  state.check = () => {
+    if (!state.cancelled && (Reflect.apply(aborted, signal, []) || Reflect.apply(aborted, observed, []))) {
+      state.cancelled = true;
+      state.abort?.();
+    }
+    return state.cancelled;
+  };
+  const cancel = (): void => { state.check(); };
+  // A derived signal also observes native cancellation when another listener
+  // on the supplied signal stops immediate propagation.
+  Reflect.apply(add, observed, ["abort", cancel, { once: true }]);
+  state.dispose = () => { Reflect.apply(remove, observed, ["abort", cancel]); };
+  state.check();
+  return state;
+}
+
 export class BrowserStorage {
   readonly policy: BrowserStoragePolicy | undefined;
   readonly backend: BrowserStorageBackend;
@@ -10673,6 +10794,120 @@ export class BrowserStorage {
   diagnostics(): BrowserStorageSupportDiagnostics {
     const target = storagePolicyTarget(this, this);
     return detectBrowserStorageSupport(target.backend, target.globalObject);
+  }
+
+  /**
+   * Atomically compare and replace a bounded batch in one IndexedDB namespace.
+   * All predicates observe one readwrite transaction; a mismatch writes nothing.
+   * Requires get plus set/delete policy grants for every specified replacement.
+   * Cancellation waits for open cleanup and native abort/completion. If commit
+   * already won, the committed result wins. localStorage is unsupported.
+   */
+  async compareExchange(
+    namespace: string, exchanges: readonly BrowserStorageExchange[], options: BrowserStorageExchangeOptions = {},
+  ): Promise<BrowserStorageExchangeResult> {
+    if (!options || typeof options !== "object" || Array.isArray(options)) throw new TypeError("storage exchange options must be an object");
+    const limit = (name: keyof typeof BROWSER_STORAGE_EXCHANGE_DEFAULTS, minimum: number, maximum: number): number => {
+      const supplied = options[name];
+      const value = supplied === undefined ? BROWSER_STORAGE_EXCHANGE_DEFAULTS[name] : supplied;
+      if (!Number.isSafeInteger(value) || value < minimum || value > maximum) throw new TypeError("invalid storage exchange " + name);
+      return value;
+    };
+    const maxExchanges = limit("maxExchanges", 1, 1024);
+    const maxValueBytes = limit("maxValueBytes", 0, 16_777_216);
+    const maxTotalBytes = limit("maxTotalBytes", 1, 67_108_864);
+    if (!Array.isArray(exchanges)) throw new TypeError("storage exchange batch must be an array");
+    const count = exchanges.length;
+    if (!Number.isSafeInteger(count) || count < 1 || count > maxExchanges) {
+      throw new TypeError("storage exchange batch must be a nonempty bounded array");
+    }
+    const name = (value: string): string => {
+      if (typeof value !== "string") throw new TypeError("storage exchange names must be strings");
+      if (value.length > maxTotalBytes) throw new BrowserStorageExchangeError("bytes_exceeded");
+      return storagePolicyName(value);
+    };
+    const normalizedNamespace = name(namespace);
+    const namespaceBytes = storagePolicyBytes(normalizedNamespace);
+    const binding = BROWSER_STORAGE_POLICY_BINDINGS.get(this);
+    const target: BrowserStorageTarget = binding?.target ?? Object.freeze({
+      backend: this.backend, globalObject: this.globalObject, dbName: this.dbName,
+      storeName: this.storeName, version: this.version, onIndexedDbBlocked: this.onIndexedDbBlocked,
+    });
+    const owned: { key: string; expected: Uint8Array | null; replacement: Uint8Array | null }[] = [];
+    const keys = new Set<string>();
+    let totalBytes = 0;
+    for (let index = 0; index < count; index += 1) {
+      const exchange = exchanges[index];
+      if (!exchange || typeof exchange !== "object" || Array.isArray(exchange)) throw new TypeError("invalid storage exchange entry");
+      const key = name(exchange.key);
+      if (keys.has(key)) throw new TypeError("storage exchange keys must be distinct after normalization");
+      keys.add(key);
+      const expected = exchange.expected, replacement = exchange.replacement;
+      if (binding) authorizeBrowserStoragePolicy(binding.policy, target.backend, normalizedNamespace,
+        ["get", replacement === null ? "delete" : "set"], key);
+      const namesBytes = namespaceBytes + storagePolicyBytes(key);
+      if (namesBytes > maxTotalBytes - totalBytes) throw new BrowserStorageExchangeError("bytes_exceeded");
+      totalBytes += namesBytes;
+      const snapshot = (value: BrowserStorageValue | null, writing: boolean): Uint8Array | null => {
+        if (value === null) return null;
+        const bytes = snapshotStorageExchangeValue(value, { maxValueBytes, remainingBytes: maxTotalBytes - totalBytes },
+          binding?.policy, binding && writing ? binding.policy.limits.maxBytesPerNamespace - namesBytes : undefined);
+        totalBytes += bytes.byteLength;
+        return bytes;
+      };
+      owned.push({ key, expected: snapshot(expected, false), replacement: snapshot(replacement, true) });
+    }
+    if (target.backend !== "indexeddb") throw new BrowserStorageExchangeError("unsupported_backend");
+    const cancellation = storageExchangeCancellation(options.signal);
+    try {
+      if (cancellation.check()) throw cancellation.error;
+      assertBrowserStorageSupport(detectBrowserStorageSupport(target.backend, target.globalObject));
+      return await runBrowserStorageTransaction<BrowserStorageExchangeResult>(target, normalizedNamespace, "readwrite", (transaction, finish) => {
+        const previous: (Uint8Array | null)[] = [];
+        let index = 0, matches = true;
+        const advance = (): void => {
+          if (index === owned.length) {
+            if (matches) {
+              for (const exchange of owned) {
+                if (exchange.replacement === null) transaction.delete(exchange.key);
+                else transaction.set(exchange.key, exchange.replacement);
+              }
+            }
+            finish(Object.freeze({ exchanged: matches, previous: Object.freeze(previous) }));
+            return;
+          }
+          const exchange = owned[index++]!;
+          const consume = (bytes: Uint8Array | null): void => {
+            previous.push(bytes);
+            if (bytes !== null) totalBytes += bytes.byteLength;
+            if (bytes === null || exchange.expected === null) {
+              if (bytes !== exchange.expected) matches = false;
+            } else if (bytes.byteLength !== exchange.expected.byteLength) matches = false;
+            else {
+              for (let offset = 0; offset < bytes.byteLength; offset += 1) {
+                if (bytes[offset] !== exchange.expected[offset]) { matches = false; break; }
+              }
+            }
+            advance();
+          };
+          // get() preserves legacy null/undefined decoding. A conditional
+          // absence predicate instead needs actual record presence, including
+          // malformed values written outside this SDK. Both requests remain
+          // in the same serialized transaction.
+          transaction.has(exchange.key, (exists) => {
+            if (!exists) { consume(null); return; }
+            transaction.get(exchange.key, (bytes) => {
+              if (bytes === null) throw new TypeError("storage exchange found a present non-byte value");
+              consume(bytes);
+            }, undefined, { maxValueBytes, remainingBytes: maxTotalBytes - totalBytes });
+          });
+        };
+        advance();
+      }, false, [], cancellation);
+    } catch (error) {
+      if (error instanceof BrowserStorageExchangeError || isBrowserStoragePolicyError(error)) throw error;
+      throw new BrowserStorageExchangeError("transaction_failed", error);
+    } finally { cancellation.dispose(); }
   }
 
   async get(namespace: string, key: string): Promise<Uint8Array | null> {
@@ -11311,6 +11546,7 @@ interface BrowserStorageTransaction {
     key: string,
     consume: (bytes: Uint8Array | null) => void,
     invalidBytes?: (error: BrowserStorageValueDecodeError) => void,
+    readLimits?: BrowserStorageExchangeReadLimits,
   ): void;
   /** Internal metadata operations do not grant payload-read authority. */
   has(key: string, consume: (exists: boolean) => void): void;
@@ -11339,7 +11575,7 @@ function executeBrowserStoragePolicyTransaction<T>(
   };
   const view: BrowserStorageTransaction = {
     crossRealmSerialized: base.crossRealmSerialized,
-    get(key, consume, invalidBytes) { authorize("get", key); base.get(key, consume, invalidBytes); },
+    get(key, consume, invalidBytes, readLimits) { authorize("get", key); base.get(key, consume, invalidBytes, readLimits); },
     has(key, consume) {
       active();
       if (storagePolicyBytes(key) > policy.limits.maxKeyBytes) throw new BrowserStoragePolicyError("key_too_large");
@@ -11457,7 +11693,7 @@ function consumeBrowserStorageValue(
   let bytes: Uint8Array | null;
   try { bytes = decode(); }
   catch (cause) {
-    if (isBrowserStoragePolicyError(cause)) throw cause;
+    if (isBrowserStoragePolicyError(cause) || cause instanceof BrowserStorageExchangeError) throw cause;
     const error = new BrowserStorageValueDecodeError(key, cause);
     if (!invalidBytes) throw error;
     invalidBytes(error);
@@ -11475,6 +11711,7 @@ async function runBrowserStorageTransaction<T>(
   execute: (transaction: BrowserStorageTransaction, finish: (value: T) => void) => void,
   requireCrossRealmLock = false,
   requiredOperations: readonly BrowserStorageOperation[] = [],
+  cancellation?: BrowserStorageTransactionCancellation,
 ): Promise<T> {
   const binding = BROWSER_STORAGE_POLICY_BINDINGS.get(storage);
   const policy = binding?.policy;
@@ -11490,42 +11727,71 @@ async function runBrowserStorageTransaction<T>(
   // Callers validate their own host contract. In particular, a bounded broker
   // may use durable storage without admitting a service-worker direct runtime.
   if (storage.backend === "indexeddb") {
-    const database = await openIndexedDbDatabase(
-      storage.globalObject, storage.dbName, storage.storeName, storage.version,
-      storage.onIndexedDbBlocked,
-    );
+    if (cancellation?.check()) throw cancellation.error;
+    let database: IDBDatabase;
     try {
+      database = await openIndexedDbDatabase(
+        storage.globalObject, storage.dbName, storage.storeName, storage.version,
+        storage.onIndexedDbBlocked,
+      );
+    } catch (error) {
+      if (cancellation?.check()) throw cancellation.error;
+      throw error;
+    }
+    try {
+      // IDB open requests cannot be cancelled. Own a late connection until it
+      // arrives, then close it without admitting a transaction after cancellation.
+      if (cancellation?.check()) throw cancellation.error;
       return await new Promise<T>((resolve, reject) => {
         const { transaction, store } = openIndexedDbStore(database, storage.storeName, mode);
         let result: T;
         let hasResult = false;
         let failure: unknown;
+        let terminal = false, abortRequested = false;
         const guard = (action: () => void): void => {
+          if (cancellation?.check()) return;
           try { action(); }
           catch (error) {
             failure ??= error;
             try { transaction.abort(); }
-            catch { reject(failure); }
+            catch { if (!cancellation) reject(failure); }
           }
         };
         transaction.onerror = () => { failure ??= transaction.error; };
-        transaction.onabort = () => reject(
-          failure ?? transaction.error ?? new Error("IndexedDB storage transaction aborted"),
-        );
-        transaction.oncomplete = () => {
-          if (hasResult) resolve(result);
-          else reject(new Error("IndexedDB storage transaction completed without a result"));
+        transaction.onabort = () => {
+          terminal = true;
+          reject(failure ?? transaction.error ?? new Error("IndexedDB storage transaction aborted"));
         };
+        transaction.oncomplete = () => {
+          terminal = true;
+          if (hasResult) resolve(result);
+          else reject(failure ?? new Error("IndexedDB storage transaction completed without a result"));
+        };
+        if (cancellation) {
+          cancellation.abort = () => {
+            if (terminal || abortRequested) return;
+            const earlierFailure = failure;
+            failure ??= cancellation.error;
+            try { transaction.abort(); abortRequested = true; }
+            catch {
+              // Commit may have won before its completion event is delivered.
+              // Await that event; never report a rollback which did not happen.
+              failure = earlierFailure;
+            }
+          };
+          if (cancellation.cancelled) cancellation.abort();
+        }
         const key = (value: string): string =>
           encodeIndexedDbStorageKey(namespace, value, storage.globalObject);
         const view: BrowserStorageTransaction = {
           crossRealmSerialized: true,
-          get(value, consume, invalidBytes) {
+          get(value, consume, invalidBytes, readLimits) {
             const request = store.get(key(value));
             request.onsuccess = () => guard(() => {
               const raw = request.result;
               consumeBrowserStorageValue(value, () => {
                 if (raw === undefined || raw === null) return null;
+                if (readLimits) return snapshotStorageExchangeValue(raw, readLimits, policy);
                 if (policy) return snapshotStoragePolicyValue(policy, raw);
                 return compactIndexedDbBytes(normalizeBrowserStorageValue(raw));
               }, consume, invalidBytes);
@@ -11568,7 +11834,10 @@ async function runBrowserStorageTransaction<T>(
         // no unrelated promise or user work can let it auto-commit midway.
         guard(() => perform(view, (value) => { result = value; hasResult = true; }));
       });
-    } finally { database.close(); }
+    } finally {
+      if (cancellation) cancellation.abort = undefined;
+      database.close();
+    }
   }
 
   const local = browserLocalStorage(storage.globalObject);
@@ -11587,12 +11856,17 @@ async function runBrowserStorageTransaction<T>(
     let hasResult = false;
     const view: BrowserStorageTransaction = {
       crossRealmSerialized,
-      get(value, consume, invalidBytes) {
+      get(value, consume, invalidBytes, readLimits) {
         const encoded = key(value);
         const raw = pending.has(encoded) ? pending.get(encoded)! : local.getItem(encoded);
         consumeBrowserStorageValue(value, () => {
           if (raw === null) return null;
           checkStoragePolicyEncodedValue(policy, raw);
+          if (readLimits) {
+            const length = Math.floor(raw.length * 3 / 4);
+            if (length > readLimits.maxValueBytes) throw new BrowserStorageExchangeError("value_too_large");
+            if (length > readLimits.remainingBytes) throw new BrowserStorageExchangeError("bytes_exceeded");
+          }
           const bytes = decodeBrowserStorageBytes(raw, storage.globalObject);
           if (bytes === null) throw new Error("invalid BrowserStorage value");
           return bytes;
