@@ -1367,6 +1367,14 @@ impl CountingUdpProxy {
         server_addr: SocketAddr,
         cancellation: Option<StagedTransferCancellation>,
     ) -> Self {
+        Self::spawn_with_filter(server_addr, cancellation, || true)
+    }
+
+    fn spawn_with_filter(
+        server_addr: SocketAddr,
+        cancellation: Option<StagedTransferCancellation>,
+        mut forward_server_packet: impl FnMut() -> bool + Send + 'static,
+    ) -> Self {
         let socket = UdpSocket::bind("127.0.0.1:0").expect("bind counting proxy");
         socket
             .set_read_timeout(Some(Duration::from_millis(20)))
@@ -1384,7 +1392,9 @@ impl CountingUdpProxy {
                     continue;
                 };
                 if from == server_addr {
-                    if let Some(client) = client {
+                    if let Some(client) = client
+                        && forward_server_packet()
+                    {
                         let _ = socket.send_to(&buf[..len], client);
                     }
                 } else {
@@ -2477,6 +2487,74 @@ fn real_udp_quic_changed_chunks_append_survives_loss_and_stream_credit() {
         updated.len() - baseline.len(),
     );
     assert_changed_chunk_destination(dst.path(), &updated);
+}
+
+#[test]
+fn real_udp_quic_changed_chunks_delivers_proof_after_post_commit_blackout() {
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let source = src.path().join("payload.bin");
+    let published = dst.path().join("payload.bin");
+    let bytes = changed_chunk_payload(1, 113);
+    let final_size = bytes.len() as u64;
+    std::fs::write(&published, &bytes[..DELTA_TEST_CHUNK_BYTES]).unwrap();
+    std::fs::write(&source, &bytes).unwrap();
+    let mut configs = changed_chunk_configs();
+    configs.send.idle_timeout = Duration::from_secs(30);
+    configs.recv.idle_timeout = Duration::from_secs(30);
+    let dropped = Arc::new(AtomicU64::new(0));
+    let (send, receive) = block_on(async {
+        let cx = Cx::for_testing();
+        let endpoint = bind_server_endpoint(&cx, "127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let count = Arc::clone(&dropped);
+        let mut started = None;
+        // The atomic rename marks publication before the first Proof datagram.
+        // Suppress server traffic beyond the old four PTOs plus final wait
+        // (7.5 s), then restore the same authenticated connection.
+        let proxy = CountingUdpProxy::spawn_with_filter(endpoint.local_addr(), None, move || {
+            if started.is_none()
+                && std::fs::metadata(&published).is_ok_and(|file| file.len() == final_size)
+            {
+                started = Some(Instant::now());
+            }
+            if started.is_some_and(|start| start.elapsed() < Duration::from_secs(10)) {
+                count.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            true
+        });
+        zip(
+            send_path_with_options(
+                &cx,
+                proxy.addr,
+                &source,
+                configs.send,
+                "delta-sender",
+                QuicSendOptions::new().with_delta_chunks(true),
+            ),
+            receive_on_endpoint_with_options(
+                &cx,
+                endpoint,
+                dst.path(),
+                &configs.recv,
+                "delta-receiver",
+                QuicReceiveOptions::new().with_delta_chunks(true),
+            ),
+        )
+        .await
+    });
+    assert!(
+        dropped.load(Ordering::Relaxed) > 0,
+        "post-commit loss required"
+    );
+    assert_changed_chunk_reports(
+        &send.expect("sender obtains the recovered Proof"),
+        &receive.expect("receiver commits"),
+        113,
+    );
+    assert_changed_chunk_destination(dst.path(), &bytes);
 }
 
 #[test]

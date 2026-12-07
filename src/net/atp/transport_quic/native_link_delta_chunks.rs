@@ -6,14 +6,14 @@ use super::super::{
     tree_delta, validate_quic_prepared_delta_source_unchanged,
 };
 use super::{
-    AsyncReadExt, BTreeSet, Cx, Duration, Frame, FrameType, Instant, NEEDMORE_PTO,
-    NativeQuicFrameTransport, Ordering, PROOF_WAIT_LIVENESS_MULTIPLIER, Path, QUIC_STAGING_SEQ,
-    QuicConfig, QuicLink, QuicPreparedSource, QuicReceiveOptions, QuicReceiveOutcome,
-    QuicStagedEntryReceive, QuicStagingDirGuard, QuicTransportError, ReceiveReport, SendReport,
-    TERMINAL_PROOF_RETRANSMIT_ATTEMPTS, TransferManifest, check_source_stream_control,
-    commit_staged_entries, create_quic_staging_dir_guard, drive_native_source_stream_flush,
-    erase_send, keep_peer_alive_while, needmore_pto_attempt_budget, queue_source_stream_frame,
-    quic_staging_nonce_hex, refuse_transfer_in_band, wait_source_stream_send_admission,
+    AsyncReadExt, BTreeSet, Cx, Duration, Frame, FrameType, Instant, NativeQuicFrameTransport,
+    Ordering, PROOF_WAIT_LIVENESS_MULTIPLIER, Path, QUIC_STAGING_SEQ, QuicConfig, QuicLink,
+    QuicPreparedSource, QuicReceiveOptions, QuicReceiveOutcome, QuicStagedEntryReceive,
+    QuicStagingDirGuard, QuicTransportError, ReceiveReport, SendReport, TerminalProofRecovery,
+    TransferManifest, check_source_stream_control, commit_staged_entries,
+    create_quic_staging_dir_guard, drive_native_source_stream_flush, erase_send,
+    keep_peer_alive_while, queue_source_stream_frame, quic_staging_nonce_hex,
+    refuse_transfer_in_band, wait_source_stream_send_admission,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -484,24 +484,16 @@ async fn send_proof(
     link.observe_outcome_proof(cx, &proof.receipt)?;
     control.send(cx, &mut link.conn, &json_frame(FrameType::Proof, proof)?)?;
     link.flush(cx).await?;
-    let frames = link.last_flushed_stream_frames();
-    let attempts =
-        TERMINAL_PROOF_RETRANSMIT_ATTEMPTS.min(needmore_pto_attempt_budget(config.idle_timeout));
-    let deadline = cx.now() + NEEDMORE_PTO * attempts.saturating_add(1);
-    let mut retransmit_at = cx.now() + NEEDMORE_PTO;
+    let started = cx.now();
+    let elapsed = || Duration::from_nanos(cx.now().duration_since(started));
+    let mut recovery = TerminalProofRecovery::new(proof.receipt.committed, config.idle_timeout);
     loop {
         cx.checkpoint().map_err(|_| QuicTransportError::Cancelled)?;
-        let now = cx.now();
-        if now >= deadline {
-            return Ok(());
-        }
-        if now >= retransmit_at {
-            link.retransmit_stream_frames(cx, &frames, "changed_chunk_proof_pto")
-                .await?;
-            retransmit_at = now + NEEDMORE_PTO;
-        }
-        if let Some(frame) = control.try_recv(cx, &mut link.conn)? {
-            match frame.frame_type() {
+        let frame_type = control
+            .try_recv(cx, &mut link.conn)?
+            .map(|f| f.frame_type());
+        if let Some(kind) = frame_type {
+            match kind {
                 FrameType::Close => {
                     link.flush(cx).await?;
                     return Ok(());
@@ -515,9 +507,25 @@ async fn send_proof(
                 }
             }
         }
+        let now = elapsed();
+        if recovery.expired(now).is_some() {
+            return Ok(());
+        }
+        if recovery.retransmit_due(now) {
+            // Recover every unacknowledged offset, including Proof fragments
+            // emitted after the initial flush. ACKed fragments stay retired.
+            link.retransmit_terminal_proof(cx, "changed_chunk_proof_pto")
+                .await?;
+            recovery.note_retransmit(elapsed());
+        }
+        if frame_type.is_some() {
+            continue;
+        }
         link.flush(cx).await?;
-        let wait = Duration::from_nanos(retransmit_at.min(deadline).duration_since(cx.now()));
-        let _ = link.pump_inbound_for(cx, wait).await?;
+        let wait = recovery.next_wait(elapsed());
+        if !wait.is_zero() && link.pump_inbound_for(cx, wait).await? > 0 {
+            recovery.observe_peer_packet(elapsed());
+        }
     }
 }
 
