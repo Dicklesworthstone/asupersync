@@ -10,6 +10,66 @@ use super::*;
 use crate::cx::Cx;
 use crate::io::AsyncReadVectored;
 
+#[test]
+fn combined_dispatch_preserves_the_other_half_after_executor_panics() {
+    struct PanickingExecutor {
+        on_drop: bool,
+    }
+    impl Wake for PanickingExecutor {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            assert!(self.on_drop, "executor wake panic");
+        }
+    }
+    impl Drop for PanickingExecutor {
+        fn drop(&mut self) {
+            assert!(!self.on_drop, "executor drop panic");
+        }
+    }
+
+    for on_drop in [false, true] {
+        let state = Arc::new(Mutex::new(split_io_state(None)));
+        let (writer, writer_hits) = counting_waker();
+        let combined = {
+            let mut guard = state.lock();
+            guard.read_waiter = Some(DirectionWaiter {
+                token: 1,
+                waker: Waker::from(Arc::new(PanickingExecutor { on_drop })),
+            });
+            guard.write_waiter = Some(DirectionWaiter {
+                token: 2,
+                waker: writer,
+            });
+            combined_waker(&state, &guard)
+        };
+        let error =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| combined.wake_by_ref()))
+                .expect_err("the original callback panic is propagated");
+        let expected = if on_drop {
+            "executor drop panic"
+        } else {
+            "executor wake panic"
+        };
+        assert_eq!(error.downcast_ref::<&str>().copied(), Some(expected));
+        assert_eq!(
+            writer_hits.load(Ordering::SeqCst),
+            1,
+            "the writer lost its only readiness notification"
+        );
+        assert!(state.lock().read_waiter.is_none());
+        assert!(state.lock().write_waiter.is_none());
+        combined.wake_by_ref();
+        assert_eq!(
+            writer_hits.load(Ordering::SeqCst),
+            1,
+            "consumed generations must not wake twice"
+        );
+    }
+}
+
 /// GH#85: a departing half cannot leave another runtime's waiter parked
 /// behind the registration it adopted. Driver ownership and waiter
 /// generations are explicit; retirement is the only possible wake source.

@@ -468,21 +468,14 @@ fn take_all_waiters(state: &mut SplitIoState) -> DirectionWakers {
 }
 
 fn wake_waiters((read, write): DirectionWakers) {
-    if let Some(waker) = read {
-        waker.wake();
-    }
-    if let Some(waker) = write {
-        waker.wake();
-    }
+    // Both generations have already been consumed. Notify each direction
+    // even if its peer's executor callback unwinds.
+    crate::runtime::io_driver::wake_each(read.into_iter().chain(write));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn wake_other_waiters((read, write): DirectionWakers, current: &Waker) {
-    for waker in read.into_iter().chain(write) {
-        if !waker.will_wake(current) {
-            waker.wake();
-        }
-    }
+    crate::runtime::io_driver::wake_each_except(read.into_iter().chain(write), current);
 }
 
 #[inline]
