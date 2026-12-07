@@ -3984,6 +3984,528 @@ fn warm_up_respects_max_size() {
     crate::test_complete!("warm_up_respects_max_size");
 }
 
+mod async_maintenance_tests {
+    use super::*;
+    use crate::time::{TimerDriverHandle, VirtualClock};
+    use crate::types::{RegionId, TaskId};
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+
+    fn virtual_owner() -> (Cx, Arc<VirtualClock>, TimerDriverHandle) {
+        let clock = Arc::new(VirtualClock::new());
+        let driver = TimerDriverHandle::with_virtual_clock(Arc::clone(&clock));
+        let cx = Cx::new_with_drivers(
+            RegionId::new_for_test(0, 1),
+            TaskId::new_for_test(0, 0),
+            Budget::INFINITE,
+            None,
+            None,
+            None,
+            Some(driver.clone()),
+            None,
+        );
+        (cx, clock, driver)
+    }
+
+    fn assert_no_pending<M: AsyncConnectionManager>(pool: &AsyncDbPool<M>, cx: &Cx) {
+        assert_eq!(pool.inner.lock().warming, 0);
+        assert_eq!(pool.activity.load(Ordering::Acquire), 0);
+        assert!(pool.inner.lock().client_connections.is_empty());
+        assert!(cx.inner.read().cancel_waker_registrations.is_empty());
+    }
+
+    #[test]
+    fn warm_up_fills_only_missing_idle_connections_and_respects_capacity() {
+        let cx = Cx::for_testing();
+        let pool = AsyncDbPool::new(
+            AsyncTestManager::new(),
+            DbPoolConfig::with_max_size(4).min_idle(2),
+        );
+        assert!(matches!(block_on(pool.warm_up(&cx)), Outcome::Ok(2)));
+        assert!(matches!(block_on(pool.warm_up(&cx)), Outcome::Ok(0)));
+        assert_eq!(pool.stats().total_acquisitions, 0);
+        let held = block_on(pool.get(&cx)).expect("borrow a warmed connection");
+        assert_eq!(pool.set_max_size(2), 2);
+        assert!(matches!(block_on(pool.warm_up(&cx)), Outcome::Ok(0)));
+        assert_eq!((pool.stats().total, pool.stats().idle), (2, 1));
+        assert_eq!(pool.set_max_size(4), 4);
+        assert!(matches!(block_on(pool.warm_up(&cx)), Outcome::Ok(1)));
+        assert_eq!((pool.stats().total, pool.stats().idle), (3, 2));
+        held.return_to_pool();
+        assert!(matches!(block_on(pool.warm_up(&cx)), Outcome::Ok(0)));
+        assert_eq!(pool.stats().total_creates, 3);
+        assert_eq!(pool.stats().total_acquisitions, 1);
+        assert_no_pending(&pool, &cx);
+
+        let capped = AsyncDbPool::new(
+            AsyncTestManager::new(),
+            DbPoolConfig::with_max_size(2).min_idle(5),
+        );
+        assert!(matches!(block_on(capped.warm_up(&cx)), Outcome::Ok(2)));
+        assert_eq!(capped.stats().total, 2);
+        capped.close();
+        assert!(matches!(
+            block_on(capped.warm_up(&cx)),
+            Outcome::Err(DbPoolError::Closed)
+        ));
+        assert_eq!(capped.manager.creates.load(Ordering::SeqCst), 2);
+        assert_no_pending(&capped, &cx);
+    }
+
+    #[test]
+    fn concurrent_warm_ups_reserve_only_the_missing_idle_slots() {
+        let pool = AsyncDbPool::new(
+            ControlledAsyncPoolManager::new(Outcome::Ok(())),
+            DbPoolConfig::with_max_size(4).min_idle(2),
+        );
+        pool.manager.pause_connect.store(true, Ordering::SeqCst);
+        let cx = Cx::for_testing();
+        let mut first = Box::pin(pool.warm_up(&cx));
+        let mut second = Box::pin(pool.warm_up(&cx));
+        let mut task = Context::from_waker(Waker::noop());
+        assert!(first.as_mut().poll(&mut task).is_pending());
+        assert!(second.as_mut().poll(&mut task).is_pending());
+        assert_eq!(pool.inner.lock().warming, 2);
+        assert_eq!(pool.stats().total, 2);
+        assert!(matches!(block_on(pool.warm_up(&cx)), Outcome::Ok(0)));
+        assert_eq!(pool.manager.connect_calls.load(Ordering::SeqCst), 2);
+        pool.manager.pause_connect.store(false, Ordering::SeqCst);
+        assert!(matches!(
+            first.as_mut().poll(&mut task),
+            Poll::Ready(Outcome::Ok(1))
+        ));
+        assert!(matches!(
+            second.as_mut().poll(&mut task),
+            Poll::Ready(Outcome::Ok(1))
+        ));
+        assert_eq!((pool.stats().total, pool.stats().idle), (2, 2));
+        assert_eq!(pool.manager.connect_calls.load(Ordering::SeqCst), 2);
+        assert_no_pending(&pool, &cx);
+    }
+
+    #[test]
+    fn warm_up_completion_and_drop_both_preserve_fifo_borrower_priority() {
+        for drop_warm_up in [false, true] {
+            let pool = AsyncDbPool::new(
+                ControlledAsyncPoolManager::new(Outcome::Ok(())),
+                DbPoolConfig::with_max_size(1).min_idle(1),
+            );
+            pool.manager.pause_connect.store(true, Ordering::SeqCst);
+            let cx = Cx::for_testing();
+            let mut warming = Box::pin(pool.warm_up(&cx));
+            let mut first = Box::pin(pool.get_outcome(&cx));
+            let mut second = Box::pin(pool.get_outcome(&cx));
+            let mut task = Context::from_waker(Waker::noop());
+            assert!(warming.as_mut().poll(&mut task).is_pending());
+            assert!(first.as_mut().poll(&mut task).is_pending());
+            assert!(second.as_mut().poll(&mut task).is_pending());
+            assert_eq!(pool.stats().pending_waiters, 2);
+            pool.manager.pause_connect.store(false, Ordering::SeqCst);
+            if drop_warm_up {
+                drop(warming);
+            } else {
+                assert!(matches!(
+                    warming.as_mut().poll(&mut task),
+                    Poll::Ready(Outcome::Ok(1))
+                ));
+            }
+            // Capacity or an idle connection is available, but maintenance
+            // cannot take the place of the already-parked first borrower.
+            assert!(matches!(block_on(pool.warm_up(&cx)), Outcome::Ok(0)));
+            assert!(second.as_mut().poll(&mut task).is_pending());
+            let first = match first.as_mut().poll(&mut task) {
+                Poll::Ready(Outcome::Ok(connection)) => connection,
+                other => panic!("first FIFO borrower must acquire: {other:?}"),
+            };
+            let id = first.id;
+            assert!(second.as_mut().poll(&mut task).is_pending());
+            first.return_to_pool();
+            let second = match second.as_mut().poll(&mut task) {
+                Poll::Ready(Outcome::Ok(connection)) => connection,
+                other => panic!("second FIFO borrower must acquire: {other:?}"),
+            };
+            assert_eq!(second.id, id);
+            second.return_to_pool();
+            assert_eq!(pool.stats().pending_waiters, 0);
+            assert_eq!(pool.stats().total_acquisitions, 2);
+            assert_no_pending(&pool, &cx);
+        }
+    }
+
+    #[test]
+    fn warm_up_preserves_manager_cancellation_and_panic_outcomes() {
+        for expected in [
+            Outcome::Err("warm-up refused"),
+            Outcome::Cancelled(attributed_pool_cancel_reason()),
+            Outcome::Panicked(PanicPayload::new("warm-up panic outcome")),
+        ] {
+            let pool = AsyncDbPool::new(
+                ControlledAsyncPoolManager::new(expected.clone()),
+                DbPoolConfig::with_max_size(1),
+            );
+            let cx = Cx::for_testing();
+            match (block_on(pool.warm_up(&cx)), expected) {
+                (Outcome::Err(DbPoolError::Connect(actual)), Outcome::Err(expected)) => {
+                    assert_eq!(actual.0, expected);
+                }
+                (Outcome::Cancelled(actual), Outcome::Cancelled(expected)) => {
+                    assert_eq!(actual, expected);
+                }
+                (Outcome::Panicked(actual), Outcome::Panicked(expected)) => {
+                    assert_eq!(actual, expected);
+                }
+                (actual, expected) => panic!("warm-up changed {expected:?} to {actual:?}"),
+            }
+            assert_eq!(pool.stats().total, 0);
+            assert_eq!(pool.stats().total_creates, 0);
+            assert_no_pending(&pool, &cx);
+        }
+    }
+
+    struct MaintenanceCallbackManager {
+        pool: std::sync::OnceLock<std::sync::Weak<AsyncDbPool<Self>>>,
+        close_on_auth: bool,
+        calls: AtomicUsize,
+        disconnects: AtomicUsize,
+        saw_locked_pool: AtomicBool,
+    }
+
+    impl MaintenanceCallbackManager {
+        fn new(close_on_auth: bool) -> Self {
+            Self {
+                pool: std::sync::OnceLock::new(),
+                close_on_auth,
+                calls: AtomicUsize::new(0),
+                disconnects: AtomicUsize::new(0),
+                saw_locked_pool: AtomicBool::new(false),
+            }
+        }
+    }
+
+    impl AsyncConnectionManager for MaintenanceCallbackManager {
+        type Connection = ();
+        type Error = TestError;
+
+        fn connect(&self, _cx: &Cx) -> impl Future<Output = Outcome<(), TestError>> + Send {
+            // Intentionally eager: even constructing the future starts work.
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(Outcome::Ok(()))
+        }
+
+        async fn is_valid(&self, _cx: &Cx, _conn: &mut ()) -> bool {
+            true
+        }
+
+        fn authentication_state(&self, _conn: &()) -> Option<String> {
+            if self.close_on_auth {
+                let pool = self.pool.get().unwrap().upgrade().unwrap();
+                let locked = pool.inner.try_lock().is_none();
+                self.saw_locked_pool.store(locked, Ordering::SeqCst);
+                if !locked {
+                    pool.close();
+                }
+            }
+            None
+        }
+
+        fn disconnect(&self, _conn: ()) {
+            self.disconnects.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn zero_warm_up_budget_never_invokes_the_connect_callback() {
+        let pool = AsyncDbPool::new(
+            MaintenanceCallbackManager::new(false),
+            DbPoolConfig::with_max_size(1).connection_timeout(Duration::ZERO),
+        );
+        let cx = Cx::for_testing();
+        assert!(matches!(
+            block_on(pool.warm_up(&cx)),
+            Outcome::Err(DbPoolError::AcquireTimeout)
+        ));
+        assert_eq!(pool.manager.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(pool.stats().total, 0);
+        assert_eq!(pool.stats().total_timeouts, 1);
+        assert_no_pending(&pool, &cx);
+    }
+
+    #[test]
+    fn reentrant_close_during_warm_up_publication_retires_the_connection() {
+        let pool = Arc::new(AsyncDbPool::with_manager(MaintenanceCallbackManager::new(true)));
+        assert!(pool.manager.pool.set(Arc::downgrade(&pool)).is_ok());
+        let cx = Cx::for_testing();
+        assert!(matches!(
+            block_on(pool.warm_up(&cx)),
+            Outcome::Err(DbPoolError::Closed)
+        ));
+        assert!(pool.is_closed());
+        assert!(!pool.manager.saw_locked_pool.load(Ordering::SeqCst));
+        assert_eq!(pool.manager.disconnects.load(Ordering::SeqCst), 1);
+        assert_eq!((pool.stats().total, pool.stats().idle), (0, 0));
+        assert_eq!(pool.stats().total_creates, 1);
+        assert_eq!(pool.stats().total_discards, 1);
+        assert_no_pending(&pool, &cx);
+    }
+
+    struct PartialWarmManager {
+        calls: AtomicUsize,
+        fail: AtomicBool,
+        panic: bool,
+    }
+
+    impl AsyncConnectionManager for PartialWarmManager {
+        type Connection = ();
+        type Error = TestError;
+
+        async fn connect(&self, _cx: &Cx) -> Outcome<(), TestError> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if call > 0 && self.fail.load(Ordering::SeqCst) {
+                assert!(!self.panic, "warm-up connect panic");
+                return Outcome::Err(TestError("second connect failed".to_owned()));
+            }
+            Outcome::Ok(())
+        }
+
+        async fn is_valid(&self, _cx: &Cx, _conn: &mut ()) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn warm_up_error_and_unwind_preserve_completed_connections_without_leaking_slots() {
+        for panic in [false, true] {
+            let pool = AsyncDbPool::new(
+                PartialWarmManager {
+                    calls: AtomicUsize::new(0),
+                    fail: AtomicBool::new(true),
+                    panic,
+                },
+                DbPoolConfig::with_max_size(2).min_idle(2),
+            );
+            let cx = Cx::for_testing();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                block_on(pool.warm_up(&cx))
+            }));
+            if panic {
+                assert!(result.is_err(), "manager Rust panic must still unwind");
+            } else {
+                assert!(matches!(result, Ok(Outcome::Err(DbPoolError::Connect(_)))));
+            }
+            assert_eq!((pool.stats().total, pool.stats().idle), (1, 1));
+            assert_eq!(pool.stats().total_creates, 1);
+            assert_no_pending(&pool, &cx);
+            pool.manager.fail.store(false, Ordering::SeqCst);
+            assert!(matches!(block_on(pool.warm_up(&cx)), Outcome::Ok(1)));
+            assert_eq!(pool.stats().total, 2);
+        }
+    }
+
+    struct AdvancingWarmManager {
+        clock: Arc<VirtualClock>,
+        calls: AtomicUsize,
+    }
+
+    impl AsyncConnectionManager for AdvancingWarmManager {
+        type Connection = ();
+        type Error = TestError;
+
+        async fn connect(&self, _cx: &Cx) -> Outcome<(), TestError> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                self.clock.advance_to(Time::from_millis(60));
+                Outcome::Ok(())
+            } else {
+                std::future::pending().await
+            }
+        }
+
+        async fn is_valid(&self, _cx: &Cx, _conn: &mut ()) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn warm_up_pending_connects_share_one_owner_clock_deadline() {
+        let (cx, clock, driver) = virtual_owner();
+        let pool = AsyncDbPool::new(
+            AdvancingWarmManager {
+                clock: Arc::clone(&clock),
+                calls: AtomicUsize::new(0),
+            },
+            DbPoolConfig::with_max_size(2)
+                .min_idle(2)
+                .connection_timeout(Duration::from_millis(100)),
+        );
+        let mut warming = Box::pin(pool.warm_up(&cx));
+        let mut task = Context::from_waker(Waker::noop());
+        assert!(warming.as_mut().poll(&mut task).is_pending());
+        assert_eq!(pool.manager.calls.load(Ordering::SeqCst), 2);
+        assert_eq!((pool.stats().total, pool.stats().idle), (2, 1));
+        assert_eq!(pool.inner.lock().warming, 1);
+        assert_eq!(driver.next_deadline(), Some(Time::from_millis(100)));
+        clock.advance_to(Time::from_millis(100));
+        assert_eq!(driver.process_timers(), 1);
+        assert!(matches!(
+            warming.as_mut().poll(&mut task),
+            Poll::Ready(Outcome::Err(DbPoolError::AcquireTimeout))
+        ));
+        assert_eq!((pool.stats().total, pool.stats().idle), (1, 1));
+        assert_eq!(pool.stats().total_timeouts, 1);
+        assert!(driver.is_empty());
+        assert_no_pending(&pool, &cx);
+    }
+
+    #[test]
+    fn shutdown_waits_for_warm_up_drop_or_late_connection_cleanup() {
+        for drop_warm_up in [false, true] {
+            let pool = AsyncDbPool::new(
+                ControlledAsyncPoolManager::new(Outcome::Ok(())),
+                DbPoolConfig::with_max_size(1),
+            );
+            pool.manager.pause_connect.store(true, Ordering::SeqCst);
+            let cx = Cx::for_testing();
+            let observer = Cx::for_testing();
+            let mut warming = Box::pin(pool.warm_up(&cx));
+            let mut shutdown = Box::pin(pool.close_and_wait(&observer));
+            let mut task = Context::from_waker(Waker::noop());
+            assert!(warming.as_mut().poll(&mut task).is_pending());
+            assert!(shutdown.as_mut().poll(&mut task).is_pending());
+            assert!(pool.is_closed());
+            if drop_warm_up {
+                drop(warming);
+            } else {
+                pool.manager.pause_connect.store(false, Ordering::SeqCst);
+                assert!(matches!(
+                    warming.as_mut().poll(&mut task),
+                    Poll::Ready(Outcome::Err(DbPoolError::Closed))
+                ));
+            }
+            assert_eq!(
+                pool.manager.disconnects.load(Ordering::SeqCst),
+                usize::from(!drop_warm_up)
+            );
+            match shutdown.as_mut().poll(&mut task) {
+                Poll::Ready(Outcome::Ok(stats)) => {
+                    assert_eq!((stats.total, stats.idle, stats.active), (0, 0, 0));
+                    assert_eq!(stats.total_discards, u64::from(!drop_warm_up));
+                }
+                other => panic!("warm-up cleanup must complete shutdown: {other:?}"),
+            }
+            assert_no_pending(&pool, &cx);
+        }
+    }
+
+    #[test]
+    fn stale_eviction_preserves_borrowers_and_distinguishes_idle_age_from_lifetime() {
+        let (cx, clock, _) = virtual_owner();
+        let _current = Cx::set_current(Some(cx.clone()));
+        let pool = AsyncDbPool::new(
+            AsyncTestManager::new(),
+            DbPoolConfig::with_max_size(3)
+                .min_idle(3)
+                .idle_timeout(Duration::from_millis(20))
+                .max_lifetime(Duration::from_millis(50)),
+        );
+        assert!(matches!(block_on(pool.warm_up(&cx)), Outcome::Ok(3)));
+        let held = block_on(pool.get(&cx)).expect("held connection");
+        clock.advance_to(Time::from_millis(10));
+        block_on(pool.get(&cx)).expect("refresh idle age").return_to_pool();
+        clock.advance_to(Time::from_millis(21));
+        assert_eq!(pool.evict_stale(), 1);
+        assert_eq!((pool.stats().total, pool.stats().idle), (2, 1));
+        assert_eq!(pool.evict_stale(), 0);
+        // The remaining idle connection is used recently, but its original
+        // creation time still enforces the maximum connection lifetime.
+        pool.inner.lock().idle.front_mut().unwrap().last_used = Time::from_millis(50);
+        clock.advance_to(Time::from_millis(51));
+        assert_eq!(pool.evict_stale(), 1);
+        assert_eq!((pool.stats().total, pool.stats().active), (1, 1));
+        assert_eq!(pool.manager.disconnects.load(Ordering::SeqCst), 2);
+        assert_eq!(pool.stats().total_discards, 2);
+        held.discard();
+        assert!(matches!(block_on(pool.warm_up(&cx)), Outcome::Ok(3)));
+        pool.close();
+        assert_eq!(pool.evict_stale(), 0);
+        assert_no_pending(&pool, &cx);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn native_cancel_wakes_a_parked_warm_up_and_refunds_its_reservation() {
+        for workers in [1, 2] {
+            let builder = if workers == 1 {
+                crate::runtime::RuntimeBuilder::current_thread()
+            } else {
+                crate::runtime::RuntimeBuilder::new().worker_threads(workers)
+            };
+            let runtime = builder.build().expect("native runtime");
+            runtime.block_on(runtime.handle().spawn(async {
+                let cx = Cx::current().expect("native task context");
+                let owner = Cx::for_testing();
+                let pool = Arc::new(AsyncDbPool::with_manager(
+                    ControlledAsyncPoolManager::new(Outcome::Ok(())),
+                ));
+                pool.manager.pause_connect.store(true, Ordering::SeqCst);
+                let parked = Arc::new(AtomicBool::new(false));
+                let child_parked = Arc::clone(&parked);
+                let child_pool = Arc::clone(&pool);
+                let child_owner = owner.clone();
+                let mut worker = cx
+                    .spawn(move |_child_cx| async move {
+                        let mut warming = std::pin::pin!(child_pool.warm_up(&child_owner));
+                        std::future::poll_fn(|task| {
+                            let result = warming.as_mut().poll(task);
+                            if result.is_pending() {
+                                child_parked.store(true, Ordering::Release);
+                            }
+                            result
+                        })
+                        .await
+                    })
+                    .expect("spawn warm-up owner");
+                for _ in 0..512 {
+                    if parked.load(Ordering::Acquire) {
+                        break;
+                    }
+                    yield_now().await;
+                }
+                let reached_pending = parked.load(Ordering::Acquire);
+                let reserved = pool.inner.lock().warming;
+                let reason = attributed_pool_cancel_reason();
+                let cancel_owner = owner.clone();
+                let cancel_reason = reason.clone();
+                std::thread::spawn(move || cancel_owner.cancel_with_reason(cancel_reason))
+                    .join()
+                    .expect("cross-thread cancellation");
+                let joined =
+                    crate::time::timeout(cx.now(), Duration::from_secs(2), worker.join(&cx)).await;
+                if joined.is_err() {
+                    worker.abort();
+                    let _ = worker.join(&cx).await;
+                }
+                assert!(reached_pending, "warm-up must actually park before cancellation");
+                assert_eq!(reserved, 1);
+                match joined {
+                    Ok(Ok(Outcome::Cancelled(actual))) => assert_eq!(actual, reason),
+                    other => panic!("warm-up must preserve owner cancellation: {other:?}"),
+                }
+                assert_eq!(pool.stats().total, 0);
+                assert_eq!(pool.manager.connect_calls.load(Ordering::SeqCst), 1);
+                assert_no_pending(&pool, &owner);
+                pool.manager.pause_connect.store(false, Ordering::SeqCst);
+                assert!(matches!(pool.warm_up(&cx).await, Outcome::Ok(1)));
+                pool.close();
+            }));
+            let drain = runtime.shutdown_drained(Duration::from_secs(5));
+            assert_eq!(drain.outcome, crate::runtime::RootDrainOutcome::Quiescent);
+            assert_eq!(drain.live_tasks, 0);
+            assert_eq!(drain.live_regions, 0);
+            assert_eq!(drain.pending_obligations, 0);
+            assert!(runtime.is_quiescent());
+        }
+    }
+}
+
 // ================================================================
 // PooledConnection
 // ================================================================
@@ -4584,6 +5106,54 @@ mod disconnect_panic_regressions {
         pool.close();
         assert_eq!(pool.manager.live.load(Ordering::SeqCst), 0);
         crate::test_complete!("sync_eviction_disconnect_panic_does_not_restore_consumed_slots");
+    }
+
+    #[test]
+    fn async_eviction_disconnect_panic_retires_the_batch_and_wakes_fifo_unlocked() {
+        let pool = Arc::new(AsyncDbPool::new(
+            DisconnectManager::new(),
+            DbPoolConfig::with_max_size(2)
+                .min_idle(2)
+                .idle_timeout(Duration::ZERO),
+        ));
+        let cx = Cx::for_testing();
+        assert!(matches!(block_on(pool.warm_up(&cx)), Outcome::Ok(2)));
+        for entry in &mut pool.inner.lock().idle {
+            entry.last_used = Time::ZERO;
+        }
+        assert!(crate::time::wall_now() > Time::ZERO);
+        let observations = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&observations);
+        let weak = Arc::downgrade(&pool);
+        *pool.manager.on_disconnect.lock() = Some(Arc::new(move || {
+            if let Some(pool) = weak.upgrade() {
+                let state = pool.inner.try_lock().map(|inner| {
+                    (inner.total, pool.activity.load(Ordering::Acquire))
+                });
+                captured.lock().push(state);
+            }
+        }));
+        let waiter = queued_pool_waiter(&pool);
+        let wake = PoolWakeProbe::new(&pool, false);
+        let waker = Waker::from(Arc::clone(&wake));
+        let mut task = Context::from_waker(&waker);
+        let mut notified = Box::pin(waiter.notify.notified());
+        assert!(notified.as_mut().poll(&mut task).is_pending());
+
+        assert_eq!(pool.evict_stale(), 2);
+        wake.assert_woken_unlocked();
+        assert!(notified.as_mut().poll(&mut task).is_ready());
+        assert_eq!(*observations.lock(), vec![Some((0, 1)), Some((0, 1))]);
+        assert_eq!(pool.manager.disconnects.load(Ordering::SeqCst), 2);
+        assert_eq!(pool.manager.live.load(Ordering::SeqCst), 0);
+        assert_eq!(pool.stats().total_discards, 2);
+        assert_eq!(pool.stats().total_disconnect_failures, 1);
+        assert_eq!(pool.activity.load(Ordering::Acquire), 0);
+        pool.cancel_async_pool_waiter(&waiter);
+        assert!(matches!(block_on(pool.warm_up(&cx)), Outcome::Ok(2)));
+        assert_eq!(pool.stats().total, 2);
+        pool.close();
+        assert_eq!(pool.manager.live.load(Ordering::SeqCst), 0);
     }
 
     #[test]

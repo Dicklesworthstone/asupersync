@@ -323,7 +323,7 @@ impl<C> IdleConnection<C> {
 
 struct PoolInner<C> {
     idle: VecDeque<IdleConnection<C>>,
-    /// Connections reserved by calls to the synchronous pool's warm_up.
+    /// Connections reserved by concurrent calls to warm_up.
     warming: usize,
     /// Total slots (idle, checked out or being created).
     total: usize,
@@ -2048,6 +2048,7 @@ impl<M: AsyncConnectionManager> Drop for AsyncValidationGuard<'_, M> {
 
 struct AsyncCreationGuard<'a, M: AsyncConnectionManager> {
     pool: &'a AsyncDbPool<M>,
+    warming: bool,
     disarmed: bool,
     client_id: Option<String>,
 }
@@ -2070,14 +2071,20 @@ impl<M: AsyncConnectionManager> Drop for AsyncClientQuotaGuard<'_, M> {
 
 impl<M: AsyncConnectionManager> Drop for AsyncCreationGuard<'_, M> {
     fn drop(&mut self) {
+        if self.disarmed && !self.warming {
+            return;
+        }
+        let mut inner = self.pool.inner.lock();
+        if self.warming {
+            inner.warming -= 1;
+        }
         if !self.disarmed {
-            let mut inner = self.pool.inner.lock();
             inner.total = inner.total.saturating_sub(1);
             AsyncDbPool::<M>::release_client_quota_locked(&mut inner, self.client_id.as_deref());
-            let wakes = self.pool.prepare_next_async_pool_wake_locked(&mut inner);
-            drop(inner);
-            wakes.dispatch();
         }
+        let wakes = self.pool.prepare_next_async_pool_wake_locked(&mut inner);
+        drop(inner);
+        wakes.dispatch();
     }
 }
 
@@ -2733,6 +2740,7 @@ impl<M: AsyncConnectionManager> AsyncDbPool<M> {
                     trace_async_pool_event(cx, "create", "start", "anonymous");
                     let mut creation_guard = AsyncCreationGuard {
                         pool: self,
+                        warming: false,
                         disarmed: false,
                         client_id: None,
                     };
@@ -3077,6 +3085,7 @@ impl<M: AsyncConnectionManager> AsyncDbPool<M> {
                     trace_async_pool_event(cx, "create", "start", "client");
                     let mut creation_guard = AsyncCreationGuard {
                         pool: self,
+                        warming: false,
                         disarmed: false,
                         client_id: quota_guard.client_id.take(),
                     };
@@ -3563,16 +3572,17 @@ impl<M: AsyncConnectionManager> AsyncDbPool<M> {
     /// Close the pool and wait for its outstanding local owners to retire.
     ///
     /// Admission is sealed on the first poll. Completion includes checked-out
-    /// connections, polled acquisition futures (including pending connect and
-    /// validation), asynchronous reset-on-return, and synchronous disconnect
-    /// callbacks. The returned statistics are cumulative; disconnect failures
-    /// remain visible in [`DbPoolStats::total_disconnect_failures`]. Completion
-    /// witnesses local cleanup, not successful remote database shutdown.
+    /// connections, polled acquisition and warm-up futures (including pending
+    /// connect and validation), asynchronous reset-on-return, and synchronous
+    /// maintenance and disconnect callbacks. The returned statistics are
+    /// cumulative; disconnect failures remain visible in
+    /// [`DbPoolStats::total_disconnect_failures`]. Completion witnesses local
+    /// cleanup, not successful remote database shutdown.
     ///
     /// This does not revoke a borrow or cancel its owner's work. Callers must
-    /// continue polling or drop outstanding acquisition/reset futures and
-    /// release their checkouts. In particular, do not await this while keeping
-    /// a checkout that only the same task can release.
+    /// continue polling or drop outstanding acquisition, warm-up, and reset
+    /// futures and release their checkouts. In particular, do not await this
+    /// while keeping a checkout that only the same task can release.
     ///
     /// Cancellation and the context's deadline bound observation only. They
     /// leave the pool closed and preserve outstanding owners. Dropping this
@@ -3630,6 +3640,184 @@ impl<M: AsyncConnectionManager> AsyncDbPool<M> {
     #[must_use]
     pub fn is_closed(&self) -> bool {
         self.inner.lock().closed
+    }
+
+    /// Evict idle connections whose idle timeout or maximum lifetime elapsed.
+    ///
+    /// Returns the number evicted. Checked-out connections and pending creates
+    /// keep their ownership. Freed capacity wakes the next FIFO borrower, and
+    /// disconnect callbacks run outside the pool lock. Disconnect panics are
+    /// caught and counted in [`DbPoolStats::total_disconnect_failures`].
+    /// Calling this on a closed or already-maintained pool is harmless.
+    pub fn evict_stale(&self) -> usize {
+        let _activity = AsyncPoolActivity::new(self);
+        let now = crate::time::wall_now();
+        let mut inner = self.inner.lock();
+        let mut keep = VecDeque::new();
+        let mut to_disconnect = Vec::new();
+        while let Some(entry) = inner.idle.pop_front() {
+            if entry.is_expired(&self.config, now) || entry.is_idle_too_long(&self.config, now) {
+                to_disconnect.push(entry.conn);
+            } else {
+                keep.push_back(entry);
+            }
+        }
+        let evicted = to_disconnect.len();
+        inner.idle = keep;
+        inner.total = inner.total.saturating_sub(evicted);
+        inner.client_retry_state.retain(|_, (_, last_retry)| {
+            Duration::from_nanos(now.duration_since(*last_retry)) < Duration::from_secs(600)
+        });
+        let wakes = self.prepare_next_async_pool_wake_locked(&mut inner);
+        drop(inner);
+        self.stats
+            .total_discards
+            .fetch_add(evicted as u64, Ordering::Relaxed);
+        wakes.dispatch();
+        for conn in to_disconnect {
+            self.safe_disconnect(conn);
+        }
+        evicted
+    }
+
+    /// Pre-warm the pool toward [`DbPoolConfig::min_idle`].
+    ///
+    /// Returns the number of connections this call successfully created. Each
+    /// call connects sequentially and makes at most `min_idle` attempts.
+    /// Concurrent warm-ups reserve only the idle shortfall and respect the
+    /// live size cap. Existing FIFO borrowers take priority:
+    /// warm-up stops when borrowers are queued or no capacity is available.
+    /// The resulting idle count may therefore be below `min_idle`.
+    ///
+    /// The configured [`DbPoolConfig::connection_timeout`] bounds the entire
+    /// pass on `cx`'s clock, including pending connects. Cancellation, manager
+    /// errors, and explicit panic outcomes are preserved. Dropping this future
+    /// releases its pending reservation; connections already published remain
+    /// usable. A later failure also preserves completed connections. Pool
+    /// statistics expose that progress even when this call returns an error.
+    /// Rust panics from manager callbacks still unwind after owner cleanup.
+    ///
+    /// No background task is started. Call [`Self::evict_stale`] before this
+    /// method when maintenance should replace expired idle connections.
+    pub async fn warm_up(&self, cx: &Cx) -> Outcome<usize, DbPoolError<M::Error>> {
+        let _activity = AsyncPoolActivity::new(self);
+        let deadline = cx.now() + self.config.connection_timeout;
+        let mut created = 0;
+        for _ in 0..self.config.min_idle {
+            if cx.checkpoint().is_err() {
+                return AsyncAcquireFailure::<M::Error>::cancelled(cx).into_outcome();
+            }
+            let mut reservation = {
+                let mut inner = self.inner.lock();
+                if inner.closed {
+                    return Outcome::Err(DbPoolError::Closed);
+                }
+                self.prune_cancelled_async_pool_waiters_locked(&mut inner);
+                if !inner.waiters.is_empty()
+                    || inner.total >= self.effective_max_size()
+                    || inner.idle.len().saturating_add(inner.warming) >= self.config.min_idle
+                {
+                    break;
+                }
+                inner.total += 1;
+                inner.warming += 1;
+                AsyncCreationGuard {
+                    pool: self,
+                    warming: true,
+                    disarmed: false,
+                    client_id: None,
+                }
+            };
+            let conn = match self.connect_for_warm_up(cx, deadline).await {
+                Ok(conn) => conn,
+                Err(failure) => return failure.into_outcome(),
+            };
+            // Transfer the physical slot before another callback or checkpoint
+            // can unwind. The warm-up reservation remains until publication.
+            reservation.disarmed = true;
+            let mut connection = AsyncValidationGuard {
+                pool: self,
+                conn: Some(conn),
+                client_id: None,
+            };
+            if cx.checkpoint().is_err() {
+                return AsyncAcquireFailure::<M::Error>::cancelled(cx).into_outcome();
+            }
+            if cx.now() >= deadline {
+                self.stats.total_timeouts.fetch_add(1, Ordering::Relaxed);
+                return Outcome::Err(DbPoolError::AcquireTimeout);
+            }
+            if self.is_closed() {
+                return Outcome::Err(DbPoolError::Closed);
+            }
+            self.stats.total_creates.fetch_add(1, Ordering::Relaxed);
+            // Idle aging uses the same wall-clock boundary as return/drop and
+            // evict_stale; only the operation deadline uses the owner's clock.
+            let created_at = crate::time::wall_now();
+            self.return_connection(connection.conn.take().unwrap(), created_at, None);
+            created += 1;
+        }
+        if cx.checkpoint().is_err() {
+            AsyncAcquireFailure::<M::Error>::cancelled(cx).into_outcome()
+        } else if self.is_closed() {
+            Outcome::Err(DbPoolError::Closed)
+        } else {
+            Outcome::Ok(created)
+        }
+    }
+
+    async fn connect_for_warm_up(
+        &self,
+        cx: &Cx,
+        deadline: Time,
+    ) -> Result<M::Connection, AsyncAcquireFailure<M::Error>> {
+        use std::future::{Future, poll_fn};
+        use std::task::Poll;
+
+        // A manager may do work while constructing its future. Defer that
+        // callback until after the cancellation and deadline gates below.
+        let mut connecting = std::pin::pin!(async { self.manager.connect(cx).await });
+        let mut cancellation = AsyncAcquireCancellation { cx, token: None };
+        loop {
+            let now = cx.now();
+            if cx.checkpoint().is_err() {
+                return Err(AsyncAcquireFailure::cancelled(cx));
+            }
+            if now >= deadline {
+                self.stats.total_timeouts.fetch_add(1, Ordering::Relaxed);
+                return Err(DbPoolError::AcquireTimeout.into());
+            }
+            // An owner deadline wakes its checkpoint. When cancellation is
+            // masked, retire an elapsed owner timer and retain the pass limit.
+            let wake_at = cx
+                .budget()
+                .deadline
+                .filter(|owner_deadline| *owner_deadline > now)
+                .map_or(deadline, |owner_deadline| deadline.min(owner_deadline));
+            let mut timer = std::pin::pin!(cx.sleep_until_on_clock(wake_at));
+            let result = poll_fn(|task| {
+                cancellation.token =
+                    Some(cx.refresh_cancel_waker(cancellation.token, task.waker()));
+                if cx.checkpoint().is_err() {
+                    return Poll::Ready(Some(Err(AsyncAcquireFailure::cancelled(cx))));
+                }
+                if timer.as_mut().poll_deadline(task).is_ready() {
+                    return Poll::Ready(None);
+                }
+                connecting.as_mut().poll(task).map(|outcome| {
+                    Some(match outcome {
+                        Outcome::Ok(conn) => Ok(conn),
+                        Outcome::Err(error) => Err(DbPoolError::Connect(error).into()),
+                        Outcome::Cancelled(reason) => Err(AsyncAcquireFailure::Cancelled(reason)),
+                        Outcome::Panicked(payload) => Err(AsyncAcquireFailure::Panicked(payload)),
+                    })
+                })
+            })
+            .await;
+            if let Some(result) = result {
+                return result;
+            }
+        }
     }
 
     /// Safely disconnect a connection with proper error handling and resource cleanup.
