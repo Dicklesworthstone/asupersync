@@ -136,6 +136,13 @@ impl NativeSendOperation {
         let worker = cx
             .spawn_in(scope, move |child| {
                 let future: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
+                    // A task cancelled before this first poll still runs its
+                    // wrapper so captured admission can retire. Do not start
+                    // the transport or invent an outcome for that unstarted send.
+                    // Keep pre-start cancellation as the canonical join result.
+                    if child.is_cancel_requested() {
+                        return;
+                    }
                     let outcome = send(child, Arc::clone(&worker_state)).await;
                     // Preserve the native result before runtime classification.
                     // A cancelled join cannot discard an already-known receipt.

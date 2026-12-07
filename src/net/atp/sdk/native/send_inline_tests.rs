@@ -237,3 +237,52 @@ fn native_send_operation_drop_requests_cancellation_and_scope_drains_worker() {
         });
     }
 }
+
+#[test]
+fn native_send_operation_cancelled_before_first_poll_skips_transport_factory() {
+    native(1, async {
+        let cx = Cx::current().unwrap();
+        let scope = cx.scope();
+        let client = client();
+        let admission = client.admit().unwrap();
+        let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_called = Arc::clone(&called);
+        let mut operation = NativeSendOperation::spawn_worker(
+            &cx,
+            &scope,
+            move |_child, _state| {
+                worker_called.store(true, std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    drop(admission);
+                    Ok(completed_send())
+                }
+            },
+        )
+        .unwrap();
+
+        // No yield occurs between admission and cancellation on this
+        // current-thread runtime, so the factory cannot have run yet.
+        assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(client.active_transfers(), 1);
+        let reason = CancelReason::user("cancel before native send starts");
+        let terminal = operation.cancel_and_wait(reason.clone()).await;
+        assert!(matches!(&terminal.join, Err(JoinError::Cancelled(actual)) if actual == &reason));
+        assert!(terminal.outcome.is_none());
+        assert!(
+            !called.load(std::sync::atomic::Ordering::SeqCst),
+            "a pre-start cancellation invoked the transport factory",
+        );
+        assert_eq!(client.active_transfers(), 0);
+        assert!(operation.progress().is_none());
+
+        for _ in 0..3 {
+            let terminal = operation.finish().await;
+            assert!(matches!(&terminal.join, Err(JoinError::Cancelled(actual)) if actual == &reason));
+            assert!(terminal.outcome.is_none());
+        }
+        let next = client.admit().expect("cancelled send released its slot");
+        assert_eq!(client.active_transfers(), 1);
+        drop(next);
+        assert_eq!(client.active_transfers(), 0);
+    });
+}
