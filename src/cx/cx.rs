@@ -5266,12 +5266,10 @@ impl Cx<cap::All> {
     /// `rx.recv(&cx)`) never sees it, so the drain waits until that branch
     /// finishes on its own. Prefer [`Cx::race_drained_with`], whose factories
     /// receive their child context, or call [`Cx::current`] inside the branch.
-    /// The same holds for a branch that waits for a task it spawned.
-    /// [`TaskHandle::join`](crate::runtime::TaskHandle::join) does not observe
-    /// the branch's cancellation, and the branch's region is cancelled only
-    /// after the branch finishes. Join such a task through
-    /// [`Scope::join_all_owned`](crate::cx::Scope::join_all_owned), which passes
-    /// the branch's cancellation on (br-asupersync-inleqi).
+    /// A losing branch's own region is cancelled before the race joins the
+    /// branch, including children it is waiting for. If region creation was
+    /// refused, [`Scope::join_all_owned`](crate::cx::Scope::join_all_owned)
+    /// forwards cancellation to children in the shared region.
     ///
     /// On an empty branch list this is pending until the context is cancelled,
     /// mirroring [`Cx::race`].
@@ -5317,7 +5315,9 @@ impl Cx<cap::All> {
             }
         }
 
-        let result = scope.race_all(self, handles).await;
+        let result = scope
+            .race_all_with_regions(self, handles, Some(&regions))
+            .await;
         crate::cx::race_factory::settle_branch_regions(regions, &result).await;
         result.map(|(value, _index)| value)
     }
@@ -6670,7 +6670,9 @@ where
         let Some(pending) = pending else {
             return Err(crate::runtime::state::SpawnError::RuntimeUnavailable);
         };
-        let branch = Arc::new(crate::runtime::spawn_mailbox::BranchRegionSlot::new());
+        let branch = Arc::new(crate::runtime::spawn_mailbox::BranchRegionSlot::for_race(
+            &gateway,
+        ));
         let handle = self.spawn_via_gateway_in_branch(
             scope.region_id(),
             scope.budget(),

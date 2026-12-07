@@ -1790,38 +1790,36 @@ impl fmt::Debug for MintedBranchRegion {
 /// minted for a race branch. It stays empty when admission denied the spawn
 /// or could not mint a region (the task then runs in the requested region, as
 /// before branch regions existed).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct BranchRegionSlot {
     minted: OnceLock<MintedBranchRegion>,
-    owner: Option<OwnedBranchClose>,
-}
-
-/// The mutex orders abandonment against publication. Neither path can miss
-/// the other: the owner queues close if publication won, and publication
-/// queues it if abandonment won. No caller Waker is stored here.
-#[derive(Debug)]
-struct OwnedBranchClose {
     gateway: Weak<SpawnGateway>,
+    // Orders close against admission. Whichever arrives second queues the command.
     requested: Mutex<Option<CancelReason>>,
+    // Fully owned subtrees cannot spawn into a fallback after close. An ordinary
+    // race winner keeps that ability even though its losers can be closed early.
+    owns_subtree: bool,
 }
 
 impl BranchRegionSlot {
-    pub(crate) fn new() -> Self {
-        Self::default()
+    pub(crate) fn for_race(gateway: &Arc<SpawnGateway>) -> Self {
+        Self {
+            minted: OnceLock::new(),
+            gateway: Arc::downgrade(gateway),
+            requested: Mutex::new(None),
+            owns_subtree: false,
+        }
     }
 
     pub(crate) fn owned(gateway: &Arc<SpawnGateway>) -> Self {
         Self {
-            minted: OnceLock::new(),
-            owner: Some(OwnedBranchClose {
-                gateway: Arc::downgrade(gateway),
-                requested: Mutex::new(None),
-            }),
+            owns_subtree: true,
+            ..Self::for_race(gateway)
         }
     }
 
     pub(crate) fn owns_subtree(&self) -> bool {
-        self.owner.is_some()
+        self.owns_subtree
     }
 
     pub(crate) fn get(&self) -> Option<&MintedBranchRegion> {
@@ -1829,21 +1827,15 @@ impl BranchRegionSlot {
     }
 
     pub(crate) fn close_requested(&self) -> bool {
-        self.owner
-            .as_ref()
-            .is_some_and(|owner| owner.requested.lock().is_some())
+        self.requested.lock().is_some()
     }
 
     /// Requests the whole owned region's close, including when admission has
     /// passed its abort check but has not yet published the region.
     /// Called only outside runtime locks.
     pub(crate) fn request_close(&self, reason: CancelReason) -> Result<(), SpawnError> {
-        let owner = self
-            .owner
-            .as_ref()
-            .expect("only owned branches request close");
         let published = {
-            let mut requested = owner.requested.lock();
+            let mut requested = self.requested.lock();
             if let Some(previous) = requested.as_mut() {
                 previous.strengthen(&reason);
             } else {
@@ -1856,7 +1848,7 @@ impl BranchRegionSlot {
                 )
             })
         };
-        let gateway = owner
+        let gateway = self
             .gateway
             .upgrade()
             .ok_or(SpawnError::RuntimeUnavailable)?;
@@ -1879,7 +1871,7 @@ impl BranchRegionSlot {
         close_notify: Arc<Mutex<crate::record::region::RegionCloseState>>,
         close_receipt: Arc<Mutex<Option<crate::record::region::RegionCloseOutcome>>>,
     ) {
-        let requested = self.owner.as_ref().map(|owner| owner.requested.lock());
+        let requested = self.requested.lock();
         let first = self
             .minted
             .set(MintedBranchRegion {
@@ -1888,16 +1880,11 @@ impl BranchRegionSlot {
                 close_receipt,
             })
             .is_ok();
-        let close = requested
-            .as_ref()
-            .and_then(|reason| reason.as_ref().cloned());
+        let close = requested.clone();
         drop(requested);
         if first
             && let Some(reason) = close
-            && let Some(gateway) = self
-                .owner
-                .as_ref()
-                .and_then(|owner| owner.gateway.upgrade())
+            && let Some(gateway) = self.gateway.upgrade()
         {
             // Callback-free handoff: do not use enqueue_region_command on the
             // gateway here, since its notifier is arbitrary external code.

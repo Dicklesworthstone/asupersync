@@ -1361,6 +1361,15 @@ impl<'scope, P: Policy> Scope<'scope, P> {
         cx: &Cx,
         handles: Vec<TaskHandle<T>>,
     ) -> Result<(T, usize), JoinError> {
+        self.race_all_with_regions(cx, handles, None).await
+    }
+
+    pub(crate) async fn race_all_with_regions<T>(
+        &self,
+        cx: &Cx,
+        handles: Vec<TaskHandle<T>>,
+        regions: Option<&super::race_factory::BranchRegions>,
+    ) -> Result<(T, usize), JoinError> {
         let mut handles = handles;
         if handles.is_empty() {
             return Err(JoinError::Cancelled(
@@ -1421,6 +1430,9 @@ impl<'scope, P: Policy> Scope<'scope, P> {
                     future.defuse_drop_abort();
                 }
                 drop(futures);
+                if let Some(regions) = regions {
+                    regions.cancel_except(None, &reason);
+                }
                 return Err(Self::drain_owner_cancelled_race(
                     cx,
                     &mut handles,
@@ -1441,6 +1453,10 @@ impl<'scope, P: Policy> Scope<'scope, P> {
         // Release mutable borrows of handles held by JoinFuture values before
         // explicit loser cancellation/join.
         drop(futures);
+
+        if let Some(regions) = regions {
+            regions.cancel_except(Some(winner_idx), &CancelReason::race_loser());
+        }
 
         // Drain completed losers first so terminal panic outcomes are not
         // obscured by strengthening cancellation reasons on already-finished tasks.

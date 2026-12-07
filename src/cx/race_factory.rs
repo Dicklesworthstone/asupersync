@@ -6,7 +6,7 @@
 
 use super::child_region::RegionQuiescence;
 use super::{Cx, cap};
-use crate::runtime::spawn_mailbox::{BranchRegionSlot, RegionCommand, SpawnGateway};
+use crate::runtime::spawn_mailbox::{BranchRegionSlot, SpawnGateway};
 use crate::runtime::{JoinError, TaskHandle};
 use crate::time::{Sleep, TimerDriverHandle};
 use crate::types::{CancelReason, Time};
@@ -29,7 +29,7 @@ struct Admitted<T> {
 }
 
 impl<T> Admitted<T> {
-    async fn refuse(&mut self, reason: CancelReason) -> JoinError {
+    async fn refuse(&mut self, regions: &BranchRegions, reason: CancelReason) -> JoinError {
         // Publish to all siblings before awaiting any one of them: cleanup
         // can depend on a second sibling first observing its cancellation.
         for handle in &self.handles {
@@ -37,6 +37,7 @@ impl<T> Admitted<T> {
                 handle.abort_with_reason(reason.clone());
             }
         }
+        regions.cancel_except(None, &reason);
         let mut refusal = JoinError::Cancelled(reason);
         for handle in &mut self.handles {
             // Do not let the already-cancelled parent short-circuit cleanup.
@@ -68,11 +69,9 @@ impl<T> Drop for Admitted<T> {
 /// (br-asupersync-issue65-criticisms-kpmoy5.2.2).
 ///
 /// A branch spawns into its own region, so a losing branch's descendants are
-/// cancelled and drained once the race has resolved, before it returns,
-/// instead of running on until the caller's region closes. The branch tasks
-/// themselves keep the race engine's own cancellation and attribution; only
-/// what is still running in a loser's region after its task drained is
-/// cancelled here. The winner's region is left alone: it closes by itself
+/// cancelled before the race waits for the losing task, then drained before
+/// it returns. This also releases a branch parked in an ordinary join on a
+/// child that awaits cancellation. The winner's region closes by itself
 /// once the winner's descendants finish. An abandoned race (its future
 /// dropped) keeps the documented drop behavior: the sealed regions stay owned
 /// by the caller's region, which remains the asynchronous cleanup boundary.
@@ -93,39 +92,32 @@ impl BranchRegions {
         self.slots.push(slot);
     }
 
-    fn cancel(&self, index: usize, reason: &CancelReason) -> bool {
-        let Some(minted) = self.slots[index].get() else {
-            return false;
-        };
-        if minted.is_closed() {
-            return false;
+    /// Publish to every losing region before waiting on any branch task.
+    /// A slot also remembers a request made before its region was minted.
+    pub(crate) fn cancel_except(&self, winner: Option<usize>, reason: &CancelReason) {
+        for (index, slot) in self.slots.iter().enumerate() {
+            if Some(index) != winner
+                && !slot.close_requested()
+                && !slot.get().is_some_and(|region| region.is_closed())
+            {
+                let _ = slot.request_close(reason.clone());
+            }
         }
-        if let Some(gateway) = &self.gateway {
-            let _ = gateway.enqueue_region_command(RegionCommand::Cancel {
-                region_id: minted.region_id,
-                reason: reason.clone(),
-            });
-        }
-        true
     }
 
     /// Cancels every branch region except `winner`'s and, when `drain` is
     /// set, waits until each of them has closed. A region that admission
     /// never minted, or that already closed, costs nothing.
     pub(crate) async fn settle(self, winner: Option<usize>, reason: CancelReason, drain: bool) {
-        let mut open = Vec::new();
-        for index in 0..self.slots.len() {
-            if Some(index) != winner && self.cancel(index, &reason) {
-                open.push(index);
-            }
-        }
+        self.cancel_except(winner, &reason);
         if !drain {
             return;
         }
-        for index in open {
-            let minted = self.slots[index]
-                .get()
-                .expect("only minted regions are awaited");
+        for (index, slot) in self.slots.iter().enumerate() {
+            let Some(minted) = slot.get() else { continue };
+            if Some(index) == winner || minted.is_closed() {
+                continue;
+            }
             // A runtime torn down mid-drain fails the wait closed: nothing is
             // left to drain then.
             let _ = RegionQuiescence::watch(minted.close_notify(), self.gateway.clone()).await;
@@ -402,14 +394,11 @@ impl Cx<cap::All> {
     /// which remains the asynchronous cleanup boundary on drop.
     /// Noncooperative user code can prevent draining; no preemption is promised.
     ///
-    /// A branch that waits for a task it spawned must wait cancel-aware.
-    /// [`TaskHandle::join`](crate::runtime::TaskHandle::join) does not observe
-    /// the branch's cancellation, and the branch's region (with that task) is
-    /// cancelled only after the branch finishes. A losing branch blocked in such
-    /// a join therefore waits until that task finishes on its own. Join through
-    /// [`Scope::join_all_owned`](super::Scope::join_all_owned) instead, which
-    /// passes the branch's cancellation to the tasks it waits for
-    /// (br-asupersync-inleqi).
+    /// When a branch has its own region, loser cancellation reaches that region
+    /// before joining the branch, so an ordinary join on a cooperative child
+    /// can finish. For the shared-region fallback, use
+    /// [`Scope::join_all_owned`](super::Scope::join_all_owned) to forward
+    /// cancellation to children the branch joins.
     ///
     /// # Errors
     /// Empty input or synchronous admission refusal returns `JoinError::Cancelled` with a
@@ -448,7 +437,7 @@ impl Cx<cap::All> {
                 let reason = self
                     .cancel_reason()
                     .unwrap_or_else(|| CancelReason::user("race cancelled"));
-                let refusal = admitted.refuse(reason.clone()).await;
+                let refusal = admitted.refuse(&regions, reason.clone()).await;
                 regions.settle(None, reason, true).await;
                 return Err(refusal);
             }
@@ -460,7 +449,7 @@ impl Cx<cap::All> {
                 Err(_) => {
                     let reason = CancelReason::resource_unavailable()
                         .with_message("factory race branch admission failed");
-                    let refusal = admitted.refuse(reason.clone()).await;
+                    let refusal = admitted.refuse(&regions, reason.clone()).await;
                     regions.settle(None, reason, true).await;
                     return Err(refusal);
                 }
@@ -468,7 +457,9 @@ impl Cx<cap::All> {
         }
         // Ownership passes directly to race_all's existing join/drain guards.
         let handles = std::mem::take(&mut admitted.handles);
-        let result = scope.race_all(self, handles).await;
+        let result = scope
+            .race_all_with_regions(self, handles, Some(&regions))
+            .await;
         match &result {
             Ok((value, _)) if !keeps_region(value) => {
                 regions.settle(None, CancelReason::race_loser(), true).await;

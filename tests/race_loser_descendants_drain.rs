@@ -194,7 +194,6 @@ fn loser_grandchild_is_drained_with_prebuilt_futures(workers: usize) {
         let great = Arc::new(Witness::default());
         let (_grandchild_sender, grandchild_receiver) = mpsc::channel::<()>(1);
         let (_great_sender, great_receiver) = mpsc::channel::<()>(1);
-        let (_loser_sender, loser_receiver) = mpsc::channel::<()>(1);
         let spawned = Arc::clone(&grandchild);
         let spawned_great = Arc::clone(&great);
         let awaited = Arc::clone(&great);
@@ -203,14 +202,15 @@ fn loser_grandchild_is_drained_with_prebuilt_futures(workers: usize) {
                 let child = Cx::current().expect("the branch runs as an admitted task");
                 // Two generations: the grandchild spawns a great-grandchild
                 // before parking, so the drain must reach a nested descendant.
-                child
+                let mut handle = child
                     .spawn(move |gcx| async move {
                         gcx.spawn(move |ggcx| descendant(ggcx, great_receiver, spawned_great))
                             .expect("the grandchild spawns a great-grandchild");
                         descendant(gcx, grandchild_receiver, spawned).await;
                     })
                     .expect("the losing branch spawns a grandchild");
-                park_forever(child, loser_receiver).await
+                let _ = handle.join(&child).await;
+                0_u8
             }),
             Box::pin(async move {
                 awaited
@@ -310,7 +310,6 @@ fn owner_cancellation_drains_every_branchs_descendants() {
         let second = Arc::new(Witness::default());
         let (_first_sender, first_receiver) = mpsc::channel::<()>(1);
         let (_second_sender, second_receiver) = mpsc::channel::<()>(1);
-        let (_a_sender, a_receiver) = mpsc::channel::<()>(1);
         let (_b_sender, b_receiver) = mpsc::channel::<()>(1);
         let (first_spawned, second_spawned) = (Arc::clone(&first), Arc::clone(&second));
         let mut racer = owner
@@ -318,10 +317,11 @@ fn owner_cancellation_drains_every_branchs_descendants() {
                 racer
                     .race_drained_with(vec![
                         boxed(move |child: Cx| async move {
-                            child
+                            let mut handle = child
                                 .spawn(move |gcx| descendant(gcx, first_receiver, first_spawned))
                                 .expect("first branch spawns");
-                            park_forever(child, a_receiver).await
+                            let _ = handle.join(&child).await;
+                            0_u8
                         }),
                         boxed(move |child: Cx| async move {
                             child
@@ -434,7 +434,8 @@ fn lab_oracles_accept_branch_regions_across_seeds() {
     }
 }
 
-/// The same loser-descendant drain under the deterministic lab runtime.
+/// The loser waits in an ordinary join. Only region cancellation can release
+/// its child, which has signalled that its receive is already pending.
 #[test]
 fn lab_race_drains_a_losing_branchs_grandchild() {
     let mut runtime = LabRuntimeTarget::create_runtime(TestConfig::default());
@@ -443,16 +444,16 @@ fn lab_race_drains_a_losing_branchs_grandchild() {
     let value = LabRuntimeTarget::block_on(&mut runtime, async move {
         let owner = Cx::current().expect("lab root task installs Cx");
         let (_grandchild_sender, grandchild_receiver) = mpsc::channel::<()>(1);
-        let (_loser_sender, loser_receiver) = mpsc::channel::<()>(1);
         let spawned = Arc::clone(&grandchild);
         let awaited = Arc::clone(&grandchild);
         let value = owner
             .race_drained_with(vec![
                 boxed(move |child: Cx| async move {
-                    child
+                    let mut handle = child
                         .spawn(move |gcx| descendant(gcx, grandchild_receiver, spawned))
                         .expect("the losing branch spawns a grandchild");
-                    park_forever(child, loser_receiver).await
+                    let _ = handle.join(&child).await;
+                    0_u8
                 }),
                 boxed(move |_child| async move {
                     awaited
@@ -470,11 +471,7 @@ fn lab_race_drains_a_losing_branchs_grandchild() {
     assert!(checked.retired.load(Ordering::Acquire));
 }
 
-/// A losing branch that waits for a task it spawned through
-/// `Scope::join_all_owned`, which passes the branch's cancellation to that
-/// task, is drained (br-asupersync-inleqi). A plain `TaskHandle::join` does
-/// not observe the branch's cancellation, and the branch's region is cancelled
-/// only after the branch finishes, so such a race would wait for the task.
+/// An owned join also forwards cancellation to the losing branch's child.
 fn loser_joining_its_own_child_owned_is_drained(workers: usize) {
     native(workers, |owner| async move {
         let grandchild = Arc::new(Witness::default());
