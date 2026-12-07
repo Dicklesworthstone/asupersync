@@ -939,6 +939,17 @@ impl TimerDriverHandle {
     }
 
     /// Creates a handle with a virtual clock timer driver for testing.
+    ///
+    /// Advancing the clock changes when timers are due; it does not grant
+    /// exclusive ownership of [`Self::process_timers`]. A runtime worker that
+    /// shares this driver can consume due timers before a manual call does,
+    /// including the background worker of `RuntimeBuilder::current_thread()`
+    /// between `block_on` calls. On native targets,
+    /// `RuntimeBuilder::caller_driven()` leaves the scheduler idle between
+    /// calls so one test owner can advance and process timers manually. With
+    /// the ordinary current-thread preset, perform both operations in the
+    /// same root poll while `block_on` owns the worker. Other concurrent
+    /// callers or runtimes sharing this driver must still be excluded.
     #[must_use]
     pub fn with_virtual_clock(clock: Arc<VirtualClock>) -> Self {
         let driver = Arc::new(TimerDriver::with_clock(clock));

@@ -1203,6 +1203,105 @@ fn current_thread_handle_spawn_outside_block_on_still_progresses() {
     );
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+mod caller_driven_virtual_time {
+    use super::*;
+    use asupersync::time::{TimerDriverHandle, VirtualClock, sleep};
+    use asupersync::types::Time;
+    use std::future::Future;
+    use std::sync::atomic::AtomicBool;
+
+    /// asupersync-7b7b15: witness a real native Sleep registration before
+    /// advancing time outside block_on. A caller-owned timer wake must only
+    /// queue the child, and the next drive must resume it on the caller.
+    #[test]
+    fn caller_driven_virtual_timers_have_no_background_consumer() {
+        let (finished, received) = mpsc::channel();
+        let caller = thread::spawn(move || {
+            let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                for sharded in [false, true] {
+                    let clock = Arc::new(VirtualClock::starting_at(Time::from_secs(7)));
+                    let timer = TimerDriverHandle::with_virtual_clock(Arc::clone(&clock));
+                    let runtime = RuntimeBuilder::caller_driven()
+                        .with_sharded_state(sharded)
+                        .with_timer_driver(timer.clone())
+                        .build()
+                        .expect("native caller-driven runtime");
+                    let completed = Arc::new(AtomicUsize::new(0));
+
+                    // Exercise manual timer ownership, ordinary processing
+                    // during block_on, then manual ownership after handback.
+                    for (round, manual) in [true, false, true].into_iter().enumerate() {
+                        let parked = Arc::new(AtomicBool::new(false));
+                        let registered = Arc::clone(&parked);
+                        let child_completed = Arc::clone(&completed);
+                        let task = runtime.handle().spawn(async move {
+                            let cx = Cx::current().expect("registered child context");
+                            let mut sleeper =
+                                std::pin::pin!(sleep(cx.now(), Duration::from_secs(1)));
+                            poll_fn(|poll_cx| {
+                                let result = sleeper.as_mut().poll(poll_cx);
+                                if result.is_pending() {
+                                    registered.store(true, Ordering::Release);
+                                }
+                                result
+                            })
+                            .await;
+                            child_completed.fetch_add(1, Ordering::AcqRel);
+                            thread::current().id()
+                        });
+
+                        assert!(!task.is_finished(), "spawn alone must not drive the worker");
+                        runtime.block_on(async {
+                            while !parked.load(Ordering::Acquire) {
+                                yield_now().await;
+                            }
+                        });
+                        assert_eq!(timer.pending_count(), 1, "the child armed its timer");
+                        assert!(!task.is_finished());
+
+                        clock.advance(1_000_000_000);
+                        assert_eq!(completed.load(Ordering::Acquire), round);
+                        if manual {
+                            assert_eq!(
+                                timer.process_timers(),
+                                1,
+                                "a background consumer must not steal the due timer"
+                            );
+                            assert_eq!(timer.pending_count(), 0);
+                            assert_eq!(
+                                completed.load(Ordering::Acquire),
+                                round,
+                                "a timer wake enqueues work without polling it"
+                            );
+                            assert!(!task.is_finished());
+                        }
+
+                        assert_eq!(
+                            runtime.block_on(task),
+                            thread::current().id(),
+                            "timer-ready work resumes on the driving caller"
+                        );
+                        assert_eq!(completed.load(Ordering::Acquire), round + 1);
+                        assert_eq!(timer.pending_count(), 0);
+                        assert!(runtime.is_quiescent());
+                    }
+                }
+            }));
+            let _ = finished.send(result);
+        });
+        // The bound detects a stuck driver; it never witnesses registration,
+        // timer expiry, or the absence of background work.
+        let result = received
+            .recv_timeout(Duration::from_secs(15))
+            .expect("caller-driven virtual timer sequence stalled");
+        caller.join().expect("timer-driving caller");
+        if let Err(payload) = result {
+            std::panic::resume_unwind(payload);
+        }
+    }
+}
+
 /// Drain contract: tasks spawned from the root and never awaited are
 /// polled to completion before `block_on` returns (runnable work is
 /// drained; only work parked on external events stays parked).

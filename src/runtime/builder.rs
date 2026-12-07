@@ -544,12 +544,13 @@ impl RuntimeHostServices for NativeThreadHostServices {
     }
 }
 
-/// Host services of the caller-driven topology (`LegacyProfile::caller_driven`): they start no thread of any kind.
+/// Host services of the caller-driven topology: they start no scheduler or helper thread.
 ///
 /// The runtime's one worker is handed to the current-thread driver and stays there, so it runs only on a thread that
 /// is inside `block_on` or a root drain, and the deadline monitor is never started. `on_thread_start` and
 /// `on_thread_stop` belong to worker threads, so they would never run here; [`refuse_caller_driven_thread_config`]
-/// refuses them (and the other thread-starting options) when the runtime is built.
+/// refuses them (and the other thread-starting options) when the runtime is built. The separately configured
+/// blocking pool keeps its own admission and thread policy; `LegacyProfile::caller_driven` forbids it.
 #[cfg(not(target_arch = "wasm32"))]
 struct CallerDrivenHostServices;
 
@@ -591,9 +592,8 @@ impl RuntimeHostServices for CallerDrivenHostServices {
     }
 }
 
-/// A caller-driven runtime starts no thread of any kind, so configuration that would start one, or that only a thread
-/// could honour, is refused when the runtime is built instead of being ignored: the deadline monitor, resource
-/// sampling, and the `on_thread_start` and `on_thread_stop` hooks, which run on worker threads only.
+/// Caller-driven host services run exactly one worker without a scheduler or helper thread. Incompatible worker
+/// counts, the deadline monitor, resource sampling, and worker-thread hooks are refused when the runtime is built.
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(clippy::result_large_err)]
 fn refuse_caller_driven_thread_config(
@@ -601,6 +601,9 @@ fn refuse_caller_driven_thread_config(
     resource_sampling: Option<Duration>,
 ) -> Result<(), Error> {
     let mut refused: Vec<&str> = Vec::new();
+    if config.worker_threads != 1 {
+        refused.push("worker_threads (caller-driven execution requires exactly one worker)");
+    }
     if config
         .deadline_monitor
         .as_ref()
@@ -622,7 +625,7 @@ fn refuse_caller_driven_thread_config(
     }
     Err(
         Error::new(crate::error::ErrorKind::ConfigError).with_message(format!(
-            "a caller-driven runtime starts no thread, so it refuses: {}",
+            "a caller-driven runtime starts no thread for scheduling or monitoring, so it refuses: {}",
             refused.join("; ")
         )),
     )
@@ -3885,9 +3888,8 @@ impl RuntimeBuilder {
         // default shape remains `Unified`; the default flip is E1.3
         // (br-asupersync-sched-hot-path-perf-bt4y5f.2.3) bake evidence.
         //
-        // The caller-driven topology starts no thread of any kind, so the
-        // configuration that would start one, or that only a thread could
-        // honour, is refused here and never silently ignored.
+        // Caller-driven host services start no scheduler or helper thread.
+        // Refuse incompatible configuration instead of silently ignoring it.
         #[cfg(not(target_arch = "wasm32"))]
         if host_services.kind() == RuntimeHostServicesKind::NativeCallerDriven {
             refuse_caller_driven_thread_config(&config, resource_sampling)?;
@@ -4133,6 +4135,10 @@ impl RuntimeBuilder {
     ///
     /// When set, this driver is installed into runtime state before root-region
     /// initialization, so spawned tasks inherit it through `Cx`.
+    /// Installing a virtual clock changes the time source, not who processes
+    /// its timers. For manual timer processing between `block_on` calls, use
+    /// the native `RuntimeBuilder::caller_driven()` preset; ordinary workers
+    /// can consume due timers as soon as the clock advances.
     #[must_use]
     pub fn with_timer_driver(mut self, driver: TimerDriverHandle) -> Self {
         self.timer_driver = Some(driver);
@@ -4242,7 +4248,11 @@ impl RuntimeBuilder {
     /// worker-thread topology (`worker_threads(1)` alone does not enable the
     /// caller-driven mode; only this preset does).
     ///
-    /// Suitable for testing, deterministic replay, and Phase 0 usage.
+    /// For tests that advance virtual time and call `process_timers` outside
+    /// `block_on`, use the native `RuntimeBuilder::caller_driven()` preset.
+    /// This preset's background worker can consume a due timer before the
+    /// test does. Alternatively, advance the clock and process its timers in
+    /// the same root poll inside `block_on`, while that call owns the worker.
     ///
     /// ```ignore
     /// let rt = RuntimeBuilder::current_thread().build()?;
@@ -4253,6 +4263,50 @@ impl RuntimeBuilder {
         let mut builder = Self::new().worker_threads(1);
         builder.current_thread = true;
         builder
+    }
+
+    /// Preset: one scheduler worker that runs only while a caller drives it.
+    ///
+    /// [`Runtime::block_on`] and root-region drains borrow the worker on the
+    /// calling thread, with the same registered root, local-task affinity,
+    /// re-entry and bounded post-root drain as [`Self::current_thread`]. No
+    /// background worker runs between calls: spawned tasks, wheel timers and
+    /// reactor readiness wait for the next call. This lets a test advance a
+    /// [`VirtualClock`](crate::time::VirtualClock) and process its timers by
+    /// hand without racing a runtime worker. Timer wakes enqueue their tasks;
+    /// those tasks resume when the runtime is driven again.
+    ///
+    /// Keep a single owner of manual timer processing: another thread driving
+    /// this runtime, or another runtime sharing its timer driver, can still
+    /// consume due timers. Virtual time never advances automatically.
+    ///
+    /// The blocking pool retains its ordinary, separately configured policy:
+    /// by default it starts threads on demand, and admitted blocking jobs may
+    /// run between calls. To forbid that work as well, select
+    /// [`BlockingAdmissionPolicy::Forbidden`] with
+    /// [`Self::blocking_admission_policy`].
+    ///
+    /// Exactly one worker is required. [`Self::build`] rejects other worker
+    /// counts, background I/O, deadline monitoring, resource sampling, and
+    /// worker-thread start/stop hooks rather than starting helper threads or
+    /// ignoring those options. This preset is available on native targets.
+    ///
+    /// ```ignore
+    /// let clock = Arc::new(VirtualClock::new());
+    /// let timers = TimerDriverHandle::with_virtual_clock(Arc::clone(&clock));
+    /// let runtime = RuntimeBuilder::caller_driven()
+    ///     .with_timer_driver(timers.clone())
+    ///     .build()?;
+    /// // Drive tasks until they have registered the timers under test.
+    /// runtime.block_on(async { /* spawn and await a registration witness */ });
+    /// clock.advance(1_000_000_000);
+    /// let fired = timers.process_timers();
+    /// runtime.block_on(async { /* join the woken tasks */ });
+    /// ```
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn caller_driven() -> Self {
+        Self::current_thread().caller_driven_topology()
     }
 
     /// Preset: multi-threaded runtime with the deterministic default worker count.

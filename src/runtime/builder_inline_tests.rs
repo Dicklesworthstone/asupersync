@@ -2963,6 +2963,86 @@ fn a_named_blocking_size_marks_the_pool_explicit() {
     );
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn caller_driven_preset_keeps_the_worker_idle_until_the_caller_drives_it() {
+    let runtime = RuntimeBuilder::caller_driven()
+        .build()
+        .expect("caller-driven runtime");
+    let expected = ThreadCensus {
+        worker_thread_handles: 0,
+        deadline_monitor: false,
+        resource_sampler: false,
+        loan_driver: true,
+    };
+    assert_eq!(runtime.thread_census(), expected);
+    assert_eq!(
+        runtime
+            .blocking_handle()
+            .expect("ordinary blocking pool")
+            .admission_policy(),
+        BlockingAdmissionPolicy::Unbounded,
+        "scheduler ownership does not silently change blocking admission"
+    );
+
+    let (sent, received) = std::sync::mpsc::channel();
+    let task = runtime.handle().spawn(async move {
+        sent.send(std::thread::current().id()).unwrap();
+    });
+    assert!(!task.is_finished());
+    assert!(
+        matches!(received.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
+        "no scheduler thread exists to poll the queued task"
+    );
+
+    runtime.block_on(task);
+    assert_eq!(received.try_recv().unwrap(), std::thread::current().id());
+    assert_eq!(
+        runtime.thread_census(),
+        expected,
+        "returning the worker must not start a background thread"
+    );
+    assert!(runtime.is_quiescent());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn caller_driven_preset_refuses_incompatible_worker_and_helper_configuration() {
+    let attempts = [
+        (
+            "worker_threads",
+            RuntimeBuilder::caller_driven().worker_threads(0),
+        ),
+        (
+            "worker_threads",
+            RuntimeBuilder::caller_driven().worker_threads(2),
+        ),
+        (
+            "background_io_driver",
+            RuntimeBuilder::caller_driven().background_io_driver(true),
+        ),
+        (
+            "resource sampling",
+            RuntimeBuilder::caller_driven().resource_sampling(Duration::from_secs(60)),
+        ),
+        (
+            "on_thread_start",
+            RuntimeBuilder::caller_driven().on_thread_start(|| {}),
+        ),
+    ];
+    for (setting, builder) in attempts {
+        let error = match builder.build() {
+            Err(error) => error,
+            Ok(_) => panic!("{setting} must not create an incompatible caller-driven runtime"),
+        };
+        assert_eq!(error.kind(), crate::error::ErrorKind::ConfigError, "{setting}");
+        assert!(
+            error.message().unwrap_or_default().contains(setting),
+            "{setting}: {error}"
+        );
+    }
+}
+
 #[test]
 fn runtime_builder_platform_seams_propagate_into_task_contexts() {
     init_test_logging();
