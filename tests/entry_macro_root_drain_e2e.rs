@@ -696,3 +696,491 @@ fn close_within_reports_quiescence_when_every_task_cooperates() {
         assert!(report.elapsed < Duration::from_secs(30));
     });
 }
+
+/// Public owned-region cleanup must use the production gateway and survive
+/// cancellation, rejected admission, and abandonment of the admission waiter.
+#[cfg(not(target_arch = "wasm32"))]
+mod owned_region_finalizers {
+    use super::{Gate, Released, release};
+    use asupersync::channel::oneshot;
+    use asupersync::cx::cap::{CapSet, CapSetRuntimeMask, HasSpawn};
+    use asupersync::cx::{ChildRegion, ChildRegionError, ChildRegionSpec, Cx};
+    use asupersync::runtime::region_table::RegionCreateError;
+    use asupersync::runtime::{RootDrainOutcome, RuntimeBuilder, yield_now};
+    use asupersync::types::CancelReason;
+    use std::future::{Future, poll_fn};
+    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+    use std::pin::pin;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::task::Poll;
+    use std::time::Duration;
+
+    type SpawnOnly = CapSet<true, false, false, false, false>;
+
+    fn bounded(test: impl FnOnce() + Send + 'static) {
+        let (send, receive) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let _ = send.send(catch_unwind(AssertUnwindSafe(test)));
+        });
+        let result = receive
+            .recv_timeout(Duration::from_secs(45))
+            .expect("owned finalizer journey must drain every participant");
+        worker.join().unwrap();
+        if let Err(payload) = result {
+            resume_unwind(payload);
+        }
+    }
+
+    fn native<F, Fut>(scenario: F)
+    where
+        F: Fn(Cx, bool) -> Fut + Copy + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        bounded(move || {
+            for workers in [1, 2] {
+                for sharded in [false, true] {
+                    let builder = if workers == 1 {
+                        RuntimeBuilder::current_thread()
+                    } else {
+                        RuntimeBuilder::new().worker_threads(workers)
+                    };
+                    let runtime = builder.with_sharded_state(sharded).build().unwrap();
+                    runtime.block_on(async {
+                        let root = Cx::current().unwrap();
+                        let mut owner = root.spawn(move |cx| scenario(cx, workers == 1)).unwrap();
+                        owner.join(&root).await.unwrap();
+                    });
+                    let report = runtime.shutdown_drained(Duration::from_secs(5));
+                    assert_eq!(report.outcome, RootDrainOutcome::Quiescent, "{report:?}");
+                    assert_eq!(report.live_tasks, 0);
+                    assert_eq!(report.pending_spawns, 0);
+                    assert_eq!(report.pending_obligations, 0);
+                }
+            }
+        });
+    }
+
+    async fn witness_pending<F: Future>(future: F, witness: oneshot::Sender<()>) -> F::Output {
+        let mut future = pin!(future);
+        let mut witness = Some(witness);
+        poll_fn(|task| {
+            let result = future.as_mut().poll(task);
+            if result.is_pending()
+                && let Some(witness) = witness.take()
+            {
+                witness.send_blocking(()).unwrap();
+            }
+            result
+        })
+        .await
+    }
+
+    struct Dropped {
+        count: Arc<AtomicUsize>,
+        notify: Option<oneshot::Sender<()>>,
+        restricted: bool,
+    }
+
+    impl Drop for Dropped {
+        fn drop(&mut self) {
+            if self.restricted {
+                assert_spawn_only();
+            }
+            self.count.fetch_add(1, Ordering::SeqCst);
+            if let Some(notify) = self.notify.take() {
+                let _ = notify.send_blocking(());
+            }
+        }
+    }
+
+    fn assert_spawn_only() {
+        let current = Cx::current().expect("cleanup has an explicit capability context");
+        let capabilities = current.capabilities();
+        assert!(capabilities.spawn);
+        assert!(!capabilities.time);
+        assert!(!capabilities.entropy);
+        assert!(!capabilities.io);
+        assert!(!capabilities.remote);
+    }
+
+    async fn ordered_cleanup(cx: Cx, _: bool) {
+        let child = cx
+            .open_child_region(ChildRegionSpec::inherit())
+            .await
+            .unwrap();
+        let region_id = child.region_id();
+        let principal_id = child.cx().task_id();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let (ready, mut parked) = oneshot::channel();
+        let body_events = Arc::clone(&events);
+        let _body = child
+            .cx()
+            .spawn(move |body| async move {
+                witness_pending(body.cancelled(), ready).await;
+                body.checkpoint().expect_err("closing cancels the body");
+                yield_now().await;
+                body_events.lock().unwrap().push("body-done");
+            })
+            .unwrap();
+        parked.recv(&cx).await.unwrap();
+
+        let first_events = Arc::clone(&events);
+        child
+            .defer_sync(move || first_events.lock().unwrap().push("first"))
+            .await
+            .unwrap();
+        let (ready, mut finalizer_parked) = oneshot::channel();
+        let (resume, mut resumed) = oneshot::channel();
+        let async_events = Arc::clone(&events);
+        child
+            .defer_async(async move {
+                let cleanup = Cx::current().unwrap();
+                assert_eq!(cleanup.region_id(), region_id);
+                assert_ne!(cleanup.task_id(), principal_id);
+                cleanup
+                    .checkpoint()
+                    .expect("cleanup uses its own masked task");
+                async_events.lock().unwrap().push("async-start");
+                witness_pending(resumed.recv(&cleanup), ready)
+                    .await
+                    .unwrap();
+                async_events.lock().unwrap().push("async-end");
+            })
+            .await
+            .unwrap();
+        let last_events = Arc::clone(&events);
+        child
+            .defer_sync(move || {
+                let cleanup = Cx::current().unwrap();
+                assert_eq!(cleanup.region_id(), region_id);
+                assert_ne!(cleanup.task_id(), principal_id);
+                cleanup
+                    .checkpoint()
+                    .expect("synchronous cleanup has a masked task");
+                last_events.lock().unwrap().push("last");
+            })
+            .await
+            .unwrap();
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "admission is not execution"
+        );
+
+        let mut closer = cx.spawn(move |_| child.close()).unwrap();
+        finalizer_parked.recv(&cx).await.unwrap();
+        assert_eq!(
+            *events.lock().unwrap(),
+            ["body-done", "last", "async-start"]
+        );
+        resume.send_blocking(()).unwrap();
+        closer.join(&cx).await.unwrap().unwrap();
+        assert_eq!(
+            *events.lock().unwrap(),
+            ["body-done", "last", "async-start", "async-end", "first"]
+        );
+    }
+
+    #[test]
+    fn finalizers_run_once_in_lifo_order_after_body_drain() {
+        native(ordered_cleanup);
+    }
+
+    async fn cancelled_close(cx: Cx, _: bool) {
+        let (ready, mut closing) = oneshot::channel();
+        let (observed, mut cancelled) = oneshot::channel();
+        let (cleanup_ready, mut cleanup_parked) = oneshot::channel();
+        let (resume, mut resumed) = oneshot::channel();
+        let completed = Arc::new(AtomicBool::new(false));
+        let owner_completed = Arc::clone(&completed);
+        let cleanup_completed = Arc::new(AtomicBool::new(false));
+        let finalizer_completed = Arc::clone(&cleanup_completed);
+        let mut owner = cx
+            .spawn(move |owner| async move {
+                let child = owner
+                    .open_child_region(ChildRegionSpec::inherit())
+                    .await
+                    .unwrap();
+                child
+                    .defer_async(async move {
+                        let cleanup = Cx::current().unwrap();
+                        cleanup.checkpoint().expect("finalizer remains masked");
+                        witness_pending(resumed.recv(&cleanup), cleanup_ready)
+                            .await
+                            .unwrap();
+                        cleanup
+                            .checkpoint()
+                            .expect("owner cancellation does not cancel cleanup");
+                        finalizer_completed.store(true, Ordering::SeqCst);
+                    })
+                    .await
+                    .unwrap();
+                let mut close = pin!(child.close());
+                let mut ready = Some(ready);
+                let mut observed = Some(observed);
+                poll_fn(|task| {
+                    if owner.is_cancel_requested()
+                        && let Some(observed) = observed.take()
+                    {
+                        owner
+                            .checkpoint()
+                            .expect_err("acknowledge the real owner cancellation");
+                        observed.send_blocking(()).unwrap();
+                    }
+                    let result = close.as_mut().poll(task);
+                    if result.is_pending()
+                        && let Some(ready) = ready.take()
+                    {
+                        ready.send_blocking(()).unwrap();
+                    }
+                    result
+                })
+                .await
+                .unwrap();
+                owner_completed.store(true, Ordering::SeqCst);
+            })
+            .unwrap();
+        closing.recv(&cx).await.unwrap();
+        cleanup_parked.recv(&cx).await.unwrap();
+        owner.abort_with_reason(CancelReason::user("cancel a pending region close"));
+        cancelled.recv(&cx).await.unwrap();
+        assert!(!completed.load(Ordering::SeqCst));
+        assert!(!cleanup_completed.load(Ordering::SeqCst));
+        resume.send_blocking(()).unwrap();
+        let _ = owner.join(&cx).await;
+        assert!(completed.load(Ordering::SeqCst));
+        assert!(cleanup_completed.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn cancelling_a_pending_close_still_drains_async_finalizers() {
+        native(cancelled_close);
+    }
+
+    async fn refused_cleanup(cx: Cx, _: bool) {
+        let child = cx
+            .restrict::<SpawnOnly>()
+            .open_child_region(ChildRegionSpec::inherit())
+            .await
+            .unwrap();
+        let (ready, mut parked) = oneshot::channel();
+        let (observed, mut cancelled) = oneshot::channel();
+        let gate: Gate = Arc::new((AtomicBool::new(false), Mutex::new(None)));
+        let body_gate = Arc::clone(&gate);
+        let _body = child
+            .cx()
+            .spawn(move |body| async move {
+                witness_pending(body.cancelled(), ready).await;
+                body.checkpoint()
+                    .expect_err("body witnesses region closing");
+                observed.send_blocking(()).unwrap();
+                Released(body_gate).await;
+            })
+            .unwrap();
+        parked.recv(&cx).await.unwrap();
+        child
+            .cancel(CancelReason::user("refuse late cleanup"))
+            .unwrap();
+        cancelled.recv(&cx).await.unwrap();
+
+        let invoked = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let (done, mut destroyed) = oneshot::channel();
+        let capture = Dropped {
+            count: Arc::clone(&dropped),
+            notify: Some(done),
+            restricted: true,
+        };
+        let sync_invoked = Arc::clone(&invoked);
+        let error = child
+            .defer_sync(move || {
+                sync_invoked.fetch_add(1, Ordering::SeqCst);
+                drop(capture);
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, ChildRegionError::Create(RegionCreateError::ParentClosed { region, .. }) if region == child.region_id())
+        );
+        destroyed.recv(&cx).await.unwrap();
+
+        let (done, mut destroyed) = oneshot::channel();
+        let capture = Dropped {
+            count: Arc::clone(&dropped),
+            notify: Some(done),
+            restricted: true,
+        };
+        let async_invoked = Arc::clone(&invoked);
+        let error = child
+            .defer_async(async move {
+                async_invoked.fetch_add(1, Ordering::SeqCst);
+                drop(capture);
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, ChildRegionError::Create(RegionCreateError::ParentClosed { region, .. }) if region == child.region_id())
+        );
+        destroyed.recv(&cx).await.unwrap();
+        assert_eq!(invoked.load(Ordering::SeqCst), 0);
+        assert_eq!(dropped.load(Ordering::SeqCst), 2);
+        release(&gate);
+        child.close().await.unwrap();
+    }
+
+    #[test]
+    fn closing_regions_refuse_finalizers_without_invoking_or_leaking_them() {
+        native(refused_cleanup);
+    }
+
+    async fn abandoned_admission(cx: Cx, current_thread: bool) {
+        let child = cx
+            .open_child_region(ChildRegionSpec::inherit())
+            .await
+            .unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let unpolled_events = Arc::clone(&events);
+        drop(child.defer_sync(move || unpolled_events.lock().unwrap().push("unpolled")));
+        let sync_events = Arc::clone(&events);
+        let mut sync_wait =
+            Box::pin(child.defer_sync(move || sync_events.lock().unwrap().push("sync")));
+        let result = poll_fn(|task| Poll::Ready(sync_wait.as_mut().poll(task))).await;
+        if current_thread {
+            assert!(
+                result.is_pending(),
+                "the request was enqueued before admission"
+            );
+        }
+        if let Poll::Ready(result) = result {
+            result.unwrap();
+        }
+        drop(sync_wait);
+        let async_events = Arc::clone(&events);
+        let mut async_wait = Box::pin(child.defer_async(async move {
+            yield_now().await;
+            async_events.lock().unwrap().push("async");
+        }));
+        let result = poll_fn(|task| Poll::Ready(async_wait.as_mut().poll(task))).await;
+        if current_thread {
+            assert!(
+                result.is_pending(),
+                "the request was enqueued before admission"
+            );
+        }
+        if let Poll::Ready(result) = result {
+            result.unwrap();
+        }
+        drop(async_wait);
+        child.close().await.unwrap();
+        assert_eq!(*events.lock().unwrap(), ["async", "sync"]);
+    }
+
+    #[test]
+    fn dropping_an_enqueued_admission_wait_keeps_region_owned_cleanup() {
+        native(abandoned_admission);
+    }
+
+    async fn capability_cleanup<Caps>(child: ChildRegion<Caps>)
+    where
+        Caps: HasSpawn + CapSetRuntimeMask + Send + Sync,
+    {
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let capture = Dropped {
+            count: Arc::clone(&dropped),
+            notify: None,
+            restricted: true,
+        };
+        child
+            .defer_sync(move || {
+                assert_spawn_only();
+                drop(capture);
+            })
+            .await
+            .unwrap();
+        let capture = Dropped {
+            count: Arc::clone(&dropped),
+            notify: None,
+            restricted: true,
+        };
+        child
+            .defer_async(async move {
+                assert_spawn_only();
+                yield_now().await;
+                assert_spawn_only();
+                drop(capture);
+            })
+            .await
+            .unwrap();
+        child
+            .cancel(CancelReason::user("cleanup retains restricted authority"))
+            .unwrap();
+        child.close().await.unwrap();
+        assert_eq!(dropped.load(Ordering::SeqCst), 2);
+    }
+
+    async fn restricted_cleanup(cx: Cx, _: bool) {
+        let child = cx
+            .restrict::<SpawnOnly>()
+            .open_child_region(ChildRegionSpec::inherit())
+            .await
+            .unwrap();
+        capability_cleanup(child).await;
+        let opening = {
+            let _restriction = Cx::push_restriction(SpawnOnly::MASK);
+            Cx::current()
+                .unwrap()
+                .open_child_region(ChildRegionSpec::inherit())
+        };
+        capability_cleanup(opening.await.unwrap()).await;
+        assert!(
+            Cx::current().unwrap().capabilities().io,
+            "cleanup restores ambient authority"
+        );
+    }
+
+    #[test]
+    fn finalizer_polls_and_destructors_preserve_type_and_runtime_capabilities() {
+        native(restricted_cleanup);
+    }
+
+    #[test]
+    fn unpolled_finalizer_capture_drop_outside_a_task_keeps_region_authority() {
+        bounded(|| {
+            let runtime = RuntimeBuilder::current_thread().build().unwrap();
+            let child = runtime.block_on(async {
+                Cx::current()
+                    .unwrap()
+                    .restrict::<SpawnOnly>()
+                    .open_child_region(ChildRegionSpec::inherit())
+                    .await
+                    .unwrap()
+            });
+            assert!(Cx::current().is_none());
+            let dropped = Arc::new(AtomicUsize::new(0));
+            let capture = Dropped {
+                count: Arc::clone(&dropped),
+                notify: None,
+                restricted: true,
+            };
+            drop(child.defer_sync(move || drop(capture)));
+            assert!(
+                Cx::current().is_none(),
+                "capture drop restores the ambient stack"
+            );
+            let capture = Dropped {
+                count: Arc::clone(&dropped),
+                notify: None,
+                restricted: true,
+            };
+            drop(child.defer_async(async move { drop(capture) }));
+            assert!(
+                Cx::current().is_none(),
+                "future drop restores the ambient stack"
+            );
+            assert_eq!(dropped.load(Ordering::SeqCst), 2);
+            runtime.block_on(child.close()).unwrap();
+            let report = runtime.shutdown_drained(Duration::from_secs(5));
+            assert_eq!(report.outcome, RootDrainOutcome::Quiescent, "{report:?}");
+        });
+    }
+}

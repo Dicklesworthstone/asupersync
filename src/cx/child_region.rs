@@ -16,6 +16,9 @@
 //!   region-tree protocol and every spawned task stays region-owned.
 //! - **Independent cancellation:** [`ChildRegion::cancel`] drives the same
 //!   request→drain→finalize protocol for this subtree only.
+//! - **Owned cleanup:** [`ChildRegion::defer_sync`] and
+//!   [`ChildRegion::defer_async`] admit cleanup through the same gateway.
+//!   Finalizers run in reverse admission order after body work drains.
 //! - **Close = quiescence:** [`ChildRegion::close`] begins the close
 //!   protocol (cancel remaining children, run finalizers) and resolves only
 //!   when the region reaches `Closed` — no live children, finalizers done.
@@ -320,6 +323,69 @@ impl<Caps> std::fmt::Debug for ChildRegion<Caps> {
     }
 }
 
+/// Restricts user cleanup without replacing the scheduler's masked cleanup
+/// context with the region's non-task spawning principal. The owned option
+/// lets destruction run inside the restriction even on admission rejection
+/// or when an unpolled registration future is abandoned.
+struct RestrictedFinalizer<T> {
+    inner: Option<T>,
+    mask: crate::cx::cap::CapMask,
+    fallback_cx: crate::cx::Cx,
+}
+
+impl<T> RestrictedFinalizer<T> {
+    fn new(inner: T, mask: crate::cx::cap::CapMask, mut fallback_cx: crate::cx::Cx) -> Self {
+        fallback_cx.runtime_mask = mask;
+        Self {
+            inner: Some(inner),
+            mask,
+            fallback_cx,
+        }
+    }
+
+    fn restrict(&self) -> crate::cx::cx::CurrentCxGuard {
+        if crate::cx::Cx::current().is_some() {
+            crate::cx::Cx::push_restriction(self.mask)
+        } else {
+            // Mailbox retirement and runtime teardown can destroy captures
+            // outside a task. An absent ambient context otherwise bypasses
+            // the I/O gate, so retain the explicit region authority there.
+            self.fallback_cx.clone().set_current_restricted()
+        }
+    }
+}
+
+impl<F: FnOnce()> RestrictedFinalizer<F> {
+    fn run(mut self) {
+        let _restriction = self.restrict();
+        self.inner.take().expect("uninvoked region finalizer")();
+    }
+}
+
+impl<F: Future> Future for RestrictedFinalizer<Pin<Box<F>>> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, task: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let _restriction = this.restrict();
+        this.inner
+            .as_mut()
+            .expect("undropped region finalizer")
+            .as_mut()
+            .poll(task)
+    }
+}
+
+impl<T> Drop for RestrictedFinalizer<T> {
+    fn drop(&mut self) {
+        if self.inner.is_none() {
+            return;
+        }
+        let _restriction = self.restrict();
+        drop(self.inner.take());
+    }
+}
+
 impl<Caps> ChildRegion<Caps> {
     pub(crate) fn from_admitted(admitted: crate::runtime::spawn_mailbox::AdmittedRegion) -> Self {
         let handles = admitted.cx.spawn_gateway_handle();
@@ -358,6 +424,90 @@ impl<Caps> ChildRegion<Caps> {
         &self.cx
     }
 
+    /// Registers synchronous cleanup owned by this region.
+    ///
+    /// `Ok(())` acknowledges admission, not execution. During orderly close,
+    /// the runtime drains body tasks and child regions before invoking each
+    /// admitted finalizer once, in reverse admission order. Synchronous and
+    /// asynchronous finalizers share that order; the next finalizer waits for
+    /// the previous one to finish. Forced runtime teardown can destroy
+    /// accepted cleanup without invoking it. A synchronous callback must not
+    /// block the runtime worker.
+    ///
+    /// Admission does not observe the caller's cancellation. Dropping this
+    /// future before its first poll does not register cleanup. Once its
+    /// request has been enqueued, dropping the admission wait does not revoke
+    /// the request: the runtime still either admits the callback or rejects
+    /// and destroys it without invoking it. Rejected captures are destroyed
+    /// outside the runtime state lock.
+    ///
+    /// The callback and its captured values are invoked or destroyed with
+    /// this region's capability restrictions. During execution,
+    /// [`Cx::current`](crate::cx::Cx::current) identifies the runtime's masked
+    /// cleanup task, not the region's spawning principal.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the runtime is unavailable, the context denies spawning,
+    /// or the region has already started closing when the scheduler handles
+    /// the request. The callback is not invoked on rejection.
+    pub fn defer_sync<F>(
+        &self,
+        finalizer: F,
+    ) -> impl Future<Output = Result<(), ChildRegionError>> + '_
+    where
+        Caps: crate::cx::cap::HasSpawn + crate::cx::cap::CapSetRuntimeMask,
+        F: FnOnce() + Send + 'static,
+    {
+        let mask = self.cx.runtime_mask.intersect(Caps::MASK);
+        let finalizer = RestrictedFinalizer::new(finalizer, mask, self.cx.retype());
+        async move {
+            if !mask.has(crate::cx::cap::CapMask::SPAWN) {
+                return Err(ChildRegionError::RuntimeUnavailable);
+            }
+            self.register_sync_finalizer(move || finalizer.run()).await
+        }
+    }
+
+    /// Registers asynchronous cleanup owned by this region.
+    ///
+    /// Admission, rejection, cancellation of the admission wait, and reverse
+    /// admission order follow [`Self::defer_sync`]. The runtime polls this
+    /// future only after body tasks and child regions drain, and waits for
+    /// it before starting the next finalizer. Successful admission does not
+    /// mean that cleanup has already run or that an arbitrary future will
+    /// terminate. Cleanup remains subject to the region's shutdown budget.
+    ///
+    /// Each poll and destruction of the future preserve this region's
+    /// capability restrictions. The runtime supplies a masked cleanup task
+    /// context, available through [`Cx::current`](crate::cx::Cx::current)
+    /// inside the future. Use that context for cancel-aware cleanup, or an
+    /// operation's uninterruptible form when appropriate. Capturing a body
+    /// task's `Cx` does not clear its cancellation or turn it into a cleanup
+    /// context.
+    ///
+    /// # Errors
+    ///
+    /// Fails like [`Self::defer_sync`]. Rejected futures are destroyed without
+    /// being polled, outside the runtime state lock.
+    pub fn defer_async<F>(
+        &self,
+        finalizer: F,
+    ) -> impl Future<Output = Result<(), ChildRegionError>> + '_
+    where
+        Caps: crate::cx::cap::HasSpawn + crate::cx::cap::CapSetRuntimeMask,
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let mask = self.cx.runtime_mask.intersect(Caps::MASK);
+        let finalizer = RestrictedFinalizer::new(Box::pin(finalizer), mask, self.cx.retype());
+        async move {
+            if !mask.has(crate::cx::cap::CapMask::SPAWN) {
+                return Err(ChildRegionError::RuntimeUnavailable);
+            }
+            self.finalize_async(finalizer).await
+        }
+    }
+
     /// Attach an owned value to real finalizer work before admitting a body.
     /// The acknowledgment prevents a caller from exposing the value before
     /// the runtime accepted its lifetime. Register this before user finalizers
@@ -366,10 +516,17 @@ impl<Caps> ChildRegion<Caps> {
         &self,
         retained: T,
     ) -> Result<(), ChildRegionError> {
+        self.register_sync_finalizer(move || drop(retained)).await
+    }
+
+    async fn register_sync_finalizer<F>(&self, finalizer: F) -> Result<(), ChildRegionError>
+    where
+        F: FnOnce() + Send + 'static,
+    {
         let (complete, mut completed) = crate::channel::oneshot::channel();
         let request = crate::runtime::spawn_mailbox::RegisterRegionFinalizer::new(
             self.region_id,
-            move || drop(retained),
+            finalizer,
             complete,
         );
         self.enqueue(RegionCommand::RegisterFinalizer(request))?;
@@ -383,7 +540,6 @@ impl<Caps> ChildRegion<Caps> {
     /// Enroll asynchronous cleanup before exposing a region-owned body.
     /// Admission is acknowledged without observing the caller's cancellation;
     /// rejected futures remain owned by the mailbox until post-lock retirement.
-    #[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
     pub(crate) async fn finalize_async<F>(&self, finalizer: F) -> Result<(), ChildRegionError>
     where
         F: Future<Output = ()> + Send + 'static,

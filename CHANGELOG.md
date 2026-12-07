@@ -112,6 +112,12 @@ artifacts.
 
 ### Added
 
+- **Owned child regions can register synchronous and asynchronous cleanup.**
+  `ChildRegion::defer_sync` and `defer_async` acknowledge admission through
+  the runtime gateway. Accepted cleanup follows body and descendant drain
+  in reverse admission order, and `close()` waits for it. Callback execution,
+  future polling, and capture destruction preserve the region's capability
+  restrictions, including refused or abandoned registrations.
 - **Cancellable observation of an owned task set.**
   `JoinSet::join_next_cancellable` returns a caller's cancellation separately
   from actual member outcomes, while retaining every unfinished member and

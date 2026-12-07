@@ -1682,7 +1682,6 @@ impl RegisterRegionFinalizer {
         }
     }
 
-    #[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
     pub(crate) fn new_async(
         region_id: RegionId,
         finalizer: impl Future<Output = ()> + Send + 'static,

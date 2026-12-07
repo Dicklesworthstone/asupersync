@@ -242,6 +242,19 @@ async fn main(cx: &Cx) {
 }
 ```
 
+Owned child regions expose cleanup without access to runtime internals.
+Create one with `Cx::open_child_region`, then await `ChildRegion::defer_sync`
+or `ChildRegion::defer_async` to confirm cleanup admission. During orderly
+close, body tasks and descendant regions drain before synchronous and
+asynchronous finalizers run in reverse admission order. `ChildRegion::close`
+waits for that cleanup to retire.
+
+Cleanup keeps the region's capability restrictions. An asynchronous finalizer
+can obtain its masked cleanup context through `Cx::current()` inside the
+future; a captured body context keeps its original cancellation state.
+Admission does not guarantee that an arbitrary cleanup future will terminate,
+and cleanup remains subject to the region's shutdown budget.
+
 ### 2. Cancellation as a First-Class Protocol
 
 Cancellation is request, acknowledgement, drain, and finalization—not a silent
