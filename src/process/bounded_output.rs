@@ -3,7 +3,7 @@
 use super::{Child, Command, ExitStatus, Output, ProcessError, Stdio, cancel_drain_delay};
 use crate::cx::Cx;
 use std::future::Future;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::time::Duration;
 
 /// Maximum retained bytes for each captured output stream.
@@ -146,6 +146,42 @@ impl Command {
         let child = self.spawn_with_temporary_stdio(Stdio::Null, Stdio::Pipe, Stdio::Pipe)?;
         child.wait_with_output_bounded_async(cx, limits).await
     }
+
+    /// Feed a finite input while concurrently collecting bounded stdout/stderr.
+    ///
+    /// All three streams are temporarily piped, and the command's stored stdio
+    /// configuration is restored even if spawning fails. Input is borrowed for
+    /// the duration of the operation, never copied into an additional buffer.
+    /// Each loop advances stdin, stdout and stderr by at most one bounded chunk,
+    /// so a child that writes output before reading its input cannot fill both
+    /// pipes and deadlock this operation. Stdin closes as soon as all input has
+    /// been written, including when the input is empty.
+    ///
+    /// A child may close stdin early. Broken pipe is treated as end of input;
+    /// remaining input is discarded and output/status are still collected. A
+    /// successful result therefore does not prove that every input byte was
+    /// consumed. Check the child's status and application response when that
+    /// distinction matters.
+    ///
+    /// Output limits, cancellation, termination, reap and dropped-future
+    /// ownership are the same as [`Self::output_bounded_async`]. A pre-cancelled
+    /// context refuses before spawning. There is no implicit execution timeout.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed output-limit error after reaping the child, or a process
+    /// error for spawn, non-broken-pipe I/O, cancellation or cleanup failure.
+    pub async fn communicate_bounded_async(
+        &mut self,
+        cx: &Cx,
+        input: &[u8],
+        limits: OutputCaptureLimits,
+    ) -> Result<Output, BoundedOutputError> {
+        cx.checkpoint()
+            .map_err(|_| BoundedOutputError::Process(super::process_cancelled()))?;
+        let child = self.spawn_with_temporary_stdio(Stdio::Pipe, Stdio::Pipe, Stdio::Pipe)?;
+        child.communicate_bounded_async(cx, input, limits).await
+    }
 }
 
 impl Child {
@@ -177,7 +213,35 @@ impl Child {
         cx: &Cx,
         limits: OutputCaptureLimits,
     ) -> impl Future<Output = Result<Output, BoundedOutputError>> + '_ {
-        capture(CaptureOwner(self), cx, limits)
+        capture(CaptureOwner(self), cx, &[], limits)
+    }
+
+    /// Own this child while feeding input and collecting bounded output.
+    ///
+    /// Stdin writes and both output reads advance concurrently using the pipe
+    /// handles still owned by this child. Nonempty input requires an owned,
+    /// open piped stdin. An absent or previously taken stdin is an invalid-input
+    /// error; the child is terminated and reaped before returning that error.
+    /// Empty input simply closes any owned stdin. Taken output handles remain
+    /// outside this operation's ownership and limits.
+    ///
+    /// Input is borrowed without another allocation. Stdin closes after the
+    /// last byte, or when the child closes its read end. An early broken pipe is
+    /// not an error and does not imply that all supplied input was consumed.
+    /// The child's output and exit status are still collected.
+    ///
+    /// As with [`Self::wait_with_output_bounded_async`], termination ownership
+    /// is installed before the first poll, including for an unpolled future.
+    /// Cancellation, output overflow and other I/O failures close all owned
+    /// pipes, signal the configured target and reap the direct child. The
+    /// process identity is retained until every owned pipe is closed.
+    pub fn communicate_bounded_async<'a>(
+        self,
+        cx: &'a Cx,
+        input: &'a [u8],
+        limits: OutputCaptureLimits,
+    ) -> impl Future<Output = Result<Output, BoundedOutputError>> + 'a {
+        capture(CaptureOwner(self), cx, input, limits)
     }
 }
 
@@ -291,12 +355,16 @@ async fn terminate_and_reap(child: &mut Child) -> Result<ExitStatus, ProcessErro
 async fn capture(
     mut owner: CaptureOwner,
     cx: &Cx,
+    mut input: &[u8],
     limits: OutputCaptureLimits,
 ) -> Result<Output, BoundedOutputError> {
     let child = &mut owner.0;
+    let mut stdin = child.stdin.take();
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
-    drop(child.stdin.take());
+    if input.is_empty() {
+        stdin = None;
+    }
     let mut stdout_bytes = Vec::new();
     let mut stderr_bytes = Vec::new();
     let mut backoff_ms = 1_u64;
@@ -305,7 +373,13 @@ async fn capture(
         if cx.checkpoint().is_err() {
             break CaptureStop::Failed(super::process_cancelled());
         }
-        if stdout.is_none() && stderr.is_none() {
+        if !input.is_empty() && stdin.as_ref().is_none_or(|pipe| pipe.inner.is_none()) {
+            break CaptureStop::Failed(ProcessError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "nonempty subprocess input requires an owned open stdin pipe",
+            )));
+        }
+        if stdin.is_none() && stdout.is_none() && stderr.is_none() {
             break CaptureStop::Complete;
         }
         let mut progressed = false;
@@ -337,6 +411,42 @@ async fn capture(
                 Err(error) => break CaptureStop::Failed(ProcessError::Io(error)),
             }
         }
+        if let Some(pipe) = stdin.as_mut() {
+            let writer = pipe
+                .inner
+                .as_mut()
+                .expect("nonempty input checked the owned stdin pipe");
+            // Unix pipe writes are nonblocking. Keep the same per-pass budget
+            // as each output read instead of awaiting write_all before draining.
+            match writer.write(&input[..input.len().min(4096)]) {
+                Ok(0) => {
+                    break CaptureStop::Failed(ProcessError::Io(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "child stdin accepted no bytes",
+                    )));
+                }
+                Ok(written) => {
+                    input = &input[written..];
+                    progressed = true;
+                    if input.is_empty() {
+                        stdin = None;
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
+                    // Filters such as `head` intentionally stop consuming input.
+                    // Preserve their diagnostic output and actual exit status.
+                    input = &[];
+                    stdin = None;
+                    progressed = true;
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(error) => break CaptureStop::Failed(ProcessError::Io(error)),
+            }
+        }
         if progressed {
             backoff_ms = 1;
             crate::runtime::yield_now().await;
@@ -346,7 +456,8 @@ async fn capture(
         }
     };
 
-    // No detached reader owns a pipe after the capture decision.
+    // No detached reader or writer owns a pipe after the capture decision.
+    drop(stdin);
     drop(stdout);
     drop(stderr);
 

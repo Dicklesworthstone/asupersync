@@ -385,3 +385,265 @@ fn bounded_overflow_kills_descendant_before_reaping_exited_group_leader() {
         });
     }
 }
+
+fn communicating_child(script: &str) -> Child {
+    Command::new("sh")
+        .arg("-c")
+        .arg(script)
+        .stdin(Stdio::Pipe)
+        .stdout(Stdio::Pipe)
+        .stderr(Stdio::Pipe)
+        .spawn()
+        .unwrap()
+}
+
+#[test]
+fn bounded_communicate_drains_output_before_child_reads_large_input() {
+    for workers in [1, 2] {
+        run_native(workers, async {
+            let cx = Cx::current().expect("admitted native owner");
+            let input = vec![b'x'; 524_288];
+            // Each initial output exceeds kernel pipe capacity. A parent that
+            // awaits writing its input before reading output cannot finish.
+            let output = Command::new("sh")
+                .arg("-c")
+                .arg("head -c 131072 /dev/zero; head -c 131072 /dev/zero >&2; cat")
+                .process_group_mode(ProcessGroupMode::NewProcessGroup)
+                .signal_target(ProcessSignalTarget::ProcessGroup)
+                .communicate_bounded_async(
+                    &cx,
+                    &input,
+                    OutputCaptureLimits::new(131_072 + input.len(), 131_072),
+                )
+                .await
+                .unwrap();
+            assert!(output.status.success());
+            assert_eq!(output.stdout.len(), 131_072 + input.len());
+            assert!(output.stdout[..131_072].iter().all(|byte| *byte == 0));
+            assert_eq!(&output.stdout[131_072..], input.as_slice());
+            assert_eq!(output.stderr, vec![0; 131_072]);
+        });
+    }
+}
+
+#[test]
+fn bounded_communicate_empty_input_delivers_eof_and_keeps_exit_status() {
+    for workers in [1, 2] {
+        run_native(workers, async {
+            let cx = Cx::current().expect("admitted native owner");
+            let output = Command::new("sh")
+                .arg("-c")
+                .arg("cat; printf eof >&2; exit 7")
+                .communicate_bounded_async(&cx, &[], OutputCaptureLimits::new(0, 3))
+                .await
+                .unwrap();
+            assert!(output.stdout.is_empty());
+            assert_eq!(output.stderr, b"eof");
+            assert_eq!(output.status.code(), Some(7));
+        });
+    }
+}
+
+#[test]
+fn bounded_communicate_early_stdin_close_still_collects_diagnostics() {
+    for workers in [1, 2] {
+        run_native(workers, async {
+            let cx = Cx::current().expect("admitted native owner");
+            let input = vec![b'x'; 524_288];
+            let child = communicating_child(
+                "exec 0<&-; printf accepted; printf stopped >&2; exit 12",
+            );
+            let pid = child.id().unwrap();
+            let output = child
+                .communicate_bounded_async(&cx, &input, OutputCaptureLimits::new(8, 7))
+                .await
+                .unwrap();
+            assert_eq!(output.stdout, b"accepted");
+            assert_eq!(output.stderr, b"stopped");
+            assert_eq!(output.status.code(), Some(12));
+            assert_reaped(pid);
+        });
+    }
+}
+
+#[test]
+fn bounded_communicate_finishes_input_after_both_output_pipes_close() {
+    for workers in [1, 2] {
+        run_native(workers, async {
+            let directory = tempfile::tempdir().unwrap();
+            let input = vec![b'x'; 524_288];
+            let cx = Cx::current().expect("admitted native owner");
+            let output = Command::new("sh")
+                .arg("-c")
+                .arg("exec 1>&- 2>&-; wc -c > \"$1/count\"")
+                .arg("bounded-communicate-output-eof")
+                .arg(directory.path())
+                .communicate_bounded_async(&cx, &input, OutputCaptureLimits::new(0, 0))
+                .await
+                .unwrap();
+            assert!(output.status.success());
+            assert!(output.stdout.is_empty());
+            assert!(output.stderr.is_empty());
+            let count = std::fs::read_to_string(directory.path().join("count")).unwrap();
+            assert_eq!(count.trim().parse::<usize>().unwrap(), input.len());
+        });
+    }
+}
+
+#[test]
+fn bounded_communicate_missing_stdin_refuses_and_reaps() {
+    run_native(1, async {
+        let cx = Cx::current().expect("admitted native owner");
+        let child = piped_child("exec sleep 30");
+        let pid = child.id().unwrap();
+        let result = child
+            .communicate_bounded_async(&cx, b"input", OutputCaptureLimits::new(0, 0))
+            .await;
+        assert!(matches!(
+            result,
+            Err(BoundedOutputError::Process(ProcessError::Io(error)))
+                if error.kind() == std::io::ErrorKind::InvalidInput
+        ));
+        assert_reaped(pid);
+    });
+}
+
+#[test]
+fn bounded_communicate_overflow_terminates_with_pending_input() {
+    for workers in [1, 2] {
+        run_native(workers, async {
+            let cx = Cx::current().expect("admitted native owner");
+            let input = vec![b'x'; 524_288];
+            let child = communicating_child("printf overflow; exec sleep 30");
+            let pid = child.id().unwrap();
+            let error = child
+                .communicate_bounded_async(&cx, &input, OutputCaptureLimits::new(1, 0))
+                .await
+                .unwrap_err();
+            let BoundedOutputError::LimitExceeded(error) = error else {
+                panic!("overflow must include completed termination/reap");
+            };
+            assert_eq!(error.stream, CapturedOutputStream::Stdout);
+            assert_eq!(error.output.stdout, b"o");
+            assert_eq!(error.output.status.signal(), Some(libc::SIGKILL));
+            assert_reaped(pid);
+        });
+    }
+}
+
+#[test]
+fn bounded_communicate_cancellation_reaps_with_pending_input() {
+    for workers in [1, 2] {
+        run_native(workers, async {
+            let cx = Cx::current().expect("admitted native owner");
+            let input = vec![b'x'; 524_288];
+            let child = communicating_child("exec sleep 30");
+            let pid = child.id().unwrap();
+            let mut future = Box::pin(child.communicate_bounded_async(
+                &cx,
+                &input,
+                OutputCaptureLimits::new(0, 0),
+            ));
+            let mut polls = 0;
+            let result = poll_fn(|task| {
+                let result = future.as_mut().poll(task);
+                if result.is_pending() {
+                    polls += 1;
+                    if polls == 3 {
+                        cx.set_cancel_requested(true);
+                    }
+                    if polls <= 3 {
+                        task.waker().wake_by_ref();
+                    }
+                }
+                result
+            })
+            .await;
+            assert!(matches!(
+                result,
+                Err(BoundedOutputError::Process(ProcessError::Io(error)))
+                    if error.kind() == std::io::ErrorKind::Interrupted
+            ));
+            assert_reaped(pid);
+        });
+    }
+}
+
+#[test]
+fn bounded_communicate_drop_owns_cleanup_before_and_after_first_poll() {
+    for workers in [1, 2] {
+        run_native(workers, async {
+            let cx = Cx::current().expect("admitted native owner");
+            let input = vec![b'x'; 524_288];
+            for poll_first in [false, true] {
+                let child = communicating_child("exec sleep 30");
+                assert!(!child.kill_on_drop);
+                let pid = child.id().unwrap();
+                let mut future = Box::pin(child.communicate_bounded_async(
+                    &cx,
+                    &input,
+                    OutputCaptureLimits::new(0, 0),
+                ));
+                if poll_first {
+                    poll_fn(|task| {
+                        assert!(future.as_mut().poll(task).is_pending());
+                        Poll::Ready(())
+                    })
+                    .await;
+                }
+                drop(future);
+                wait_until(|| !Path::new(&format!("/proc/{pid}")).exists()).await;
+            }
+        });
+    }
+}
+
+#[test]
+fn bounded_communicate_refuses_precancelled_spawn_and_restores_stdio() {
+    run_native(1, async {
+        let directory = tempfile::tempdir().unwrap();
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg(": > \"$1/ran\"; cat")
+            .arg("bounded-communicate-precancel")
+            .arg(directory.path())
+            .stdin(Stdio::Pipe)
+            .stdout(Stdio::Null)
+            .stderr(Stdio::Inherit);
+        let cancelled = Cx::for_testing();
+        cancelled.set_cancel_requested(true);
+        let result = command
+            .communicate_bounded_async(&cancelled, b"input", OutputCaptureLimits::new(5, 0))
+            .await;
+        assert!(matches!(
+            result,
+            Err(BoundedOutputError::Process(ProcessError::Io(error)))
+                if error.kind() == std::io::ErrorKind::Interrupted
+        ));
+        assert!(!directory.path().join("ran").exists());
+        assert_stdio_restored(&command);
+
+        let cx = Cx::current().expect("admitted native owner");
+        let output = command
+            .communicate_bounded_async(&cx, b"input", OutputCaptureLimits::new(5, 0))
+            .await
+            .unwrap();
+        assert_eq!(output.stdout, b"input");
+        assert!(directory.path().join("ran").exists());
+        assert_stdio_restored(&command);
+
+        let mut missing = Command::new(directory.path().join("missing-executable"));
+        missing
+            .stdin(Stdio::Pipe)
+            .stdout(Stdio::Null)
+            .stderr(Stdio::Inherit);
+        assert!(matches!(
+            missing
+                .communicate_bounded_async(&cx, b"input", OutputCaptureLimits::new(5, 0))
+                .await,
+            Err(BoundedOutputError::Process(_))
+        ));
+        assert_stdio_restored(&missing);
+    });
+}
