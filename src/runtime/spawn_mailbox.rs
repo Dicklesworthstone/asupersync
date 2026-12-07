@@ -1524,6 +1524,9 @@ pub(crate) struct CreateRegionRequest {
     pub(crate) capability_budget: crate::types::CapabilityBudget,
     pub(crate) requirements: crate::types::CapabilityBudgetRequirements,
     pub(crate) priority: crate::runtime::resource_monitor::RegionPriority,
+    /// Optional direct-member resource limits, installed by the authoritative
+    /// mint before publishing any child context. None preserves legacy limits.
+    pub(crate) limits: Option<crate::record::RegionLimits>,
     /// Provisional identity for the child region's principal capability
     /// context, allocated from the mailbox id space by the producer. No
     /// task record carries it; body work spawned through the child context

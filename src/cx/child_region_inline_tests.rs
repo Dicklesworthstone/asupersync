@@ -2283,3 +2283,449 @@ mod registered_context_tests {
         close_child(&mut lab, root, child);
     }
 }
+
+// Native per-child admission integration for asupersync-bi2462.28/.29.
+mod resource_limit_tests {
+    use super::*;
+    use crate::lab::{LabConfig, LabRuntime};
+    use crate::record::RegionLimits;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    use crate::channel::{mpsc, oneshot};
+    #[cfg(not(target_arch = "wasm32"))]
+    use crate::runtime::obligation_mailbox::ObligationAdmissionError;
+    #[cfg(not(target_arch = "wasm32"))]
+    use crate::runtime::{JoinError, RootDrainOutcome, Runtime};
+    #[cfg(not(target_arch = "wasm32"))]
+    use crate::sync::Semaphore;
+    #[cfg(not(target_arch = "wasm32"))]
+    use crate::sync::semaphore::CheckedAcquireError;
+    #[cfg(not(target_arch = "wasm32"))]
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn on_native_shapes(test: impl Fn(&Runtime) + Send + 'static) {
+        let (send, receive) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                for (workers, sharded) in [(1, false), (2, false), (2, true)] {
+                    let builder = if workers == 1 {
+                        RuntimeBuilder::current_thread()
+                    } else {
+                        RuntimeBuilder::new().worker_threads(workers)
+                    };
+                    let runtime = builder.with_sharded_state(sharded).build().unwrap();
+                    test(&runtime);
+                    let report = runtime.shutdown_drained(Duration::from_secs(5));
+                    assert_eq!(report.outcome, RootDrainOutcome::Quiescent, "{report:?}");
+                    assert_eq!(report.live_tasks, 0);
+                    assert_eq!(report.pending_spawns, 0);
+                    assert_eq!(report.pending_obligations, 0);
+                    assert!(!report.has_pending_obligation_posts);
+                }
+            }));
+            let _ = send.send(result);
+        });
+        let result = receive
+            .recv_timeout(Duration::from_secs(45))
+            .expect("native child-limit scenario terminates");
+        worker.join().unwrap();
+        if let Err(payload) = result {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn native_zero_limits_refuse_the_first_task_child_and_checked_obligation() {
+        on_native_shapes(|runtime| {
+            runtime.block_on(async {
+                let parent = Cx::current().unwrap();
+                let child = parent
+                    .open_child_region_with_limits(
+                        ChildRegionSpec::inherit(),
+                        RegionLimits {
+                            max_tasks: Some(0),
+                            max_children: Some(0),
+                            ..RegionLimits::UNLIMITED
+                        },
+                    )
+                    .await
+                    .unwrap();
+                let calls = Arc::new(AtomicUsize::new(0));
+                let called = Arc::clone(&calls);
+                let mut denied = child
+                    .cx()
+                    .spawn(move |_| {
+                        called.fetch_add(1, Ordering::SeqCst);
+                        async {}
+                    })
+                    .unwrap();
+                assert!(matches!(
+                    denied.join(&parent).await,
+                    Err(JoinError::Cancelled(_))
+                ));
+                assert_eq!(
+                    calls.load(Ordering::SeqCst),
+                    0,
+                    "no factory before admission"
+                );
+                assert!(matches!(
+                    child
+                        .cx()
+                        .open_child_region(ChildRegionSpec::inherit())
+                        .await,
+                    Err(ChildRegionError::Create(
+                        RegionCreateError::ParentAtCapacity {
+                            limit: 0,
+                            live: 0,
+                            ..
+                        }
+                    ))
+                ));
+                child.close().await.unwrap();
+
+                let child = parent
+                    .open_child_region_with_limits(
+                        ChildRegionSpec::inherit(),
+                        RegionLimits {
+                            max_tasks: Some(1),
+                            max_obligations: Some(0),
+                            ..RegionLimits::UNLIMITED
+                        },
+                    )
+                    .await
+                    .unwrap();
+                let owner = child.register_context().await.unwrap();
+                let semaphore = Semaphore::new(1);
+                assert!(matches!(
+                    semaphore.try_acquire_checked(owner.cx(), 1),
+                    Err(CheckedAcquireError::Admission(
+                        ObligationAdmissionError::LimitReached { limit: 0, live: 0 }
+                    ))
+                ));
+                assert_eq!(
+                    semaphore.available_permits(),
+                    1,
+                    "refusal returns physical capacity"
+                );
+                owner.close().await.unwrap();
+                child.close().await.unwrap();
+            });
+        });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn native_child_limits_reuse_settled_credits_and_leave_nested_defaults_unlimited() {
+        on_native_shapes(|runtime| {
+            runtime.block_on(async {
+                let parent = Cx::current().unwrap();
+                let child = parent
+                    .open_child_region_with_limits(
+                        ChildRegionSpec::inherit(),
+                        RegionLimits {
+                            max_tasks: Some(1),
+                            max_children: Some(1),
+                            max_obligations: Some(1),
+                            ..RegionLimits::UNLIMITED
+                        },
+                    )
+                    .await
+                    .unwrap();
+                let owner = child.register_context().await.unwrap();
+                let mut denied = child.cx().spawn(|_| async { 99_u8 }).unwrap();
+                assert!(matches!(
+                    denied.join(&parent).await,
+                    Err(JoinError::Cancelled(_))
+                ));
+
+                let semaphore = Semaphore::new(1);
+                let permit = semaphore.try_acquire_checked(owner.cx(), 1).unwrap();
+                let (send, mut receive) = mpsc::channel(1);
+                assert!(matches!(
+                    send.try_reserve_checked(owner.cx()),
+                    Err(mpsc::CheckedSendError::Admission {
+                        error: ObligationAdmissionError::LimitReached { limit: 1, live: 1 },
+                        ..
+                    })
+                ));
+                drop(permit);
+                send.try_reserve_checked(owner.cx())
+                    .unwrap()
+                    .try_send(73_u8)
+                    .unwrap();
+                assert_eq!(receive.try_recv().unwrap(), 73);
+
+                let nested = child
+                    .cx()
+                    .open_child_region(ChildRegionSpec::inherit())
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    child
+                        .cx()
+                        .open_child_region(ChildRegionSpec::inherit())
+                        .await,
+                    Err(ChildRegionError::Create(
+                        RegionCreateError::ParentAtCapacity {
+                            limit: 1,
+                            live: 1,
+                            ..
+                        }
+                    ))
+                ));
+                // Limits count direct members. The legacy nested opening does
+                // not inherit its parent's task or obligation ceiling.
+                let first = nested.register_context().await.unwrap();
+                let second = nested.register_context().await.unwrap();
+                assert_ne!(first.cx().task_id(), second.cx().task_id());
+                let nested_semaphore = Semaphore::new(2);
+                let one = nested_semaphore.try_acquire_checked(first.cx(), 1).unwrap();
+                let two = nested_semaphore.try_acquire_checked(first.cx(), 1).unwrap();
+                drop((one, two));
+                second.close().await.unwrap();
+                first.close().await.unwrap();
+                nested.close().await.unwrap();
+
+                let replacement = child
+                    .cx()
+                    .open_child_region(ChildRegionSpec::inherit())
+                    .await
+                    .expect("quiescent child returns the parent's child slot");
+                replacement.close().await.unwrap();
+                owner.close().await.unwrap();
+                let mut replacement = child.cx().spawn(|_| async { 41_u8 }).unwrap();
+                assert_eq!(replacement.join(&parent).await.unwrap(), 41);
+                child.close().await.unwrap();
+            });
+        });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn cancellation_keeps_the_child_task_slot_until_async_cleanup_retires() {
+        on_native_shapes(|runtime| {
+            runtime.block_on(async {
+                let parent = Cx::current().unwrap();
+                let child = parent
+                    .open_child_region_with_limits(
+                        ChildRegionSpec::inherit(),
+                        RegionLimits {
+                            max_tasks: Some(1),
+                            ..RegionLimits::UNLIMITED
+                        },
+                    )
+                    .await
+                    .unwrap();
+                let (idle_sender, mut idle_receiver) = mpsc::channel::<()>(1);
+                let (started, mut start) = oneshot::channel();
+                let (cleanup, mut cleaning) = oneshot::channel();
+                let (release, mut released) = oneshot::channel();
+                let mut body = child
+                    .cx()
+                    .spawn(move |cx| async move {
+                        started.send_blocking(cx.task_id()).unwrap();
+                        assert!(matches!(
+                            idle_receiver.recv(&cx).await,
+                            Err(mpsc::RecvError::Cancelled)
+                        ));
+                        cleanup.send_blocking(()).unwrap();
+                        released.recv_uninterruptible().await.unwrap();
+                        19_u8
+                    })
+                    .unwrap();
+                let holder = start.recv(&parent).await.unwrap();
+                let inspector =
+                    runtime.task_inspector(crate::observability::TaskInspectorConfig::default());
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while inspector.inspect_task(holder).unwrap().poll_count == 0 {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "receive must return Pending"
+                    );
+                    crate::runtime::yield_now().await;
+                }
+                body.abort();
+                cleaning.recv(&parent).await.unwrap();
+                let calls = Arc::new(AtomicUsize::new(0));
+                let called = Arc::clone(&calls);
+                let mut premature = child
+                    .cx()
+                    .spawn(move |_| {
+                        called.fetch_add(1, Ordering::SeqCst);
+                        async {}
+                    })
+                    .unwrap();
+                assert!(matches!(
+                    premature.join(&parent).await,
+                    Err(JoinError::Cancelled(_))
+                ));
+                assert_eq!(calls.load(Ordering::SeqCst), 0);
+                release.send_blocking(()).unwrap();
+                assert_eq!(body.join(&parent).await.unwrap(), 19);
+                let mut replacement = child.cx().spawn(|_| async { 23_u8 }).unwrap();
+                assert_eq!(replacement.join(&parent).await.unwrap(), 23);
+                drop(idle_sender);
+                child.close().await.unwrap();
+            });
+        });
+    }
+
+    fn lab_owner(seed: u64) -> (LabRuntime, RegionId, ChildRegion) {
+        let mut lab = LabRuntime::new(LabConfig::new(seed).max_steps(4096));
+        let root = lab.state.create_root_region(Budget::INFINITE);
+        let opened = Arc::new(Mutex::new(None));
+        let publication = Arc::clone(&opened);
+        let (opener, mut joined) = lab
+            .state
+            .create_task(root, Budget::INFINITE, async move {
+                let owner = Cx::current()
+                    .unwrap()
+                    .open_child_region(ChildRegionSpec::inherit())
+                    .await
+                    .unwrap();
+                *publication.lock() = Some(owner);
+            })
+            .unwrap();
+        lab.scheduler.lock().schedule(opener, 0);
+        lab.run_until_idle();
+        assert!(joined.try_join().unwrap().is_some());
+        let owner = opened.lock().take().unwrap();
+        (lab, root, owner)
+    }
+
+    fn close_in_lab(lab: &mut LabRuntime, child: ChildRegion) {
+        let mut close = Box::pin(child.close());
+        let mut task = Context::from_waker(std::task::Waker::noop());
+        match close.as_mut().poll(&mut task) {
+            Poll::Ready(result) => result.unwrap(),
+            Poll::Pending => {
+                lab.run_until_idle();
+                assert!(matches!(
+                    close.as_mut().poll(&mut task),
+                    Poll::Ready(Ok(()))
+                ));
+            }
+        }
+    }
+
+    fn finish_lab(lab: &mut LabRuntime, root: RegionId, owner: ChildRegion) {
+        close_in_lab(lab, owner);
+        lab.state
+            .close_region_command(root, &CancelReason::user("child limits test done"));
+        lab.run_until_idle();
+        assert_eq!(lab.state.live_task_count(), 0);
+        assert_eq!(lab.state.pending_obligation_count(), 0);
+        assert_eq!(lab.state.leak_count(), 0);
+        assert!(lab.state.regions_is_empty());
+        assert!(lab.run_until_quiescent_with_report().lab_test_passed());
+    }
+
+    #[test]
+    fn lab_child_limits_are_installed_before_the_admission_slot_is_published() {
+        let (mut lab, root, owner) = lab_owner(0x34_C701);
+        let limits = RegionLimits {
+            max_tasks: Some(3),
+            max_children: Some(2),
+            max_obligations: Some(5),
+            max_heap_bytes: Some(4096),
+            ..RegionLimits::UNLIMITED
+        };
+        let mut opening = Box::pin(
+            owner
+                .cx()
+                .open_child_region_with_limits(ChildRegionSpec::inherit(), limits.clone()),
+        );
+        let mut task = Context::from_waker(std::task::Waker::noop());
+        assert!(opening.as_mut().poll(&mut task).is_pending());
+        let gateway = owner.cx().spawn_gateway_handle().unwrap();
+        let mut commands = Vec::new();
+        assert_eq!(
+            gateway
+                .mailbox()
+                .dequeue_region_commands_into(2, &mut commands),
+            1
+        );
+        let RegionCommand::Create(request) = commands.pop().unwrap() else {
+            panic!("the public opening enqueues a mint command");
+        };
+        let (slot, outcome) = lab.state.open_child_region_command(request);
+        let region = outcome.as_ref().unwrap().region_id;
+        assert!(
+            slot.is_pending(),
+            "the caller has not received its child yet"
+        );
+        assert_eq!(lab.state.region(region).unwrap().limits(), limits);
+        assert_eq!(lab.state.region(region).unwrap().task_count(), 0);
+        assert!(
+            gateway.mailbox().region_commands_are_empty(),
+            "no delayed quota command"
+        );
+        slot.publish(outcome);
+        let child = match opening.as_mut().poll(&mut task) {
+            Poll::Ready(Ok(child)) => child,
+            other => panic!("child publication must resolve the opening: {other:?}"),
+        };
+        drop(opening);
+        close_in_lab(&mut lab, child);
+        finish_lab(&mut lab, root, owner);
+    }
+
+    #[test]
+    fn dropped_limited_openings_return_parent_capacity_before_and_after_publication() {
+        for published in [false, true] {
+            let (mut lab, root, owner) = lab_owner(0x34_C702);
+            let parent = owner.region_id();
+            let opening = owner.cx().open_child_region_with_limits(
+                ChildRegionSpec::inherit(),
+                RegionLimits {
+                    max_tasks: Some(0),
+                    max_children: Some(0),
+                    max_obligations: Some(0),
+                    ..RegionLimits::UNLIMITED
+                },
+            );
+            let slot = Arc::clone(&opening.pending.as_ref().unwrap().0);
+            if published {
+                lab.run_until_idle();
+                assert!(!slot.is_pending());
+                assert_eq!(lab.state.region(parent).unwrap().child_count(), 1);
+            }
+            drop(opening);
+            lab.run_until_idle();
+            assert!(slot.take().is_none());
+            assert_eq!(lab.state.region(parent).unwrap().child_count(), 0);
+            assert_eq!(lab.state.regions_len(), 2, "only the root and owner remain");
+            finish_lab(&mut lab, root, owner);
+        }
+    }
+
+    #[test]
+    fn parent_close_refuses_a_queued_limited_opening_without_an_orphan() {
+        let (mut lab, root, owner) = lab_owner(0x34_C703);
+        let mut opening = Box::pin(owner.cx().open_child_region_with_limits(
+            ChildRegionSpec::inherit(),
+            RegionLimits {
+                max_tasks: Some(1),
+                max_obligations: Some(1),
+                ..RegionLimits::UNLIMITED
+            },
+        ));
+        lab.state.close_region_command(
+            owner.region_id(),
+            &CancelReason::user("parent closes before child admission"),
+        );
+        lab.run_until_idle();
+        let mut task = Context::from_waker(std::task::Waker::noop());
+        assert!(matches!(
+            opening.as_mut().poll(&mut task),
+            Poll::Ready(Err(ChildRegionError::Create(
+                RegionCreateError::ParentClosed { .. } | RegionCreateError::ParentNotFound(_)
+            )))
+        ));
+        drop(opening);
+        assert_eq!(lab.state.regions_len(), 1, "the closed parent minted no child");
+        finish_lab(&mut lab, root, owner);
+    }
+}

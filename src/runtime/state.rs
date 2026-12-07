@@ -6472,6 +6472,15 @@ impl RuntimeState {
             request.principal_task_id,
             request.opener_task_id,
         );
+        if let (Ok(child), Some(limits)) = (&outcome, request.limits) {
+            // Both native and lab dispatch publish the returned slot only
+            // after this command. Install limits under the same runtime-state
+            // guard, before any caller can receive the principal and submit
+            // work. A separate follow-up command would leave an admission gap.
+            self.region(child.region_id)
+                .expect("successful child mint retains its region record")
+                .set_limits(limits);
+        }
         (request.slot, outcome)
     }
 

@@ -5071,6 +5071,48 @@ impl<Caps> Cx<Caps> {
         &self,
         spec: crate::cx::child_region::ChildRegionSpec,
     ) -> crate::cx::child_region::ChildRegionOpening<Caps> {
+        self.open_child_region_request(spec, None)
+    }
+
+    /// Opens a child region with explicit resource admission limits.
+    ///
+    /// The runtime installs `limits` before publishing the child or its
+    /// principal context. Every task, nested child region, and checked
+    /// obligation admitted through the returned child therefore encounters
+    /// these limits from its first operation. There is no interval in which
+    /// the caller must configure an already usable, unlimited region.
+    ///
+    /// Limits count the child's direct members, as specified by
+    /// [`RegionLimits`](crate::record::RegionLimits). They do not impose a
+    /// subtree-wide quota or change the limits of nested regions. A
+    /// [`registered context`](crate::cx::ChildRegion::register_context)
+    /// consumes one of the child's task slots. A zero task limit permits
+    /// the region itself to open but refuses its ordinary task admissions.
+    /// `max_heap_bytes` bounds the region heap, not arbitrary Rust allocations.
+    ///
+    /// Scheduler and capability budgets, runtime wiring, cancellation, and
+    /// abandoned-opening cleanup follow [`Self::open_child_region`]. This is
+    /// an additive resource policy: that method keeps its existing unlimited
+    /// direct-member limits. These limits also apply under the lab runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same runtime, authority, and parent-admission refusals as
+    /// [`Self::open_child_region`]. Later task or checked-primitive capacity
+    /// refusals use those operations' existing error and task-result paths.
+    pub fn open_child_region_with_limits(
+        &self,
+        spec: crate::cx::child_region::ChildRegionSpec,
+        limits: crate::record::RegionLimits,
+    ) -> crate::cx::child_region::ChildRegionOpening<Caps> {
+        self.open_child_region_request(spec, Some(limits))
+    }
+
+    fn open_child_region_request(
+        &self,
+        spec: crate::cx::child_region::ChildRegionSpec,
+        limits: Option<crate::record::RegionLimits>,
+    ) -> crate::cx::child_region::ChildRegionOpening<Caps> {
         use crate::cx::child_region::{ChildRegionError, ChildRegionOpening};
         let Some(gateway) = self.handles.spawn_gateway.clone() else {
             return ChildRegionOpening::failed(ChildRegionError::NoRuntimeGateway);
@@ -5096,6 +5138,7 @@ impl<Caps> Cx<Caps> {
             ),
             requirements: spec.requirements,
             priority: spec.priority,
+            limits,
             principal_task_id,
             opener_task_id: self.task_id(),
             slot: std::sync::Arc::clone(&slot),

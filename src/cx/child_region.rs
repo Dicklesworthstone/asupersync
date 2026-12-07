@@ -61,6 +61,10 @@ use crate::types::{
 /// Every field is optional; omitted dimensions inherit the ambient context's
 /// values, and the effective scheduler budget is always the meet of parent
 /// and request, so a child can never relax its parent's constraints.
+/// Direct-member resource limits are supplied separately through
+/// [`Cx::open_child_region_with_limits`](crate::cx::Cx::open_child_region_with_limits).
+/// The ordinary opening method retains unlimited task, child, and obligation
+/// counts; these are distinct from inherited scheduler and capability budgets.
 #[derive(Debug, Clone)]
 pub struct ChildRegionSpec {
     /// Requested scheduler budget (`None` inherits the ambient budget).
