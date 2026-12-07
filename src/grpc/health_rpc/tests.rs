@@ -35,7 +35,7 @@ fn request(service: &str, token: Option<&str>) -> Request<Bytes> {
     request
 }
 
-fn check(rpc: &HealthRpcService, name: &str, token: Option<&str>) -> Result<Bytes, Status> {
+fn check(rpc: &dyn ServiceHandler, name: &str, token: Option<&str>) -> Result<Bytes, Status> {
     let cx = Cx::for_testing();
     ready(rpc.call_unary(&cx, CHECK_PATH, request(name, token), Metadata::new()))
         .map(|response| response.into_inner())
@@ -43,7 +43,7 @@ fn check(rpc: &HealthRpcService, name: &str, token: Option<&str>) -> Result<Byte
 
 type ByteStream = Pin<Box<dyn Streaming<Message = Bytes> + Send + 'static>>;
 
-fn watch(rpc: &HealthRpcService, name: &str, token: Option<&str>) -> Result<ByteStream, Status> {
+fn watch(rpc: &dyn ServiceHandler, name: &str, token: Option<&str>) -> Result<ByteStream, Status> {
     let cx = Cx::for_testing();
     ready(rpc.call_server_streaming(&cx, WATCH_PATH, request(name, token), Metadata::new()))
         .map(|stream| stream.into_parts().0)
@@ -54,6 +54,118 @@ fn next_status(stream: &mut ByteStream, task: &mut Context<'_>) -> i32 {
         Poll::Ready(Some(Ok(bytes))) => WireResponse::decode(bytes.as_ref()).unwrap().status,
         _ => panic!("expected one health update"),
     }
+}
+
+#[test]
+fn direct_registration_dispatches_authenticated_check_and_live_watch() {
+    struct Counter(AtomicUsize);
+    impl Wake for Counter {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let health = HealthService::with_auth_mode(HealthAuthMode::bearer_token("secret"));
+    health.set_status("svc", ServingStatus::Serving);
+    let server = crate::grpc::Server::builder()
+        .add_service(health.clone())
+        .build();
+    let registered = server.get_service(HealthService::NAME).unwrap().as_ref();
+    assert_eq!(
+        check(registered, "svc", None).unwrap_err().code(),
+        Code::Unauthenticated
+    );
+    assert_eq!(
+        check(registered, "svc", Some("secret")).unwrap().as_ref(),
+        b"\x08\x01"
+    );
+    let mut stream = watch(registered, "svc", Some("secret")).unwrap();
+    let counter = Arc::new(Counter(AtomicUsize::new(0)));
+    let waker = Waker::from(Arc::clone(&counter));
+    let mut task = Context::from_waker(&waker);
+    assert_eq!(next_status(&mut stream, &mut task), 1);
+    assert!(stream.as_mut().poll_next(&mut task).is_pending());
+    health.set_status("svc", ServingStatus::NotServing);
+    assert!(counter.0.load(Ordering::SeqCst) > 0);
+    assert_eq!(next_status(&mut stream, &mut task), 2);
+    assert!(stream.as_mut().poll_next(&mut task).is_pending());
+    drop(stream);
+    let wakes = counter.0.load(Ordering::SeqCst);
+    health.set_status("svc", ServingStatus::Serving);
+    assert_eq!(
+        counter.0.load(Ordering::SeqCst),
+        wakes,
+        "dropped observer retired its waiter"
+    );
+
+    let cx = Cx::for_testing();
+    cx.cancel_with(CancelKind::User, Some("cancel direct health dispatch"));
+    assert_eq!(
+        ready(registered.call_server_streaming(
+            &cx,
+            WATCH_PATH,
+            request("svc", Some("secret")),
+            Metadata::new(),
+        ))
+        .unwrap_err()
+        .code(),
+        Code::Cancelled
+    );
+}
+
+#[test]
+fn direct_registration_clones_share_capacity_and_explicit_views_are_independent() {
+    let health = HealthService::with_auth_mode(HealthAuthMode::bearer_token("secret"));
+    health.set_server_status(ServingStatus::Serving);
+    let server = crate::grpc::Server::builder()
+        .add_service(health.clone())
+        .build();
+    let second = crate::grpc::Server::builder()
+        .add_service(health.clone())
+        .build();
+    let registered = server.get_service(HealthService::NAME).unwrap().as_ref();
+    let clone = second.get_service(HealthService::NAME).unwrap().as_ref();
+    let mut streams = Vec::new();
+    for _ in 0..DEFAULT_HEALTH_RPC_MAX_WATCHES {
+        streams.push(watch(registered, "", Some("secret")).unwrap());
+    }
+    assert_eq!(
+        watch(clone, "", Some("secret")).err().unwrap().code(),
+        Code::ResourceExhausted
+    );
+    assert_eq!(
+        watch(clone, "", None).err().unwrap().code(),
+        Code::Unauthenticated
+    );
+    assert_eq!(
+        check(clone, "", Some("secret")).unwrap().as_ref(),
+        b"\x08\x01"
+    );
+
+    let explicit = health.rpc_service(1);
+    let separate = health.rpc_service(1);
+    let explicit_stream = watch(&explicit, "", Some("secret")).unwrap();
+    let separate_stream = watch(&separate, "", Some("secret")).unwrap();
+    assert_eq!(explicit.active_watches(), 1);
+    assert_eq!(separate.active_watches(), 1);
+    assert_eq!(
+        watch(&explicit.clone(), "", Some("secret"))
+            .err()
+            .unwrap()
+            .code(),
+        Code::ResourceExhausted
+    );
+
+    drop(streams.pop().unwrap());
+    let recovered = watch(clone, "", Some("secret")).unwrap();
+    drop(recovered);
+    drop(streams);
+    let final_stream = watch(registered, "", Some("secret")).unwrap();
+    drop(final_stream);
+    drop(explicit_stream);
+    drop(separate_stream);
+    assert_eq!(explicit.active_watches(), 0);
+    assert_eq!(separate.active_watches(), 0);
 }
 
 #[test]

@@ -23,17 +23,17 @@ enum WatchEvent {
 
 // Witness the real health source returning Pending; a first response alone is
 // not proof that cancellation reached a parked source. No behavior is mocked.
-struct WitnessService {
-    rpc: HealthRpcService,
+struct WitnessService<S> {
+    rpc: S,
     events: SyncSender<WatchEvent>,
     next: AtomicUsize,
 }
 
-impl NamedService for WitnessService {
+impl<S> NamedService for WitnessService<S> {
     const NAME: &'static str = HealthRpcService::NAME;
 }
 
-impl ServiceHandler for WitnessService {
+impl<S: ServiceHandler> ServiceHandler for WitnessService<S> {
     fn descriptor(&self) -> &ServiceDescriptor {
         self.rpc.descriptor()
     }
@@ -410,6 +410,74 @@ where
         observed_completion.load(Ordering::Acquire),
         "native health task did not complete assertions"
     );
+}
+
+#[test]
+fn native_direct_health_registration_checks_watches_and_drains_on_reset() {
+    for multithread in [false, true] {
+        let health = HealthService::with_auth_mode(HealthAuthMode::bearer_token("secret"));
+        health.set_status("svc", ServingStatus::Serving);
+        let (events, observed_events) = sync_channel(8);
+        let server = Arc::new(
+            Server::builder()
+                .add_service(WitnessService {
+                    rpc: health.clone(),
+                    events,
+                    next: AtomicUsize::new(1),
+                })
+                .build(),
+        );
+        let runtime = if multithread {
+            RuntimeBuilder::new().worker_threads(2).build().unwrap()
+        } else {
+            RuntimeBuilder::current_thread().build().unwrap()
+        };
+        let handle = runtime.handle().clone();
+        let completed = Arc::new(AtomicBool::new(false));
+        let observed_completion = Arc::clone(&completed);
+        runtime.block_on(runtime.handle().spawn(async move {
+            let listener = server
+                .bind_registered_streaming_http2(
+                    "127.0.0.1:0",
+                    HostPolicy::allow_all(),
+                    ServerStreamingConfig {
+                        frame_capacity: NonZeroUsize::MIN,
+                        max_frame_bytes: NonZeroUsize::new(7).unwrap(),
+                        max_trailer_bytes: 1024,
+                        terminal_timeout: Duration::from_secs(1),
+                    },
+                )
+                .await
+                .unwrap();
+            let address = listener.local_addr().unwrap();
+            let signal = listener.shutdown_signal();
+            let in_flight = listener.in_flight_requests();
+            let peer = std::thread::spawn(move || {
+                let _stop = StopOnDrop(signal);
+                let mut peer = Peer::connect(address, 65_535);
+                peer.request(1, CHECK_PATH, "svc", Some("secret"), false);
+                assert_eq!(peer.message(1), b"\x08\x01");
+                peer.finish(1, "0");
+                peer.request(3, WATCH_PATH, "svc", Some("secret"), false);
+                assert_eq!(peer.message(3), b"\x08\x01");
+                event(&observed_events, WatchEvent::Parked(1));
+                health.set_status("svc", ServingStatus::NotServing);
+                assert_eq!(peer.message(3), b"\x08\x02");
+                event(&observed_events, WatchEvent::Parked(1));
+                peer.send(3, 0, 3, &8_u32.to_be_bytes());
+                event(&observed_events, WatchEvent::Retired(1));
+                peer.request(5, CHECK_PATH, "svc", Some("secret"), false);
+                assert_eq!(peer.message(5), b"\x08\x02");
+                peer.finish(5, "0");
+            });
+            let served = listener.run_produced(&handle).await;
+            peer.join().expect("direct health wire assertions");
+            served.expect("direct health listener shutdown");
+            assert_eq!(in_flight.load(Ordering::Acquire), 0);
+            completed.store(true, Ordering::Release);
+        }));
+        assert!(observed_completion.load(Ordering::Acquire));
+    }
 }
 
 #[test]

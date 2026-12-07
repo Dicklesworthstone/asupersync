@@ -6,10 +6,13 @@
 //! # Example
 //!
 //! ```ignore
-//! use asupersync::grpc::health::{HealthService, ServingStatus};
+//! use asupersync::grpc::{HealthService, Server, ServingStatus};
+//! use asupersync::grpc::health::HealthAuthMode;
 //!
-//! // Create health service
-//! let health = HealthService::new();
+//! // Configure the credential used by health RPC callers.
+//! let health = HealthService::with_auth_mode(
+//!     HealthAuthMode::bearer_token("example-only"),
+//! );
 //!
 //! // Set service status
 //! health.set_status("my.service.Name", ServingStatus::Serving);
@@ -28,9 +31,14 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
-use super::service::{NamedService, ServiceDescriptor, ServiceHandler};
+use super::health_rpc::{DEFAULT_HEALTH_RPC_MAX_WATCHES, WatchAdmission};
+use super::service::{
+    NamedService, ServiceDescriptor, ServiceHandler, ServiceHandlerFuture, ServiceStreamingFuture,
+};
 use super::status::Status;
 use super::streaming::{Metadata, Request, Response, Streaming};
+use crate::bytes::Bytes;
+use crate::cx::Cx;
 
 /// Maximum permitted byte length of a gRPC service name passed to
 /// [`HealthService::set_status`] / [`HealthService::try_set_status`].
@@ -224,6 +232,11 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
 /// This service implements the gRPC Health Checking Protocol, allowing
 /// clients to query the health status of services.
 ///
+/// Register this service with [`super::ServerBuilder::add_service`] for
+/// authenticated protobuf Check and Watch calls. Direct registrations share
+/// a limit of [`DEFAULT_HEALTH_RPC_MAX_WATCHES`] retained Watch streams across
+/// clones. Use [`Self::rpc_service`] to select a different subscription limit.
+///
 /// # Thread Safety
 ///
 /// The service is thread-safe and can be cloned to share between handlers.
@@ -245,6 +258,8 @@ pub struct HealthService {
     version: Arc<AtomicU64>,
     /// Transport auth mode for async gRPC health entrypoints.
     auth_mode: HealthAuthMode,
+    /// Default registered Watch budget, shared by every clone of this registry.
+    rpc_admission: Arc<WatchAdmission>,
 }
 
 impl HealthService {
@@ -259,6 +274,7 @@ impl HealthService {
             next_waiter_id: Arc::new(AtomicU64::new(1)),
             version: Arc::new(AtomicU64::new(0)),
             auth_mode: HealthAuthMode::RequireAuth,
+            rpc_admission: Arc::new(WatchAdmission::new(DEFAULT_HEALTH_RPC_MAX_WATCHES)),
         }
     }
 
@@ -935,6 +951,26 @@ impl ServiceHandler for HealthService {
 
     fn method_names(&self) -> Vec<&str> {
         vec!["Check", "Watch"]
+    }
+
+    fn call_unary<'a>(
+        &'a self,
+        cx: &'a Cx,
+        path: &'a str,
+        request: Request<Bytes>,
+        _trailing_metadata: Metadata,
+    ) -> ServiceHandlerFuture<'a> {
+        super::health_rpc::call_check(self, cx, path, request)
+    }
+
+    fn call_server_streaming<'a>(
+        &'a self,
+        cx: &'a Cx,
+        path: &'a str,
+        request: Request<Bytes>,
+        _trailing_metadata: Metadata,
+    ) -> ServiceStreamingFuture<'a> {
+        super::health_rpc::call_watch(self, &self.rpc_admission, cx, path, request)
     }
 }
 

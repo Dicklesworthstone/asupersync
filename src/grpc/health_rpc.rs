@@ -1,9 +1,9 @@
 //! Callable, authenticated gRPC Health Check and Watch on registered transports.
 //!
-//! [`HealthService::rpc_service`] opts an existing health registry into real
-//! protobuf dispatch. Register the returned service with [`super::Server`] and
-//! use `bind_registered_streaming_http2` / `serve_streaming_http2` for Watch.
-//! Existing `HealthService` registration and in-process methods are unchanged.
+//! [`HealthService`] supports protobuf dispatch when registered directly with
+//! [`super::Server`]. [`HealthService::rpc_service`] creates a view with an
+//! explicit Watch capacity. Use `bind_registered_streaming_http2` or
+//! `serve_streaming_http2` to serve Watch streams.
 //!
 //! Authentication and status policy come from the supplied registry. In
 //! particular, its default requires authentication, and an unknown named Check
@@ -44,6 +44,12 @@ use std::task::{Context, Poll};
 /// metadata retain the server's own limits.
 pub const MAX_HEALTH_RPC_REQUEST_BYTES: usize = 4096;
 
+/// Maximum retained Watch streams for direct [`HealthService`] registrations.
+///
+/// Clones of one registry share this budget. An explicit
+/// [`HealthService::rpc_service`] view has its own configurable budget.
+pub const DEFAULT_HEALTH_RPC_MAX_WATCHES: usize = 64;
+
 pub(crate) const CHECK_PATH: &str = "/grpc.health.v1.Health/Check";
 const WATCH_PATH: &str = "/grpc.health.v1.Health/Watch";
 
@@ -68,7 +74,8 @@ struct WireResponse {
     status: i32,
 }
 
-struct WatchAdmission {
+#[derive(Debug)]
+pub(super) struct WatchAdmission {
     capacity: usize,
     active: AtomicUsize,
 }
@@ -76,6 +83,13 @@ struct WatchAdmission {
 struct WatchSlot(Arc<WatchAdmission>);
 
 impl WatchAdmission {
+    pub(super) fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            active: AtomicUsize::new(0),
+        }
+    }
+
     fn acquire(self: &Arc<Self>) -> Result<WatchSlot, Status> {
         let mut active = self.active.load(Ordering::Relaxed);
         loop {
@@ -130,10 +144,10 @@ impl fmt::Debug for HealthRpcService {
 impl HealthService {
     /// Expose authenticated protobuf Check/Watch through registered gRPC routing.
     ///
-    /// Register this view instead of the legacy metadata-only `HealthService`.
-    /// Both use the same registry: status and reporter changes immediately feed
-    /// existing watches. No socket, task, watch or new authentication authority
-    /// is created here. Use the server's registered streaming listener for Watch.
+    /// This view shares the registry's live status and authentication policy.
+    /// Its subscription budget is independent of direct `HealthService`
+    /// registrations and other views. Construction starts no sockets, tasks or
+    /// watches. Use the server's registered streaming listener for Watch.
     ///
     /// ```
     /// use asupersync::grpc::{HealthService, Server, ServingStatus};
@@ -153,10 +167,7 @@ impl HealthService {
     pub fn rpc_service(&self, max_watches: usize) -> HealthRpcService {
         HealthRpcService {
             health: self.clone(),
-            admission: Arc::new(WatchAdmission {
-                capacity: max_watches,
-                active: AtomicUsize::new(0),
-            }),
+            admission: Arc::new(WatchAdmission::new(max_watches)),
         }
     }
 }
@@ -262,17 +273,7 @@ impl ServiceHandler for HealthRpcService {
         request: Request<Bytes>,
         _trailing_metadata: Metadata,
     ) -> ServiceHandlerFuture<'a> {
-        Box::pin(async move {
-            checkpoint(cx)?;
-            if path != CHECK_PATH {
-                return Err(Status::unimplemented("unknown unary health method"));
-            }
-            let request = decode_request(request)?;
-            // Never call the unauthenticated in-process check() entry point.
-            let response = self.health.check_async(&request).await?;
-            checkpoint(cx)?; // A custom auth callback may cancel its owner.
-            Ok(response.map(encode_response))
-        })
+        call_check(&self.health, cx, path, request)
     }
 
     fn call_server_streaming<'a>(
@@ -282,23 +283,51 @@ impl ServiceHandler for HealthRpcService {
         request: Request<Bytes>,
         _trailing_metadata: Metadata,
     ) -> ServiceStreamingFuture<'a> {
-        Box::pin(async move {
-            checkpoint(cx)?;
-            if path != WATCH_PATH {
-                return Err(Status::unimplemented("unknown streaming health method"));
-            }
-            let request = decode_request(request)?;
-            // Authentication happens before capacity refusal, and before any
-            // watch waiter can be registered. This future creates no worker.
-            let source = self.health.watch_async(&request).await?.into_inner();
-            checkpoint(cx)?;
-            let slot = self.admission.acquire()?;
-            Ok(RegisteredServerStream::new(EncodedWatch {
-                source,
-                _slot: slot,
-            }))
-        })
+        call_watch(&self.health, &self.admission, cx, path, request)
     }
+}
+
+pub(super) fn call_check<'a>(
+    health: &'a HealthService,
+    cx: &'a Cx,
+    path: &'a str,
+    request: Request<Bytes>,
+) -> ServiceHandlerFuture<'a> {
+    Box::pin(async move {
+        checkpoint(cx)?;
+        if path != CHECK_PATH {
+            return Err(Status::unimplemented("unknown unary health method"));
+        }
+        let request = decode_request(request)?;
+        // Authenticate through the same entry point as explicit RPC views.
+        let response = health.check_async(&request).await?;
+        checkpoint(cx)?; // A custom auth callback may cancel its owner.
+        Ok(response.map(encode_response))
+    })
+}
+
+pub(super) fn call_watch<'a>(
+    health: &'a HealthService,
+    admission: &'a Arc<WatchAdmission>,
+    cx: &'a Cx,
+    path: &'a str,
+    request: Request<Bytes>,
+) -> ServiceStreamingFuture<'a> {
+    Box::pin(async move {
+        checkpoint(cx)?;
+        if path != WATCH_PATH {
+            return Err(Status::unimplemented("unknown streaming health method"));
+        }
+        let request = decode_request(request)?;
+        // Authentication precedes capacity refusal and waiter registration.
+        let source = health.watch_async(&request).await?.into_inner();
+        checkpoint(cx)?;
+        let slot = admission.acquire()?;
+        Ok(RegisteredServerStream::new(EncodedWatch {
+            source,
+            _slot: slot,
+        }))
+    })
 }
 
 // Field order retires the source's registered waiter BEFORE releasing its slot.
