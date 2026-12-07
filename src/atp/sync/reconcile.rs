@@ -35,6 +35,20 @@ pub enum BidirectionalConflict {
     AmbiguousRename,
 }
 
+/// An explicit choice for one conflicting regular file.
+///
+/// Choosing a side selects that side's observed contents, or its observed
+/// deletion in a delete/edit conflict. It does not authorize an overwrite or
+/// deletion, and it never selects a directory, rename, or conflicting subtree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
+pub enum BidirectionalFileResolution {
+    /// Keep the local observation and propagate it to the remote side.
+    KeepLocal,
+    /// Keep the remote observation and propagate it to the local side.
+    KeepRemote,
+}
+
 /// A proposed operation; no variant grants authority to modify a filesystem.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
@@ -117,6 +131,116 @@ pub struct BidirectionalSyncPlan {
 }
 
 impl BidirectionalSyncPlan {
+    /// Select explicitly reviewed sides of individual regular-file conflicts.
+    ///
+    /// Only concurrent creation, concurrent modification, and delete/edit
+    /// conflicts involving regular files are supported. Unknown paths,
+    /// non-conflicting paths, directory/type changes, renames, and choices that
+    /// cross an ancestor or case collision are refused. Unselected conflicts
+    /// remain conflicts and continue to block whole-plan application.
+    ///
+    /// All retained observations stay unchanged. The resulting copy/delete
+    /// actions still need normal destructive authorization and revalidation;
+    /// selecting an absent side is an explicit deletion proposal. This model
+    /// operation performs no effects and does not authenticate public or
+    /// deserialized plan data. Use the opaque native preparation API to apply
+    /// actual filesystem changes.
+    ///
+    /// # Errors
+    /// Returns an invalid-resolution error if any requested choice is unsafe
+    /// or does not refer to a supported file conflict in this plan.
+    pub fn with_file_conflict_resolutions(
+        self,
+        resolutions: &BTreeMap<DirectoryPath, BidirectionalFileResolution>,
+    ) -> Result<Self, BidirectionalSyncError> {
+        if resolutions.is_empty() {
+            return Ok(self);
+        }
+        let mut decisions = Decisions::new();
+        for decision in self.decisions {
+            let path = decision.path.clone();
+            if decisions.insert(path.clone(), decision).is_some() {
+                return Err(invalid_resolution(&path, "duplicate plan path"));
+            }
+        }
+        for (path, resolution) in resolutions {
+            let decision = decisions
+                .get_mut(path)
+                .ok_or_else(|| invalid_resolution(path, "path is absent from the plan"))?;
+            if !matches!(
+                decision.action,
+                BidirectionalSyncAction::Conflict {
+                    reason: BidirectionalConflict::ConcurrentCreation
+                        | BidirectionalConflict::ConcurrentModification
+                        | BidirectionalConflict::DeleteVsEdit,
+                }
+            ) {
+                return Err(invalid_resolution(
+                    path,
+                    "path is not a supported regular-file conflict",
+                ));
+            }
+            if [&decision.baseline, &decision.local, &decision.remote]
+                .into_iter()
+                .flatten()
+                .any(|entry| entry.kind != DirectoryEntryKind::File || entry.path != *path)
+            {
+                return Err(invalid_resolution(
+                    path,
+                    "file choices cannot resolve directory or entry-kind changes",
+                ));
+            }
+            decision.action = match (resolution, &decision.local, &decision.remote) {
+                (BidirectionalFileResolution::KeepLocal, Some(_), _) => {
+                    BidirectionalSyncAction::CopyLocalToRemote
+                }
+                (BidirectionalFileResolution::KeepRemote, _, Some(_)) => {
+                    BidirectionalSyncAction::CopyRemoteToLocal
+                }
+                (BidirectionalFileResolution::KeepLocal, None, Some(_)) => {
+                    BidirectionalSyncAction::DeleteRemote
+                }
+                (BidirectionalFileResolution::KeepRemote, Some(_), None) => {
+                    BidirectionalSyncAction::DeleteLocal
+                }
+                (_, None, None) => {
+                    return Err(invalid_resolution(
+                        path,
+                        "both current observations are absent",
+                    ));
+                }
+            };
+        }
+        // A previously conflicting file was absent from the projected-tree
+        // collision check. Selecting it must not bypass that protection.
+        protect_projected_case_collisions(self.path_rules, &mut decisions);
+        protect_conflicting_ancestors(&mut decisions);
+        for path in resolutions.keys() {
+            if matches!(
+                decisions[path].action,
+                BidirectionalSyncAction::Conflict { .. }
+            ) {
+                return Err(invalid_resolution(
+                    path,
+                    "selection crosses a case collision or conflicting ancestor",
+                ));
+            }
+        }
+        let resolved = Self {
+            path_rules: self.path_rules,
+            decisions: decisions.into_values().collect(),
+        };
+        if !resolved.has_conflicts() && resolved.merged_manifest().is_none() {
+            if let Some(path) = resolutions.keys().next() {
+                return Err(invalid_resolution(
+                    path,
+                    "selected projection is not a valid tree",
+                ));
+            }
+        }
+        Ok(resolved)
+    }
+
     /// Whether at least one path requires explicit conflict resolution.
     #[must_use]
     pub fn has_conflicts(&self) -> bool {
@@ -183,6 +307,21 @@ pub enum BidirectionalSyncError {
         /// Stable diagnostic explaining the refusal.
         reason: &'static str,
     },
+    /// An explicit choice does not identify a safely resolvable file conflict.
+    #[error("invalid file conflict resolution at {path}: {reason}")]
+    InvalidResolution {
+        /// Requested manifest-relative path.
+        path: DirectoryPath,
+        /// Stable diagnostic explaining the refusal.
+        reason: &'static str,
+    },
+}
+
+fn invalid_resolution(path: &DirectoryPath, reason: &'static str) -> BidirectionalSyncError {
+    BidirectionalSyncError::InvalidResolution {
+        path: path.clone(),
+        reason,
+    }
 }
 
 /// Reconcile local and remote changes against their last common inventory.
@@ -632,6 +771,183 @@ mod tests {
             .find(|decision| decision.path == path(raw))
             .unwrap()
             .action
+    }
+
+    #[test]
+    fn file_conflict_choices_preserve_observations_and_select_exact_side() {
+        use BidirectionalFileResolution::{KeepLocal, KeepRemote};
+        use BidirectionalSyncAction::{
+            CopyLocalToRemote, CopyRemoteToLocal, DeleteLocal, DeleteRemote,
+        };
+        for (before, local, remote, choice, expected, content) in [
+            (
+                None,
+                Some("left"),
+                Some("right"),
+                KeepLocal,
+                CopyLocalToRemote,
+                Some("left"),
+            ),
+            (
+                None,
+                Some("left"),
+                Some("right"),
+                KeepRemote,
+                CopyRemoteToLocal,
+                Some("right"),
+            ),
+            (
+                Some("base"),
+                Some("left"),
+                Some("right"),
+                KeepLocal,
+                CopyLocalToRemote,
+                Some("left"),
+            ),
+            (
+                Some("base"),
+                Some("left"),
+                Some("right"),
+                KeepRemote,
+                CopyRemoteToLocal,
+                Some("right"),
+            ),
+            (
+                Some("base"),
+                None,
+                Some("right"),
+                KeepLocal,
+                DeleteRemote,
+                None,
+            ),
+            (
+                Some("base"),
+                None,
+                Some("right"),
+                KeepRemote,
+                CopyRemoteToLocal,
+                Some("right"),
+            ),
+            (
+                Some("base"),
+                Some("left"),
+                None,
+                KeepLocal,
+                CopyLocalToRemote,
+                Some("left"),
+            ),
+            (
+                Some("base"),
+                Some("left"),
+                None,
+                KeepRemote,
+                DeleteLocal,
+                None,
+            ),
+        ] {
+            let plan = plan_bidirectional_sync(
+                &singleton(before),
+                &singleton(local),
+                &singleton(remote),
+            )
+            .unwrap();
+            assert!(plan.has_conflicts());
+            let original = plan.decisions[0].clone();
+            let resolved = plan
+                .with_file_conflict_resolutions(&BTreeMap::from([(path("item"), choice)]))
+                .unwrap();
+            assert_eq!(action(&resolved, "item"), expected);
+            assert_eq!(resolved.merged_manifest(), Some(singleton(content)));
+            assert_eq!(resolved.decisions[0].baseline, original.baseline);
+            assert_eq!(resolved.decisions[0].local, original.local);
+            assert_eq!(resolved.decisions[0].remote, original.remote);
+            assert_eq!(
+                resolved.has_destructive_actions(),
+                matches!(expected, DeleteLocal | DeleteRemote)
+                    || (local.is_some() && remote.is_some())
+            );
+        }
+    }
+
+    #[test]
+    fn partial_file_choices_preserve_other_conflicts_and_reject_nonconflicts() {
+        let base = inventory(Vec::new());
+        let local = inventory(vec![file("a", "left-a"), file("b", "left-b")]);
+        let remote = inventory(vec![file("a", "right-a"), file("b", "right-b")]);
+        let plan = plan_bidirectional_sync(&base, &local, &remote).unwrap();
+        let empty = plan
+            .clone()
+            .with_file_conflict_resolutions(&BTreeMap::new())
+            .unwrap();
+        assert_eq!(empty, plan);
+        let selection = BTreeMap::from([(path("a"), BidirectionalFileResolution::KeepLocal)]);
+        let partial = plan.with_file_conflict_resolutions(&selection).unwrap();
+        assert_eq!(
+            action(&partial, "a"),
+            BidirectionalSyncAction::CopyLocalToRemote
+        );
+        assert!(partial.has_conflicts());
+        assert!(partial.merged_manifest().is_none());
+        assert!(matches!(
+            partial.clone().with_file_conflict_resolutions(&selection),
+            Err(BidirectionalSyncError::InvalidResolution { .. })
+        ));
+        assert!(matches!(
+            partial.with_file_conflict_resolutions(&BTreeMap::from([(
+                path("missing"),
+                BidirectionalFileResolution::KeepRemote,
+            )])),
+            Err(BidirectionalSyncError::InvalidResolution { .. })
+        ));
+    }
+
+    #[test]
+    fn file_choices_cannot_select_directory_type_changes_or_renames() {
+        let selection = BTreeMap::from([(path("item"), BidirectionalFileResolution::KeepLocal)]);
+        let structural = plan_bidirectional_sync(
+            &singleton(Some("base")),
+            &inventory(vec![directory("item")]),
+            &singleton(Some("edited")),
+        )
+        .unwrap();
+        assert!(matches!(
+            structural.with_file_conflict_resolutions(&selection),
+            Err(BidirectionalSyncError::InvalidResolution { .. })
+        ));
+        let renamed = plan_bidirectional_sync(
+            &inventory(vec![identified(file("item", "base"), "identity")]),
+            &inventory(vec![identified(file("moved", "base"), "identity")]),
+            &inventory(vec![identified(file("item", "edited"), "identity")]),
+        )
+        .unwrap();
+        assert!(matches!(
+            renamed.with_file_conflict_resolutions(&selection),
+            Err(BidirectionalSyncError::InvalidResolution { .. })
+        ));
+    }
+
+    #[test]
+    fn file_choice_cannot_introduce_a_projected_case_collision() {
+        let mut base = inventory(vec![file("A", "base")]);
+        let mut local = inventory(vec![file("A", "edited")]);
+        let mut remote = inventory(vec![file("a", "independent")]);
+        for manifest in [&mut base, &mut local, &mut remote] {
+            manifest.path_rules.case_sensitive = false;
+        }
+        let plan = plan_bidirectional_sync(&base, &local, &remote).unwrap();
+        assert!(matches!(
+            action(&plan, "A"),
+            BidirectionalSyncAction::Conflict {
+                reason: BidirectionalConflict::DeleteVsEdit,
+            }
+        ));
+        assert!(matches!(
+            plan.with_file_conflict_resolutions(&BTreeMap::from([(
+                path("A"),
+                BidirectionalFileResolution::KeepLocal,
+            )])),
+            Err(BidirectionalSyncError::InvalidResolution { .. })
+        ));
     }
 
     #[test]

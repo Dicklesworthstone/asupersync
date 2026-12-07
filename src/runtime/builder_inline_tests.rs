@@ -3007,12 +3007,8 @@ fn caller_driven_preset_keeps_the_worker_idle_until_the_caller_drives_it() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn caller_driven_preset_refuses_incompatible_worker_and_helper_configuration() {
+fn caller_driven_preset_validates_worker_and_helper_configuration() {
     let attempts = [
-        (
-            "worker_threads",
-            RuntimeBuilder::caller_driven().worker_threads(0),
-        ),
         (
             "worker_threads",
             RuntimeBuilder::caller_driven().worker_threads(2),
@@ -3041,6 +3037,13 @@ fn caller_driven_preset_refuses_incompatible_worker_and_helper_configuration() {
             "{setting}: {error}"
         );
     }
+
+    let normalized = RuntimeBuilder::caller_driven()
+        .worker_threads(0)
+        .build()
+        .expect("zero workers still normalize to one");
+    assert_eq!(normalized.config().worker_threads, 1);
+    assert_eq!(normalized.thread_census().worker_thread_handles, 0);
 }
 
 #[test]

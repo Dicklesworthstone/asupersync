@@ -601,7 +601,7 @@ fn refuse_caller_driven_thread_config(
     resource_sampling: Option<Duration>,
 ) -> Result<(), Error> {
     let mut refused: Vec<&str> = Vec::new();
-    if config.worker_threads != 1 {
+    if config.worker_threads > 1 {
         refused.push("worker_threads (caller-driven execution requires exactly one worker)");
     }
     if config
@@ -4286,8 +4286,9 @@ impl RuntimeBuilder {
     /// [`BlockingAdmissionPolicy::Forbidden`] with
     /// [`Self::blocking_admission_policy`].
     ///
-    /// Exactly one worker is required. [`Self::build`] rejects other worker
-    /// counts, background I/O, deadline monitoring, resource sampling, and
+    /// Exactly one worker is required after the usual zero-to-one worker-count
+    /// normalization. [`Self::build`] rejects larger counts, background I/O,
+    /// deadline monitoring, resource sampling, and
     /// worker-thread start/stop hooks rather than starting helper threads or
     /// ignoring those options. This preset is available on native targets.
     ///

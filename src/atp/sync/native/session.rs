@@ -5,9 +5,10 @@ use super::{
     NativeDirectorySnapshot, NativeDirectorySyncReport, NativePlanBaseline,
     PreparedNativeDirectorySync, Stamp, apply, checkpoint, prepare_native_directory_owned, refused,
 };
-use crate::atp::sync::DestructiveAuthorization;
+use crate::atp::sync::{BidirectionalFileResolution, DestructiveAuthorization, DirectoryPath};
 use crate::cx::Cx;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -319,6 +320,26 @@ pub struct PreparedNativeDirectorySessionSync<'a> {
 }
 
 impl PreparedNativeDirectorySessionSync<'_> {
+    /// Select reviewed sides of individual regular-file conflicts.
+    ///
+    /// This keeps the session's exclusive lease and captured root observations.
+    /// The review ID binds the selections, so a review of different choices
+    /// cannot authorize this plan. Unselected conflicts continue to block
+    /// application, and selecting a side grants no overwrite/deletion authority.
+    /// Successful application advances history only after both actual trees
+    /// converge and the usual durable baseline publication completes.
+    ///
+    /// # Errors
+    /// Refuses unknown, non-conflicting, already selected, or structural paths;
+    /// see [`PreparedNativeDirectorySync::with_file_conflict_resolutions`].
+    pub fn with_file_conflict_resolutions(
+        mut self,
+        resolutions: &BTreeMap<DirectoryPath, BidirectionalFileResolution>,
+    ) -> Result<Self, NativeDirectoryError> {
+        self.prepared = self.prepared.with_file_conflict_resolutions(resolutions)?;
+        Ok(self)
+    }
+
     /// Existing deterministic three-way decisions, including unresolved conflicts.
     #[must_use]
     pub fn preview(&self) -> &BidirectionalSyncPlan {

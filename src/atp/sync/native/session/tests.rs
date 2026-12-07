@@ -266,6 +266,162 @@ fn native_session_restart_preserves_bidirectional_edit_and_subtree_deletion_hist
 }
 
 #[test]
+fn native_session_file_conflict_choices_bind_review_and_quarantine_both_losers() {
+    for workers in [1, 2] {
+        native(workers, |cx| async move {
+            let roots = Roots::new("file-choices");
+            fs::write(roots.local.join("a"), b"local a").unwrap();
+            fs::write(roots.local.join("b"), b"local b").unwrap();
+            fs::write(roots.remote.join("a"), b"remote a").unwrap();
+            fs::write(roots.remote.join("b"), b"remote b").unwrap();
+            let path = |name| DirectoryPath::normalize(name, Default::default()).unwrap();
+            let local_choice =
+                BTreeMap::from([(path("a"), BidirectionalFileResolution::KeepLocal)]);
+            let remote_choice =
+                BTreeMap::from([(path("b"), BidirectionalFileResolution::KeepRemote)]);
+            let mut choices = local_choice.clone();
+            choices.extend(remote_choice.clone());
+            let mut session = roots.create(&cx).await;
+            let original = session.prepare(&cx).await.unwrap();
+            let original_review = original.review_id().to_owned();
+            let original_attempt = original.plan_id().to_owned();
+            let unchanged = original
+                .with_file_conflict_resolutions(&BTreeMap::new())
+                .unwrap();
+            assert_eq!(unchanged.review_id(), original_review);
+            assert_eq!(unchanged.plan_id(), original_attempt);
+            let selected = unchanged.with_file_conflict_resolutions(&choices).unwrap();
+            let reviewed = selected.review_id().to_owned();
+            let attempt = selected.plan_id().to_owned();
+            assert_ne!(reviewed, original_review);
+            assert_ne!(attempt, original_attempt);
+            assert!(!selected.preview().has_conflicts());
+            drop(selected);
+
+            let selected = session
+                .prepare(&cx)
+                .await
+                .unwrap()
+                .with_file_conflict_resolutions(&remote_choice)
+                .unwrap()
+                .with_file_conflict_resolutions(&local_choice)
+                .unwrap();
+            assert_eq!(selected.review_id(), reviewed, "choice batching is canonical");
+            assert_ne!(
+                selected.plan_id(),
+                attempt,
+                "attempts retain separate recovery jobs"
+            );
+            let refused = selected
+                .apply(
+                    &cx,
+                    DestructiveAuthorization {
+                        dry_run: false,
+                        ..DestructiveAuthorization::default()
+                    },
+                    &roots.staging,
+                )
+                .await
+                .unwrap();
+            assert!(!refused.sync.complete);
+            assert!(refused.sync.failure.is_some());
+            assert!(refused.sync.staging_directory.is_none());
+            assert_eq!(
+                session.generation(),
+                0,
+                "selection grants no overwrite authority"
+            );
+            assert_eq!(fs::read(roots.local.join("b")).unwrap(), b"local b");
+            assert_eq!(fs::read(roots.remote.join("a")).unwrap(), b"remote a");
+            drop(session);
+
+            let mut session = roots.reopen(&cx).await;
+            let selected = session
+                .prepare(&cx)
+                .await
+                .unwrap()
+                .with_file_conflict_resolutions(&choices)
+                .unwrap();
+            assert_eq!(
+                selected.review_id(),
+                reviewed,
+                "review survives reopening history"
+            );
+            let report = selected
+                .apply(&cx, authorized(), &roots.staging)
+                .await
+                .unwrap();
+            durable(&report, 1);
+            for root in [&roots.local, &roots.remote] {
+                assert_eq!(fs::read(root.join("a")).unwrap(), b"local a");
+                assert_eq!(fs::read(root.join("b")).unwrap(), b"remote b");
+            }
+            for (name, original) in [("a", b"remote a".as_slice()), ("b", b"local b".as_slice())] {
+                let receipt = report
+                    .sync
+                    .actions
+                    .iter()
+                    .find(|item| item.path.as_str() == name)
+                    .unwrap();
+                assert!(receipt.durable);
+                assert_eq!(
+                    fs::read(receipt.quarantine_path.as_ref().unwrap()).unwrap(),
+                    original
+                );
+            }
+            drop(session);
+            let mut session = roots.reopen(&cx).await;
+            assert_eq!(session.generation(), 1);
+            assert!(session.prepare(&cx).await.unwrap().preview().is_noop());
+        });
+    }
+}
+
+#[test]
+fn native_session_resolved_conflict_still_revalidates_each_root_before_effects() {
+    for change_local in [false, true] {
+        native(2, move |cx| async move {
+            let roots = Roots::new("stale-file-choice");
+            fs::write(roots.local.join("file"), b"left").unwrap();
+            fs::write(roots.remote.join("file"), b"right").unwrap();
+            let path = DirectoryPath::normalize("file", Default::default()).unwrap();
+            let choices = BTreeMap::from([(path, BidirectionalFileResolution::KeepLocal)]);
+            let mut session = roots.create(&cx).await;
+            let selected = session
+                .prepare(&cx)
+                .await
+                .unwrap()
+                .with_file_conflict_resolutions(&choices)
+                .unwrap();
+            let changed = if change_local {
+                &roots.local
+            } else {
+                &roots.remote
+            };
+            fs::write(changed.join("file"), b"changed after review").unwrap();
+            let report = selected
+                .apply(&cx, authorized(), &roots.staging)
+                .await
+                .unwrap();
+            assert!(!report.sync.complete);
+            assert!(report.sync.failure.is_some());
+            assert!(report.sync.staging_directory.is_none());
+            assert_eq!(session.generation(), 0);
+            assert_eq!(
+                fs::read(changed.join("file")).unwrap(),
+                b"changed after review"
+            );
+            if change_local {
+                assert_eq!(fs::read(roots.remote.join("file")).unwrap(), b"right");
+            } else {
+                assert_eq!(fs::read(roots.local.join("file")).unwrap(), b"left");
+            }
+            assert_eq!(fs::read_dir(&roots.staging).unwrap().count(), 0);
+        });
+    }
+}
+
+#[test]
 fn native_session_review_id_survives_reopen_and_binds_contents_and_history() {
     for workers in [1, 2] {
         native(workers, |cx| async move {

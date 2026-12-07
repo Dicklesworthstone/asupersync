@@ -744,6 +744,259 @@ fn local_sync_conflict_preserves_both_versions_and_blocks_unrelated_copy() {
 }
 
 #[test]
+fn local_sync_file_selections_are_reviewed_and_keep_each_displaced_version() {
+    let fixture = Fixture::new("reviewed-file-resolutions");
+    fs::write(fixture.local.join("right.txt"), b"original right").unwrap();
+    fixture.establish("left.txt", b"original left");
+    fs::write(fixture.local.join("left.txt"), b"local left").unwrap();
+    fs::write(fixture.remote.join("left.txt"), b"remote left").unwrap();
+    fs::write(fixture.local.join("right.txt"), b"local right").unwrap();
+    fs::write(fixture.remote.join("right.txt"), b"remote right").unwrap();
+    let state = fixture.state_bytes();
+    let staging = directory_entries(&fixture.staging);
+
+    let unresolved = fixture.plan(&[]).success_json();
+    assert_eq!(unresolved["has_conflicts"], true);
+    let selected = fixture
+        .plan(&["--prefer-local", "left.txt", "--prefer-remote", "right.txt"])
+        .success_json();
+    assert_plan(&selected, &fixture, 1);
+    assert_eq!(selected["has_conflicts"], false);
+    assert_eq!(selected["has_destructive_actions"], true);
+    assert_eq!(selected["file_conflict_resolutions"]["left.txt"], "KeepLocal");
+    assert_eq!(selected["file_conflict_resolutions"]["right.txt"], "KeepRemote");
+    assert_eq!(
+        decision(&selected, "left.txt").action,
+        BidirectionalSyncAction::CopyLocalToRemote
+    );
+    assert_eq!(
+        decision(&selected, "right.txt").action,
+        BidirectionalSyncAction::CopyRemoteToLocal
+    );
+    assert_ne!(selected["review_id"], unresolved["review_id"]);
+    let approved = selected["review_id"].as_str().unwrap();
+    let reordered = fixture
+        .plan(&["--prefer-remote", "right.txt", "--prefer-local", "left.txt"])
+        .success_json();
+    assert_eq!(reordered["review_id"], approved);
+    assert_eq!(decisions(&reordered), decisions(&selected));
+
+    // An approval binds the selected winner as well as the two inventories.
+    // Changing one choice or omitting it must not apply a different plan.
+    for selections in [
+        &["--prefer-remote", "left.txt", "--prefer-remote", "right.txt"][..],
+        &["--prefer-local", "left.txt"][..],
+    ] {
+        let mut flags = vec![
+            "--approve-review",
+            approved,
+            "--allow-overwrite",
+            "--allow-permission-change",
+        ];
+        flags.extend_from_slice(selections);
+        assert_review_refused(&fixture.apply(&flags), &fixture, approved, 1);
+    }
+    let refused = fixture
+        .apply(&[
+            "--approve-review",
+            approved,
+            "--prefer-local",
+            "left.txt",
+            "--prefer-remote",
+            "right.txt",
+        ])
+        .failure_json();
+    assert_refused_before_effects(&refused, &fixture, 1);
+    assert_eq!(refused["review_id"], approved);
+    for (root, name, contents) in [
+        (&fixture.local, "left.txt", &b"local left"[..]),
+        (&fixture.remote, "left.txt", &b"remote left"[..]),
+        (&fixture.local, "right.txt", &b"local right"[..]),
+        (&fixture.remote, "right.txt", &b"remote right"[..]),
+    ] {
+        assert_eq!(fs::read(root.join(name)).unwrap(), contents);
+    }
+    assert_eq!(fixture.state_bytes(), state);
+    assert_eq!(directory_entries(&fixture.staging), staging);
+
+    let applied = fixture
+        .apply(&[
+            "--approve-review",
+            approved,
+            "--prefer-local",
+            "left.txt",
+            "--prefer-remote",
+            "right.txt",
+            "--allow-overwrite",
+            "--allow-permission-change",
+        ])
+        .success_json();
+    assert_durable(&applied, &fixture, 2);
+    assert_eq!(applied["review_id"], approved);
+    assert_eq!(decisions(&applied), decisions(&selected));
+    for root in [&fixture.local, &fixture.remote] {
+        assert_eq!(fs::read(root.join("left.txt")).unwrap(), b"local left");
+        assert_eq!(fs::read(root.join("right.txt")).unwrap(), b"remote right");
+    }
+    for (name, contents) in [
+        ("left.txt", &b"remote left"[..]),
+        ("right.txt", &b"local right"[..]),
+    ] {
+        let action = receipt(&applied, name);
+        assert_eq!(action["state"], "published");
+        assert_eq!(action["durable"], true);
+        let quarantine = Path::new(action["quarantine_path"].as_str().unwrap());
+        assert!(quarantine.starts_with(&fixture.staging));
+        assert_eq!(fs::read(quarantine).unwrap(), contents);
+    }
+    let reopened = fixture.plan(&[]).success_json();
+    assert_plan(&reopened, &fixture, 2);
+    assert!(
+        decisions(&reopened)
+            .iter()
+            .all(|item| item.action == BidirectionalSyncAction::Keep)
+    );
+}
+
+#[test]
+fn local_sync_concurrent_creation_can_select_the_remote_file() {
+    let fixture = Fixture::new("resolve-concurrent-creation");
+    fs::write(fixture.local.join("new.txt"), b"local new version").unwrap();
+    fs::write(fixture.remote.join("new.txt"), b"remote new version").unwrap();
+
+    let initialized = fixture.plan(&["--initialize"]).success_json();
+    assert_eq!(
+        decision(&initialized, "new.txt").action,
+        BidirectionalSyncAction::Conflict {
+            reason: BidirectionalConflict::ConcurrentCreation,
+        }
+    );
+    let selected = fixture
+        .plan(&["--prefer-remote", "new.txt"])
+        .success_json();
+    assert_plan(&selected, &fixture, 0);
+    assert_eq!(selected["has_conflicts"], false);
+    let approved = selected["review_id"].as_str().unwrap();
+    let applied = fixture
+        .apply(&[
+            "--approve-review",
+            approved,
+            "--prefer-remote",
+            "new.txt",
+            "--allow-overwrite",
+            "--allow-permission-change",
+        ])
+        .success_json();
+    assert_durable(&applied, &fixture, 1);
+    for root in [&fixture.local, &fixture.remote] {
+        assert_eq!(fs::read(root.join("new.txt")).unwrap(), b"remote new version");
+    }
+    let quarantine = Path::new(
+        receipt(&applied, "new.txt")["quarantine_path"]
+            .as_str()
+            .unwrap(),
+    );
+    assert!(quarantine.starts_with(&fixture.staging));
+    assert_eq!(fs::read(quarantine).unwrap(), b"local new version");
+}
+
+#[test]
+fn local_sync_selected_deletion_still_requires_consent_and_retains_the_edit() {
+    let fixture = Fixture::new("resolve-delete-versus-edit");
+    fixture.establish("shared.txt", b"common version");
+    let retained_local = fixture.root.join("retained-local-original.txt");
+    fs::rename(fixture.local.join("shared.txt"), &retained_local).unwrap();
+    fs::write(fixture.remote.join("shared.txt"), b"remote edit").unwrap();
+    let state = fixture.state_bytes();
+    let staging = directory_entries(&fixture.staging);
+
+    let unresolved = fixture.plan(&[]).success_json();
+    assert_eq!(
+        decision(&unresolved, "shared.txt").action,
+        BidirectionalSyncAction::Conflict {
+            reason: BidirectionalConflict::DeleteVsEdit,
+        }
+    );
+    let selected = fixture
+        .plan(&["--prefer-local", "shared.txt"])
+        .success_json();
+    assert_eq!(
+        decision(&selected, "shared.txt").action,
+        BidirectionalSyncAction::DeleteRemote
+    );
+    let approved = selected["review_id"].as_str().unwrap();
+    let refused = fixture
+        .apply(&["--approve-review", approved, "--prefer-local", "shared.txt"])
+        .failure_json();
+    assert_refused_before_effects(&refused, &fixture, 1);
+    assert_eq!(fixture.state_bytes(), state);
+    assert_eq!(directory_entries(&fixture.staging), staging);
+    assert!(!fixture.local.join("shared.txt").exists());
+    assert_eq!(
+        fs::read(fixture.remote.join("shared.txt")).unwrap(),
+        b"remote edit"
+    );
+
+    let applied = fixture
+        .apply(&[
+            "--approve-review",
+            approved,
+            "--prefer-local",
+            "shared.txt",
+            "--allow-delete",
+        ])
+        .success_json();
+    assert_durable(&applied, &fixture, 2);
+    assert!(!fixture.local.join("shared.txt").exists());
+    assert!(!fixture.remote.join("shared.txt").exists());
+    let action = receipt(&applied, "shared.txt");
+    assert_eq!(action["state"], "quarantined");
+    assert_eq!(action["durable"], true);
+    let quarantine = Path::new(action["quarantine_path"].as_str().unwrap());
+    assert!(quarantine.starts_with(&fixture.staging));
+    assert_eq!(fs::read(quarantine).unwrap(), b"remote edit");
+    assert_eq!(fs::read(retained_local).unwrap(), b"common version");
+    let reopened = fixture.plan(&[]).success_json();
+    assert_plan(&reopened, &fixture, 2);
+    assert!(decisions(&reopened).is_empty());
+}
+
+#[test]
+fn local_sync_duplicate_and_invalid_file_selections_refuse_before_initialization() {
+    let fixture = Fixture::new("invalid-file-resolutions");
+    fs::write(fixture.local.join("shared.txt"), b"local contents").unwrap();
+    fs::write(fixture.remote.join("shared.txt"), b"remote contents").unwrap();
+    for selections in [
+        &["--prefer-local", "shared.txt", "--prefer-local", "shared.txt"][..],
+        &["--prefer-local", "shared.txt", "--prefer-remote", "shared.txt"][..],
+        &["--prefer-local", "shared.txt", "--prefer-remote", "./shared.txt"][..],
+        &["--prefer-local", "../outside.txt"][..],
+        &["--prefer-remote", "/absolute.txt"][..],
+        &["--prefer-local", "."][..],
+    ] {
+        let mut flags = vec!["--initialize"];
+        flags.extend_from_slice(selections);
+        let invocation = fixture.plan(&flags);
+        invocation.assert_failure();
+        assert!(
+            invocation.output.stdout.is_empty(),
+            "{}",
+            invocation.describe()
+        );
+        assert!(directory_entries(&fixture.state).is_empty());
+        assert!(directory_entries(&fixture.staging).is_empty());
+        assert_eq!(
+            fs::read(fixture.local.join("shared.txt")).unwrap(),
+            b"local contents"
+        );
+        assert_eq!(
+            fs::read(fixture.remote.join("shared.txt")).unwrap(),
+            b"remote contents"
+        );
+    }
+}
+
+#[test]
 fn local_sync_overwrite_requires_each_explicit_grant_before_effects() {
     let fixture = Fixture::new("overwrite-consent");
     fs::write(fixture.local.join("retired.txt"), b"retained deleted contents").unwrap();

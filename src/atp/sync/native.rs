@@ -13,9 +13,9 @@
 //! authority. Mounted descendants on another filesystem are refused.
 
 use super::{
-    BidirectionalSyncError, BidirectionalSyncPlan, DirectoryEntryKind, DirectoryEntryMetadata,
-    DirectoryManifest, DirectoryManifestEntry, DirectoryPath, DirectorySyncError,
-    PathNormalizationRules, plan_bidirectional_sync,
+    BidirectionalFileResolution, BidirectionalSyncError, BidirectionalSyncPlan, DirectoryEntryKind,
+    DirectoryEntryMetadata, DirectoryManifest, DirectoryManifestEntry, DirectoryPath,
+    DirectorySyncError, PathNormalizationRules, plan_bidirectional_sync,
 };
 use crate::cx::Cx;
 use crate::fs::scoped::ScopedFsError;
@@ -189,9 +189,72 @@ pub struct PreparedNativeDirectorySync {
     preview: BidirectionalSyncPlan,
     review_id: String,
     plan_id: String,
+    unresolved_review_id: Option<String>,
+    file_resolutions: BTreeMap<DirectoryPath, BidirectionalFileResolution>,
 }
 
 impl PreparedNativeDirectorySync {
+    /// Select individual conflicting files without mutating either root.
+    ///
+    /// Choices refer to the exact observations in this opaque preparation.
+    /// Only regular-file creation, edit, and delete/edit conflicts can be
+    /// selected; structural and rename conflicts remain refused. Unselected
+    /// conflicts still block application. Choosing an absent side proposes
+    /// deletion, which requires the quarantined-deletion application profile.
+    ///
+    /// The stable review identity binds all choices in canonical path order,
+    /// including when they are supplied in several disjoint batches. Identical
+    /// inputs and choices reproduce the same review identity after a fresh
+    /// scan. The execution identity changes as well, preserving any previously
+    /// supplied attempt nonce. An empty choice set leaves both IDs unchanged.
+    /// Existing overwrite, permission-change, and deletion grants remain
+    /// necessary. Application revalidates both roots and retains displaced
+    /// originals in its normal quarantine.
+    ///
+    /// # Errors
+    /// Refuses unknown, already selected, or unsupported conflict paths and
+    /// selections that cross an ancestor or case collision.
+    pub fn with_file_conflict_resolutions(
+        mut self,
+        resolutions: &BTreeMap<DirectoryPath, BidirectionalFileResolution>,
+    ) -> Result<Self, NativeDirectoryError> {
+        if resolutions.is_empty() {
+            return Ok(self);
+        }
+        self.preview = self
+            .preview
+            .with_file_conflict_resolutions(resolutions)
+            .map_err(NativeDirectoryError::Plan)?;
+        let original = self
+            .unresolved_review_id
+            .get_or_insert_with(|| self.review_id.clone());
+        self.file_resolutions
+            .extend(resolutions.iter().map(|(path, choice)| (path.clone(), *choice)));
+        let mut identity = Sha256::new();
+        identity.update(b"asupersync.native-directory-file-resolution.v1\0");
+        identity.update(original.as_bytes());
+        for (path, choice) in &self.file_resolutions {
+            identity.update(path.as_str().as_bytes());
+            identity.update([0]);
+            identity.update([match choice {
+                BidirectionalFileResolution::KeepLocal => 0,
+                BidirectionalFileResolution::KeepRemote => 1,
+            }]);
+        }
+        let review_id = hex::encode(identity.finalize());
+        if self.plan_id == self.review_id {
+            self.plan_id.clone_from(&review_id);
+        } else {
+            let mut attempt = Sha256::new();
+            attempt.update(b"asupersync.native-directory-resolved-attempt.v1\0");
+            attempt.update(self.plan_id.as_bytes());
+            attempt.update(review_id.as_bytes());
+            self.plan_id = hex::encode(attempt.finalize());
+        }
+        self.review_id = review_id;
+        Ok(self)
+    }
+
     /// Read-only decisions from the existing three-way planner.
     #[must_use]
     pub fn preview(&self) -> &BidirectionalSyncPlan {
@@ -445,6 +508,8 @@ fn prepare_native_directory_owned(
         preview,
         review_id: review_id.clone(),
         plan_id: review_id,
+        unresolved_review_id: None,
+        file_resolutions: BTreeMap::new(),
     })
 }
 

@@ -1,6 +1,7 @@
 //! Persistent local reconciliation through the maintained native ATP engine.
 
 use super::atp_local_mirror::parse_review_id;
+use asupersync::atp::sync::{DirectoryPath, PathNormalizationRules};
 use asupersync::cli::{CliError, ExitCode, Output};
 use clap::{ArgAction, Args};
 use std::path::PathBuf;
@@ -26,7 +27,12 @@ use std::path::PathBuf;
     Changes to either tree or the saved common history refuse that approval before application \
     and display the fresh plan. Initialize history separately before using --approve-review. \
     Without --approve-review, --apply continues to prepare and revalidate the current changes \
-    against saved history before applying the selected grants."
+    against saved history before applying the selected grants. Resolve individual regular-file \
+    conflicts with repeatable --prefer-local PATH or --prefer-remote PATH, using paths relative \
+    to the roots. The selected side may be absent after a deletion. Repeat the same selections \
+    when applying a reviewed plan; changing or omitting a selection changes its review ID. \
+    Selections do not grant overwrite, permission-change or deletion authority. Directory \
+    and rename conflicts require separate resolution."
 )]
 pub struct LocalSyncArgs {
     /// First directory to reconcile
@@ -47,6 +53,12 @@ pub struct LocalSyncArgs {
     /// Apply only if current trees and common history match this previously reviewed ID
     #[arg(long, value_name = "REVIEW_ID", value_parser = parse_review_id, requires = "apply", conflicts_with = "initialize")]
     approve_review: Option<String>,
+    /// Resolve this regular-file conflict using the local version (repeat per path)
+    #[arg(long, value_name = "PATH", value_parser = parse_conflict_path, action = ArgAction::Append)]
+    prefer_local: Vec<DirectoryPath>,
+    /// Resolve this regular-file conflict using the remote version (repeat per path)
+    #[arg(long, value_name = "PATH", value_parser = parse_conflict_path, action = ArgAction::Append)]
+    prefer_remote: Vec<DirectoryPath>,
     /// Existing external directory in which to retain staging and recovery data
     #[arg(long, value_name = "PATH", requires = "apply")]
     staging_dir: Option<PathBuf>,
@@ -76,6 +88,11 @@ pub struct LocalSyncArgs {
     max_state_bytes: usize,
 }
 
+fn parse_conflict_path(value: &str) -> Result<DirectoryPath, String> {
+    DirectoryPath::normalize(value, PathNormalizationRules::default())
+        .map_err(|error| error.to_string())
+}
+
 pub fn run(args: &LocalSyncArgs, output: &mut Output) -> Result<(), CliError> {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
@@ -101,11 +118,13 @@ mod native {
         NativeDirectorySessionReport, NativeDirectoryStatePublication, NativeDirectorySyncSession,
     };
     use asupersync::atp::sync::{
-        BidirectionalSyncAction, BidirectionalSyncDecision, DestructiveAuthorization,
+        BidirectionalFileResolution, BidirectionalSyncAction, BidirectionalSyncDecision,
+        DestructiveAuthorization, DirectoryPath,
     };
     use asupersync::cli::Outputtable;
     use asupersync::cx::Cx;
     use asupersync::runtime::{RootDrainOutcome, RuntimeBuilder};
+    use std::collections::BTreeMap;
     use std::fmt::Write as _;
     use std::path::{Path, PathBuf};
     use std::time::Duration;
@@ -128,6 +147,7 @@ mod native {
         remote_bytes: u64,
         has_conflicts: bool,
         has_destructive_actions: bool,
+        file_conflict_resolutions: BTreeMap<DirectoryPath, BidirectionalFileResolution>,
         decisions: Vec<BidirectionalSyncDecision>,
         result: Option<ApplicationOutput>,
         application_error: Option<String>,
@@ -254,6 +274,9 @@ mod native {
                     "  Created history; initialization alone declares no common baseline.\n",
                 );
             }
+            for (path, resolution) in &self.file_conflict_resolutions {
+                let _ = writeln!(text, "  File conflict: {} => {resolution:?}", path.as_str());
+            }
             for decision in &self.decisions {
                 let authorization = if decision.is_destructive() {
                     " [explicit authorization required]"
@@ -338,6 +361,7 @@ mod native {
                 .exit_code(ExitCode::USER_ERROR)
             })?;
         }
+        let resolutions = file_conflict_resolutions(args)?;
         // Do not canonicalize away symlinks before the native engine can refuse
         // them. UTF-8 also makes every emitted recovery path exactly serializable.
         for (label, path) in [
@@ -358,7 +382,7 @@ mod native {
                     .detail(error.to_string())
                     .exit_code(ExitCode::RUNTIME_ERROR)
             })?;
-        let report = runtime.block_on(execute(args));
+        let report = runtime.block_on(execute(args, &resolutions));
         let quiescent = runtime.shutdown_drained(Duration::from_secs(30)).outcome
             == RootDrainOutcome::Quiescent;
         let stopped = runtime.shutdown_timeout(Duration::from_secs(30));
@@ -432,6 +456,31 @@ mod native {
         Ok(())
     }
 
+    fn file_conflict_resolutions(
+        args: &LocalSyncArgs,
+    ) -> Result<BTreeMap<DirectoryPath, BidirectionalFileResolution>, CliError> {
+        let mut resolutions = BTreeMap::new();
+        for (paths, resolution) in [
+            (&args.prefer_local, BidirectionalFileResolution::KeepLocal),
+            (&args.prefer_remote, BidirectionalFileResolution::KeepRemote),
+        ] {
+            for path in paths {
+                if resolutions.insert(path.clone(), resolution).is_some() {
+                    return Err(CliError::new(
+                        "atp_local_sync_resolution_arguments",
+                        "A file conflict may be selected only once",
+                    )
+                    .detail(format!(
+                        "Path '{}' was repeated in --prefer-local or --prefer-remote",
+                        path.as_str()
+                    ))
+                    .exit_code(ExitCode::USER_ERROR));
+                }
+            }
+        }
+        Ok(resolutions)
+    }
+
     fn receipt_output_error(error: std::io::Error, report: &LocalSyncOutput) -> CliError {
         // Tree effects and history publication precede output. Preserve their
         // actual receipt on stderr when stdout cannot carry it, rather than
@@ -463,7 +512,10 @@ mod native {
         .exit_code(ExitCode::USER_ERROR)
     }
 
-    async fn execute(args: &LocalSyncArgs) -> Result<LocalSyncOutput, CliError> {
+    async fn execute(
+        args: &LocalSyncArgs,
+        resolutions: &BTreeMap<DirectoryPath, BidirectionalFileResolution>,
+    ) -> Result<LocalSyncOutput, CliError> {
         let cx = Cx::current().ok_or_else(|| {
             CliError::new(
                 "atp_local_sync_context",
@@ -518,6 +570,15 @@ mod native {
                 .context("state_directory", &state_directory)
                 .suggestion("History was opened successfully; inspect it and reopen without --initialize before another attempt")
         })?;
+        let prepared = prepared
+            .with_file_conflict_resolutions(resolutions)
+            .map_err(|error| {
+                native_error("resolve_conflicts", error)
+                    .context("initialized", args.initialize)
+                    .context("baseline_generation", generation)
+                    .context("state_directory", &state_directory)
+                    .suggestion("Preview without conflict selections to inspect current conflicts; use a relative regular-file path and retain separate destructive grants")
+            })?;
         let mut report = LocalSyncOutput {
             schema_version: 1,
             command: "atp.local-sync",
@@ -535,6 +596,7 @@ mod native {
             remote_bytes: prepared.remote().total_bytes(),
             has_conflicts: prepared.preview().has_conflicts(),
             has_destructive_actions: prepared.preview().has_destructive_actions(),
+            file_conflict_resolutions: resolutions.clone(),
             decisions: prepared.preview().decisions.clone(),
             result: None,
             application_error: None,
