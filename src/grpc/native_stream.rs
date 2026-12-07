@@ -438,6 +438,7 @@ impl Keepalive {
 
 // A connected call may have already spent part of its budget dialing. Keep
 // the original absolute value AND its clock; never reconstruct it as now + TTL.
+#[derive(Clone)]
 pub(crate) struct CallDeadline {
     clock: Option<TimerDriverHandle>,
     at: Option<Time>,

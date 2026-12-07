@@ -18,6 +18,10 @@ use std::time::Instant;
 const WATCHDOG: Duration = Duration::from_secs(10);
 const PATH: &str = "/test.SharedSession/Unary";
 
+#[cfg(feature = "http2-streaming")]
+#[path = "session/upload_tests.rs"]
+mod upload;
+
 fn run_native<F, Fut>(workers: usize, test: F)
 where
     F: FnOnce(Cx, Cx, Cx) -> Fut + Send + 'static,
@@ -72,6 +76,10 @@ struct Observed {
 
 impl Peer {
     fn accept(listener: TcpListener) -> Self {
+        Self::with_settings(listener, Settings::server())
+    }
+
+    fn with_settings(listener: TcpListener, settings: Settings) -> Self {
         let until = Instant::now() + WATCHDOG;
         let mut socket = loop {
             match listener.accept() {
@@ -89,7 +97,7 @@ impl Peer {
         let mut preface = [0; 24];
         socket.read_exact(&mut preface).unwrap();
         assert_eq!(&preface, CLIENT_PREFACE);
-        let mut connection = Connection::server(Settings::server());
+        let mut connection = Connection::server(settings);
         connection.queue_initial_settings();
         let mut peer = Self {
             socket,

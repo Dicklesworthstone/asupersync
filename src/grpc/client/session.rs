@@ -1,4 +1,4 @@
-//! Typed unary and server-streaming gRPC over an owned multiplexed HTTP/2 session.
+//! Typed gRPC calls over an owned multiplexed HTTP/2 session.
 //!
 //! The existing HTTP/2 owner supplies transport, stream admission, flow control,
 //! and cancellation isolation. gRPC retains its codec, metadata, message limits,
@@ -20,6 +20,9 @@ use crate::http::body::{Body, Frame as BodyFrame};
 use crate::http::h2::Http2SessionBody;
 #[cfg(feature = "http2-streaming")]
 use crate::time::Sleep;
+
+#[cfg(feature = "http2-streaming")]
+mod upload;
 
 impl<C: Codec> GrpcClient<C> {
     /// Make a typed unary RPC on an existing shared HTTP/2 session.
@@ -260,13 +263,14 @@ impl<C: Codec> GrpcClient<C> {
                 eof: false,
                 terminal: None,
                 ready_messages: 0,
+                upload_failure: None,
             })
         })
         .await
     }
 }
 
-/// Typed response messages from one server-streaming RPC on a shared session.
+/// Typed response messages from one streaming RPC on a shared session.
 ///
 /// Poll the paired HTTP/2 driver concurrently. A paused consumer retains at
 /// most one framed gRPC message and one HTTP body chunk in this adapter, in
@@ -295,6 +299,7 @@ pub struct GrpcSessionResponseStream<C: Codec> {
     eof: bool,
     terminal: Option<Status>,
     ready_messages: usize,
+    upload_failure: Option<Arc<upload::UploadFailure>>,
 }
 
 #[cfg(feature = "http2-streaming")]
@@ -387,6 +392,13 @@ impl<C: Codec> GrpcSessionResponseStream<C> {
         {
             return Err(Status::deadline_exceeded("shared gRPC call deadline expired"));
         }
+        if let Some(status) = self
+            .upload_failure
+            .as_ref()
+            .and_then(|failure| failure.status())
+        {
+            return Err(status);
+        }
         Ok(())
     }
 
@@ -458,7 +470,18 @@ impl<C: Codec> GrpcSessionResponseStream<C> {
             let body = self.body.as_mut().expect("live session response body");
             match Pin::new(body).poll_frame(task) {
                 Poll::Pending => return Poll::Pending,
-                Poll::Ready(Some(Err(error))) => return Poll::Ready(Err(session_status(error))),
+                Poll::Ready(Some(Err(error))) => {
+                    // The independently polled driver may record a producer
+                    // failure after gate() checked it and before this body
+                    // observes HTTP's erased error. Preserve its typed status
+                    // at the point the failure is consumed as well.
+                    let status = self
+                        .upload_failure
+                        .as_ref()
+                        .and_then(|failure| failure.status())
+                        .unwrap_or_else(|| session_status(error));
+                    return Poll::Ready(Err(status));
+                }
                 Poll::Ready(Some(Ok(BodyFrame::Data(data)))) => {
                     self.response.data(false)?;
                     self.data = Some(data);
