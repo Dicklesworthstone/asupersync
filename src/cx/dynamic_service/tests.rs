@@ -18,6 +18,9 @@ mod controlled_admission_tests;
 #[path = "shared_restart_tests.rs"]
 mod shared_restart_tests;
 
+#[path = "replacement_tests.rs"]
+mod replacement_tests;
+
 fn config() -> DynamicWorkerConfig {
     DynamicWorkerConfig::new(
         ManagedRestartMode::Temporary,

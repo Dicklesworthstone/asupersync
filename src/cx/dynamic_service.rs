@@ -1,7 +1,8 @@
 //! Bounded multi-client control of a region-owned dynamic supervisor.
 //!
 //! A real controller task owns the existing [`super::DynamicSupervisor`]. Clients can
-//! admit workers or controlled trees and await different children concurrently.
+//! admit workers or controlled trees, atomically replace an admitted generation,
+//! and await different children concurrently.
 //! A pending child drain never holds a client mutex or prevents another child from being polled.
 //! Region admission itself is serialized through the existing mint protocol.
 //!
@@ -11,6 +12,10 @@
 //! Finished children occupy capacity until their result is taken; a dropped
 //! waiter never consumes it. An abandoned start is stopped and drained before
 //! its capacity is reused. Cleanup failures stay quarantined in the owner.
+//! Once replacement claims that admission, it owns the predecessor's cleanup;
+//! abandoning the original start receipt cannot stop the successor. Claimed
+//! replacements also survive abandoned observers, releasing request credit
+//! while retaining one recoverable receipt per reserved child name.
 //!
 //! The service handle, not its cloneable clients, owns shutdown. Drop requests
 //! cancellation; only `join`/`shutdown` and the enclosing region establish the
@@ -26,8 +31,8 @@ use crate::supervision::{
     ChildName, ManagedChildFactory, ManagedSupervisor, ManagedSupervisorControl,
     UnstartedManagedSupervisor,
 };
-use crate::types::{CancelReason, RegionId, TaskId};
 use crate::sync::pl::Mutex;
+use crate::types::{CancelReason, RegionId, TaskId};
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::future::{Future, poll_fn};
@@ -37,6 +42,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::task::{Context, Poll, Waker};
 
+mod replacement;
+
 /// Explicit child, request and region limits for a control service.
 #[derive(Debug, Clone)]
 pub struct DynamicServiceConfig {
@@ -44,6 +51,8 @@ pub struct DynamicServiceConfig {
     pub supervisor: DynamicSupervisorConfig,
     /// All outstanding requests across every client; must be nonzero.
     /// This is a fail-fast bound, not an unbounded queue of permit waiters.
+    /// An abandoned claimed replacement releases its observer credit; its
+    /// recoverable receipt remains bounded by the child-name reservation.
     pub max_requests: usize,
 }
 
@@ -97,6 +106,10 @@ pub enum DynamicControlError {
     /// The identity was unknown, stale, or its completion was already taken.
     #[error("unknown, stale or already reaped dynamic child")]
     StaleChild,
+    /// This name has a claimed replacement or an unconsumed replacement receipt.
+    /// Recover that receipt with `wait_replacement` before replacing again.
+    #[error("dynamic child replacement or its receipt is still pending")]
+    ReplacementPending,
     /// The authoritative dynamic owner refused admission, joining or cleanup.
     #[error("dynamic supervisor operation failed: {0}")]
     Child(#[source] Arc<DynamicSupervisorError>),
@@ -256,6 +269,7 @@ enum Response<E> {
     Started(DynamicChildId),
     ControlledStarted(DynamicChildId, ManagedSupervisorControl),
     Completed(Arc<Completion<E>>),
+    Replaced(Arc<replacement::Receipt<E>>),
 }
 
 struct Reply<E> {
@@ -373,6 +387,25 @@ enum Work<E> {
     Worker(DynamicWorkerConfig, Box<dyn ManagedChildFactory<E>>),
 }
 
+// Preserve both halves of the managed factory lifecycle when a boxed worker
+// passes through service admission. In particular, a closure forwarding only
+// start would hide the notification that no future generation can be started.
+struct WorkerFactory<E>(Box<dyn ManagedChildFactory<E>>);
+
+impl<E: 'static> ManagedChildFactory<E> for WorkerFactory<E> {
+    fn start(
+        &self,
+        cx: Cx,
+        generation: crate::supervision::ManagedGeneration,
+    ) -> crate::supervision::ManagedChildFuture<E> {
+        self.0.start(cx, generation)
+    }
+
+    fn retired(&self) {
+        self.0.retired();
+    }
+}
+
 impl<E> Work<E> {
     fn retire(self, panics: &mut ShutdownPanics) {
         match self {
@@ -388,12 +421,14 @@ enum Operation<E> {
     Ready,
     Start(ChildName, Work<E>),
     Wait(DynamicChildId),
+    Replace(DynamicChildId, Work<E>, Cx),
+    WaitReplacement(DynamicChildId),
 }
 
 impl<E> Operation<E> {
     fn retire(self, panics: &mut ShutdownPanics) {
         match self {
-            Self::Start(_, work) => work.retire(panics),
+            Self::Start(_, work) | Self::Replace(_, work, _) => work.retire(panics),
             operation => panics.run(move || drop(operation)),
         }
     }
@@ -568,6 +603,7 @@ impl<E: Send + 'static> DynamicSupervisorClient<E> {
         }
     }
     /// Submit a managed tree. Abandonment before receipt acceptance cancels/drains it.
+    /// A replacement claimed through its snapshot identity takes over that cleanup.
     pub fn start_child(
         &self,
         cx: &Cx,
@@ -588,20 +624,23 @@ impl<E: Send + 'static> DynamicSupervisorClient<E> {
     /// tree before releasing its name and capacity, including an idle deferred tree.
     /// After acceptance, use the dynamic identity to terminate the tree; retaining a
     /// control cannot prevent service shutdown or address a later tree with the same name.
+    /// A claimed replacement takes over cleanup even if this receipt is abandoned.
     pub fn start_controlled_child(
         &self,
         cx: &Cx,
         name: impl Into<ChildName>,
         supervisor: ManagedSupervisor<E>,
         pending_capacity: NonZeroUsize,
-    ) -> impl Future<
-        Output = Result<(DynamicChildId, ManagedSupervisorControl), DynamicControlError>,
-    > {
+    ) -> impl Future<Output = Result<(DynamicChildId, ManagedSupervisorControl), DynamicControlError>>
+    {
         // Guard factories before constructing the future, including an unpolled drop.
         let supervisor = UnstartedManagedSupervisor::new(supervisor);
         async move {
             let work = Work::ControlledTree(supervisor, pending_capacity);
-            match self.submit(cx, Operation::Start(name.into(), work))?.await? {
+            match self
+                .submit(cx, Operation::Start(name.into(), work))?
+                .await?
+            {
                 Response::ControlledStarted(id, control) => Ok((id, control)),
                 _ => unreachable!("request and response kinds are paired internally"),
             }
@@ -631,6 +670,9 @@ impl<E: Send + 'static> DynamicSupervisorClient<E> {
     }
     /// Take one quiescent completion. A dropped wait leaves the result in the service.
     /// Concurrent waits compete for one result; later takers receive StaleChild.
+    /// A replacement that claims this result returns ReplacementPending until
+    /// successor publication makes the old identity stale; use `wait_replacement`
+    /// with that old identity to recover its combined receipt instead.
     pub async fn wait_child(
         &self,
         cx: &Cx,
@@ -818,10 +860,19 @@ struct Record<E> {
     failure: Option<Arc<DynamicSupervisorError>>,
     forgotten_start: bool,
     stop_sent: bool,
+    // A reaped owner can still reserve its service name for an unconsumed
+    // completion or replacement receipt.
+    retired: bool,
+    replacement: Option<replacement::State<E>>,
 }
 struct Delivery<E> {
     id: DynamicChildId,
     request: Arc<Request<E>>,
+}
+
+enum Next<E> {
+    Command(Operation<E>, Arc<Request<E>>),
+    Replacement(ChildName),
 }
 
 async fn serve<E: Send + 'static>(
@@ -846,6 +897,7 @@ async fn serve<E: Send + 'static>(
     let mut records: BTreeMap<ChildName, Record<E>> = BTreeMap::new();
     let mut deliveries: Vec<Delivery<E>> = Vec::new();
     let mut waits: Vec<(DynamicChildId, Arc<Request<E>>)> = Vec::new();
+    let mut replacement_waits: Vec<(DynamicChildId, Arc<Request<E>>)> = Vec::new();
     let mut commands = 0;
     loop {
         let next = poll_fn(|poll_cx| {
@@ -863,6 +915,17 @@ async fn serve<E: Send + 'static>(
                 let Some(record) = records.get_mut(delivery.id.name()) else {
                     return false;
                 };
+                if record.id != delivery.id
+                    || record
+                        .replacement
+                        .as_ref()
+                        .is_some_and(|state| state.previous_id == delivery.id)
+                {
+                    // A predecessor's abandoned start receipt must never stop
+                    // the successor. Claiming replacement transfers cleanup
+                    // ownership even before its new identity is published.
+                    return false;
+                }
                 if abandoned {
                     record.forgotten_start = true;
                     record.stop.store(true, Ordering::Release);
@@ -871,7 +934,7 @@ async fn serve<E: Send + 'static>(
                 true
             });
             for record in records.values_mut() {
-                if record.completion.is_some() || record.failure.is_some() {
+                if record.retired || record.failure.is_some() {
                     continue;
                 }
                 if !record.stop_sent && record.stop.load(Ordering::Acquire) {
@@ -889,6 +952,7 @@ async fn serve<E: Send + 'static>(
                 match result {
                     Poll::Pending => {}
                     Poll::Ready(Ok(value)) => {
+                        record.retired = true;
                         record.completion = Some(Arc::new(Completion {
                             value: Mutex::new(Some(value)),
                             signal: Arc::clone(&shared.signal),
@@ -897,11 +961,14 @@ async fn serve<E: Send + 'static>(
                     Poll::Ready(Err(error)) => record.failure = Some(Arc::new(error)),
                 }
             }
+            replacement::release_observed(&mut records);
             records.retain(|name, record| {
-                let reaped = record
-                    .completion
-                    .as_ref()
-                    .is_some_and(|value| record.forgotten_start || value.consumed());
+                let reaped = record.retired
+                    && record.replacement.is_none()
+                    && record
+                        .completion
+                        .as_ref()
+                        .is_none_or(|value| record.forgotten_start || value.consumed());
                 if reaped {
                     shared.mailbox.lock().routes.remove(name);
                 }
@@ -912,7 +979,12 @@ async fn serve<E: Send + 'static>(
             // unrelated command or wake to make capacity available again.
             deliveries.retain(|delivery| {
                 records.get(delivery.id.name()).is_some_and(|record| {
-                    !delivery.request.disposition().0 || record.failure.is_none()
+                    record.id == delivery.id
+                        && !record
+                            .replacement
+                            .as_ref()
+                            .is_some_and(|state| state.previous_id == delivery.id)
+                        && (!delivery.request.disposition().0 || record.failure.is_none())
                 })
             });
             waits.retain(|(id, request)| {
@@ -924,6 +996,14 @@ async fn serve<E: Send + 'static>(
                     Some(record) => {
                         if let Some(error) = &record.failure {
                             Some(Err(DynamicControlError::Child(Arc::clone(error))))
+                        } else if record
+                            .replacement
+                            .as_ref()
+                            .is_some_and(|state| &state.previous_id == id)
+                        {
+                            Some(Err(DynamicControlError::ReplacementPending))
+                        } else if record.retired && record.completion.is_none() {
+                            Some(Err(DynamicControlError::StaleChild))
                         } else {
                             record
                                 .completion
@@ -939,6 +1019,7 @@ async fn serve<E: Send + 'static>(
                     true
                 }
             });
+            replacement::deliver_waiters(&records, &mut replacement_waits);
             let observed: BTreeMap<_, _> = owner
                 .children()
                 .into_iter()
@@ -950,7 +1031,7 @@ async fn serve<E: Send + 'static>(
                     if let Some(route) = mailbox.routes.get_mut(name) {
                         route.info.state = if record.failure.is_some() {
                             DynamicServiceChildState::Quarantined
-                        } else if record.completion.is_some() {
+                        } else if record.retired {
                             DynamicServiceChildState::Completed
                         } else {
                             DynamicServiceChildState::Live(
@@ -961,15 +1042,33 @@ async fn serve<E: Send + 'static>(
                         };
                     }
                 }
+                if let Some(name) = replacement::ready(&records) {
+                    return Poll::Ready(Some(Next::Replacement(name)));
+                }
                 if let Some(command) = mailbox.queue.pop_front() {
-                    return Poll::Ready(Some(command));
+                    return Poll::Ready(Some(Next::Command(command.0, command.1)));
                 }
             }
             Poll::Pending
         })
         .await;
-        let Some((operation, request)) = next else {
+        let Some(next) = next else {
             break;
+        };
+        let (operation, request) = match next {
+            Next::Replacement(name) => {
+                replacement::complete(&mut owner, shared, &mut records, &name, panics).await;
+                if panics.first.is_some() {
+                    break;
+                }
+                commands += 1;
+                if commands == 32 {
+                    commands = 0;
+                    crate::runtime::yield_now().await;
+                }
+                continue;
+            }
+            Next::Command(operation, request) => (operation, request),
         };
         if request.disposition().0 {
             // An abandoned public start still owns its whole queued tree.
@@ -983,6 +1082,10 @@ async fn serve<E: Send + 'static>(
                 Operation::Wait(id) => {
                     waits.push((id, request));
                     // The next iteration inspects the retained result before parking.
+                }
+                Operation::WaitReplacement(id) => replacement_waits.push((id, request)),
+                Operation::Replace(id, work, caller) => {
+                    replacement::begin(&mut records, id, work, caller, request, panics);
                 }
                 Operation::Start(name, work) => {
                     let refusal = if name.is_empty() || name.len() > 255 {
@@ -1000,30 +1103,22 @@ async fn serve<E: Send + 'static>(
                         panics.run(move || drop(request));
                     } else {
                         let result = match work {
-                            Work::Tree(supervisor) => {
-                                owner
-                                    .start_child_guarded(name.clone(), supervisor)
-                                    .await
-                                    .map(|id| (id, None))
-                            }
-                            Work::ControlledTree(supervisor, pending_capacity) => {
-                                owner
-                                    .start_controlled_child_guarded(
-                                        name.clone(),
-                                        supervisor,
-                                        pending_capacity,
-                                    )
-                                    .await
-                                    .map(|(id, control)| (id, Some(control)))
-                            }
-                            Work::Worker(config, factory) => {
-                                owner
-                                    .start_worker(name.clone(), config, move |cx, generation| {
-                                        factory.start(cx, generation)
-                                    })
-                                    .await
-                                    .map(|id| (id, None))
-                            }
+                            Work::Tree(supervisor) => owner
+                                .start_child_guarded(name.clone(), supervisor)
+                                .await
+                                .map(|id| (id, None)),
+                            Work::ControlledTree(supervisor, pending_capacity) => owner
+                                .start_controlled_child_guarded(
+                                    name.clone(),
+                                    supervisor,
+                                    pending_capacity,
+                                )
+                                .await
+                                .map(|(id, control)| (id, Some(control))),
+                            Work::Worker(config, factory) => owner
+                                .start_worker(name.clone(), config, WorkerFactory(factory))
+                                .await
+                                .map(|id| (id, None)),
                         };
                         match result {
                             Err(error) => {
@@ -1052,10 +1147,14 @@ async fn serve<E: Send + 'static>(
                                         failure: None,
                                         forgotten_start: false,
                                         stop_sent: false,
+                                        retired: false,
+                                        replacement: None,
                                     },
                                 );
                                 let response = match control {
-                                    Some(control) => Response::ControlledStarted(id.clone(), control),
+                                    Some(control) => {
+                                        Response::ControlledStarted(id.clone(), control)
+                                    }
                                     None => Response::Started(id.clone()),
                                 };
                                 request.finish(Ok(response));
@@ -1082,9 +1181,14 @@ async fn serve<E: Send + 'static>(
     for (_, request) in waits {
         request.finish(Err(DynamicControlError::Closed));
     }
+    for (_, request) in replacement_waits {
+        request.finish(Err(DynamicControlError::Closed));
+    }
+    replacement::retire_pending(&mut records, panics);
     // Existing owner shutdown starts every stop before polling all boundary closes.
     let mut report = owner.shutdown().await;
-    for record in records.into_values() {
+    for mut record in records.into_values() {
+        replacement::retain_previous(&mut record, &mut report.children);
         if let Some(completion) = record.completion {
             if let Some(value) = completion.take() {
                 report.children.push(value);
