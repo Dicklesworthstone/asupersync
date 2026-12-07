@@ -5263,6 +5263,28 @@ impl<Caps> Cx<Caps> {
 }
 
 impl Cx<cap::All> {
+    /// Checks immediate spawn refusal before a service constructs its mailbox
+    /// or invokes setup callbacks. The actual spawn still verifies authority
+    /// and liveness again when it publishes the request.
+    ///
+    /// Release the temporary publisher guard on return: arbitrary setup code
+    /// must not keep runtime teardown waiting on the callback's own stack.
+    #[cfg(feature = "full-runtime")]
+    pub(crate) fn preflight_spawn(&self) -> Result<(), crate::runtime::state::SpawnError> {
+        use crate::runtime::state::SpawnError;
+
+        if !self.runtime_mask.has(cap::CapMask::SPAWN) || self.handles.pending_spawns.is_none() {
+            return Err(SpawnError::RuntimeUnavailable);
+        }
+        let gateway = self
+            .spawn_gateway_ref()
+            .ok_or(SpawnError::RuntimeUnavailable)?;
+        let _liveness_guard = gateway
+            .liveness_guard()
+            .ok_or(SpawnError::RuntimeUnavailable)?;
+        gateway.verify_spawn_cx(self, self.region_id(), self.inherited_budget())
+    }
+
     /// Borrows the runtime's spawn gateway, for hot paths that only read it:
     /// cloning the shared `Arc` would touch its refcount on every call.
     #[inline]

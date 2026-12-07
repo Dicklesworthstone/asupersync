@@ -1,13 +1,13 @@
 //! Actual native admission journeys for the opt-in strict spawn policy.
 
 use super::{Runtime, RuntimeBuilder};
-use crate::actor::Actor;
+use crate::actor::{Actor, ManagedActorConfig, ManagedActorSpawnError};
 use crate::cx::macaroon::{CaveatPredicate, MacaroonToken};
 use crate::cx::{ChildRegionSpec, Cx, SpawnBatchError};
 use crate::gen_server::{CastOverflowPolicy, GenServer, Reply};
 use crate::runtime::{JoinError, SpawnError};
 use crate::security::key::AuthKey;
-use crate::supervision::SupervisionStrategy;
+use crate::supervision::{SupervisionConfig, SupervisionStrategy};
 use crate::time::{TimerDriverHandle, VirtualClock};
 use crate::types::{Budget, Time};
 use std::cell::Cell;
@@ -326,6 +326,219 @@ fn scope_service_spawns_accept_valid_authority_and_preserve_legacy_mode() {
             });
             assert_eq!(factories.load(Ordering::SeqCst), 1);
             // Init, one message and stop per service, plus the server policy.
+            assert_eq!(callbacks.load(Ordering::SeqCst), 10);
+            assert!(runtime.is_quiescent());
+        }
+    }
+}
+
+fn assert_native_service_refusals(cx: &Cx, expected: &SpawnError) {
+    fn refused<T>(result: Result<T, SpawnError>, expected: &SpawnError) {
+        let Err(error) = result else {
+            panic!("native service spawn must be refused before setup");
+        };
+        assert_eq!(&error, expected);
+    }
+
+    let callbacks = Arc::new(AtomicUsize::new(0));
+    let factories = Arc::new(AtomicUsize::new(0));
+    let gateway = cx.spawn_gateway_handle();
+    let before = gateway
+        .as_ref()
+        .map(|gateway| gateway.mailbox().allocate_task_id());
+    let pending = cx.pending_spawn_counter_handle();
+    let pending_before = pending.as_ref().map(|pending| pending.count());
+    for capacity in [0, 4] {
+        refused(cx.spawn_actor(ScopeServiceProbe::new(&callbacks), capacity), expected);
+        let factory_calls = Arc::clone(&factories);
+        let actor_callbacks = Arc::clone(&callbacks);
+        refused(
+            cx.spawn_supervised_actor(
+                move || {
+                    factory_calls.fetch_add(1, Ordering::SeqCst);
+                    ScopeServiceProbe::new(&actor_callbacks)
+                },
+                SupervisionStrategy::Stop,
+                capacity,
+            ),
+            expected,
+        );
+        refused(
+            cx.spawn_gen_server(ScopeServiceProbe::new(&callbacks), capacity),
+            expected,
+        );
+        let factory_calls = Arc::clone(&factories);
+        let actor_callbacks = Arc::clone(&callbacks);
+        let managed = cx.spawn_managed_actor(
+            move || {
+                factory_calls.fetch_add(1, Ordering::SeqCst);
+                ScopeServiceProbe::new(&actor_callbacks)
+            },
+            ManagedActorConfig::new(capacity, SupervisionConfig::default(), Budget::MINIMAL),
+        );
+        if capacity == 0 {
+            // Preserve the managed API's explicit configuration refusal.
+            assert!(matches!(managed, Err(ManagedActorSpawnError::InvalidMailboxCapacity)));
+        } else {
+            let Err(ManagedActorSpawnError::Spawn(error)) = managed else {
+                panic!("managed actor must refuse before controller setup");
+            };
+            assert_eq!(&error, expected);
+        }
+        assert_eq!(callbacks.load(Ordering::SeqCst), 0);
+        assert_eq!(factories.load(Ordering::SeqCst), 0);
+        assert_eq!(pending.as_ref().map(|pending| pending.count()), pending_before);
+    }
+    if let Some(before) = before {
+        let after = gateway.unwrap().mailbox().allocate_task_id();
+        assert_eq!(before.arena_index().generation(), after.arena_index().generation());
+        assert_eq!(before.arena_index().index() + 1, after.arena_index().index());
+    }
+    assert_eq!(Arc::strong_count(&callbacks), 1, "no refused service is retained");
+    assert_eq!(Arc::strong_count(&factories), 1, "no refused factory is retained");
+}
+
+#[test]
+fn native_service_spawns_refuse_missing_or_invalid_authority_before_setup() {
+    for (current_thread, sharded) in MODES {
+        let key = AuthKey::from_seed(115);
+        let runtime = builder(current_thread, sharded)
+            .require_spawn_authorization(key.clone())
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let root = Cx::current().unwrap();
+            let expected = SpawnError::AuthorizationDenied {
+                region: root.region_id(),
+                cx_id: format!("{:?}", root.task_id()),
+            };
+            assert_native_service_refusals(&root, &expected);
+            let wrong_key = root
+                .clone()
+                .with_macaroon(token(&AuthKey::from_seed(116), &root));
+            assert_native_service_refusals(&wrong_key, &expected);
+            let wrong_operation = root.clone().with_macaroon(
+                token(&key, &root)
+                    .add_caveat(CaveatPredicate::Custom("operation".into(), "read".into())),
+            );
+            assert_native_service_refusals(&wrong_operation, &expected);
+        });
+        assert!(runtime.is_quiescent());
+    }
+}
+
+#[test]
+fn native_service_setup_cannot_escape_the_ambient_spawn_restriction() {
+    for (current_thread, sharded) in MODES {
+        for strict in [false, true] {
+            let key = AuthKey::from_seed(117);
+            let config = builder(current_thread, sharded);
+            let config = if strict {
+                config.require_spawn_authorization(key.clone())
+            } else {
+                config
+            };
+            let runtime = config.build().unwrap();
+            runtime.block_on(async {
+                let root = Cx::current().unwrap();
+                let authorized = root.clone().with_macaroon(token(&key, &root));
+                let restricted = {
+                    let _guard = authorized
+                        .restrict::<crate::cx::cap::None>()
+                        .set_current_restricted();
+                    Cx::current().unwrap()
+                };
+                assert_native_service_refusals(&restricted, &SpawnError::RuntimeUnavailable);
+            });
+            assert!(runtime.is_quiescent());
+        }
+    }
+}
+
+#[test]
+fn native_service_setup_requires_complete_live_runtime_wiring() {
+    assert_native_service_refusals(&Cx::for_testing(), &SpawnError::RuntimeUnavailable);
+    for (current_thread, sharded) in MODES {
+        let key = AuthKey::from_seed(118);
+        let runtime = builder(current_thread, sharded)
+            .require_spawn_authorization(key.clone())
+            .build()
+            .unwrap();
+        let caller = runtime.block_on(async {
+            let root = Cx::current().unwrap();
+            let authorized = root.clone().with_macaroon(token(&key, &root));
+            let missing_counter = authorized.clone().with_pending_spawn_counter(None);
+            assert_native_service_refusals(&missing_counter, &SpawnError::RuntimeUnavailable);
+            authorized
+        });
+        drop(runtime);
+        assert_native_service_refusals(&caller, &SpawnError::RuntimeUnavailable);
+    }
+}
+
+#[test]
+fn native_service_spawns_accept_valid_authority_and_preserve_legacy_mode() {
+    for (current_thread, sharded) in MODES {
+        for policy in ["unconfigured", "legacy", "required"] {
+            let key = AuthKey::from_seed(119);
+            let config = builder(current_thread, sharded);
+            let config = match policy {
+                "required" => config.require_spawn_authorization(key.clone()),
+                "legacy" => config.with_spawn_authorization_key(key.clone()),
+                _ => config,
+            };
+            let runtime = config.build().unwrap();
+            let callbacks = Arc::new(AtomicUsize::new(0));
+            let factories = Arc::new(AtomicUsize::new(0));
+            runtime.block_on(async {
+                let root = Cx::current().unwrap();
+                let region = root
+                    .open_child_region(ChildRegionSpec::inherit())
+                    .await
+                    .unwrap();
+                let caller = if policy == "required" {
+                    region.cx().clone().with_macaroon(token(&key, region.cx()))
+                } else {
+                    region.cx().clone()
+                };
+                let mut actor = caller.spawn_actor(ScopeServiceProbe::new(&callbacks), 4).unwrap();
+                let factory_calls = Arc::clone(&factories);
+                let actor_callbacks = Arc::clone(&callbacks);
+                let mut supervised = caller
+                    .spawn_supervised_actor(
+                        move || {
+                            factory_calls.fetch_add(1, Ordering::SeqCst);
+                            ScopeServiceProbe::new(&actor_callbacks)
+                        },
+                        SupervisionStrategy::Stop,
+                        4,
+                    )
+                    .unwrap();
+                let mut server = caller
+                    .spawn_gen_server(ScopeServiceProbe::new(&callbacks), 4)
+                    .unwrap();
+                actor.wait_ready(&root).await.unwrap();
+                supervised.wait_ready(&root).await.unwrap();
+                server.wait_ready(&root).await.unwrap();
+                actor.try_send(7).unwrap();
+                supervised.try_send(11).unwrap();
+                server.try_cast(13).unwrap();
+                actor.stop();
+                supervised.stop();
+                server.stop();
+                let results = [
+                    actor.join(&root).await.unwrap(),
+                    supervised.join(&root).await.unwrap(),
+                    server.join(&root).await.unwrap(),
+                ];
+                for (result, total) in results.into_iter().zip([7, 11, 13]) {
+                    assert_eq!(result.total, total);
+                    assert!(result.stopped);
+                    assert_eq!(result.inherited_token, policy == "required");
+                }
+                region.close().await.unwrap();
+            });
+            assert_eq!(factories.load(Ordering::SeqCst), 1);
             assert_eq!(callbacks.load(Ordering::SeqCst), 10);
             assert!(runtime.is_quiescent());
         }

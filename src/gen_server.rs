@@ -2903,6 +2903,8 @@ impl Cx {
         server: S,
         mailbox_capacity: usize,
     ) -> Result<GenServerHandle<S>, SpawnError> {
+        self.preflight_spawn()?;
+
         let overflow_policy = server.cast_overflow_policy();
         let (msg_tx, msg_rx) = mpsc::channel::<Envelope<S>>(mailbox_capacity);
         let (result_tx, result_rx) = oneshot::channel::<Result<S, JoinError>>();

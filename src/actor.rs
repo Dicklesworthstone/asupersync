@@ -2191,6 +2191,8 @@ impl Cx {
         R: FnOnce(Cx, ActorCell<A::Message>) -> Fut + Send + 'static,
         Fut: Future<Output = Result<A, JoinError>> + Send + 'static,
     {
+        self.preflight_spawn()?;
+
         let (msg_tx, msg_rx) = mpsc::channel::<A::Message>(mailbox_capacity);
         let (result_tx, result_rx) = crate::channel::oneshot::channel::<Result<A, JoinError>>();
         let actor_state = Arc::new(ActorStateCell::new(ActorState::Created));
@@ -2849,6 +2851,9 @@ impl Cx {
         if config.mailbox_capacity == 0 {
             return Err(ManagedActorSpawnError::InvalidMailboxCapacity);
         }
+        self.preflight_spawn()
+            .map_err(ManagedActorSpawnError::Spawn)?;
+
         let mut builder = SupervisorBuilder::new("managed_actor")
             .with_restart_policy(config.supervision.restart_policy)
             .child(

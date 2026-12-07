@@ -167,6 +167,12 @@ artifacts.
 
 ### Fixed
 
+- **Native actor and server spawning refuses before service setup.**
+  `Cx` service producers check runtime availability, spawn capability, and
+  strict authorization before creating mailboxes or invoking server policy
+  callbacks. Managed actors check before constructing their supervisor and
+  preserve their existing zero-capacity configuration error. Task publication
+  retains its own authorization check for teardown or expiry after preflight.
 - **Scope actor and server spawns enforce spawn authority.**
   `Scope::spawn_actor`, `spawn_supervised_actor`, and `spawn_gen_server` now
   share ordinary scope spawning's runtime capability and opt-in strict
