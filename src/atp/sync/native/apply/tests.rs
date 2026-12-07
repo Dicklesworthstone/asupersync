@@ -1,4 +1,7 @@
-use super::super::{prepare_native_directory_sync, scan_native_directory};
+use super::super::{
+    NativeDirectoryStatePublication, NativeDirectorySyncSession, prepare_native_directory_mirror,
+    prepare_native_directory_sync, scan_native_directory,
+};
 use super::*;
 use crate::atp::sync::PathNormalizationRules;
 use crate::runtime::RuntimeBuilder;
@@ -56,6 +59,47 @@ fn roots(label: &str) -> (PathBuf, PathBuf, PathBuf) {
     (local, remote, staging)
 }
 
+// These tests must exercise actual device boundaries. A worker without a
+// writable distinct tmpfs reports an unsupported fixture instead of passing
+// a same-device substitute that cannot catch an EXDEV regression.
+pub(super) fn cross_filesystem_roots(label: &str) -> (PathBuf, PathBuf, PathBuf) {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let (local, _, _) = roots(label);
+    let parent = Path::new("/dev/shm")
+        .canonicalize()
+        .expect("unsupported cross-filesystem fixture: /dev/shm is unavailable");
+    assert_ne!(
+        fs::metadata(&local).unwrap().dev(),
+        fs::metadata(&parent).unwrap().dev(),
+        "unsupported cross-filesystem fixture: temporary files and /dev/shm share a device"
+    );
+    let base = loop {
+        let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = parent.join(format!(
+            "asupersync-native-volume-{label}-{}-{sequence}",
+            std::process::id(),
+        ));
+        match fs::create_dir(&path) {
+            Ok(()) => break path,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => panic!("unsupported cross-filesystem fixture: {error}"),
+        }
+    };
+    let remote = base.join("remote");
+    let staging = base.join("staging");
+    for path in [&remote, &staging] {
+        fs::create_dir(path).unwrap();
+        fs::set_permissions(path, Permissions::from_mode(0o700)).unwrap();
+    }
+    eprintln!(
+        "cross-filesystem fixture local={} remote={} staging={}",
+        local.display(),
+        remote.display(),
+        staging.display()
+    );
+    (local, remote, staging)
+}
+
 fn empty() -> DirectoryManifest {
     DirectoryManifest::new(PathNormalizationRules::default())
 }
@@ -93,6 +137,193 @@ fn untouched(report: &NativeDirectorySyncReport, staging: &Path) {
             .all(|receipt| { receipt.state == NativeDirectoryActionState::NotStarted })
     );
     assert_eq!(fs::read_dir(staging).unwrap().count(), 0);
+}
+
+#[test]
+fn native_destination_staging_mirrors_across_devices_and_retains_original_inodes() {
+    for workers in [1, 2] {
+        native(workers, |cx| async move {
+            let (local, remote, staging) = cross_filesystem_roots("mirror");
+            fs::create_dir(local.join("nested")).unwrap();
+            fs::write(local.join("nested/new"), b"new contents").unwrap();
+            fs::write(local.join("shared"), b"source version").unwrap();
+            fs::write(remote.join("shared"), b"original version").unwrap();
+            fs::write(remote.join("extra"), b"destination-only original").unwrap();
+            let shared_inode = fs::metadata(remote.join("shared")).unwrap().ino();
+            let extra_inode = fs::metadata(remote.join("extra")).unwrap().ino();
+            let limits = NativeDirectoryLimits::default();
+            let authorization = DestructiveAuthorization {
+                allow_delete: true,
+                ..overwrite_authorization()
+            };
+
+            let refused = prepare_native_directory_mirror(&cx, &local, &remote, limits)
+                .await
+                .unwrap()
+                .apply_with_quarantined_deletions(&cx, authorization, &staging)
+                .await
+                .unwrap();
+            untouched(&refused, &staging);
+            assert!(refused.failure.is_some(), "legacy policy remains explicit");
+
+            let wrong_staging = local.parent().unwrap().join("staging");
+            let refused = prepare_native_directory_mirror(&cx, &local, &remote, limits)
+                .await
+                .unwrap()
+                .apply_with_destination_staging(&cx, authorization, &wrong_staging)
+                .await
+                .unwrap();
+            untouched(&refused, &wrong_staging);
+            assert!(!remote.join("nested").exists());
+            assert_eq!(fs::read(remote.join("shared")).unwrap(), b"original version");
+            assert_eq!(
+                fs::read(remote.join("extra")).unwrap(),
+                b"destination-only original"
+            );
+
+            let refused = prepare_native_directory_mirror(&cx, &local, &remote, limits)
+                .await
+                .unwrap()
+                .apply_with_destination_staging(&cx, create_authorization(), &staging)
+                .await
+                .unwrap();
+            untouched(&refused, &staging);
+
+            let report = prepare_native_directory_mirror(&cx, &local, &remote, limits)
+                .await
+                .unwrap()
+                .apply_with_destination_staging(&cx, authorization, &staging)
+                .await
+                .unwrap();
+            assert!(report.complete, "{:?}", report.failure);
+            assert!(report.verified_baseline.is_some());
+            for root in [&local, &remote] {
+                assert_eq!(fs::read(root.join("shared")).unwrap(), b"source version");
+                assert_eq!(fs::read(root.join("nested/new")).unwrap(), b"new contents");
+                assert!(!root.join("extra").exists());
+            }
+            for (name, inode, original) in [
+                ("shared", shared_inode, &b"original version"[..]),
+                ("extra", extra_inode, &b"destination-only original"[..]),
+            ] {
+                let receipt = report
+                    .actions
+                    .iter()
+                    .find(|receipt| receipt.path.as_str() == name)
+                    .unwrap();
+                assert!(receipt.durable);
+                let retained = receipt.quarantine_path.as_ref().unwrap();
+                assert!(retained.starts_with(&staging));
+                assert_eq!(fs::metadata(retained).unwrap().ino(), inode);
+                assert_eq!(fs::read(retained).unwrap(), original);
+            }
+        });
+    }
+}
+
+#[test]
+fn native_destination_staging_refuses_two_destination_devices_before_any_effect() {
+    native(2, |cx| async move {
+        let (local, remote, staging) = cross_filesystem_roots("two-destinations");
+        fs::write(local.join("left"), b"must stay local").unwrap();
+        fs::write(remote.join("right"), b"must stay remote").unwrap();
+        let prepared = prepare_native_directory_sync(
+            &cx,
+            empty(),
+            &local,
+            &remote,
+            NativeDirectoryLimits::default(),
+        )
+        .await
+        .unwrap();
+        let report = prepared
+            .apply_with_destination_staging(&cx, create_authorization(), &staging)
+            .await
+            .unwrap();
+        untouched(&report, &staging);
+        assert!(matches!(
+            report.failure,
+            Some(NativeDirectoryError::Refused { reason, .. })
+                if reason.contains("every changed destination")
+        ));
+        assert!(!local.join("right").exists());
+        assert!(!remote.join("left").exists());
+        assert_eq!(fs::read(local.join("left")).unwrap(), b"must stay local");
+        assert_eq!(fs::read(remote.join("right")).unwrap(), b"must stay remote");
+    });
+}
+
+#[test]
+fn native_destination_staging_session_persists_changes_in_either_direction() {
+    native(2, |cx| async move {
+        let (local, remote, remote_staging) = cross_filesystem_roots("session");
+        let state = local.parent().unwrap().join("state");
+        let local_staging = local.parent().unwrap().join("staging");
+        fs::create_dir(&state).unwrap();
+        fs::set_permissions(&state, Permissions::from_mode(0o700)).unwrap();
+        fs::write(local.join("shared"), b"first version").unwrap();
+        let limits = NativeDirectoryLimits::default();
+        let mut session = NativeDirectorySyncSession::create(
+            &cx, &local, &remote, &state, limits, 1024 * 1024,
+        )
+        .await
+        .unwrap();
+        let refused = session
+            .prepare(&cx)
+            .await
+            .unwrap()
+            .apply(&cx, create_authorization(), &remote_staging)
+            .await
+            .unwrap();
+        untouched(&refused.sync, &remote_staging);
+        assert_eq!(session.generation(), 0);
+
+        let sent = session
+            .prepare(&cx)
+            .await
+            .unwrap()
+            .apply_with_destination_staging(&cx, create_authorization(), &remote_staging)
+            .await
+            .unwrap();
+        assert!(sent.sync.complete, "{:?}", sent.sync.failure);
+        assert_eq!(
+            sent.publication,
+            NativeDirectoryStatePublication::Durable { generation: 1 }
+        );
+        assert_eq!(fs::read(remote.join("shared")).unwrap(), b"first version");
+        drop(session);
+
+        fs::write(remote.join("shared"), b"remote second version").unwrap();
+        let mut session = NativeDirectorySyncSession::reopen(
+            &cx, &local, &remote, &state, limits, 1024 * 1024,
+        )
+        .await
+        .unwrap();
+        let received = session
+            .prepare(&cx)
+            .await
+            .unwrap()
+            .apply_with_destination_staging(&cx, overwrite_authorization(), &local_staging)
+            .await
+            .unwrap();
+        assert!(received.sync.complete, "{:?}", received.sync.failure);
+        assert_eq!(
+            received.publication,
+            NativeDirectoryStatePublication::Durable { generation: 2 }
+        );
+        assert_eq!(fs::read(local.join("shared")).unwrap(), b"remote second version");
+        let retained = received.sync.actions[0].quarantine_path.as_ref().unwrap();
+        assert!(retained.starts_with(&local_staging));
+        assert_eq!(fs::read(retained).unwrap(), b"first version");
+        drop(session);
+        let mut session = NativeDirectorySyncSession::reopen(
+            &cx, &local, &remote, &state, limits, 1024 * 1024,
+        )
+        .await
+        .unwrap();
+        assert_eq!(session.generation(), 2);
+        assert!(session.prepare(&cx).await.unwrap().preview().is_noop());
+    });
 }
 
 #[test]

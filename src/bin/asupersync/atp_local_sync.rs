@@ -32,7 +32,10 @@ use std::path::PathBuf;
     to the roots. The selected side may be absent after a deletion. Repeat the same selections \
     when applying a reviewed plan; changing or omitting a selection changes its review ID. \
     Selections do not grant overwrite, permission-change or deletion authority. Directory \
-    and rename conflicts require separate resolution."
+    and rename conflicts require separate resolution. To apply between filesystems, add \
+    --cross-filesystem and place --staging-dir on every changed destination's device. \
+    A plan changing both roots on different devices is refused before effects. Use the same \
+    --cross-filesystem option with local-recover for the saved application receipt."
 )]
 pub struct LocalSyncArgs {
     /// First directory to reconcile
@@ -62,6 +65,9 @@ pub struct LocalSyncArgs {
     /// Existing external directory in which to retain staging and recovery data
     #[arg(long, value_name = "PATH", requires = "apply")]
     staging_dir: Option<PathBuf>,
+    /// Permit different root filesystems when all changed destinations share staging's device
+    #[arg(long, action = ArgAction::SetTrue, requires = "apply")]
+    cross_filesystem: bool,
     /// Authorize replacing existing files, retaining their original inodes in quarantine
     #[arg(long, action = ArgAction::SetTrue, requires = "apply")]
     allow_overwrite: bool,
@@ -627,7 +633,14 @@ mod native {
                 allow_delete: args.allow_delete,
                 ..DestructiveAuthorization::default()
             };
-            match prepared.apply(&cx, authorization, staging).await {
+            let result = if args.cross_filesystem {
+                prepared
+                    .apply_with_destination_staging(&cx, authorization, staging)
+                    .await
+            } else {
+                prepared.apply(&cx, authorization, staging).await
+            };
+            match result {
                 Ok(result) => {
                     report.baseline_generation = result.baseline_generation;
                     report.result = Some(result.into());

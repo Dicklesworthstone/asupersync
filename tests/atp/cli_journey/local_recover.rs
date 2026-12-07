@@ -6,6 +6,70 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
 const RECOVERY_GRANTS: &[&str] = &["--allow-overwrite", "--allow-permission-change"];
 
+#[test]
+fn local_recover_restores_cross_filesystem_mirror_receipt_with_explicit_opt_in() {
+    let fixture = Fixture::cross_filesystem("cross-volume-recovery");
+    fs::write(fixture.source.join("shared.txt"), b"source version").unwrap();
+    fs::write(fixture.source.join("new.bin"), b"\0new\xffbytes").unwrap();
+    fs::write(
+        fixture.destination.join("shared.txt"),
+        b"retained old version",
+    )
+    .unwrap();
+    fs::write(
+        fixture.destination.join("extra.txt"),
+        b"retained destination-only bytes",
+    )
+    .unwrap();
+    let preview = fixture.preview().json(true);
+    let reviewed = preview["review_id"].as_str().unwrap();
+    let refused = fixture.apply(reviewed, ALL_GRANTS).json(false);
+    assert_unstarted(&refused);
+    assert_originals(&fixture);
+    assert_eq!(fs::read_dir(&fixture.staging).unwrap().count(), 0);
+
+    let mut grants = ALL_GRANTS.to_vec();
+    grants.push("--cross-filesystem");
+    let application = fixture.apply(reviewed, &grants);
+    let applied = application.json(true);
+    assert_mirror_header(&applied, &fixture, "apply");
+    assert_eq!(applied["result"]["complete"], true, "{applied:#}");
+    assert!(applied["result"]["failure"].is_null(), "{applied:#}");
+    for root in [&fixture.source, &fixture.destination] {
+        assert_eq!(fs::read(root.join("shared.txt")).unwrap(), b"source version");
+        assert_eq!(fs::read(root.join("new.bin")).unwrap(), b"\0new\xffbytes");
+        assert!(!root.join("extra.txt").exists());
+    }
+    for (name, original) in [
+        ("shared.txt", &b"retained old version"[..]),
+        ("extra.txt", &b"retained destination-only bytes"[..]),
+    ] {
+        let retained = quarantine(&applied, name);
+        assert!(retained.starts_with(&fixture.staging));
+        assert_eq!(fs::read(retained).unwrap(), original);
+    }
+
+    let before_recovery = operation_trees(&fixture);
+    assert_prepare_refused(&fixture.recovery_preview(&application.stdout_path));
+    assert_eq!(operation_trees(&fixture), before_recovery);
+    let mut command = fixture.recovery_command(&application.stdout_path);
+    command.arg("--cross-filesystem");
+    let recovery_preview = fixture.run(command).json(true);
+    assert_recovery_header(&recovery_preview, &fixture, &applied, "plan");
+    assert_eq!(operation_trees(&fixture), before_recovery);
+    let mut grants = RECOVERY_GRANTS.to_vec();
+    grants.push("--cross-filesystem");
+    let restored = fixture
+        .recovery_apply(
+            &application.stdout_path,
+            recovery_preview["review_id"].as_str().unwrap(),
+            &grants,
+        )
+        .json(true);
+    assert_recovery_complete(&restored, &fixture, &applied);
+    assert_populated_restored(&fixture, &applied);
+}
+
 impl Fixture {
     fn recovery_command(&self, receipt: &Path) -> Command {
         let mut command = Command::new(BIN);

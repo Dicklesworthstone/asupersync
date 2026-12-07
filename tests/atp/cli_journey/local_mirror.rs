@@ -10,7 +10,7 @@ use serde_json::Value;
 use std::cell::Cell;
 use std::fs::{self, DirBuilder, File};
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, symlink};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -80,6 +80,38 @@ impl Fixture {
             b"retained destination-only bytes",
         )
         .unwrap();
+        fixture
+    }
+
+    fn cross_filesystem(label: &str) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let mut fixture = Self::new(label);
+        let parent = Path::new("/dev/shm")
+            .canonicalize()
+            .expect("unsupported cross-filesystem CLI fixture: /dev/shm is unavailable");
+        assert_ne!(
+            fs::metadata(&fixture.source).unwrap().dev(),
+            fs::metadata(&parent).unwrap().dev(),
+            "unsupported cross-filesystem CLI fixture: temporary files and /dev/shm share a device"
+        );
+        let volume = loop {
+            let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = parent.join(format!(
+                "asupersync-cli-volume-{label}-{}-{sequence}",
+                std::process::id(),
+            ));
+            match DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => break path,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => panic!("unsupported cross-filesystem CLI fixture: {error}"),
+            }
+        };
+        fixture.destination = volume.join("destination");
+        fixture.staging = volume.join("staging");
+        for path in [&fixture.destination, &fixture.staging] {
+            private_dir(path);
+        }
+        eprintln!("cross-filesystem CLI volume={}", volume.display());
         fixture
     }
 

@@ -108,6 +108,133 @@ where
 }
 
 #[test]
+fn native_recovery_destination_staging_restores_across_root_devices() {
+    native(2, |cx| async move {
+        let (local, remote, staging) =
+            super::super::tests::cross_filesystem_roots("recovery");
+        fs::write(local.join("new"), b"new entry remains").unwrap();
+        fs::write(local.join("shared"), b"source version").unwrap();
+        fs::write(remote.join("shared"), b"retained original").unwrap();
+        fs::write(remote.join("extra"), b"retained extra").unwrap();
+        let limits = NativeDirectoryLimits::default();
+        let report = prepare_native_directory_mirror(&cx, &local, &remote, limits)
+            .await
+            .unwrap()
+            .apply_with_destination_staging(&cx, authorized(), &staging)
+            .await
+            .unwrap();
+        assert!(report.complete, "{:?}", report.failure);
+        assert!(
+            prepare_native_directory_recovery(&cx, &report, &local, &remote, limits)
+                .await
+                .is_err(),
+            "legacy recovery keeps its shared-filesystem policy"
+        );
+        let reviewed = prepare_native_directory_recovery_with_destination_staging(
+            &cx, &report, &local, &remote, limits,
+        )
+        .await
+        .unwrap()
+        .review_id()
+        .to_owned();
+        let encoded = serde_json::to_vec(&NativeDirectoryRecoverySource::from(&report)).unwrap();
+        let source = NativeDirectoryRecoverySource::from_json_slice(&encoded, encoded.len(), limits)
+            .unwrap();
+        let mut forged = source.clone();
+        let shared = forged
+            .actions
+            .iter_mut()
+            .find(|receipt| receipt.path.as_str() == "shared")
+            .unwrap();
+        shared.action = BidirectionalSyncAction::CopyRemoteToLocal;
+        assert!(matches!(
+            prepare_native_directory_recovery_from_source_with_destination_staging(
+                &cx, &forged, &local, &remote, limits,
+            )
+            .await,
+            Err(NativeDirectoryError::Refused { reason, .. })
+                if reason.contains("every recovery destination")
+        ));
+        assert_eq!(fs::read(local.join("shared")).unwrap(), b"source version");
+        assert_eq!(fs::read(remote.join("shared")).unwrap(), b"source version");
+        assert!(!remote.join("extra").exists());
+
+        let prepared = prepare_native_directory_recovery_from_source_with_destination_staging(
+            &cx, &source, &local, &remote, limits,
+        )
+        .await
+        .unwrap();
+        assert_eq!(prepared.review_id(), reviewed);
+        let refused = prepared
+            .apply(
+                &cx,
+                DestructiveAuthorization {
+                    dry_run: false,
+                    ..DestructiveAuthorization::default()
+                },
+            )
+            .await
+            .unwrap();
+        unstarted(&refused);
+        assert_eq!(fs::read(remote.join("shared")).unwrap(), b"source version");
+        assert!(!remote.join("extra").exists());
+
+        let restored = prepare_native_directory_recovery_from_source_with_destination_staging(
+            &cx, &source, &local, &remote, limits,
+        )
+        .await
+        .unwrap()
+        .apply(&cx, authorized())
+        .await
+        .unwrap();
+        assert!(restored.complete, "{:?}", restored.failure);
+        assert!(restored.actions.iter().all(|receipt| receipt.durable));
+        assert_eq!(fs::read(remote.join("shared")).unwrap(), b"retained original");
+        assert_eq!(fs::read(remote.join("extra")).unwrap(), b"retained extra");
+        assert_eq!(fs::read(remote.join("new")).unwrap(), b"new entry remains");
+        assert_eq!(fs::read(local.join("shared")).unwrap(), b"source version");
+        let exchanged = restored
+            .actions
+            .iter()
+            .find(|receipt| receipt.path.as_str() == "shared")
+            .unwrap();
+        assert_eq!(exchanged.state, NativeDirectoryRecoveryState::Exchanged);
+        assert_eq!(fs::read(&exchanged.quarantine_path).unwrap(), b"source version");
+    });
+}
+
+#[test]
+fn native_recovery_destination_staging_revalidates_the_retained_job_before_effects() {
+    native(2, |cx| async move {
+        let (local, remote, staging) =
+            super::super::tests::cross_filesystem_roots("stale-recovery");
+        fs::write(local.join("shared"), b"source version").unwrap();
+        fs::write(remote.join("shared"), b"retained original").unwrap();
+        let limits = NativeDirectoryLimits::default();
+        let report = prepare_native_directory_mirror(&cx, &local, &remote, limits)
+            .await
+            .unwrap()
+            .apply_with_destination_staging(&cx, authorized(), &staging)
+            .await
+            .unwrap();
+        assert!(report.complete, "{:?}", report.failure);
+        let prepared = prepare_native_directory_recovery_with_destination_staging(
+            &cx, &report, &local, &remote, limits,
+        )
+        .await
+        .unwrap();
+        let retained = report.actions[0].quarantine_path.as_ref().unwrap();
+        fs::write(retained, b"changed after recovery review").unwrap();
+        let refused = prepared.apply(&cx, authorized()).await.unwrap();
+        unstarted(&refused);
+        assert!(refused.failure.is_some());
+        assert_eq!(fs::read(retained).unwrap(), b"changed after recovery review");
+        assert_eq!(fs::read(local.join("shared")).unwrap(), b"source version");
+        assert_eq!(fs::read(remote.join("shared")).unwrap(), b"source version");
+    });
+}
+
+#[test]
 fn native_recovery_serialized_source_restores_originals_without_losing_action_indices() {
     native(2, |cx| async move {
         let (local, remote, staging) = roots("serialized-source");

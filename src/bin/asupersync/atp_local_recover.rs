@@ -21,7 +21,10 @@ use std::path::PathBuf;
         bytes. Both roots and the recovery job must be exclusively owned during the \
         command. Only quarantined originals are restored: newly copied files remain and \
         persistent local-sync history is not rewound. This is not whole-tree rollback or \
-        unattended crash replay. Retain both the original receipt and the recovery receipt."
+        unattended crash replay. Retain both the original receipt and the recovery receipt. \
+        For a --cross-filesystem application, pass --cross-filesystem for both recovery \
+        preview and application. Every restoration destination must still share the \
+        retained job's filesystem; the unchanged root may reside on another device."
 )]
 pub struct RecoverArgs {
     /// Saved JSON application receipt, recovery source, or output_error with context.receipt
@@ -36,6 +39,9 @@ pub struct RecoverArgs {
     /// Restore only if current originals and destinations match this recovery review
     #[arg(long, value_name = "REVIEW_ID", value_parser = parse_review_id)]
     apply: Option<String>,
+    /// Allow the unchanged root on another device; all restored entries stay on the job's device
+    #[arg(long, action = ArgAction::SetTrue)]
+    cross_filesystem: bool,
     /// Authorize exchanging an existing file into retained quarantine
     #[arg(long, action = ArgAction::SetTrue, requires = "apply")]
     allow_overwrite: bool,
@@ -84,6 +90,7 @@ mod native {
         NativeDirectoryRecoveryReceipt, NativeDirectoryRecoveryReport,
         NativeDirectoryRecoverySource, NativeDirectoryRecoverySourceAction,
         NativeDirectoryRecoveryState, prepare_native_directory_recovery_from_source,
+        prepare_native_directory_recovery_from_source_with_destination_staging,
     };
     use asupersync::atp::sync::{DestructiveAuthorization, DirectoryManifestEntry};
     use asupersync::cli::Outputtable;
@@ -299,14 +306,25 @@ mod native {
                 .detail(error.to_string())
                 .exit_code(ExitCode::USER_ERROR)
             })?;
-        let prepared = prepare_native_directory_recovery_from_source(
-            &cx,
-            &source,
-            &args.local,
-            &args.remote,
-            args.limits.native(),
-        )
-        .await
+        let prepared = if args.cross_filesystem {
+            prepare_native_directory_recovery_from_source_with_destination_staging(
+                &cx,
+                &source,
+                &args.local,
+                &args.remote,
+                args.limits.native(),
+            )
+            .await
+        } else {
+            prepare_native_directory_recovery_from_source(
+                &cx,
+                &source,
+                &args.local,
+                &args.remote,
+                args.limits.native(),
+            )
+            .await
+        }
         .map_err(|error| native_error("recovery_prepare", error))?;
         let recovery_directory = prepared.recovery_directory().to_path_buf();
         let entries: Vec<_> = prepared

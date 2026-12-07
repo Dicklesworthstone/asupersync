@@ -38,6 +38,8 @@ pub use apply::{
     NativeDirectoryRecoverySourceAction, NativeDirectoryRecoveryState, NativeDirectorySyncReport,
     PreparedNativeDirectoryRecovery, prepare_native_directory_recovery,
     prepare_native_directory_recovery_from_source,
+    prepare_native_directory_recovery_from_source_with_destination_staging,
+    prepare_native_directory_recovery_with_destination_staging,
 };
 pub use session::{
     NativeDirectorySessionReport, NativeDirectoryStatePublication, NativeDirectorySyncSession,

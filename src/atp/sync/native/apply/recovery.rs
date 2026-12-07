@@ -3,7 +3,8 @@
 use super::{
     DestructiveAuthorization, DirectoryEntryKind, DirectoryManifestEntry, DirectoryPath,
     NativeDirectoryActionReceipt, NativeDirectoryActionState, NativeDirectoryError,
-    NativeDirectoryLimits, NativeDirectorySnapshot, NativeDirectorySyncReport, NativeRoot, Stamp,
+    NativeDirectoryLimits, NativeDirectorySnapshot, NativeDirectorySyncReport, NativeRoot,
+    StagingFilesystemPolicy, Stamp,
     changed, checkpoint, directory_flags, disjoint_roots, guarded_parent, io_error, metadata_stamp,
     open_guarded_file, os_error, record_deletion, record_destination, refused, revalidate_complete,
     scan_root, stat_at, validate_overwrite_metadata, verify_empty_directory,
@@ -366,6 +367,57 @@ pub async fn prepare_native_directory_recovery(
     remote_root: impl Into<PathBuf>,
     limits: NativeDirectoryLimits,
 ) -> Result<PreparedNativeDirectoryRecovery, NativeDirectoryError> {
+    prepare_recovery_from_report(
+        cx,
+        report,
+        local_root.into(),
+        remote_root.into(),
+        limits,
+        StagingFilesystemPolicy::SharedRoots,
+    )
+    .await
+}
+
+/// Prepare retained-original recovery when the unchanged root is on another filesystem.
+///
+/// This opt-in accompanies
+/// [`PreparedNativeDirectorySync::apply_with_destination_staging`](super::PreparedNativeDirectorySync::apply_with_destination_staging).
+/// Every restoration destination must share the recovery job's filesystem;
+/// all targets are checked before any restoration. The other root may reside
+/// on another device. Both roots are still explicitly supplied, scanned, and
+/// revalidated. Canonical job names, action directions, private ownership,
+/// current-content review, and destructive authorization remain unchanged.
+/// No cross-device rename or copying of an original during recovery occurs.
+///
+/// # Errors
+/// Refuses malformed associations, any restoration destination on another
+/// device, unsupported or changed trees, absent originals, and cancellation.
+pub async fn prepare_native_directory_recovery_with_destination_staging(
+    cx: &Cx,
+    report: &NativeDirectorySyncReport,
+    local_root: impl Into<PathBuf>,
+    remote_root: impl Into<PathBuf>,
+    limits: NativeDirectoryLimits,
+) -> Result<PreparedNativeDirectoryRecovery, NativeDirectoryError> {
+    prepare_recovery_from_report(
+        cx,
+        report,
+        local_root.into(),
+        remote_root.into(),
+        limits,
+        StagingFilesystemPolicy::ChangedDestinations,
+    )
+    .await
+}
+
+async fn prepare_recovery_from_report(
+    cx: &Cx,
+    report: &NativeDirectorySyncReport,
+    local_root: PathBuf,
+    remote_root: PathBuf,
+    limits: NativeDirectoryLimits,
+    staging_policy: StagingFilesystemPolicy,
+) -> Result<PreparedNativeDirectoryRecovery, NativeDirectoryError> {
     limits.validate()?;
     let (job, inputs) = recovery_inputs(
         &report.plan_id,
@@ -384,9 +436,10 @@ pub async fn prepare_native_directory_recovery(
         report.plan_id.clone(),
         job,
         inputs,
-        local_root.into(),
-        remote_root.into(),
+        local_root,
+        remote_root,
         limits,
+        staging_policy,
     )
     .await
 }
@@ -410,6 +463,54 @@ pub async fn prepare_native_directory_recovery_from_source(
     remote_root: impl Into<PathBuf>,
     limits: NativeDirectoryLimits,
 ) -> Result<PreparedNativeDirectoryRecovery, NativeDirectoryError> {
+    prepare_recovery_from_source(
+        cx,
+        source,
+        local_root.into(),
+        remote_root.into(),
+        limits,
+        StagingFilesystemPolicy::SharedRoots,
+    )
+    .await
+}
+
+/// Prepare cross-filesystem recovery from persisted association data.
+///
+/// Uses the same destination-device restriction and fresh review as
+/// [`prepare_native_directory_recovery_with_destination_staging`], with the
+/// unchanged bounded source format accepted by
+/// [`prepare_native_directory_recovery_from_source`]. A saved receipt does
+/// not grant authority or supply trusted contents, paths, or device identities.
+///
+/// # Errors
+/// Refuses malformed or oversized associations, destinations outside the
+/// recovery filesystem, unsupported or changed trees, and cancellation.
+pub async fn prepare_native_directory_recovery_from_source_with_destination_staging(
+    cx: &Cx,
+    source: &NativeDirectoryRecoverySource,
+    local_root: impl Into<PathBuf>,
+    remote_root: impl Into<PathBuf>,
+    limits: NativeDirectoryLimits,
+) -> Result<PreparedNativeDirectoryRecovery, NativeDirectoryError> {
+    prepare_recovery_from_source(
+        cx,
+        source,
+        local_root.into(),
+        remote_root.into(),
+        limits,
+        StagingFilesystemPolicy::ChangedDestinations,
+    )
+    .await
+}
+
+async fn prepare_recovery_from_source(
+    cx: &Cx,
+    source: &NativeDirectoryRecoverySource,
+    local_root: PathBuf,
+    remote_root: PathBuf,
+    limits: NativeDirectoryLimits,
+    staging_policy: StagingFilesystemPolicy,
+) -> Result<PreparedNativeDirectoryRecovery, NativeDirectoryError> {
     limits.validate()?;
     let (job, inputs) = source_inputs(source, limits)?;
     prepare_recovery(
@@ -417,13 +518,15 @@ pub async fn prepare_native_directory_recovery_from_source(
         source.plan_id.clone(),
         job,
         inputs,
-        local_root.into(),
-        remote_root.into(),
+        local_root,
+        remote_root,
         limits,
+        staging_policy,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn prepare_recovery(
     cx: &Cx,
     source_plan_id: String,
@@ -432,6 +535,7 @@ async fn prepare_recovery(
     local_path: PathBuf,
     remote_path: PathBuf,
     limits: NativeDirectoryLimits,
+    staging_policy: StagingFilesystemPolicy,
 ) -> Result<PreparedNativeDirectoryRecovery, NativeDirectoryError> {
     cx.scoped_fs().run_io(move |worker| {
         Ok((|| {
@@ -442,10 +546,28 @@ async fn prepare_recovery(
             disjoint_roots(&local, &remote)?;
             disjoint_roots(&quarantine, &local)?;
             disjoint_roots(&quarantine, &remote)?;
-            if local.identity.device != remote.identity.device
-                || local.identity.device != quarantine.identity.device
-            {
-                return Err(refused(&job, "recovery requires roots on one filesystem"));
+            let devices_match = match staging_policy {
+                StagingFilesystemPolicy::SharedRoots => {
+                    local.identity.device == remote.identity.device
+                        && local.identity.device == quarantine.identity.device
+                }
+                StagingFilesystemPolicy::ChangedDestinations => inputs.iter().all(|input| {
+                    let destination = if input.local { &local } else { &remote };
+                    destination.identity.device == quarantine.identity.device
+                }),
+            };
+            if !devices_match {
+                return Err(refused(
+                    &job,
+                    match staging_policy {
+                        StagingFilesystemPolicy::SharedRoots => {
+                            "recovery requires roots on one filesystem"
+                        }
+                        StagingFilesystemPolicy::ChangedDestinations => {
+                            "every recovery destination must share the retained job's filesystem"
+                        }
+                    },
+                ));
             }
             let stamp = metadata_stamp(&quarantine.file, &job)?;
             if stamp.uid != geteuid().as_raw() || stamp.gid != getegid().as_raw()

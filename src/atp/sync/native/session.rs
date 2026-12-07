@@ -413,6 +413,36 @@ impl PreparedNativeDirectorySessionSync<'_> {
         .await
     }
 
+    /// Apply with staging on the filesystem of every changed destination.
+    ///
+    /// Opts into the cross-filesystem profile of
+    /// [`PreparedNativeDirectorySync::apply_with_destination_staging`]. The
+    /// source side may be on another device, but a plan changing destinations
+    /// on both devices is refused before effects. A single canonical recovery
+    /// job retains overwritten and deleted originals. Staging remains outside
+    /// both roots and the state directory; all existing review, authorization,
+    /// revalidation, lease, and durable common-history checks remain in force.
+    /// The existing [`Self::apply`] retains its shared-filesystem policy.
+    ///
+    /// # Errors
+    /// Preflight errors have no tree effects. Runtime or publication failures
+    /// retain the same fencing and partial-result behavior as [`Self::apply`].
+    pub async fn apply_with_destination_staging(
+        self,
+        cx: &Cx,
+        authorization: DestructiveAuthorization,
+        staging_root: impl Into<PathBuf>,
+    ) -> Result<NativeDirectorySessionReport, NativeDirectoryError> {
+        self.apply_with_directory_sync_and_staging_policy(
+            cx,
+            authorization,
+            staging_root.into(),
+            std::fs::File::sync_all,
+            apply::StagingFilesystemPolicy::ChangedDestinations,
+        )
+        .await
+    }
+
     // Production always syncs the real directory. Native tests can observe or
     // fail this final boundary after a real exchange, without changing engines.
     async fn apply_with_directory_sync<F>(
@@ -421,6 +451,27 @@ impl PreparedNativeDirectorySessionSync<'_> {
         authorization: DestructiveAuthorization,
         staging: PathBuf,
         sync_directory: F,
+    ) -> Result<NativeDirectorySessionReport, NativeDirectoryError>
+    where
+        F: FnOnce(&std::fs::File) -> std::io::Result<()> + Send + 'static,
+    {
+        self.apply_with_directory_sync_and_staging_policy(
+            cx,
+            authorization,
+            staging,
+            sync_directory,
+            apply::StagingFilesystemPolicy::SharedRoots,
+        )
+        .await
+    }
+
+    async fn apply_with_directory_sync_and_staging_policy<F>(
+        self,
+        cx: &Cx,
+        authorization: DestructiveAuthorization,
+        staging: PathBuf,
+        sync_directory: F,
+        staging_policy: apply::StagingFilesystemPolicy,
     ) -> Result<NativeDirectorySessionReport, NativeDirectoryError>
     where
         F: FnOnce(&std::fs::File) -> std::io::Result<()> + Send + 'static,
@@ -448,7 +499,14 @@ impl PreparedNativeDirectorySessionSync<'_> {
                             state::encoded_size(&worker, &projected, max_state_bytes)?;
                         }
                     }
-                    let sync = apply::apply_owned(&worker, prepared, authorization, &staging, true);
+                    let sync = apply::apply_owned(
+                        &worker,
+                        prepared,
+                        authorization,
+                        &staging,
+                        true,
+                        staging_policy,
+                    );
                     let mut publication = NativeDirectoryStatePublication::Unchanged;
                     let mut persistence_failure = None;
                     let mut updated = None;

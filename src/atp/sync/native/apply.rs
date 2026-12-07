@@ -28,7 +28,15 @@ pub use recovery::{
     NativeDirectoryRecoverySource, NativeDirectoryRecoverySourceAction,
     NativeDirectoryRecoveryState, PreparedNativeDirectoryRecovery,
     prepare_native_directory_recovery, prepare_native_directory_recovery_from_source,
+    prepare_native_directory_recovery_from_source_with_destination_staging,
+    prepare_native_directory_recovery_with_destination_staging,
 };
+
+#[derive(Debug, Clone, Copy)]
+pub(super) enum StagingFilesystemPolicy {
+    SharedRoots,
+    ChangedDestinations,
+}
 
 /// Last actual filesystem boundary reached by an action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,8 +138,14 @@ impl PreparedNativeDirectorySync {
         authorization: DestructiveAuthorization,
         staging_root: impl Into<PathBuf>,
     ) -> Result<NativeDirectorySyncReport, NativeDirectoryError> {
-        self.apply_profile(cx, authorization, staging_root.into(), false)
-            .await
+        self.apply_profile(
+            cx,
+            authorization,
+            staging_root.into(),
+            false,
+            StagingFilesystemPolicy::SharedRoots,
+        )
+        .await
     }
 
     /// Apply a reviewed reconciliation, retaining deleted entries in quarantine.
@@ -171,8 +185,52 @@ impl PreparedNativeDirectorySync {
         authorization: DestructiveAuthorization,
         staging_root: impl Into<PathBuf>,
     ) -> Result<NativeDirectorySyncReport, NativeDirectoryError> {
-        self.apply_profile(cx, authorization, staging_root.into(), true)
-            .await
+        self.apply_profile(
+            cx,
+            authorization,
+            staging_root.into(),
+            true,
+            StagingFilesystemPolicy::SharedRoots,
+        )
+        .await
+    }
+
+    /// Apply using staging on every changed destination's filesystem.
+    ///
+    /// This opt-in extends [`Self::apply_with_quarantined_deletions`] to roots
+    /// on different filesystems. Reading a source requires no rename across
+    /// devices: new bytes are copied into staging on the destination device,
+    /// then published with the existing guarded rename and durability checks.
+    /// Overwritten and deleted originals remain in that same recovery job.
+    ///
+    /// Every copy or deletion destination must share the staging filesystem.
+    /// A plan changing both roots on different devices is refused before
+    /// creating a staging job or changing either tree. No automatic split or
+    /// fallback to non-atomic cross-device publication occurs. Staging remains
+    /// external to both roots, with all existing ownership, metadata, review,
+    /// destructive-authorization, and stale-observation checks unchanged.
+    /// The existing application methods retain their shared-filesystem policy.
+    ///
+    /// Use [`prepare_native_directory_recovery_with_destination_staging`] or
+    /// its persisted-source equivalent to prepare recovery of this report.
+    ///
+    /// # Errors
+    /// The outer error means runtime dispatch/retirement failed. An operation
+    /// that ran returns its actual partial report, with `failure` populated.
+    pub async fn apply_with_destination_staging(
+        self,
+        cx: &Cx,
+        authorization: DestructiveAuthorization,
+        staging_root: impl Into<PathBuf>,
+    ) -> Result<NativeDirectorySyncReport, NativeDirectoryError> {
+        self.apply_profile(
+            cx,
+            authorization,
+            staging_root.into(),
+            true,
+            StagingFilesystemPolicy::ChangedDestinations,
+        )
+        .await
     }
 
     async fn apply_profile(
@@ -181,6 +239,7 @@ impl PreparedNativeDirectorySync {
         authorization: DestructiveAuthorization,
         staging_root: PathBuf,
         quarantine_deletions: bool,
+        staging_policy: StagingFilesystemPolicy,
     ) -> Result<NativeDirectorySyncReport, NativeDirectoryError> {
         cx.scoped_fs()
             .run_io(move |worker| {
@@ -190,6 +249,7 @@ impl PreparedNativeDirectorySync {
                     authorization,
                     &staging_root,
                     quarantine_deletions,
+                    staging_policy,
                 ))
             })
             .await
@@ -203,6 +263,7 @@ pub(super) fn apply_owned(
     authorization: DestructiveAuthorization,
     staging_path: &Path,
     quarantine_deletions: bool,
+    staging_policy: StagingFilesystemPolicy,
 ) -> NativeDirectorySyncReport {
     let mut report = NativeDirectorySyncReport {
         plan_id: prepared.plan_id.clone(),
@@ -250,7 +311,7 @@ pub(super) fn apply_owned(
             return Ok(());
         }
 
-        let staging_root = preflight_staging(&prepared, staging_path)?;
+        let staging_root = preflight_staging(&prepared, staging_path, staging_policy)?;
         checkpoint(cx)?;
         let directory_name = format!("asupersync-sync-{}", prepared.plan_id);
         let job_path = staging_root.path.join(&directory_name);
@@ -514,12 +575,31 @@ fn validate_overwrite_metadata(
 fn preflight_staging(
     prepared: &PreparedNativeDirectorySync,
     path: &Path,
+    policy: StagingFilesystemPolicy,
 ) -> Result<NativeRoot, NativeDirectoryError> {
     let staging = NativeRoot::open(path)?;
     disjoint_roots(&staging, &prepared.local.root)?;
     disjoint_roots(&staging, &prepared.remote.root)?;
-    if staging.identity.device != prepared.local.root.identity.device
-        || staging.identity.device != prepared.remote.root.identity.device
+    let devices_match = match policy {
+        StagingFilesystemPolicy::SharedRoots => {
+            staging.identity.device == prepared.local.root.identity.device
+                && staging.identity.device == prepared.remote.root.identity.device
+        }
+        StagingFilesystemPolicy::ChangedDestinations => {
+            prepared.preview.decisions.iter().all(|decision| {
+                let destination = match decision.action {
+                    BidirectionalSyncAction::CopyLocalToRemote
+                    | BidirectionalSyncAction::DeleteRemote => &prepared.remote,
+                    BidirectionalSyncAction::CopyRemoteToLocal
+                    | BidirectionalSyncAction::DeleteLocal => &prepared.local,
+                    BidirectionalSyncAction::Keep => return true,
+                    BidirectionalSyncAction::Conflict { .. } => return false,
+                };
+                staging.identity.device == destination.root.identity.device
+            })
+        }
+    };
+    if !devices_match
         || prepared
             .local
             .guards
@@ -529,7 +609,14 @@ fn preflight_staging(
     {
         return Err(refused(
             path,
-            "staging must be external on the same filesystem as both roots",
+            match policy {
+                StagingFilesystemPolicy::SharedRoots => {
+                    "staging must be external on the same filesystem as both roots"
+                }
+                StagingFilesystemPolicy::ChangedDestinations => {
+                    "staging must be external on the filesystem of every changed destination"
+                }
+            },
         ));
     }
     let stamp = metadata_stamp(&staging.file, path)?;

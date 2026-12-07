@@ -19,7 +19,10 @@ use std::path::PathBuf;
         with recovery paths in the receipt. Source permissions, timestamps, symlinks, \
         hard-link topology, sparse layout and platform metadata are not preserved; \
         unsupported input is refused. New files use 0600 and new directories 0700. \
-        Retain the JSON application receipt for recovery. There is no whole-tree rollback."
+        Retain the JSON application receipt for recovery. There is no whole-tree rollback. \
+        To mirror onto another filesystem, add --cross-filesystem and place --staging-dir \
+        on the DESTINATION filesystem, still outside both trees. Publication and quarantine \
+        stay on that device. Use --cross-filesystem with local-recover for its saved receipt."
 )]
 pub struct MirrorArgs {
     /// Authoritative source directory
@@ -34,6 +37,9 @@ pub struct MirrorArgs {
     /// Existing external directory in which to retain staging and recovery data
     #[arg(long, value_name = "PATH", requires = "apply")]
     staging_dir: Option<PathBuf>,
+    /// Allow a source on another filesystem; staging must share the destination's device
+    #[arg(long, action = ArgAction::SetTrue, requires = "apply")]
+    cross_filesystem: bool,
     /// Authorize replacing existing files, retaining their original inodes
     #[arg(long, action = ArgAction::SetTrue, requires = "apply")]
     allow_overwrite: bool,
@@ -358,10 +364,16 @@ pub mod native {
                 allow_delete: args.allow_delete,
                 ..DestructiveAuthorization::default()
             };
-            match prepared
-                .apply_with_quarantined_deletions(&cx, authorization, staging)
-                .await
-            {
+            let result = if args.cross_filesystem {
+                prepared
+                    .apply_with_destination_staging(&cx, authorization, staging)
+                    .await
+            } else {
+                prepared
+                    .apply_with_quarantined_deletions(&cx, authorization, staging)
+                    .await
+            };
+            match result {
                 Ok(result) => report.result = Some(result.into()),
                 Err(error) => report.application_error = Some(error.to_string()),
             }
