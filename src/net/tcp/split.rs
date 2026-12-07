@@ -584,6 +584,10 @@ impl Drop for TcpStreamInner {
         // registration (br-asupersync-8vrx8q).
         let registration = self.state.lock().registration.take();
         drop(registration);
+        // A duplicated native handle can change linger after the write half
+        // has gone. Recheck before the last shared socket handle is released.
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = super::stream::prepare_socket_close(&self.stream);
     }
 }
 
@@ -1290,7 +1294,7 @@ impl Drop for OwnedWriteHalf {
         self.inner
             .retire_waiter(Interest::WRITABLE, self.last_waiter.take());
         #[cfg(not(target_arch = "wasm32"))]
-        if self.shutdown_on_drop && !super::stream::closes_abortively(&self.inner.stream) {
+        if self.shutdown_on_drop && !super::stream::prepare_socket_close(&self.inner.stream) {
             let _ = self.inner.stream.shutdown(Shutdown::Write);
         }
     }

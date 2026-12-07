@@ -24,6 +24,175 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
+#[cfg(not(target_arch = "wasm32"))]
+fn native_linger_pair() -> (net::TcpStream, net::TcpStream) {
+    let listener = net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let stream = net::TcpStream::connect(listener.local_addr().expect("address")).expect("connect");
+    let (peer, _) = listener.accept().expect("accept");
+    peer.set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("read timeout");
+    (stream, peer)
+}
+
+/// Every case starts with the process-wide linger fast path disabled. Running
+/// after another test called `set_zero_linger` used to hide these regressions.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn inherited_and_external_zero_linger_keep_abortive_close() {
+    const CASE_ENV: &str = "ASUPERSYNC_ZERO_LINGER_NATIVE_CASE";
+    let Ok(case) = std::env::var(CASE_ENV) else {
+        for case in [
+            "imported",
+            "accepted",
+            "split",
+            "reunited",
+            "borrowed-handle",
+            "raw-handle",
+            "duplicated-handle",
+            "cleared",
+        ] {
+            let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .arg("--exact")
+                .arg(concat!(
+                    "net::tcp::stream::tests::",
+                    "inherited_and_external_zero_linger_keep_abortive_close"
+                ))
+                .arg("--nocapture")
+                .env(CASE_ENV, case)
+                .output()
+                .expect("spawn isolated linger case");
+            assert!(
+                output.status.success(),
+                "{case}:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        return;
+    };
+
+    let (native, mut peer) = native_linger_pair();
+    let stream = match case.as_str() {
+        "borrowed-handle" | "raw-handle" => {
+            // New outbound connections use from_parts and have no external
+            // option provenance until their native handle is exposed.
+            let stream = TcpStream::from_parts(Arc::new(native), (None, false));
+            if case == "borrowed-handle" {
+                socket2::SockRef::from(&stream)
+                    .set_linger(Some(Duration::ZERO))
+                    .expect("configure borrowed handle");
+            } else {
+                #[cfg(unix)]
+                let _ = std::os::fd::AsRawFd::as_raw_fd(&stream);
+                #[cfg(windows)]
+                let _ = std::os::windows::io::AsRawSocket::as_raw_socket(&stream);
+                // Configure the same native socket without another call to
+                // the wrapper's borrowed-handle accessor.
+                socket2::SockRef::from(&*stream.inner)
+                    .set_linger(Some(Duration::ZERO))
+                    .expect("configure raw handle");
+            }
+            stream
+        }
+        "duplicated-handle" => {
+            let duplicate = native.try_clone().expect("duplicate");
+            let stream = TcpStream::try_from(native).expect("adopt default linger");
+            socket2::SockRef::from(&duplicate)
+                .set_linger(Some(Duration::ZERO))
+                .expect("configure retained duplicate");
+            drop(duplicate);
+            stream
+        }
+        _ => {
+            socket2::SockRef::from(&native)
+                .set_linger(Some(Duration::ZERO))
+                .expect("configure inherited linger");
+            if case == "accepted" {
+                TcpStream::from_std(native).expect("adopt accepted stream")
+            } else {
+                TcpStream::try_from(native).expect("adopt stream")
+            }
+        }
+    };
+
+    match case.as_str() {
+        "split" => {
+            let (read, write) = stream.into_split();
+            drop(write);
+            drop(read);
+        }
+        "reunited" => {
+            let (read, write) = stream.into_split();
+            drop(read.reunite(write).expect("reunite"));
+        }
+        "cleared" => {
+            stream.set_linger(None).expect("clear inherited linger");
+            drop(stream);
+        }
+        _ => drop(stream),
+    }
+    let result = std::io::Read::read(&mut peer, &mut [0_u8; 1]);
+    if case == "cleared" {
+        assert_eq!(result.expect("graceful close after clearing linger"), 0);
+    } else {
+        assert_eq!(
+            result.expect_err("zero linger must reset the peer").kind(),
+            io::ErrorKind::ConnectionReset,
+            "{case}"
+        );
+    }
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn positive_linger_is_cleared_before_adoption_error_and_native_close() {
+    // The consumed std stream is dropped on Err. Its shared kernel setting
+    // must already be disabled, including for any clone retained by the caller.
+    let (native, _peer) = native_linger_pair();
+    let duplicate = native.try_clone().expect("duplicate");
+    socket2::SockRef::from(&native)
+        .set_linger(Some(Duration::from_secs(3)))
+        .expect("set inherited positive linger");
+    assert_eq!(
+        TcpStream::try_from(native)
+            .expect_err("positive linger is refused")
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        socket2::SockRef::from(&duplicate).linger().expect("linger"),
+        None,
+        "the error path must not leave a blocking close"
+    );
+
+    let (native, _peer) = native_linger_pair();
+    let duplicate = native.try_clone().expect("duplicate");
+    let stream = TcpStream::from_parts(Arc::new(native), (None, false));
+    socket2::SockRef::from(&stream)
+        .set_linger(Some(Duration::from_secs(3)))
+        .expect("configure native positive linger");
+    drop(stream);
+    assert_eq!(
+        socket2::SockRef::from(&duplicate).linger().expect("linger"),
+        None,
+        "native option changes must not make wrapper drop block"
+    );
+
+    let (native, _peer) = native_linger_pair();
+    let duplicate = native.try_clone().expect("duplicate");
+    let (read, write) = TcpStream::try_from(native).expect("adopt").into_split();
+    drop(write);
+    socket2::SockRef::from(&duplicate)
+        .set_linger(Some(Duration::from_secs(3)))
+        .expect("change linger after the write half was dropped");
+    drop(read);
+    assert_eq!(
+        socket2::SockRef::from(&duplicate).linger().expect("linger"),
+        None,
+        "the final read-half drop must recheck a retained native handle"
+    );
+}
+
 struct CountingWaker {
     hits: Arc<AtomicUsize>,
 }

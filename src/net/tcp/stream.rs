@@ -292,6 +292,22 @@ impl TcpStream {
 
         #[cfg(not(target_arch = "wasm32"))]
         {
+            // This constructor is also public under `test-internals`; callers
+            // may retain a duplicated handle just as with `TryFrom`.
+            #[cfg(feature = "test-internals")]
+            CHECK_LINGER_ON_DROP.store(true, std::sync::atomic::Ordering::Relaxed);
+            // Check inherited options before a fallible operation can drop the
+            // consumed socket. Reject positive linger only after disabling it,
+            // otherwise returning the error could itself block this thread.
+            if let Some(linger) = clear_blocking_linger(&stream)? {
+                CHECK_LINGER_ON_DROP.store(true, std::sync::atomic::Ordering::Relaxed);
+                if !linger.is_zero() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "an inherited non-zero SO_LINGER blocks the runtime thread on close",
+                    ));
+                }
+            }
             // Ensure async poll paths do not inherit blocking sockets.
             stream.set_nonblocking(true)?;
             Ok(Self {
@@ -837,7 +853,7 @@ impl TcpStream {
     /// resets the connection, so the peer's next read fails with
     /// [`io::ErrorKind::ConnectionReset`] instead of seeing end-of-stream.
     pub fn set_zero_linger(&self) -> io::Result<()> {
-        ZERO_LINGER_SET.store(true, std::sync::atomic::Ordering::Relaxed);
+        CHECK_LINGER_ON_DROP.store(true, std::sync::atomic::Ordering::Relaxed);
         socket2::SockRef::from(&*self.inner).set_linger(Some(Duration::ZERO))
     }
 
@@ -1665,47 +1681,73 @@ impl AsyncWrite for TcpStream {
 impl Drop for TcpStream {
     fn drop(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
-        if self.shutdown_on_drop && !closes_abortively(&self.inner) {
+        if self.shutdown_on_drop && !prepare_socket_close(&self.inner) {
             let _ = self.inner.shutdown(Shutdown::Both);
         }
     }
 }
 
-/// Whether some stream in this process was given a zero `SO_LINGER` through
-/// [`TcpStream::set_linger`] or [`TcpStream::set_zero_linger`]; until then,
-/// drops skip the `SO_LINGER` query.
+/// Whether a socket in this process may have a non-default `SO_LINGER`.
+/// Imported sockets and exposed native handles can also change this option,
+/// including through a previously duplicated standard-library handle. The
+/// flag is monotonic, so splitting or reuniting a stream preserves the check.
+/// Ordinary connections without external configuration skip the drop query.
 #[cfg(not(target_arch = "wasm32"))]
-static ZERO_LINGER_SET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static CHECK_LINGER_ON_DROP: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
-/// Whether closing `stream` resets the connection (`SO_LINGER` of zero).
-/// Such a close must not be preceded by a `shutdown`, whose FIN would reach
-/// the peer first and make it read a clean end-of-stream instead of the
-/// reset (br-asupersync-7u9x9b).
+/// Read the inherited setting and disable any positive linger before the
+/// socket can close. Keep zero linger intact: it is nonblocking and callers
+/// depend on its abortive-close semantics (br-asupersync-7u9x9b).
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn closes_abortively(stream: &net::TcpStream) -> bool {
-    ZERO_LINGER_SET.load(std::sync::atomic::Ordering::Relaxed)
-        && socket2::SockRef::from(stream).linger().ok().flatten() == Some(Duration::ZERO)
+fn clear_blocking_linger(stream: &net::TcpStream) -> io::Result<Option<Duration>> {
+    let socket = socket2::SockRef::from(stream);
+    let linger = socket.linger()?;
+    if linger.is_some_and(|duration| !duration.is_zero()) {
+        socket.set_linger(None)?;
+    }
+    Ok(linger)
+}
+
+/// Prepare for a nonblocking close, returning whether it will reset the peer.
+/// Abortive closes must not be preceded by a `shutdown`, whose FIN could make
+/// the peer read a clean end-of-stream before the reset. A positive linger
+/// installed through a native handle is cleared before the final close.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn prepare_socket_close(stream: &net::TcpStream) -> bool {
+    CHECK_LINGER_ON_DROP.load(std::sync::atomic::Ordering::Relaxed)
+        && matches!(clear_blocking_linger(stream), Ok(Some(duration)) if duration.is_zero())
 }
 
 /// Wraps a connected standard-library TCP stream, for example one inherited
 /// through systemd socket activation or configured with `socket2` before it
 /// connected. The socket is switched to non-blocking mode and registers with
 /// the reactor on first use, like a stream from [`TcpStream::connect`].
-/// Dropping the wrapper shuts the connection down.
+/// Dropping the wrapper shuts the connection down, preserving an inherited
+/// zero linger's abortive close. A positive linger is disabled before this
+/// conversion returns [`io::ErrorKind::InvalidInput`], so dropping the consumed
+/// socket cannot wait for that linger duration.
 impl TryFrom<net::TcpStream> for TcpStream {
     type Error = io::Error;
 
     fn try_from(stream: net::TcpStream) -> io::Result<Self> {
+        // A clone retained by the caller can change the shared socket options
+        // after adoption, even if linger is currently disabled.
+        #[cfg(not(target_arch = "wasm32"))]
+        CHECK_LINGER_ON_DROP.store(true, std::sync::atomic::Ordering::Relaxed);
         Self::from_std(stream)
     }
 }
 
 /// The raw socket, for socket options this API does not cover (through
 /// `socket2::SockRef`, for example). Reading or writing it directly bypasses
-/// the reactor's readiness tracking.
+/// the reactor's readiness tracking. Zero linger is honored on drop; positive
+/// linger is cleared before close to avoid blocking the runtime thread.
 #[cfg(unix)]
 impl std::os::fd::AsRawFd for TcpStream {
     fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        #[cfg(not(target_arch = "wasm32"))]
+        CHECK_LINGER_ON_DROP.store(true, std::sync::atomic::Ordering::Relaxed);
         std::os::fd::AsRawFd::as_raw_fd(&*self.inner)
     }
 }
@@ -1713,6 +1755,8 @@ impl std::os::fd::AsRawFd for TcpStream {
 #[cfg(unix)]
 impl std::os::fd::AsFd for TcpStream {
     fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        #[cfg(not(target_arch = "wasm32"))]
+        CHECK_LINGER_ON_DROP.store(true, std::sync::atomic::Ordering::Relaxed);
         std::os::fd::AsFd::as_fd(&*self.inner)
     }
 }
@@ -1720,6 +1764,7 @@ impl std::os::fd::AsFd for TcpStream {
 #[cfg(windows)]
 impl std::os::windows::io::AsRawSocket for TcpStream {
     fn as_raw_socket(&self) -> std::os::windows::io::RawSocket {
+        CHECK_LINGER_ON_DROP.store(true, std::sync::atomic::Ordering::Relaxed);
         std::os::windows::io::AsRawSocket::as_raw_socket(&*self.inner)
     }
 }
@@ -1727,6 +1772,7 @@ impl std::os::windows::io::AsRawSocket for TcpStream {
 #[cfg(windows)]
 impl std::os::windows::io::AsSocket for TcpStream {
     fn as_socket(&self) -> std::os::windows::io::BorrowedSocket<'_> {
+        CHECK_LINGER_ON_DROP.store(true, std::sync::atomic::Ordering::Relaxed);
         std::os::windows::io::AsSocket::as_socket(&*self.inner)
     }
 }
