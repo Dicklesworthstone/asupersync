@@ -366,6 +366,17 @@ pub(crate) struct Http1StreamPlan {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Http1StreamPlan {
+    fn bodyless() -> Self {
+        Self {
+            body_kind: BodyKind::Empty,
+            capacity: NonZeroUsize::MIN,
+            max_frame_bytes: NonZeroUsize::MIN,
+            producer: Box::new(|_cx, _sender| {
+                Box::pin(async { unreachable!("bodyless plans never construct a producer") })
+            }),
+        }
+    }
+
     pub(crate) fn buffered(body: Bytes) -> Self {
         let max_frame_bytes = NonZeroUsize::new(body.len()).unwrap_or(NonZeroUsize::MIN);
         Self {
@@ -419,9 +430,7 @@ impl Http1StreamPlan {
                     producer,
                 )
             }
-            BodyKind::Empty => {
-                unreachable!("HTTP/1 produced-response plans use explicit zero Content-Length")
-            }
+            BodyKind::Empty => Http1ProducedResponse::bodyless(status, reason),
         };
 
         let mut headers = response.headers.into_iter().collect::<Vec<_>>();
@@ -517,6 +526,24 @@ impl Http1StreamSlot {
             }
         };
 
+        if matches!(response.status.as_u16(), 204 | 205 | 304) && plan.is_none() {
+            if !response.body.is_empty()
+                || response.has_header("transfer-encoding")
+                || response.has_header("trailer")
+            {
+                return Err("bodyless HTTP/1 response cannot carry a body or transfer framing");
+            }
+            if let Some(length) = response.header_value("content-length") {
+                let length = super::extract::parse_content_length(length)
+                    .map_err(|_| "invalid bodyless HTTP/1 Content-Length")?;
+                if response.status.as_u16() == 204
+                    || (response.status.as_u16() == 205 && length != 0)
+                {
+                    return Err("invalid bodyless HTTP/1 Content-Length");
+                }
+            }
+            return Ok(Some(Http1StreamPlan::bodyless()));
+        }
         if matches!(response.status.as_u16(), 100..=199 | 204 | 205 | 304) {
             return Err(
                 "current HTTP/1 produced-response transport requires a body-allowed status",

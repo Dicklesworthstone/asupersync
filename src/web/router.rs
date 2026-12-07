@@ -3764,11 +3764,12 @@ impl Router {
     /// [`crate::web::Http1StreamResponder`] to register one bounded chunked or
     /// exact `Content-Length` producer. Body-allowed routes that do not
     /// register a producer and do not set framing headers are adapted as one
-    /// bounded chunk containing their buffered response body. `1xx`, `204`,
-    /// `205`, `304`, explicit framing headers on ordinary buffered responses,
-    /// and explicit `Transfer-Encoding` responses fail closed with `500` on
-    /// this adapter; use [`Router::into_http_handler`] when those responses are
-    /// required.
+    /// bounded chunk containing their buffered response body. Empty `204`,
+    /// `205`, and `304` responses use the same request retirement barrier
+    /// without constructing a body channel or producer. Their status-specific
+    /// Content-Length rules are checked before publication. `1xx`, explicit
+    /// framing headers on other ordinary buffered responses, and explicit
+    /// `Transfer-Encoding` responses fail closed with `500` on this adapter.
     ///
     /// This adapter intentionally exposes the current produced-listener
     /// contract: listener-owned HTTP/1.1 chunked or fixed-length framing, one

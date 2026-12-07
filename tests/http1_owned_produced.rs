@@ -271,6 +271,9 @@ enum Ending {
     Fixed,
     Empty,
     Head,
+    NoContent,
+    ResetContent,
+    NotModified,
 }
 
 async fn terminal_bytes_wait_for_subtree_retirement(cx: Cx) {
@@ -280,7 +283,16 @@ async fn terminal_bytes_wait_for_subtree_retirement(cx: Cx) {
         Ending::Fixed,
         Ending::Empty,
         Ending::Head,
+        Ending::NoContent,
+        Ending::ResetContent,
+        Ending::NotModified,
     ] {
+        let bodyless_status = match ending {
+            Ending::NoContent => Some(204),
+            Ending::ResetContent => Some(205),
+            Ending::NotModified => Some(304),
+            _ => None,
+        };
         let head: &[u8] = if ending == Ending::Head {
             b"HEAD / HTTP/1.1\r\nHost: localhost\r\n\r\n"
         } else {
@@ -304,6 +316,12 @@ async fn terminal_bytes_wait_for_subtree_retirement(cx: Cx) {
                 let calls = Arc::clone(&producer_calls);
                 async move {
                     admit_child(&request_cx, cleanup).await;
+                    if let Some(status) = bodyless_status {
+                        return Http1ProducedResponse::bodyless(
+                            status,
+                            asupersync::http::h1::types::default_reason(status),
+                        );
+                    }
                     let producer = move |producer_cx: Cx, mut sender: OutgoingBodySender| {
                         assert_task(&producer_cx);
                         assert_eq!(producer_cx.task_id(), request_cx.task_id());
@@ -383,7 +401,11 @@ async fn terminal_bytes_wait_for_subtree_retirement(cx: Cx) {
                 assert!(pending.ends_with("hello"), "{pending:?}");
                 assert!(!pending.contains("world"));
             }
-            Ending::Empty | Ending::Head => assert!(pending.is_empty(), "{pending:?}"),
+            Ending::Empty
+            | Ending::Head
+            | Ending::NoContent
+            | Ending::ResetContent
+            | Ending::NotModified => assert!(pending.is_empty(), "{pending:?}"),
         }
         poll_fn(|task| {
             assert!(serving.poll_join(task).is_pending());
@@ -394,16 +416,23 @@ async fn terminal_bytes_wait_for_subtree_retirement(cx: Cx) {
         let received = response(&mut peer).await;
         let state = serving.join(&cx).await.unwrap().unwrap();
         assert_eq!(state.requests_served, 1);
-        assert!(received.starts_with("HTTP/1.1 200"), "{received:?}");
+        assert!(
+            received.starts_with(&format!("HTTP/1.1 {}", bodyless_status.unwrap_or(200))),
+            "{received:?}"
+        );
         match ending {
             Ending::Chunked => assert!(received.ends_with("0\r\n\r\n")),
             Ending::Trailers => assert!(received.ends_with("0\r\nx-end: yes\r\n\r\n")),
             Ending::Fixed => assert!(received.ends_with("helloworld")),
-            Ending::Empty | Ending::Head => assert!(received.ends_with("\r\n\r\n")),
+            Ending::Empty
+            | Ending::Head
+            | Ending::NoContent
+            | Ending::ResetContent
+            | Ending::NotModified => assert!(received.ends_with("\r\n\r\n")),
         }
         assert_eq!(
             calls.load(Ordering::SeqCst),
-            usize::from(ending != Ending::Head)
+            usize::from(ending != Ending::Head && bodyless_status.is_none())
         );
         assert_eq!(drops.load(Ordering::SeqCst), 1);
         assert_eq!(wire.dropped.load(Ordering::SeqCst), 1);

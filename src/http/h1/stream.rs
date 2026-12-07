@@ -3624,7 +3624,7 @@ pub struct Http1ProducedResponse {
     // Retain ownership (including captured-value Drop) on all targets; only
     // the native server starts the producer through `into_parts`.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    producer: Http1ProducedResponseFactory,
+    producer: Option<Http1ProducedResponseFactory>,
 }
 
 impl std::fmt::Debug for Http1ProducedResponse {
@@ -3641,6 +3641,26 @@ impl std::fmt::Debug for Http1ProducedResponse {
 impl Http1ProducedResponse {
     /// Default maximum DATA bytes accepted from one produced-response send.
     pub const DEFAULT_MAX_FRAME_BYTES: usize = 64 * 1024;
+
+    /// Create a final response with no body channel or producer.
+    ///
+    /// This supports `204`, `205`, and `304` in the same request-owned serving
+    /// path as streamed responses. The server validates status-specific
+    /// framing before publication: `204` forbids Content-Length, `205` has
+    /// zero length, and `304` may carry the selected representation's length.
+    /// Informational responses and transfer coding remain unsupported here.
+    /// Request descendants still retire before the response is committed.
+    #[must_use]
+    pub fn bodyless(status: u16, reason: impl Into<String>) -> Self {
+        Self {
+            head: ResponseHead::new(status, reason),
+            body_kind: BodyKind::Empty,
+            capacity: NonZeroUsize::MIN,
+            max_frame_bytes: NonZeroUsize::MIN,
+            deferred_initial_headers: false,
+            producer: None,
+        }
+    }
 
     /// Create a bounded chunked response whose producer is owned by the server.
     ///
@@ -3696,7 +3716,7 @@ impl Http1ProducedResponse {
             capacity,
             max_frame_bytes,
             deferred_initial_headers: false,
-            producer: Box::new(move |cx, sender| Box::pin(producer(cx, sender))),
+            producer: Some(Box::new(move |cx, sender| Box::pin(producer(cx, sender)))),
         }
     }
 
@@ -3758,7 +3778,7 @@ impl Http1ProducedResponse {
             capacity,
             max_frame_bytes,
             deferred_initial_headers: false,
-            producer: Box::new(move |cx, sender| Box::pin(producer(cx, sender))),
+            producer: Some(Box::new(move |cx, sender| Box::pin(producer(cx, sender)))),
         }
     }
 
@@ -3786,6 +3806,9 @@ impl Http1ProducedResponse {
     /// `send_bytes` are excluded.
     #[must_use]
     pub fn max_retained_data_bytes(&self) -> u128 {
+        if matches!(self.body_kind, BodyKind::Empty) {
+            return 0;
+        }
         let capacity = u128::try_from(self.capacity.get()).expect("usize fits in u128");
         let max_frame_bytes =
             u128::try_from(self.max_frame_bytes.get()).expect("usize fits in u128");
@@ -3828,7 +3851,9 @@ impl Http1ProducedResponse {
         if self.deferred_initial_headers {
             body.defer_initial_headers(&mut sender);
         }
-        let producer = (self.producer)(cx.clone(), sender);
+        let producer = self
+            .producer
+            .expect("bodyless responses bypass producer construction")(cx.clone(), sender);
         (
             StreamingResponse {
                 head: self.head,

@@ -3456,7 +3456,7 @@ where
         .await;
     }
 
-    if request_method == Method::Head {
+    if request_method == Method::Head || matches!(produced.body_kind(), BodyKind::Empty) {
         let response = match policy {
             ProducedResponsePolicy::Sse => live_sse_head_only_response(request_version),
             ProducedResponsePolicy::Generic => produced_head_only_response(produced)?,
@@ -3510,7 +3510,9 @@ fn validate_produced_response_head(
     head: &mut ResponseHead,
     body_kind: BodyKind,
 ) -> Result<(), HttpError> {
-    if matches!(head.status, 100..=199 | 204 | 205 | 304) {
+    if matches!(head.status, 100..=199)
+        || (matches!(head.status, 204 | 205 | 304) && !matches!(body_kind, BodyKind::Empty))
+    {
         return Err(HttpError::BadTransferEncoding);
     }
     if head.reason.contains('\r') || head.reason.contains('\n') {
@@ -3563,7 +3565,27 @@ fn validate_produced_response_head(
                 return Err(HttpError::BadContentLength);
             }
         }
-        BodyKind::Empty => return Err(HttpError::BadContentLength),
+        BodyKind::Empty => {
+            if transfer_encoding.is_some() {
+                return Err(HttpError::BadTransferEncoding);
+            }
+            if declares_trailers {
+                return Err(HttpError::TrailersNotAllowed);
+            }
+            if let Some(length) = content_length {
+                let length = trim_ows(length);
+                if head.status == 204
+                    || length.is_empty()
+                    || !length.bytes().all(|byte| byte.is_ascii_digit())
+                {
+                    return Err(HttpError::BadContentLength);
+                }
+                let length = length.parse::<u64>().map_err(|_| HttpError::BadContentLength)?;
+                if head.status != 304 && length != 0 {
+                    return Err(HttpError::BadContentLength);
+                }
+            }
+        }
     }
     Ok(())
 }

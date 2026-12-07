@@ -6,6 +6,85 @@ use asupersync::web::{AsyncCxFnHandler2, Http2StreamResponder};
 use std::sync::atomic::AtomicBool;
 use std::task::Context;
 
+#[test]
+fn router_streams_static_files_with_bounded_data_head_and_conditional_responses() {
+    for workers in [1, 2] {
+        run(workers, async {
+            let directory = tempfile::tempdir().unwrap();
+            let contents = b"0123456789abcdefghijklmnopqrstuvwxyz";
+            std::fs::write(directory.path().join("asset.txt"), contents).unwrap();
+            let handler = asupersync::web::static_files::StaticFiles::new(directory.path())
+                .streaming_handler()
+                .queue_capacity(NonZeroUsize::MIN)
+                .chunk_size(NonZeroUsize::new(3).unwrap());
+            let router = with_survivor(
+                Router::new().without_default_trace().fallback(handler),
+            );
+            exercise_produced(
+                router.into_http2_streaming_produced_handler(),
+                Settings::client(),
+                move |mut client, in_flight| async move {
+                    let stream = client.open("GET", "/asset.txt", None, true).await;
+                    let mut body = Vec::new();
+                    let mut etag = None;
+                    loop {
+                        match client.receive().await.0 {
+                            Some(ReceivedFrame::Headers { stream_id, headers, end_stream }) => {
+                                assert_eq!(stream_id, stream);
+                                assert!(!end_stream);
+                                assert!(headers.iter().any(|h| h.name == ":status" && h.value == "200"));
+                                assert!(!headers.iter().any(|h| h.name == "content-length" || h.name == "transfer-encoding"));
+                                etag = headers.iter().find(|h| h.name == "etag").map(|h| h.value.clone());
+                            }
+                            Some(ReceivedFrame::Data { stream_id, data, end_stream }) => {
+                                assert_eq!(stream_id, stream);
+                                assert!(data.len() <= 3, "static source must obey its configured frame bound");
+                                body.extend_from_slice(&data);
+                                if end_stream {
+                                    break;
+                                }
+                            }
+                            None => {},
+                            other => panic!("unexpected static response: {other:?}"),
+                        }
+                    }
+                    assert_eq!(body, contents);
+                    let etag = etag.expect("strong static-file validator");
+                    for (method, condition, expected_status, expected_length) in [
+                        ("HEAD", Header::new("range", "bytes=9999-"), "200", Some("36")),
+                        ("GET", Header::new("if-none-match", etag), "304", None),
+                    ] {
+                        let stream = client.connection.open_stream(vec![
+                            Header::new(":method", method),
+                            Header::new(":scheme", "http"),
+                            Header::new(":path", "/asset.txt"),
+                            Header::new(":authority", "localhost"),
+                            condition,
+                        ], true).unwrap();
+                        client.flush().await;
+                        loop {
+                            match client.receive().await.0 {
+                                Some(ReceivedFrame::Headers { stream_id, headers, end_stream }) => {
+                                    assert_eq!(stream_id, stream);
+                                    assert!(end_stream, "HEAD/304 must not create a DATA producer");
+                                    assert!(headers.iter().any(|h| h.name == ":status" && h.value == expected_status));
+                                    assert_eq!(headers.iter().find(|h| h.name == "content-length").map(|h| h.value.as_str()), expected_length);
+                                    break;
+                                }
+                                None => {},
+                                other => panic!("bodyless static response emitted DATA: {other:?}"),
+                            }
+                        }
+                    }
+                    wait_requests_drained(&in_flight).await;
+                    client.survivor().await;
+                    client
+                },
+            ).await;
+        });
+    }
+}
+
 struct ObservedUpload {
     body: StreamingRawBody,
     request: Cx,

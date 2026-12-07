@@ -33,6 +33,11 @@ use sha2::{Digest, Sha256};
 use super::handler::Handler;
 use super::response::{Response, StatusCode};
 
+#[cfg(not(target_arch = "wasm32"))]
+mod streaming;
+#[cfg(not(target_arch = "wasm32"))]
+pub use streaming::StreamingStaticFilesHandler;
+
 /// Default max-age for Cache-Control (1 hour).
 const DEFAULT_MAX_AGE: u32 = 3600;
 
