@@ -518,11 +518,11 @@ struct SendArgs {
     /// (quic/auto only).
     #[arg(long, default_value_t = 30_000)]
     quic_handshake_timeout_ms: u64,
-    /// For SSH bootstrap with `--transport quic`: path *on the remote host* to the
+    /// For SSH bootstrap with QUIC or auto: path *on the remote host* to the
     /// PEM certificate chain the spawned receiver should present.
     #[arg(long, value_name = "REMOTE_PATH")]
     server_cert: Option<PathBuf>,
-    /// For SSH bootstrap with `--transport quic`: path *on the remote host* to the
+    /// For SSH bootstrap with QUIC or auto: path *on the remote host* to the
     /// PEM private key for the spawned receiver's certificate.
     #[arg(long, value_name = "REMOTE_PATH")]
     server_key: Option<PathBuf>,
@@ -2415,12 +2415,12 @@ fn run_send(mut args: SendArgs) -> Result<(), String> {
         }
     }
     validate_user_transfer_namespace_filtered(&args.source, &send_filter(&args))?;
+    validate_auto_security_policy(&args)?;
     // `--dry-run` computes the transfer plan from the source and prints it
     // without resolving the target or opening any socket (rsync `--dry-run`).
     if args.dry_run {
         return run_send_dry_run(&args);
     }
-    validate_auto_security_policy(&args)?;
     if args.rq_auth_key_stdin
         && !matches!(
             args.transport,
@@ -2595,6 +2595,15 @@ fn run_send_dry_run(args: &SendArgs) -> Result<(), String> {
                     "metadata_commitment_hex": metadata_commitment_hex,
                 }),
             );
+    }
+    if args.transport == Transport::Auto {
+        output["requested_transport"] = serde_json::json!("auto");
+        output["permitted_transports"] = serde_json::json!(
+            auto_send_order(args, false)
+                .iter()
+                .map(|transport| transport.cli_arg())
+                .collect::<Vec<_>>()
+        );
     }
     print_json(&output);
     Ok(())
@@ -4429,20 +4438,9 @@ fn run_send_auto_to_addrs(
     rq_config_override: Option<&RqConfig>,
     quic_auth_override: Option<&RqAuthChoice>,
 ) -> Result<serde_json::Value, String> {
-    let mut attempts = Vec::new();
-    let rq_configured = rq_config_override.is_some()
-        || args.rq_allow_unauthenticated_lab
-        || configured_rq_auth_key(args.rq_auth_key_hex.as_deref()).is_some();
-    for transport in Transport::auto_fallback_order(
-        cli_content_delta_enabled(args.no_delta),
-        args.allow_plaintext_fallback,
-        rq_configured,
-    )
-    .iter()
-    .copied()
-    {
-        eprintln!("[atp] transport selection: trying {}", transport.cli_arg());
-        match try_address_candidates(transport, addresses, |address| {
+    let order = auto_send_order(args, rq_config_override.is_some());
+    try_auto_transports(order, |transport| {
+        try_address_candidates(transport, addresses, |address| {
             send_to_addr_with_transport(
                 runtime,
                 args,
@@ -4451,7 +4449,31 @@ fn run_send_auto_to_addrs(
                 rq_config_override,
                 quic_auth_override,
             )
-        }) {
+        })
+    })
+}
+
+/// Compute the permitted legs from caller-supplied configuration before SSH
+/// optionally generates a fresh key for a QUIC delta proof.
+fn auto_send_order(args: &SendArgs, rq_preconfigured: bool) -> &'static [Transport] {
+    Transport::auto_fallback_order(
+        cli_content_delta_enabled(args.no_delta),
+        args.allow_plaintext_fallback,
+        rq_preconfigured
+            || args.rq_auth_key_stdin
+            || args.rq_allow_unauthenticated_lab
+            || configured_rq_auth_key(args.rq_auth_key_hex.as_deref()).is_some(),
+    )
+}
+
+fn try_auto_transports(
+    order: &[Transport],
+    mut attempt: impl FnMut(Transport) -> Result<serde_json::Value, SendTransportFailure>,
+) -> Result<serde_json::Value, String> {
+    let mut attempts = Vec::new();
+    for &transport in order {
+        eprintln!("[atp] transport selection: trying {}", transport.cli_arg());
+        match attempt(transport) {
             Ok(report) => {
                 eprintln!(
                     "[atp] transport selection: selected {}",
@@ -4578,10 +4600,7 @@ fn send_to_addr_with_transport(
             // front; under `--transport auto` the candidate is skipped, so the
             // requested compression is never dropped silently.
             if args.compress != Compress::Off {
-                return Err(SendTransportFailure::transport_fallback(format!(
-                    "rq skipped: --compress {} needs tcp or quic",
-                    args.compress.cli_arg()
-                )));
+                return Err(rq_compression_unavailable(args.compress));
             }
             let cfg = match rq_config_override {
                 Some(config) => config.clone(),
@@ -4763,54 +4782,40 @@ fn run_send_via_ssh(
     if args.no_tailscale && args.prefer == PathPreference::Tailscale {
         return Err("--no-tailscale conflicts with --prefer tailscale".to_string());
     }
-    if args.transport == Transport::Auto {
-        return Err(
-            "SSH bootstrap with --transport auto is not wired yet; choose tcp, rq, or quic"
-                .to_string(),
-        );
-    }
     validate_requested_bwlimit_transport(args.transport, args.bwlimit_bps)?;
-
-    // RQ authenticates symbols with this key. QUIC keeps symbols on its native
-    // AEAD boundary and uses the same protected bootstrap channel for the
-    // receiver-challenged delta-control proof.
-    let transfer_auth = if args.transport == Transport::Rq
-        || (args.transport == Transport::Quic && cli_quic_delta_enabled(args.no_delta))
-    {
-        match prepared_auth {
-            Some(auth) => Some(auth),
-            None => Some(resolve_rq_auth_choice_owned(
-                args.rq_auth_key_hex.take().map(SecretString::from_string),
-                args.rq_allow_unauthenticated_lab,
-                true,
-            )?),
-        }
+    let requested = args.transport;
+    let auto_order = if requested == Transport::Auto {
+        auto_send_order(&args, prepared_auth.is_some())
     } else {
-        prepared_auth
+        &[]
     };
-    let rq_config_override = transfer_auth
-        .as_ref()
-        .filter(|_| args.transport == Transport::Rq)
-        .map(|auth| rq_send_config_with_auth(&args, auth))
-        .transpose()?;
-    let quic_auth_override = (args.transport == Transport::Quic)
-        .then(|| transfer_auth.clone())
-        .flatten();
-    if args.transport == Transport::Quic
-        && (args.server_cert.is_none() || args.server_key.is_none())
-    {
-        return Err(
-            "SSH bootstrap with --transport quic requires --server-cert and \
-                    --server-key (paths on the remote host to the receiver's PEM \
-                    certificate chain and private key)"
-                .to_string(),
-        );
+    let uses_quic = matches!(requested, Transport::Auto | Transport::Quic);
+    if uses_quic && (args.server_cert.is_none() || args.server_key.is_none()) {
+        return Err(format!(
+            "SSH bootstrap with --transport {} requires --server-cert and --server-key \
+             (paths on the remote host to the receiver's PEM certificate chain and private key)",
+            requested.cli_arg(),
+        ));
     }
-
-    let data_host = choose_data_host(&args, remote, remote_shell);
-    if args.transport == Transport::Quic && args.server_name.is_none() {
+    if uses_quic && args.server_name.is_none() {
         args.server_name = Some(default_quic_server_name_for_ssh(remote));
     }
+    // The explicit auto downgrade grant authorizes the TCP receiver's bind
+    // as well as the sender's dial. Direct TCP retains its separate opt-in.
+    args.allow_plaintext |= requested == Transport::Auto && args.allow_plaintext_fallback;
+    let needs_key = requested == Transport::Rq
+        || (uses_quic && cli_quic_delta_enabled(args.no_delta))
+        || (requested == Transport::Auto && auto_order.contains(&Transport::Rq));
+    let transfer_auth = match prepared_auth {
+        None if needs_key => Some(resolve_rq_auth_choice_owned(
+            args.rq_auth_key_hex.take().map(SecretString::from_string),
+            args.rq_allow_unauthenticated_lab,
+            true,
+        )?),
+        other => other,
+    };
+
+    let data_host = choose_data_host(&args, remote, remote_shell);
     let delta_package = if args.transport != Transport::Rq
         || !args.allow_unauthenticated_delta_sidecar
         || !cli_content_delta_enabled(args.no_delta)
@@ -4842,56 +4847,148 @@ fn run_send_via_ssh(
         }
     }
     let data_target = socket_target(&data_host, args.remote_listen.port());
-    let mut addresses = resolve(&data_target)?;
-    // Refuse before a remote receiver is started, so a refusal never strands one.
-    validate_plaintext_tcp(args.transport, &addresses, args.allow_plaintext, "to")?;
-    let mut child = spawn_remote_receiver(&args, remote, transfer_auth.as_ref(), remote_shell)?;
-    let log_redaction = rq_auth_key(transfer_auth.as_ref()).map(auth_key_hex_secret);
-    drop(transfer_auth);
-    let (port, stderr_log) = wait_for_remote_ready(
-        &mut child,
-        Duration::from_secs(args.ssh_ready_timeout_secs.max(1)),
-        log_redaction,
-        args.transport,
-        args.remote_listen.port(),
-    )?;
-    for address in &mut addresses {
-        address.set_port(port);
+    let addresses = resolve(&data_target)?;
+    let runtime = build_runtime(args.workers)?;
+    let mut receiver_error = None;
+    let mut attempt = |transport| {
+        args.transport = transport;
+        validate_plaintext_tcp(transport, &addresses, args.allow_plaintext, "to")?;
+        if transport == Transport::Rq && args.compress != Compress::Off {
+            return Err(rq_compression_unavailable(args.compress));
+        }
+        let auth = transfer_auth
+            .as_ref()
+            .filter(|_| transport != Transport::Tcp);
+        let rq_config = auth
+            .filter(|_| transport == Transport::Rq)
+            .map(|key| rq_send_config_with_auth(&args, key))
+            .transpose()?;
+        let (report, error) = try_address_candidates(transport, &addresses, |mut address| {
+            // Each address/transport gets its own one-shot receiver. DNS and
+            // path selection are pinned; only the announced port may change.
+            let mut child = spawn_remote_receiver(&args, remote, auth, remote_shell)?;
+            let redaction = rq_auth_key(auth).map(auth_key_hex_secret);
+            let (port, stderr) = wait_for_remote_ready(
+                &mut child,
+                Duration::from_secs(args.ssh_ready_timeout_secs.max(1)),
+                redaction,
+                transport,
+                args.remote_listen.port(),
+            )?;
+            let another_address = addresses.last() != Some(&address);
+            address.set_port(port);
+            let result = send_to_addr_with_transport(
+                &runtime,
+                &args,
+                transport,
+                address,
+                rq_config.as_ref(),
+                auth,
+            );
+            let may_retry = another_address
+                || (requested == Transport::Auto && auto_order.last() != Some(&transport));
+            finish_ssh_send_attempt(&mut child, &stderr, result, may_retry)
+        })?;
+        receiver_error = error;
+        Ok(report)
+    };
+    let mut report = if requested == Transport::Auto {
+        try_auto_transports(auto_order, attempt)?
+    } else {
+        attempt(requested).map_err(|failure| failure.message)?
+    };
+    let cleanup_error = delta_package_guard.and_then(|mut guard| guard.cleanup().err());
+    if let Some(error) = &receiver_error {
+        report["ssh_receiver_error"] = serde_json::json!(error);
     }
-
-    let send_result = run_send_to_addrs(
-        args,
-        &addresses,
-        false,
-        rq_config_override,
-        quic_auth_override,
-    );
-    if send_result.is_err() {
-        terminate_and_reap(&mut child);
-        return send_result;
+    if let Some(error) = &cleanup_error {
+        report["sender_cleanup_error"] = serde_json::json!(error);
     }
-
-    let status = wait_child_timeout(
-        &mut child,
-        Duration::from_secs(60),
-        "remote atp receiver (after send completion)",
-    )?;
-    if !status.success() {
-        let log = stderr_log
-            .lock()
-            .map(|s| s.clone())
-            .unwrap_or_else(|_| "<stderr unavailable>".to_string());
-        return Err(format!(
-            "remote atp receiver exited with {status}; stderr: {}",
-            last_log_lines(&log, 8)
-        ));
+    let error = receiver_error.or(cleanup_error);
+    if let Some(error) = &error {
+        report["error"] = serde_json::json!(error);
     }
+    print_json(&report);
+    error.map_or(Ok(()), Err)
+}
 
-    if let Some(mut guard) = delta_package_guard {
-        guard.cleanup()?;
+fn rq_compression_unavailable(compress: Compress) -> SendTransportFailure {
+    SendTransportFailure::transport_fallback(format!(
+        "rq skipped: --compress {} needs tcp or quic",
+        compress.cli_arg()
+    ))
+}
+
+fn finish_ssh_send_attempt(
+    child: &mut Child,
+    stderr: &mpsc::Receiver<String>,
+    result: Result<serde_json::Value, SendTransportFailure>,
+    may_retry: bool,
+) -> Result<(serde_json::Value, Option<String>), SendTransportFailure> {
+    match result {
+        Ok(report) => {
+            // The sender already owns a verified receipt. A later SSH exit
+            // can fail the command, but cannot erase that report or trigger a retry.
+            let error = match wait_child_timeout(
+                child,
+                Duration::from_secs(60),
+                "remote atp receiver",
+            ) {
+                Ok(status) if status.success() => None,
+                Ok(status) => Some(format!(
+                    "remote atp receiver exited with {status} after local send completion; stderr: {}",
+                    completed_remote_stderr(stderr),
+                )),
+                Err(error) => Some(format!("after local send completion: {error}")),
+            };
+            Ok((report, error))
+        }
+        Err(failure)
+            if may_retry
+                && (failure.address_fallback_eligible || failure.transport_fallback_eligible) =>
+        {
+            // Killing the local SSH process cannot confirm remote termination.
+            // Wait out the one-shot receiver's accept deadline. Retry only if
+            // both ends independently report a pre-transfer failure.
+            let timeout = Duration::from_secs(DEFAULT_RECV_ACCEPT_TIMEOUT_SECS + 5);
+            let status = wait_child_timeout(child, timeout, "remote atp receiver before retry")
+                .map_err(|error| {
+                    SendTransportFailure::fatal(format!("{}; {error}", failure.message))
+                })?;
+            let log = completed_remote_stderr(stderr);
+            if status.code() == Some(1) && ssh_receiver_failed_before_transfer(&log) {
+                Err(failure)
+            } else {
+                Err(SendTransportFailure::fatal(format!(
+                    "{}; cannot confirm a pre-transfer remote failure (exit {status}); stderr: {}",
+                    failure.message, log,
+                )))
+            }
+        }
+        Err(failure) => {
+            terminate_and_reap(child);
+            Err(failure)
+        }
     }
+}
 
-    Ok(())
+fn ssh_receiver_failed_before_transfer(log: &str) -> bool {
+    // These are existing recv --once terminal diagnostics, including on older
+    // peers. PowerShell may decorate native stderr. Unknown diagnostics, TLS
+    // refusal, lost SSH, and post-publication failures cannot authorize a retry.
+    let Some(message) = log.lines().rev().find_map(|line| {
+        let (prefix, message) = line.trim_start().split_once("atp failed: ")?;
+        (prefix.is_empty() || prefix.ends_with(" : ") || prefix.ends_with('>')).then_some(message)
+    }) else {
+        return false;
+    };
+    !authentication_rejection(message)
+        && (message.starts_with(
+            "[ASUP-E804] transport timeout during quic server accept handshake after ",
+        ) || message
+            .starts_with("[ASUP-E804] transport timeout during receive sender handshake after ")
+            || message.starts_with("[ASUP-E802] handshake rejected by peer: ")
+            || message.starts_with("io error: accept timed out after "))
 }
 
 #[derive(Debug)]
@@ -8415,31 +8512,32 @@ fn wait_for_remote_ready(
     redaction: Option<SecretString>,
     transport: Transport,
     requested_port: u16,
-) -> Result<(u16, Arc<Mutex<String>>), String> {
+) -> Result<(u16, mpsc::Receiver<String>), String> {
     let Some(stderr) = child.stderr.take() else {
         terminate_and_reap(child);
         return Err("ssh stderr pipe unavailable".to_string());
     };
-    let stderr_log = Arc::new(Mutex::new(String::new()));
-    let log_for_thread = Arc::clone(&stderr_log);
+    let (log_tx, log_rx) = mpsc::channel();
     let (ready_tx, ready_rx) = mpsc::channel();
 
     thread::spawn(move || {
+        let mut log = std::collections::VecDeque::with_capacity(8);
         let mut ready_sent = false;
         for line in BufReader::new(stderr).lines() {
             let line = line
                 .map(|line| redact_captured_line(line, redaction.as_ref()))
                 .unwrap_or_else(|err| format!("<stderr read error: {err}>"));
-            if let Ok(mut log) = log_for_thread.lock() {
-                log.push_str(&line);
-                log.push('\n');
+            if log.len() == 8 {
+                log.pop_front();
             }
             if !ready_sent && let Some(result) = remote_ready_port(&line, transport, requested_port)
             {
                 ready_sent = true;
                 let _ = ready_tx.send(result);
             }
+            log.push_back(line);
         }
+        let _ = log_tx.send(log.make_contiguous().join("\n"));
         if !ready_sent {
             let _ = ready_tx.send(Err(
                 "remote atp receiver exited before readiness".to_string()
@@ -8448,14 +8546,13 @@ fn wait_for_remote_ready(
     });
 
     match ready_rx.recv_timeout(timeout) {
-        Ok(Ok(port)) => Ok((port, stderr_log)),
+        Ok(Ok(port)) => Ok((port, log_rx)),
         Ok(Err(error)) => {
-            let log = stderr_log
-                .lock()
-                .map(|s| s.clone())
-                .unwrap_or_else(|_| "<stderr unavailable>".to_string());
             terminate_and_reap(child);
-            Err(format!("{error}; stderr: {}", last_log_lines(&log, 8)))
+            Err(format!(
+                "{error}; stderr: {}",
+                completed_remote_stderr(&log_rx)
+            ))
         }
         Err(mpsc::RecvTimeoutError::Timeout) => {
             let _ = child.kill();
@@ -8470,6 +8567,12 @@ fn wait_for_remote_ready(
             Err("remote atp readiness watcher disconnected".to_string())
         }
     }
+}
+
+fn completed_remote_stderr(log: &mpsc::Receiver<String>) -> String {
+    // A local SSH helper could inherit stderr past the SSH process exit.
+    log.recv_timeout(Duration::from_secs(2))
+        .unwrap_or_else(|_| "<remote stderr unavailable>".to_string())
 }
 
 fn terminate_and_reap(child: &mut Child) {
@@ -14418,6 +14521,28 @@ YuX2YYZ2gAU6aNU/up/PediXcN5u\n\
             Transport::auto_fallback_order(true, true, true),
             &[Transport::Quic, Transport::Rq, Transport::Tcp]
         );
+    }
+
+    #[test]
+    fn ssh_retry_requires_a_remote_pretransfer_diagnostic() {
+        for message in [
+            "atp failed: [ASUP-E804] transport timeout during quic server accept handshake after 60s",
+            "atp.exe : atp failed: io error: accept timed out after 60s",
+            "atp failed: [ASUP-E802] handshake rejected by peer: incompatible version",
+        ] {
+            assert!(ssh_receiver_failed_before_transfer(message), "{message}");
+        }
+        for message in [
+            "atp failed: [ASUP-E802] handshake rejected by peer: certificate rejected",
+            "atp failed: [ASUP-E804] transport timeout during send receipt after 60s",
+            "atp failed: proof delivery failed",
+            "atp failed: unknown error: atp failed: io error: accept timed out after 60s",
+            "remote atp failed: io error: accept timed out after 60s",
+            "ssh: Connection reset by peer",
+            "<remote stderr unavailable>",
+        ] {
+            assert!(!ssh_receiver_failed_before_transfer(message), "{message}");
+        }
     }
 
     #[test]

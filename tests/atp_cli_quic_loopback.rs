@@ -1403,6 +1403,189 @@ fn atp_tcp_and_rq_send_resolve_localhost_against_ipv4_listener() {
 
 #[cfg(unix)]
 #[test]
+fn ssh_auto_uses_quic_or_a_confirmed_explicit_fallback() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = unique_tmp("ssh-auto");
+    let bin = root.join("bin");
+    let shim = bin.join("ssh");
+    let source = root.join("source/payload.bin");
+    let cert = root.join("server.pem");
+    let key = root.join("server.key");
+    let ca = root.join("ca.pem");
+    let payload = b"one transfer selected by SSH auto";
+    write_file(&source, payload);
+    write_file(&cert, LEAF_CERT_PEM.as_bytes());
+    write_file(&key, LEAF_KEY_PEM.as_bytes());
+    write_file(&ca, CA_CERT_PEM.as_bytes());
+    // Drop UDP deterministically while keeping the port bound. Successful
+    // legs use the real receiver, command-line arguments, TLS and wire data.
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    write_file(
+        &shim,
+        br#"#!/bin/sh
+set -eu
+while [ "$#" -gt 2 ]; do shift; done
+[ "$#" = 2 ] && [ "$1" = fixture-host ] || exit 2
+case "$2" in
+  *"'--transport' 'quic'"*)
+    echo quic >> "$ATP_TEST_LAUNCHES"
+    if [ "$ATP_TEST_SCENARIO" = late-exit ]; then
+      /bin/sh -c "$2" || exit $?
+      exit 24
+    fi
+    if [ "$ATP_TEST_SCENARIO" != healthy ]; then
+      echo "atp: quic listening on $ATP_TEST_SILENT" >&2
+      case "$ATP_TEST_SCENARIO" in
+        ambiguous) echo "atp failed: receipt delivery failed" >&2 ;;
+        ssh-loss) exit 255 ;;
+        *) echo "atp failed: [ASUP-E804] transport timeout during quic server accept handshake after 1s" >&2 ;;
+      esac
+      exit 1
+    fi ;;
+  *"'--transport' 'tcp'"*)
+    echo tcp >> "$ATP_TEST_LAUNCHES"
+    case "$2" in *"'--allow-plaintext'"*) ;; *) exit 2 ;; esac
+    case "$2" in *"'--rq-auth-key-stdin'"*) exit 2 ;; esac ;;
+  *) exit 2 ;;
+esac
+exec /bin/sh -c "$2"
+"#,
+    );
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut paths = vec![bin];
+    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    let path = std::env::join_paths(paths).unwrap();
+
+    // The offline plan uses the same caller grants and does not launch SSH or
+    // consume a supplied stdin credential.
+    let planning = Command::new(env!("CARGO_BIN_EXE_atp"))
+        .arg("send")
+        .arg(&source)
+        .arg("fixture-host:/uncontacted")
+        .args([
+            "--transport",
+            "auto",
+            "--dry-run",
+            "--allow-plaintext-fallback",
+            "--rq-auth-key-stdin",
+        ])
+        .env("PATH", &path)
+        .env_remove("ATP_RQ_AUTH_KEY_HEX")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        planning.status.success(),
+        "{}",
+        String::from_utf8_lossy(&planning.stderr)
+    );
+    let planned = parse_cli_json(&planning, "offline SSH auto plan");
+    assert_eq!(
+        planned["permitted_transports"],
+        serde_json::json!(["quic", "rq", "tcp"])
+    );
+    assert!(planned.get("selected_transport").is_none());
+
+    for (scenario, fallback, expected) in [
+        ("healthy", false, Some("quic")),
+        ("late-exit", true, Some("quic")),
+        ("blocked", false, None),
+        ("fallback", true, Some("tcp")),
+        ("ambiguous", true, None),
+        ("ssh-loss", true, None),
+    ] {
+        let dest = root.join(scenario);
+        let launches = root.join(format!("{scenario}.log"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_atp"));
+        command
+            .arg("send")
+            .arg(&source)
+            .arg(format!("fixture-host:{}", dest.display()))
+            .args([
+                "--transport",
+                "auto",
+                "--no-delta",
+                "--remote-shell",
+                "posix",
+                "--remote-atp",
+                env!("CARGO_BIN_EXE_atp"),
+                "--remote-listen",
+                "127.0.0.1:0",
+                "--data-host",
+                "127.0.0.1",
+                "--server-name",
+                "localhost",
+                "--workers",
+                "1",
+                "--quic-handshake-timeout-ms",
+                if matches!(scenario, "healthy" | "late-exit") {
+                    "5000"
+                } else {
+                    "150"
+                },
+            ])
+            .arg("--server-cert")
+            .arg(&cert)
+            .arg("--server-key")
+            .arg(&key)
+            .arg("--ca")
+            .arg(&ca)
+            .env("PATH", &path)
+            .env_remove("ATP_RQ_AUTH_KEY_HEX")
+            .env("ATP_TEST_SCENARIO", scenario)
+            .env("ATP_TEST_LAUNCHES", &launches)
+            .env("ATP_TEST_SILENT", silent.local_addr().unwrap().to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if fallback {
+            command.arg("--allow-plaintext-fallback");
+        }
+        let output = wait_with_timeout(command.spawn().unwrap(), scenario);
+        assert_eq!(
+            output.status.success(),
+            expected.is_some() && scenario != "late-exit",
+            "{scenario}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let actual_legs = std::fs::read_to_string(launches).unwrap();
+        assert_eq!(
+            actual_legs,
+            if expected == Some("tcp") {
+                "quic\ntcp\n"
+            } else {
+                "quic\n"
+            }
+        );
+        if let Some(selected) = expected {
+            let report = parse_cli_json(&output, scenario);
+            if scenario == "late-exit" {
+                assert_eq!(report["error"], report["ssh_receiver_error"]);
+                assert_eq!(report["committed"], true);
+                assert_eq!(report["merkle_ok"], true);
+                assert!(
+                    report["ssh_receiver_error"]
+                        .as_str()
+                        .unwrap()
+                        .contains("after local send completion")
+                );
+            }
+            assert_eq!(report["requested_transport"], "auto");
+            assert_eq!(report["selected_transport"], selected);
+            let attempts = report["transport_attempts"].as_array().unwrap();
+            assert_eq!(attempts.len(), actual_legs.lines().count());
+            assert_eq!(attempts.last().unwrap()["status"], "selected");
+            assert_eq!(std::fs::read(dest.join("payload.bin")).unwrap(), payload);
+        } else {
+            assert!(output.stdout.is_empty() && !dest.join("payload.bin").exists());
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
 fn atp_ssh_push_dials_the_remote_ephemeral_port() {
     use std::os::unix::fs::PermissionsExt;
 
