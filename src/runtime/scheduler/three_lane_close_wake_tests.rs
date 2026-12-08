@@ -298,6 +298,10 @@ fn close_wakes_captured_before_a_parent_leak_panic_survive_native_unwind() {
             scope.spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     worker.execute(task);
+                    // The probe owns heap data. Child destruction finishes at
+                    // completion's post-lock boundary, but its generation ack
+                    // owns the later parent advance and configured leak panic.
+                    worker.drain_heap_retirements();
                 }));
                 assert!(
                     result.is_err(),
@@ -327,5 +331,6 @@ fn close_wakes_captured_before_a_parent_leak_panic_survive_native_unwind() {
         assert!(runtime.region_was_closed(child));
         assert!(runtime.region_was_closed(parent));
         assert_eq!(runtime.pending_obligation_count(), 0);
+        assert!(!runtime.has_heap_retirements());
     }
 }

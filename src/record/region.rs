@@ -68,7 +68,46 @@ pub struct RegionCloseState {
     pub waiters: Vec<std::task::Waker>,
 }
 
-/// Detached notifications for a close whose heap cleanup and receipt are complete.
+/// A proof that one particular region generation finished heap destruction.
+///
+/// Only the post-lock retirement owner constructs this acknowledgement. The
+/// identity is separate from the arena index so a delayed acknowledgement can
+/// never release a replacement record's close barrier.
+#[derive(Debug)]
+pub(crate) struct RegionHeapRetired {
+    pub(crate) region: RegionId,
+    generation: Arc<()>,
+    panic: Option<crate::types::PanicPayload>,
+}
+
+struct RegionHeapRetirement {
+    region: RegionId,
+    generation: Arc<()>,
+    payloads: Vec<Box<dyn std::any::Any + Send + Sync>>,
+    mailbox: Arc<crate::runtime::spawn_mailbox::RegionHeapRetirementMailbox>,
+}
+
+impl std::fmt::Debug for RegionHeapRetirement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RegionHeapRetirement")
+            .field("region", &self.region)
+            .field("payloads", &self.payloads.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl RegionHeapRetirement {
+    fn dispatch(self) {
+        let panic = drop_region_payloads(self.region, self.payloads);
+        self.mailbox.enqueue(RegionHeapRetired {
+            region: self.region,
+            generation: self.generation,
+            panic,
+        });
+    }
+}
+
+/// Detached heap retirement or notifications for a fully published close.
 ///
 /// Native completion retains this functional work on its execution guard until
 /// every runtime/table lock is released. Abandonment never invokes a foreign
@@ -77,10 +116,14 @@ pub struct RegionCloseState {
 #[must_use = "region close waiters must be dispatched after releasing runtime locks"]
 pub(crate) struct RegionCloseWakes {
     waiters: Vec<std::task::Waker>,
+    heap_retirement: Option<RegionHeapRetirement>,
 }
 
 impl RegionCloseWakes {
     pub(crate) fn dispatch(mut self) {
+        if let Some(retirement) = self.heap_retirement.take() {
+            retirement.dispatch();
+        }
         for waker in std::mem::take(&mut self.waiters) {
             // Waking and retiring the same handle are independent hostile
             // boundaries. A consuming wake could drop the final handle during
@@ -98,6 +141,11 @@ impl Drop for RegionCloseWakes {
         // keep its opaque handles alive instead of invoking user code here.
         for waker in self.waiters.drain(..) {
             std::mem::forget(waker);
+        }
+        if let Some(retirement) = self.heap_retirement.take() {
+            // Destructors require the explicit post-lock boundary. Leaving the
+            // record Finalizing is safer than fabricating completed cleanup.
+            std::mem::forget(retirement);
         }
     }
 }
@@ -562,6 +610,12 @@ struct RegionInner {
     /// Region-owned heap for task allocations.
     /// Reclaimed when the region closes to quiescence.
     heap: RegionHeap,
+    /// Detached payloads remain owned by a native post-lock retirement token.
+    /// The child stays linked and Finalizing until its matching acknowledgement.
+    heap_retirement: Option<Arc<()>>,
+    /// Capability revocation is permanent even after the acknowledgement
+    /// clears the pending barrier and before the terminal transition publishes.
+    heap_retirement_started: bool,
 }
 
 /// Keeps admission-owned payloads alive until an adapter releases its locks.
@@ -1093,6 +1147,8 @@ impl RegionRecord {
                 unapplied_obligations: 0,
                 obligation_handles_live: true,
                 heap: RegionHeap::new(),
+                heap_retirement: None,
+                heap_retirement_started: false,
             })),
             double_resolve_count: AtomicU64::new(0),
             pending_spawns: Arc::new(PendingSpawnCounter::new()),
@@ -1721,7 +1777,7 @@ impl RegionRecord {
         let mut inner = self.inner.write();
 
         // Double check under lock to race with complete_close
-        if self.state().is_terminal() {
+        if self.state().is_terminal() || inner.heap_retirement_started {
             return Err(AdmissionError::Closed);
         }
 
@@ -1932,12 +1988,61 @@ impl RegionRecord {
     /// only the foreign waiter callbacks for the native post-lock boundary.
     /// This does not defer region heap destructors or tracing subscribers.
     pub(crate) fn complete_close_deferred_wakes(&self) -> Option<RegionCloseWakes> {
+        self.complete_close_inner(None)
+    }
+
+    /// Stages native heap destruction at the caller's post-lock boundary.
+    /// A returned token does not imply Closed: detached payloads keep this
+    /// region Finalizing until the scheduler applies their acknowledgement.
+    pub(crate) fn prepare_close_deferred(
+        &self,
+        mailbox: &Arc<crate::runtime::spawn_mailbox::RegionHeapRetirementMailbox>,
+    ) -> Option<RegionCloseWakes> {
+        self.complete_close_inner(Some(mailbox))
+    }
+
+    pub(crate) fn heap_retirement_pending(&self) -> bool {
+        self.inner.read().heap_retirement.is_some()
+    }
+
+    /// Releases only the matching destruction barrier; cancellation is never
+    /// requested or acknowledged by this continuation.
+    pub(crate) fn acknowledge_heap_retirement(&self, retired: RegionHeapRetired) -> bool {
+        let mut inner = self.inner.write();
+        if retired.region != self.id
+            || self.state.load() != RegionState::Finalizing
+            || !inner
+                .heap_retirement
+                .as_ref()
+                .is_some_and(|generation| Arc::ptr_eq(generation, &retired.generation))
+        {
+            return false;
+        }
+        inner.heap_retirement = None;
+        if let Some(panic) = retired.panic {
+            let outcome = crate::types::Outcome::Panicked(panic);
+            inner.cleanup_outcome = Some(match inner.cleanup_outcome.take() {
+                Some(existing) => existing.join(outcome.clone()),
+                None => outcome.clone(),
+            });
+            inner.close_outcome = Some(match inner.close_outcome.take() {
+                Some(existing) => existing.join(outcome),
+                None => outcome,
+            });
+        }
+        true
+    }
+
+    fn complete_close_inner(
+        &self,
+        native_mailbox: Option<&Arc<crate::runtime::spawn_mailbox::RegionHeapRetirementMailbox>>,
+    ) -> Option<RegionCloseWakes> {
         // Enforce structural quiescence: a region cannot close if it still has live
         // tasks, children, or pending obligations, as doing so would prematurely clear
         // its heap memory and violate structured concurrency invariants.
         let mut inner = self.inner.write();
 
-        if self.state.load() != RegionState::Finalizing {
+        if self.state.load() != RegionState::Finalizing || inner.heap_retirement.is_some() {
             return None;
         }
 
@@ -1953,6 +2058,25 @@ impl RegionRecord {
             && self.pending_spawns.count() == 0)
         {
             return None;
+        }
+
+        if let Some(mailbox) = native_mailbox
+            && !inner.heap.is_empty()
+        {
+            let generation = Arc::new(());
+            inner.heap_retirement = Some(Arc::clone(&generation));
+            inner.heap_retirement_started = true;
+            let payloads = inner.heap.take_all();
+            mailbox.begin();
+            return Some(RegionCloseWakes {
+                waiters: Vec::new(),
+                heap_retirement: Some(RegionHeapRetirement {
+                    region: self.id,
+                    generation,
+                    payloads,
+                    mailbox: Arc::clone(mailbox),
+                }),
+            });
         }
 
         // br-asupersync-n0lthy: when no task or finalizer has folded a
@@ -1982,6 +2106,11 @@ impl RegionRecord {
             // so whoever sees the close happens-after every destructor
             // (br-asupersync-fu6cr0 M2).
             let payloads = inner.heap.take_all();
+            drop(inner);
+            if let Some(panic) = drop_region_payloads(self.id, payloads) {
+                self.record_cleanup_outcome(crate::types::Outcome::Panicked(panic));
+            }
+            let inner = self.inner.read();
             let receipt = RegionCloseOutcome {
                 outcome: inner
                     .close_outcome
@@ -1994,19 +2123,26 @@ impl RegionRecord {
                 },
             };
             drop(inner);
-            drop_region_payloads(self.id, payloads);
             *self.close_receipt.lock() = Some(receipt);
             let waiters = {
                 let mut notify = self.close_notify.lock();
                 notify.closed = true;
                 std::mem::take(&mut notify.waiters)
             };
-            let wakes = RegionCloseWakes { waiters };
+            let wakes = RegionCloseWakes {
+                waiters,
+                heap_retirement: None,
+            };
             // The terminal transition is already committed. A subscriber is
             // advisory user code: publish the receipt and retain every waiter
             // before invoking it, outside the region's own lock. Runtime/table
             // locks held by the caller are not released by this boundary.
-            contain_region_close_callback(|| self.trace_state_change(RegionState::Closed));
+            // Native RuntimeState already buffers RegionClosed instrumentation.
+            // Calling the span subscriber here would re-enter user code beneath
+            // its outer state/table locks even though heap retirement is safe.
+            if native_mailbox.is_none() {
+                contain_region_close_callback(|| self.trace_state_change(RegionState::Closed));
+            }
             Some(wakes)
         } else {
             None
@@ -2042,7 +2178,7 @@ impl RegionRecord {
     /// the region lock is released.
     fn clear_heap(&self) {
         let payloads = self.inner.write().heap.take_all();
-        drop_region_payloads(self.id, payloads);
+        let _ = drop_region_payloads(self.id, payloads);
     }
 
     /// Resolves a `RRef` by accessing the region heap.
@@ -2188,7 +2324,7 @@ impl RegionRecord {
     #[must_use]
     pub fn can_complete_close(&self) -> bool {
         let state = self.state();
-        state == RegionState::Finalizing
+        state == RegionState::Finalizing && !self.heap_retirement_pending()
     }
 
     /// Returns true if all children are closed.
@@ -2309,7 +2445,11 @@ impl RegionRecord {
             // Recovery has the same foreign-callback boundary as ordinary
             // close: isolate notification and retirement so a hostile waiter
             // cannot suppress the remaining close notifications.
-            RegionCloseWakes { waiters }.dispatch();
+            RegionCloseWakes {
+                waiters,
+                heap_retirement: None,
+            }
+            .dispatch();
         }
     }
 }
@@ -2351,10 +2491,22 @@ impl RRefAccess for RegionRecord {
 /// caller still stores the close receipt and wakes the close waiters
 /// (br-asupersync-fu6cr0 M2). The caught payload's destructor and the diagnostic
 /// subscriber are also arbitrary user code; neither may interrupt reclamation.
-fn drop_region_payloads(region: RegionId, payloads: Vec<Box<dyn std::any::Any + Send + Sync>>) {
+fn drop_region_payloads(
+    region: RegionId,
+    payloads: Vec<Box<dyn std::any::Any + Send + Sync>>,
+) -> Option<crate::types::PanicPayload> {
+    let mut first_panic = None;
     for payload in payloads {
         if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)))
         {
+            if first_panic.is_none() {
+                let message = panic
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| panic.downcast_ref::<&str>().copied())
+                    .unwrap_or("region heap destructor panicked with a non-string payload");
+                first_panic = Some(crate::types::PanicPayload::new(message));
+            }
             // Do not run a second arbitrary destructor while completing a
             // region, especially when this close itself runs during unwind.
             std::mem::forget(panic);
@@ -2362,11 +2514,12 @@ fn drop_region_payloads(region: RegionId, payloads: Vec<Box<dyn std::any::Any + 
                 let _ = &region;
                 warn!(
                     region_id = ?region,
-                    "a region heap payload's destructor panicked after the region closed"
+                    "a region heap payload's destructor panicked during reclamation"
                 );
             });
         }
     }
+    first_panic
 }
 
 #[cfg(test)]

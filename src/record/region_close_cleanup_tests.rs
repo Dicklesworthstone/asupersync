@@ -137,6 +137,79 @@ fn heap_cleanup_stays_contained_while_its_owner_is_unwinding() {
     assert_cleanup_complete(&region, &counts);
 }
 
+#[test]
+fn native_heap_retirement_requires_its_generation_ack_before_close() {
+    let counts = Arc::new(CleanupCounts::default());
+    let region = closing_region(&counts);
+    let heap = region.heap_access();
+    let mailbox = Arc::new(
+        crate::runtime::spawn_mailbox::RegionHeapRetirementMailbox::default(),
+    );
+    let retirement = region.prepare_close_deferred(&mailbox).unwrap();
+    assert_eq!(region.state(), RegionState::Finalizing);
+    assert!(region.heap_retirement_pending());
+    assert!(!region.can_complete_close());
+    assert!(mailbox.has_outstanding());
+    assert_eq!(counts.heap_drops.load(Ordering::SeqCst), 0);
+    assert!(region.close_receipt_handle().lock().is_none());
+    assert!(!region.close_notify.lock().closed);
+    assert!(matches!(heap.stats(), Err(RRefError::RegionClosed)));
+    assert!(!region.complete_close());
+    assert!(region.prepare_close_deferred(&mailbox).is_none());
+    assert!(matches!(region.heap_alloc(7_u8), Err(AdmissionError::Closed)));
+
+    retirement.dispatch();
+    assert_eq!(counts.heap_drops.load(Ordering::SeqCst), 3);
+    assert_eq!(counts.wakes.load(Ordering::SeqCst), 0);
+    assert_eq!(region.state(), RegionState::Finalizing);
+    assert!(region.close_receipt_handle().lock().is_none());
+    let retired = mailbox.dequeue().expect("post-lock acknowledgement");
+    let duplicate = RegionHeapRetired {
+        region: retired.region,
+        generation: Arc::clone(&retired.generation),
+        panic: retired.panic.clone(),
+    };
+    let foreign = RegionHeapRetired {
+        region: retired.region,
+        generation: Arc::new(()),
+        panic: None,
+    };
+    assert!(!region.acknowledge_heap_retirement(foreign));
+    assert!(region.heap_retirement_pending());
+
+    // A record replacement with the same numeric ID still cannot consume the
+    // original allocation generation's acknowledgement.
+    let replacement = RegionRecord::new(region.id, None, Budget::INFINITE);
+    replacement.heap_alloc(11_u8).unwrap();
+    replacement.begin_close(None);
+    replacement.begin_finalize();
+    let replacement_retirement = replacement.prepare_close_deferred(&mailbox).unwrap();
+    assert!(!replacement.acknowledge_heap_retirement(duplicate));
+    assert!(replacement.heap_retirement_pending());
+
+    assert!(region.acknowledge_heap_retirement(retired));
+    mailbox.finish();
+    assert!(region.can_complete_close());
+    assert!(matches!(heap.stats(), Err(RRefError::RegionClosed)));
+    assert!(matches!(region.heap_alloc(9_u8), Err(AdmissionError::Closed)));
+    region.prepare_close_deferred(&mailbox).unwrap().dispatch();
+    assert_cleanup_complete(&region, &counts);
+    let receipt = region.close_receipt_handle();
+    let receipt = receipt.lock();
+    assert!(matches!(
+        receipt.as_ref().unwrap().cleanup_outcome.as_ref(),
+        Some(crate::types::Outcome::Panicked(_))
+    ));
+    assert!(receipt.as_ref().unwrap().descendant_panic.is_some());
+    drop(receipt);
+
+    replacement_retirement.dispatch();
+    assert!(replacement.acknowledge_heap_retirement(mailbox.dequeue().unwrap()));
+    mailbox.finish();
+    replacement.prepare_close_deferred(&mailbox).unwrap().dispatch();
+    assert!(!mailbox.has_outstanding());
+}
+
 #[cfg(feature = "tracing-integration")]
 mod diagnostics {
     use super::*;

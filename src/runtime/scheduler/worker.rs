@@ -16,7 +16,7 @@ use crate::util::DetRng;
 use std::cell::Cell;
 use std::convert::TryFrom;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
@@ -184,6 +184,9 @@ pub struct Worker {
     scratch_global: Cell<Vec<TaskId>>,
     /// Pre-allocated scratch vec for foreign-worker wakers (reused across polls).
     scratch_foreign_wakers: Cell<Vec<Waker>>,
+    /// Captured lazily so pre-extracted-handle construction stays lock-free.
+    heap_retirements:
+        OnceLock<Arc<crate::runtime::spawn_mailbox::RegionHeapRetirementMailbox>>,
 }
 
 impl std::fmt::Debug for Worker {
@@ -273,6 +276,7 @@ impl Worker {
             scratch_local: Cell::new(Vec::with_capacity(16)),
             scratch_global: Cell::new(Vec::with_capacity(16)),
             scratch_foreign_wakers: Cell::new(Vec::with_capacity(4)),
+            heap_retirements: OnceLock::new(),
         }
     }
 
@@ -284,6 +288,9 @@ impl Worker {
         let _queue_guard = LocalQueue::set_current(self.local.clone());
 
         while !self.shutdown.load(Ordering::Relaxed) {
+            // Heap acknowledgements can release a parent's close/finalizer
+            // barrier even when no ordinary task remains runnable.
+            let retired_heaps = self.drain_heap_retirements();
             // 1. Try local queue (LIFO)
             if let Some(task) = self.local.pop() {
                 self.execute(task);
@@ -303,6 +310,12 @@ impl Worker {
             }
 
             if self.schedule_ready_finalizers() {
+                continue;
+            }
+            if retired_heaps > 0 {
+                // A bounded batch may have enqueued the next ancestor's ack.
+                // Standalone legacy workers have no ThreeLane notifier; keep
+                // driving this lane before considering an idle park.
                 continue;
             }
 
@@ -394,6 +407,72 @@ impl Worker {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .completion_time_source()
         });
+    }
+
+    /// Retire detached heaps and apply their continuations without another
+    /// task poll. Direct execute() callers use this boundary too.
+    fn dispatch_lifecycle_observers(
+        &self,
+        observers: crate::runtime::state::LifecycleObserverBatch,
+    ) {
+        observers.dispatch();
+        self.drain_heap_retirements();
+    }
+
+    fn drain_heap_retirements(&self) -> usize {
+        const HEAP_RETIREMENT_BATCH: usize = 8;
+        if self.heap_retirements.get().is_none() {
+            let mailbox = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .heap_retirement_mailbox();
+            // Publish after guard release, outside a OnceLock initializer:
+            // a post-unlock notifier may reenter this boundary safely.
+            let _ = self.heap_retirements.set(mailbox);
+        }
+        let mailbox = self.heap_retirements.get().expect("retirement mailbox cached");
+        let mut count = 0;
+        for _ in 0..HEAP_RETIREMENT_BATCH {
+            if mailbox.is_empty() {
+                break;
+            }
+            let mut observers = crate::runtime::state::LifecycleObserverBatch::default();
+            // An injected clock can panic: capture before dequeue so its
+            // acknowledgement remains owned and available for a later turn.
+            self.prepare_completion_time(&mut observers);
+            let Some(retired) = mailbox.dequeue() else {
+                break;
+            };
+            let applied = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut state = observers.completion_time_guard(
+                    self.state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                );
+                state.resume_region_heap_retirement_deferred(retired, None, &mut observers);
+                state.drain_ready_async_finalizers()
+            }));
+            mailbox.finish();
+            let finalizers = match applied {
+                Ok(finalizers) => finalizers,
+                Err(panic) => {
+                    observers.dispatch();
+                    std::panic::resume_unwind(panic);
+                }
+            };
+            self.publish_ready_finalizers(finalizers);
+            // Closing a child can detach its parent's heap into this batch.
+            // Dispatch only after the runtime guard above has been released.
+            observers.dispatch();
+            count += 1;
+        }
+        if !mailbox.is_empty() {
+            // Long parent chains keep progressing through bounded run-loop
+            // turns without parking for the legacy worker's idle timeout.
+            self.parker.unpark();
+        }
+        count
     }
 
     #[allow(clippy::too_many_lines)]
@@ -491,7 +570,9 @@ impl Worker {
                         self.worker.local.push_many(&local_waiters);
                         self.completed = true;
                         self.worker.publish_ready_finalizers(finalizers);
-                        std::mem::take(&mut self.obligation_observers).dispatch();
+                        self.worker.dispatch_lifecycle_observers(std::mem::take(
+                            &mut self.obligation_observers,
+                        ));
                         cancel_waker_retirements.retire();
 
                         while let Some(waker) = foreign_wakers.pop() {
@@ -807,7 +888,7 @@ impl Worker {
                 guard.completed = true;
                 wake_state.clear();
                 self.publish_ready_finalizers(finalizers);
-                std::mem::take(&mut guard.obligation_observers).dispatch();
+                self.dispatch_lifecycle_observers(std::mem::take(&mut guard.obligation_observers));
                 completion_observer.dispatch();
 
                 while let Some(waker) = foreign_wakers.pop() {
@@ -885,7 +966,7 @@ impl Worker {
                     self.parker.unpark();
                 }
                 guard.completed = true;
-                std::mem::take(&mut guard.obligation_observers).dispatch();
+                self.dispatch_lifecycle_observers(std::mem::take(&mut guard.obligation_observers));
                 cancel_wakes.dispatch();
             }
             PanicIsolationResult::Panicked(panic_context)
@@ -965,7 +1046,7 @@ impl Worker {
                 guard.completed = true;
                 wake_state.clear();
                 self.publish_ready_finalizers(finalizers);
-                std::mem::take(&mut guard.obligation_observers).dispatch();
+                self.dispatch_lifecycle_observers(std::mem::take(&mut guard.obligation_observers));
                 completion_observer.dispatch();
 
                 while let Some(waker) = foreign_wakers.pop() {
@@ -1398,3 +1479,7 @@ mod mailbox_observer_tests;
 #[cfg(test)]
 #[path = "worker_close_wake_tests.rs"]
 mod close_wake_tests;
+
+#[cfg(test)]
+#[path = "worker_heap_retirement_tests.rs"]
+mod heap_retirement_tests;

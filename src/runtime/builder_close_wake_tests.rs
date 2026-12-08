@@ -37,6 +37,11 @@ fn caller_retirement_close_callbacks_reenter_current_thread_runtime_after_unlock
                         .begin_close(None)
                 );
                 drop(registration);
+                // Caller retirement drops the heap outside state locks and
+                // queues its acknowledgement. Reborrow this same native
+                // worker through the supported nested drive so it applies
+                // that continuation before inspecting close notifications.
+                runtime.block_on(async {});
                 close_probe.assert_delivered();
             });
             assert_eq!(

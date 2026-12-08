@@ -50,7 +50,7 @@ struct DeliveryProbe {
     tasks_unlocked: AtomicUsize,
     cx_unlocked: AtomicUsize,
     retired: AtomicUsize,
-    closed: AtomicUsize,
+    heap_barrier: AtomicUsize,
 }
 
 impl DeliveryProbe {
@@ -73,7 +73,7 @@ impl DeliveryProbe {
             tasks_unlocked: AtomicUsize::new(0),
             cx_unlocked: AtomicUsize::new(0),
             retired: AtomicUsize::new(0),
-            closed: AtomicUsize::new(0),
+            heap_barrier: AtomicUsize::new(0),
         })
     }
 
@@ -121,8 +121,22 @@ impl DeliveryProbe {
         if retired {
             self.retired.fetch_add(1, Ordering::SeqCst);
         }
-        if state.region(self.owner).is_none() && state.region_was_closed(self.owner) {
-            self.closed.fetch_add(1, Ordering::SeqCst);
+        // Task completion is visible before its owner's native heap-close
+        // continuation. This single-worker fixture has not applied that
+        // acknowledgement yet: every task callback must see the exact pending
+        // barrier, not an early Closed receipt or an unlinked child.
+        if state.region(self.owner).is_some_and(|region| {
+            region.state() == crate::record::region::RegionState::Finalizing
+                && region.heap_retirement_pending()
+                && region.close_receipt_handle().lock().is_none()
+                && !region.close_notify.lock().closed
+                && region.parent.is_some_and(|parent| {
+                    state
+                        .region(parent)
+                        .is_some_and(|parent| parent.child_ids().contains(&self.owner))
+                })
+        }) {
+            self.heap_barrier.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -143,7 +157,11 @@ impl DeliveryProbe {
         assert_eq!(self.tasks_unlocked.load(Ordering::SeqCst), callbacks);
         assert_eq!(self.cx_unlocked.load(Ordering::SeqCst), callbacks);
         assert_eq!(self.retired.load(Ordering::SeqCst), callbacks);
-        assert_eq!(self.closed.load(Ordering::SeqCst), callbacks);
+        assert_eq!(
+            self.heap_barrier.load(Ordering::SeqCst),
+            callbacks,
+            "task callbacks precede heap acknowledgement while close stays pending and linked"
+        );
     }
 }
 
@@ -440,12 +458,7 @@ fn run_completion_retention(
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 worker.execute(task);
             }));
-            assert_eq!(
-                result.is_err(),
-                !matches!(stage, LeakStage::None)
-                    || matches!(mode, CompletionMode::ClockPanic),
-                "task poll panics are contained; configured leak/clock panics unwind"
-            );
+            let completion_panicked = result.is_err();
             if let Err(payload) = result {
                 std::mem::forget(payload);
             }
@@ -465,6 +478,36 @@ fn run_completion_retention(
                     "unwind recovery reuses its fallback instead of retrying the panicking clock"
                 );
             }
+            // The child heap and its parent linkage survive task completion.
+            // This distinct native continuation now performs parent leak
+            // auditing and admits its finalizer after actual heap retirement.
+            let acknowledgement = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                worker.drain_heap_retirements();
+            }));
+            let acknowledgement_panicked = acknowledgement.is_err();
+            assert_eq!(
+                completion_panicked || acknowledgement_panicked,
+                !matches!(stage, LeakStage::None)
+                    || matches!(mode, CompletionMode::ClockPanic),
+                "task poll panics are contained; configured leak/clock panics unwind"
+            );
+            assert_eq!(
+                completion_panicked,
+                matches!(stage, LeakStage::OwnTask | LeakStage::OwnTaskAndParent)
+                    || matches!(mode, CompletionMode::ClockPanic),
+                "only the task's own leak or clock failure unwinds its completion"
+            );
+            assert_eq!(
+                acknowledgement_panicked,
+                matches!(stage, LeakStage::ParentAfterRetirement | LeakStage::OwnTaskAndParent),
+                "the parent's leak is audited after the child's heap acknowledgement"
+            );
+            if let Err(payload) = acknowledgement {
+                std::mem::forget(payload);
+            }
+            // Parent leak recovery can itself stage the parent's heap before
+            // unwinding. Preserve that second continuation as real work too.
+            worker.drain_heap_retirements();
             let mut published = vec![dependent];
             if finalizer {
                 let runtime = completion_state

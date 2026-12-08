@@ -10,7 +10,7 @@
 use asupersync::channel::oneshot;
 use asupersync::cx::{ChildRegionSpec, Cx, RegionHeapAllocFailure};
 use asupersync::record::RegionLimits;
-use asupersync::runtime::{RootDrainOutcome, Runtime, RuntimeBuilder, yield_now};
+use asupersync::runtime::{RootDrainOutcome, Runtime, RuntimeBuilder, RuntimeHandle, yield_now};
 use asupersync::runtime::task_handle::JoinError;
 use asupersync::types::{CancelReason, RRefAccess, RRefError};
 use std::future::{Future, poll_fn};
@@ -252,6 +252,59 @@ fn native_region_heap_data_survives_parked_task_cancellation_until_cleanup() {
 #[test]
 fn native_refused_task_admission_preserves_region_data_until_close() {
     native(refused_spawn_journey);
+}
+
+struct InspectRuntimeOnDrop {
+    runtime: RuntimeHandle,
+    drops: Arc<AtomicUsize>,
+    inspected: Arc<AtomicUsize>,
+}
+
+impl Drop for InspectRuntimeOnDrop {
+    fn drop(&mut self) {
+        self.drops.fetch_add(1, Ordering::SeqCst);
+        let snapshot = self.runtime.inspector_snapshot(
+            asupersync::observability::InspectorProfile::Shareable,
+        );
+        assert!(snapshot.is_some(), "heap retirement retains runtime ownership");
+        self.inspected.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn native_shutdown_retires_heap_only_children_outside_inspector_locks() {
+    bounded(|| {
+        for (workers, sharded) in [(1, false), (1, true), (2, false), (2, true)] {
+            let builder = if workers == 1 {
+                RuntimeBuilder::current_thread()
+            } else {
+                RuntimeBuilder::new().worker_threads(workers)
+            };
+            let runtime = builder.with_sharded_state(sharded).build().unwrap();
+            let drops = Arc::new(AtomicUsize::new(0));
+            let inspected = Arc::new(AtomicUsize::new(0));
+            let child = runtime.block_on(async {
+                let cx = Cx::current().unwrap();
+                let child = cx.open_child_region(ChildRegionSpec::inherit()).await.unwrap();
+                child.heap_alloc(InspectRuntimeOnDrop {
+                    runtime: runtime.handle(),
+                    drops: Arc::clone(&drops),
+                    inspected: Arc::clone(&inspected),
+                }).unwrap();
+                child
+            });
+            assert_eq!(drops.load(Ordering::SeqCst), 0);
+            // No child task/finalizer completion will drive this close: the
+            // public shutdown cancellation itself must use native retirement.
+            drained(&runtime);
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+            assert_eq!(inspected.load(Ordering::SeqCst), 1);
+            assert!(runtime.is_quiescent());
+            drop(child);
+            drained(&runtime);
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+        }
+    });
 }
 
 #[cfg(feature = "full-runtime")]

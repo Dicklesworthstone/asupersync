@@ -5393,24 +5393,56 @@ impl Runtime {
     pub fn shutdown_drained(&self, bound: Duration) -> RootDrainReport {
         let started = Instant::now();
         let reason = crate::types::CancelReason::new(crate::types::CancelKind::Shutdown);
-        let effects = {
-            let mut guard = self
-                .inner
+        let dispatch_table = self.inner.scheduler.dispatch_task_table();
+        let mut observers = crate::runtime::state::LifecycleObserverBatch::default();
+        observers.prepare_completion_time(|| {
+            self.inner
                 .state
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.region(self.inner.root_region).is_some().then(|| {
-                let effects = guard.cancel_request(self.inner.root_region, &reason, None);
-                guard.track_cancel_dispatch(effects)
-            })
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .completion_time_source()
+        });
+        let now = observers.completion_time();
+        let cancelled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut guard = observers.completion_time_guard(
+                self.inner
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            if guard.region(self.inner.root_region).is_some() {
+                guard.close_region_command_deferred(
+                    self.inner.root_region,
+                    &reason,
+                    None,
+                    dispatch_table.as_ref(),
+                    Some(now),
+                    &mut observers,
+                );
+            }
+            guard.take_deferred_cancel_dispatches()
+        }));
+        let batches = match cancelled {
+            Ok(batches) => batches,
+            Err(panic) => {
+                observers.dispatch();
+                std::panic::resume_unwind(panic);
+            }
         };
-        if let Some(effects) = effects {
+        let mut cancel_wakes = Vec::with_capacity(batches.len());
+        for effects in batches {
             let (tasks_to_schedule, wakes) = effects.into_parts();
             for (task_id, priority) in tasks_to_schedule {
                 self.inner.scheduler.inject_cancel(task_id, priority);
             }
+            cancel_wakes.push(wakes);
+        }
+        // Publish all cancel lanes before callbacks or potentially blocking heap
+        // destructors. Both callback families now run after state/table unlock.
+        for wakes in cancel_wakes {
             wakes.dispatch();
         }
+        observers.dispatch();
         // An otherwise empty root can own only finalizers. Cancellation puts
         // it into Finalizing without publishing a task, so wake parked workers
         // to discover the finalizer queue before observing quiescence.
@@ -5588,6 +5620,7 @@ impl Runtime {
             && !report.has_pending_obligation_posts
             && !guard.has_outstanding_cancel_dispatches()
             && !guard.has_prepared_cleanup_retirements()
+            && !guard.has_heap_retirements()
         {
             report.outcome = RootDrainOutcome::Quiescent;
         }

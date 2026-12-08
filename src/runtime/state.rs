@@ -3082,6 +3082,8 @@ pub struct RuntimeState {
     /// Producer-side spawn gateway, cloned into every Cx at build time
     /// (br-asupersync-hwjqyo / A2.2).
     spawn_gateway: Option<std::sync::Arc<crate::runtime::spawn_mailbox::SpawnGateway>>,
+    /// Detached native heap payloads and their post-lock acknowledgements.
+    heap_retirements: Arc<crate::runtime::spawn_mailbox::RegionHeapRetirementMailbox>,
     /// Producer-side obligation mailbox gateway, cloned into every Cx at
     /// build time next to the spawn gateway (br-asupersync-bi2462.13).
     obligation_gateway:
@@ -3410,6 +3412,9 @@ impl RuntimeState {
             observability: None,
             blocking_pool: None,
             spawn_gateway: None,
+            heap_retirements: Arc::new(
+                crate::runtime::spawn_mailbox::RegionHeapRetirementMailbox::default(),
+            ),
             obligation_gateway: None,
             pending_cancel_dispatches: Vec::new(),
             outstanding_cancel_dispatches: Arc::new(AtomicUsize::new(0)),
@@ -3728,6 +3733,16 @@ impl RuntimeState {
         &self,
     ) -> Option<std::sync::Arc<crate::runtime::spawn_mailbox::SpawnGateway>> {
         self.spawn_gateway.clone()
+    }
+
+    pub(crate) fn heap_retirement_mailbox(
+        &self,
+    ) -> Arc<crate::runtime::spawn_mailbox::RegionHeapRetirementMailbox> {
+        Arc::clone(&self.heap_retirements)
+    }
+
+    pub(crate) fn has_heap_retirements(&self) -> bool {
+        self.heap_retirements.has_outstanding()
     }
 
     /// Installs the producer-side spawn gateway. Cloned into every `Cx`
@@ -6620,9 +6635,9 @@ impl RuntimeState {
     /// Native queued close/cancel boundary. Keep close notifications on the
     /// caller's post-lock batch even when a later region leak escalates.
     ///
-    /// The manual wrappers above remain synchronous. Heap destruction also
-    /// remains synchronous here; only waiter callbacks and lifecycle
-    /// observations move to the caller-owned delivery boundary.
+    /// The manual wrappers above remain synchronous. Native heap destruction,
+    /// waiter callbacks and lifecycle observations belong to the caller-owned
+    /// post-lock delivery boundary.
     pub(crate) fn close_region_command_deferred(
         &mut self,
         region_id: RegionId,
@@ -6708,6 +6723,91 @@ impl RuntimeState {
             effects.stamp_drains_at(now);
         }
         self.defer_cancel_dispatch(effects);
+    }
+
+    /// Continues close after a native heap's destructors have finished.
+    ///
+    /// This is deliberately separate from close/cancel commands: reclaiming
+    /// successful work must not manufacture a cancellation cause or consume
+    /// a cancellation acknowledgement. The arena generation and private heap
+    /// retirement identity must both match before any lifecycle work resumes.
+    pub(crate) fn resume_region_heap_retirement_deferred(
+        &mut self,
+        retired: crate::record::region::RegionHeapRetired,
+        task_table: Option<&Arc<crate::sync::ContendedMutex<TaskTable>>>,
+        observers: &mut LifecycleObserverBatch,
+    ) {
+        let region_id = retired.region;
+        let Some(region) = self.region(region_id) else {
+            return;
+        };
+        if !region.acknowledge_heap_retirement(retired) {
+            return;
+        }
+
+        self.advance_region_state_deferred(region_id, task_table, observers);
+    }
+
+    /// Native continuation after a non-cancelling lifecycle barrier is released.
+    pub(crate) fn advance_region_state_deferred(
+        &mut self,
+        region_id: RegionId,
+        task_table: Option<&Arc<crate::sync::ContendedMutex<TaskTable>>>,
+        observers: &mut LifecycleObserverBatch,
+    ) {
+        let _ = observers.for_metrics(&self.metrics);
+        let observer_effects = &mut observers
+            .payloads
+            .last_mut()
+            .expect("observer payload")
+            .effects;
+        let close_wakes = &mut observers.region_close_wakes;
+        let mut deferred = Vec::new();
+        {
+            let shards = self.shard_tables.clone();
+            let tasks = match (shards.as_ref(), task_table) {
+                (Some(shards), _) => AdmissionTaskTarget::External(
+                    shards
+                        .tasks
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                ),
+                (None, Some(table)) => AdmissionTaskTarget::External(
+                    table
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                ),
+                (None, None) => AdmissionTaskTarget::Embedded,
+            };
+            let mut obligations = match shards.as_ref() {
+                Some(shards) => CompletionObligationTarget::External(
+                    shards
+                        .obligations
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                ),
+                None => CompletionObligationTarget::Embedded,
+            };
+            let mut sink = if matches!(&tasks, AdmissionTaskTarget::External(_)) {
+                LifecycleEffectsSink::NativeBuffered {
+                    buffer: &mut deferred,
+                    close_wakes,
+                }
+            } else {
+                LifecycleEffectsSink::NativeCompletion {
+                    observers: &mut *observer_effects,
+                    close_wakes,
+                }
+            };
+            self.advance_region_state_in(
+                &mut AdmissionRegionTarget::Embedded,
+                &tasks,
+                &mut obligations,
+                &mut sink,
+                region_id,
+            );
+        }
+        self.dispatch_lifecycle_effects_with_observers(deferred, Some(observer_effects));
     }
 
     /// Mint-and-wire core behind [`Self::open_child_region_command`].
@@ -9194,6 +9294,7 @@ impl RuntimeState {
             && obligations.resolve_ref(&self.obligations).pending_count() == 0
             && !self.has_outstanding_cancel_dispatches()
             && !self.has_prepared_cleanup_retirements()
+            && !self.heap_retirements.has_outstanding()
             && self.io_driver.as_ref().is_none_or(IoDriverHandle::is_empty)
             && regions.resolve_ref(&self.regions).iter().all(|(_, r)| {
                 r.finalizers_empty()
@@ -12038,7 +12139,9 @@ impl RuntimeState {
         }
 
         // Must be in Finalizing state
-        if region.state() != crate::record::region::RegionState::Finalizing {
+        if region.state() != crate::record::region::RegionState::Finalizing
+            || region.heap_retirement_pending()
+        {
             return false;
         }
 
@@ -12755,9 +12858,11 @@ impl RuntimeState {
                             let closed = match effects {
                                 LifecycleEffectsSink::NativeBuffered { close_wakes, .. }
                                 | LifecycleEffectsSink::NativeCompletion { close_wakes, .. } => {
-                                    if let Some(wakes) = region.complete_close_deferred_wakes() {
+                                    if let Some(wakes) =
+                                        region.prepare_close_deferred(&self.heap_retirements)
+                                    {
                                         close_wakes.push(wakes);
-                                        true
+                                        region.state() == crate::record::region::RegionState::Closed
                                     } else {
                                         false
                                     }

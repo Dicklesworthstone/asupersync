@@ -314,6 +314,7 @@ fn run_queued_close(layout: TableLayout, command: CloseCommand, panic: ClosePani
     assert!(close.as_mut().poll(&mut poll).is_pending());
     probe.assert_pending();
     assert_eq!(fixture.worker.drain_region_commands(), expected_commands);
+    assert_eq!(fixture.worker.drain_heap_retirements(), 1);
     probe.assert_delivered();
     let receipt = match close.as_mut().poll(&mut poll) {
         Poll::Ready(Ok(receipt)) => receipt,
@@ -488,6 +489,9 @@ fn queued_child_close_keeps_earlier_notifications_when_a_parent_leak_panics() {
         assert!(close.as_mut().poll(&mut poll).is_pending());
         let applied = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             fixture.worker.drain_region_commands();
+            // The child stays linked until its post-lock heap destruction is
+            // acknowledged; that continuation reaches the parent's leak audit.
+            fixture.worker.drain_heap_retirements();
         }));
         let payload = applied.expect_err("the parent leak must exercise the unwind path");
         std::mem::forget(payload);
@@ -542,6 +546,7 @@ fn run_obligation_close(
             fixture.finish_healthy();
         }
     }
+    assert_eq!(fixture.worker.drain_heap_retirements(), 1);
     probe.assert_delivered();
     let receipt = match close.as_mut().poll(&mut poll) {
         Poll::Ready(Ok(receipt)) => receipt,
@@ -653,6 +658,9 @@ fn native_obligation_drain_delivers_closed_region_before_resuming_a_later_leak_p
                 .is_some_and(|message| message.contains("obligation"))
         );
         std::mem::forget(payload);
+        // The panic guard dispatched the detached heap after unlocking. Its
+        // queued acknowledgement must now publish the completed child close.
+        assert_eq!(fixture.worker.drain_heap_retirements(), 1);
         probe.assert_delivered();
         assert!(matches!(close.as_mut().poll(&mut poll), Poll::Ready(Ok(_))));
         {
@@ -727,11 +735,12 @@ fn native_obligation_close_keeps_notifications_when_its_parent_walk_panics() {
         fixture.unlink_holder(holder, child_id, &cx);
         assert!(token.commit());
 
-        // This single post closes the child and enters the parent's leak
-        // audit before per-post application returns. Its close token must
-        // already belong to the caller's post-lock delivery guard.
+        // This post starts child retirement. Applying the post-lock heap
+        // acknowledgement closes the child and enters the parent's leak audit;
+        // its close token must remain on that continuation's delivery guard.
         let applied = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             fixture.worker.drain_spawn_admissions();
+            fixture.worker.drain_heap_retirements();
         }));
         let payload = applied.expect_err("the same post must reach the parent leak panic");
         assert!(
@@ -875,6 +884,7 @@ fn native_async_finalizer_checked_permits_obey_quota_and_retirement() {
             release.send_blocking(()).unwrap();
             assert_eq!(fixture.worker.next_task(), Some(finalizer));
             fixture.worker.execute(finalizer);
+            assert_eq!(fixture.worker.drain_heap_retirements(), 1);
             probe.assert_delivered();
             let receipt = match close.as_mut().poll(&mut poll) {
                 Poll::Ready(Ok(receipt)) => receipt,
@@ -1051,6 +1061,7 @@ fn native_async_finalizer_handoff_preserves_identity_and_rejects_retired_destina
         finish.send_blocking(()).unwrap();
         assert_eq!(fixture.worker.next_task(), Some(finalizer));
         fixture.worker.execute(finalizer);
+        assert_eq!(fixture.worker.drain_heap_retirements(), 1);
         probe.assert_delivered();
         let receipt = match close.as_mut().poll(&mut poll) {
             Poll::Ready(Ok(receipt)) => receipt,

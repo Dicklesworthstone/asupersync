@@ -105,9 +105,15 @@ impl CloseProbe {
             }
         }
         if self.tasks.as_ref().is_none_or(|tasks| {
-            tasks
-                .upgrade()
-                .is_some_and(|tasks| tasks.try_lock().is_ok())
+            tasks.upgrade().is_some_and(|tasks| {
+                // Expected leak-policy unwind can poison a table without
+                // retaining its lock. Both acquired guard variants prove
+                // post-lock callback delivery; only WouldBlock refutes it.
+                matches!(
+                    tasks.try_lock(),
+                    Ok(_) | Err(std::sync::TryLockError::Poisoned(_))
+                )
+            })
         }) {
             self.tasks_unlocked.fetch_add(1, Ordering::SeqCst);
         }

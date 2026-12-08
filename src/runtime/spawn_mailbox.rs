@@ -77,6 +77,63 @@ use std::task::{Context, Poll};
 
 pub use crate::record::region::{PendingSpawnCounter, PendingSpawnReservation};
 
+/// Callback-free acknowledgements for heaps retired outside runtime locks.
+///
+/// This lane exists even without a SpawnGateway. The outstanding count spans
+/// detached payload ownership, queued acknowledgement and its application, so
+/// native shutdown cannot report quiescence in the gap between those phases.
+#[derive(Debug, Default)]
+pub(crate) struct RegionHeapRetirementMailbox {
+    queue: GlobalFifoQueue<crate::record::region::RegionHeapRetired>,
+    outstanding: AtomicUsize,
+    coordinator: Mutex<Weak<crate::runtime::scheduler::three_lane::WorkerCoordinator>>,
+}
+
+impl RegionHeapRetirementMailbox {
+    pub(crate) fn install_coordinator(
+        &self,
+        coordinator: &Arc<crate::runtime::scheduler::three_lane::WorkerCoordinator>,
+    ) {
+        *self.coordinator.lock() = Arc::downgrade(coordinator);
+    }
+
+    pub(crate) fn begin(&self) {
+        self.outstanding.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn finish(&self) {
+        let previous = self.outstanding.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(previous > 0, "heap retirement is acknowledged exactly once");
+    }
+
+    pub(crate) fn enqueue(&self, retired: crate::record::region::RegionHeapRetired) {
+        self.queue.push(retired);
+        let coordinator = self.coordinator.lock().upgrade();
+        if let Some(coordinator) = coordinator {
+            // Wake the parked worker, reactor and host pump only after queue
+            // publication and after releasing every runtime/table/queue lock.
+            // Host notifier code is advisory and cannot revoke the queued ack.
+            if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                coordinator.wake_one();
+            })) {
+                std::mem::forget(panic);
+            }
+        }
+    }
+
+    pub(crate) fn dequeue(&self) -> Option<crate::record::region::RegionHeapRetired> {
+        self.queue.pop()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    pub(crate) fn has_outstanding(&self) -> bool {
+        self.outstanding.load(Ordering::Acquire) != 0
+    }
+}
+
 /// Generation tag (MSB) marking a provisional spawn-mailbox `TaskId`.
 ///
 /// Arena generations start at 0 and increment once per slot reuse. Arena slots

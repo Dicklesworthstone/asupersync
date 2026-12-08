@@ -162,9 +162,7 @@ use crate::util::{CachePadded, DetHashMap, DetHasher, DetRng};
 use smallvec::SmallVec;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
-#[cfg(feature = "full-runtime")]
-use std::sync::OnceLock;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
@@ -1535,6 +1533,9 @@ pub(crate) struct WorkerCoordinator {
     /// would keep the driver and its waker table alive through each other.
     io_reactor: Option<Weak<dyn Reactor>>,
     wake_notifier: WakeNotifier,
+    /// Installed with the deferred-cancellation hook, before workers start.
+    heap_retirements:
+        OnceLock<Arc<crate::runtime::spawn_mailbox::RegionHeapRetirementMailbox>>,
     /// One LIFO slot per worker, indexed like `parkers`.
     lifo_slots: Box<[CachePadded<LifoSlot>]>,
     /// Dispatch loops that found nothing to run and have not run a task or
@@ -1570,6 +1571,7 @@ impl WorkerCoordinator {
             mask,
             io_reactor: io_driver.map(|driver| driver.downgrade_reactor()),
             wake_notifier: WakeNotifier::new(),
+            heap_retirements: OnceLock::new(),
             lifo_slots: (0..count).map(|_| CachePadded::default()).collect(),
             idle_workers: CachePadded::new(AtomicUsize::new(0)),
             lifo_watch: CachePadded::new(AtomicU8::new(LIFO_WATCH_NONE)),
@@ -3288,13 +3290,26 @@ impl ThreeLaneScheduler {
         &self,
         state: &Arc<ContendedMutex<RuntimeState>>,
     ) {
-        let signal = {
+        let (signal, heap_retirements) = {
             let mut guard = state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.set_pending_cancel_dispatch_coordinator(&self.coordinator);
-            guard.pending_cancel_dispatch_wake_handle()
+            (
+                guard.pending_cancel_dispatch_wake_handle(),
+                guard.heap_retirement_mailbox(),
+            )
         };
+        // This existing post-construction seam may acquire state. Preserve the
+        // public handle bundle and the constructor's zero-acquisition contract.
+        heap_retirements.install_coordinator(&self.coordinator);
+        let _ = self
+            .coordinator
+            .heap_retirements
+            .set(Arc::clone(&heap_retirements));
+        if !heap_retirements.is_empty() {
+            Self::contain_publication_effect(|| self.coordinator.wake_one());
+        }
         let hook_signal = Arc::clone(&signal);
         state.install_post_unlock_hook(Arc::new(move || hook_signal.dispatch()));
         // A manual state owner may have queued cancellation before the first
@@ -6388,6 +6403,7 @@ impl ThreeLaneWorker {
             || self.global.has_cancel_work()
             || self.global.has_ready_work()
             || self.pending_cancel_dispatch_ready.load(Ordering::Acquire)
+            || self.heap_retirements_queued()
             || self
                 .spawn_mailbox
                 .as_ref()
@@ -6519,6 +6535,7 @@ impl ThreeLaneWorker {
                 timeout,
                 self.fast_queue.is_empty(),
                 self.pending_cancel_dispatch_ready.load(Ordering::Acquire)
+                    || self.heap_retirements_queued()
                     || self
                         .spawn_mailbox
                         .as_ref()
@@ -6761,6 +6778,7 @@ impl ThreeLaneWorker {
                     || self.global.has_cancel_work()
                     || self.global.has_ready_work()
                     || self.pending_cancel_dispatch_ready.load(Ordering::Acquire)
+                    || self.heap_retirements_queued()
                     || self
                         .spawn_mailbox
                         .as_ref()
@@ -6813,6 +6831,7 @@ impl ThreeLaneWorker {
                         if local_has_runnable
                             || local_ready_has_work
                             || self.pending_cancel_dispatch_ready.load(Ordering::Acquire)
+                            || self.heap_retirements_queued()
                             || spawn_mailbox_has_work
                             || local_spawn_lane_has_work
                         {
@@ -7849,15 +7868,7 @@ impl ThreeLaneWorker {
                 other => parts.resolve_failed(other),
             }
         }
-        if !denied_regions.is_empty() {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for region in denied_regions {
-                state.advance_region_state(region);
-            }
-        }
+        self.advance_released_spawn_regions(&denied_regions);
         for wakes in cancel_wakes {
             wakes.dispatch();
         }
@@ -8003,17 +8014,98 @@ impl ThreeLaneWorker {
                 other => request.resolve_failed(other),
             }
         }
-        if !denied_regions.is_empty() {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for region in denied_regions {
-                state.advance_region_state(region);
-            }
-        }
+        self.advance_released_spawn_regions(&denied_regions);
         for wakes in cancel_wakes {
             wakes.dispatch();
+        }
+        count
+    }
+
+    pub(crate) fn advance_released_spawn_regions(&self, regions: &[RegionId]) {
+        if regions.is_empty() {
+            return;
+        }
+        let mut observers = crate::runtime::state::LifecycleObserverBatch::default();
+        self.prepare_completion_time(&mut observers);
+        let advanced = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut state = observers.completion_time_guard(
+                self.state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            for &region in regions {
+                state.advance_region_state_deferred(
+                    region,
+                    self.task_table.as_ref(),
+                    &mut observers,
+                );
+            }
+            self.drain_ready_finalizers_locked(&mut state)
+        }));
+        let finalizers = match advanced {
+            Ok(finalizers) => finalizers,
+            Err(panic) => {
+                observers.dispatch();
+                std::panic::resume_unwind(panic);
+            }
+        };
+        let publication = self.publish_ready_finalizers(finalizers);
+        self.finish_ready_finalizer_publication(publication);
+        observers.dispatch();
+    }
+
+    fn heap_retirements_queued(&self) -> bool {
+        self.coordinator
+            .heap_retirements
+            .get()
+            .is_some_and(|mailbox| !mailbox.is_empty())
+    }
+
+    /// Applies generation-owned heap acknowledgements without cancellation.
+    fn drain_heap_retirements(&self) -> usize {
+        const HEAP_RETIREMENT_BATCH: usize = 8;
+        let Some(mailbox) = self.coordinator.heap_retirements.get() else {
+            return 0;
+        };
+        let mut count = 0;
+        for _ in 0..HEAP_RETIREMENT_BATCH {
+            if mailbox.is_empty() {
+                break;
+            }
+            let mut observers = crate::runtime::state::LifecycleObserverBatch::default();
+            // Clock callbacks run before taking ownership of an acknowledgement.
+            // A clock panic therefore leaves the continuation queued for retry.
+            self.prepare_completion_time(&mut observers);
+            let Some(retired) = mailbox.dequeue() else {
+                break;
+            };
+            let applied = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut state = observers.completion_time_guard(
+                    self.state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                );
+                state.resume_region_heap_retirement_deferred(
+                    retired,
+                    self.task_table.as_ref(),
+                    &mut observers,
+                );
+                self.drain_ready_finalizers_locked(&mut state)
+            }));
+            mailbox.finish();
+            let finalizers = match applied {
+                Ok(finalizers) => finalizers,
+                Err(panic) => {
+                    observers.dispatch();
+                    std::panic::resume_unwind(panic);
+                }
+            };
+            let publication = self.publish_ready_finalizers(finalizers);
+            self.finish_ready_finalizer_publication(publication);
+            // Closing this child can detach its parent's heap. Retire that
+            // token at the same post-lock boundary, including during unwind.
+            observers.dispatch();
+            count += 1;
         }
         count
     }
@@ -8269,6 +8361,7 @@ impl ThreeLaneWorker {
         // credit released by the denial path) before the close protocol
         // advances — otherwise the credit strands the region in Closing.
         self.drain_region_commands();
+        self.drain_heap_retirements();
         self.drain_local_task_retirements();
 
         // Admission publication can run a retained cancellation Waker after
@@ -9252,6 +9345,7 @@ impl ThreeLaneWorker {
         let drained = self.drain_spawn_admissions()
             + self.drain_local_spawn_admissions()
             + self.drain_region_commands()
+            + self.drain_heap_retirements()
             + self.drain_local_task_retirements();
         drained > 0
     }
@@ -11377,6 +11471,10 @@ mod mailbox_observer_tests;
 #[cfg(test)]
 #[path = "three_lane_close_wake_tests.rs"]
 mod close_wake_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "three_lane_heap_retirement_tests.rs"]
+mod heap_retirement_tests;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "three_lane_completion_retention_tests.rs"]

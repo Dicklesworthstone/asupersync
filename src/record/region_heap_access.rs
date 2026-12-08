@@ -114,7 +114,8 @@ impl<T> std::error::Error for RegionHeapAllocError<T> {}
 ///
 /// [`Self::try_alloc`] accepts new values only while the region is open.
 /// [`RRefAccess`] continues to read existing values during draining and
-/// finalization. Every operation refuses after close or record removal,
+/// finalization. Every operation refuses once heap retirement starts, after
+/// close or after record removal,
 /// including a record removed while its numeric region ID is later reused.
 /// Heap identities also distinguish equal numeric IDs in different runtimes.
 ///
@@ -125,13 +126,14 @@ impl<T> std::error::Error for RegionHeapAllocError<T> {}
 /// instead of waiting on its own read guard. Reentrant reads use a nonblocking
 /// attempt and can return [`RRefError::RegionClosed`] while a writer waits.
 ///
-/// Value destructors follow the existing region-heap reclamation contract:
-/// they run before the close receipt is published, outside the region's
-/// data gate, but the runtime may still hold a state or table lock. A payload
-/// destructor must not synchronously enter a runtime API that acquires those
-/// locks. Reentering this weak capability is supported and refuses access
-/// after the terminal transition. Destructor panics are contained by normal
-/// region close so the remaining values are reclaimed.
+/// Native runtime close runs value destructors outside the region data gate
+/// and runtime/table locks. The region remains Finalizing and linked to its
+/// parent until every destructor returns; only then may its close receipt or
+/// parent cleanup be published. A destructor may inspect the runtime, while
+/// reentering this weak heap capability refuses access during retirement.
+/// Destructor panics are contained, recorded as cleanup failure, and do not
+/// skip the remaining values. Manual `RegionRecord::complete_close` remains
+/// synchronous, so its caller must release any outer locks before invoking it.
 ///
 /// Heap limits charge `size_of::<T>()`, matching [`crate::record::RegionLimits`].
 /// A `Vec` or `String` therefore charges its inline header, not its separate
@@ -204,7 +206,10 @@ impl RegionHeapAccess {
             inner.write()
         };
         // The same gate serializes close, record revocation and byte charges.
-        if !inner.obligation_handles_live || !state.load().can_accept_work() {
+        if !inner.obligation_handles_live
+            || inner.heap_retirement_started
+            || !state.load().can_accept_work()
+        {
             return Err(RegionHeapAllocError::new(
                 RegionHeapAllocFailure::Closed,
                 value,
@@ -264,7 +269,10 @@ impl RegionHeapAccess {
         } else {
             inner.read()
         };
-        if !inner.obligation_handles_live || state.load().is_terminal() {
+        if !inner.obligation_handles_live
+            || inner.heap_retirement_started
+            || state.load().is_terminal()
+        {
             return Err(RRefError::RegionClosed);
         }
         Ok(f(&inner))

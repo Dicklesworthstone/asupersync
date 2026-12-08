@@ -678,10 +678,7 @@ impl WorkerLoan<'_> {
             if !regions.is_empty()
                 && let Some(worker) = self.worker.as_ref()
             {
-                let mut state = worker.state.lock().unwrap_or_else(PoisonError::into_inner);
-                for region in regions {
-                    state.advance_region_state(region);
-                }
+                worker.advance_released_spawn_regions(&regions);
             }
             spawn_mailbox::restore_local_spawn_lane(outer_requests);
         }
