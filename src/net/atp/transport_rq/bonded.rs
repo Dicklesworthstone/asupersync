@@ -1241,6 +1241,7 @@ async fn accept_bonded_donors(
     udp: &mut RqReceiverUdpFanout,
     udp_ports: &[u16],
     peer_id: &str,
+    minimum: u32,
     accept_timeout: Duration,
     preflight_timeout: Option<Duration>,
 ) -> Result<Vec<BondedDonorConn>, RqError> {
@@ -1249,9 +1250,23 @@ async fn accept_bonded_donors(
     let mut attempts_left = expected.saturating_mul(8).saturating_add(8);
     let mut probe_attempts_left = expected.saturating_mul(4).saturating_add(8);
     let preflight_started = cx.now();
+    let mut minimum_reached = None;
     while !control_plane.is_complete() {
         cx.checkpoint().map_err(|_| RqError::Cancelled)?;
+        // Once enough donors have enrolled, keep one bounded opportunity for
+        // the remaining hosts. New connections cannot extend this deadline.
+        let optional_remaining = || {
+            minimum_reached.map(|start| {
+                accept_timeout.saturating_sub(Duration::from_nanos(cx.now().duration_since(start)))
+            })
+        };
+        if optional_remaining().is_some_and(|remaining| remaining.is_zero() || attempts_left == 0) {
+            break;
+        }
         let preflight_remaining = || -> Result<Option<Duration>, RqError> {
+            if let Some(remaining) = optional_remaining() {
+                return Ok(Some(remaining));
+            }
             if !conns.is_empty() {
                 return Ok(None);
             }
@@ -1284,6 +1299,9 @@ async fn accept_bonded_donors(
         {
             Ok(accepted) => accepted,
             Err(RqError::Io(error)) if error.kind() == std::io::ErrorKind::TimedOut => {
+                if minimum_reached.is_some() {
+                    break;
+                }
                 return Err(RqError::Io(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     format!(
@@ -1438,7 +1456,14 @@ async fn accept_bonded_donors(
                 udp_ports: udp_ports.to_vec(),
             },
         )?;
-        send_bonded_enrollment_frame(cx, &mut control, &welcome, preflight_remaining()?).await?;
+        if let Err(error) = send_bonded_enrollment_frame(cx, &mut control, &welcome, preflight_remaining()?).await {
+            if minimum == expected || matches!(error, RqError::Cancelled) {
+                return Err(error);
+            }
+            // A partial welcome may have reached the donor. Never reassign its
+            // residue class; live donors can repair the missing symbols.
+            continue;
+        }
         conns.push(BondedDonorConn {
             donor_index: enrollment.donor_index,
             control,
@@ -1447,6 +1472,14 @@ async fn accept_bonded_donors(
             alive: true,
             round_done: false,
         });
+        if minimum < expected && conns.len() == minimum as usize {
+            minimum_reached = Some(cx.now());
+        }
+    }
+    if conns.len() < minimum as usize {
+        return Err(RqError::HandshakeRejected(format!(
+            "only {} donor welcomes succeeded; minimum is {minimum}", conns.len()
+        )));
     }
     Ok(conns)
 }
@@ -2086,13 +2119,13 @@ pub async fn receive_bonded_with_options_and_advertised_ips(
     options: RqReceiveOptions,
     advertised_udp_ips: &[std::net::IpAddr],
 ) -> Result<BondedReceiveReport, RqError> {
-    receive_bonded_inner(
+    receive_bonded_with_enrollment_range(
         cx,
         descriptor,
         dest_dir,
         control_listener,
         udp_bind_ip,
-        expected_donors,
+        expected_donors..=expected_donors,
         config,
         peer_id,
         progress,
@@ -2125,18 +2158,13 @@ pub async fn receive_bonded_with_preflight_timeout(
     advertised_udp_ips: &[std::net::IpAddr],
     preflight_timeout: Duration,
 ) -> Result<BondedReceiveReport, RqError> {
-    if preflight_timeout.is_zero() {
-        return Err(RqError::Source(
-            "bonded preflight timeout must be positive".to_string(),
-        ));
-    }
-    receive_bonded_inner(
+    receive_bonded_with_enrollment_range(
         cx,
         descriptor,
         dest_dir,
         control_listener,
         udp_bind_ip,
-        expected_donors,
+        expected_donors..=expected_donors,
         config,
         peer_id,
         progress,
@@ -2147,14 +2175,21 @@ pub async fn receive_bonded_with_preflight_timeout(
     .await
 }
 
+/// Receive from a bounded number of donors. The upper bound determines the
+/// wire assignments; the lower bound is the number of accepted welcomes needed
+/// to proceed. Once the lower bound is met, further enrollments get one
+/// shared `accept_timeout` window. Missing systematic symbols are requested
+/// from the surviving donors through normal authenticated repair. A singleton
+/// range retains strict enrollment. An optional initial preflight timeout
+/// covers path probes before the first enrollment.
 #[allow(clippy::too_many_arguments)]
-async fn receive_bonded_inner(
+pub async fn receive_bonded_with_enrollment_range(
     cx: &Cx,
     descriptor: &BondTransferDescriptor,
     dest_dir: &Path,
     control_listener: &TcpListener,
     udp_bind_ip: &str,
-    expected_donors: u32,
+    donors: std::ops::RangeInclusive<u32>,
     mut config: RqConfig,
     peer_id: &str,
     progress: Option<mpsc::Sender<BondedTransferProgress>>,
@@ -2167,10 +2202,14 @@ async fn receive_bonded_inner(
     descriptor
         .validate()
         .map_err(|err| RqError::Source(format!("bonded descriptor invalid: {err}")))?;
-    if expected_donors == 0 {
+    let (minimum, expected_donors) = donors.into_inner();
+    if minimum == 0 || minimum > expected_donors {
         return Err(RqError::Source(
-            "bonded receive needs at least one expected donor".to_string(),
+            "bonded enrollment requires 1 <= minimum <= expected donors".to_string(),
         ));
+    }
+    if preflight_timeout.is_some_and(|timeout| timeout.is_zero()) {
+        return Err(RqError::Source("bonded preflight timeout must be positive".to_string()));
     }
     apply_bonded_descriptor_config(descriptor, &mut config)?;
     let symbol_auth = config.symbol_auth_context()?;
@@ -2247,6 +2286,7 @@ async fn receive_bonded_inner(
         &mut udp,
         &udp_ports,
         peer_id,
+        minimum,
         config.accept_timeout,
         preflight_timeout,
     ))

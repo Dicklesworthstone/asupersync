@@ -883,9 +883,14 @@ struct BondRecvArgs {
     /// this with `bond-donate --to`).
     #[arg(long, default_value = "0.0.0.0:8473")]
     listen: SocketAddr,
-    /// Exact number of donors that must enroll before the transfer runs.
+    /// Number of donor assignment slots. All must enroll unless --min-donors is set.
     #[arg(long = "expect-donors", value_name = "N")]
     expect_donors: u32,
+    /// Minimum successful enrollments needed to proceed when other donors are unavailable.
+    /// Defaults to all requested donors. After this minimum is met, the receiver gives
+    /// the remaining donors one shared --accept-timeout-secs window to join.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+    min_donors: Option<u32>,
     /// IP the bonded UDP symbol sockets bind on. Defaults to the --listen IP.
     #[arg(long = "udp-bind", value_name = "IP")]
     udp_bind: Option<String>,
@@ -953,6 +958,11 @@ struct BondPullArgs {
     /// `bond-donate` leg is launched on each.
     #[arg(long, value_delimiter = ',', required = true, value_name = "HOSTS")]
     donors: Vec<String>,
+    /// Minimum successful enrollments needed to proceed when other donors are unavailable.
+    /// Defaults to all requested donors. After this minimum is met, the receiver gives
+    /// the remaining donors one shared --accept-timeout-secs window to join.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+    min_donors: Option<u32>,
     /// Direct control address (ip:port) donors can reach. Otherwise a specific
     /// --listen IP supplies the direct candidate. With a wildcard listener and
     /// no advertisement, auto/tailscale can use a detected tailnet or SSH;
@@ -2778,7 +2788,7 @@ async fn bond_donate_transfer(
 /// then enroll `--expect-donors` donors and drive [`transport_rq::receive_bonded`]
 /// to a fail-closed commit.
 fn run_bond_recv(mut args: BondRecvArgs) -> Result<(), String> {
-    validate_bond_expected_donors(args.expect_donors)?;
+    let minimum = bond_minimum_donors(args.expect_donors, args.min_donors)?;
     validate_receiver_sparse_platform(args.sparse_files)?;
     let receive_options = rq_receive_options(args.allow_special_files, args.sparse_files);
     let stdin = std::io::stdin();
@@ -2827,7 +2837,7 @@ fn run_bond_recv(mut args: BondRecvArgs) -> Result<(), String> {
             listen,
             &udp_bind_ip,
             &udp_advertise,
-            expect_donors,
+            minimum..=expect_donors,
             config,
             receive_options,
             &peer_id,
@@ -2867,7 +2877,7 @@ async fn bond_recv_serve(
     listen: SocketAddr,
     udp_bind_ip: &str,
     advertised_udp_ips: &[IpAddr],
-    expected_donors: u32,
+    donors: std::ops::RangeInclusive<u32>,
     config: RqConfig,
     receive_options: transport_rq::RqReceiveOptions,
     peer_id: &str,
@@ -2880,47 +2890,18 @@ async fn bond_recv_serve(
         .map_err(|e| format!("bind {listen}: {e}"))?;
     let bound = listener.local_addr().map_err(|e| e.to_string())?;
     eprintln!(
-        "atp: bonded control listening on {bound} (udp on {udp_bind_ip}), dest {}, expecting {expected_donors} donor(s)",
-        dest.display()
+        "atp: bonded control listening on {bound} (udp on {udp_bind_ip}), dest {}, expecting {} donor(s), minimum {}",
+        dest.display(), donors.end(), donors.start()
     );
     if let Some(ready) = on_bound {
         if ready.send((bound, cx.clone())).is_err() {
             return Err("bonded receiver owner stopped before binding completed".to_string());
         }
     }
-    let result = if let Some(timeout) = preflight_timeout {
-        transport_rq::receive_bonded_with_preflight_timeout(
-            cx,
-            descriptor,
-            dest,
-            &listener,
-            udp_bind_ip,
-            expected_donors,
-            config,
-            peer_id,
-            None,
-            receive_options,
-            advertised_udp_ips,
-            timeout,
-        )
-        .await
-    } else {
-        transport_rq::receive_bonded_with_options_and_advertised_ips(
-            cx,
-            descriptor,
-            dest,
-            &listener,
-            udp_bind_ip,
-            expected_donors,
-            config,
-            peer_id,
-            None,
-            receive_options,
-            advertised_udp_ips,
-        )
-        .await
-    };
-    result.map_err(|error| error.to_string())
+    transport_rq::receive_bonded_with_enrollment_range(
+        cx, descriptor, dest, &listener, udp_bind_ip, donors, config, peer_id,
+        None, receive_options, advertised_udp_ips, preflight_timeout,
+    ).await.map_err(|error| error.to_string())
 }
 
 /// Hidden helper backing `bond-pull`'s descriptor fetch: derive the bonded
@@ -3026,6 +3007,15 @@ fn validate_bond_expected_donors(expected: u32) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+fn bond_minimum_donors(expected: u32, minimum: Option<u32>) -> Result<u32, String> {
+    validate_bond_expected_donors(expected)?;
+    let minimum = minimum.unwrap_or(expected);
+    if minimum == 0 || minimum > expected {
+        return Err(format!("--min-donors must be in 1..={expected}"));
+    }
+    Ok(minimum)
 }
 
 /// Resolve the control address donors dial back for `bond-pull`.
@@ -3583,8 +3573,113 @@ fn bond_pull_preflight_timeout(args: &BondPullArgs, donors: u32) -> Option<Durat
     Some(Duration::from_secs(args.accept_timeout_secs).saturating_add(donor.saturating_mul(donors)))
 }
 
+/// Select the first usable reference donor in the supplied order. The
+/// successful descriptor pins the identity for every later enrollment.
+fn bond_pull_reference<S, D>(
+    hosts: &[String],
+    minimum: u32,
+    mut shell: impl FnMut(&str) -> Result<S, String>,
+    mut descriptor: impl FnMut(&str, &S) -> Result<D, String>,
+    skipped: &mut Vec<serde_json::Value>,
+) -> Result<(D, String, Vec<(String, S)>), String> {
+    let mut reference = None;
+    let mut ready = Vec::new();
+    for host in hosts {
+        let result = shell(host).and_then(|shell| {
+            if reference.is_none() {
+                reference = Some((descriptor(host, &shell)?, host.clone()));
+            }
+            Ok(shell)
+        });
+        match result {
+            Ok(shell) => ready.push((host.clone(), shell)),
+            Err(error) => {
+                record_bond_pull_skip(skipped, host, "reference_preflight", &error);
+                if hosts.len() - skipped.len() < minimum as usize {
+                    return Err(format!("insufficient usable donors for minimum {minimum}: {error}"));
+                }
+            }
+        }
+    }
+    let (descriptor, host) = reference.ok_or_else(|| "no usable descriptor donor".to_string())?;
+    Ok((descriptor, host, ready))
+}
+
+fn record_bond_pull_skip(
+    outcomes: &mut Vec<serde_json::Value>,
+    host: &str,
+    stage: &str,
+    error: &str,
+) {
+    eprintln!("atp: bond-pull skipping donor {host} during {stage}: {error}");
+    outcomes.push(serde_json::json!({
+        "host": host, "stage": stage, "exit_ok": false, "error": error,
+    }));
+}
+
+fn launch_bond_pull_donor(
+    args: &BondPullArgs,
+    spec: &DonorSpec,
+    bound: SocketAddr,
+    key: Option<&AuthKey>,
+) -> Result<BondPullDonorLeg, String> {
+    let host = &spec.host;
+    let tunnel = (spec.choice.transport == BondTransport::Ssh).then(|| {
+        bond_pull_ssh_tunnel_plan(
+            bond_pull_local_endpoint(bound),
+            args.ssh_forward_port.unwrap_or(bound.port()),
+        )
+    });
+    if let Some(tunnel) = &tunnel {
+        eprintln!(
+            "atp: bond-pull donor {host} using SSH reverse forward `{}`; \
+             donor dials {} and carries symbols and repairs over the control stream",
+            tunnel.forward_arg, tunnel.donor_dial
+        );
+    }
+    let dial = tunnel
+        .as_ref()
+        .map_or(spec.choice.dial, |tunnel| tunnel.donor_dial);
+    let argv = bond_pull_donor_argv(args, dial, tunnel.is_some());
+    let ssh_options = tunnel.as_ref().map_or_else(
+        || args.ssh_options.clone(),
+        |tunnel| bond_pull_ssh_forward_options(&args.ssh_options, tunnel),
+    );
+    let mut command = ssh_base_command(&ssh_options, host);
+    let remote_command =
+        configure_remote_command(&mut command, &ssh_options, spec.shell, &argv, key)?;
+    preflight_ssh_secret_stdin(&ssh_options, host, &remote_command, key)?;
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("spawn ssh donor {host}: {error}"))?;
+    write_remote_secret_stdin(&mut child, key, &format!("SSH donor bootstrap on {host}"))?;
+    let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        terminate_and_reap(&mut child);
+        return Err(format!("ssh pipes unavailable for donor {host}"));
+    };
+    let stdout = capture_child_pipe(stdout, key.map(auth_key_hex_secret));
+    let stderr = capture_child_pipe(stderr, key.map(auth_key_hex_secret));
+    eprintln!(
+        "atp: bond-pull launched donor {host} -> {dial} ({})",
+        bond_transport_label(spec.choice.transport)
+    );
+    Ok(BondPullDonorLeg {
+        host: host.clone(),
+        child,
+        stdout,
+        stderr,
+        choice: DonorPathChoice {
+            dial,
+            ..spec.choice
+        },
+        tunnel,
+        path_probes: spec.path_probes.clone(),
+    })
+}
+
 /// Orchestrate a bonded pull (z01bbr Phase F, the headline UX): fetch the
-/// agreed descriptor from the first donor, start the bonded receiver
+/// agreed descriptor from the first available authorized donor, start the bonded receiver
 /// IN-PROCESS, then SSH-launch one `bond-donate` leg per donor host dialing
 /// the explicit control address, and wait for the fail-closed commit.
 fn run_bond_pull(mut args: BondPullArgs) -> Result<(), String> {
@@ -3623,11 +3718,7 @@ fn run_bond_pull(mut args: BondPullArgs) -> Result<(), String> {
     }
     let expected_donors = u32::try_from(donors.len())
         .map_err(|_| format!("--donors names too many hosts: {}", donors.len()))?;
-    validate_bond_expected_donors(expected_donors)?;
-    let donor_shells = donors
-        .iter()
-        .map(|host| resolve_remote_shell(args.remote_shell, &args.ssh_options, host))
-        .collect::<Result<Vec<_>, _>>()?;
+    let minimum = bond_minimum_donors(expected_donors, args.min_donors)?;
     // Fail fast on an unusable control posture before any remote work. The IP
     // is also the explicit direct UDP advertisement; the receiver fills in its
     // actually-bound UDP fanout ports during enrollment. A distinct bind IP is
@@ -3692,12 +3783,18 @@ fn run_bond_pull(mut args: BondPullArgs) -> Result<(), String> {
     config.accept_timeout = recv_accept_timeout(args.accept_timeout_secs)?;
     let chosen_fanout = config.udp_fanout.max(1);
 
-    eprintln!(
-        "atp: bond-pull fetching descriptor from {} ({} donor(s) total)",
-        donors[0],
-        donors.len()
-    );
-    let descriptor = bond_pull_fetch_descriptor(&args, &donors[0], &rq_auth, donor_shells[0])?;
+    let mut donor_outcomes = Vec::new();
+    let (descriptor, descriptor_host, candidates) = bond_pull_reference(
+        &donors, minimum,
+        |host| resolve_remote_shell(args.remote_shell, &args.ssh_options, host),
+        |host, shell| {
+            eprintln!("atp: bond-pull fetching descriptor from {host}");
+            bond_pull_fetch_descriptor(&args, host, &rq_auth, *shell)
+        },
+        &mut donor_outcomes,
+    )?;
+    // Already unavailable hosts never occupy wire assignment slots.
+    let expected_donors = candidates.len() as u32;
     enforce_transfer_size("bond-pull source", descriptor.total_bytes, args.max_bytes)?;
 
     // Start the bonded receiver in-process and wait for its bound control
@@ -3726,7 +3823,7 @@ fn run_bond_pull(mut args: BondPullArgs) -> Result<(), String> {
                         listen,
                         &udp_bind_ip,
                         &receiver_udp_advertise,
-                        expected_donors,
+                        minimum..=expected_donors,
                         config,
                         receive_options,
                         &peer_id,
@@ -3776,7 +3873,8 @@ fn run_bond_pull(mut args: BondPullArgs) -> Result<(), String> {
     // after enrollment starts so they cannot drain another donor's symbols.
     let mut donor_specs: Vec<DonorSpec> = Vec::with_capacity(donors.len());
     let key = rq_auth_key(Some(&rq_auth));
-    for (host, remote_shell) in donors.iter().zip(donor_shells) {
+    'donor: for (host, remote_shell) in &candidates {
+        let remote_shell = *remote_shell;
         let automatic = matches!(
             args.transport,
             BondDialPreference::Auto | BondDialPreference::Tailscale
@@ -3797,6 +3895,10 @@ fn run_bond_pull(mut args: BondPullArgs) -> Result<(), String> {
                     key,
                 ) {
                     Ok(report) => report,
+                    Err(error) if donors.len() - donor_outcomes.len() > minimum as usize => {
+                        record_bond_pull_skip(&mut donor_outcomes, host, "path_probe", &error);
+                        continue 'donor;
+                    }
                     Err(error) => {
                         receiver_cx.cancel_with_reason(asupersync::types::CancelReason::user(
                             "bonded path probe failed",
@@ -3860,88 +3962,15 @@ fn run_bond_pull(mut args: BondPullArgs) -> Result<(), String> {
     let mut legs: Vec<BondPullDonorLeg> = Vec::with_capacity(donor_specs.len());
     let mut spawn_error: Option<String> = None;
     for spec in &donor_specs {
-        let host = &spec.host;
-        let tunnel = (spec.choice.transport == BondTransport::Ssh).then(|| {
-            bond_pull_ssh_tunnel_plan(
-                bond_pull_local_endpoint(bound),
-                args.ssh_forward_port.unwrap_or(bound.port()),
-            )
-        });
-        if let Some(tunnel) = &tunnel {
-            eprintln!(
-                "atp: bond-pull donor {host} using SSH reverse forward `{}`; \
-                 donor dials {} and carries symbols and repairs over the control stream",
-                tunnel.forward_arg, tunnel.donor_dial
-            );
-        }
-        let dial = tunnel
-            .as_ref()
-            .map_or(spec.choice.dial, |tunnel| tunnel.donor_dial);
-        let argv = bond_pull_donor_argv(&args, dial, tunnel.is_some());
-        let ssh_options = tunnel.as_ref().map_or_else(
-            || args.ssh_options.clone(),
-            |tunnel| bond_pull_ssh_forward_options(&args.ssh_options, tunnel),
-        );
-        let mut command = ssh_base_command(&ssh_options, host);
-        let remote_command =
-            match configure_remote_command(&mut command, &ssh_options, spec.shell, &argv, key) {
-                Ok(remote_command) => remote_command,
-                Err(error) => {
-                    spawn_error = Some(format!(
-                        "construct remote donor command for {host}: {error}"
-                    ));
-                    break;
-                }
-            };
-        if let Err(error) = preflight_ssh_secret_stdin(&ssh_options, host, &remote_command, key) {
-            spawn_error = Some(error);
-            break;
-        }
-        command.stdout(Stdio::piped()).stderr(Stdio::piped());
-        match command.spawn() {
-            Ok(mut child) => {
-                if let Err(error) = write_remote_secret_stdin(
-                    &mut child,
-                    key,
-                    &format!("SSH donor bootstrap on {host}"),
-                ) {
+        let launch = launch_bond_pull_donor(&args, spec, bound, key);
+        match launch {
+            Ok(leg) => legs.push(leg),
+            Err(error) => {
+                record_bond_pull_skip(&mut donor_outcomes, &spec.host, "launch", &error);
+                if donors.len() - donor_outcomes.len() < minimum as usize {
                     spawn_error = Some(error);
                     break;
                 }
-                let stdout = child
-                    .stdout
-                    .take()
-                    .map(|pipe| capture_child_pipe(pipe, key.map(auth_key_hex_secret)));
-                let stderr = child
-                    .stderr
-                    .take()
-                    .map(|pipe| capture_child_pipe(pipe, key.map(auth_key_hex_secret)));
-                let (Some(stdout), Some(stderr)) = (stdout, stderr) else {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    spawn_error = Some(format!("ssh pipes unavailable for donor {host}"));
-                    break;
-                };
-                eprintln!(
-                    "atp: bond-pull launched donor {host} -> {dial} ({})",
-                    bond_transport_label(spec.choice.transport)
-                );
-                legs.push(BondPullDonorLeg {
-                    host: host.clone(),
-                    child,
-                    stdout,
-                    stderr,
-                    choice: DonorPathChoice {
-                        dial,
-                        ..spec.choice
-                    },
-                    tunnel,
-                    path_probes: spec.path_probes.clone(),
-                });
-            }
-            Err(err) => {
-                spawn_error = Some(format!("spawn ssh donor {host}: {err}"));
-                break;
             }
         }
     }
@@ -3972,7 +4001,7 @@ fn run_bond_pull(mut args: BondPullArgs) -> Result<(), String> {
     }
 
     // Collect per-donor outcomes (donors exit right after the commit receipt).
-    let mut donor_outcomes = Vec::with_capacity(legs.len());
+    donor_outcomes.reserve(legs.len());
     for leg in &mut legs {
         let status = wait_child_timeout(
             &mut leg.child,
@@ -4029,7 +4058,7 @@ fn run_bond_pull(mut args: BondPullArgs) -> Result<(), String> {
                 "event": "atp_bond_pull", "transport": "rq",
                 "control_advertise": control.to_string(),
                 "transport_preference": args.transport.as_str(),
-                "donor_hosts": donors,
+                "donor_hosts": donors, "minimum_donors": minimum, "descriptor_host": descriptor_host,
                 "receiver": bond_recv_json(&report, chosen_fanout, Some(elapsed)),
                 "donors": donor_outcomes,
             }));
@@ -4040,7 +4069,7 @@ fn run_bond_pull(mut args: BondPullArgs) -> Result<(), String> {
                 "event": "atp_bond_pull", "transport": "rq",
                 "control_advertise": control.to_string(),
                 "transport_preference": args.transport.as_str(),
-                "donor_hosts": donors,
+                "donor_hosts": donors, "minimum_donors": minimum, "descriptor_host": descriptor_host,
                 "error": error,
                 "donors": donor_outcomes,
             }));
@@ -15957,11 +15986,36 @@ YuX2YYZ2gAU6aNU/up/PediXcN5u\n\
 
     // ─── Channel bonding: orchestrator (`atp bond-pull`) ──────────────────────
 
+    #[test]
+    fn bond_pull_reference_uses_only_a_usable_named_donor_and_preserves_strict_default() {
+        let hosts = ["offline", "missing-source", "reference", "another"].map(str::to_owned);
+        let mut skipped = Vec::new();
+        let mut fetches = Vec::new();
+        let (descriptor, host, selected) = bond_pull_reference(
+            &hosts, 2,
+            |h| if h == "offline" { Err("SSH offline".into()) } else { Ok(()) },
+            |h, _| {
+                fetches.push(h.to_string());
+                if h == "missing-source" { Err("no payload".into()) } else { Ok(42) }
+            },
+            &mut skipped,
+        ).unwrap();
+        assert_eq!((descriptor, host.as_str()), (42, "reference"));
+        assert_eq!(fetches, ["missing-source", "reference"]);
+        assert_eq!(selected.len(), 2);
+        assert_eq!(skipped.len(), 2);
+        let strict = bond_minimum_donors(4, None).unwrap();
+        assert_eq!(strict, 4);
+        assert!(bond_minimum_donors(4, Some(5)).is_err());
+        assert!(bond_pull_reference(&hosts, strict, |_| Err::<(),_>("offline".into()), |_, _| Ok(()), &mut Vec::new()).is_err());
+    }
+
     fn bond_pull_test_args(advertise: Option<SocketAddr>, listen: SocketAddr) -> BondPullArgs {
         BondPullArgs {
             source: "/srv/data/payload.bin".to_string(),
             dest: PathBuf::from("/tmp/dst"),
             donors: vec!["donor@h1".to_string(), "donor@h2".to_string()],
+            min_donors: None,
             advertise,
             listen,
             udp_bind: None,

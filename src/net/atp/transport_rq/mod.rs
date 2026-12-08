@@ -532,7 +532,7 @@ pub use bonded::{
     BondedPathProbeReport, BondedReceiveReport, donate_bonded, donate_bonded_over_control,
     donate_bonded_over_control_with_options, donate_bonded_with_options, probe_bonded_path,
     receive_bonded, receive_bonded_with_options, receive_bonded_with_options_and_advertised_ips,
-    receive_bonded_with_preflight_timeout,
+    receive_bonded_with_enrollment_range, receive_bonded_with_preflight_timeout,
 };
 
 /// Transport tuning knobs.

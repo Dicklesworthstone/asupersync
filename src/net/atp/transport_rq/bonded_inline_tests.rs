@@ -1627,6 +1627,20 @@ fn spawn_bonded_receiver_with_advertisement(
     thread::JoinHandle<Result<BondedReceiveReport, RqError>>,
     crate::observability::LogCollector,
 ) {
+    spawn_bonded_receiver_with_range(descriptor, dest_dir, expected_donors..=expected_donors, config, advertised_udp_ips)
+}
+
+fn spawn_bonded_receiver_with_range(
+    descriptor: BondTransferDescriptor,
+    dest_dir: PathBuf,
+    donors: std::ops::RangeInclusive<u32>,
+    config: RqConfig,
+    advertised_udp_ips: Vec<std::net::IpAddr>,
+) -> (
+    SocketAddr,
+    thread::JoinHandle<Result<BondedReceiveReport, RqError>>,
+    crate::observability::LogCollector,
+) {
     let (addr_tx, addr_rx) = mpsc::channel::<SocketAddr>();
     let logs = crate::observability::LogCollector::new(256)
         .with_min_level(crate::observability::LogLevel::Trace);
@@ -1643,18 +1657,19 @@ fn spawn_bonded_receiver_with_advertisement(
             let listener = TcpListener::bind("127.0.0.1:0").await?;
             let addr = listener.local_addr()?;
             addr_tx.send(addr).expect("send bonded control addr");
-            receive_bonded_with_options_and_advertised_ips(
+            receive_bonded_with_enrollment_range(
                 &cx,
                 &descriptor,
                 &dest_dir,
                 &listener,
                 "127.0.0.1",
-                expected_donors,
+                donors,
                 config,
                 "bonded-receiver",
                 None,
                 RqReceiveOptions::default(),
                 &advertised_udp_ips,
+                None,
             )
             .await
         }))
@@ -2664,6 +2679,40 @@ fn bonded_receive_single_donor_commits_byte_identical() {
     assert_eq!(donor.donor_index, 0);
     assert_eq!(donor.donor_count, 1);
     assert!(donor.symbols_sent > 0);
+}
+
+#[test]
+fn bonded_enrollment_range_repairs_for_absent_donors_and_requires_minimum() {
+    for minimum in [1, 2] {
+        let mut config = bonded_auth_config();
+        config.accept_timeout = Duration::from_millis(500);
+        let root = bonded_e2e_tmp(&format!("partial_enrollment_{minimum}"));
+        let src = root.join("src");
+        let dest = root.join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dest).unwrap();
+        let payload = bonded_e2e_payload(96_007);
+        std::fs::write(src.join("payload.bin"), &payload).unwrap();
+        let descriptor = bonded_e2e_descriptor(&src, &["payload.bin"], "payload.bin", false, &config);
+        let (addr, receiver, _) = spawn_bonded_receiver_with_range(
+            descriptor.clone(), dest.clone(), minimum..=3, config.clone(), Vec::new(),
+        );
+        let donated = run_bonded_donor(descriptor, addr, src, config);
+        let received = receiver.join().unwrap();
+        if minimum == 1 {
+            let report = received.unwrap();
+            assert_eq!(report.enrolled_donors, 1);
+            assert!(report.committed && report.feedback_rounds > 0);
+            let donor = donated.unwrap();
+            assert_eq!(donor.donor_count, 3);
+            assert!(donor.receipt.sha_ok && donor.receipt.merkle_ok);
+            assert_eq!(std::fs::read(dest.join("payload.bin")).unwrap(), payload);
+        } else {
+            assert!(received.unwrap_err().to_string().contains("1 of 3 donors"));
+            assert!(donated.is_err());
+            assert!(!dest.join("payload.bin").exists());
+        }
+    }
 }
 
 /// (b) Two donors, multi-block payload: commits byte-identical and BOTH
