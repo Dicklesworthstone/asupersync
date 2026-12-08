@@ -159,6 +159,42 @@ impl MySqlConnection {
         statement: &MySqlStatement,
         params: &[MySqlLongDataParam<'_>],
     ) -> Outcome<MySqlLongData<'a>, MySqlError> {
+        self.long_data_with_transaction_state(cx, statement, params, None)
+            .await
+    }
+
+    pub(super) async fn long_data_with_transaction_state<'a>(
+        &'a mut self,
+        cx: &Cx,
+        statement: &MySqlStatement,
+        params: &[MySqlLongDataParam<'_>],
+        transaction_finished: Option<&mut bool>,
+    ) -> Outcome<MySqlLongData<'a>, MySqlError> {
+        match self.long_data_bindings(cx, statement, params).await {
+            Outcome::Ok(bindings) => Outcome::Ok(MySqlLongData {
+                connection: self,
+                statement: statement.clone(),
+                bindings,
+                state: UploadState::Clean,
+            }),
+            Outcome::Err(error) => {
+                if let Some(finished) = transaction_finished {
+                    self.reconcile_transaction_server_error(cx, finished, &error)
+                        .await;
+                }
+                Outcome::Err(error)
+            }
+            Outcome::Cancelled(reason) => Outcome::Cancelled(reason),
+            Outcome::Panicked(payload) => Outcome::Panicked(payload),
+        }
+    }
+
+    async fn long_data_bindings(
+        &mut self,
+        cx: &Cx,
+        statement: &MySqlStatement,
+        params: &[MySqlLongDataParam<'_>],
+    ) -> Outcome<Vec<EncodedBinding>, MySqlError> {
         if let Some(reason) = io_cancel_reason(Some(cx)) {
             return Outcome::Cancelled(reason);
         }
@@ -195,12 +231,7 @@ impl MySqlConnection {
             Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
             Outcome::Panicked(payload) => return Outcome::Panicked(payload),
         }
-        Outcome::Ok(MySqlLongData {
-            connection: self,
-            statement: statement.clone(),
-            bindings,
-            state: UploadState::Clean,
-        })
+        Outcome::Ok(bindings)
     }
 }
 

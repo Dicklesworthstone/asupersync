@@ -112,6 +112,14 @@ artifacts.
 
 ### Added
 
+- **MySQL transaction streams, cursors, and incremental uploads.** Transaction
+  handles expose text/prepared row streaming, bounded read-only cursors, and
+  chunked BLOB/TEXT bindings while retaining the transaction borrow. Reusable
+  server errors reconcile active/ended transaction state before reuse; failed
+  or abandoned status probes stay quarantined. All new entry points refuse
+  poisoned or ended transactions before encoding or wire work, and rollback
+  refuses a known server-ended transaction instead of reporting false success.
+
 - **Bounded output and full-duplex communication for owned processes.** Unix
   commands can collect independently bounded stdout/stderr while optionally
   feeding borrowed stdin, preserving the region-owned child lifecycle.

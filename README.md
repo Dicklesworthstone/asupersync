@@ -1645,6 +1645,31 @@ transaction assembly and storage remain application responsibilities. Failed
 decoding leaves segment state unchanged. Protocols 3 and 4 (two-phase commit
 and parallel apply) are not enabled by this option.
 
+### MySQL Streaming Within Transactions
+
+With the `mysql` feature, `MySqlTransaction` supports `query_stream`,
+`query_stream_prepared`, `query_stream_params`, `query_cursor_prepared`,
+`query_cursor_params`, and `long_data`. Large reads can use incremental text
+or binary rows, cursors can request bounded batches, and BLOB/TEXT bindings
+can be uploaded in chunks within the same explicit transaction. The returned
+handles borrow the transaction; finish their protocol exchange before
+committing or starting another operation. Aborting a long-data upload resets
+its bindings without rolling back the transaction.
+
+Transactions already ended by the server or poisoned by an abandoned
+savepoint refuse these operations before parameter encoding, preparation,
+or wire I/O. A synchronized streaming error reconciles transaction state
+before releasing the borrow: deadlock errors invalidate the cached active
+state, and other reusable server errors obtain fresh flags through COM_PING.
+This prevents later statements from silently running in autocommit and stops
+commit or rollback from reporting a transaction the server already ended.
+
+Failed status probes retire the transport. Abandoned stream reads or probes
+retain the connection's unusable state, including when the query's ERR packet
+was already consumed. An active transaction can still recover through a
+savepoint after a verified recoverable error. Cursor fetch and incremental
+upload failures retain their existing stronger connection-close behavior.
+
 ### Blocking Pool Safety Semantics
 
 `src/runtime/blocking_pool.rs` enforces several invariants that matter under cancellation and panic-heavy workloads:

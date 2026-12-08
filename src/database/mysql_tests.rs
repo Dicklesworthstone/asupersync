@@ -1076,6 +1076,7 @@ mod tests {
         {
             let _stream = MySqlRowStream {
                 connection: &mut conn,
+                transaction_finished: None,
                 columns: None,
                 column_indices: None,
                 finished: false,
@@ -1095,6 +1096,7 @@ mod tests {
         {
             let _stream = MySqlRowStream {
                 connection: &mut conn,
+                transaction_finished: None,
                 columns: None,
                 column_indices: None,
                 finished: true,
@@ -10593,6 +10595,900 @@ mod tests {
         }
         server.join().expect("server thread");
         assert!(!conn.inner.closed, "the connection is in step and reusable");
+    }
+
+    // asupersync-mysql-client-audit-r10-4co10m M2 / asupersync-i5e6x9 F6:
+    // streaming must preserve both the wire boundary and transaction status.
+    #[cfg(not(target_arch = "wasm32"))]
+    mod transaction_streaming {
+        use super::*;
+        use crate::database::transaction::MySqlSavepoint;
+        use std::future::{Future, poll_fn};
+
+        const ACTIVE: u16 = 0x0003;
+        const IDLE: u16 = 0x0002;
+        const SQL: &str = "SELECT value FROM entries";
+        const PARAM_SQL: &str = "SELECT ?";
+        const COMMIT: &str = "COMMIT AND NO CHAIN NO RELEASE";
+        const ROLLBACK: &str = "ROLLBACK AND NO CHAIN NO RELEASE";
+
+        fn native<F, Fut>(
+            workers: usize,
+            handler: impl FnOnce(&mut std::net::TcpStream) + Send + 'static,
+            body: F,
+        ) where
+            F: FnOnce(MySqlConnectOptions, Cx) -> Fut + Send + 'static,
+            Fut: Future<Output = ()> + Send + 'static,
+        {
+            let peer = PoolResetPeer::start(handler);
+            let options = peer.options(None);
+            let runtime = pool_reset_runtime(workers);
+            let request = runtime.request_cx_with_budget(crate::types::Budget::INFINITE);
+            runtime.block_on(runtime.handle().spawn(async move {
+                let owner = Cx::current().expect("native transaction stream owner");
+                crate::time::timeout(owner.now(), Duration::from_secs(30), body(options, request))
+                    .await
+                    .expect("bounded native transaction streaming journey");
+            }));
+            peer.finish();
+            assert_pool_reset_drained(&runtime);
+        }
+
+        fn authenticate(peer: &mut std::net::TcpStream) {
+            let capabilities = capability::CLIENT_PROTOCOL_41
+                | capability::CLIENT_SECURE_CONNECTION
+                | capability::CLIENT_PLUGIN_AUTH
+                | capability::CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA
+                | capability::CLIENT_TRANSACTIONS
+                | capability::CLIENT_CONNECT_WITH_DB;
+            // Zero selects socket-close fallback in cancellation fixtures;
+            // these tests do not claim a server-side KILL QUERY exchange.
+            peer.write_all(&handshake_packet_bytes_with_id(capabilities, 0))
+                .unwrap();
+            let (sequence, response) = read_native_kat_peer_packet(peer);
+            assert_eq!(sequence, 1);
+            assert!(response.ends_with(b"caching_sha2_password\0"));
+            write_response_packet(peer, 2, ok_packet_payload(0, IDLE));
+        }
+
+        fn sql(peer: &mut std::net::TcpStream, expected: &str) {
+            pool_reset_peer_command(peer, command::COM_QUERY, expected.as_bytes());
+        }
+
+        fn begin(peer: &mut std::net::TcpStream) {
+            authenticate(peer);
+            sql(peer, "START TRANSACTION");
+            write_response_packet(peer, 1, ok_packet_payload(0, ACTIVE));
+        }
+
+        fn prepare(peer: &mut std::net::TcpStream, id: u32, text: &str) {
+            pool_reset_peer_command(peer, command::COM_STMT_PREPARE, text.as_bytes());
+            let mut response = prepare_ok_payload(id);
+            response[7..9].copy_from_slice(&1_u16.to_le_bytes());
+            write_response_packet(peer, 1, response);
+            write_response_packet(peer, 2, column_definition_payload("parameter"));
+            write_response_packet(peer, 3, eof_packet_payload(ACTIVE));
+        }
+
+        fn parameter(value: u32) -> Vec<u8> {
+            let mut bytes = vec![0, 1, 3, 0x80];
+            bytes.extend_from_slice(&value.to_le_bytes());
+            bytes
+        }
+
+        fn execute(peer: &mut std::net::TcpStream, id: u32, cursor: bool, bindings: &[u8]) {
+            let mut body = id.to_le_bytes().to_vec();
+            body.extend_from_slice(&[u8::from(cursor), 1, 0, 0, 0]);
+            body.extend_from_slice(bindings);
+            pool_reset_peer_command(peer, command::COM_STMT_EXECUTE, &body);
+        }
+
+        fn header(peer: &mut std::net::TcpStream, status: u16) {
+            write_response_packet(peer, 1, vec![1]);
+            let mut column =
+                column_definition_payload_with_type("value", column_type::MYSQL_TYPE_LONG);
+            column.extend_from_slice(&[0, 0]);
+            write_response_packet(peer, 2, column);
+            write_response_packet(peer, 3, eof_packet_payload(status));
+        }
+
+        fn row(peer: &mut std::net::TcpStream, sequence: u8, value: i32, binary: bool) {
+            let bytes = if binary {
+                let mut bytes = vec![0, 0];
+                bytes.extend_from_slice(&value.to_le_bytes());
+                bytes
+            } else {
+                let value = value.to_string();
+                let mut bytes = vec![u8::try_from(value.len()).unwrap()];
+                bytes.extend_from_slice(value.as_bytes());
+                bytes
+            };
+            write_response_packet(peer, sequence, bytes);
+        }
+
+        fn finish(peer: &mut std::net::TcpStream) {
+            pool_reset_peer_command(peer, command::COM_QUIT, &[]);
+            pool_reset_peer_eof(peer);
+        }
+
+        fn assert_server_error<T>(outcome: Outcome<T, MySqlError>, expected: u16) {
+            match outcome {
+                Outcome::Err(MySqlError::Server { code, .. }) => assert_eq!(code, expected),
+                _ => panic!("expected the original server error {expected}"),
+            }
+        }
+
+        fn assert_row(row: Option<MySqlRow>, expected: i32) {
+            assert_eq!(row.expect("streamed row").get_i32("value").unwrap(), expected);
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum Refusal {
+            Finished,
+            ServerEnded,
+            RollbackRequired,
+            Closed,
+        }
+
+        fn assert_refusal<T>(outcome: Outcome<T, MySqlError>, expected: Refusal) {
+            match (outcome, expected) {
+                (Outcome::Err(MySqlError::TransactionFinished), Refusal::Finished)
+                | (Outcome::Err(MySqlError::ConnectionClosed), Refusal::Closed) => {}
+                (Outcome::Err(MySqlError::Protocol(message)), Refusal::ServerEnded) => {
+                    assert!(message.contains("ended this transaction"), "{message}");
+                }
+                (Outcome::Err(MySqlError::Protocol(message)), Refusal::RollbackRequired) => {
+                    assert!(message.contains("must roll back"), "{message}");
+                }
+                _ => panic!("transaction entrypoint did not report {expected:?}"),
+            }
+        }
+
+        struct UnreachableParameter;
+
+        impl ToSql for UnreachableParameter {
+            fn to_sql(&self) -> Result<Vec<u8>, MySqlError> {
+                panic!("transaction refusal must precede parameter encoding");
+            }
+
+            fn mysql_type_code(&self) -> u8 {
+                mysql_type::MYSQL_TYPE_LONG
+            }
+        }
+
+        async fn refuse_streaming_entrypoints(
+            tx: &mut MySqlTransaction<'_>,
+            cx: &Cx,
+            statement: &MySqlStatement,
+            refusal: Refusal,
+        ) {
+            let value = UnreachableParameter;
+            assert_refusal(tx.query_stream(cx, SQL).await, refusal);
+            assert_refusal(tx.query_stream_prepared(cx, statement, &[&value]).await, refusal);
+            assert_refusal(
+                tx.query_stream_params(cx, "SELECT ? + 99", &[&value]).await,
+                refusal,
+            );
+            assert_refusal(
+                tx.query_cursor_prepared(cx, statement, &[&value], 1).await,
+                refusal,
+            );
+            assert_refusal(
+                tx.query_cursor_params(cx, "SELECT ? + 99", &[&value], 1).await,
+                refusal,
+            );
+            assert_refusal(
+                tx.long_data(cx, statement, &[MySqlLongDataParam::Value(&value)])
+                    .await,
+                refusal,
+            );
+        }
+
+        #[test]
+        fn transaction_streaming_all_six_apis_complete_before_explicit_commit() {
+            for workers in [1, 2] {
+                let (release_rows, rows_released) = mpsc::channel();
+                let commit_seen = Arc::new(crate::sync::Notify::new());
+                let peer_commit_seen = Arc::clone(&commit_seen);
+                let (release_commit, commit_released) = mpsc::channel();
+                native(
+                    workers,
+                    move |peer| {
+                        begin(peer);
+                        sql(peer, SQL);
+                        header(peer, ACTIVE);
+                        row(peer, 4, 41, false);
+                        rows_released.recv_timeout(Duration::from_secs(30)).unwrap();
+                        write_response_packet(peer, 5, eof_packet_payload(ACTIVE));
+
+                        prepare(peer, 7, PARAM_SQL);
+                        for value in [42, 43] {
+                            execute(peer, 7, false, &parameter(value));
+                            header(peer, ACTIVE);
+                            row(peer, 4, value as i32, true);
+                            write_response_packet(peer, 5, eof_packet_payload(ACTIVE));
+                        }
+                        execute(peer, 7, true, &parameter(44));
+                        header(peer, ACTIVE | MySqlCursor::CURSOR_EXISTS);
+                        let mut fetch = 7_u32.to_le_bytes().to_vec();
+                        fetch.extend_from_slice(&2_u32.to_le_bytes());
+                        pool_reset_peer_command(peer, command::COM_STMT_FETCH, &fetch);
+                        row(peer, 1, 44, true);
+                        write_response_packet(
+                            peer,
+                            2,
+                            eof_packet_payload(ACTIVE | MySqlCursor::LAST_ROW_SENT),
+                        );
+                        execute(peer, 7, true, &parameter(45));
+                        header(peer, ACTIVE | MySqlCursor::CURSOR_EXISTS);
+                        // Closing a ready cursor does not fetch another batch.
+                        pool_reset_peer_command(
+                            peer,
+                            command::COM_STMT_RESET,
+                            &7_u32.to_le_bytes(),
+                        );
+                        write_response_packet(peer, 1, ok_packet_payload(0, ACTIVE));
+
+                        prepare(peer, 8, "INSERT INTO blobs(data) VALUES (?)");
+                        let mut discarded = 8_u32.to_le_bytes().to_vec();
+                        discarded.extend_from_slice(&0_u16.to_le_bytes());
+                        discarded.extend_from_slice(b"discarded");
+                        pool_reset_peer_command(
+                            peer,
+                            command::COM_STMT_SEND_LONG_DATA,
+                            &discarded,
+                        );
+                        pool_reset_peer_command(
+                            peer,
+                            command::COM_STMT_RESET,
+                            &8_u32.to_le_bytes(),
+                        );
+                        write_response_packet(peer, 1, ok_packet_payload(0, ACTIVE));
+                        for bytes in [b"first".as_slice(), b" second".as_slice()] {
+                            let mut body = 8_u32.to_le_bytes().to_vec();
+                            body.extend_from_slice(&0_u16.to_le_bytes());
+                            body.extend_from_slice(bytes);
+                            pool_reset_peer_command(peer, command::COM_STMT_SEND_LONG_DATA, &body);
+                        }
+                        execute(peer, 8, false, &[0, 1, 252, 0]);
+                        write_response_packet(peer, 1, vec![0, 1, 99, 3, 0, 0, 0]);
+                        sql(peer, COMMIT);
+                        peer_commit_seen.notify_one();
+                        commit_released.recv_timeout(Duration::from_secs(30)).unwrap();
+                        write_response_packet(peer, 1, ok_packet_payload(0, IDLE));
+                        finish(peer);
+                    },
+                    move |options, cx| async move {
+                        let mut conn = MySqlConnection::connect_with_options(&cx, options)
+                            .await
+                            .unwrap();
+                        let mut tx = conn.begin(&cx).await.unwrap();
+                        let mut rows = tx.query_stream(&cx, SQL).await.unwrap();
+                        assert_row(rows.next(&cx).await.unwrap(), 41);
+                        let mut draining = Box::pin(rows.finish(&cx, Duration::from_secs(5)));
+                        poll_fn(|task| {
+                            assert!(draining.as_mut().poll(task).is_pending());
+                            Poll::Ready(())
+                        })
+                        .await;
+                        release_rows.send(()).unwrap();
+                        draining.await.unwrap();
+
+                        let statement = tx.prepare(&cx, PARAM_SQL).await.unwrap();
+                        {
+                            let mut rows = tx
+                                .query_stream_prepared(&cx, &statement, &[&42_u32])
+                                .await
+                                .unwrap();
+                            assert_row(rows.next(&cx).await.unwrap(), 42);
+                            assert!(rows.next(&cx).await.unwrap().is_none());
+                        }
+                        {
+                            let mut rows = tx
+                                .query_stream_params(&cx, PARAM_SQL, &[&43_u32])
+                                .await
+                                .unwrap();
+                            assert_row(rows.next(&cx).await.unwrap(), 43);
+                            rows.finish(&cx, Duration::from_secs(5)).await.unwrap();
+                        }
+                        {
+                            let mut cursor = tx
+                                .query_cursor_prepared(&cx, &statement, &[&44_u32], 2)
+                                .await
+                                .unwrap();
+                            assert_row(cursor.next(&cx).await.unwrap(), 44);
+                            cursor.close(&cx).await.unwrap();
+                        }
+                        {
+                            let mut cursor = tx
+                                .query_cursor_params(&cx, PARAM_SQL, &[&45_u32], 2)
+                                .await
+                                .unwrap();
+                            cursor.close(&cx).await.unwrap();
+                        }
+                        let insert = tx
+                            .prepare(&cx, "INSERT INTO blobs(data) VALUES (?)")
+                            .await
+                            .unwrap();
+                        let mut discarded = tx
+                            .long_data(&cx, &insert, &[MySqlLongDataParam::Binary])
+                            .await
+                            .unwrap();
+                        discarded.send(&cx, 0, b"discarded").await.unwrap();
+                        discarded.abort(&cx).await.unwrap();
+                        assert!(tx.conn.in_transaction());
+                        let mut upload = tx
+                            .long_data(&cx, &insert, &[MySqlLongDataParam::Binary])
+                            .await
+                            .unwrap();
+                        upload.send(&cx, 0, b"first").await.unwrap();
+                        upload.send(&cx, 0, b" second").await.unwrap();
+                        let result = upload.execute_result(&cx).await.unwrap();
+                        assert_eq!(result.affected_rows, 1);
+                        assert_eq!(result.last_insert_id, 99);
+                        assert!(tx.conn.in_transaction());
+
+                        let mut committing = Box::pin(tx.commit(&cx));
+                        let mut seen = Box::pin(commit_seen.notified());
+                        poll_fn(|task| {
+                            assert!(committing.as_mut().poll(task).is_pending());
+                            seen.as_mut().poll(task)
+                        })
+                        .await;
+                        release_commit.send(()).unwrap();
+                        committing.await.unwrap();
+                        assert!(!conn.in_transaction());
+                        conn.close().await.unwrap();
+                    },
+                );
+            }
+        }
+
+        #[derive(Clone, Copy)]
+        enum ErrorSite {
+            TextStart,
+            TextRows,
+            BinaryStart,
+            BinaryRows,
+            CursorStart,
+        }
+
+        fn error_response(peer: &mut std::net::TcpStream, site: ErrorSite, code: u16) {
+            let (binary, cursor) = match site {
+                ErrorSite::TextStart | ErrorSite::TextRows => {
+                    sql(peer, SQL);
+                    (false, false)
+                }
+                ErrorSite::BinaryStart | ErrorSite::BinaryRows => {
+                    execute(peer, 7, false, &parameter(42));
+                    (true, false)
+                }
+                ErrorSite::CursorStart => {
+                    execute(peer, 7, true, &parameter(42));
+                    (true, true)
+                }
+            };
+            let after_row = matches!(site, ErrorSite::TextRows | ErrorSite::BinaryRows);
+            if after_row {
+                assert!(!cursor);
+                header(peer, ACTIVE);
+                row(peer, 4, 42, binary);
+            }
+            write_response_packet(
+                peer,
+                if after_row { 5 } else { 1 },
+                error_packet_payload(
+                    code,
+                    if code == 1213 { "40001" } else { "HY000" },
+                    "statement failed",
+                ),
+            );
+        }
+
+        async fn error_operation(
+            tx: &mut MySqlTransaction<'_>,
+            cx: &Cx,
+            statement: &MySqlStatement,
+            site: ErrorSite,
+        ) -> Outcome<(), MySqlError> {
+            match site {
+                ErrorSite::TextStart => tx.query_stream(cx, SQL).await.map(drop),
+                ErrorSite::BinaryStart => tx
+                    .query_stream_prepared(cx, statement, &[&42_u32])
+                    .await
+                    .map(drop),
+                ErrorSite::CursorStart => tx
+                    .query_cursor_prepared(cx, statement, &[&42_u32], 2)
+                    .await
+                    .map(drop),
+                ErrorSite::TextRows | ErrorSite::BinaryRows => {
+                    let mut rows = if matches!(site, ErrorSite::TextRows) {
+                        tx.query_stream(cx, SQL).await.unwrap()
+                    } else {
+                        tx.query_stream_prepared(cx, statement, &[&42_u32])
+                            .await
+                            .unwrap()
+                    };
+                    assert_row(rows.next(cx).await.unwrap(), 42);
+                    rows.next(cx).await.map(drop)
+                }
+            }
+        }
+
+        #[test]
+        fn transaction_streaming_server_ended_state_refuses_every_entrypoint_and_completion() {
+            for workers in [1, 2] {
+                for site in [
+                    ErrorSite::TextStart,
+                    ErrorSite::TextRows,
+                    ErrorSite::BinaryStart,
+                    ErrorSite::BinaryRows,
+                    ErrorSite::CursorStart,
+                ] {
+                    for code in [1213, 1050] {
+                        for rollback in [false, true] {
+                            native(
+                                workers,
+                                move |peer| {
+                                    begin(peer);
+                                    prepare(peer, 7, PARAM_SQL);
+                                    error_response(peer, site, code);
+                                    if code != 1213 {
+                                        pool_reset_peer_command(peer, command::COM_PING, &[]);
+                                        write_response_packet(peer, 1, ok_packet_payload(0, IDLE));
+                                    }
+                                    // No statement, prepare, COMMIT, or ROLLBACK may
+                                    // follow the terminal state: the next wire command
+                                    // must be the explicit connection close.
+                                    finish(peer);
+                                },
+                                move |options, cx| async move {
+                                    let mut conn =
+                                        MySqlConnection::connect_with_options(&cx, options)
+                                            .await
+                                            .unwrap();
+                                    let mut tx = conn.begin(&cx).await.unwrap();
+                                    let statement = tx.prepare(&cx, PARAM_SQL).await.unwrap();
+                                    assert_server_error(
+                                        error_operation(&mut tx, &cx, &statement, site).await,
+                                        code,
+                                    );
+                                    let refusal = if code == 1213 {
+                                        Refusal::ServerEnded
+                                    } else {
+                                        Refusal::Finished
+                                    };
+                                    refuse_streaming_entrypoints(
+                                        &mut tx, &cx, &statement, refusal,
+                                    )
+                                    .await;
+                                    let completed = if rollback {
+                                        tx.rollback(&cx).await
+                                    } else {
+                                        tx.commit(&cx).await
+                                    };
+                                    assert_refusal(completed, refusal);
+                                    conn.close().await.unwrap();
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn transaction_streaming_active_status_probe_preserves_savepoint_recovery() {
+            for workers in [1, 2] {
+                for draining in [false, true] {
+                    let ping_seen = Arc::new(crate::sync::Notify::new());
+                    let peer_ping_seen = Arc::clone(&ping_seen);
+                    let (release, released) = mpsc::channel();
+                    native(
+                        workers,
+                        move |peer| {
+                            begin(peer);
+                            sql(peer, "SAVEPOINT streamed_work");
+                            write_response_packet(peer, 1, ok_packet_payload(0, ACTIVE));
+                            error_response(peer, ErrorSite::TextRows, 1062);
+                            pool_reset_peer_command(peer, command::COM_PING, &[]);
+                            peer_ping_seen.notify_one();
+                            released.recv_timeout(Duration::from_secs(30)).unwrap();
+                            write_response_packet(peer, 1, ok_packet_payload(0, ACTIVE));
+                            for statement in [
+                                "ROLLBACK TO SAVEPOINT streamed_work",
+                                "RELEASE SAVEPOINT streamed_work",
+                            ] {
+                                sql(peer, statement);
+                                write_response_packet(peer, 1, ok_packet_payload(0, ACTIVE));
+                            }
+                            sql(peer, COMMIT);
+                            write_response_packet(peer, 1, ok_packet_payload(0, IDLE));
+                            finish(peer);
+                        },
+                        move |options, cx| async move {
+                            let mut conn = MySqlConnection::connect_with_options(&cx, options)
+                                .await.unwrap();
+                            let mut tx = conn.begin(&cx).await.unwrap();
+                            let mut savepoint = MySqlSavepoint::new(&mut tx, &cx, "streamed_work")
+                                .await.unwrap();
+                            let mut rows = savepoint.transaction().query_stream(&cx, SQL)
+                                .await.unwrap();
+                            assert!(rows.next(&cx).await.unwrap().is_some());
+                            let request = &cx;
+                            let mut ending = Box::pin(async move {
+                                if draining {
+                                    rows.finish(request, Duration::from_secs(5)).await
+                                } else {
+                                    rows.next(request).await.map(drop)
+                                }
+                            });
+                            let mut seen = Box::pin(ping_seen.notified());
+                            poll_fn(|task| {
+                                assert!(ending.as_mut().poll(task).is_pending());
+                                seen.as_mut().poll(task)
+                            }).await;
+                            // The statement's ERR is not published until the
+                            // status probe supplies authoritative ACTIVE flags.
+                            release.send(()).unwrap();
+                            assert_server_error(ending.await, 1062);
+                            assert!(savepoint.transaction().conn.in_transaction());
+                            assert!(!savepoint.transaction().requires_rollback_before_commit());
+                            savepoint.rollback(&cx).await.unwrap();
+                            tx.commit(&cx).await.unwrap();
+                            conn.close().await.unwrap();
+                        },
+                    );
+                }
+            }
+        }
+
+        #[derive(Clone, Copy)]
+        enum ProbeFailure {
+            Malformed,
+            Rejected,
+            Cancelled,
+            Abandoned,
+        }
+
+        #[test]
+        fn transaction_streaming_failed_cancelled_and_dropped_probes_retire_the_session() {
+            for workers in [1, 2] {
+                for site in [
+                    ErrorSite::TextStart,
+                    ErrorSite::TextRows,
+                    ErrorSite::BinaryRows,
+                ] {
+                    for failure in [
+                        ProbeFailure::Malformed,
+                        ProbeFailure::Rejected,
+                        ProbeFailure::Cancelled,
+                        ProbeFailure::Abandoned,
+                    ] {
+                        let ping_seen = Arc::new(crate::sync::Notify::new());
+                        let peer_ping_seen = Arc::clone(&ping_seen);
+                        let (release, released) = mpsc::channel();
+                        native(
+                            workers,
+                            move |peer| {
+                                begin(peer);
+                                prepare(peer, 7, PARAM_SQL);
+                                error_response(peer, site, 1050);
+                                pool_reset_peer_command(peer, command::COM_PING, &[]);
+                                peer_ping_seen.notify_one();
+                                if matches!(
+                                    failure,
+                                    ProbeFailure::Malformed | ProbeFailure::Rejected
+                                ) {
+                                    released.recv_timeout(Duration::from_secs(30)).unwrap();
+                                    let response = if matches!(failure, ProbeFailure::Malformed) {
+                                        vec![0x00]
+                                    } else {
+                                        error_packet_payload(1227, "42000", "probe refused")
+                                    };
+                                    write_response_packet(peer, 1, response);
+                                }
+                                pool_reset_peer_eof(peer);
+                            },
+                            move |options, cx| async move {
+                                let mut conn = MySqlConnection::connect_with_options(&cx, options)
+                                    .await.unwrap();
+                                let mut tx = conn.begin(&cx).await.unwrap();
+                                let statement = tx.prepare(&cx, PARAM_SQL).await.unwrap();
+                                let mut operation = Box::pin(error_operation(
+                                    &mut tx, &cx, &statement, site,
+                                ));
+                                let mut seen = Box::pin(ping_seen.notified());
+                                poll_fn(|task| {
+                                    assert!(operation.as_mut().poll(task).is_pending());
+                                    seen.as_mut().poll(task)
+                                }).await;
+                                match failure {
+                                    ProbeFailure::Malformed | ProbeFailure::Rejected => {
+                                        release.send(()).unwrap();
+                                        assert_server_error(operation.await, 1050);
+                                    }
+                                    ProbeFailure::Cancelled => {
+                                        cx.set_cancel_requested(true);
+                                        // Preserve the statement's authoritative
+                                        // error while retiring its failed probe.
+                                        assert_server_error(operation.await, 1050);
+                                    }
+                                    ProbeFailure::Abandoned => drop(operation),
+                                }
+                                assert!(tx.conn.inner.closed);
+                                assert!(tx.requires_rollback_before_commit());
+                                refuse_streaming_entrypoints(
+                                    &mut tx, &cx, &statement, Refusal::RollbackRequired,
+                                ).await;
+                                drop(tx);
+                                drop(conn);
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn transaction_streaming_dropped_error_probe_cannot_be_observed_as_clean_eof() {
+            for workers in [1, 2] {
+                let ping_seen = Arc::new(crate::sync::Notify::new());
+                let peer_ping_seen = Arc::clone(&ping_seen);
+                native(
+                    workers,
+                    move |peer| {
+                        begin(peer);
+                        error_response(peer, ErrorSite::TextRows, 1050);
+                        pool_reset_peer_command(peer, command::COM_PING, &[]);
+                        peer_ping_seen.notify_one();
+                        pool_reset_peer_eof(peer);
+                    },
+                    move |options, cx| async move {
+                        let mut conn = MySqlConnection::connect_with_options(&cx, options)
+                            .await.unwrap();
+                        let mut tx = conn.begin(&cx).await.unwrap();
+                        let mut rows = tx.query_stream(&cx, SQL).await.unwrap();
+                        assert!(rows.next(&cx).await.unwrap().is_some());
+                        let mut next = Box::pin(rows.next(&cx));
+                        let mut seen = Box::pin(ping_seen.notified());
+                        poll_fn(|task| {
+                            assert!(next.as_mut().poll(task).is_pending());
+                            seen.as_mut().poll(task)
+                        }).await;
+                        drop(next);
+                        match rows.next(&cx).await {
+                            Outcome::Err(MySqlError::Protocol(message)) => {
+                                assert!(message.contains("abandoned"), "{message}");
+                            }
+                            _ => panic!("abandoned error reconciliation cannot become EOF"),
+                        }
+                        rows.abort(&cx).await;
+                        assert!(tx.conn.inner.closed);
+                        assert!(tx.requires_rollback_before_commit());
+                        drop(tx);
+                        drop(conn);
+                    },
+                );
+            }
+        }
+
+        #[derive(Clone, Copy)]
+        enum RetiredHandle {
+            CursorFetch,
+            CursorClose,
+            UploadExecute,
+            UploadAbort,
+        }
+
+        #[test]
+        fn transaction_streaming_cursor_and_upload_failures_never_probe_dirty_sessions() {
+            for workers in [1, 2] {
+                for failure in [
+                    RetiredHandle::CursorFetch,
+                    RetiredHandle::CursorClose,
+                    RetiredHandle::UploadExecute,
+                    RetiredHandle::UploadAbort,
+                ] {
+                    native(
+                        workers,
+                        move |peer| {
+                            begin(peer);
+                            prepare(peer, 7, PARAM_SQL);
+                            match failure {
+                                RetiredHandle::CursorFetch | RetiredHandle::CursorClose => {
+                                    execute(peer, 7, true, &parameter(42));
+                                    header(peer, ACTIVE | MySqlCursor::CURSOR_EXISTS);
+                                    if matches!(failure, RetiredHandle::CursorFetch) {
+                                        let mut fetch = 7_u32.to_le_bytes().to_vec();
+                                        fetch.extend_from_slice(&1_u32.to_le_bytes());
+                                        pool_reset_peer_command(
+                                            peer,
+                                            command::COM_STMT_FETCH,
+                                            &fetch,
+                                        );
+                                    } else {
+                                        pool_reset_peer_command(peer, command::COM_STMT_RESET,
+                                            &7_u32.to_le_bytes());
+                                    }
+                                }
+                                RetiredHandle::UploadExecute | RetiredHandle::UploadAbort => {
+                                    let mut chunk = 7_u32.to_le_bytes().to_vec();
+                                    chunk.extend_from_slice(&0_u16.to_le_bytes());
+                                    chunk.extend_from_slice(b"uploaded");
+                                    pool_reset_peer_command(
+                                        peer,
+                                        command::COM_STMT_SEND_LONG_DATA,
+                                        &chunk,
+                                    );
+                                    if matches!(failure, RetiredHandle::UploadExecute) {
+                                        execute(peer, 7, false, &[0, 1, 252, 0]);
+                                    } else {
+                                        pool_reset_peer_command(peer, command::COM_STMT_RESET,
+                                            &7_u32.to_le_bytes());
+                                    }
+                                }
+                            }
+                            write_response_packet(peer, 1,
+                                error_packet_payload(1213, "40001", "failed retained operation"));
+                            // The existing cursor/upload contract closes on
+                            // failure; never append PING or any later command.
+                            pool_reset_peer_eof(peer);
+                        },
+                        move |options, cx| async move {
+                            let mut conn = MySqlConnection::connect_with_options(&cx, options)
+                                .await.unwrap();
+                            let mut tx = conn.begin(&cx).await.unwrap();
+                            let statement = tx.prepare(&cx, PARAM_SQL).await.unwrap();
+                            let result = match failure {
+                                RetiredHandle::CursorFetch | RetiredHandle::CursorClose => {
+                                    let mut cursor = tx.query_cursor_prepared(
+                                        &cx, &statement, &[&42_u32], 1,
+                                    ).await.unwrap();
+                                    if matches!(failure, RetiredHandle::CursorFetch) {
+                                        cursor.next(&cx).await.map(drop)
+                                    } else {
+                                        cursor.close(&cx).await
+                                    }
+                                }
+                                RetiredHandle::UploadExecute | RetiredHandle::UploadAbort => {
+                                    let mut upload = tx.long_data(
+                                        &cx, &statement, &[MySqlLongDataParam::Binary],
+                                    ).await.unwrap();
+                                    upload.send(&cx, 0, b"uploaded").await.unwrap();
+                                    if matches!(failure, RetiredHandle::UploadExecute) {
+                                        upload.execute_result(&cx).await.map(drop)
+                                    } else {
+                                        upload.abort(&cx).await
+                                    }
+                                }
+                            };
+                            assert_server_error(result, 1213);
+                            assert!(tx.conn.inner.closed);
+                            refuse_streaming_entrypoints(&mut tx, &cx, &statement, Refusal::Closed)
+                                .await;
+                            assert_refusal(tx.commit(&cx).await, Refusal::Closed);
+                            drop(conn);
+                        },
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn transaction_streaming_savepoint_poison_refuses_all_apis_before_encoding() {
+            for workers in [1, 2] {
+                native(
+                    workers,
+                    |peer| {
+                        begin(peer);
+                        prepare(peer, 7, PARAM_SQL);
+                        sql(peer, "SAVEPOINT abandoned_work");
+                        write_response_packet(peer, 1, ok_packet_payload(0, ACTIVE));
+                        sql(peer, ROLLBACK);
+                        write_response_packet(peer, 1, ok_packet_payload(0, IDLE));
+                        finish(peer);
+                    },
+                    |options, cx| async move {
+                        let mut conn = MySqlConnection::connect_with_options(&cx, options)
+                            .await.unwrap();
+                        let mut tx = conn.begin(&cx).await.unwrap();
+                        let statement = tx.prepare(&cx, PARAM_SQL).await.unwrap();
+                        drop(MySqlSavepoint::new(&mut tx, &cx, "abandoned_work").await.unwrap());
+                        refuse_streaming_entrypoints(
+                            &mut tx, &cx, &statement, Refusal::RollbackRequired,
+                        ).await;
+                        // A poisoned transaction still owns rollback; the
+                        // known-idle fence must not block legitimate cleanup.
+                        tx.rollback(&cx).await.unwrap();
+                        conn.close().await.unwrap();
+                    },
+                );
+            }
+        }
+
+        fn isolation(peer: &mut std::net::TcpStream, value: &str, status: u16) {
+            write_response_packet(peer, 1, vec![1]);
+            write_response_packet(peer, 2, column_definition_payload("isolation"));
+            write_response_packet(peer, 3, eof_packet_payload(status));
+            let mut row = vec![u8::try_from(value.len()).unwrap()];
+            row.extend_from_slice(value.as_bytes());
+            write_response_packet(peer, 4, row);
+            write_response_packet(peer, 5, eof_packet_payload(status));
+        }
+
+        #[test]
+        fn transaction_streaming_idle_probe_restores_isolation_before_error_publication() {
+            const RESTORE: &str = "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ";
+            for workers in [1, 2] {
+                for abandon in [false, true] {
+                    let restore_seen = Arc::new(crate::sync::Notify::new());
+                    let peer_restore_seen = Arc::clone(&restore_seen);
+                    let (release, released) = mpsc::channel();
+                    native(
+                        workers,
+                        move |peer| {
+                            authenticate(peer);
+                            sql(peer, "SELECT @@SESSION.transaction_isolation AS isolation");
+                            isolation(peer, "REPEATABLE-READ", IDLE);
+                            sql(peer, "SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE");
+                            write_response_packet(peer, 1, ok_packet_payload(0, IDLE));
+                            sql(peer, "START TRANSACTION READ WRITE");
+                            write_response_packet(peer, 1, ok_packet_payload(0, ACTIVE));
+                            sql(peer, "SELECT @@SESSION.transaction_isolation AS isolation");
+                            isolation(peer, "SERIALIZABLE", ACTIVE);
+                            sql(peer, SQL);
+                            write_response_packet(peer, 1,
+                                error_packet_payload(1050, "HY000", "server ended transaction"));
+                            pool_reset_peer_command(peer, command::COM_PING, &[]);
+                            write_response_packet(peer, 1, ok_packet_payload(0, IDLE));
+                            sql(peer, RESTORE);
+                            peer_restore_seen.notify_one();
+                            if abandon {
+                                pool_reset_peer_eof(peer);
+                            } else {
+                                released.recv_timeout(Duration::from_secs(30)).unwrap();
+                                write_response_packet(peer, 1, ok_packet_payload(0, IDLE));
+                                pool_reset_peer_command(peer, command::COM_PING, &[]);
+                                write_response_packet(peer, 1, ok_packet_payload(0, IDLE));
+                                finish(peer);
+                            }
+                        },
+                        move |options, cx| async move {
+                            let mut conn = MySqlConnection::connect_with_options(&cx, options)
+                                .await.unwrap();
+                            let mut tx = conn
+                                .begin_with_isolation(&cx, IsolationLevel::Serializable, false)
+                                .await
+                                .unwrap();
+                            let mut operation = Box::pin(tx.query_stream(&cx, SQL));
+                            let mut seen = Box::pin(restore_seen.notified());
+                            poll_fn(|task| {
+                                assert!(operation.as_mut().poll(task).is_pending());
+                                seen.as_mut().poll(task)
+                            }).await;
+                            if abandon {
+                                drop(operation);
+                                assert!(tx.finished);
+                                assert!(tx.conn.inner.closed);
+                                assert_refusal(tx.rollback(&cx).await, Refusal::Finished);
+                                assert_refusal(conn.query_static_sql(&cx, "SELECT 1").await,
+                                    Refusal::Closed);
+                                drop(conn);
+                            } else {
+                                release.send(()).unwrap();
+                                assert_server_error(operation.await, 1050);
+                                assert!(tx.finished);
+                                assert_refusal(tx.rollback(&cx).await, Refusal::Finished);
+                                assert!(!conn.inner.closed);
+                                conn.ping(&cx).await.unwrap();
+                                conn.close().await.unwrap();
+                            }
+                        },
+                    );
+                }
+            }
+        }
     }
 
     // asupersync-2oh2u.6.5 / asupersync-mysql-client-audit-r10-4co10m:

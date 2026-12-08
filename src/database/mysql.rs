@@ -684,6 +684,7 @@ impl MySqlRow {
 #[must_use]
 pub struct MySqlRowStream<'a> {
     connection: &'a mut MySqlConnection,
+    transaction_finished: Option<&'a mut bool>,
     columns: Option<Arc<Vec<MySqlColumn>>>,
     column_indices: Option<Arc<BTreeMap<String, usize>>>,
     finished: bool,
@@ -711,9 +712,6 @@ impl MySqlRowStream<'_> {
     /// row terminator or an in-sequence server error completes the exchange
     /// cleanly. This applies to both text and prepared binary results.
     pub async fn next(&mut self, cx: &Cx) -> Outcome<Option<MySqlRow>, MySqlError> {
-        if self.finished {
-            return Outcome::Ok(None);
-        }
         if self.read_in_progress {
             // read_packet owns its partial packet buffer inside the future.
             // A dropped next() cannot resume from that lost framing state.
@@ -722,6 +720,9 @@ impl MySqlRowStream<'_> {
             return Outcome::Err(MySqlError::Protocol(
                 "a row-stream read was abandoned; the connection is closed".to_string(),
             ));
+        }
+        if self.finished {
+            return Outcome::Ok(None);
         }
         self.read_in_progress = true;
         let result = self.next_inner(cx).await;
@@ -747,6 +748,16 @@ impl MySqlRowStream<'_> {
             // consume a stray terminator and make this connection reusable.
             self.finished = true;
             self.connection.inner.closed = true;
+        }
+        if let (Some(finished), Outcome::Err(error)) =
+            (self.transaction_finished.as_deref_mut(), &result)
+        {
+            // An ERR packet carries no transaction flags. Reconcile before
+            // releasing this transaction's borrow, including after rows have
+            // already been delivered. Dirty sockets are never probed.
+            self.connection
+                .reconcile_transaction_server_error(cx, finished, error)
+                .await;
         }
         self.read_in_progress = false;
         result
@@ -968,7 +979,7 @@ impl Drop for MySqlRowStream<'_> {
         // An unfinished stream retains its poison and in-flight ownership.
         // The connection cannot be reused, and its Drop can still stop the
         // server query. Only a consumed terminal packet restores reuse.
-        if !self.finished {
+        if !self.finished || self.read_in_progress {
             self.connection.inner.closed = true;
         }
     }
@@ -1284,6 +1295,18 @@ impl MySqlConnection {
         params: &[&dyn ToSql],
         fetch_rows: u32,
     ) -> Outcome<MySqlCursor<'a>, MySqlError> {
+        self.query_cursor_prepared_with_transaction_state(cx, stmt, params, fetch_rows, None)
+            .await
+    }
+
+    async fn query_cursor_prepared_with_transaction_state<'a>(
+        &'a mut self,
+        cx: &Cx,
+        stmt: &MySqlStatement,
+        params: &[&dyn ToSql],
+        fetch_rows: u32,
+        transaction_finished: Option<&mut bool>,
+    ) -> Outcome<MySqlCursor<'a>, MySqlError> {
         if fetch_rows == 0 {
             return Outcome::Err(MySqlError::InvalidParameter(
                 "cursor fetch_rows must be nonzero".to_string(),
@@ -1335,6 +1358,10 @@ impl MySqlConnection {
                         .store(false, std::sync::atomic::Ordering::Release);
                 } else {
                     let _ = self.inner.stream.shutdown(std::net::Shutdown::Both);
+                }
+                if let Some(finished) = transaction_finished {
+                    self.reconcile_transaction_server_error(cx, finished, &error)
+                        .await;
                 }
                 Outcome::Err(error)
             }
@@ -1456,6 +1483,15 @@ impl MySqlConnection {
         cx: &Cx,
         sql: &str,
     ) -> Outcome<MySqlRowStream<'a>, MySqlError> {
+        self.query_stream_with_transaction_state(cx, sql, None).await
+    }
+
+    async fn query_stream_with_transaction_state<'a>(
+        &'a mut self,
+        cx: &Cx,
+        sql: &str,
+        transaction_finished: Option<&'a mut bool>,
+    ) -> Outcome<MySqlRowStream<'a>, MySqlError> {
         if self.inner.closed {
             return Outcome::Err(MySqlError::ConnectionClosed);
         }
@@ -1466,7 +1502,8 @@ impl MySqlConnection {
             .query_in_flight
             .store(true, std::sync::atomic::Ordering::Release);
         let result = self.query_stream_start_after_setup(cx, sql).await;
-        self.finish_query_stream_start(cx, result, false).await
+        self.finish_query_stream_start(cx, result, false, transaction_finished)
+            .await
     }
 
     /// Stream the binary rows of a prepared, parameterized query.
@@ -1489,6 +1526,17 @@ impl MySqlConnection {
         stmt: &MySqlStatement,
         params: &[&dyn ToSql],
     ) -> Outcome<MySqlRowStream<'a>, MySqlError> {
+        self.query_stream_prepared_with_transaction_state(cx, stmt, params, None)
+            .await
+    }
+
+    async fn query_stream_prepared_with_transaction_state<'a>(
+        &'a mut self,
+        cx: &Cx,
+        stmt: &MySqlStatement,
+        params: &[&dyn ToSql],
+        transaction_finished: Option<&'a mut bool>,
+    ) -> Outcome<MySqlRowStream<'a>, MySqlError> {
         if self.inner.closed {
             return Outcome::Err(MySqlError::ConnectionClosed);
         }
@@ -1499,7 +1547,8 @@ impl MySqlConnection {
             .query_in_flight
             .store(true, std::sync::atomic::Ordering::Release);
         let result = self.query_stream_prepared_start(cx, stmt, params).await;
-        self.finish_query_stream_start(cx, result, true).await
+        self.finish_query_stream_start(cx, result, true, transaction_finished)
+            .await
     }
 
     /// Prepare (or reuse the cached statement) and stream a parameterized query.
@@ -1559,6 +1608,7 @@ impl MySqlConnection {
         cx: &Cx,
         result: Outcome<MySqlStreamHeader, MySqlError>,
         binary_protocol: bool,
+        transaction_finished: Option<&'a mut bool>,
     ) -> Outcome<MySqlRowStream<'a>, MySqlError> {
         match result {
             Outcome::Ok(header) => {
@@ -1570,6 +1620,7 @@ impl MySqlConnection {
                 }
                 Outcome::Ok(MySqlRowStream {
                     connection: self,
+                    transaction_finished,
                     columns: header.columns,
                     column_indices: header.column_indices,
                     finished: header.finished,
@@ -1594,6 +1645,10 @@ impl MySqlConnection {
                     self.inner
                         .query_in_flight
                         .store(false, std::sync::atomic::Ordering::Release);
+                }
+                if let Some(finished) = transaction_finished {
+                    self.reconcile_transaction_server_error(cx, finished, &error)
+                        .await;
                 }
                 Outcome::Err(error)
             }
@@ -6539,6 +6594,49 @@ impl MySqlConnection {
         self.inner.status_flags & 0x0001 != 0 // SERVER_STATUS_IN_TRANS
     }
 
+    /// ERR packets contain no transaction status. Share the same reconciliation
+    /// across collected statements and transaction-owned streaming operations.
+    async fn reconcile_transaction_server_error(
+        &mut self,
+        cx: &Cx,
+        finished: &mut bool,
+        error: &MySqlError,
+    ) {
+        let MySqlError::Server { code, .. } = error else {
+            return;
+        };
+        if self.inner.closed {
+            // A failed cursor/upload or partial exchange already retired its
+            // transport. Never append a status probe to that dirty response.
+            self.inner.needs_rollback = true;
+            return;
+        }
+        if *code == 1213 {
+            // Preserve the existing deadlock error shape: check_open reports
+            // that the server ended the transaction, rather than a local end.
+            self.inner.status_flags &= !0x0001; // SERVER_STATUS_IN_TRANS
+            return;
+        }
+
+        // Keep the rollback fence armed across the probe. If it is dropped
+        // after writing, ping also leaves the transport closed. No observer
+        // can mistake the old IN_TRANS bit for current server evidence.
+        let rollback_required = self.inner.needs_rollback;
+        self.inner.needs_rollback = true;
+        if matches!(self.ping(cx).await, Outcome::Ok(())) {
+            self.inner.needs_rollback = rollback_required;
+            if !self.in_transaction() {
+                *finished = true;
+                self.restore_session_isolation(cx).await;
+            }
+        } else {
+            // Even a framed ERR or malformed OK leaves the server's state
+            // unverified. Preserve the statement error, but retire this
+            // session instead of granting reuse on its cached status flags.
+            self.mark_unusable_after_cleanup_failure();
+        }
+    }
+
     fn autocommit_enabled(&self) -> bool {
         self.inner.status_flags & 0x0002 != 0 // SERVER_STATUS_AUTOCOMMIT
     }
@@ -8798,13 +8896,17 @@ impl MySqlTransaction<'_> {
         // statement after that would autocommit, and a COMMIT would report
         // the whole unit as committed.
         if !self.conn.in_transaction() {
-            return Err(MySqlError::Protocol(
-                "the server ended this transaction (an implicit commit or a rollback); \
-                 its statements did not run as one unit"
-                    .to_string(),
-            ));
+            return Err(Self::server_ended_error());
         }
         Ok(())
+    }
+
+    fn server_ended_error() -> MySqlError {
+        MySqlError::Protocol(
+            "the server ended this transaction (an implicit commit or a rollback); \
+             its statements did not run as one unit"
+                .to_string(),
+        )
     }
 
     /// ER_LOCK_DEADLOCK (1213): InnoDB rolled the whole transaction back
@@ -8824,19 +8926,10 @@ impl MySqlTransaction<'_> {
         cx: &Cx,
         outcome: Outcome<T, MySqlError>,
     ) -> Outcome<T, MySqlError> {
-        match &outcome {
-            Outcome::Err(MySqlError::Server { code: 1213, .. }) => {
-                self.conn.inner.status_flags &= !0x0001; // SERVER_STATUS_IN_TRANS
-            }
-            Outcome::Err(MySqlError::Server { .. }) => {
-                if !matches!(self.conn.ping(cx).await, Outcome::Ok(())) {
-                    self.poison_for_rollback();
-                } else if !self.conn.in_transaction() {
-                    self.finished = true;
-                    self.conn.restore_session_isolation(cx).await;
-                }
-            }
-            _ => {}
+        if let Outcome::Err(error) = &outcome {
+            self.conn
+                .reconcile_transaction_server_error(cx, &mut self.finished, error)
+                .await;
         }
         outcome
     }
@@ -8900,10 +8993,27 @@ impl MySqlTransaction<'_> {
     /// rollback remains successful if subsequent session restoration fails;
     /// that connection is discarded. Without cancellation, this method does
     /// not impose an additional timeout.
+    /// A synchronized server-ended transaction is refused before wire I/O;
+    /// a rollback cannot undo work already committed implicitly by the server.
     pub async fn rollback(mut self, cx: &Cx) -> Outcome<(), MySqlError> {
         if self.finished {
             trace_database_transaction(cx, "mysql", "rollback", "already_finished");
             return Outcome::Err(MySqlError::TransactionFinished);
+        }
+        if !self.conn.inner.closed
+            && !self.conn.inner.needs_rollback
+            && !self.conn.in_transaction()
+        {
+            trace_database_transaction(cx, "mysql", "rollback", "server_ended");
+            // There is no live transaction to drain. Still acknowledge an
+            // already-cancelled caller so its typed result is preserved.
+            if cx.checkpoint().is_err() {
+                return Outcome::Cancelled(
+                    cx.cancel_reason()
+                        .unwrap_or_else(|| CancelReason::user("cancelled")),
+                );
+            }
+            return Outcome::Err(Self::server_ended_error());
         }
         trace_database_transaction(cx, "mysql", "rollback", "start");
         let cleanup_grace = self.conn.transaction_cleanup_grace();
@@ -9088,7 +9198,8 @@ impl MySqlTransaction<'_> {
         if let Err(error) = self.check_open() {
             return Outcome::Err(error);
         }
-        self.conn.prepare(cx, sql).await
+        let outcome = self.conn.prepare(cx, sql).await;
+        self.note_server_rollback(cx, outcome).await
     }
 
     /// Execute a prepared statement within this transaction.
@@ -9130,6 +9241,143 @@ impl MySqlTransaction<'_> {
         }
         let outcome = self.conn.query_prepared(cx, stmt, params).await;
         self.note_server_rollback(cx, outcome).await
+    }
+
+    /// Stream rows while retaining exclusive ownership of this transaction.
+    ///
+    /// The stream must be exhausted, finished, aborted, or dropped before the
+    /// transaction can be used again. A clean server error is reconciled with
+    /// the server's transaction state before it is returned. An abandoned or
+    /// malformed exchange retires the connection rather than escaping into
+    /// autocommit. Use [`Self::query_stream_params`] for dynamic values.
+    pub async fn query_stream<'a>(
+        &'a mut self,
+        cx: &Cx,
+        sql: &str,
+    ) -> Outcome<MySqlRowStream<'a>, MySqlError> {
+        if let Err(error) = self.check_open() {
+            return Outcome::Err(error);
+        }
+        self.conn
+            .query_stream_with_transaction_state(cx, sql, Some(&mut self.finished))
+            .await
+    }
+
+    /// Stream binary rows from a prepared statement within this transaction.
+    ///
+    /// Statement ownership, parameter encoding, deadlines, and cancellation
+    /// use the existing prepared-query path. The returned stream borrows the
+    /// transaction, not the statement or parameter slice.
+    pub async fn query_stream_prepared<'a>(
+        &'a mut self,
+        cx: &Cx,
+        stmt: &MySqlStatement,
+        params: &[&dyn ToSql],
+    ) -> Outcome<MySqlRowStream<'a>, MySqlError> {
+        if let Err(error) = self.check_open() {
+            return Outcome::Err(error);
+        }
+        self.conn
+            .query_stream_prepared_with_transaction_state(
+                cx,
+                stmt,
+                params,
+                Some(&mut self.finished),
+            )
+            .await
+    }
+
+    /// Prepare or reuse a statement, then stream its parameterized rows.
+    /// Refuses a poisoned or server-ended transaction before preparation.
+    pub async fn query_stream_params<'a>(
+        &'a mut self,
+        cx: &Cx,
+        sql: &str,
+        params: &[&dyn ToSql],
+    ) -> Outcome<MySqlRowStream<'a>, MySqlError> {
+        if let Err(error) = self.check_open() {
+            return Outcome::Err(error);
+        }
+        let stmt = match self.prepare(cx, sql).await {
+            Outcome::Ok(stmt) => stmt,
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+        };
+        self.query_stream_prepared(cx, &stmt, params).await
+    }
+
+    /// Open a prepared, read-only cursor within this transaction.
+    ///
+    /// Each fetch requests at most `fetch_rows` rows. Exhaust or close the
+    /// cursor before continuing the transaction. Failed or abandoned fetches
+    /// retain the existing connection-retirement behavior.
+    pub async fn query_cursor_prepared<'a>(
+        &'a mut self,
+        cx: &Cx,
+        stmt: &MySqlStatement,
+        params: &[&dyn ToSql],
+        fetch_rows: u32,
+    ) -> Outcome<MySqlCursor<'a>, MySqlError> {
+        if let Err(error) = self.check_open() {
+            return Outcome::Err(error);
+        }
+        self.conn
+            .query_cursor_prepared_with_transaction_state(
+                cx,
+                stmt,
+                params,
+                fetch_rows,
+                Some(&mut self.finished),
+            )
+            .await
+    }
+
+    /// Prepare or reuse a statement and open its bounded read-only cursor.
+    /// A zero fetch size is refused before preparation or other wire work.
+    pub async fn query_cursor_params<'a>(
+        &'a mut self,
+        cx: &Cx,
+        sql: &str,
+        params: &[&dyn ToSql],
+        fetch_rows: u32,
+    ) -> Outcome<MySqlCursor<'a>, MySqlError> {
+        if let Err(error) = self.check_open() {
+            return Outcome::Err(error);
+        }
+        if fetch_rows == 0 {
+            return Outcome::Err(MySqlError::InvalidParameter(
+                "cursor fetch_rows must be nonzero".to_string(),
+            ));
+        }
+        let stmt = match self.prepare(cx, sql).await {
+            Outcome::Ok(stmt) => stmt,
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+        };
+        self.query_cursor_prepared(cx, &stmt, params, fetch_rows)
+            .await
+    }
+
+    /// Bind an incremental BLOB/TEXT upload within this transaction.
+    ///
+    /// Transaction state is checked before ordinary values are encoded. The
+    /// upload borrows this transaction until execution, query, abort, or drop;
+    /// failed execution and abandoned writes retire the connection. Aborting
+    /// an upload resets its bindings without rolling back the transaction.
+    pub async fn long_data<'a>(
+        &'a mut self,
+        cx: &Cx,
+        stmt: &MySqlStatement,
+        params: &[MySqlLongDataParam<'_>],
+    ) -> Outcome<MySqlLongData<'a>, MySqlError> {
+        if let Err(error) = self.check_open() {
+            return Outcome::Err(error);
+        }
+        self.conn
+            .long_data_with_transaction_state(cx, stmt, params, Some(&mut self.finished))
+            .await
     }
 }
 
