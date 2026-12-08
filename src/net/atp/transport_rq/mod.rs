@@ -221,6 +221,9 @@ pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 const RQ_DELTA_CHUNK_SIZE: usize = 1024 * 1024 - 12;
 /// Bound the signed manifest independently of the transport-wide frame limit.
 const RQ_DELTA_MAX_MANIFEST_CHUNKS: u64 = 4_096;
+/// Largest file representable by the negotiated fixed RQ chunk geometry.
+/// The signed manifest must also fit the frame budget after encoding.
+pub const MAX_FIXED_DELTA_BYTES: u64 = RQ_DELTA_CHUNK_SIZE as u64 * RQ_DELTA_MAX_MANIFEST_CHUNKS;
 /// Reserve space for session bindings and the authentication tag around a
 /// delta-capable `ObjectManifest`.
 const RQ_DELTA_ENVELOPE_WIRE_BUDGET: usize = 2 * 1024;
@@ -5824,8 +5827,7 @@ async fn maybe_attach_rq_delta_manifest(
     {
         return Ok(());
     }
-    let chunk_size_u64 = u64::try_from(RQ_DELTA_CHUNK_SIZE).unwrap_or(u64::MAX);
-    if manifest_entry.size.div_ceil(chunk_size_u64) > RQ_DELTA_MAX_MANIFEST_CHUNKS {
+    if manifest_entry.size > MAX_FIXED_DELTA_BYTES {
         return Ok(());
     }
     let delta = build_rq_delta_manifest_for_file(
@@ -9482,8 +9484,7 @@ async fn send_path_inner(
         && rq_delta_control_auth_context(&config).is_some()
         && !is_directory
         && raw_entries.len() == 1
-        && preflight_total_bytes.div_ceil(u64::try_from(RQ_DELTA_CHUNK_SIZE).unwrap_or(u64::MAX))
-            <= RQ_DELTA_MAX_MANIFEST_CHUNKS;
+        && preflight_total_bytes <= MAX_FIXED_DELTA_BYTES;
     let prefer_control_source_stream =
         control_source_stream_eligible(preflight_total_bytes, &config)
             && !delta_hash_first_candidate
