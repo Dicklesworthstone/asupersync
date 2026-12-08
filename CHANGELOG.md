@@ -112,6 +112,16 @@ artifacts.
 
 ### Added
 
+- **Live SSE over HTTP/3 Router responses.**
+  `Http3StreamResponder::sse` reuses the deferred SSE producer under the
+  native H3 listener or established-session Router bridge. Event and
+  heartbeat chunks obey bounded queues and QUIC credit. Large events span
+  DATA frames with a default ceiling of at most 64 KiB; an explicit chunk
+  limit supports smaller session policies. Stream reset, source failure and
+  suppressed `HEAD` responses retire their source through the existing
+  request lifecycle. The native listener withholds successful FIN until its
+  owned request subtree finishes cleanup; the lower-level bridge retains its
+  caller-owned scope and producer-drain contract.
 - **Live SSE from HTTP/1 and HTTP/2 Router handlers.**
   `Http1StreamResponder::sse` and `Http2StreamResponder::sse` connect
   `StreamingSse` sources to request-owned response producers. The shared

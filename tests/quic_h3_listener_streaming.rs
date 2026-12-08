@@ -4461,6 +4461,651 @@ mod native_h3_listener_live {
             }
         }
 
+        mod live_sse {
+            use super::*;
+            use asupersync::channel::mpsc;
+            use asupersync::web::sse::{
+                SseEvent, StreamingSse, StreamingSseError, StreamingSseSource,
+            };
+            use asupersync::web::{
+                AsyncCxFnHandler2, Http3StreamResponder, NativeH3ListenerReport, get,
+            };
+            use std::cell::Cell;
+            use std::future::poll_fn;
+
+            const HEARTBEAT: &[u8] = b":h3-idle\n\n";
+            const DEFAULT_DATA_BYTES: usize = 64 * 1024;
+
+            #[derive(Default)]
+            struct SourceProbe {
+                request: Mutex<Option<Cx>>,
+                polls: AtomicUsize,
+                pending: AtomicUsize,
+                events: AtomicUsize,
+                cancellations: AtomicUsize,
+                drops: AtomicUsize,
+            }
+
+            impl SourceProbe {
+                async fn wait_for(&self, ready: impl Fn(&Self) -> bool) -> Cx {
+                    poll_fn(|task| {
+                        if ready(self) {
+                            Poll::Ready(
+                                self.request.lock().unwrap().clone().expect("source created"),
+                            )
+                        } else {
+                            task.waker().wake_by_ref();
+                            Poll::Pending
+                        }
+                    })
+                    .await
+                }
+
+                fn assert_retired(&self, polls: Option<usize>, cancellations: usize) {
+                    if let Some(polls) = polls {
+                        assert_eq!(self.polls.load(Ordering::SeqCst), polls);
+                    }
+                    assert_eq!(self.cancellations.load(Ordering::SeqCst), cancellations);
+                    assert_eq!(self.drops.load(Ordering::SeqCst), 1);
+                }
+            }
+
+            struct ChannelSource {
+                receiver: mpsc::Receiver<SseEvent>,
+                request: Cx,
+                probe: Arc<SourceProbe>,
+                // The native responder must accept a Send, non-Sync source.
+                polls: Cell<usize>,
+            }
+
+            impl ChannelSource {
+                fn new(
+                    receiver: mpsc::Receiver<SseEvent>,
+                    request: Cx,
+                    probe: Arc<SourceProbe>,
+                ) -> Self {
+                    assert!(probe.request.lock().unwrap().replace(request.clone()).is_none());
+                    Self {
+                        receiver,
+                        request,
+                        probe,
+                        polls: Cell::new(0),
+                    }
+                }
+            }
+
+            impl StreamingSseSource for ChannelSource {
+                fn next_event(&mut self, _cx: &Cx) -> Result<Option<SseEvent>, StreamingSseError> {
+                    panic!("HTTP/3 live SSE must use the nonblocking source poll");
+                }
+
+                fn poll_next_event(
+                    &mut self,
+                    cx: &Cx,
+                    task: &mut Context<'_>,
+                ) -> Poll<Result<Option<SseEvent>, StreamingSseError>> {
+                    assert_eq!(cx.task_id(), self.request.task_id());
+                    assert_eq!(cx.region_id(), self.request.region_id());
+                    self.polls.set(self.polls.get() + 1);
+                    self.probe.polls.store(self.polls.get(), Ordering::SeqCst);
+                    match self.receiver.poll_recv(cx, task) {
+                        Poll::Ready(Ok(event)) => {
+                            self.probe.events.fetch_add(1, Ordering::SeqCst);
+                            Poll::Ready(Ok(Some(event)))
+                        }
+                        Poll::Ready(Err(mpsc::RecvError::Disconnected)) => Poll::Ready(Ok(None)),
+                        Poll::Ready(Err(mpsc::RecvError::Cancelled)) => {
+                            Poll::Ready(Err(StreamingSseError::Cancelled))
+                        }
+                        Poll::Ready(Err(mpsc::RecvError::Empty)) => {
+                            panic!("an idle polled receive must return Pending");
+                        }
+                        Poll::Pending => {
+                            self.probe.pending.fetch_add(1, Ordering::SeqCst);
+                            Poll::Pending
+                        }
+                    }
+                }
+
+                fn cancel(&mut self) {
+                    self.probe.cancellations.fetch_add(1, Ordering::SeqCst);
+                    self.receiver.close();
+                }
+            }
+
+            impl Drop for ChannelSource {
+                fn drop(&mut self) {
+                    self.probe.drops.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+
+            fn event_handler(
+                receiver: mpsc::Receiver<SseEvent>,
+                probe: Arc<SourceProbe>,
+                heartbeat: bool,
+                event_limit: Option<usize>,
+                total_limit: usize,
+            ) -> impl asupersync::web::handler::Handler {
+                let receiver = Mutex::new(Some(receiver));
+                AsyncCxFnHandler1::<_, Http3StreamResponder>::new(
+                    move |request: Cx, responder: Http3StreamResponder| {
+                        let receiver = receiver.lock().unwrap().take().unwrap();
+                        let source = ChannelSource::new(receiver, request, Arc::clone(&probe));
+                        async move {
+                            let mut stream = StreamingSse::from_source(source)
+                                .max_total_bytes(total_limit)
+                                .heartbeat_comment("h3-idle")
+                                .heartbeat_interval(
+                                    heartbeat.then_some(Duration::from_millis(10)),
+                                );
+                            if let Some(limit) = event_limit {
+                                stream = stream.max_event_bytes(limit);
+                            }
+                            responder.sse(stream, NonZeroUsize::MIN)
+                        }
+                    },
+                )
+            }
+
+            async fn open_request(
+                cx: &Cx,
+                owner: &mut NativeQuicUdpConnection,
+                method: &str,
+                path: &str,
+            ) -> StreamId {
+                let head = H3RequestHead::new(
+                    H3PseudoHeaders {
+                        method: Some(method.to_owned()),
+                        scheme: Some("https".to_owned()),
+                        authority: Some("localhost".to_owned()),
+                        path: Some(path.to_owned()),
+                        ..H3PseudoHeaders::default()
+                    },
+                    Vec::new(),
+                )
+                .unwrap();
+                let stream = owner.connection_mut().open_bidi_stream(cx).unwrap();
+                let mut wire = Vec::new();
+                H3Frame::Headers(qpack_encode_request_field_section(&head).unwrap())
+                    .encode(&mut wire)
+                    .unwrap();
+                owner
+                    .connection_mut()
+                    .write_stream(cx, stream, Bytes::from(wire), true)
+                    .unwrap();
+                owner.flush(cx).await.unwrap();
+                stream
+            }
+
+            fn assert_sse_head(head: &H3ResponseHead) {
+                assert_eq!(head.status, 200);
+                for (name, value) in [
+                    ("content-type", "text/event-stream"),
+                    ("cache-control", "no-cache"),
+                ] {
+                    assert!(head.headers.iter().any(|(n, v)| n == name && v == value));
+                }
+                assert!(!head.headers.iter().any(|(name, _)| {
+                    matches!(name.as_str(), "connection" | "transfer-encoding" | "content-length")
+                }));
+            }
+
+            async fn collect_sse(
+                cx: &Cx,
+                owner: &mut NativeQuicUdpConnection,
+                session: &mut NativeH3Session,
+                stream: StreamId,
+                max_data_bytes: usize,
+            ) -> Vec<u8> {
+                let mut head_seen = false;
+                let mut body = Vec::new();
+                loop {
+                    owner.drive_io_once(cx, IO_TIMEOUT).await.unwrap();
+                    for event in drain_h3_events(cx, session, owner.connection_mut()) {
+                        match event {
+                            NativeH3Event::ResponseHeaders { stream_id, head } => {
+                                assert_eq!(stream_id, stream);
+                                assert!(!head_seen);
+                                assert_sse_head(&head);
+                                head_seen = true;
+                            }
+                            NativeH3Event::Data { stream_id, bytes } => {
+                                assert_eq!(stream_id, stream);
+                                assert!(head_seen && max_data_bytes > 0);
+                                assert!(bytes.len() <= max_data_bytes);
+                                body.extend_from_slice(&bytes);
+                            }
+                            NativeH3Event::Finished { stream_id } => {
+                                assert_eq!(stream_id, stream);
+                                assert!(head_seen);
+                                return body;
+                            }
+                            other => panic!("unexpected SSE response event: {other:?}"),
+                        }
+                    }
+                }
+            }
+
+            fn assert_report(
+                report: NativeH3ListenerReport,
+                connections: u64,
+                completed: u64,
+                cancelled: u64,
+            ) {
+                assert_eq!(report.accepted_connections, connections);
+                assert_eq!(report.completed_requests, completed);
+                assert_eq!(report.cancelled_requests, cancelled);
+                assert_eq!(report.refused_requests, 0);
+                assert_eq!(report.failed_request_cleanups, 0);
+                assert_eq!(report.failed_connections, 0);
+                assert!(!report.drain_timed_out);
+            }
+
+            #[test]
+            fn authenticated_router_sse_defaults_stream_heartbeats_and_split_large_events() {
+                for workers in [1, 2] {
+                    run(workers, async {
+                        let cx = Cx::current().unwrap();
+                        let (events, receiver) = mpsc::channel(2);
+                        let probe = Arc::new(SourceProbe::default());
+                        let first = SseEvent::default().data("tiny").id("one");
+                        let second = SseEvent::default()
+                            .data("x".repeat(DEFAULT_DATA_BYTES + 17))
+                            .id("two");
+                        let expected = format!("{first}{second}");
+                        let router = Router::new()
+                            .route(
+                                "/events",
+                                get(event_handler(
+                                    receiver,
+                                    Arc::clone(&probe),
+                                    true,
+                                    None,
+                                    expected.len(),
+                                )),
+                            )
+                            .route(
+                                "/small-frames",
+                                get(AsyncCxFnHandler1::<_, Http3StreamResponder>::new(
+                                    |_cx: Cx, responder: Http3StreamResponder| async move {
+                                        responder.sse_with_max_frame_bytes(
+                                            StreamingSse::new(vec![
+                                                SseEvent::default().data("λ雪\ntail"),
+                                            ]),
+                                            NonZeroUsize::MIN,
+                                            NonZeroUsize::new(3).unwrap(),
+                                        )
+                                    },
+                                )),
+                            )
+                            .route(
+                                "/survivor",
+                                post(FnHandler::new(|| Response::new(StatusCode::OK, "survived"))),
+                            );
+                        let listener = bind(&cx, router, config(8)).await;
+                        let address = listener.local_addr();
+                        let (shutdown_tx, mut shutdown_rx) =
+                            asupersync::channel::oneshot::channel();
+                        let serving = listener.serve_with_shutdown(&cx, async {
+                            shutdown_rx.recv(&cx).await.unwrap();
+                        });
+                        let client = async {
+                            let (mut owner, mut session) = connect(&cx, address, 91).await;
+                            let stream = open_request(&cx, &mut owner, "GET", "/events").await;
+                            let request = probe
+                                .wait_for(|probe| probe.pending.load(Ordering::SeqCst) > 0)
+                                .await;
+                            assert_ne!(request.task_id(), cx.task_id());
+                            assert_ne!(request.region_id(), cx.region_id());
+                            let mut head_seen = false;
+                            let mut body = Vec::new();
+                            while body.is_empty() {
+                                owner.drive_io_once(&cx, IO_TIMEOUT).await.unwrap();
+                                for event in
+                                    drain_h3_events(&cx, &mut session, owner.connection_mut())
+                                {
+                                    match event {
+                                        NativeH3Event::ResponseHeaders { stream_id, head } => {
+                                            assert_eq!(stream_id, stream);
+                                            assert!(!head_seen);
+                                            assert_sse_head(&head);
+                                            head_seen = true;
+                                        }
+                                        NativeH3Event::Data { stream_id, bytes } => {
+                                            assert_eq!(stream_id, stream);
+                                            assert!(head_seen);
+                                            assert_eq!(&bytes[..], HEARTBEAT);
+                                            body.extend_from_slice(&bytes);
+                                        }
+                                        other => panic!("idle SSE must remain open: {other:?}"),
+                                    }
+                                }
+                            }
+                            assert_eq!(probe.events.load(Ordering::SeqCst), 0);
+                            assert_eq!(probe.drops.load(Ordering::SeqCst), 0);
+                            events.try_send(first).unwrap();
+                            events.try_send(second).unwrap();
+                            drop(events);
+                            let mut finished = false;
+                            let mut large_data_seen = false;
+                            while !finished {
+                                owner.drive_io_once(&cx, IO_TIMEOUT).await.unwrap();
+                                for event in
+                                    drain_h3_events(&cx, &mut session, owner.connection_mut())
+                                {
+                                    match event {
+                                        NativeH3Event::Data { stream_id, bytes } => {
+                                            assert_eq!(stream_id, stream);
+                                            assert!(bytes.len() <= DEFAULT_DATA_BYTES);
+                                            large_data_seen |= bytes.len() > HEARTBEAT.len();
+                                            body.extend_from_slice(&bytes);
+                                        }
+                                        NativeH3Event::Finished { stream_id } => {
+                                            assert_eq!(stream_id, stream);
+                                            assert!(!finished);
+                                            finished = true;
+                                        }
+                                        other => panic!("unexpected live SSE event: {other:?}"),
+                                    }
+                                }
+                            }
+                            assert!(large_data_seen);
+                            let body = String::from_utf8(body).unwrap();
+                            assert_eq!(body.replace(":h3-idle\n\n", ""), expected);
+                            wait_region_closed(&request).await;
+                            probe.assert_retired(None, 0);
+                            assert_eq!(probe.events.load(Ordering::SeqCst), 2);
+
+                            let custom =
+                                open_request(&cx, &mut owner, "GET", "/small-frames").await;
+                            let body = collect_sse(&cx, &mut owner, &mut session, custom, 3).await;
+                            assert_eq!(
+                                body,
+                                SseEvent::default().data("λ雪\ntail").to_string().as_bytes()
+                            );
+                            response(
+                                &cx,
+                                &mut owner,
+                                &mut session,
+                                "/survivor",
+                                &H3ResponseHead::new(200, Vec::new()).unwrap(),
+                                b"survived",
+                            )
+                            .await;
+                            assert!(!cx.is_cancel_requested());
+                            shutdown_tx.send(&cx, ()).unwrap();
+                            acknowledge_shutdown_goaway(
+                                &cx, &mut owner, &mut session, custom.0 + 8, None,
+                            )
+                            .await;
+                        };
+                        let (report, ()) = zip(serving, client).await;
+                        assert_report(report.unwrap(), 1, 3, 0);
+                    });
+                }
+            }
+
+            #[test]
+            fn authenticated_router_sse_peer_credit_bounds_source_then_reset_releases_it() {
+                const WINDOW: u64 = 256;
+                for workers in [1, 2] {
+                    run(workers, async {
+                        let cx = Cx::current().unwrap();
+                        let (events, receiver) = mpsc::channel(8);
+                        for _ in 0..8 {
+                            events
+                                .try_send(SseEvent::default().data("x".repeat(1024)))
+                                .unwrap();
+                        }
+                        let probe = Arc::new(SourceProbe::default());
+                        let router = Router::new()
+                            .route(
+                                "/events",
+                                get(event_handler(
+                                    receiver,
+                                    Arc::clone(&probe),
+                                    false,
+                                    Some(2048),
+                                    16384,
+                                )),
+                            )
+                            .route(
+                                "/survivor",
+                                post(FnHandler::new(|| Response::new(StatusCode::OK, "survived"))),
+                            );
+                        let mut listener_config = config(8);
+                        listener_config.endpoint.max_connections = 2;
+                        let listener = bind(&cx, router, listener_config).await;
+                        let address = listener.local_addr();
+                        let (shutdown_tx, mut shutdown_rx) =
+                            asupersync::channel::oneshot::channel();
+                        let serving = listener.serve_with_shutdown(&cx, async {
+                            shutdown_rx.recv(&cx).await.unwrap();
+                        });
+                        let client = async {
+                            let (mut blocked, mut blocked_h3) = connect_with_config(
+                                &cx,
+                                address,
+                                92,
+                                NativeQuicConnectionConfig {
+                                    recv_window: WINDOW,
+                                    ..connection_config()
+                                },
+                            )
+                            .await;
+                            let stream = open_request(&cx, &mut blocked, "GET", "/events").await;
+                            loop {
+                                blocked.drive_io_once(&cx, IO_TIMEOUT).await.unwrap();
+                                let state = blocked
+                                    .connection()
+                                    .inner()
+                                    .streams()
+                                    .stream(stream)
+                                    .unwrap();
+                                assert_eq!(
+                                    state.read_offset, 0,
+                                    "do not replenish response credit"
+                                );
+                                assert_eq!(state.recv_credit.limit(), WINDOW);
+                                assert!(state.final_size.is_none() && state.recv_reset.is_none());
+                                if WINDOW - state.recv_offset < 3 {
+                                    break;
+                                }
+                            }
+                            let request = probe
+                                .wait_for(|probe| probe.events.load(Ordering::SeqCst) >= 3)
+                                .await;
+                            let (mut peer, mut peer_h3) = connect(&cx, address, 93).await;
+                            response(
+                                &cx,
+                                &mut peer,
+                                &mut peer_h3,
+                                "/survivor",
+                                &H3ResponseHead::new(200, Vec::new()).unwrap(),
+                                b"survived",
+                            )
+                            .await;
+                            assert_eq!(probe.events.load(Ordering::SeqCst), 3);
+                            assert_eq!(probe.drops.load(Ordering::SeqCst), 0);
+                            assert!(!request.is_cancel_requested());
+                            blocked
+                                .connection_mut()
+                                .stop_stream_receiving(
+                                    &cx,
+                                    stream,
+                                    asupersync::http::h3_quic::H3_REQUEST_CANCELLED,
+                                )
+                                .unwrap();
+                            blocked.flush(&cx).await.unwrap();
+                            wait_region_closed(&request).await;
+                            probe.assert_retired(None, 1);
+                            assert_eq!(probe.events.load(Ordering::SeqCst), 3);
+                            assert!(request.is_cancel_requested());
+                            assert!(events.try_send(SseEvent::default().data("late")).is_err());
+                            response(
+                                &cx,
+                                &mut peer,
+                                &mut peer_h3,
+                                "/survivor",
+                                &H3ResponseHead::new(200, Vec::new()).unwrap(),
+                                b"survived",
+                            )
+                            .await;
+                            assert!(!cx.is_cancel_requested());
+                            shutdown_tx.send(&cx, ()).unwrap();
+                            zip(
+                                acknowledge_shutdown_goaway(
+                                    &cx, &mut blocked, &mut blocked_h3, stream.0 + 4, Some(stream),
+                                ),
+                                acknowledge_shutdown_goaway(&cx, &mut peer, &mut peer_h3, 8, None),
+                            )
+                            .await;
+                        };
+                        let (report, ()) = zip(serving, client).await;
+                        assert_report(report.unwrap(), 2, 2, 1);
+                    });
+                }
+            }
+
+            #[test]
+            fn authenticated_router_sse_head_and_duplicate_registration_never_poll_sources() {
+                for workers in [1, 2] {
+                    run(workers, async {
+                        let cx = Cx::current().unwrap();
+                        let (_head_events, head_receiver) = mpsc::channel(1);
+                        let (_first_events, first_receiver) = mpsc::channel(1);
+                        let (_second_events, second_receiver) = mpsc::channel(1);
+                        let head_probe = Arc::new(SourceProbe::default());
+                        let first_probe = Arc::new(SourceProbe::default());
+                        let second_probe = Arc::new(SourceProbe::default());
+                        let first_for_handler = Arc::clone(&first_probe);
+                        let second_for_handler = Arc::clone(&second_probe);
+                        let receivers = Mutex::new(Some((first_receiver, second_receiver)));
+                        let router = Router::new()
+                            .route(
+                                "/events",
+                                get(event_handler(
+                                    head_receiver,
+                                    Arc::clone(&head_probe),
+                                    true,
+                                    None,
+                                    1024,
+                                )),
+                            )
+                            .route(
+                                "/duplicate",
+                                get(AsyncCxFnHandler2::<
+                                    _,
+                                    Http3StreamResponder,
+                                    Http3StreamResponder,
+                                >::new(
+                                    move |request: Cx,
+                                          first: Http3StreamResponder,
+                                          second: Http3StreamResponder| {
+                                        let (first_receiver, second_receiver) =
+                                            receivers.lock().unwrap().take().unwrap();
+                                        let first_source = ChannelSource::new(
+                                            first_receiver,
+                                            request.clone(),
+                                            Arc::clone(&first_for_handler),
+                                        );
+                                        let second_source = ChannelSource::new(
+                                            second_receiver,
+                                            request.clone(),
+                                            Arc::clone(&second_for_handler),
+                                        );
+                                        async move {
+                                            let response = first.sse(
+                                                StreamingSse::from_source(first_source),
+                                                NonZeroUsize::MIN,
+                                            );
+                                            let refused = second.sse(
+                                                StreamingSse::from_source(second_source),
+                                                NonZeroUsize::MIN,
+                                            );
+                                            assert_eq!(
+                                                refused.status,
+                                                StatusCode::INTERNAL_SERVER_ERROR
+                                            );
+                                            assert!(!request.is_cancel_requested());
+                                            response
+                                        }
+                                    },
+                                )),
+                            )
+                            .route(
+                                "/survivor",
+                                post(FnHandler::new(|| Response::new(StatusCode::OK, "survived"))),
+                            );
+                        let listener = bind(&cx, router, config(8)).await;
+                        let address = listener.local_addr();
+                        let (shutdown_tx, mut shutdown_rx) =
+                            asupersync::channel::oneshot::channel();
+                        let serving = listener.serve_with_shutdown(&cx, async {
+                            shutdown_rx.recv(&cx).await.unwrap();
+                        });
+                        let client = async {
+                            let (mut owner, mut session) = connect(&cx, address, 94).await;
+                            let head = open_request(&cx, &mut owner, "HEAD", "/events").await;
+                            assert!(
+                                collect_sse(&cx, &mut owner, &mut session, head, 0)
+                                    .await
+                                    .is_empty()
+                            );
+                            let request = head_probe
+                                .wait_for(|probe| probe.drops.load(Ordering::SeqCst) == 1)
+                                .await;
+                            wait_region_closed(&request).await;
+                            head_probe.assert_retired(Some(0), 1);
+
+                            let duplicate =
+                                open_request(&cx, &mut owner, "GET", "/duplicate").await;
+                            receive_response(
+                                &cx,
+                                &mut owner,
+                                &mut session,
+                                duplicate,
+                                &H3ResponseHead::new(
+                                    500,
+                                    vec![(
+                                        "content-type".to_owned(),
+                                        "text/plain; charset=utf-8".to_owned(),
+                                    )],
+                                )
+                                .unwrap(),
+                                b"HTTP/3 response producer registered twice",
+                            )
+                            .await;
+                            for probe in [&first_probe, &second_probe] {
+                                let request = probe
+                                    .wait_for(|probe| probe.drops.load(Ordering::SeqCst) == 1)
+                                    .await;
+                                wait_region_closed(&request).await;
+                                probe.assert_retired(Some(0), 1);
+                            }
+                            response(
+                                &cx,
+                                &mut owner,
+                                &mut session,
+                                "/survivor",
+                                &H3ResponseHead::new(200, Vec::new()).unwrap(),
+                                b"survived",
+                            )
+                            .await;
+                            assert!(!cx.is_cancel_requested());
+                            shutdown_tx.send(&cx, ()).unwrap();
+                            acknowledge_shutdown_goaway(
+                                &cx, &mut owner, &mut session, duplicate.0 + 8, None,
+                            )
+                            .await;
+                        };
+                        let (report, ()) = zip(serving, client).await;
+                        assert_report(report.unwrap(), 1, 3, 0);
+                    });
+                }
+            }
+        }
+
         fn failed_trailers(
             queue_bytes: usize,
             fields: Vec<(String, String)>,

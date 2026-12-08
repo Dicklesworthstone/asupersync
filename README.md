@@ -777,17 +777,33 @@ request-region E2E proof and an HTTP/1 transport drain proof
 (`tests/e2e_web.rs` streaming artifact rows).
 
 Live SSE can also be authored inside Router handlers with
-`Http1StreamResponder::sse` or `Http2StreamResponder::sse`. Pass a
-`StreamingSse` and a nonzero frame capacity; the existing produced-handler
-adapter and listener retain ownership of the request, source, bounded body
-channel, and terminal response. The source is first polled under the
-listener's request context, after the final response head is admitted.
+`Http1StreamResponder::sse`, `Http2StreamResponder::sse`, or, with `http3`,
+`Http3StreamResponder::sse`. Pass a `StreamingSse` and a nonzero frame
+capacity; the existing produced-handler adapter and listener retain ownership
+of the request, source, bounded body channel, and terminal response. The source
+is first polled under the transport's request context, after the final response
+head is admitted.
 Configured idle heartbeats, event-size and total-event-byte limits, and
 backpressure use the same SSE source state machine as the direct HTTP/1
 server. Middleware can inspect and decorate the returned response head.
-HTTP/2 responses omit the HTTP/1 `Connection` header. Suppressed `HEAD`
-responses and rejected plans cancel and drop their unpolled sources without
-starting a producer or cancelling the caller's context.
+HTTP/2 and HTTP/3 responses omit the HTTP/1 `Connection` header. Suppressed
+`HEAD` responses and rejected plans cancel and drop their unpolled sources
+without starting a producer or cancelling the caller's context.
+
+The HTTP/3 responder works with `NativeH3Listener` and the established-session
+`NativeH3RouterDispatch::run_produced` bridge. QUIC stream credit and the body
+queue bound source progress. The native listener withholds successful FIN
+until its owned request subtree finishes cleanup. Users of the lower-level
+bridge remain responsible for owning the request scope and driving its
+producer and cleanup to completion. The default H3 DATA chunk ceiling is at
+most 64 KiB, independently of the whole event limit: a larger event can span
+frames. Use
+`Http3StreamResponder::sse_with_max_frame_bytes` for an explicit nonzero
+ceiling that fits a custom session's frame limit. Queue capacity counts DATA
+chunks; the currently prepared event remains separately bounded by
+`max_event_bytes`. Failures retain the H3 transport's existing reset behavior,
+so queued DATA is not a promise that the peer received an event. Applications
+can use SSE event IDs and their own resume policy to handle reconnects.
 
 ```rust,ignore
 async fn events(responder: Http2StreamResponder) -> Response {

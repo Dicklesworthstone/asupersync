@@ -1286,6 +1286,85 @@ impl FromRequestParts for Http3StreamResponder {
 
 #[cfg(all(feature = "http3", not(target_arch = "wasm32")))]
 impl Http3StreamResponder {
+    /// Serve live Server-Sent Events on an established HTTP/3 request stream.
+    ///
+    /// With the `tls` feature, `NativeH3Listener` creates and owns each request
+    /// task and subtree. It publishes successful FIN only after the request's
+    /// descendants and finalizers complete. Lower-level
+    /// [`crate::web::NativeH3RouterDispatch::run_produced`] callers must provide
+    /// and drive their own request-task scope and producer drain; the
+    /// established-session bridge does not create an owned subtree itself.
+    ///
+    /// The Router retains ordinary middleware and response headers while the
+    /// bridge handles bounded DATA delivery, encoded QUIC stream credit and
+    /// peer resets. Source polling starts only after response admission under
+    /// the request context supplied by its owner.
+    ///
+    /// `capacity` bounds queued DATA chunks. Their byte ceiling is the stream's
+    /// event limit clamped to `1..=64 KiB`; larger valid events are sent across
+    /// multiple DATA frames. The complete event is validated before its first
+    /// send, and one event bounded by [`StreamingSse::max_event_bytes`] may
+    /// remain prepared while its chunks await capacity. Use
+    /// [`Self::sse_with_max_frame_bytes`] to fit a smaller session frame limit
+    /// or select another DATA ceiling. Heartbeats, total event-byte limits and
+    /// source errors retain the existing SSE policy. Headers include
+    /// `text/event-stream` and `no-cache`, without HTTP/1 connection or
+    /// transfer-coding fields.
+    ///
+    /// `HEAD` suppression, rejected registration and abandoned plans cancel
+    /// the source without polling it or cancelling the handler context. Normal
+    /// source EOF does not call its cancellation hook. Failed or interrupted
+    /// production cannot publish a successful FIN.
+    #[must_use]
+    pub fn sse<S>(self, stream: StreamingSse<S>, capacity: NonZeroUsize) -> Response
+    where
+        S: StreamingSseSource + Send + 'static,
+    {
+        let max_frame_bytes = NonZeroUsize::new(stream.event_bytes_limit().clamp(1, 64 * 1024))
+            .expect("SSE DATA frame limit is nonzero");
+        self.sse_with_max_frame_bytes(stream, capacity, max_frame_bytes)
+    }
+
+    /// Serve live SSE with an explicit maximum size for each queued DATA chunk.
+    ///
+    /// This ceiling must fit the established session's configured maximum H3
+    /// frame payload. It is independent of [`StreamingSse::max_event_bytes`],
+    /// which still validates the whole serialized event before any of it is
+    /// sent. Events and heartbeats larger than this ceiling are split into
+    /// copied chunks, so each queued chunk retains only its own bounded bytes.
+    /// `capacity` bounds the number of queued chunks; the producer separately
+    /// retains one prepared event up to the stream's event limit while sending.
+    ///
+    /// Event accounting commits only after every chunk has been admitted.
+    /// An interrupted event terminates its producer: bytes already transmitted
+    /// form an incomplete response and the transport fails without a
+    /// successful FIN. All admission, source cancellation, heartbeat and
+    /// cleanup behavior follows [`Self::sse`].
+    #[must_use]
+    pub fn sse_with_max_frame_bytes<S>(
+        self,
+        stream: StreamingSse<S>,
+        capacity: NonZeroUsize,
+        max_frame_bytes: NonZeroUsize,
+    ) -> Response
+    where
+        S: StreamingSseSource + Send + 'static,
+    {
+        let producer = LiveSseProducer::deferred(stream);
+        let response = self.streaming(
+            StatusCode::OK,
+            capacity,
+            max_frame_bytes,
+            move |cx, sender| producer.produce(cx, sender),
+        );
+        if response.status != StatusCode::OK {
+            return response;
+        }
+        response
+            .header("content-type", "text/event-stream")
+            .header("cache-control", "no-cache")
+    }
+
     /// Register one bounded DATA-frame producer and return its authored head.
     #[must_use]
     pub fn streaming<P, Fut>(
