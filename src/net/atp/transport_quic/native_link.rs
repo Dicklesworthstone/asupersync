@@ -12456,12 +12456,25 @@ async fn run_receiver_session_inner(
     if let Some(session) = delta_session {
         let request = keep_peer_alive_while(cx, link, &mut control, async {
             let (request, plan) = if resume_offered {
-                // A correct final destination does not hide damaged retained
-                // recovery evidence. Even zero-payload resume reconstructs and
-                // verifies staging before the ordinary publication barrier.
+                // Open and verify the durable cache even if a prior attempt
+                // already published the file. Hold its exclusive owner until
+                // this exchange finishes, including the no-op Proof below.
                 let plan = super::resume::plan(cx, dest_dir, config, &manifest).await?;
-                let request =
+                let mut request =
                     super::make_quic_delta_request(session, &manifest, plan.request.clone());
+                if plan.request.missing_chunks.is_empty() {
+                    // Coverage alone proves nothing about the destination. A
+                    // completed file must pass the same content and metadata
+                    // checks as a regular no-op. An absent or changed file
+                    // still gets reconstructed from the verified ranges.
+                    let published = super::build_quic_receiver_delta_request(
+                        cx, dest_dir, config, session, &manifest,
+                    )
+                    .await?;
+                    if published.request.mode == super::DeltaWireMode::AlreadyInSync {
+                        request = published;
+                    }
+                }
                 (request, Some(plan))
             } else {
                 let mut request = super::build_quic_receiver_delta_request(

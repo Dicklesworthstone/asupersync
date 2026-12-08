@@ -1403,6 +1403,64 @@ fn atp_tcp_and_rq_send_resolve_localhost_against_ipv4_listener() {
 
 #[cfg(unix)]
 #[test]
+fn ssh_quic_resume_requires_a_stable_key_before_starting_ssh() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let root = unique_tmp("ssh-resume-key");
+    let source = root.join("payload");
+    let ssh = root.join("ssh");
+    let marker = root.join("started");
+    write_file(&source, b"source bytes");
+    write_file(
+        &ssh,
+        b"#!/bin/sh\nprintf started > \"$ATP_TEST_SSH_MARKER\"\nexit 255\n",
+    );
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let invoke = |key: Option<&str>| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_atp"));
+        cmd.arg("send")
+            .arg(&source)
+            .args([
+                "fixture-host:/inbox",
+                "--transport=quic",
+                "--quic-resume",
+                "--server-cert=/remote/cert",
+                "--server-key=/remote/key",
+                "--remote-shell=posix",
+                "--no-tailscale",
+                "--data-host=127.0.0.1",
+            ])
+            .env("PATH", &root)
+            .env("ATP_TEST_SSH_MARKER", &marker)
+            .env_remove("ATP_RQ_AUTH_KEY_HEX");
+        if let Some(key) = key {
+            cmd.env("ATP_RQ_AUTH_KEY_HEX", key);
+        }
+        cmd.output().unwrap()
+    };
+    let missing = invoke(None);
+    assert!(!missing.status.success());
+    let error = String::from_utf8_lossy(&missing.stderr);
+    assert!(
+        error.contains("--quic-resume over SSH requires the same shared key"),
+        "{error}"
+    );
+    assert!(
+        !marker.exists(),
+        "missing key must fail before any SSH command"
+    );
+    let invalid = invoke(Some("invalid-secret"));
+    assert!(!invalid.status.success());
+    assert!(!String::from_utf8_lossy(&invalid.stderr).contains("invalid-secret"));
+    assert!(!marker.exists());
+    // With a provisioned key the normal SSH startup is reachable. The fixture
+    // refuses the connection and never receives a filesystem credential.
+    let valid = invoke(Some(VALID_KEY_HEX));
+    assert!(!valid.status.success());
+    assert!(marker.exists());
+}
+
+#[cfg(unix)]
+#[test]
 fn ssh_auto_uses_quic_or_a_confirmed_explicit_fallback() {
     use std::os::unix::fs::PermissionsExt;
 

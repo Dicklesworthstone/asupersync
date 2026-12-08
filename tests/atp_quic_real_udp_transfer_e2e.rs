@@ -1746,6 +1746,10 @@ fn real_udp_quic_resume_reopens_durable_prefix_after_cancellation() {
     assert_eq!(retained_resume_cache(dst.path()), cache);
     assert_no_staging_residue(dst.path());
 
+    // A sender may have missed the last Proof. A fresh run must confirm
+    // the published file without replacing its inode a second time.
+    use std::os::unix::fs::MetadataExt as _;
+    let published = std::fs::File::open(&final_path).unwrap();
     let reused = run_native_resume_transfer(
         changed_chunk_configs(),
         &source,
@@ -1771,6 +1775,46 @@ fn real_udp_quic_resume_reopens_durable_prefix_after_cancellation() {
     );
     assert_eq!(std::fs::read(&final_path).unwrap(), payload);
     assert_eq!(retained_resume_cache(dst.path()), cache);
+    assert_eq!(
+        published.metadata().unwrap().ino(),
+        std::fs::metadata(&final_path).unwrap().ino(),
+        "a verified final file must keep its published inode on retry"
+    );
+    assert_no_staging_residue(dst.path());
+}
+
+/// A complete durable cache cannot stand in for a changed final file. The
+/// receiver must rebuild and verify publication before returning a fresh Proof.
+#[cfg(unix)]
+#[test]
+fn real_udp_quic_resume_rebuilds_changed_destination_from_complete_cache() {
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let source = src.path().join("payload.bin");
+    let final_path = dst.path().join("payload.bin");
+    let payload = changed_chunk_payload(4, 99);
+    std::fs::write(&source, &payload).unwrap();
+    let transfer = || {
+        run_native_resume_transfer(
+            changed_chunk_configs(),
+            &source,
+            dst.path(),
+            QuicSendOptions::new().with_resume(true),
+            QuicReceiveOptions::new().with_resume(true),
+            None,
+        )
+    };
+    let initial = transfer();
+    assert_changed_chunk_reports(
+        &initial.send.unwrap(),
+        &initial.receive.unwrap(),
+        payload.len(),
+    );
+
+    std::fs::write(&final_path, vec![0; payload.len()]).unwrap();
+    let rebuilt = transfer();
+    assert_changed_chunk_reports(&rebuilt.send.unwrap(), &rebuilt.receive.unwrap(), 0);
+    assert_eq!(std::fs::read(&final_path).unwrap(), payload);
     assert_no_staging_residue(dst.path());
 }
 

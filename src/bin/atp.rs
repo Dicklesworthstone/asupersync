@@ -603,7 +603,9 @@ struct SendArgs {
     /// Retain verified fixed chunks so an interrupted regular-file QUIC transfer
     /// can resume on reconnect or re-invocation. Requires --transport quic, a
     /// shared key, --compress off, and --quic-resume on the receiver (forwarded
-    /// over SSH). Supports up to 1 GiB using the default 256 KiB fixed chunks;
+    /// over SSH). Supply the same shared key on every SSH attempt using
+    /// --rq-auth-key-stdin, ATP_RQ_AUTH_KEY_HEX, or --rq-auth-key-hex.
+    /// Supports up to 1 GiB using the default 256 KiB fixed chunks;
     /// persistence requires a Unix receiver. Resume data is retained beneath
     /// the destination. Peers without this option retain the existing
     /// authenticated transfer path.
@@ -4776,6 +4778,26 @@ fn run_send_via_ssh(
                 .to_string(),
         );
     }
+    // The permanent cache is authenticated with this key on every invocation.
+    // A fresh bootstrap key works once and then strands the journal on retry.
+    let prepared_auth = if args.quic_resume && prepared_auth.is_none() {
+        let key = args
+            .rq_auth_key_hex
+            .take()
+            .map(SecretString::from_string)
+            .or_else(|| configured_rq_auth_key(None))
+            .ok_or_else(|| {
+                format!(
+                    "--quic-resume over SSH requires the same shared key on every attempt: \
+                 use --rq-auth-key-stdin, set {RQ_AUTH_ENV}, or pass --rq-auth-key-hex"
+                )
+            })?;
+        Some(RqAuthChoice::Key(auth_key_from_configured_hex(
+            key.as_str(),
+        )?))
+    } else {
+        prepared_auth
+    };
     let remote_shell =
         resolve_remote_shell(args.remote_shell, &args.ssh_options, &remote.ssh_host)?;
     validate_ssh_bootstrap(remote_shell, &args, remote)?;

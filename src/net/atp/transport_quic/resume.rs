@@ -704,18 +704,26 @@ mod storage {
                     size: chunk.size_bytes,
                 });
         }
-        if let Some(baseline) = cx
-            .with_ambient(delta_chunks::plan(cx, dest_dir, config, manifest))
-            .await?
+        let layout = manifest
+            .delta_manifest
+            .as_ref()
+            .expect("validated resume manifest");
+        // A fully covered cache needs no second content index of the
+        // destination. Publication is checked separately before a no-op.
+        let needs_baseline = layout.chunks.iter().any(|chunk| {
+            reusable
+                .get(&chunk.content_id_hex)
+                .is_none_or(|range| range.size != chunk.size_bytes)
+        });
+        if needs_baseline
+            && let Some(baseline) = cx
+                .with_ambient(delta_chunks::plan(cx, dest_dir, config, manifest))
+                .await?
         {
             for (content_id, range) in baseline.reusable {
                 reusable.entry(content_id).or_insert(range);
             }
         }
-        let layout = manifest
-            .delta_manifest
-            .as_ref()
-            .expect("validated resume manifest");
         let mut missing_chunks = Vec::new();
         let mut missing_bytes = 0u64;
         let mut have_chunks = Vec::new();
