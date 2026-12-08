@@ -1401,6 +1401,72 @@ fn atp_tcp_and_rq_send_resolve_localhost_against_ipv4_listener() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn atp_ssh_push_dials_the_remote_ephemeral_port() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = unique_tmp("ssh-ephemeral-listener");
+    let source = root.join("source/payload.bin");
+    let dest = root.join("inbox");
+    let bin = root.join("bin");
+    let payload = b"ATP over the receiver-selected port";
+    write_file(&source, payload);
+    std::fs::create_dir(&dest).unwrap();
+    let shim = bin.join("ssh");
+    // Only replace SSH. Execute the receiver command produced by the actual
+    // sender, including --listen 127.0.0.1:0. A sidecar log is not readiness.
+    write_file(
+        &shim,
+        br#"#!/bin/sh
+set -eu
+while [ "$#" -gt 2 ]; do shift; done
+[ "$#" = 2 ] && [ "$1" = fixture-host ] || exit 2
+echo 'atp: delta state sidecar listening on 127.0.0.1:1' >&2
+exec /bin/sh -c "$2"
+"#,
+    );
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut paths = vec![bin];
+    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    let sender = Command::new(env!("CARGO_BIN_EXE_atp"))
+        .arg("send")
+        .arg(&source)
+        .arg(format!("fixture-host:{}", dest.display()))
+        .args([
+            "--transport",
+            "tcp",
+            "--no-delta",
+            "--remote-shell",
+            "posix",
+            "--remote-atp",
+            env!("CARGO_BIN_EXE_atp"),
+            "--remote-listen",
+            "127.0.0.1:0",
+            "--data-host",
+            "127.0.0.1",
+            "--workers",
+            "1",
+        ])
+        .env("PATH", std::env::join_paths(paths).unwrap())
+        .env_remove("ATP_RQ_AUTH_KEY_HEX")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let output = wait_with_timeout(sender, "SSH push to ephemeral TCP listener");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = parse_cli_json(&output, "ephemeral-port sender");
+    assert_eq!(report["committed"], true);
+    assert_eq!(report["transport"], "tcp");
+    assert_eq!(std::fs::read(dest.join("payload.bin")).unwrap(), payload);
+}
+
 /// asupersync-bi2462.126: the real binary refuses plaintext `--transport tcp`
 /// toward a non-loopback peer, and on the receiver's default 0.0.0.0 listen,
 /// before any network I/O. The loopback tests above need no flag.

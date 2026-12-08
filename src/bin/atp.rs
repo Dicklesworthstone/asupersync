@@ -433,7 +433,8 @@ struct SendArgs {
     /// Override the host/IP used for ATP data after SSH bootstrap.
     #[arg(long)]
     data_host: Option<String>,
-    /// Remote listen address for the SSH-started receiver.
+    /// Remote listen address for the SSH-started receiver. Port 0 lets the
+    /// receiver choose a free port; that port must be reachable from the sender.
     #[arg(long, default_value = "0.0.0.0:8472")]
     remote_listen: SocketAddr,
     /// Remote `atp` binary path or command name used by SSH bootstrap.
@@ -4853,17 +4854,22 @@ fn run_send_via_ssh(
         }
     }
     let data_target = socket_target(&data_host, args.remote_listen.port());
-    let addresses = resolve(&data_target)?;
+    let mut addresses = resolve(&data_target)?;
     // Refuse before a remote receiver is started, so a refusal never strands one.
     validate_plaintext_tcp(args.transport, &addresses, args.allow_plaintext, "to")?;
     let mut child = spawn_remote_receiver(&args, remote, transfer_auth.as_ref(), remote_shell)?;
     let log_redaction = rq_auth_key(transfer_auth.as_ref()).map(auth_key_hex_secret);
     drop(transfer_auth);
-    let stderr_log = wait_for_remote_ready(
+    let (port, stderr_log) = wait_for_remote_ready(
         &mut child,
         Duration::from_secs(args.ssh_ready_timeout_secs.max(1)),
         log_redaction,
+        args.transport,
+        args.remote_listen.port(),
     )?;
+    for address in &mut addresses {
+        address.set_port(port);
+    }
 
     let send_result = run_send_to_addrs(
         args,
@@ -8372,18 +8378,63 @@ fn ssh_base_command(ssh_options: &[String], ssh_host: &str) -> ProcessCommand {
     command
 }
 
+/// A remote wildcard bind address describes the listener, not the network path
+/// selected by the sender. Take only its port from the selected transport's
+/// readiness message. The fixed-port form also accepts older unqualified
+/// listener announcements; those cannot select a different port.
+fn remote_ready_port(
+    line: &str,
+    transport: Transport,
+    requested_port: u16,
+) -> Option<Result<u16, String>> {
+    let line = line.trim_start();
+    // Windows PowerShell may wrap native stderr as "program : atp: ..." or
+    // an XML error record. Match the same ATP payload inside those wrappers.
+    let message = match line.split_once("atp: ") {
+        Some((prefix, message))
+            if prefix.is_empty() || prefix.ends_with(" : ") || prefix.ends_with('>') =>
+        {
+            message
+        }
+        _ => line,
+    };
+    let prefix = match transport {
+        Transport::Tcp => "tcp listening on ",
+        Transport::Rq => "rq control listening on ",
+        Transport::Quic => "quic listening on ",
+        Transport::Auto => return None,
+    };
+    let endpoint = match message.strip_prefix(prefix) {
+        Some(endpoint) => endpoint,
+        None if requested_port != 0 => message.strip_prefix("listening on ")?,
+        None => return None,
+    };
+    let address = endpoint.split([',', ' ']).next()?.parse::<SocketAddr>();
+    Some(match address {
+        Ok(address) if address.port() == 0 => Err("remote atp announced port zero".to_string()),
+        Ok(address) if requested_port != 0 && requested_port != address.port() => Err(format!(
+            "remote atp announced port {} instead of requested port {requested_port}",
+            address.port()
+        )),
+        Ok(address) => Ok(address.port()),
+        Err(_) => Err("remote atp announced an invalid listen address".to_string()),
+    })
+}
+
 fn wait_for_remote_ready(
     child: &mut Child,
     timeout: Duration,
     redaction: Option<SecretString>,
-) -> Result<Arc<Mutex<String>>, String> {
+    transport: Transport,
+    requested_port: u16,
+) -> Result<(u16, Arc<Mutex<String>>), String> {
     let Some(stderr) = child.stderr.take() else {
         terminate_and_reap(child);
         return Err("ssh stderr pipe unavailable".to_string());
     };
     let stderr_log = Arc::new(Mutex::new(String::new()));
     let log_for_thread = Arc::clone(&stderr_log);
-    let (ready_tx, ready_rx) = mpsc::channel::<bool>();
+    let (ready_tx, ready_rx) = mpsc::channel();
 
     thread::spawn(move || {
         let mut ready_sent = false;
@@ -8395,28 +8446,28 @@ fn wait_for_remote_ready(
                 log.push_str(&line);
                 log.push('\n');
             }
-            if !ready_sent && line.contains("listening on") {
+            if !ready_sent && let Some(result) = remote_ready_port(&line, transport, requested_port)
+            {
                 ready_sent = true;
-                let _ = ready_tx.send(true);
+                let _ = ready_tx.send(result);
             }
         }
         if !ready_sent {
-            let _ = ready_tx.send(false);
+            let _ = ready_tx.send(Err(
+                "remote atp receiver exited before readiness".to_string()
+            ));
         }
     });
 
     match ready_rx.recv_timeout(timeout) {
-        Ok(true) => Ok(stderr_log),
-        Ok(false) => {
+        Ok(Ok(port)) => Ok((port, stderr_log)),
+        Ok(Err(error)) => {
             let log = stderr_log
                 .lock()
                 .map(|s| s.clone())
                 .unwrap_or_else(|_| "<stderr unavailable>".to_string());
             terminate_and_reap(child);
-            Err(format!(
-                "remote atp receiver exited before readiness; stderr: {}",
-                last_log_lines(&log, 8)
-            ))
+            Err(format!("{error}; stderr: {}", last_log_lines(&log, 8)))
         }
         Err(mpsc::RecvTimeoutError::Timeout) => {
             let _ = child.kill();
@@ -12679,6 +12730,48 @@ mod tests {
             tcp_receive_config(1024, true, true).max_active_connections,
             TransferConfig::default().max_active_connections
         );
+    }
+
+    #[test]
+    fn ssh_receiver_port_comes_from_the_selected_transport() {
+        for (transport, marker) in [
+            (Transport::Tcp, "tcp"),
+            (Transport::Rq, "rq control"),
+            (Transport::Quic, "quic"),
+        ] {
+            for endpoint in ["0.0.0.0:35219", "[::]:35219"] {
+                let line = format!("atp: {marker} listening on {endpoint}, dest /inbox");
+                assert_eq!(remote_ready_port(&line, transport, 0), Some(Ok(35219)));
+                assert_eq!(remote_ready_port(&line, transport, 35219), Some(Ok(35219)));
+                assert!(remote_ready_port(&line, transport, 8472).unwrap().is_err());
+            }
+        }
+        let rq = "atp: rq control listening on [::1]:4001 (udp on ::1), dest /inbox";
+        assert_eq!(remote_ready_port(rq, Transport::Rq, 0), Some(Ok(4001)));
+        assert_eq!(remote_ready_port(rq, Transport::Tcp, 0), None);
+        for line in [
+            "Welcome to the SSH server",
+            "atp: delta state sidecar listening on 127.0.0.1:8473",
+        ] {
+            assert_eq!(remote_ready_port(line, Transport::Tcp, 0), None);
+        }
+        for line in [
+            "atp.exe : atp: tcp listening on 127.0.0.1:8472, dest inbox",
+            r#"<S S="Error">atp: tcp listening on 127.0.0.1:8472, dest inbox</S>"#,
+        ] {
+            assert_eq!(remote_ready_port(line, Transport::Tcp, 0), Some(Ok(8472)));
+            assert_eq!(remote_ready_port(line, Transport::Tcp, 8472), Some(Ok(8472)));
+        }
+        let legacy = "atp: listening on 127.0.0.1:8472";
+        assert_eq!(
+            remote_ready_port(legacy, Transport::Tcp, 8472),
+            Some(Ok(8472))
+        );
+        assert_eq!(remote_ready_port(legacy, Transport::Tcp, 0), None);
+        for endpoint in ["127.0.0.1:0", "missing-port", "127.0.0.1:65536"] {
+            let line = format!("atp: tcp listening on {endpoint}, dest /inbox");
+            assert!(remote_ready_port(&line, Transport::Tcp, 0).unwrap().is_err());
+        }
     }
 
     #[test]
