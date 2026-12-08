@@ -4,7 +4,9 @@ use super::{Runtime, RuntimeBuilder};
 use crate::actor::{Actor, ManagedActorConfig, ManagedActorSpawnError};
 use crate::cx::macaroon::{CaveatPredicate, MacaroonToken};
 use crate::cx::{ChildRegionSpec, Cx, SpawnBatchError};
-use crate::gen_server::{CastOverflowPolicy, GenServer, Reply};
+use crate::gen_server::{
+    CastOverflowPolicy, GenServer, ManagedGenServerConfig, ManagedGenServerSpawnError, Reply,
+};
 use crate::runtime::{JoinError, SpawnError};
 use crate::security::key::AuthKey;
 use crate::supervision::{SupervisionConfig, SupervisionStrategy};
@@ -385,6 +387,30 @@ fn assert_native_service_refusals(cx: &Cx, expected: &SpawnError) {
             };
             assert_eq!(&error, expected);
         }
+        let factory_calls = Arc::clone(&factories);
+        let server_callbacks = Arc::clone(&callbacks);
+        let managed_server = cx.spawn_managed_gen_server(
+            move || {
+                factory_calls.fetch_add(1, Ordering::SeqCst);
+                ScopeServiceProbe::new(&server_callbacks)
+            },
+            ManagedGenServerConfig::new(
+                capacity,
+                SupervisionConfig::default(),
+                Budget::MINIMAL,
+            ),
+        );
+        if capacity == 0 {
+            assert!(matches!(
+                managed_server,
+                Err(ManagedGenServerSpawnError::InvalidMailboxCapacity)
+            ));
+        } else {
+            let Err(ManagedGenServerSpawnError::Spawn(error)) = managed_server else {
+                panic!("managed server must refuse before controller setup");
+            };
+            assert_eq!(&error, expected);
+        }
         assert_eq!(callbacks.load(Ordering::SeqCst), 0);
         assert_eq!(factories.load(Ordering::SeqCst), 0);
         assert_eq!(pending.as_ref().map(|pending| pending.count()), pending_before);
@@ -542,6 +568,67 @@ fn native_service_spawns_accept_valid_authority_and_preserve_legacy_mode() {
             assert_eq!(callbacks.load(Ordering::SeqCst), 10);
             assert!(runtime.is_quiescent());
         }
+    }
+}
+
+#[test]
+fn managed_server_does_not_widen_a_callers_region_scoped_authority() {
+    use crate::gen_server::{GenServerReadiness, GenServerReadyError};
+    use crate::supervision::ManagedSupervisorError;
+    use crate::types::Outcome;
+
+    for (current_thread, sharded) in MODES {
+        let key = AuthKey::from_seed(120);
+        let runtime = builder(current_thread, sharded)
+            .require_spawn_authorization(key.clone())
+            .build()
+            .unwrap();
+        let factories = Arc::new(AtomicUsize::new(0));
+        let callbacks = Arc::new(AtomicUsize::new(0));
+        runtime.block_on(async {
+            let root = Cx::current().unwrap();
+            let caller = root.clone().with_macaroon(token(&key, &root));
+            let factory_calls = Arc::clone(&factories);
+            let server_callbacks = Arc::clone(&callbacks);
+            let mut server = caller
+                .spawn_managed_gen_server(
+                    move || {
+                        factory_calls.fetch_add(1, Ordering::SeqCst);
+                        ScopeServiceProbe::new(&server_callbacks)
+                    },
+                    ManagedGenServerConfig::new(
+                        4,
+                        SupervisionConfig::default(),
+                        Budget::MINIMAL,
+                    ),
+                )
+                .unwrap();
+            let reference = server.server_ref();
+            let report = server.join(&root).await.unwrap();
+
+            // The caller's token admits the controller in its own region. It
+            // cannot grant authority to a distinct managed generation region.
+            assert!(matches!(
+                &report.supervision.outcome,
+                Outcome::Err(ManagedSupervisorError::Spawn(
+                    SpawnError::AuthorizationDenied { region, .. }
+                )) if *region != root.region_id()
+            ));
+            assert!(report.server.is_none());
+            assert!(report.task_outcome.is_ok());
+            assert!(report.supervision.region_outcome.is_some());
+            assert!(reference.is_closed());
+            assert_eq!(reference.readiness(), GenServerReadiness::Stopped);
+            assert!(matches!(
+                reference.wait_ready(&root).await,
+                Err(GenServerReadyError::Stopped)
+            ));
+        });
+        assert_eq!(factories.load(Ordering::SeqCst), 0);
+        assert_eq!(callbacks.load(Ordering::SeqCst), 0);
+        assert_eq!(Arc::strong_count(&factories), 1);
+        assert_eq!(Arc::strong_count(&callbacks), 1);
+        assert!(runtime.is_quiescent());
     }
 }
 

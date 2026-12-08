@@ -1385,3 +1385,775 @@ fn native_actor_graceful_drain_retires_secondary_panic_payloads_before_cleanup()
         }
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+mod managed_gen_server {
+    use super::*;
+    use asupersync::channel::mpsc;
+    use asupersync::cx::ChildRegion;
+    use asupersync::gen_server::{CastOverflowPolicy, GenServerReadiness, ManagedGenServerConfig};
+    use asupersync::runtime::RootDrainOutcome;
+    use asupersync::supervision::{BackoffStrategy, SupervisionConfig};
+    use asupersync::types::{Budget, CancelReason, Outcome};
+    use std::cell::Cell;
+    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+    use std::task::Poll;
+
+    type Setup =
+        Box<dyn FnOnce(Cx) -> Pin<Box<dyn Future<Output = ChildRegion> + Send>> + Send>;
+    type Hook = Box<dyn FnOnce(Cx) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
+    type Events = Arc<Mutex<Vec<(usize, &'static str, u64)>>>;
+
+    fn native<F, Fut>(scenario: F)
+    where
+        F: Fn(Cx) -> Fut + Copy + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let (send, receive) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                for workers in [1, 2] {
+                    for sharded in [false, true] {
+                        let builder = if workers == 1 {
+                            RuntimeBuilder::current_thread()
+                        } else {
+                            RuntimeBuilder::new().worker_threads(workers)
+                        };
+                        let runtime = builder.with_sharded_state(sharded).build().unwrap();
+                        // A live non-root task owns checked call obligations.
+                        in_child_region(&runtime, scenario);
+                        let drained = runtime.shutdown_drained(Duration::from_secs(5));
+                        assert_eq!(drained.outcome, RootDrainOutcome::Quiescent, "{drained:?}");
+                        assert_eq!(drained.live_tasks, 0);
+                        assert_eq!(drained.pending_spawns, 0);
+                        assert_eq!(drained.pending_obligations, 0);
+                        eprintln!(
+                            "MANAGED_GEN_SERVER workers={workers} sharded={sharded} \
+                             quiescent=true live_tasks=0 pending_spawns=0 pending_obligations=0"
+                        );
+                    }
+                }
+            }));
+            let _ = send.send(result);
+        });
+        let result = receive
+            .recv_timeout(Duration::from_secs(45))
+            .expect("managed GenServer lifecycle must finish");
+        thread.join().unwrap();
+        if let Err(payload) = result {
+            resume_unwind(payload);
+        }
+    }
+
+    // The witness is sent only after the real channel future returns Pending.
+    // No timer or self-wake substitutes for an actual parked lifecycle phase.
+    async fn pending_gate(mut gate: oneshot::Receiver<()>, entered: oneshot::Sender<()>) {
+        let mut wait = pin!(gate.recv_uninterruptible());
+        let mut entered = Some(entered);
+        poll_fn(|task| match wait.as_mut().poll(task) {
+            Poll::Pending => {
+                if let Some(entered) = entered.take() {
+                    entered.send_blocking(()).unwrap();
+                }
+                Poll::Pending
+            }
+            Poll::Ready(result) => {
+                assert!(entered.is_none(), "gate must first be observed Pending");
+                Poll::Ready(result)
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[derive(Debug)]
+    enum Request {
+        Crash,
+        Read(u64),
+    }
+
+    struct Probe {
+        generation: usize,
+        count: Cell<u64>,
+        events: Events,
+        setup: Option<Setup>,
+        startup: Option<Hook>,
+        stop: Option<Hook>,
+        cleanup: Option<ChildRegion>,
+        crash: Option<(oneshot::Receiver<()>, oneshot::Sender<()>)>,
+        identities: Arc<Mutex<Vec<(usize, TaskId, RegionId)>>>,
+    }
+
+    impl std::fmt::Debug for Probe {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("ManagedGenServerProbe")
+                .field("generation", &self.generation)
+                .field("count", &self.count.get())
+                .finish_non_exhaustive()
+        }
+    }
+
+    impl Probe {
+        fn new(generation: usize, events: Events) -> Self {
+            Self {
+                generation,
+                count: Cell::new(0),
+                events,
+                setup: None,
+                startup: None,
+                stop: None,
+                cleanup: None,
+                crash: None,
+                identities: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+    }
+
+    impl GenServer for Probe {
+        type Call = Request;
+        type Reply = (usize, u64);
+        type Cast = u64;
+        type Info = u64;
+
+        fn on_start(&mut self, cx: &Cx) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            let cx = cx.clone();
+            Box::pin(async move {
+                if let Some(setup) = self.setup.take() {
+                    self.cleanup = Some(setup(cx.clone()).await);
+                }
+                if let Some(startup) = self.startup.take() {
+                    startup(cx.clone()).await;
+                }
+                self.identities.lock().unwrap().push((
+                    self.generation,
+                    cx.task_id(),
+                    cx.region_id(),
+                ));
+            })
+        }
+
+        fn handle_call(
+            &mut self,
+            _cx: &Cx,
+            request: Request,
+            reply: Reply<Self::Reply>,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            Box::pin(async move {
+                match request {
+                    Request::Crash => {
+                        self.events
+                            .lock()
+                            .unwrap()
+                            .push((self.generation, "crash", 0));
+                        let (gate, entered) = self.crash.take().expect("one failing call");
+                        pending_gate(gate, entered).await;
+                        assert!(!reply.is_closed(), "failed caller still owns its receipt");
+                        // Keep the linear Reply alive across Pending and unwind.
+                        // Its destructor must abort, preserving this panic.
+                        panic!("managed GenServer handler panic");
+                    }
+                    Request::Read(label) => {
+                        self.events
+                            .lock()
+                            .unwrap()
+                            .push((self.generation, "read", label));
+                        assert!(matches!(
+                            reply.send((self.generation, self.count.get())),
+                            ReplyOutcome::Committed(_)
+                        ));
+                    }
+                }
+            })
+        }
+
+        fn handle_cast(
+            &mut self,
+            _cx: &Cx,
+            value: u64,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            self.count.set(self.count.get() + value);
+            self.events
+                .lock()
+                .unwrap()
+                .push((self.generation, "cast", value));
+            Box::pin(async {})
+        }
+
+        fn on_stop(&mut self, cx: &Cx) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            let stop = self.stop.take();
+            let cx = cx.clone();
+            Box::pin(async move {
+                if let Some(stop) = stop {
+                    stop(cx).await;
+                }
+            })
+        }
+
+        fn handle_info(
+            &mut self,
+            _cx: &Cx,
+            value: u64,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            self.count.set(self.count.get() + value);
+            self.events
+                .lock()
+                .unwrap()
+                .push((self.generation, "info", value));
+            Box::pin(async {})
+        }
+
+        fn cast_overflow_policy(&self) -> CastOverflowPolicy {
+            panic!("managed mailbox policy comes from explicit configuration")
+        }
+    }
+
+    fn config(restarts: u32) -> ManagedGenServerConfig {
+        ManagedGenServerConfig::new(
+            4,
+            SupervisionConfig::new(restarts, Duration::from_secs(60))
+                .with_backoff(BackoffStrategy::None),
+            Budget::INFINITE,
+        )
+    }
+
+    #[test]
+    fn restart_keeps_queued_calls_without_replay_and_waits_for_generation_cleanup() {
+        native(|cx| async move {
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let identities = Arc::new(Mutex::new(Vec::new()));
+            let starts = Arc::new(AtomicUsize::new(0));
+            let child_retired = Arc::new(AtomicBool::new(false));
+            let finalizer_retired = Arc::new(AtomicBool::new(false));
+            let (release_child, child_gate) = oneshot::channel();
+            let (child_cleaning, mut child_cleaning_rx) = oneshot::channel();
+            let (release_finalizer, finalizer_gate) = oneshot::channel();
+            let (finalizing, mut finalizing_rx) = oneshot::channel();
+            let child_done = Arc::clone(&child_retired);
+            let cleanup_child = Arc::clone(&child_retired);
+            let finalizer_done = Arc::clone(&finalizer_retired);
+            let mut setup: Option<Setup> = Some(Box::new(move |cx| {
+                Box::pin(async move {
+                    let region = cx
+                        .open_child_region(ChildRegionSpec::inherit())
+                        .await
+                        .unwrap();
+                    region
+                        .defer_async(async move {
+                            assert!(cleanup_child.load(Ordering::Acquire));
+                            pending_gate(finalizer_gate, finalizing).await;
+                            finalizer_done.store(true, Ordering::Release);
+                        })
+                        .await
+                        .unwrap();
+                    let (parked, mut parked_rx) = oneshot::channel();
+                    let (keep_alive, mut receiver) = mpsc::channel::<()>(1);
+                    let task = region
+                        .cx()
+                        .spawn(move |cx| async move {
+                            let _keep_alive = keep_alive;
+                            let mut receive = pin!(receiver.recv(&cx));
+                            poll_fn(|task| {
+                                assert!(receive.as_mut().poll(task).is_pending());
+                                Poll::Ready(())
+                            })
+                            .await;
+                            parked.send_blocking(()).unwrap();
+                            assert_eq!(receive.await, Err(mpsc::RecvError::Cancelled));
+                            pending_gate(child_gate, child_cleaning).await;
+                            child_done.store(true, Ordering::Release);
+                        })
+                        .unwrap();
+                    drop(task); // The region, not its observer, owns this child.
+                    parked_rx.recv_uninterruptible().await.unwrap();
+                    region
+                })
+            }));
+            let (release_crash, crash_gate) = oneshot::channel();
+            let (crashing, mut crashing_rx) = oneshot::channel();
+            let mut crash = Some((crash_gate, crashing));
+            let factories = Arc::clone(&starts);
+            let recorded = Arc::clone(&events);
+            let recorded_ids = Arc::clone(&identities);
+            let old_child = Arc::clone(&child_retired);
+            let old_finalizer = Arc::clone(&finalizer_retired);
+            // Both the factory and each server are Send but not Sync.
+            let attempt = Cell::new(0usize);
+            let mut handle = cx
+                .spawn_managed_gen_server(
+                    move || {
+                        attempt.set(attempt.get() + 1);
+                        let generation = attempt.get();
+                        if generation > 1 {
+                            assert!(old_child.load(Ordering::Acquire));
+                            assert!(old_finalizer.load(Ordering::Acquire));
+                        }
+                        factories.fetch_add(1, Ordering::AcqRel);
+                        let mut server = Probe::new(generation, Arc::clone(&recorded));
+                        server.identities = Arc::clone(&recorded_ids);
+                        server.setup = setup.take();
+                        server.crash = crash.take();
+                        server
+                    },
+                    config(2),
+                )
+                .unwrap();
+            let sender = handle.server_ref();
+            let first = handle.wait_ready(&cx).await.unwrap();
+            assert_eq!(first.generation, 1);
+            assert_eq!(first.phase, GenServerReadiness::Ready);
+            let first_id = identities.lock().unwrap()[0];
+            assert_ne!(first_id.1, handle.task_id());
+            assert_ne!(first_id.2, cx.region_id());
+
+            let mut failed = sender.begin_call(&cx, Request::Crash).await.unwrap();
+            crashing_rx.recv(&cx).await.unwrap();
+            assert!(!failed.is_finished());
+            sender.try_cast(7).unwrap();
+            let mut first_tail = sender.begin_call(&cx, Request::Read(11)).await.unwrap();
+            release_crash.send_blocking(()).unwrap();
+            assert!(matches!(
+                failed.wait(&cx).await,
+                Err(CallReceiptError::NoReply)
+            ));
+            assert!(matches!(failed.try_recv(), Err(CallReceiptError::Consumed)));
+            child_cleaning_rx.recv(&cx).await.unwrap();
+            assert_eq!(starts.load(Ordering::Acquire), 1);
+            assert_eq!(handle.readiness().phase, GenServerReadiness::Starting);
+            assert!(!sender.is_closed());
+            assert!(!child_retired.load(Ordering::Acquire));
+            assert!(!finalizer_retired.load(Ordering::Acquire));
+            assert!(!first_tail.is_finished());
+            let mut joining = Box::pin(handle.join(&cx));
+            poll_fn(|task| {
+                assert!(joining.as_mut().poll(task).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            drop(joining);
+
+            release_child.send_blocking(()).unwrap();
+            finalizing_rx.recv(&cx).await.unwrap();
+            assert!(child_retired.load(Ordering::Acquire));
+            assert_eq!(starts.load(Ordering::Acquire), 1);
+            assert!(!finalizer_retired.load(Ordering::Acquire));
+            assert!(!handle.is_finished());
+            sender.try_info(5).unwrap();
+            let mut second_tail = sender.begin_call(&cx, Request::Read(12)).await.unwrap();
+            release_finalizer.send_blocking(()).unwrap();
+            let second = handle
+                .wait_ready_after(&cx, first.generation)
+                .await
+                .unwrap();
+            assert_eq!(second.generation, 2);
+            assert_eq!(first_tail.wait(&cx).await.unwrap(), (2, 7));
+            assert_eq!(second_tail.wait(&cx).await.unwrap(), (2, 12));
+            let second_id = identities.lock().unwrap()[1];
+            assert_ne!(second_id.1, first_id.1);
+            assert_ne!(second_id.2, first_id.2);
+            assert_eq!(
+                &*events.lock().unwrap(),
+                &[
+                    (1, "crash", 0),
+                    (2, "cast", 7),
+                    (2, "read", 11),
+                    (2, "info", 5),
+                    (2, "read", 12),
+                ]
+            );
+            handle.stop();
+            let report = handle.join(&cx).await.unwrap();
+            assert!(report.task_outcome.is_ok());
+            assert!(matches!(report.supervision.outcome, Outcome::Ok(())));
+            assert_eq!(report.supervision.started, 2);
+            assert_eq!(report.supervision.joined, 2);
+            assert_eq!(report.supervision.restart_batches, 1);
+            assert_eq!(report.supervision.children[0].generation.number, 2);
+            assert!(report.supervision.children[0].region_outcome.is_some());
+            assert!(report.supervision.region_outcome.is_some());
+            let server = report.server.unwrap().unwrap();
+            assert_eq!(server.generation, 2);
+            assert_eq!(server.count.get(), 12);
+            assert!(sender.is_closed());
+            assert_eq!(handle.readiness().phase, GenServerReadiness::Stopped);
+            assert!(matches!(
+                handle.join(&cx).await,
+                Err(JoinError::PolledAfterCompletion)
+            ));
+        });
+    }
+
+    #[test]
+    fn failed_cleanup_forbids_replacement_and_preserves_the_failed_call() {
+        native(|cx| async move {
+            // Cleanup failure mandates parent escalation even under Stop.
+            // Isolate that parent so the observing scenario keeps its own Cx.
+            let parent = cx
+                .open_child_region(ChildRegionSpec::inherit())
+                .await
+                .unwrap();
+            let finalizer_ran = Arc::new(AtomicBool::new(false));
+            let cleanup_ran = Arc::clone(&finalizer_ran);
+            let mut setup: Option<Setup> = Some(Box::new(move |cx| {
+                Box::pin(async move {
+                    let region = cx
+                        .open_child_region(ChildRegionSpec::inherit())
+                        .await
+                        .unwrap();
+                    region
+                        .defer_async(async move {
+                            cleanup_ran.store(true, Ordering::Release);
+                            panic!("managed GenServer finalizer panic");
+                        })
+                        .await
+                        .unwrap();
+                    region
+                })
+            }));
+            let (release, gate) = oneshot::channel();
+            let (entered, mut entered_rx) = oneshot::channel();
+            let mut crash = Some((gate, entered));
+            let starts = Arc::new(AtomicUsize::new(0));
+            let factories = Arc::clone(&starts);
+            let mut handle = parent
+                .cx()
+                .spawn_managed_gen_server(
+                    move || {
+                        let generation = factories.fetch_add(1, Ordering::AcqRel) + 1;
+                        let mut server = Probe::new(generation, Arc::new(Mutex::new(Vec::new())));
+                        server.setup = setup.take();
+                        server.crash = crash.take();
+                        server
+                    },
+                    config(5),
+                )
+                .unwrap();
+            let sender = handle.server_ref();
+            handle.wait_ready(&cx).await.unwrap();
+            let mut failed = sender.begin_call(&cx, Request::Crash).await.unwrap();
+            entered_rx.recv(&cx).await.unwrap();
+            release.send_blocking(()).unwrap();
+            assert!(matches!(
+                failed.wait(&cx).await,
+                Err(CallReceiptError::NoReply)
+            ));
+            let report = handle.join(&cx).await.unwrap();
+            assert!(finalizer_ran.load(Ordering::Acquire));
+            assert_eq!(starts.load(Ordering::Acquire), 1);
+            assert_eq!(report.supervision.started, 1);
+            assert_eq!(report.supervision.joined, 1);
+            assert_eq!(report.supervision.restart_batches, 0);
+            assert_eq!(report.supervision.escalations, 1);
+            assert!(matches!(
+                report.supervision.outcome,
+                Outcome::Panicked(ref panic)
+                    if panic.message() == "managed GenServer finalizer panic"
+            ));
+            assert!(matches!(
+                report.supervision.children[0].cleanup_outcome,
+                Some(Outcome::Panicked(ref panic))
+                    if panic.message() == "managed GenServer finalizer panic"
+            ));
+            assert!(report.supervision.children[0].region_outcome.is_some());
+            assert!(report.supervision.region_outcome.is_some());
+            assert!(matches!(
+                report.server,
+                Some(Err(JoinError::Panicked(ref panic)))
+                    if panic.message() == "managed GenServer handler panic"
+            ));
+            assert!(sender.is_closed());
+            assert_eq!(handle.readiness().phase, GenServerReadiness::Stopped);
+            parent.close().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn abort_and_parent_cancellation_during_startup_wait_for_async_cleanup() {
+        native(|cx| async move {
+            for cancel_parent in [false, true] {
+                let parent = cx
+                    .open_child_region(ChildRegionSpec::inherit())
+                    .await
+                    .unwrap();
+                let (entered, mut entered_rx) = oneshot::channel();
+                let (cleaning, mut cleaning_rx) = oneshot::channel();
+                let (release, gate) = oneshot::channel();
+                let retired = Arc::new(AtomicBool::new(false));
+                let init_retired = Arc::clone(&retired);
+                let mut startup: Option<Hook> = Some(Box::new(move |cx| {
+                    Box::pin(async move {
+                        let (keep_alive, mut receiver) = mpsc::channel::<()>(1);
+                        let _keep_alive = keep_alive;
+                        let mut receive = pin!(receiver.recv(&cx));
+                        poll_fn(|task| {
+                            assert!(receive.as_mut().poll(task).is_pending());
+                            Poll::Ready(())
+                        })
+                        .await;
+                        entered.send_blocking(()).unwrap();
+                        assert_eq!(receive.await, Err(mpsc::RecvError::Cancelled));
+                        assert!(cx.checkpoint().is_err());
+                        assert_eq!(cx.cancel_reason().unwrap().kind, CancelKind::User);
+                        pending_gate(gate, cleaning).await;
+                        init_retired.store(true, Ordering::Release);
+                    })
+                }));
+                let stopped = Arc::new(AtomicBool::new(false));
+                let stopped_by_hook = Arc::clone(&stopped);
+                let mut stop: Option<Hook> = Some(Box::new(move |cx| {
+                    Box::pin(async move {
+                        assert!(
+                            cx.checkpoint().is_ok(),
+                            "stop hook retains cleanup masking"
+                        );
+                        stopped_by_hook.store(true, Ordering::Release);
+                    })
+                }));
+                let starts = Arc::new(AtomicUsize::new(0));
+                let factories = Arc::clone(&starts);
+                let events = Arc::new(Mutex::new(Vec::new()));
+                let recorded = Arc::clone(&events);
+                let mut handle = parent
+                    .cx()
+                    .spawn_managed_gen_server(
+                        move || {
+                            let generation = factories.fetch_add(1, Ordering::AcqRel) + 1;
+                            let mut server = Probe::new(generation, Arc::clone(&recorded));
+                            server.startup = startup.take();
+                            server.stop = stop.take();
+                            server
+                        },
+                        config(5),
+                    )
+                    .unwrap();
+                let sender = handle.server_ref();
+                entered_rx.recv(&cx).await.unwrap();
+                assert_eq!(handle.readiness().phase, GenServerReadiness::Starting);
+                sender.try_cast(99).unwrap();
+                let mut queued = sender.begin_call(&cx, Request::Read(9)).await.unwrap();
+                if cancel_parent {
+                    parent
+                        .cancel(CancelReason::user("cancel managed server parent"))
+                        .unwrap();
+                } else {
+                    handle.abort();
+                }
+                cleaning_rx.recv(&cx).await.unwrap();
+                assert!(!retired.load(Ordering::Acquire));
+                assert!(!stopped.load(Ordering::Acquire));
+                assert!(!handle.is_finished());
+                assert_eq!(starts.load(Ordering::Acquire), 1);
+                let mut joining = Box::pin(handle.join(&cx));
+                poll_fn(|task| {
+                    assert!(joining.as_mut().poll(task).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                drop(joining);
+                release.send_blocking(()).unwrap();
+                assert!(matches!(
+                    queued.wait(&cx).await,
+                    Err(CallReceiptError::NoReply)
+                ));
+                let report = handle.join(&cx).await.unwrap();
+                assert!(retired.load(Ordering::Acquire));
+                assert!(stopped.load(Ordering::Acquire));
+                assert_eq!(starts.load(Ordering::Acquire), 1);
+                assert_eq!(report.supervision.started, 1);
+                assert_eq!(report.supervision.joined, 1);
+                assert_eq!(report.supervision.restart_batches, 0);
+                assert!(matches!(
+                    report.supervision.outcome,
+                    Outcome::Cancelled(ref reason) if reason.kind == CancelKind::User
+                ));
+                assert!(
+                    report.task_outcome.is_ok(),
+                    "the running controller acknowledges cancellation before publishing its report"
+                );
+                assert!(
+                    matches!(report.server, Some(Ok(_))),
+                    "server cleanup result remains separate from controller cancellation"
+                );
+                assert!(report.supervision.children[0].region_outcome.is_some());
+                assert!(report.supervision.region_outcome.is_some());
+                assert!(
+                    events.lock().unwrap().is_empty(),
+                    "abort must discard queued work"
+                );
+                assert!(sender.is_closed());
+                parent.close().await.unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn graceful_stop_during_startup_finishes_accepted_calls_and_casts() {
+        native(|cx| async move {
+            let (entered, mut entered_rx) = oneshot::channel();
+            let (release, gate) = oneshot::channel();
+            let mut startup: Option<Hook> = Some(Box::new(move |cx| {
+                Box::pin(async move {
+                    pending_gate(gate, entered).await;
+                    assert!(cx.checkpoint().is_ok(), "graceful stop does not cancel init");
+                })
+            }));
+            let stopped = Arc::new(AtomicBool::new(false));
+            let stopped_by_hook = Arc::clone(&stopped);
+            let mut stop: Option<Hook> = Some(Box::new(move |cx| {
+                Box::pin(async move {
+                    assert!(cx.checkpoint().is_ok());
+                    stopped_by_hook.store(true, Ordering::Release);
+                })
+            }));
+            let starts = Arc::new(AtomicUsize::new(0));
+            let factories = Arc::clone(&starts);
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let recorded = Arc::clone(&events);
+            let mut handle = cx
+                .spawn_managed_gen_server(
+                    move || {
+                        let generation = factories.fetch_add(1, Ordering::AcqRel) + 1;
+                        let mut server = Probe::new(generation, Arc::clone(&recorded));
+                        server.startup = startup.take();
+                        server.stop = stop.take();
+                        server
+                    },
+                    config(5),
+                )
+                .unwrap();
+            let sender = handle.server_ref();
+            entered_rx.recv(&cx).await.unwrap();
+            sender.try_cast(7).unwrap();
+            let mut queued = sender.begin_call(&cx, Request::Read(1)).await.unwrap();
+            handle.stop();
+            assert!(sender.is_closed());
+            let mut joining = Box::pin(handle.join(&cx));
+            poll_fn(|task| {
+                assert!(joining.as_mut().poll(task).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            drop(joining);
+            assert!(!stopped.load(Ordering::Acquire));
+            release.send_blocking(()).unwrap();
+            assert_eq!(queued.wait(&cx).await.unwrap(), (1, 7));
+            let report = handle.join(&cx).await.unwrap();
+            assert_eq!(starts.load(Ordering::Acquire), 1);
+            assert!(stopped.load(Ordering::Acquire));
+            assert!(report.task_outcome.is_ok());
+            assert!(matches!(report.supervision.outcome, Outcome::Ok(())));
+            assert_eq!(report.supervision.started, 1);
+            assert_eq!(report.supervision.joined, 1);
+            assert_eq!(report.supervision.restart_batches, 0);
+            assert_eq!(report.server.unwrap().unwrap().count.get(), 7);
+            assert_eq!(
+                &*events.lock().unwrap(),
+                &[(1, "cast", 7), (1, "read", 1)]
+            );
+        });
+    }
+
+    #[test]
+    fn stop_and_abort_wake_actual_restart_backoff_without_another_factory() {
+        native(|cx| async move {
+            for abort in [false, true] {
+                let driver = cx.timer_driver().expect("native timer driver");
+                let timers_before = driver.pending_count();
+                let mut settings = config(5);
+                settings.supervision.backoff = BackoffStrategy::Fixed(Duration::from_secs(3600));
+                let starts = Arc::new(AtomicUsize::new(0));
+                let factories = Arc::clone(&starts);
+                let mut handle = cx
+                    .spawn_managed_gen_server(
+                        move || -> Probe {
+                            factories.fetch_add(1, Ordering::AcqRel);
+                            panic!("managed GenServer factory panic");
+                        },
+                        settings,
+                    )
+                    .unwrap();
+                let sender = handle.server_ref();
+                assert!(
+                    yield_until(|| {
+                        starts.load(Ordering::Acquire) == 1
+                            && driver.pending_count() > timers_before
+                            && driver.next_deadline().is_some_and(|deadline| {
+                                deadline > driver.now().saturating_add_nanos(1_800_000_000_000)
+                            })
+                    })
+                    .await,
+                    "actual hour-long restart timer must be registered"
+                );
+                assert!(!handle.is_finished());
+                assert_eq!(handle.readiness().phase, GenServerReadiness::Starting);
+                if abort {
+                    handle.abort();
+                } else {
+                    handle.stop();
+                }
+                let report = handle.join(&cx).await.unwrap();
+                assert_eq!(starts.load(Ordering::Acquire), 1);
+                assert_eq!(report.supervision.started, 1);
+                assert_eq!(report.supervision.joined, 1);
+                assert!(matches!(report.supervision.outcome, Outcome::Cancelled(_)));
+                assert!(
+                    report.task_outcome.is_ok(),
+                    "backoff cancellation is acknowledged before controller retirement"
+                );
+                assert!(matches!(
+                    report.server,
+                    Some(Err(JoinError::Panicked(ref panic)))
+                        if panic.message() == "managed GenServer factory panic"
+                ));
+                assert_eq!(driver.pending_count(), timers_before, "backoff timer retired");
+                assert!(sender.is_closed());
+                assert_eq!(handle.readiness().phase, GenServerReadiness::Stopped);
+            }
+        });
+    }
+
+    #[test]
+    fn configured_cast_eviction_never_discards_a_queued_call() {
+        native(|cx| async move {
+            let (entered, mut entered_rx) = oneshot::channel();
+            let (release, gate) = oneshot::channel();
+            let mut startup: Option<Hook> =
+                Some(Box::new(move |_| Box::pin(pending_gate(gate, entered))));
+            let mut settings = config(1).with_cast_overflow_policy(CastOverflowPolicy::DropOldest);
+            settings.mailbox_capacity = 3;
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let recorded = Arc::clone(&events);
+            let mut handle = cx
+                .spawn_managed_gen_server(
+                    move || {
+                        let mut server = Probe::new(1, Arc::clone(&recorded));
+                        server.startup = startup.take();
+                        server
+                    },
+                    settings,
+                )
+                .unwrap();
+            let sender = handle.server_ref();
+            entered_rx.recv(&cx).await.unwrap();
+            let mut queued = sender.begin_call(&cx, Request::Read(1)).await.unwrap();
+            sender.try_cast(1).unwrap();
+            sender.try_cast(2).unwrap();
+            sender.try_cast(3).unwrap();
+            assert_eq!(sender.evicted_count(), 1);
+            assert!(!queued.is_finished());
+            release.send_blocking(()).unwrap();
+            handle.wait_ready(&cx).await.unwrap();
+            assert_eq!(queued.wait(&cx).await.unwrap(), (1, 0));
+            handle.stop();
+            let report = handle.join(&cx).await.unwrap();
+            assert!(report.task_outcome.is_ok());
+            assert!(matches!(report.supervision.outcome, Outcome::Ok(())));
+            assert_eq!(report.server.unwrap().unwrap().count.get(), 5);
+            assert_eq!(
+                &*events.lock().unwrap(),
+                &[(1, "read", 1), (1, "cast", 2), (1, "cast", 3)]
+            );
+            assert_eq!(sender.evicted_count(), 1);
+            assert!(sender.is_closed());
+        });
+    }
+}

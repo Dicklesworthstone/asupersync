@@ -112,6 +112,15 @@ artifacts.
 
 ### Added
 
+- **Managed GenServers own each restart generation.**
+  `Cx::spawn_managed_gen_server` composes the existing managed supervisor with
+  a stable bounded request/reply mailbox. A replacement waits for the previous
+  instance's descendants and finalizers; failed cleanup prevents restart.
+  Queued calls, casts, and info survive a crash, while a consumed request is
+  never replayed. Generation-aware readiness, graceful stop, subtree abort,
+  and independent server/controller/cleanup outcomes are exposed through the
+  managed handle. Mailbox overflow policy is explicit and stable. Each actual
+  region retains the existing capability and strict authorization checks.
 - **Owned child-region close exposes recorded failures.**
   `ChildRegion::close_with_result` returns a `ChildRegionCompletion` after
   actual quiescence, retaining the runtime aggregate, finalizer/cleanup

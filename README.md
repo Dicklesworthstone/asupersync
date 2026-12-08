@@ -2336,6 +2336,49 @@ deterministic lab runtime.
 | Registry | Names as leases: reserve/commit or abort; dropping an unresolved lease panics (the lease is not yet a runtime-ledger obligation, so region close does not wait for it) |
 | call/cast | Request/response and mailbox protocols with bounded drain on cancel |
 
+### Managed GenServer generations
+
+`Cx::spawn_managed_gen_server(factory, config)` runs a request/reply service
+under the existing managed supervisor. Every instance has its own region.
+After a handler or initialization panic, the supervisor joins the failed
+instance, drains its descendants, and runs its finalizers before applying the
+restart policy. Failed cleanup prevents replacement.
+
+The handle's `server_ref()` remains usable across replacements. Its bounded
+mailbox retains queued calls, casts, and info messages. A request already taken
+by a failed handler is **not replayed**: its unfinished reply is aborted, and
+the caller observes `NoReply`. Use `begin_call` when reply observation itself
+must survive cancellation without submitting the request again. Callers still
+need a non-root region for reply obligations.
+
+```rust,ignore
+let config = ManagedGenServerConfig::new(
+    64, SupervisionConfig::default(), Budget::MINIMAL,
+);
+let mut service = cx.spawn_managed_gen_server(Counter::new, config)?;
+let reference = service.server_ref();
+let ready = service.wait_ready(&cx).await?;
+let reply = reference.call(&cx, Request::Total).await?;
+// After a failure, wait_ready_after(&cx, ready.generation) observes a replacement.
+service.stop();
+let report = service.join(&cx).await?;
+```
+
+Inspect `report.server`, `report.supervision`, and `report.task_outcome`
+separately: a returned server value alone does not establish successful
+cleanup. Graceful stop lets an active instance finish accepted work; stopping
+between instances aborts queued replies. Abort cancels the whole managed
+subtree. Both preserve ownership until the controller's join completes.
+`ManagedGenServerConfig::with_cast_overflow_policy` selects one policy for the
+stable mailbox, overriding the individual instance's policy hook; factories
+are invoked only in their admitted generation task.
+
+The adapter does not mint spawn authority for its generated child regions.
+With strict spawn authorization enabled, a token naming only the caller's
+region can admit the controller but cannot authorize a distinct generation
+region. That refusal is retained in the supervisor report, without invoking
+the server factory or widening the token's authority.
+
 ### Why Spork Is Strictly Stronger
 
 - Determinism: the lab runtime makes OTP-style debugging reproducible (seeded schedules, trace capture/replay, schedule exploration).

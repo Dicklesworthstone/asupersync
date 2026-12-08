@@ -25,6 +25,13 @@
 //! affects only that observation; the server and its terminal result remain
 //! owned by their existing handles and region.
 //!
+//! [`Cx::spawn_managed_gen_server`] retains a stable mailbox across supervised
+//! replacements. Each instance owns a separate region: descendants and
+//! finalizers must retire before a replacement starts. Queued calls, casts and
+//! info survive a handler panic, but a consumed request is never replayed.
+//! [`ManagedGenServerHandle::wait_ready_after`] observes a later initialized
+//! generation, and its join returns independent server and cleanup outcomes.
+//!
 //! # Callers must run in a non-root region
 //!
 //! A call reserves its reply permit as an obligation token scoped to the
@@ -81,7 +88,7 @@
 //! }
 //! ```
 
-use crate::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use crate::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -96,6 +103,7 @@ use crate::cx::Cx;
 use crate::monitor::{DownNotification, DownReason};
 use crate::obligation::graded::{AbortedProof, CommittedProof, SendPermit};
 use crate::runtime::{JoinError, SpawnError};
+use crate::types::task_context::{CancelWakeEffects, CancelWaker};
 use crate::types::{Budget, CancelReason, CxInner, Outcome, TaskId, Time};
 
 // ============================================================================
@@ -1031,6 +1039,7 @@ struct GenServerInitialization {
     finished: bool,
     ready: bool,
     panic: Option<crate::types::PanicPayload>,
+    managed_generation: u64,
 }
 
 impl GenServerStateCell {
@@ -1074,6 +1083,84 @@ impl GenServerStateCell {
         let mut initialization = self.initialization.lock();
         if !initialization.finished && initialization.panic.is_none() {
             initialization.panic = Some(panic.clone());
+        }
+    }
+
+    fn begin_managed_initialization(&self, generation: u64) {
+        {
+            let mut initialization = self.initialization.lock();
+            initialization.finished = false;
+            initialization.ready = false;
+            initialization.panic = None;
+            initialization.managed_generation = generation;
+        }
+        self.notify_readiness();
+    }
+
+    fn clear_managed_readiness(&self) {
+        self.initialization.lock().ready = false;
+        self.notify_readiness();
+    }
+
+    fn managed_readiness(&self) -> ManagedGenServerReadiness {
+        let initialization = self.initialization.lock();
+        let phase = match self.load() {
+            ActorState::Stopping | ActorState::Stopped => GenServerReadiness::Stopped,
+            ActorState::Running if initialization.ready => GenServerReadiness::Ready,
+            ActorState::Created | ActorState::Running => GenServerReadiness::Starting,
+        };
+        ManagedGenServerReadiness {
+            generation: initialization.managed_generation,
+            phase,
+        }
+    }
+
+    async fn wait_managed_ready(
+        &self,
+        cx: &Cx,
+        after: Option<u64>,
+    ) -> Result<ManagedGenServerReadiness, GenServerReadyError> {
+        use std::task::Poll;
+
+        let mut cancellation = crate::channel::OwnedCancelRegistration::new(cx.clone());
+        loop {
+            let mut changed = std::pin::pin!(self.readiness_changed.notified());
+            let mut timer = cx
+                .budget()
+                .deadline
+                .filter(|deadline| *deadline > cx.now())
+                .map(|deadline| Box::pin(cx.sleep_until_on_clock(deadline)));
+            let result = std::future::poll_fn(|task| {
+                cancellation.refresh(task.waker());
+                let notified = changed.as_mut().poll(task).is_ready();
+                let readiness = self.managed_readiness();
+                if readiness.phase == GenServerReadiness::Stopped {
+                    return Poll::Ready(Some(Err(GenServerReadyError::Stopped)));
+                }
+                if readiness.phase == GenServerReadiness::Ready
+                    && after.is_none_or(|generation| readiness.generation > generation)
+                {
+                    return Poll::Ready(Some(Ok(readiness)));
+                }
+                if cx.checkpoint().is_err() {
+                    let reason = cx
+                        .cancel_reason()
+                        .unwrap_or_else(CancelReason::parent_cancelled);
+                    return Poll::Ready(Some(Err(GenServerReadyError::Cancelled(reason))));
+                }
+                if notified
+                    || timer
+                        .as_mut()
+                        .is_some_and(|timer| timer.as_mut().poll_deadline(task).is_ready())
+                {
+                    return Poll::Ready(None);
+                }
+                Poll::Pending
+            })
+            .await;
+            if let Some(result) = result {
+                return result;
+            }
         }
     }
 
@@ -2949,6 +3036,695 @@ impl Cx {
             system,
             task: Some(task),
             task_exit: None,
+        })
+    }
+}
+
+// ============================================================================
+// Managed GenServers: one owned region per restart generation
+// ============================================================================
+
+/// Explicit mailbox and lifecycle limits for [`Cx::spawn_managed_gen_server`].
+#[derive(Debug, Clone)]
+pub struct ManagedGenServerConfig {
+    /// The bounded mailbox retained across successive server instances.
+    pub mailbox_capacity: usize,
+    /// Existing restart intensity, backoff, escalation and storm policy.
+    /// There is one child, so sibling restart strategies select only this server.
+    pub supervision: crate::supervision::SupervisionConfig,
+    /// Generation drain budget; arbitrary futures are not forcibly dropped.
+    pub shutdown_budget: Budget,
+    /// Optional controller-region budget, met with the parent's envelope.
+    pub budget: Option<Budget>,
+    /// Stable policy for every reference and generation.
+    ///
+    /// This explicit setting overrides [`GenServer::cast_overflow_policy`],
+    /// which the managed adapter does not call. A factory is invoked only
+    /// inside its generation task, after the reference is already available.
+    pub cast_overflow_policy: CastOverflowPolicy,
+}
+
+impl ManagedGenServerConfig {
+    /// Select a mailbox, restart policy and explicit generation cleanup budget.
+    /// Cast overflow defaults to [`CastOverflowPolicy::Reject`].
+    #[must_use]
+    pub fn new(
+        mailbox_capacity: usize,
+        supervision: crate::supervision::SupervisionConfig,
+        shutdown_budget: Budget,
+    ) -> Self {
+        Self {
+            mailbox_capacity,
+            supervision,
+            shutdown_budget,
+            budget: None,
+            cast_overflow_policy: CastOverflowPolicy::Reject,
+        }
+    }
+
+    /// Tighten the managed supervisor's region budget.
+    #[must_use]
+    pub const fn with_budget(mut self, budget: Budget) -> Self {
+        self.budget = Some(budget);
+        self
+    }
+
+    /// Set the reference's cast overflow policy for the entire managed service.
+    #[must_use]
+    pub const fn with_cast_overflow_policy(mut self, policy: CastOverflowPolicy) -> Self {
+        self.cast_overflow_policy = policy;
+        self
+    }
+}
+
+/// Immediate refusal before a managed GenServer controller is submitted.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum ManagedGenServerSpawnError {
+    /// A stable mailbox must contain at least one slot.
+    InvalidMailboxCapacity,
+    /// The existing managed supervisor rejected its configuration.
+    Configuration(crate::supervision::ManagedSupervisorBindError),
+    /// The caller could not submit the controller task.
+    Spawn(SpawnError),
+}
+
+impl std::fmt::Display for ManagedGenServerSpawnError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidMailboxCapacity => {
+                f.write_str("managed GenServer mailbox capacity is zero")
+            }
+            Self::Configuration(error) => write!(f, "managed GenServer configuration: {error:?}"),
+            Self::Spawn(error) => write!(f, "managed GenServer controller submission: {error:?}"),
+        }
+    }
+}
+
+impl std::error::Error for ManagedGenServerSpawnError {}
+
+/// Initialization snapshot for one managed GenServer, not a lifetime lease.
+///
+/// A ready instance may stop or panic immediately after this observation.
+/// During restart cleanup and backoff, the last attempt's number remains
+/// visible with phase [`GenServerReadiness::Starting`]. A transient startup
+/// panic does not make readiness permanently failed; the join report retains
+/// the terminal server and supervisor outcomes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ManagedGenServerReadiness {
+    /// Admitted generation number; zero means no generation has entered yet.
+    pub generation: u64,
+    /// Current availability: Starting, Ready, or permanently Stopped.
+    /// The managed adapter does not publish the single-instance Failed phase.
+    pub phase: GenServerReadiness,
+}
+
+/// Server state and independent controller/region outcomes after terminal join.
+///
+/// A returned server is not evidence of successful cleanup. Inspect the
+/// supervisor report's generation-region and cleanup outcomes together with
+/// `task_outcome`. Failed close never establishes subtree quiescence.
+#[derive(Debug)]
+#[must_use = "inspect server, supervisor and controller outcomes separately"]
+pub struct ManagedGenServerReport<S: GenServer> {
+    /// Latest server-loop or factory result; None means neither completed.
+    /// A panic remains available if stop suppresses a replacement factory.
+    /// Earlier generation results are not retained as an unbounded history.
+    pub server: Option<Result<S, JoinError>>,
+    /// Full bounded managed report, including actual generation identities.
+    pub supervision: crate::supervision::ManagedSupervisorReport<()>,
+    /// The controller task's own terminal classification and retirement.
+    pub task_outcome: Result<(), JoinError>,
+}
+
+struct ManagedGenServerShared<S: GenServer> {
+    sender: mpsc::Sender<Envelope<S>>,
+    state: Arc<GenServerStateCell>,
+    system: Arc<SystemLane<S>>,
+    overflow_policy: CastOverflowPolicy,
+    evicted_count: Arc<AtomicU64>,
+    latest: parking_lot::Mutex<Option<Result<S, JoinError>>>,
+    active: AtomicBool,
+    stop_requested: AtomicBool,
+    stop_waker: parking_lot::Mutex<Option<Arc<CancelWaker>>>,
+}
+
+impl<S: GenServer> ManagedGenServerShared<S> {
+    fn register_stop_waker(&self, waker: &std::task::Waker) {
+        if self
+            .stop_waker
+            .lock()
+            .as_ref()
+            .is_some_and(|current| current.will_wake(waker))
+        {
+            return;
+        }
+        // RawWaker clone and final-drop callbacks run outside the slot lock.
+        let incoming = Arc::new(CancelWaker::new(waker.clone()));
+        let retired = {
+            let mut slot = self.stop_waker.lock();
+            if slot
+                .as_ref()
+                .is_some_and(|current| current.will_wake(waker))
+            {
+                Some(incoming)
+            } else {
+                slot.replace(incoming)
+            }
+        };
+        CancelWakeEffects::new(retired.into_iter().collect()).retire_without_dispatch();
+    }
+
+    fn controller_wake(&self) -> CancelWakeEffects {
+        let waiter = self.stop_waker.lock().take();
+        CancelWakeEffects::new(waiter.into_iter().collect())
+    }
+
+    fn stop_needs_controller_cancel(&self) -> bool {
+        self.stop_requested.load(Ordering::Acquire)
+            && !self.active.load(Ordering::Acquire)
+            && !self.latest.lock().as_ref().is_some_and(Result::is_ok)
+    }
+
+    fn seal_inputs(&self) {
+        let _notify = GenServerReadinessNotification(&self.state);
+        self.system.seal_has_pending();
+        self.sender.close_receiver();
+    }
+
+    fn publish(&self, result: Result<S, JoinError>) {
+        let previous = self.latest.lock().replace(result);
+        // A server or user capture must never be destroyed under this lock.
+        drop(previous);
+    }
+}
+
+impl<S: GenServer> Drop for ManagedGenServerShared<S> {
+    fn drop(&mut self) {
+        let waiter = self.stop_waker.get_mut().take();
+        CancelWakeEffects::new(waiter.into_iter().collect()).retire_without_dispatch();
+    }
+}
+
+struct ManagedGenServerSlot<S: GenServer, F> {
+    factory: Option<F>,
+    cell: Option<GenServerCell<S>>,
+    generation: Option<crate::supervision::ManagedGeneration>,
+    retired: bool,
+}
+
+struct ManagedGenServerOwner<S: GenServer, F> {
+    shared: Arc<ManagedGenServerShared<S>>,
+    slot: parking_lot::Mutex<ManagedGenServerSlot<S, F>>,
+}
+
+impl<S: GenServer, F> ManagedGenServerOwner<S, F> {
+    fn retire(&self) {
+        let (cell, factory) = {
+            let mut slot = self.slot.lock();
+            slot.retired = true;
+            (slot.cell.take(), slot.factory.take())
+        };
+        self.shared.state.request_stop();
+        let effects = self.shared.controller_wake();
+        contain_disposal(|| {
+            dispatch_actor_shutdown_wakes(effects, || self.shared.seal_inputs());
+        });
+        self.shared.state.store(ActorState::Stopped);
+        self.shared.state.notify_readiness();
+        // Cell drop explicitly aborts queued reply permits, independently of
+        // panicking request destructors. No caller is stranded by retirement.
+        contain_disposal(|| drop(cell));
+        // The managed retired-hook boundary classifies a factory-drop panic.
+        // The factory Drop fallback contains it if no controller can report it.
+        drop(factory);
+    }
+
+    fn begin(
+        self: &Arc<Self>,
+        cx: &Cx,
+        generation: crate::supervision::ManagedGeneration,
+    ) -> Result<ManagedGenServerGeneration<S, F>, crate::types::PanicPayload> {
+        let (factory, cell) = {
+            let mut slot = self.slot.lock();
+            if slot.retired
+                || slot.factory.is_none()
+                || slot.cell.is_none()
+                || generation.task != cx.task_id()
+                || generation.region != cx.region_id()
+                || slot
+                    .generation
+                    .is_some_and(|previous| generation.number <= previous.number)
+            {
+                return Err(crate::types::PanicPayload::new(
+                    "invalid or overlapping managed GenServer generation",
+                ));
+            }
+            slot.generation = Some(generation);
+            self.shared.active.store(true, Ordering::Release);
+            (slot.factory.take(), slot.cell.take())
+        };
+        Ok(ManagedGenServerGeneration {
+            owner: Arc::clone(self),
+            factory,
+            cell,
+        })
+    }
+}
+
+// Returning the receiver is synchronous ownership bookkeeping. Only the
+// existing supervisor decides when the prior task, descendants and finalizers
+// have actually retired and another generation may acquire it.
+struct ManagedGenServerGeneration<S: GenServer, F> {
+    owner: Arc<ManagedGenServerOwner<S, F>>,
+    factory: Option<F>,
+    cell: Option<GenServerCell<S>>,
+}
+
+impl<S: GenServer, F> Drop for ManagedGenServerGeneration<S, F> {
+    fn drop(&mut self) {
+        self.owner.shared.state.clear_managed_readiness();
+        let retired = {
+            let mut slot = self.owner.slot.lock();
+            if slot.retired {
+                true
+            } else {
+                slot.factory = self.factory.take();
+                slot.cell = self.cell.take();
+                false
+            }
+        };
+        self.owner.shared.active.store(false, Ordering::Release);
+        self.owner.shared.controller_wake().dispatch();
+        if retired {
+            contain_disposal(|| drop(self.cell.take()));
+            contain_disposal(|| drop(self.factory.take()));
+        }
+    }
+}
+
+struct ManagedGenServerFactory<S: GenServer, F>(Arc<ManagedGenServerOwner<S, F>>);
+
+impl<S: GenServer, F> Drop for ManagedGenServerFactory<S, F> {
+    fn drop(&mut self) {
+        // Also withdraw admission if submission is refused or the controller
+        // is abandoned before its asynchronous retirement hook can run.
+        contain_disposal(|| self.0.retire());
+    }
+}
+
+impl<S, F> crate::supervision::ManagedChildFactory<()> for ManagedGenServerFactory<S, F>
+where
+    S: GenServer,
+    F: FnMut() -> S + Send + 'static,
+{
+    fn start(
+        &self,
+        cx: Cx,
+        identity: crate::supervision::ManagedGeneration,
+    ) -> crate::supervision::ManagedChildFuture<()> {
+        let owner = Arc::clone(&self.0);
+        Box::pin(async move {
+            if cx.checkpoint().is_err() {
+                return Outcome::Cancelled(
+                    cx.cancel_reason().unwrap_or_else(CancelReason::shutdown),
+                );
+            }
+            if matches!(owner.shared.state.load(), ActorState::Stopping | ActorState::Stopped) {
+                return Outcome::Cancelled(CancelReason::user(
+                    "managed GenServer stopped before generation",
+                ));
+            }
+            let mut generation = match owner.begin(&cx, identity) {
+                Ok(generation) => generation,
+                Err(panic) => return Outcome::Panicked(panic),
+            };
+            owner.shared.state.begin_managed_initialization(identity.number);
+            // A stop racing admission must not resurrect a sealed mailbox.
+            if matches!(owner.shared.state.load(), ActorState::Stopping | ActorState::Stopped) {
+                return Outcome::Cancelled(CancelReason::user(
+                    "managed GenServer stopped before generation",
+                ));
+            }
+            let result = crate::cx::scope::CatchUnwind {
+                inner: async {
+                    let server = generation.factory.as_mut().expect("generation owns factory")();
+                    run_gen_server_loop(
+                        server,
+                        cx,
+                        generation.cell.as_mut().expect("generation owns mailbox"),
+                    )
+                    .await
+                },
+            }
+            .await;
+            // Retire a ready snapshot before reporting failure or entering
+            // managed cleanup/backoff. Keep the receiver and unprocessed tail.
+            owner.shared.state.clear_managed_readiness();
+            match result {
+                Ok(server) => {
+                    owner.shared.publish(Ok(server));
+                    Outcome::Ok(())
+                }
+                Err(payload) => {
+                    let message = crate::cx::scope::payload_to_string(&payload);
+                    // An opaque panic payload can panic again in its destructor.
+                    std::mem::forget(payload);
+                    let panic = crate::types::PanicPayload::new(message);
+                    owner.shared.publish(Err(JoinError::Panicked(panic.clone())));
+                    Outcome::Panicked(panic)
+                }
+            }
+        })
+    }
+
+    fn retired(&self) {
+        self.0.retire();
+    }
+}
+
+struct ManagedGenServerStopRegistration<S: GenServer>(Arc<ManagedGenServerShared<S>>);
+
+impl<S: GenServer> Drop for ManagedGenServerStopRegistration<S> {
+    fn drop(&mut self) {
+        self.0.controller_wake().retire_without_dispatch();
+    }
+}
+
+/// Owns a stable GenServer mailbox and an executing managed supervisor.
+///
+/// A replacement starts only after the previous task, its descendants and its
+/// finalizers retire. The mailbox retains the unprocessed tail across a panic.
+/// A call already removed from the mailbox is never replayed: its existing
+/// reply contract decides whether the caller receives a reply or `NoReply`.
+/// Calls retain the non-root caller requirement of [`GenServerRef::call`].
+///
+/// Dropping this owner requests controller cancellation; it cannot prove
+/// subtree quiescence synchronously. Stop or abort, then join for the complete
+/// lifecycle report. A dropped borrowing join leaves this owner resumable.
+#[must_use = "stop or abort the GenServer, then join its managed lifecycle"]
+pub struct ManagedGenServerHandle<S: GenServer> {
+    actor_id: ActorId,
+    task: crate::runtime::TaskHandle<()>,
+    shared: Arc<ManagedGenServerShared<S>>,
+    report: Arc<parking_lot::Mutex<Option<crate::supervision::ManagedSupervisorReport<()>>>>,
+    completed: bool,
+}
+
+impl<S: GenServer> std::fmt::Debug for ManagedGenServerHandle<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ManagedGenServerHandle")
+            .field("actor_id", &self.actor_id)
+            .field("controller", &self.task.task_id())
+            .field("readiness", &self.readiness())
+            .field("completed", &self.completed)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<S: GenServer> ManagedGenServerHandle<S> {
+    /// Stable reference for typed calls, casts, info and reply receipts.
+    ///
+    /// Its actor identity names the service controller; the supervisor report
+    /// records actual generation task IDs. Its ordinary `wait_ready` waits
+    /// through transient failures; use this owner's `wait_ready_after` to
+    /// require a later initialized instance.
+    #[must_use]
+    pub fn server_ref(&self) -> GenServerRef<S> {
+        GenServerRef {
+            actor_id: self.actor_id,
+            sender: self.shared.sender.clone(),
+            state: Arc::clone(&self.shared.state),
+            overflow_policy: self.shared.overflow_policy,
+            evicted_count: Arc::clone(&self.shared.evicted_count),
+        }
+    }
+
+    /// The controller's canonical task ID after admission.
+    #[must_use]
+    pub fn task_id(&self) -> TaskId {
+        self.task.task_id()
+    }
+
+    /// Latest generation and initialization phase; not a quiescence receipt.
+    #[must_use]
+    pub fn readiness(&self) -> ManagedGenServerReadiness {
+        self.shared.state.managed_readiness()
+    }
+
+    /// Observe a successfully initialized instance without consuming its join.
+    ///
+    /// Transient startup failures remain Starting while the supervisor cleans
+    /// up and retries. Permanent retirement returns Stopped; the join report
+    /// retains the actual failure. Cancelling this observer affects only its
+    /// wait, and an available terminal or ready snapshot wins over cancellation.
+    pub async fn wait_ready(
+        &self,
+        cx: &Cx,
+    ) -> Result<ManagedGenServerReadiness, GenServerReadyError> {
+        self.shared.state.wait_managed_ready(cx, None).await
+    }
+
+    /// Observe readiness in a generation strictly later than `after`.
+    ///
+    /// This does not request a restart. Failed or missed attempts need not
+    /// produce a ready observation, so the returned number may skip generations.
+    /// Dropping the wait leaves the service and other observers running.
+    pub async fn wait_ready_after(
+        &self,
+        cx: &Cx,
+        after: u64,
+    ) -> Result<ManagedGenServerReadiness, GenServerReadyError> {
+        self.shared.state.wait_managed_ready(cx, Some(after)).await
+    }
+
+    /// Gracefully finish the active instance and its accepted mailbox tail.
+    ///
+    /// During a generation gap or backoff, suppress another factory and retire
+    /// pending messages; queued calls receive `NoReply`. With no active instance
+    /// there is no server on which to run handlers. Join still waits for all
+    /// managed descendant and finalizer cleanup.
+    pub fn stop(&self) {
+        self.shared.stop_requested.store(true, Ordering::Release);
+        self.shared.state.request_stop();
+        let effects = self.shared.controller_wake();
+        dispatch_actor_shutdown_wakes(effects, || self.shared.seal_inputs());
+    }
+
+    /// Cancel the controller and its server subtree, sealing all admission.
+    /// Cleanup stays owned until the actual managed drain completes.
+    pub fn abort(&self) {
+        self.shared.stop_requested.store(true, Ordering::Release);
+        self.shared.state.request_stop();
+        let mut effects = self.shared.controller_wake();
+        effects.merge(prepare_actor_abort(
+            &std::sync::Weak::new(),
+            Some(&self.task),
+            "managed GenServer aborted",
+        ));
+        dispatch_actor_shutdown_wakes(effects, || self.shared.seal_inputs());
+    }
+
+    /// Whether the controller has retired; inspect join for cleanup success.
+    #[must_use]
+    pub fn is_finished(&self) -> bool {
+        self.completed || self.task.is_finished()
+    }
+
+    /// Await controller retirement and return independent lifecycle outcomes.
+    ///
+    /// The supplied context does not cancel this wait. Dropping the borrowing
+    /// future removes its task waiter without aborting the controller; a later
+    /// join returns the same owned report. Use `abort` for explicit shutdown.
+    pub async fn join(&mut self, cx: &Cx) -> Result<ManagedGenServerReport<S>, JoinError> {
+        if self.completed {
+            return Err(JoinError::PolledAfterCompletion);
+        }
+        let task_outcome = {
+            let mut join = self.task.join(cx);
+            join.defuse_drop_abort();
+            join.await
+        };
+        self.completed = true;
+        let report = self.report.lock().take();
+        if let Some(supervision) = report {
+            let server = self.shared.latest.lock().take();
+            return Ok(ManagedGenServerReport {
+                server,
+                supervision,
+                task_outcome,
+            });
+        }
+        Err(task_outcome.err().unwrap_or_else(|| {
+            JoinError::Panicked(crate::types::PanicPayload::new(
+                "managed GenServer controller omitted its report",
+            ))
+        }))
+    }
+}
+
+impl<S: GenServer> Drop for ManagedGenServerHandle<S> {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Cx {
+    /// Spawn a GenServer with an owned region for every restart generation.
+    ///
+    /// The existing managed supervisor owns restart/backoff, generation
+    /// cancellation, descendant drain, finalizers, cleanup refusal and
+    /// escalation. The factory and server need Send, not Sync. A successful or
+    /// cancelled instance stops; a panic is restartable under `config.supervision`.
+    /// Failed generation cleanup always forbids replacement.
+    ///
+    /// The stable bounded mailbox retains unprocessed calls, casts and info
+    /// across a crash. A consumed request is never replayed. The configured
+    /// cast overflow policy applies to every generation and replaces the
+    /// instance's `cast_overflow_policy` hook for this entry point. No factory
+    /// or server hook runs on the submitting stack. Admission is not readiness.
+    ///
+    /// This uses the existing managed supervisor's authority rules. Under
+    /// strict spawn authorization, each actual controller and generation target
+    /// must be authorized; acceptance of this parent submission does not grant
+    /// authority to spawn into later child regions. Later refusal is retained
+    /// in the lifecycle report, without invoking an unauthorized factory.
+    ///
+    /// ```ignore
+    /// let config = ManagedGenServerConfig::new(
+    ///     32, SupervisionConfig::default(), Budget::MINIMAL,
+    /// );
+    /// let mut server = cx.spawn_managed_gen_server(Counter::default, config)?;
+    /// let sender = server.server_ref();
+    /// let ready = server.wait_ready(&cx).await?;
+    /// sender.cast(&cx, Add(2)).await?;
+    /// let total = sender.call(&cx, Get).await?; // cx belongs to a child region
+    /// server.stop();
+    /// let report = server.join(&cx).await?;
+    /// // Inspect report.supervision and report.task_outcome before using server state.
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Zero mailbox capacity, invalid managed configuration, or immediate
+    /// submission refusal return before any factory is invoked. Later admission
+    /// and cleanup failures remain in the join report. This entry point does not
+    /// register a name or attach generation-specific monitors or links.
+    pub fn spawn_managed_gen_server<S, F>(
+        &self,
+        factory: F,
+        config: ManagedGenServerConfig,
+    ) -> Result<ManagedGenServerHandle<S>, ManagedGenServerSpawnError>
+    where
+        S: GenServer,
+        F: FnMut() -> S + Send + 'static,
+    {
+        use crate::supervision::{
+            ChildSpec, ManagedChildBinding, ManagedRestartMode, ManagedSupervisorBindError,
+            SupervisorBuilder,
+        };
+
+        fn managed_only(
+            _scope: &crate::cx::Scope<'static, crate::types::policy::FailFast>,
+            _state: &mut crate::runtime::state::RuntimeState,
+            _cx: &Cx,
+        ) -> Result<TaskId, SpawnError> {
+            Err(SpawnError::RuntimeUnavailable)
+        }
+
+        if config.mailbox_capacity == 0 {
+            return Err(ManagedGenServerSpawnError::InvalidMailboxCapacity);
+        }
+        self.preflight_spawn()
+            .map_err(ManagedGenServerSpawnError::Spawn)?;
+
+        let mut builder = SupervisorBuilder::new("managed_gen_server")
+            .with_restart_policy(config.supervision.restart_policy)
+            .child(
+                ChildSpec::new("server", managed_only)
+                    .with_shutdown_budget(config.shutdown_budget),
+            );
+        if let Some(budget) = config.budget {
+            builder = builder.with_budget(budget);
+        }
+        let compiled = builder.compile().map_err(|error| {
+            ManagedGenServerSpawnError::Configuration(ManagedSupervisorBindError::Topology(error))
+        })?;
+        let (sender, mailbox) = mpsc::channel(config.mailbox_capacity);
+        let state = Arc::new(GenServerStateCell::new(ActorState::Created));
+        let system = Arc::new(SystemLane::new());
+        let cell = GenServerCell {
+            mailbox,
+            state: Arc::clone(&state),
+            _keep_alive: sender.clone(),
+            system: Arc::clone(&system),
+        };
+        let shared = Arc::new(ManagedGenServerShared {
+            sender,
+            state,
+            system,
+            overflow_policy: config.cast_overflow_policy,
+            evicted_count: Arc::new(AtomicU64::new(0)),
+            latest: parking_lot::Mutex::new(None),
+            active: AtomicBool::new(false),
+            stop_requested: AtomicBool::new(false),
+            stop_waker: parking_lot::Mutex::new(None),
+        });
+        let owner = Arc::new(ManagedGenServerOwner {
+            shared: Arc::clone(&shared),
+            slot: parking_lot::Mutex::new(ManagedGenServerSlot {
+                factory: Some(factory),
+                cell: Some(cell),
+                generation: None,
+                retired: false,
+            }),
+        });
+        let managed = compiled
+            .bind_managed(
+                vec![ManagedChildBinding::new(
+                    "server",
+                    ManagedRestartMode::Transient,
+                    ManagedGenServerFactory(owner),
+                )],
+                config.supervision,
+            )
+            .map_err(ManagedGenServerSpawnError::Configuration)?;
+        let report = Arc::new(parking_lot::Mutex::new(None));
+        let report_for_task = Arc::clone(&report);
+        let shared_for_task = Arc::clone(&shared);
+        let task = self
+            .spawn(move |cx| async move {
+                let _registration =
+                    ManagedGenServerStopRegistration(Arc::clone(&shared_for_task));
+                let mut run: Pin<
+                    Box<
+                        dyn Future<Output = crate::supervision::ManagedSupervisorReport<()>>
+                            + Send
+                            + '_,
+                    >,
+                > = Box::pin(managed.run(&cx));
+                let completed = std::future::poll_fn(|task| {
+                    shared_for_task.register_stop_waker(task.waker());
+                    if shared_for_task.stop_needs_controller_cancel()
+                        && !cx.is_cancel_requested()
+                    {
+                        cx.cancel_with_reason(CancelReason::user(
+                            "managed GenServer stopped between generations",
+                        ));
+                    }
+                    run.as_mut().poll(task)
+                })
+                .await;
+                *report_for_task.lock() = Some(completed);
+            })
+            .map_err(ManagedGenServerSpawnError::Spawn)?;
+        Ok(ManagedGenServerHandle {
+            actor_id: ActorId::from_task(task.task_id()),
+            task,
+            shared,
+            report,
+            completed: false,
         })
     }
 }
