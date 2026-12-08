@@ -1527,6 +1527,23 @@ behavior. Native Windows builds work with the normal platform C toolchain;
 cross-compiling to `x86_64-pc-windows-gnu` also needs MinGW available because
 `libsqlite3-sys` compiles the bundled SQLite C source.
 
+### PostgreSQL Streaming Within Transactions
+
+`PgTransaction` supports `query_stream`, `query_stream_params`, `copy_in`,
+`copy_out`, `copy_out_with_buffer_limit`, and `copy_from_chunks`. Applications
+can import data with COPY, inspect rows incrementally, and export results
+within the same explicit transaction, including through
+`PgSavepoint::transaction()`. These methods use the connection's existing
+streaming protocol, statement deadlines, and cancellation handling.
+
+Row streams and COPY handles borrow the transaction, so it cannot commit or
+roll back while a handle is still live. Finish COPY and consume the row stream
+to its terminal result before committing; accepting a chunk is not a commit
+acknowledgement. Abandoning an unfinished exchange preserves the connection's
+existing close/discard behavior. Transactions already ended by the server or
+poisoned by an abandoned savepoint refuse these operations before sending SQL
+or consuming a COPY input iterator.
+
 ### PostgreSQL Logical Replication
 
 With the `postgres` feature, `database::postgres::replication` provides an

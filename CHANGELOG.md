@@ -112,6 +112,13 @@ artifacts.
 
 ### Added
 
+- **PostgreSQL transaction streaming and bulk COPY.** Transaction handles now
+  expose incremental simple/parameterized row queries, COPY FROM/TO handles,
+  explicit COPY output-buffer limits, and fallible chunked imports. These
+  operations also compose with savepoints and retain the existing connection
+  deadlines, protocol drain, cancellation, and transaction-obligation rules.
+  Live streaming handles borrow the transaction through completion; stale or
+  poisoned transactions refuse before wire writes or input iteration.
 - **Live SSE over HTTP/3 Router responses.**
   `Http3StreamResponder::sse` reuses the deferred SSE producer under the
   native H3 listener or established-session Router bridge. Event and

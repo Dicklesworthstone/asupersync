@@ -3808,6 +3808,17 @@ mod tests {
         );
     }
 
+    struct NeverIteratedCopyChunks;
+
+    impl IntoIterator for NeverIteratedCopyChunks {
+        type Item = Result<&'static [u8], PgError>;
+        type IntoIter = std::iter::Empty<Self::Item>;
+
+        fn into_iter(self) -> Self::IntoIter {
+            panic!("a refused transaction must not start its COPY input iterator");
+        }
+    }
+
     #[test]
     fn dropped_postgres_savepoint_refuses_all_transaction_entry_points_before_wire_io() {
         use crate::database::transaction::PgSavepoint;
@@ -3838,6 +3849,16 @@ mod tests {
             assert_pg_rollback_required(tx.execute_unchecked(&cx, "UPDATE t SET v = 1"));
             assert_pg_rollback_required(tx.query_params(&cx, "SELECT $1", &[&1_i32]));
             assert_pg_rollback_required(tx.execute_params(&cx, "UPDATE t SET v = $1", &[&1_i32]));
+            assert_pg_rollback_required(tx.query_stream(&cx, "SELECT 1"));
+            assert_pg_rollback_required(tx.query_stream_params(&cx, "SELECT $1", &[&1_i32]));
+            assert_pg_rollback_required(tx.copy_in(&cx, "COPY t FROM STDIN"));
+            assert_pg_rollback_required(tx.copy_out(&cx, "COPY t TO STDOUT"));
+            assert_pg_rollback_required(tx.copy_out_with_buffer_limit(&cx, "COPY t TO STDOUT", 0));
+            assert_pg_rollback_required(tx.copy_from_chunks(
+                &cx,
+                "COPY t FROM STDIN",
+                NeverIteratedCopyChunks,
+            ));
             let statement = PgStatement {
                 name: "held_statement".to_string(),
                 sql: "SELECT 1".to_string(),
@@ -5914,6 +5935,22 @@ mod tests {
                                 "UPDATE must_not_run SET v = $1",
                                 &[&1_i32],
                             ));
+                            assert_pg_transaction_finished(tx.query_stream(&cx, "SELECT 1"));
+                            assert_pg_transaction_finished(
+                                tx.query_stream_params(&cx, "SELECT $1", &[&1_i32]),
+                            );
+                            assert_pg_transaction_finished(tx.copy_in(&cx, "COPY t FROM STDIN"));
+                            assert_pg_transaction_finished(tx.copy_out(&cx, "COPY t TO STDOUT"));
+                            assert_pg_transaction_finished(tx.copy_out_with_buffer_limit(
+                                &cx,
+                                "COPY t TO STDOUT",
+                                0,
+                            ));
+                            assert_pg_transaction_finished(tx.copy_from_chunks(
+                                &cx,
+                                "COPY t FROM STDIN",
+                                NeverIteratedCopyChunks,
+                            ));
                             let statement = PgStatement {
                                 name: "held_statement".to_string(),
                                 sql: "SELECT 1".to_string(),
@@ -5966,6 +6003,427 @@ mod tests {
                     }
                 }
             });
+        }
+    }
+
+    mod transaction_streaming {
+        use super::*;
+        use crate::database::transaction::PgSavepoint;
+        use std::io::Write;
+
+        fn ok<T>(outcome: Outcome<T, PgError>) -> T {
+            match outcome {
+                Outcome::Ok(value) => value,
+                Outcome::Err(error) => panic!("unexpected PostgreSQL error: {error:?}"),
+                Outcome::Cancelled(reason) => panic!("unexpected cancellation: {reason:?}"),
+                Outcome::Panicked(payload) => panic!("unexpected panic: {payload:?}"),
+            }
+        }
+
+        fn assert_query(peer: &mut std::net::TcpStream, sql: &str) {
+            assert_eq!(read_frontend_frame(peer), (b'Q', format!("{sql}\0").into_bytes()));
+        }
+
+        fn assert_active(tx: &PgTransaction<'_>) {
+            assert_eq!(tx.conn.inner.transaction_status, b'T');
+            assert!(!tx.conn.inner.closed);
+            assert!(!tx.conn.inner.needs_rollback);
+            assert!(!tx.requires_rollback_before_commit());
+        }
+
+        fn reply_row(peer: &mut std::net::TcpStream, value: &str) {
+            peer.write_all(&single_text_row_description()).unwrap();
+            peer.write_all(&data_row_text_message(&[value])).unwrap();
+        }
+
+        #[test]
+        fn rows_and_copy_complete_inside_the_transaction_before_explicit_commit() {
+            for workers in [1, 2] {
+                run_native_orphan_recovery_test(workers, |cx| async move {
+                    let (mut conn, mut peer) = make_orphan_recovery_connection_with_peer();
+                    reply_complete(&mut peer, "BEGIN", b'T');
+                    let mut tx = ok(conn.begin(&cx).await);
+                    assert_query(&mut peer, "BEGIN");
+
+                    // A row is available before the server completes the
+                    // command; EOF must wait for ReadyForQuery, still 'T'.
+                    reply_row(&mut peer, "first");
+                    let mut rows = ok(tx.query_stream(&cx, "SELECT 'first' AS value").await);
+                    assert_query(&mut peer, "SELECT 'first' AS value");
+                    let row = ok(rows.next(&cx).await).expect("first streaming row");
+                    assert_eq!(row.get_str("value").unwrap(), "first");
+                    assert_eq!(rows.row_count(), 1);
+                    let mut ending = Box::pin(rows.next(&cx));
+                    witness_managed_control_pending(ending.as_mut(), &mut peer, b"").await;
+                    reply_complete(&mut peer, "SELECT 1", b'T');
+                    assert!(ok(ending.await).is_none());
+                    drop(rows);
+                    assert_active(&tx);
+
+                    reply_parse_bind_complete(&mut peer);
+                    reply_row(&mut peer, "parameter");
+                    reply_complete(&mut peer, "SELECT 1", b'T');
+                    let sql = "SELECT $1::text AS value";
+                    let mut rows = ok(tx.query_stream_params(&cx, sql, &[&"parameter"]).await);
+                    let (kind, parse) = read_frontend_frame(&mut peer);
+                    assert_eq!(kind, b'P');
+                    assert_eq!(parse[0], 0, "use the unnamed statement");
+                    assert_eq!(&parse[1..1 + sql.len()], sql.as_bytes());
+                    let (kind, bind) = read_frontend_frame(&mut peer);
+                    assert_eq!(kind, b'B');
+                    assert!(bind.windows(b"parameter".len()).any(|part| part == b"parameter"));
+                    assert_eq!(read_frontend_frame(&mut peer), (b'D', b"P\0".to_vec()));
+                    assert_eq!(read_frontend_frame(&mut peer), (b'E', vec![0; 5]));
+                    assert_eq!(read_frontend_frame(&mut peer), (b'S', Vec::new()));
+                    assert_eq!(
+                        ok(rows.next(&cx).await).unwrap().get_str("value").unwrap(),
+                        "parameter"
+                    );
+                    assert!(ok(rows.next(&cx).await).is_none());
+                    drop(rows);
+                    assert_active(&tx);
+
+                    peer.write_all(&copy_in_response_message(Format::Text, &[Format::Text]))
+                        .unwrap();
+                    let mut import = ok(tx.copy_in(&cx, "COPY rows FROM STDIN").await);
+                    assert_query(&mut peer, "COPY rows FROM STDIN");
+                    ok(import.send_chunk(&cx, b"first\n").await);
+                    assert_eq!(read_frontend_frame(&mut peer), (b'd', b"first\n".to_vec()));
+                    reply_complete(&mut peer, "COPY 1", b'T');
+                    let complete = ok(import.finish(&cx).await);
+                    assert_eq!(read_frontend_frame(&mut peer), (b'c', Vec::new()));
+                    assert_eq!(complete.affected_rows(), 1);
+                    assert_eq!(complete.chunks_sent(), 1);
+                    assert_eq!(complete.bytes_sent(), b"first\n".len() as u64);
+                    assert_active(&tx);
+
+                    peer.write_all(&copy_in_response_message(Format::Text, &[Format::Text]))
+                        .unwrap();
+                    reply_complete(&mut peer, "COPY 2", b'T');
+                    let chunks = [Ok(b"second\n".as_slice()), Ok(b"third\n".as_slice())];
+                    let complete = ok(tx
+                        .copy_from_chunks(&cx, "COPY rows FROM STDIN", chunks)
+                        .await);
+                    assert_query(&mut peer, "COPY rows FROM STDIN");
+                    assert_eq!(read_frontend_frame(&mut peer), (b'd', b"second\n".to_vec()));
+                    assert_eq!(read_frontend_frame(&mut peer), (b'd', b"third\n".to_vec()));
+                    assert_eq!(read_frontend_frame(&mut peer), (b'c', Vec::new()));
+                    assert_eq!(complete.affected_rows(), 2);
+                    assert_eq!(complete.chunks_sent(), 2);
+                    assert_eq!(complete.bytes_sent(), b"second\nthird\n".len() as u64);
+                    assert_active(&tx);
+
+                    peer.write_all(&copy_out_response_message(Format::Text, &[Format::Text]))
+                        .unwrap();
+                    peer.write_all(&backend_message(b'd', b"first\n")).unwrap();
+                    peer.write_all(&backend_message(b'd', b"second\nthird\n")).unwrap();
+                    let mut export = ok(tx
+                        .copy_out_with_buffer_limit(&cx, "COPY rows TO STDOUT", 128)
+                        .await);
+                    assert_query(&mut peer, "COPY rows TO STDOUT");
+                    assert_eq!(ok(export.next_chunk(&cx).await), Some(b"first\n".to_vec()));
+                    assert_eq!(
+                        ok(export.next_chunk(&cx).await),
+                        Some(b"second\nthird\n".to_vec())
+                    );
+                    let mut ending = Box::pin(export.next_chunk(&cx));
+                    witness_managed_control_pending(ending.as_mut(), &mut peer, b"").await;
+                    peer.write_all(&backend_message(b'c', b"")).unwrap();
+                    reply_complete(&mut peer, "COPY 3", b'T');
+                    assert!(ok(ending.await).is_none());
+                    let complete = export.completion().expect("acknowledged COPY export");
+                    assert_eq!(complete.affected_rows(), 3);
+                    assert_eq!(complete.chunks_received(), 2);
+                    assert_eq!(complete.bytes_received(), b"first\nsecond\nthird\n".len() as u64);
+                    drop(export);
+                    assert_active(&tx);
+
+                    // The convenience export has the same transaction boundary.
+                    peer.write_all(&copy_out_response_message(Format::Text, &[Format::Text]))
+                        .unwrap();
+                    peer.write_all(&backend_message(b'c', b"")).unwrap();
+                    reply_complete(&mut peer, "COPY 0", b'T');
+                    let export = ok(tx.copy_out(&cx, "COPY empty_rows TO STDOUT").await);
+                    assert_query(&mut peer, "COPY empty_rows TO STDOUT");
+                    let complete = ok(export.finish(&cx).await);
+                    assert_eq!(complete.affected_rows(), 0);
+                    assert_eq!(complete.chunks_received(), 0);
+                    assert_active(&tx);
+                    assert_no_pg_transaction_request(&mut peer);
+
+                    peer.write_all(&command_complete_message("COMMIT")).unwrap();
+                    let mut commit = Box::pin(tx.commit(&cx));
+                    witness_managed_control_pending(
+                        commit.as_mut(),
+                        &mut peer,
+                        &backend_message(b'Q', b"COMMIT\0"),
+                    )
+                    .await;
+                    peer.write_all(&ready_for_query(b'I')).unwrap();
+                    ok(commit.await);
+                    assert_eq!(conn.inner.transaction_status, b'I');
+                    assert!(!conn.inner.closed);
+                    assert!(!conn.needs_discard());
+                    conn.close().await.unwrap();
+                    assert_eq!(read_frontend_frame(&mut peer), (b'X', Vec::new()));
+                    assert_orphan_peer_closed(&mut peer, "completed transaction streams");
+                });
+            }
+        }
+
+        #[test]
+        fn copy_source_and_backend_errors_allow_savepoint_rollback_and_later_commit() {
+            for workers in [1, 2] {
+                run_native_orphan_recovery_test(workers, |cx| async move {
+                    for source_error in [true, false] {
+                        let (mut conn, mut peer) = make_orphan_recovery_connection_with_peer();
+                        reply_complete(&mut peer, "BEGIN", b'T');
+                        let mut tx = ok(conn.begin(&cx).await);
+                        assert_query(&mut peer, "BEGIN");
+                        reply_complete(&mut peer, "SAVEPOINT", b'T');
+                        let mut savepoint = ok(PgSavepoint::new(&mut tx, &cx, "bulk_import").await);
+                        assert_query(&mut peer, "SAVEPOINT bulk_import");
+                        peer.write_all(&copy_in_response_message(Format::Text, &[Format::Text]))
+                            .unwrap();
+
+                        if source_error {
+                            peer.write_all(&error_response_message("57014", "COPY source failed"))
+                                .unwrap();
+                            peer.write_all(&ready_for_query(b'E')).unwrap();
+                            let chunks = [
+                                Ok(b"partial\n".as_slice()),
+                                Err(PgError::Protocol("source stopped".to_owned())),
+                            ];
+                            assert!(matches!(
+                                savepoint.transaction().copy_from_chunks(
+                                    &cx,
+                                    "COPY rows FROM STDIN",
+                                    chunks,
+                                ).await,
+                                Outcome::Err(PgError::Protocol(message))
+                                    if message == "source stopped"
+                            ));
+                            assert_query(&mut peer, "COPY rows FROM STDIN");
+                            assert_eq!(
+                                read_frontend_frame(&mut peer),
+                                (b'd', b"partial\n".to_vec())
+                            );
+                            assert_eq!(
+                                read_frontend_frame(&mut peer),
+                                (b'f', b"COPY FROM source error\0".to_vec())
+                            );
+                        } else {
+                            peer.write_all(&error_response_message("22P02", "invalid integer"))
+                                .unwrap();
+                            peer.write_all(&ready_for_query(b'E')).unwrap();
+                            let mut import = ok(savepoint
+                                .transaction()
+                                .copy_in(&cx, "COPY rows FROM STDIN")
+                                .await);
+                            ok(import.send_chunk(&cx, b"not-an-integer\n").await);
+                            assert!(matches!(
+                                import.finish(&cx).await,
+                                Outcome::Err(PgError::Server { code, message, .. })
+                                    if code == "22P02" && message == "invalid integer"
+                            ));
+                            assert_query(&mut peer, "COPY rows FROM STDIN");
+                            assert_eq!(
+                                read_frontend_frame(&mut peer),
+                                (b'd', b"not-an-integer\n".to_vec())
+                            );
+                            assert_eq!(read_frontend_frame(&mut peer), (b'c', Vec::new()));
+                        }
+                        {
+                            let failed = savepoint.transaction();
+                            assert_eq!(failed.conn.inner.transaction_status, b'E');
+                            assert!(
+                                !failed.conn.inner.closed,
+                                "error must synchronize before recovery"
+                            );
+                            assert!(
+                                !failed.conn.inner.needs_rollback,
+                                "savepoint recovery stays allowed"
+                            );
+                            assert!(failed.requires_rollback_before_commit());
+                        }
+                        assert_no_pg_transaction_request(&mut peer);
+
+                        reply_complete(&mut peer, "ROLLBACK", b'T');
+                        reply_complete(&mut peer, "RELEASE", b'T');
+                        ok(savepoint.rollback(&cx).await);
+                        assert_query(&mut peer, "ROLLBACK TO SAVEPOINT bulk_import");
+                        assert_query(&mut peer, "RELEASE SAVEPOINT bulk_import");
+                        assert_active(&tx);
+
+                        reply_row(&mut peer, "after-recovery");
+                        reply_complete(&mut peer, "SELECT 1", b'T');
+                        let mut rows = ok(tx
+                            .query_stream(&cx, "SELECT 'after-recovery' AS value")
+                            .await);
+                        assert_query(&mut peer, "SELECT 'after-recovery' AS value");
+                        assert_eq!(
+                            ok(rows.next(&cx).await).unwrap().get_str("value").unwrap(),
+                            "after-recovery"
+                        );
+                        assert!(ok(rows.next(&cx).await).is_none());
+                        drop(rows);
+                        assert_active(&tx);
+                        reply_complete(&mut peer, "COMMIT", b'I');
+                        ok(tx.commit(&cx).await);
+                        assert_query(&mut peer, "COMMIT");
+                        assert!(!conn.needs_discard());
+                        conn.close().await.unwrap();
+                        assert_eq!(read_frontend_frame(&mut peer), (b'X', Vec::new()));
+                        assert_orphan_peer_closed(&mut peer, "savepoint recovered COPY");
+                    }
+                });
+            }
+        }
+
+        #[test]
+        fn abandoned_streams_and_oversized_copy_frames_cannot_escape_the_transaction() {
+            for workers in [1, 2] {
+                run_native_orphan_recovery_test(workers, |cx| async move {
+                    for kind in ["rows", "copy_in", "copy_out", "copy_out_limit"] {
+                        let (mut conn, mut peer) = make_orphan_recovery_connection_with_peer();
+                        reply_complete(&mut peer, "BEGIN", b'T');
+                        let mut tx = ok(conn.begin(&cx).await);
+                        assert_query(&mut peer, "BEGIN");
+                        match kind {
+                            "rows" => {
+                                let rows = ok(tx.query_stream(&cx, "SELECT value FROM rows").await);
+                                drop(rows);
+                                assert_query(&mut peer, "SELECT value FROM rows");
+                            }
+                            "copy_in" => {
+                                peer.write_all(&copy_in_response_message(
+                                    Format::Text,
+                                    &[Format::Text],
+                                ))
+                                .unwrap();
+                                let import = ok(tx.copy_in(&cx, "COPY rows FROM STDIN").await);
+                                drop(import);
+                                assert_query(&mut peer, "COPY rows FROM STDIN");
+                            }
+                            "copy_out" => {
+                                peer.write_all(&copy_out_response_message(
+                                    Format::Text,
+                                    &[Format::Text],
+                                ))
+                                .unwrap();
+                                let export = ok(tx.copy_out(&cx, "COPY rows TO STDOUT").await);
+                                drop(export);
+                                assert_query(&mut peer, "COPY rows TO STDOUT");
+                            }
+                            "copy_out_limit" => {
+                                peer.write_all(&copy_out_response_message(
+                                    Format::Text,
+                                    &[Format::Text],
+                                ))
+                                .unwrap();
+                                // A 33-byte body exceeds the chosen 32-byte
+                                // bound. Withhold its payload: rejection must
+                                // use the header and must not wait for it.
+                                peer.write_all(&[b'd', 0, 0, 0, 37]).unwrap();
+                                let mut export = ok(tx.copy_out_with_buffer_limit(
+                                    &cx,
+                                    "COPY rows TO STDOUT",
+                                    32,
+                                ).await);
+                                assert!(matches!(
+                                    export.next_chunk(&cx).await,
+                                    Outcome::Err(PgError::Protocol(_))
+                                ));
+                                drop(export);
+                                assert_query(&mut peer, "COPY rows TO STDOUT");
+                            }
+                            _ => unreachable!(),
+                        }
+                        assert_eq!(tx.conn.inner.transaction_status, b'T');
+                        assert!(tx.conn.inner.closed);
+                        assert!(matches!(
+                            tx.query_stream(&cx, "SELECT 'must not autocommit'").await,
+                            Outcome::Err(PgError::ConnectionClosed)
+                        ));
+                        assert!(matches!(
+                            tx.copy_from_chunks(
+                                &cx,
+                                "COPY forbidden FROM STDIN",
+                                NeverIteratedCopyChunks,
+                            ).await,
+                            Outcome::Err(PgError::ConnectionClosed)
+                        ));
+                        assert!(matches!(
+                            tx.commit(&cx).await,
+                            Outcome::Err(PgError::ConnectionClosed)
+                        ));
+                        assert_orphan_recovery_debt(&conn, false, kind);
+                        // Row-stream abandonment logically quarantines the
+                        // session; COPY abandonment already closed the socket.
+                        // Dropping either connection must leave no escaped SQL.
+                        drop(conn);
+                        assert_orphan_peer_closed(&mut peer, kind);
+                    }
+                });
+            }
+        }
+
+        #[test]
+        fn cancellation_of_parked_transaction_stream_reads_closes_before_returning() {
+            for workers in [1, 2] {
+                for kind in ["rows", "copy_in", "copy_out"] {
+                    run_native_orphan_recovery_test(workers, move |cx| async move {
+                        let (mut conn, mut peer) = make_orphan_recovery_connection_with_peer();
+                        reply_complete(&mut peer, "BEGIN", b'T');
+                        let mut tx = ok(conn.begin(&cx).await);
+                        assert_query(&mut peer, "BEGIN");
+                        match kind {
+                            "rows" => {
+                                let mut rows = ok(tx
+                                    .query_stream(&cx, "SELECT value FROM rows")
+                                    .await);
+                                assert_query(&mut peer, "SELECT value FROM rows");
+                                let mut next = Box::pin(rows.next(&cx));
+                                witness_managed_control_pending(next.as_mut(), &mut peer, b"")
+                                    .await;
+                                cx.cancel_with(CancelKind::User, Some("cancel parked row stream"));
+                                assert_user_cancelled(next.await);
+                                drop(rows);
+                            }
+                            "copy_in" => {
+                                let mut opening = Box::pin(tx.copy_in(&cx, "COPY rows FROM STDIN"));
+                                witness_managed_control_pending(
+                                    opening.as_mut(),
+                                    &mut peer,
+                                    &backend_message(b'Q', b"COPY rows FROM STDIN\0"),
+                                ).await;
+                                cx.cancel_with(CancelKind::User, Some("cancel parked COPY import"));
+                                assert_user_cancelled(opening.await);
+                            }
+                            "copy_out" => {
+                                let mut opening = Box::pin(tx.copy_out(&cx, "COPY rows TO STDOUT"));
+                                witness_managed_control_pending(
+                                    opening.as_mut(),
+                                    &mut peer,
+                                    &backend_message(b'Q', b"COPY rows TO STDOUT\0"),
+                                ).await;
+                                cx.cancel_with(CancelKind::User, Some("cancel parked COPY export"));
+                                assert_user_cancelled(opening.await);
+                            }
+                            _ => unreachable!(),
+                        }
+                        assert!(cx.is_cancel_requested());
+                        assert!(
+                            tx.conn.inner.closed,
+                            "cancellation must finish the socket teardown"
+                        );
+                        assert_eq!(tx.conn.inner.transaction_status, b'T');
+                        assert_orphan_peer_closed(&mut peer, kind);
+                        drop(tx);
+                        assert_orphan_recovery_debt(&conn, false, kind);
+                    });
+                }
+            }
         }
     }
 

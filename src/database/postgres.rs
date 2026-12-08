@@ -10802,6 +10802,11 @@ fn build_close_msg(target: u8, name: &str) -> Result<Vec<u8>, PgError> {
 /// later statements, commit, and rollback return [`PgError::TransactionFinished`].
 /// A raw command that ends and restarts a transaction within one exchange
 /// does not expose an idle boundary; callers remain responsible for such SQL.
+///
+/// Row streams and COPY operations borrow this handle until they finish or are
+/// dropped. Successful stream completion leaves an active transaction open;
+/// only [`Self::commit`] commits it. The same operations are available inside
+/// a savepoint through [`super::transaction::PgSavepoint::transaction`].
 pub struct PgTransaction<'a> {
     conn: &'a mut PgConnection,
     finished: bool,
@@ -11080,6 +11085,123 @@ impl PgTransaction<'_> {
             return Outcome::Err(error);
         }
         self.conn.execute_params(cx, sql, params).await
+    }
+
+    /// Borrow a demand-driven row stream within this transaction.
+    ///
+    /// `sql` must be trusted, as for [`PgConnection::query_stream`]. Prefer
+    /// [`Self::query_stream_params`] for values derived from external input.
+    /// The mutable borrow prevents other transaction operations while the
+    /// stream is live. Exhaust it through `Outcome::Ok(None)` to acknowledge
+    /// `ReadyForQuery` before reusing the transaction. Abandoning an unfinished
+    /// stream leaves the connection unavailable for further transaction work.
+    ///
+    /// A dropped savepoint or an already-ended transaction is refused before
+    /// sending SQL. If this query itself ends the transaction, subsequent
+    /// operations return [`PgError::TransactionFinished`].
+    pub async fn query_stream<'a>(
+        &'a mut self,
+        cx: &Cx,
+        sql: &str,
+    ) -> Outcome<PgRowStream<'a>, PgError> {
+        if let Err(error) = self.check_open() {
+            return Outcome::Err(error);
+        }
+        self.conn.query_stream(cx, sql).await
+    }
+
+    /// Borrow a parameterized row stream within this transaction.
+    ///
+    /// This retains [`PgConnection::query_stream_params`]'s parameter encoding,
+    /// statement timeout and cancellation behavior, with the transaction guard
+    /// and exclusive borrow described by [`Self::query_stream`].
+    pub async fn query_stream_params<'a>(
+        &'a mut self,
+        cx: &Cx,
+        sql: &str,
+        params: &[&dyn ToSql],
+    ) -> Outcome<PgRowStream<'a>, PgError> {
+        if let Err(error) = self.check_open() {
+            return Outcome::Err(error);
+        }
+        self.conn.query_stream_params(cx, sql, params).await
+    }
+
+    /// Start a bounded `COPY ... FROM STDIN` import in this transaction.
+    ///
+    /// The SQL must be trusted. The returned stream exclusively borrows this
+    /// handle until [`PgCopyIn::finish`], [`PgCopyIn::fail`] or drop. Completing
+    /// the COPY does not commit the transaction. An unfinished drop closes the
+    /// data connection; cancellation retains the connection API's cleanup.
+    ///
+    /// A synchronized backend error can leave PostgreSQL in its failed-block
+    /// state. An enclosing savepoint remains usable for rollback and recovery;
+    /// the transaction cannot commit until that failure has been resolved.
+    pub async fn copy_in<'a>(&'a mut self, cx: &Cx, sql: &str) -> Outcome<PgCopyIn<'a>, PgError> {
+        if let Err(error) = self.check_open() {
+            return Outcome::Err(error);
+        }
+        self.conn.copy_in(cx, sql).await
+    }
+
+    /// Start a demand-driven `COPY ... TO STDOUT` export in this transaction.
+    ///
+    /// The SQL must be trusted. Data remains bounded per backend message by
+    /// [`DEFAULT_MAX_COPY_OUT_MESSAGE_BYTES`], with no accumulated export
+    /// buffer. Exhaust the stream or call [`PgCopyOut::finish`] before reusing
+    /// this transaction. An unfinished drop closes the data connection.
+    /// Successful COPY completion leaves the transaction open for its caller
+    /// to commit or roll back.
+    pub async fn copy_out<'a>(&'a mut self, cx: &Cx, sql: &str) -> Outcome<PgCopyOut<'a>, PgError> {
+        if let Err(error) = self.check_open() {
+            return Outcome::Err(error);
+        }
+        self.conn.copy_out(cx, sql).await
+    }
+
+    /// Start a transaction-scoped COPY export with an explicit per-message cap.
+    ///
+    /// The cap is checked before allocating backend message bodies and has the
+    /// same range and control-message coverage as
+    /// [`PgConnection::copy_out_with_buffer_limit`]. Transaction admission is
+    /// checked before starting the exchange, including when called through a
+    /// savepoint. All completion and abandonment rules follow [`Self::copy_out`].
+    pub async fn copy_out_with_buffer_limit<'a>(
+        &'a mut self,
+        cx: &Cx,
+        sql: &str,
+        max_message_bytes: usize,
+    ) -> Outcome<PgCopyOut<'a>, PgError> {
+        if let Err(error) = self.check_open() {
+            return Outcome::Err(error);
+        }
+        self.conn
+            .copy_out_with_buffer_limit(cx, sql, max_message_bytes)
+            .await
+    }
+
+    /// Import bounded chunks and finish COPY without committing this transaction.
+    ///
+    /// This uses [`PgConnection::copy_from_chunks`]'s incremental source,
+    /// `CopyFail` recovery and cancellation protocol. A stale or poisoned
+    /// transaction is refused before sending SQL or converting `chunks` into
+    /// its iterator. A synchronized source or backend error remains recoverable
+    /// through an enclosing savepoint; other unfinished exchanges retain the
+    /// connection's fail-closed behavior.
+    pub async fn copy_from_chunks<I, B>(
+        &mut self,
+        cx: &Cx,
+        sql: &str,
+        chunks: I,
+    ) -> Outcome<PgCopyInComplete, PgError>
+    where
+        I: IntoIterator<Item = Result<B, PgError>>,
+        B: AsRef<[u8]>,
+    {
+        if let Err(error) = self.check_open() {
+            return Outcome::Err(error);
+        }
+        self.conn.copy_from_chunks(cx, sql, chunks).await
     }
 }
 
