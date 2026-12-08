@@ -4978,3 +4978,78 @@ fn forbidden_blocking_pool_refuses_the_link_check_and_an_open_pool_runs_it() {
     assert!(accepted.is_ok(), "{accepted:?}");
     assert!(open.shutdown_and_wait(Duration::from_secs(5)));
 }
+
+#[test]
+fn supplied_duplex_sender_preflights_then_verifies_a_real_transfer() {
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path().canonicalize().unwrap();
+    let source = root.join("payload");
+    let missing = root.join("missing");
+    let destination = root.join("received");
+    std::fs::create_dir(&destination).unwrap();
+    let content = vec![0x2a; 96 * 1024];
+    std::fs::write(&source, &content).unwrap();
+    let (sender, receiver) = crate::io::duplex(4096);
+    let peer: SocketAddr = "127.0.0.1:9000".parse().unwrap();
+    let dest = destination.clone();
+    let worker = std::thread::spawn(move || {
+        let runtime = crate::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(runtime.handle().spawn(async move {
+            let cx = Cx::current().unwrap();
+            receive_on_transport(
+                &cx,
+                FrameTransport::new(receiver),
+                peer,
+                &dest,
+                merkle_transfer_config(),
+                "receiver",
+            )
+            .await
+        }))
+    });
+    let runtime = crate::runtime::RuntimeBuilder::current_thread()
+        .build()
+        .unwrap();
+    let report = runtime
+        .block_on(runtime.handle().spawn(async move {
+            let cx = Cx::current().unwrap();
+            let mut polled = false;
+            let unexpected = async {
+                polled = true;
+                Ok((crate::io::duplex(1).0, peer))
+            };
+            assert!(
+                send_path_with_connector(
+                    &cx,
+                    unexpected,
+                    &missing,
+                    merkle_transfer_config(),
+                    "sender",
+                    &FilterSet::new(),
+                    SendOptions::new(),
+                    |_, _| {}
+                )
+                .await
+                .is_err()
+            );
+            assert!(!polled);
+            send_path_with_connector(
+                &cx,
+                async move { Ok((sender, peer)) },
+                &source,
+                merkle_transfer_config(),
+                "sender",
+                &FilterSet::new(),
+                SendOptions::new(),
+                |_, _| {},
+            )
+            .await
+        }))
+        .unwrap();
+    assert_eq!(report.peer, peer);
+    assert!(report.receipt.sha_ok && report.receipt.merkle_ok);
+    assert!(worker.join().unwrap().unwrap().committed);
+    assert_eq!(std::fs::read(destination.join("payload")).unwrap(), content);
+}

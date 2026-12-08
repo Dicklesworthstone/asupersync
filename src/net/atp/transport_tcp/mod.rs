@@ -4254,8 +4254,37 @@ pub async fn send_path_with_options(
     peer_id: &str,
     filter: &FilterSet,
     options: SendOptions,
-    mut on_progress: impl FnMut(u64, u64) + Send,
+    on_progress: impl FnMut(u64, u64) + Send,
 ) -> Result<SendReport, TransportError> {
+    let timeout = config.idle_timeout;
+    let connect = async move {
+        let stream = with_transport_timeout(cx, timeout, "connect", TcpStream::connect(addr)).await?;
+        let peer = stream.peer_addr().unwrap_or(addr);
+        Ok((stream, peer))
+    };
+    send_path_with_connector(cx, connect, source, config, peer_id, filter, options, on_progress).await
+}
+
+/// Send the selected source over a caller-supplied reliable duplex stream.
+///
+/// The connector is first polled after source discovery, hashing, size checks and
+/// manifest preparation succeed. It returns the stream and the address to record
+/// in the receipt report. The caller owns connection setup, its deadline, and
+/// any external tunnel. The normal ATP handshake, pacing, compression, delta
+/// negotiation and verified receipt still run over the supplied stream.
+pub async fn send_path_with_connector<S>(
+    cx: &Cx,
+    connect: impl Future<Output = Result<(S, SocketAddr), TransportError>>,
+    source: &Path,
+    config: TransferConfig,
+    peer_id: &str,
+    filter: &FilterSet,
+    options: SendOptions,
+    mut on_progress: impl FnMut(u64, u64) + Send,
+) -> Result<SendReport, TransportError>
+where
+    S: AsyncReadExt + AsyncWriteExt + Unpin,
+{
     cx.checkpoint().map_err(|_| TransportError::Cancelled)?;
     sender_validation::validate_config(&config)?;
     let bandwidth = BandwidthLimiter::new(options.bwlimit_bps)?;
@@ -4363,10 +4392,7 @@ pub async fn send_path_with_options(
         }
     }
 
-    let stream =
-        with_transport_timeout(cx, config.idle_timeout, "connect", TcpStream::connect(addr))
-            .await?;
-    let peer = stream.peer_addr().unwrap_or(addr);
+    let (stream, peer) = connect.await?;
     let mut transport = FrameTransport::new(stream);
     transport.bandwidth = bandwidth;
 
