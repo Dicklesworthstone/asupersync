@@ -114,7 +114,8 @@ use crate::net::atp::transport_common::metadata::{
     SyncedStagedFile, classify_path_link, classify_path_link_sync, commit_hardlink_transactionally,
     commit_symlink_transactionally, create_directory_tree_durably, inode_key_if_regular_sync,
     metadata_commitment, path_is_link_or_reparse, read_entry_metadata_sync,
-    validate_entry_metadata_for_receive, write_sparse_zero_runs, write_sparse_zero_runs_sync,
+    validate_entry_metadata_for_receive, verify_reused_regular_file, write_sparse_zero_runs,
+    write_sparse_zero_runs_sync,
 };
 use crate::net::atp::transport_common::{
     DeltaChunkWire, DeltaManifestWire, DeltaObjectRequest, DeltaWireMode, EntryDigest, FilterSet,
@@ -6007,6 +6008,58 @@ async fn build_rq_receiver_delta_request_with_merkle(
         stale_chunks: 0,
         missing_chunks: Vec::new(),
     })
+}
+
+/// Complete the already-negotiated zero-byte transfer against the live
+/// destination. A matching request establishes logical equality; a successful
+/// file and parent-directory sync is required before signing its receipt.
+async fn commit_rq_delta_noop(
+    cx: &Cx,
+    dest_dir: &Path,
+    config: &RqConfig,
+    manifest: &TransferManifest,
+    expected_merkle_v2: Option<&str>,
+    request: &DeltaObjectRequest,
+) -> Result<PathBuf, RqError> {
+    let revalidated = build_rq_receiver_delta_request_with_merkle(
+        cx,
+        dest_dir,
+        config,
+        manifest,
+        expected_merkle_v2,
+    )
+    .await?;
+    if &revalidated != request || revalidated.mode != DeltaWireMode::AlreadyInSync {
+        return Err(RqError::Integrity(
+            "RQ destination changed before the authenticated no-op proof".to_string(),
+        ));
+    }
+
+    let path = safe_base_for_root_name(dest_dir, &manifest.root_name)?;
+    let entry = rq_delta_manifest_entry(manifest)
+        .ok_or_else(|| RqError::Integrity("RQ no-op lost its regular-file manifest".to_string()))?;
+    let digest = rq_decode_delta_root(&entry.sha256_hex, "reused file SHA-256")?;
+    cx.checkpoint().map_err(|_| RqError::Cancelled)?;
+    verify_reused_regular_file(&path, entry.size, digest)
+        .await
+        .map_err(|error| RqError::Integrity(error.into_message()))?;
+    if read_rq_entry_metadata(&path, &config.metadata_policy).await?
+        != rq_manifest_entry_metadata(manifest, &entry.rel_path)
+    {
+        return Err(RqError::Integrity(
+            "destination metadata changed before the authenticated RQ no-op proof".to_string(),
+        ));
+    }
+    let mut parents = DeferredParentSyncs::default();
+    if let Some(parent) = path.parent() {
+        parents.create_dir_all(parent).await?;
+    }
+    parents
+        .sync()
+        .await
+        .map_err(|error| RqError::Io(std::io::Error::other(error.into_message())))?;
+    cx.checkpoint().map_err(|_| RqError::Cancelled)?;
+    Ok(path)
 }
 
 /// Content-id set-diff plan for receiver-driven DeltaChunks (br-asupersync-sizeku).
@@ -13078,19 +13131,25 @@ where
                     handshake.receiver_nonce,
                     dest_dir,
                 )?;
-                let revalidated = build_rq_receiver_delta_request_with_merkle(
-                    cx,
-                    dest_dir,
-                    &config,
-                    &envelope.manifest,
-                    control.expected_merkle_v2(),
+                let committed_path = crate::time::timeout(
+                    cx.now(),
+                    config.delta_control_timeout,
+                    commit_rq_delta_noop(
+                        cx,
+                        dest_dir,
+                        &config,
+                        &envelope.manifest,
+                        control.expected_merkle_v2(),
+                        &request,
+                    ),
                 )
-                .await?;
-                if revalidated != request || revalidated.mode != DeltaWireMode::AlreadyInSync {
-                    return Err(RqError::Integrity(
-                        "RQ destination changed before the authenticated no-op proof".to_string(),
-                    ));
-                }
+                .await
+                .map_err(|_| {
+                    RqError::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "timed out verifying and syncing the authenticated RQ no-op destination",
+                    ))
+                })??;
                 let receipt = ReceiveReceipt {
                     committed: true,
                     bytes_received: 0,
@@ -13104,8 +13163,6 @@ where
                     // the plaintext control stream.
                     committed_paths: Vec::new(),
                 };
-                let committed_path =
-                    safe_base_for_root_name(dest_dir, &envelope.manifest.root_name)?;
                 let report = ReceiveReport {
                     transfer_id: envelope.manifest.transfer_id.clone(),
                     bytes_received: 0,

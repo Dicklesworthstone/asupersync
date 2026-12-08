@@ -28,6 +28,8 @@ enum ReceiptFault {
     BrokenPipe,
     CancelAndFail,
     MissingClose,
+    #[cfg(unix)]
+    RefuseDirectorySync,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -37,6 +39,7 @@ enum ReceiveEntry {
     PublicOnce,
     PublicConnection,
     PublicServe,
+    StrictNoop,
 }
 
 #[derive(Clone, Default, Debug)]
@@ -99,6 +102,18 @@ impl crate::io::AsyncWrite for ReceiptFaultStream {
                 && let Ok(request) = parse_json::<RqDeltaObjectRequestEnvelope>(&frame)
             {
                 this.witness.lock().unwrap().request = Some(request.request.mode);
+                #[cfg(unix)]
+                if matches!(this.fault, ReceiptFault::RefuseDirectorySync) {
+                    use std::os::unix::fs::PermissionsExt;
+                    assert_eq!(request.request.mode, DeltaWireMode::AlreadyInSync);
+                    // Search permits reading and hashing the matching file,
+                    // while opening this directory for fsync now fails.
+                    std::fs::set_permissions(
+                        this.destination.parent().unwrap(),
+                        std::fs::Permissions::from_mode(0o111),
+                    )
+                    .unwrap();
+                }
             }
             if this.proof {
                 let receipt = parse_json::<ReceiveReceipt>(&frame).unwrap_or_else(|_| {
@@ -150,6 +165,8 @@ impl crate::io::AsyncWrite for ReceiptFaultStream {
                         "RQ terminal write interrupted after publication",
                     )));
                 }
+                #[cfg(unix)]
+                ReceiptFault::RefuseDirectorySync => panic!("Proof preceded directory durability"),
                 ReceiptFault::None | ReceiptFault::MissingClose => {}
             }
         }
@@ -259,7 +276,9 @@ fn transfer(
         ..RqConfig::default()
     }
     .with_symbol_auth(SecurityContext::for_testing(138));
+    let strict_noop = matches!(entry, ReceiveEntry::StrictNoop);
     let options = RqReceiveOptions::new()
+        .with_authenticated_control(strict_noop)
         .with_delta_chunks(matches!(mode, TransferMode::DeltaChunks));
     let sender_config = config.clone();
     let (address_tx, address_rx) = mpsc::channel();
@@ -273,7 +292,10 @@ fn transfer(
         runtime.block_on(runtime.handle().spawn(async move {
             let cx = Cx::current().unwrap();
             crate::time::timeout(cx.now(), Duration::from_secs(30), async {
-                if matches!(mode, TransferMode::DeltaChunks) {
+                if strict_noop {
+                    send_path_with_authenticated_control(&cx, address, &source, sender_config, "sender")
+                        .await
+                } else if matches!(mode, TransferMode::DeltaChunks) {
                     send_path_with_delta_chunks(&cx, address, &source, sender_config, "sender").await
                 } else {
                     send_path(&cx, address, &source, sender_config, "sender").await
@@ -443,6 +465,57 @@ fn signed_noop_outcome_retains_revalidated_destination_when_proof_write_fails() 
 #[test]
 fn changed_chunk_outcome_retains_reconstructed_publication_when_proof_write_fails() {
     assert_receipt_failure(TransferMode::DeltaChunks);
+}
+
+#[test]
+fn strict_noop_confirms_reused_bytes_without_payload() {
+    let mut run = transfer(
+        TransferMode::AlreadyInSync,
+        ReceiptFault::None,
+        ReceiveEntry::StrictNoop,
+        false,
+    );
+    let outcome = std::mem::replace(&mut run.joined, Ok(Err(RqError::Cancelled)))
+        .unwrap()
+        .unwrap();
+    assert_committed_report(&run, &outcome, 0);
+    assert_eq!(run.witness.request, Some(DeltaWireMode::AlreadyInSync));
+    assert!(run.sent.unwrap().receipt.committed);
+    assert!(outcome.receipt_error.is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn strict_noop_withholds_proof_when_destination_parent_cannot_be_synced() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let probe = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(probe.path(), std::fs::Permissions::from_mode(0o111)).unwrap();
+    let can_open = std::fs::File::open(probe.path()).is_ok();
+    std::fs::set_permissions(probe.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    if can_open {
+        // A privileged runner bypasses the permission used to inject this fault.
+        return;
+    }
+    let run = transfer(
+        TransferMode::AlreadyInSync,
+        ReceiptFault::RefuseDirectorySync,
+        ReceiveEntry::StrictNoop,
+        false,
+    );
+    std::fs::set_permissions(
+        run.destination.parent().unwrap(),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    assert_eq!(run.witness.request, Some(DeltaWireMode::AlreadyInSync));
+    assert!(run.witness.receipt.is_none());
+    assert!(run.sent.is_err());
+    let Err(error) = run.joined.expect("receiver joined") else {
+        panic!("directory sync failure produced a local commitment");
+    };
+    assert!(error.to_string().contains("sync committed directory"), "{error}");
+    assert_eq!(std::fs::read(run.destination).unwrap(), run.expected);
 }
 
 #[test]
