@@ -642,6 +642,272 @@ test("task channel retains a refused publication for retry without repeating acc
   assert.strictEqual(await channel.completed, terminal, "retry cannot rewrite the first terminal receipt");
 });
 
+test("task channel reserves bounded capacity before constructing expensive producer values", async t => {
+  const { scope, snapshot } = await fixture(t);
+  const channel = unwrap(scope.createTaskChannel({ capacity: 1 }));
+  const retained = unwrap(await bounded(channel.reserve()));
+  let constructed = 0;
+  const marker = {};
+  const producer = (async () => {
+    const permit = unwrap(await channel.reserve());
+    try {
+      constructed += 1;
+      return permit.commit(marker);
+    } finally { unwrap(permit.release()); }
+  })();
+  await nextTurn();
+  assert.equal(constructed, 0);
+  assert.equal(snapshot().tasks.total, 1, "reservations share the real channel lifetime task");
+  unwrap(retained.release());
+  unwrap(await bounded(producer));
+  assert.equal(constructed, 1);
+  assert.strictEqual(value(await bounded(channel.receive())), marker);
+  await finish(channel);
+  assert.equal(snapshot().tasks.total, 0);
+});
+
+test("task channel interleaves pending sends and reservations in one FIFO admission queue", async t => {
+  const { scope } = await fixture(t);
+  const channel = unwrap(scope.createTaskChannel({ capacity: 1 }));
+  const first = unwrap(await bounded(channel.reserve()));
+  const sendA = channel.send("send A");
+  const reserveB = channel.reserve();
+  const sendC = channel.send("send C");
+  const reserveD = channel.reserve();
+  const b = probe(reserveB), c = probe(sendC), d = probe(reserveD);
+  unwrap(first.release());
+  unwrap(await bounded(sendA));
+  assert.equal(b.settled, false);
+  assert.equal(c.settled, false);
+  assert.equal(d.settled, false);
+  assert.equal(value(await bounded(channel.receive())), "send A");
+  const second = unwrap(await bounded(reserveB));
+  assert.equal(c.settled, false);
+  unwrap(second.commit("reserved B"));
+  assert.equal(value(await bounded(channel.receive())), "reserved B");
+  unwrap(await bounded(sendC));
+  assert.equal(d.settled, false);
+  assert.equal(value(await bounded(channel.receive())), "send C");
+  unwrap(unwrap(await bounded(reserveD)).release());
+  await finish(channel);
+});
+
+test("task channel reservation grants own credits, not delivery positions", async t => {
+  const { scope } = await fixture(t);
+  const channel = unwrap(scope.createTaskChannel({ capacity: 3 }));
+  const first = unwrap(await bounded(channel.reserve()));
+  const second = unwrap(await bounded(channel.reserve()));
+  unwrap(second.commit("second grant committed first"));
+  unwrap(await bounded(channel.send("ordinary send committed second")));
+  unwrap(first.commit("first grant committed last"));
+  assert.equal(value(await bounded(channel.receive())), "second grant committed first");
+  assert.equal(value(await bounded(channel.receive())), "ordinary send committed second");
+  assert.equal(value(await bounded(channel.receive())), "first grant committed last");
+  await finish(channel);
+});
+
+test("task channel sends and reservations exhaust the same bounded pending quota", async t => {
+  const { scope } = await fixture(t);
+  const channel = unwrap(scope.createTaskChannel({ capacity: 1, maxPendingSends: 2 }));
+  const permit = unwrap(await bounded(channel.reserve()));
+  const controller = new AbortController();
+  const sending = channel.send("cancelled", { signal: controller.signal });
+  const reserving = channel.reserve();
+  failure(await bounded(channel.reserve()), "capability_denied");
+  failure(await bounded(channel.send("overflow")), "capability_denied");
+  controller.abort();
+  cancelled(await bounded(sending), "task_channel_send_signal");
+  const replacement = channel.reserve();
+  failure(await bounded(channel.reserve()), "capability_denied");
+  unwrap(channel.closeSender());
+  failure(await bounded(reserving), "invalid_handle");
+  failure(await bounded(replacement), "invalid_handle");
+  unwrap(permit.release());
+  eof(await bounded(channel.receive()));
+  unwrap(await bounded(channel.completed));
+});
+
+test("task channel zero pending quota permits immediate reservations and refuses blocked reservations", async t => {
+  const { scope } = await fixture(t);
+  const channel = unwrap(scope.createTaskChannel({ capacity: 1, maxPendingSends: 0 }));
+  const permit = unwrap(await bounded(channel.reserve()));
+  failure(await bounded(channel.reserve()), "capability_denied");
+  failure(await bounded(channel.send("no credit")), "capability_denied");
+  unwrap(permit.release());
+  const next = unwrap(await bounded(channel.reserve()));
+  unwrap(next.commit(undefined));
+  assert.equal(value(await bounded(channel.receive())), undefined);
+  await finish(channel);
+});
+
+test("task channel aborted pending reservations return admission capacity without bypassing FIFO", async t => {
+  const { scope } = await fixture(t);
+  const channel = unwrap(scope.createTaskChannel({ capacity: 1 }));
+  const held = unwrap(await bounded(channel.reserve()));
+  const controller = new AbortController();
+  controller.signal.addEventListener("abort", event => event.stopImmediatePropagation(), { once: true });
+  const cancelledReserve = channel.reserve({ signal: controller.signal });
+  const survivor = channel.reserve();
+  const survivorState = probe(survivor);
+  controller.abort();
+  cancelled(await bounded(cancelledReserve), "task_channel_reserve_signal");
+  assert.equal(survivorState.settled, false);
+  unwrap(held.release());
+  const permit = unwrap(await bounded(survivor));
+  unwrap(permit.commit("survived"));
+  assert.equal(value(await bounded(channel.receive())), "survived");
+  await finish(channel);
+});
+
+test("task channel rejects preaborted and invalid reservation signals without claiming capacity", async t => {
+  const { scope } = await fixture(t);
+  const channel = unwrap(scope.createTaskChannel({ capacity: 1, maxPendingSends: 0 }));
+  const controller = new AbortController();
+  let reasonReads = 0;
+  controller.abort(Object.defineProperty({}, "toString", {
+    get() { reasonReads += 1; throw new Error("reason was inspected"); },
+  }));
+  cancelled(await bounded(channel.reserve({ signal: controller.signal })), "task_channel_reserve_signal");
+  failure(await bounded(channel.reserve({ signal: {} })), "compatibility_rejected");
+  failure(await bounded(channel.reserve({ get signal() { throw new Error("invalid options"); } })), "compatibility_rejected");
+  unwrap(unwrap(await bounded(channel.reserve())).release());
+  assert.equal(reasonReads, 0);
+  await finish(channel);
+});
+
+for (const queued of [false, true]) {
+  test(`task channel ${queued ? "queued" : "immediate"} reservation survives wait abort after grant before observation`, async t => {
+    const { scope } = await fixture(t);
+    const channel = unwrap(scope.createTaskChannel({ capacity: 1 }));
+    const held = queued ? unwrap(await bounded(channel.reserve())) : null;
+    const controller = new AbortController();
+    const pending = channel.reserve({ signal: controller.signal });
+    if (held) unwrap(held.release());
+    controller.abort();
+    const permit = unwrap(await bounded(pending));
+    const marker = {};
+    unwrap(permit.commit(marker));
+    assert.strictEqual(value(await bounded(channel.receive())), marker);
+    await finish(channel);
+  });
+}
+
+test("task channel permit aliases commit once and release idempotently without creating extra capacity", async t => {
+  const { scope } = await fixture(t);
+  const channel = unwrap(scope.createTaskChannel({ capacity: 1 }));
+  const permit = unwrap(await bounded(channel.reserve()));
+  const alias = permit;
+  const marker = { outcome: "err", failure: { code: "ordinary payload" } };
+  unwrap(permit.commit(marker));
+  failure(alias.commit("duplicate"), "invalid_handle");
+  const pending = channel.reserve();
+  const state = probe(pending);
+  unwrap(alias.release());
+  unwrap(alias.release());
+  await nextTurn();
+  assert.equal(state.settled, false, "releasing an already committed permit cannot release its buffered value");
+  assert.strictEqual(value(await bounded(channel.receive())), marker);
+  const next = unwrap(await bounded(pending));
+  unwrap(next.release());
+  unwrap(next.release());
+  failure(next.commit("released"), "invalid_handle");
+  const reusable = unwrap(await bounded(channel.reserve()));
+  unwrap(reusable.commit("exactly one returned credit"));
+  assert.equal(value(await bounded(channel.receive())), "exactly one returned credit");
+  await finish(channel);
+});
+
+test("task channel graceful sender close waits for granted permits before EOF and lifetime retirement", async t => {
+  const { scope, snapshot } = await fixture(t);
+  const channel = unwrap(scope.createTaskChannel({ capacity: 2 }));
+  const committed = unwrap(await bounded(channel.reserve()));
+  const released = unwrap(await bounded(channel.reserve()));
+  const queuedReserve = channel.reserve();
+  const queuedSend = channel.send("unaccepted");
+  const firstRead = channel.receive();
+  const lastRead = channel.receive();
+  const readState = probe(lastRead), completion = probe(channel.completed);
+  unwrap(channel.closeSender());
+  failure(await bounded(queuedReserve), "invalid_handle");
+  failure(await bounded(queuedSend), "invalid_handle");
+  failure(await bounded(channel.reserve()), "invalid_handle");
+  failure(await bounded(channel.send("closed")), "invalid_handle");
+  await nextTurn();
+  assert.equal(readState.settled, false);
+  assert.equal(completion.settled, false);
+  assert.equal(snapshot().tasks.total, 1);
+  unwrap(committed.commit("authorized before sender close"));
+  assert.equal(value(await bounded(firstRead)), "authorized before sender close");
+  assert.equal(readState.settled, false);
+  assert.equal(completion.settled, false);
+  unwrap(released.release());
+  eof(await bounded(lastRead));
+  unwrap(await bounded(channel.completed));
+  assert.equal(snapshot().tasks.total, 0);
+});
+
+for (const ownerKind of ["scope", "runtime"]) {
+  test(`task channel ${ownerKind} close revokes all reservations and retires bounded queued work`, async t => {
+    let runtimeClosed = false;
+    const { scope, runtime, snapshot } = await fixture(t, { runtimeAlreadyClosed: () => runtimeClosed });
+    const channel = unwrap(scope.createTaskChannel({ capacity: 2 }));
+    const permit = unwrap(await bounded(channel.reserve()));
+    unwrap(await bounded(channel.send({ buffered: true })));
+    const queuedReserve = channel.reserve();
+    const queuedSend = channel.send({ pending: true });
+    const owner = ownerKind === "scope" ? scope : runtime;
+    const closing = owner.closeAsync();
+    cancelled(permit.commit({ forbidden: true }), `${ownerKind}_close`);
+    unwrap(permit.release());
+    cancelled(await bounded(queuedReserve), `${ownerKind}_close`);
+    cancelled(await bounded(queuedSend), `${ownerKind}_close`);
+    unwrap(await bounded(closing));
+    if (ownerKind === "runtime") runtimeClosed = true;
+    cancelled(await bounded(channel.receive()), `${ownerKind}_close`);
+    cancelled(await bounded(channel.completed), `${ownerKind}_close`);
+    assert.equal(snapshot().tasks.total, 0);
+  });
+}
+
+test("task channel cancellation before callback entry revokes an unobserved granted permit", async t => {
+  const { scope, snapshot } = await fixture(t);
+  const channel = unwrap(scope.createTaskChannel({ capacity: 1 }));
+  const pending = channel.reserve();
+  const reading = channel.receive();
+  const cancelling = channel.cancel();
+  const permit = unwrap(await bounded(pending));
+  cancelled(permit.commit("after cancellation"), "task_channel_cancel");
+  unwrap(permit.release());
+  cancelled(await bounded(reading), "task_channel_cancel");
+  unwrap(await bounded(cancelling));
+  assert.equal(snapshot().tasks.total, 0);
+});
+
+test("task channel reservation shutdown retries refused ABI retirement without reviving credits", async t => {
+  const refusal = Object.freeze({ outcome: "err", failure: Object.freeze({
+    code: "internal_failure", recoverability: "transient", message: "reservation retirement refused",
+  }) });
+  let refusing = true;
+  const { scope, snapshot } = await fixture(t, {
+    joinInterceptor() { return refusing ? refusal : undefined; },
+    beforeCleanup() { refusing = false; },
+  });
+  const channel = unwrap(scope.createTaskChannel({ capacity: 1 }));
+  const permit = unwrap(await bounded(channel.reserve()));
+  const waiting = channel.reserve();
+  failure(await bounded(channel.cancel()), "internal_failure");
+  cancelled(await bounded(waiting), "task_channel_cancel");
+  cancelled(permit.commit("must stay revoked"), "task_channel_cancel");
+  unwrap(permit.release());
+  assert.equal(snapshot().tasks.total, 1);
+  const terminal = await bounded(channel.completed);
+  refusing = false;
+  unwrap(await bounded(channel.cancel()));
+  assert.equal(snapshot().tasks.total, 0);
+  assert.strictEqual(await channel.completed, terminal);
+  cancelled(permit.commit("still revoked after retry"), "task_channel_cancel");
+});
+
 test("task channel ready producer/consumer pipeline yields to host timer cancellation", async t => {
   const { scope, snapshot } = await fixture(t);
   const channel = unwrap(scope.createTaskChannel({ capacity: 1 }));

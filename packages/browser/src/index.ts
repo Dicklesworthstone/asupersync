@@ -276,9 +276,9 @@ export const BROWSER_TASK_CHANNEL_LIMITS = Object.freeze({
 });
 
 export interface BrowserTaskChannelOptions extends BrowserScopeOptions {
-  /** Buffered values, from 1 through 65,536. Defaults to 16. */
+  /** Buffered values plus granted reservations, from 1 through 65,536. Defaults to 16. */
   capacity?: number;
-  /** Pending send waits, from 0 through 64. Defaults to 64. */
+  /** Shared pending send/reserve waits, from 0 through 64. Defaults to 64. */
   maxPendingSends?: number;
   /** Pending receive waits, from 0 through 64. Defaults to 64. */
   maxPendingReceives?: number;
@@ -292,13 +292,23 @@ export interface BrowserTaskChannelWaitOptions {
 export type BrowserTaskChannelRead<T> = { readonly done: true }
   | { readonly done: false; readonly value: T };
 
+/** One host-side capacity credit. Aliases share one commit/release state. */
+export interface BrowserTaskChannelPermit<T> {
+  /** Accept a value synchronously, at most once; later cancellation cannot retract it. */
+  commit(value: T): BrowserOutcome<void>;
+  /** Return unused capacity. Idempotent, including after commit or owner cancellation. */
+  release(): BrowserOutcome<void>;
+}
+
 /** A JavaScript queue owned by an SDK task; not a Rust-channel or obligation ABI. */
 export interface BrowserTaskChannel<T> extends BrowserOperationHandle<void> {
   /** Wait for FIFO buffer admission. Success does not imply the value was consumed. */
   send(value: T, options?: BrowserTaskChannelWaitOptions): Promise<BrowserOutcome<void>>;
-  /** Receive once, or observe EOF after the closed sender's accepted buffer drains. */
+  /** Wait for capacity before producing a value. The signal cancels only the wait, not a granted permit. */
+  reserve(options?: BrowserTaskChannelWaitOptions): Promise<BrowserOutcome<BrowserTaskChannelPermit<T>>>;
+  /** Receive once, or observe EOF after sender close, permit retirement and buffered-value drain. */
   receive(options?: BrowserTaskChannelWaitOptions): Promise<BrowserOutcome<BrowserTaskChannelRead<T>>>;
-  /** Fence sends and reject unaccepted send waits; accepted buffered values remain readable. */
+  /** Fence sends/reservations and reject pending admission; granted permits can still commit or release. */
   closeSender(): BrowserOutcome<void>;
 }
 
@@ -8358,6 +8368,7 @@ function startBrowserTaskChannel<T>(
 ): BrowserOutcome<BrowserTaskChannel<T>> {
   type Failure = Exclude<BrowserOutcome<never>, { outcome: "ok" }>;
   type Read = BrowserTaskChannelRead<T>;
+  type Permit = BrowserTaskChannelPermit<T>;
   const invalid = (message: string) => OutcomeFactory.err("compatibility_rejected", "permanent", message) as Failure;
   const internal = () => OutcomeFactory.err("internal_failure", "unknown", "Task channel completion or cleanup failed.") as Failure;
   if ((label !== undefined && typeof label !== "string")
@@ -8392,12 +8403,16 @@ function startBrowserTaskChannel<T>(
     release(): void;
   }
   interface Waiter<R> extends Binding { resolve(outcome: BrowserOutcome<R>): void; }
+  type Sender = { kind: "send"; waiter: Waiter<void>; value: T | undefined }
+    | { kind: "reserve"; waiter: Waiter<Permit> };
+  interface Reservation { active: boolean; revoked: Failure | null; }
   interface Turn {
     handle: unknown; armed: boolean; disposed: boolean; clearing: boolean; refusal: Failure | null;
   }
   const buffer: (T | undefined)[] = new Array(capacity);
   let head = 0, size = 0;
-  const sends = new Map<Waiter<void>, T>();
+  const sends = new Set<Sender>();
+  const reservations = new Set<Reservation>();
   const receives = new Set<Waiter<Read>>();
   const bindings = new Set<Binding>();
   let sendSlots = 0, receiveSlots = 0, readyCommits = 0;
@@ -8425,6 +8440,36 @@ function startBrowserTaskChannel<T>(
     return value;
   };
   const put = (value: T) => { buffer[(head + size) % capacity] = value; size += 1; };
+  const hasCapacity = () => size + reservations.size < capacity;
+  function grant(): Permit {
+    const reservation: Reservation = { active: true, revoked: null };
+    reservations.add(reservation);
+    return Object.freeze({
+      commit(value: T): BrowserOutcome<void> {
+        if (!reservation.active) return reservation.revoked ?? OutcomeFactory.err(
+          "invalid_handle", "permanent", "Task channel reservation was already committed or released.");
+        const refused = waitFailure(null, "task_channel_cancel");
+        if (refused) return refused;
+        // This already-owned credit becomes buffered data before any host
+        // cleanup or delivery can reenter. Sender closure does not revoke it.
+        reservation.active = false;
+        reservations.delete(reservation);
+        put(value);
+        pump();
+        return OutcomeFactory.ok(undefined);
+      },
+      release(): BrowserOutcome<void> {
+        if (!reservation.active) return OutcomeFactory.ok(undefined);
+        waitFailure(null, "task_channel_cancel");
+        if (reservation.active) {
+          reservation.active = false;
+          reservations.delete(reservation);
+          pump();
+        }
+        return OutcomeFactory.ok(undefined);
+      },
+    });
+  }
   function release(binding: Binding): void {
     if (binding.released) return;
     binding.released = true;
@@ -8456,6 +8501,10 @@ function startBrowserTaskChannel<T>(
     const refused = cleanup(waiter);
     if (refused) stopWithFailure(refused);
   }
+  function rejectSender(sender: Sender, outcome: Failure): void {
+    if (sender.kind === "send") settle(sender.waiter, outcome);
+    else settle(sender.waiter, outcome);
+  }
   function disposeTurn(retry = false): Failure | null {
     const current = turn;
     if (!current) return null;
@@ -8481,9 +8530,14 @@ function startBrowserTaskChannel<T>(
       ended = true;
       buffer.length = 0;
       head = 0; size = 0;
+      for (const reservation of reservations) {
+        reservation.active = false;
+        reservation.revoked = failure!;
+      }
+      reservations.clear();
       const refused = disposeTurn();
       if (refused) observe(refused);
-      for (const waiter of [...sends.keys()]) settle(waiter, failure!);
+      for (const sender of [...sends]) rejectSender(sender, failure!);
       for (const waiter of [...receives]) settle(waiter, failure!);
       finishBody();
     }
@@ -8571,19 +8625,21 @@ function startBrowserTaskChannel<T>(
     try {
       while (!aborting && !turn) {
         const receiver = receives.values().next().value as Waiter<Read> | undefined;
-        const sender = sends.keys().next().value as Waiter<void> | undefined;
+        const sender = sends.values().next().value as Sender | undefined;
         const canReceive = receiver && !receiver.installing && size > 0;
-        const canSend = sender && !sender.installing && !senderClosed && size < capacity;
+        const canSend = sender && !sender.waiter.installing && !senderClosed && hasCapacity();
         if (!canReceive && !canSend) break;
         if (scheduleTurn && readyCommits >= 64) { yieldToHost(); break; }
         readyCommits += 1;
         if (canReceive) settle(receiver!, OutcomeFactory.ok(Object.freeze({ done: false, value: take() }) as Read));
-        else {
-          put(sends.get(sender!) as T);
-          settle(sender!, OutcomeFactory.ok(undefined));
+        else if (sender) {
+          if (sender.kind === "send") {
+            put(sender.value as T);
+            settle(sender.waiter, OutcomeFactory.ok(undefined));
+          } else settle(sender.waiter, OutcomeFactory.ok(grant()));
         }
       }
-      if (!aborting && senderClosed && size === 0) {
+      if (!aborting && senderClosed && size === 0 && reservations.size === 0) {
         for (const receiver of [...receives]) settle(receiver, eof());
         if (!aborting && !ended) {
           ended = true;
@@ -8671,7 +8727,7 @@ function startBrowserTaskChannel<T>(
       const refused = waitFailure(null, "task_channel_cancel");
       if (refused) return refused;
       senderClosed = true;
-      for (const waiter of [...sends.keys()]) settle(waiter, senderClosedFailure());
+      for (const sender of [...sends]) rejectSender(sender, senderClosedFailure());
       pump();
       return failure ?? OutcomeFactory.ok(undefined);
     },
@@ -8682,21 +8738,50 @@ function startBrowserTaskChannel<T>(
       const refused = waitFailure(signal, "task_channel_send_signal");
       if (refused) return Promise.resolve(refused);
       if (senderClosed) return Promise.resolve(senderClosedFailure());
-      if (!pumping && !turn && sends.size === 0 && size < capacity && (!scheduleTurn || readyCommits < 64)) {
+      if (!pumping && !turn && sends.size === 0 && hasCapacity() && (!scheduleTurn || readyCommits < 64)) {
         put(value); readyCommits += 1; pump();
         return Promise.resolve(OutcomeFactory.ok(undefined));
       }
       // A zero wait limit must not strand an exhausted fairness budget. Own
       // the host turn even when this call cannot park and must be retried.
-      if (!pumping && !turn && sends.size === 0 && size < capacity && scheduleTurn && readyCommits >= 64) yieldToHost();
+      if (!pumping && !turn && sends.size === 0 && hasCapacity() && scheduleTurn && readyCommits >= 64) yieldToHost();
       const afterYield = waitFailure(signal, "task_channel_send_signal");
       if (afterYield) return Promise.resolve(afterYield);
       if (senderClosed) return Promise.resolve(senderClosedFailure());
       if (sendSlots >= maxPendingSends) return Promise.resolve(OutcomeFactory.err(
-        "capability_denied", "transient", "Task channel pending send limit reached."));
+        "capability_denied", "transient", "Task channel pending send/reserve limit reached."));
       sendSlots += 1;
-      return park<void>(signal, "task_channel_send_signal", waiter => sends.set(waiter, value),
-        waiter => { sends.delete(waiter); }, () => { sendSlots -= 1; });
+      let pending!: Sender;
+      return park<void>(signal, "task_channel_send_signal", waiter => {
+        pending = { kind: "send", waiter, value }; sends.add(pending);
+      }, () => {
+        // Retried listener cleanup may retain the waiter, never its payload.
+        if (pending.kind === "send") pending.value = undefined;
+        sends.delete(pending);
+      }, () => { sendSlots -= 1; });
+    },
+    reserve(options: BrowserTaskChannelWaitOptions = {}): Promise<BrowserOutcome<Permit>> {
+      const checked = checkedSignal(options);
+      if (checked.outcome !== "ok") return Promise.resolve(checked);
+      const signal = checked.value;
+      const refused = waitFailure(signal, "task_channel_reserve_signal");
+      if (refused) return Promise.resolve(refused);
+      if (senderClosed) return Promise.resolve(senderClosedFailure());
+      if (!pumping && !turn && sends.size === 0 && hasCapacity() && (!scheduleTurn || readyCommits < 64)) {
+        const permit = grant(); readyCommits += 1;
+        return Promise.resolve(OutcomeFactory.ok(permit));
+      }
+      if (!pumping && !turn && sends.size === 0 && hasCapacity() && scheduleTurn && readyCommits >= 64) yieldToHost();
+      const afterYield = waitFailure(signal, "task_channel_reserve_signal");
+      if (afterYield) return Promise.resolve(afterYield);
+      if (senderClosed) return Promise.resolve(senderClosedFailure());
+      if (sendSlots >= maxPendingSends) return Promise.resolve(OutcomeFactory.err(
+        "capability_denied", "transient", "Task channel pending send/reserve limit reached."));
+      sendSlots += 1;
+      let pending!: Sender;
+      return park<Permit>(signal, "task_channel_reserve_signal", waiter => {
+        pending = { kind: "reserve", waiter }; sends.add(pending);
+      }, () => { sends.delete(pending); }, () => { sendSlots -= 1; });
     },
     receive(options: BrowserTaskChannelWaitOptions = {}): Promise<BrowserOutcome<Read>> {
       const checked = checkedSignal(options);
@@ -8708,11 +8793,11 @@ function startBrowserTaskChannel<T>(
         const value = take(); readyCommits += 1; pump();
         return Promise.resolve(OutcomeFactory.ok(Object.freeze({ done: false, value }) as Read));
       }
-      if (senderClosed && size === 0) return Promise.resolve(eof());
+      if (senderClosed && size === 0 && reservations.size === 0) return Promise.resolve(eof());
       if (!pumping && !turn && receives.size === 0 && size > 0 && scheduleTurn && readyCommits >= 64) yieldToHost();
       const afterYield = waitFailure(signal, "task_channel_receive_signal");
       if (afterYield) return Promise.resolve(afterYield);
-      if (senderClosed && size === 0) return Promise.resolve(eof());
+      if (senderClosed && size === 0 && reservations.size === 0) return Promise.resolve(eof());
       if (receiveSlots >= maxPendingReceives) return Promise.resolve(OutcomeFactory.err(
         "capability_denied", "transient", "Task channel pending receive limit reached."));
       receiveSlots += 1;
@@ -9707,15 +9792,25 @@ export class RegionHandle {
    * or EOF { done: true }, so undefined and Outcome-shaped payloads remain data.
    * Payloads retain their exact identity and never cross the WASM ABI.
    *
-   * closeSender() fences new sends and rejects unaccepted pending sends while
-   * preserving the accepted buffer. completed waits for that buffer to drain
-   * and the real lifetime task to retire. cancel() and owner close discard the
-   * unread buffer, settle all waits and join retirement. A committed send or
-   * receive cannot be retracted by a later abort or listener-cleanup failure.
+   * reserve() claims one capacity credit before expensive producer work. Its
+   * granted permit can synchronously commit(value) once or release() unused
+   * capacity. Release is idempotent; JavaScript aliases share the same permit.
+   * The wait's signal cannot revoke an already granted permit. Release unused
+   * permits in finally: JavaScript garbage collection is not a close protocol.
+   * Sends and reservations share FIFO admission and the pending-send budget.
+   * Permits do not reserve delivery positions: values arrive in commit order.
+   *
+   * closeSender() fences new sends/reservations and rejects pending admission
+   * while preserving the buffer and granted permits. EOF waits for every permit
+   * to commit/release and the buffer to drain; completed also joins lifetime
+   * task retirement. cancel() and owner close revoke all uncommitted permits,
+   * discard the unread buffer, settle all waits and join retirement. A committed
+   * send or receive cannot be retracted by later abort/listener-cleanup failure.
    * Cleanup refusals retain bounded owners for an explicit cancellation retry.
    *
-   * Capacity defaults to 16 (maximum 65,536); each pending-wait limit defaults
-   * to 64 (maximum 64). Zero permits immediate operations but refuses parking.
+   * Capacity counts buffered values plus granted reservations and defaults to
+   * 16 (maximum 65,536); each pending-wait limit defaults to 64 (maximum 64).
+   * Zero permits immediate operations but refuses parking.
    * Continuously ready work yields after 64 send/receive commits through one
    * owned host timer when a complete timer pair exists; timer-free embedders
    * keep microtask execution. A host yield may require an otherwise-ready wait
