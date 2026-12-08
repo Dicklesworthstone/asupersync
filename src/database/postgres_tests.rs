@@ -2376,6 +2376,444 @@ mod tests {
     }
 
     #[test]
+    fn binary_copy_out_streams_rows_before_completion_and_reuses_connection() {
+        use std::io::Write;
+
+        run_copy_out_test(async {
+            let (mut conn, mut peer) = make_test_connection_with_peer();
+            let cx = Cx::for_testing();
+            peer.write_all(&copy_out_response_message(Format::Binary, &[Format::Binary]))
+                .unwrap();
+            let raw = match conn.copy_out(&cx, "COPY values TO STDOUT BINARY").await {
+                Outcome::Ok(copy) => copy,
+                other => panic!("expected binary COPY export: {other:?}"),
+            };
+            let mut copy = raw
+                .into_binary(&[oid::INT4], PgBinaryCopyConfig::default())
+                .unwrap();
+            let header = b"PGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0";
+            let first = [0, 1, 0, 0, 0, 4, 0, 0, 0, 7];
+            let prefix = [header.as_slice(), &first].concat();
+            for chunk in prefix.chunks(3) {
+                peer.write_all(&backend_message(b'd', chunk)).unwrap();
+            }
+            // No second row, trailer, or completion exists yet. A row must
+            // become available without a background read of the whole export.
+            match copy.next_row(&cx).await {
+                Outcome::Ok(Some(row)) => assert_eq!(row.get_typed::<i32>(0).unwrap(), 7),
+                other => panic!("expected the available binary row: {other:?}"),
+            }
+            assert_eq!(copy.rows_received(), 1);
+            assert!(copy.completion().is_none());
+            peer.write_all(&backend_message(b'd', b"")).unwrap();
+            peer.write_all(&backend_message(b'd', &[0, 1, 0, 0, 0, 4, 0, 0, 0, 9, 255]))
+                .unwrap();
+            match copy.next_row(&cx).await {
+                Outcome::Ok(Some(row)) => assert_eq!(row.get_typed::<i32>(0).unwrap(), 9),
+                other => panic!("expected the second binary row: {other:?}"),
+            }
+            peer.write_all(&backend_message(b'd', &[255])).unwrap();
+            write_copy_out_completion(&mut peer, 2);
+            assert!(matches!(copy.next_row(&cx).await, Outcome::Ok(None)));
+            assert_eq!(copy.completion().unwrap().affected_rows(), 2);
+            assert!(matches!(copy.next_row(&cx).await, Outcome::Ok(None)));
+            assert!(matches!(copy.finish(&cx).await, Outcome::Ok(_)));
+            assert_copy_out_query_reusable(&mut conn, &mut peer, &cx).await;
+        });
+    }
+
+    #[test]
+    fn binary_copy_in_writes_typed_raw_and_null_rows_then_reuses_connection() {
+        use std::io::Write;
+
+        run_copy_out_test(async {
+            let (mut conn, mut peer) = make_test_connection_with_peer();
+            let cx = Cx::for_testing();
+            peer.write_all(&copy_in_response_message(Format::Binary, &[Format::Binary]))
+                .unwrap();
+            peer.write_all(&command_complete_message("COPY 3")).unwrap();
+            peer.write_all(&ready_for_query(b'I')).unwrap();
+            let raw = match conn.copy_in(&cx, "COPY values FROM STDIN BINARY").await {
+                Outcome::Ok(copy) => copy,
+                other => panic!("expected binary COPY import: {other:?}"),
+            };
+            let mut copy = raw
+                .into_binary(&[oid::TEXT], PgBinaryCopyConfig::new(16, 0).unwrap())
+                .unwrap();
+            // Local type and size errors must send no row and leave this
+            // importer usable for the next valid value.
+            assert!(matches!(copy.write_row(&cx, &[&7_i32]).await, Outcome::Err(_)));
+            assert!(matches!(
+                copy.write_raw_row(&cx, &[Some(b"too long for this row")]).await,
+                Outcome::Err(_)
+            ));
+            assert_eq!(copy.rows_sent(), 0);
+            assert!(matches!(copy.write_row(&cx, &[&"alpha"]).await, Outcome::Ok(())));
+            let null: Option<String> = None;
+            assert!(matches!(copy.write_row(&cx, &[&null]).await, Outcome::Ok(())));
+            assert!(matches!(copy.write_raw_row(&cx, &[Some(b"")]).await, Outcome::Ok(())));
+            assert_eq!(copy.rows_sent(), 3);
+            let complete = match copy.finish(&cx).await {
+                Outcome::Ok(complete) => complete,
+                other => panic!("binary COPY import must complete: {other:?}"),
+            };
+            assert_eq!(complete.affected_rows(), 3);
+            assert_eq!(complete.chunks_sent(), 5);
+            let written =
+                read_until_contains(&mut peer, &[FrontendMessage::CopyDone as u8, 0, 0, 0, 4]);
+            let copy_offset = frontend_frame_len(&written, 0);
+            let parsed = fuzz_parse_copy_in_sequence(&written[copy_offset..]).unwrap();
+            assert_eq!(parsed.end, FuzzCopyInEnd::Done);
+            assert_eq!(parsed.copy_data_chunks[0], b"PGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0");
+            assert_eq!(
+                parsed.copy_data_chunks[1],
+                [0, 1, 0, 0, 0, 5, b'a', b'l', b'p', b'h', b'a']
+            );
+            assert_eq!(parsed.copy_data_chunks[2], [0, 1, 255, 255, 255, 255]);
+            assert_eq!(parsed.copy_data_chunks[3], [0, 1, 0, 0, 0, 0]);
+            assert_eq!(parsed.copy_data_chunks[4], [255, 255]);
+            assert_copy_out_query_reusable(&mut conn, &mut peer, &cx).await;
+        });
+    }
+
+    #[test]
+    fn binary_copy_copy_fail_and_pre_encoding_cancellation_preserve_reuse() {
+        use std::io::Write;
+
+        run_copy_out_test(async {
+            for cancel in [false, true] {
+                let (mut conn, mut peer) = make_test_connection_with_peer();
+                let cx = Cx::for_testing();
+                peer.write_all(&copy_in_response_message(Format::Binary, &[Format::Binary]))
+                    .unwrap();
+                peer.write_all(&error_response_message("57014", "COPY cancelled by client"))
+                    .unwrap();
+                peer.write_all(&ready_for_query(b'I')).unwrap();
+                let raw = match conn.copy_in(&cx, "COPY cancelled FROM STDIN BINARY").await {
+                    Outcome::Ok(copy) => copy,
+                    other => panic!("expected binary COPY import: {other:?}"),
+                };
+                let mut copy = raw
+                    .into_binary(&[oid::TEXT], PgBinaryCopyConfig::default())
+                    .unwrap();
+                if cancel {
+                    let reason = CancelReason::shutdown();
+                    cx.set_cancel_reason(reason.clone());
+                    // A type-invalid value verifies cancellation is observed
+                    // before local validation or codec work begins.
+                    match copy.write_row(&cx, &[&7_i32]).await {
+                        Outcome::Cancelled(actual) => assert_eq!(actual, reason),
+                        other => panic!("expected cancellation before encoding: {other:?}"),
+                    }
+                    drop(copy);
+                } else {
+                    assert!(matches!(
+                        copy.fail(&cx, "caller rejected input").await,
+                        Outcome::Ok(())
+                    ));
+                }
+                let message = if cancel {
+                    b"binary COPY FROM cancelled before encoding a row\0".as_slice()
+                } else {
+                    b"caller rejected input\0".as_slice()
+                };
+                let written = read_until_contains(&mut peer, message);
+                let offset = frontend_frame_len(&written, 0);
+                let parsed = fuzz_parse_copy_in_sequence(&written[offset..]).unwrap();
+                assert!(parsed.copy_data_chunks.is_empty());
+                assert!(matches!(parsed.end, FuzzCopyInEnd::Fail(_)));
+                assert_copy_out_query_reusable(&mut conn, &mut peer, &Cx::for_testing()).await;
+            }
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn binary_copy_abandoned_partial_write_closes_even_while_writer_is_retained() {
+        use std::future::Future;
+        use std::io::{Read, Write};
+
+        run_copy_out_test(async {
+            const PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
+            let (mut conn, mut peer) = make_test_connection_with_peer();
+            let cx = Cx::for_testing();
+            match &conn.inner.stream {
+                PgStream::Plain(stream) => {
+                    let socket = socket2::SockRef::from(stream);
+                    socket.set_send_buffer_size(4096).unwrap();
+                    assert!(socket.send_buffer_size().unwrap() < PAYLOAD_BYTES / 2);
+                }
+                #[cfg(feature = "tls")]
+                PgStream::Tls(_) => panic!("native binary COPY fixture uses plain TCP"),
+                PgStream::Unix(_) => panic!("native binary COPY fixture uses plain TCP"),
+            }
+            let peer_socket = socket2::SockRef::from(&peer);
+            peer_socket.set_recv_buffer_size(4096).unwrap();
+            assert!(peer_socket.recv_buffer_size().unwrap() < PAYLOAD_BYTES / 2);
+            peer.write_all(&copy_in_response_message(Format::Binary, &[Format::Binary]))
+                .unwrap();
+            let raw = match conn.copy_in(&cx, "COPY values FROM STDIN BINARY").await {
+                Outcome::Ok(copy) => copy,
+                other => panic!("expected binary COPY import: {other:?}"),
+            };
+            let mut copy = raw
+                .into_binary(&[], PgBinaryCopyConfig::new(PAYLOAD_BYTES + 6, 0).unwrap())
+                .unwrap();
+            assert!(matches!(
+                copy.write_raw_row(&cx, &[Some(b"start")]).await,
+                Outcome::Ok(())
+            ));
+            let _ = read_until_contains(&mut peer, b"start");
+            peer.set_nonblocking(true).unwrap();
+            let payload = vec![0x5a_u8; PAYLOAD_BYTES];
+            let fields = [Some(payload.as_slice())];
+            let mut observed = Vec::new();
+            {
+                let mut sending = Box::pin(copy.write_raw_row(&cx, &fields));
+                std::future::poll_fn(|task_cx| {
+                    assert!(sending.as_mut().poll(task_cx).is_pending());
+                    let mut prefix = [0_u8; 32];
+                    match peer.read(&mut prefix) {
+                        Ok(0) => panic!("COPY socket closed before abandoning its write"),
+                        Ok(count) => observed.extend_from_slice(&prefix[..count]),
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                        Err(error) => panic!("observe partial COPY frame: {error}"),
+                    }
+                    if observed.len() >= 16 {
+                        Poll::Ready(())
+                    } else {
+                        task_cx.waker().wake_by_ref();
+                        Poll::Pending
+                    }
+                })
+                .await;
+                assert_eq!(observed[0], FrontendMessage::CopyData as u8);
+                // A real row frame has reached the peer while its send future
+                // remains parked on bounded kernel queues. Drop only that
+                // future, retaining the outer binary COPY writer.
+            }
+            assert_eq!(copy.rows_sent(), 1);
+            assert!(matches!(
+                copy.write_raw_row(&cx, &[Some(b"retry")]).await,
+                Outcome::Err(PgError::Protocol(_))
+            ));
+            assert!(matches!(copy.finish(&cx).await, Outcome::Err(PgError::Protocol(_))));
+            assert!(conn.inner.closed);
+            peer.set_nonblocking(false).unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut received = observed.len();
+            let mut buffer = [0_u8; 8192];
+            loop {
+                match peer.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(count) => received += count,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+                        ) => break,
+                    Err(error) => panic!("drain abandoned binary COPY write: {error}"),
+                }
+            }
+            assert!(received < PAYLOAD_BYTES, "the parked frame was only partially sent");
+        });
+    }
+
+    #[test]
+    fn binary_copy_backend_error_preserves_diagnostic_and_synchronized_connection() {
+        use std::io::Write;
+
+        run_copy_out_test(async {
+            let (mut conn, mut peer) = make_test_connection_with_peer();
+            let cx = Cx::for_testing();
+            peer.write_all(&copy_out_response_message(Format::Binary, &[Format::Binary]))
+                .unwrap();
+            let raw = match conn.copy_out(&cx, "COPY failing TO STDOUT BINARY").await {
+                Outcome::Ok(copy) => copy,
+                other => panic!("expected binary COPY export: {other:?}"),
+            };
+            let copy = raw.into_binary(&[], PgBinaryCopyConfig::default()).unwrap();
+            // An error during an incomplete binary header is a server error,
+            // not a fabricated truncated-file error after a successful drain.
+            peer.write_all(&backend_message(b'd', b"PGCO")).unwrap();
+            peer.write_all(&error_response_message("22012", "division by zero"))
+                .unwrap();
+            peer.write_all(&ready_for_query(b'I')).unwrap();
+            match copy.finish(&cx).await {
+                Outcome::Err(PgError::Server { code, message, .. }) => {
+                    assert_eq!(code, "22012");
+                    assert_eq!(message, "division by zero");
+                }
+                other => panic!("expected the original server diagnostic: {other:?}"),
+            }
+            assert_copy_out_query_reusable(&mut conn, &mut peer, &cx).await;
+        });
+    }
+
+    #[test]
+    fn binary_copy_empty_import_still_sends_header_and_trailer() {
+        use std::io::Write;
+
+        run_copy_out_test(async {
+            let (mut conn, mut peer) = make_test_connection_with_peer();
+            let cx = Cx::for_testing();
+            peer.write_all(&copy_in_response_message(Format::Binary, &[Format::Binary]))
+                .unwrap();
+            peer.write_all(&command_complete_message("COPY 0")).unwrap();
+            peer.write_all(&ready_for_query(b'I')).unwrap();
+            let raw = match conn.copy_in(&cx, "COPY empty FROM STDIN BINARY").await {
+                Outcome::Ok(copy) => copy,
+                other => panic!("expected binary COPY import: {other:?}"),
+            };
+            let copy = raw.into_binary(&[], PgBinaryCopyConfig::default()).unwrap();
+            match copy.finish(&cx).await {
+                Outcome::Ok(complete) => {
+                    assert_eq!(complete.affected_rows(), 0);
+                    assert_eq!(complete.chunks_sent(), 2);
+                    assert_eq!(complete.bytes_sent(), 21);
+                }
+                other => panic!("empty binary COPY must complete: {other:?}"),
+            }
+            let written =
+                read_until_contains(&mut peer, &[FrontendMessage::CopyDone as u8, 0, 0, 0, 4]);
+            let parsed =
+                fuzz_parse_copy_in_sequence(&written[frontend_frame_len(&written, 0)..]).unwrap();
+            assert_eq!(parsed.copy_data_chunks.len(), 2);
+            assert_eq!(parsed.copy_data_chunks[0], b"PGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0");
+            assert_eq!(parsed.copy_data_chunks[1], [255, 255]);
+            assert_copy_out_query_reusable(&mut conn, &mut peer, &cx).await;
+        });
+    }
+
+    #[test]
+    fn binary_copy_dropped_read_preserves_partial_row_and_partial_wire_frame() {
+        use std::future::Future;
+        use std::io::Write;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        run_copy_out_test(async {
+            let (mut conn, mut peer) = make_test_connection_with_peer();
+            let cx = Cx::for_testing();
+            let progress = Arc::new(AtomicUsize::new(usize::MAX));
+            conn.inner.backend_frame.pending_progress = Some(Arc::clone(&progress));
+            peer.write_all(&copy_out_response_message(Format::Binary, &[Format::Binary]))
+                .unwrap();
+            let raw = match conn.copy_out(&cx, "COPY partial TO STDOUT BINARY").await {
+                Outcome::Ok(copy) => copy,
+                other => panic!("expected binary COPY export: {other:?}"),
+            };
+            let mut copy = raw.into_binary(&[oid::INT4], PgBinaryCopyConfig::default()).unwrap();
+            let prefix = [
+                b"PGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0".as_slice(),
+                &[0, 1, 0, 0, 0, 4, 0, 0],
+            ].concat();
+            peer.write_all(&backend_message(b'd', &prefix)).unwrap();
+            let second = backend_message(b'd', &[0, 7, 255, 255]);
+            peer.write_all(&second[..2]).unwrap();
+            progress.store(usize::MAX, Ordering::Release);
+            {
+                let mut next = Box::pin(copy.next_row(&cx));
+                std::future::poll_fn(|task_cx| {
+                    assert!(next.as_mut().poll(task_cx).is_pending());
+                    if progress.load(Ordering::Acquire) == 2 {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                }).await;
+            }
+            assert_eq!(copy.rows_received(), 0);
+            peer.write_all(&second[2..]).unwrap();
+            write_copy_out_completion(&mut peer, 1);
+            match copy.next_row(&cx).await {
+                Outcome::Ok(Some(row)) => assert_eq!(row.get_typed::<i32>(0).unwrap(), 7),
+                other => panic!("retry must preserve both partial states: {other:?}"),
+            }
+            assert!(matches!(copy.finish(&cx).await, Outcome::Ok(_)));
+            assert_copy_out_query_reusable(&mut conn, &mut peer, &cx).await;
+        });
+    }
+
+    #[test]
+    fn binary_copy_malformed_streams_close_without_trusting_ready_for_query() {
+        use std::io::Write;
+
+        run_copy_out_test(async {
+            for case in ["oversize", "truncated", "trailing", "row-count"] {
+                let (mut conn, mut peer) = make_test_connection_with_peer();
+                let cx = Cx::for_testing();
+                peer.write_all(&copy_out_response_message(Format::Binary, &[Format::Binary]))
+                    .unwrap();
+                let raw = match conn.copy_out(&cx, "COPY malformed TO STDOUT BINARY").await {
+                    Outcome::Ok(copy) => copy,
+                    other => panic!("expected binary COPY export: {other:?}"),
+                };
+                let copy = raw.into_binary(&[], PgBinaryCopyConfig::new(16, 0).unwrap()).unwrap();
+                let mut data = b"PGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0".to_vec();
+                match case {
+                    "oversize" => data.extend_from_slice(&[0, 1, 127, 255, 255, 255]),
+                    "truncated" => data.extend_from_slice(&[0, 1, 0, 0, 0, 4, 0, 0]),
+                    "trailing" => data.extend_from_slice(&[255, 255, 0]),
+                    _ => data.extend_from_slice(&[255, 255]),
+                }
+                peer.write_all(&backend_message(b'd', &data)).unwrap();
+                if case != "oversize" {
+                    write_copy_out_completion(&mut peer, u64::from(case == "row-count"));
+                }
+                // The oversize case has no subsequent bytes or completion:
+                // reject its advertised length without allocating or waiting.
+                assert!(
+                    matches!(copy.finish(&cx).await, Outcome::Err(PgError::Protocol(_))),
+                    "{case}"
+                );
+                assert!(
+                    conn.inner.closed,
+                    "{case}: malformed binary COPY must poison its socket"
+                );
+                assert_copy_out_peer_closed(&mut peer, b"COPY malformed TO STDOUT BINARY\0");
+            }
+        });
+    }
+
+    #[test]
+    fn binary_copy_explicit_cancel_and_early_drop_close_buffered_exports() {
+        use std::io::Write;
+
+        run_copy_out_test(async {
+            for cancel in [false, true] {
+                let (mut conn, mut peer) = make_test_connection_with_peer();
+                let cx = Cx::for_testing();
+                peer.write_all(&copy_out_response_message(Format::Binary, &[Format::Binary]))
+                    .unwrap();
+                let raw = match conn.copy_out(&cx, "COPY active TO STDOUT BINARY").await {
+                    Outcome::Ok(copy) => copy,
+                    other => panic!("expected binary COPY export: {other:?}"),
+                };
+                let mut copy = raw.into_binary(&[], PgBinaryCopyConfig::default()).unwrap();
+                let data = [
+                    b"PGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0".as_slice(),
+                    &[0, 1, 255, 255, 255, 255, 0, 1, 255, 255, 255, 255],
+                ].concat();
+                peer.write_all(&backend_message(b'd', &data)).unwrap();
+                assert!(matches!(copy.next_row(&cx).await, Outcome::Ok(Some(_))));
+                if cancel {
+                    let reason = CancelReason::shutdown();
+                    cx.set_cancel_reason(reason.clone());
+                    match copy.next_row(&cx).await {
+                        Outcome::Cancelled(actual) => assert_eq!(actual, reason),
+                        other => panic!("cancellation must precede a buffered row: {other:?}"),
+                    }
+                }
+                assert_eq!(copy.rows_received(), 1);
+                assert!(copy.completion().is_none());
+                drop(copy);
+                assert!(conn.inner.closed);
+                assert_copy_out_peer_closed(&mut peer, b"COPY active TO STDOUT BINARY\0");
+            }
+        });
+    }
+
+    #[test]
     fn copy_out_streams_on_demand_and_preserves_async_messages() {
         use std::io::Write;
 

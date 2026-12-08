@@ -67,6 +67,10 @@ pub use cursor::{PgCursor, PgCursorComplete, PgCursorConfig};
 mod array;
 pub use array::{PgArray, PgArrayDimension};
 
+#[path = "postgres/binary_copy.rs"]
+mod binary_copy;
+pub use binary_copy::{PgBinaryCopyConfig, PgBinaryCopyIn, PgBinaryCopyOut, PgBinaryCopyRow};
+
 /// Logical replication protocol messages produced by PostgreSQL's pgoutput plugin.
 #[path = "postgres/pgoutput.rs"]
 pub mod pgoutput;
