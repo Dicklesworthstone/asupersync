@@ -6073,8 +6073,10 @@ async fn commit_rq_delta_noop(
 /// satisfy any number of sender references to it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RqDeltaChunkPlan {
-    /// Sender chunks whose content id the receiver does not already hold.
+    /// First occurrence of each chunk the receiver must request.
     missing_chunks: Vec<DeltaChunkWire>,
+    /// All destination offsets filled by each verified remote chunk, keyed by its index.
+    remote_offsets: BTreeMap<u32, Vec<u64>>,
     /// Count of sender chunks the receiver can reuse from local content.
     shared_chunks: u64,
     /// Count of receiver-held chunks the sender no longer references.
@@ -6087,33 +6089,44 @@ fn rq_plan_delta_chunks(
     sender_chunks: &[DeltaChunkWire],
     receiver_chunks: &[DeltaChunkWire],
 ) -> RqDeltaChunkPlan {
-    let receiver_ids: std::collections::HashSet<&str> = receiver_chunks
+    let receiver_ids: std::collections::HashSet<_> = receiver_chunks
         .iter()
-        .map(|chunk| chunk.content_id_hex.as_str())
+        .map(|chunk| (chunk.content_id_hex.as_str(), chunk.size_bytes))
         .collect();
-    let sender_ids: std::collections::HashSet<&str> = sender_chunks
+    let sender_ids: std::collections::HashSet<_> = sender_chunks
         .iter()
-        .map(|chunk| chunk.content_id_hex.as_str())
+        .map(|chunk| (chunk.content_id_hex.as_str(), chunk.size_bytes))
         .collect();
 
     let mut missing_chunks = Vec::new();
+    let mut first_missing = std::collections::HashMap::new();
+    let mut remote_offsets = BTreeMap::<u32, Vec<u64>>::new();
     let mut shared_chunks: u64 = 0;
     let mut missing_bytes: u64 = 0;
     for chunk in sender_chunks {
-        if receiver_ids.contains(chunk.content_id_hex.as_str()) {
+        let key = (chunk.content_id_hex.as_str(), chunk.size_bytes);
+        if receiver_ids.contains(&key) {
             shared_chunks = shared_chunks.saturating_add(1);
         } else {
-            missing_bytes = missing_bytes.saturating_add(chunk.size_bytes);
-            missing_chunks.push(chunk.clone());
+            let first_index = *first_missing.entry(key).or_insert_with(|| {
+                missing_bytes = missing_bytes.saturating_add(chunk.size_bytes);
+                missing_chunks.push(chunk.clone());
+                chunk.index
+            });
+            remote_offsets
+                .entry(first_index)
+                .or_default()
+                .push(chunk.entry_offset);
         }
     }
     let stale_chunks = receiver_chunks
         .iter()
-        .filter(|chunk| !sender_ids.contains(chunk.content_id_hex.as_str()))
+        .filter(|chunk| !sender_ids.contains(&(chunk.content_id_hex.as_str(), chunk.size_bytes)))
         .count();
 
     RqDeltaChunkPlan {
         missing_chunks,
+        remote_offsets,
         shared_chunks,
         stale_chunks: u64::try_from(stale_chunks).unwrap_or(u64::MAX),
         missing_bytes,

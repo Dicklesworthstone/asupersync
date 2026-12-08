@@ -352,6 +352,7 @@ pub(super) struct ReceivePlan {
     baseline: PathBuf,
     // One source location per content id; duplicates can reuse the same bytes.
     reusable: BTreeMap<String, (u64, u64)>,
+    remote_offsets: BTreeMap<u32, Vec<u64>>,
 }
 
 pub(super) async fn plan(
@@ -458,7 +459,10 @@ pub(super) async fn plan(
         sender_merkle_root_hex: delta.merkle_root_hex.clone(),
         receiver_merkle_root_hex: Some(receiver_manifest.merkle_root.to_hex()),
         missing_bytes: diff.missing_bytes,
-        shared_chunks: diff.shared_chunks,
+        // The wire counts manifest positions satisfied without separate requests.
+        // This includes repeated writes of the same verified remote content.
+        shared_chunks: u64::try_from(delta.chunks.len() - diff.missing_chunks.len())
+            .map_err(|_| RqError::Control("shared chunk count overflow".to_string()))?,
         stale_chunks: diff.stale_chunks,
         missing_chunks: diff.missing_chunks,
     };
@@ -467,6 +471,7 @@ pub(super) async fn plan(
         request,
         baseline,
         reusable,
+        remote_offsets: diff.remote_offsets,
     }))
 }
 
@@ -731,15 +736,15 @@ async fn copy_reused(
         .delta_manifest
         .as_ref()
         .expect("validated delta manifest");
-    let missing: BTreeSet<u32> = plan
+    let missing: BTreeSet<_> = plan
         .request
         .missing_chunks
         .iter()
-        .map(|chunk| chunk.index)
+        .map(|chunk| (chunk.content_id_hex.as_str(), chunk.size_bytes))
         .collect();
     let mut buffer = vec![0u8; delta.chunk_size];
     for chunk in &delta.chunks {
-        if missing.contains(&chunk.index) {
+        if missing.contains(&(chunk.content_id_hex.as_str(), chunk.size_bytes)) {
             continue;
         }
         cx.checkpoint().map_err(|_| RqError::Cancelled)?;
@@ -808,13 +813,19 @@ where
             }
             let bytes = &buffer[..len];
             verify_chunk_bytes(chunk, bytes, "received RQ changed chunk")?;
-            write_entry_staging_range(&mut decoder, chunk.entry_offset, bytes).await?;
-            decoder.bytes_written = decoder
-                .bytes_written
-                .checked_add(chunk.size_bytes)
-                .ok_or_else(|| {
-                    RqError::Control("received changed-chunk byte count overflow".to_string())
-                })?;
+            let offsets = plan.remote_offsets.get(&chunk.index).ok_or_else(|| {
+                RqError::Control("changed chunk has no planned destination".to_string())
+            })?;
+            for &offset in offsets {
+                cx.checkpoint().map_err(|_| RqError::Cancelled)?;
+                write_entry_staging_range(&mut decoder, offset, bytes).await?;
+                decoder.bytes_written = decoder
+                    .bytes_written
+                    .checked_add(chunk.size_bytes)
+                    .ok_or_else(|| {
+                        RqError::Control("reconstructed byte count overflow".to_string())
+                    })?;
+            }
         }
         drop(buffer);
         let frame = recv_delta_control_frame(

@@ -192,6 +192,48 @@ fn append_transmits_only_the_new_tail() {
 }
 
 #[test]
+fn repeated_new_chunks_cross_the_wire_once_and_fill_every_destination_offset() {
+    for (mode, chunk_bytes) in [
+        (SenderMode::Fixed, CHUNK_BYTES),
+        (SenderMode::Cdc, 64 * 1024),
+    ] {
+        // These constant runs reach the hard CDC boundary. The final short
+        // tail also checks that its payload and receipt count remain exact.
+        let baseline = vec![0x11; chunk_bytes];
+        let first = vec![0x22; chunk_bytes];
+        let second = vec![0x33; chunk_bytes];
+        let updated = [
+            baseline.as_slice(),
+            &first,
+            &second,
+            &first,
+            &baseline,
+            &first,
+            &[0x44; 37],
+        ]
+        .concat();
+        let (source, destination) = fixture("delta_repeated_append", &updated, &baseline);
+        let (receiver_addr, receive) = match mode {
+            SenderMode::Cdc => cdc_receiver(destination.clone()),
+            _ => receiver(destination.clone()),
+        };
+        let (addr, relay, observed, data) =
+            proxy(receiver_addr, Attack::ObserveRequestMode("delta_chunks"));
+        let sent = sender_with_mode(addr, source, config(), mode).unwrap();
+        let received = receive.join().unwrap().unwrap();
+        relay.join().unwrap();
+
+        let literal_bytes = 2 * chunk_bytes + 37;
+        assert!(observed.load(Ordering::SeqCst));
+        assert_delta(&sent, &received, literal_bytes);
+        // Each data fragment carries a 4-byte index and an 8-byte offset.
+        let data_frames = 2 * chunk_bytes.div_ceil(64 * 1024) + 1;
+        assert_eq!(data.load(Ordering::SeqCst), literal_bytes + 12 * data_frames);
+        assert_clean_destination(&destination, &updated);
+    }
+}
+
+#[test]
 fn bandwidth_cap_paces_only_transferred_authenticated_delta_frames() {
     let baseline = payload(2, 0);
     let updated = payload(2, 16_519);
