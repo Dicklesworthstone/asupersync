@@ -10,11 +10,13 @@
 //! client authorization, and multi-entry publication is not rollback-atomic.
 //! This is the ATP-specific wire protocol, not generic QUIC interoperability.
 
+mod observed_receive;
 mod send;
 pub mod upload;
 pub use crate::net::atp::transport_quic::{
     QuicReceiveOutcome as NativeReceiveOutcome, QuicSendProgress as NativeSendProgress,
 };
+pub use observed_receive::NativeReceiveObserver;
 pub use send::{NativeSendOperation, NativeSendTerminal};
 pub use upload::{
     NativeUploadCleanupError, NativeUploadError, NativeUploadOptions, NativeUploadReport,
@@ -659,7 +661,8 @@ impl NativeReceiver {
     /// as with [`Self::spawn`]. After complete verified publication, a final
     /// receipt or staging-cleanup failure is retained alongside the report.
     /// Join failures remain canonical runtime errors; they are not converted
-    /// into an invented transport outcome.
+    /// into an invented transport outcome. Use [`Self::spawn_observed`] when
+    /// a late cancelled join must preserve a completed receive result.
     ///
     /// # Errors
     /// Returns the immediate runtime admission refusal, retiring the listener

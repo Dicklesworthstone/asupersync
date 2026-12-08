@@ -463,6 +463,54 @@ fn native_sdk_receive_outcomes_preserve_verified_reports_and_retire_admission() 
 }
 
 #[test]
+fn native_sdk_observed_receive_retains_publication_and_distinguishes_unstarted_work() {
+    let root = fixture("observed-receive").canonicalize().unwrap();
+    run_native(1, async move {
+        let cx = Cx::current().unwrap();
+        let scope = cx.scope();
+        let timeout = Duration::from_secs(20);
+        let client = native_client("observed-receiver", receiver_config(timeout), 1);
+        let dest = root.join("received");
+        let receiver = client
+            .bind_receiver(
+                &cx,
+                "127.0.0.1:0".parse().unwrap(),
+                &dest,
+                QuicReceiveOptions::default(),
+            )
+            .await
+            .unwrap();
+        let address = receiver.local_addr();
+        let (mut worker, observer) = receiver.spawn_observed(&cx, &scope).unwrap();
+        let reason = CancelReason::user("before observed receive starts");
+        worker.abort_with_reason(reason.clone());
+        assert!(matches!(worker.join(&cx).await, Err(JoinError::Cancelled(r)) if r == reason));
+        assert!(observer.outcome().is_none());
+        assert!(!dest.exists());
+        assert_eq!(client.active_transfers(), 0);
+
+        let receiver = client
+            .bind_receiver(&cx, address, &dest, QuicReceiveOptions::default())
+            .await
+            .expect("retired worker released its socket and slot");
+        let (mut worker, observer) = receiver.spawn_observed(&cx, &scope).unwrap();
+        let sender = native_client("observed-sender", sender_config("localhost", timeout), 1);
+        let source = root.join("payload.bin");
+        let data = b"observed receive over a real connection";
+        std::fs::write(&source, data).unwrap();
+        let (sent, retired) = zip(sender.send_path(&cx, address, &source), worker.join(&cx)).await;
+        retired.expect("receive retired");
+        let sent = sent.expect("sender received proof");
+        let received = observer.outcome().unwrap().as_ref().unwrap();
+        assert!(received.report.committed && sent.receipt.committed);
+        assert_eq!(received.report.transfer_id, sent.transfer_id);
+        assert!(received.receipt_error.is_none() && received.cleanup_error.is_none());
+        assert_content(&received.report, &dest, "payload.bin", data);
+        assert_eq!(client.active_transfers(), 0);
+    });
+}
+
+#[test]
 fn native_sdk_receive_outcome_pre_poll_cancel_and_spawn_refusal_release_resources() {
     let root = fixture("receive-outcome-cancel").canonicalize().unwrap();
     let destination = root.join("unpublished");
