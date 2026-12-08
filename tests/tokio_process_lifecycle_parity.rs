@@ -716,3 +716,421 @@ fn contract_04_json_summary_verdict() {
         Some(36)
     );
 }
+
+/// Region-owned OS children, including the boundary legacy `Child` cannot
+/// provide: dropping an owner must leave termination/reap inside region close.
+/// Bead: asupersync-nhk8ur; RABS process-management integration, section 40.
+#[cfg(target_os = "linux")]
+mod owned_os_processes {
+    use asupersync::channel::oneshot;
+    use asupersync::cx::{ChildRegionSpec, Cx, cap::CapMask};
+    use asupersync::process::{
+        Command, OwnedProcessConfig, ProcessGroupMode, ProcessSignalTarget, Stdio,
+    };
+    use asupersync::runtime::{RootDrainOutcome, RuntimeBuilder};
+    use std::future::{Future, poll_fn};
+    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+    use std::path::Path;
+    use std::sync::mpsc;
+    use std::task::Poll;
+    use std::time::{Duration, Instant};
+
+    const GRACEFUL: &str = r#"
+set -eu
+trap ': > "$1/terminating"; while [ ! -e "$1/release" ]; do sleep 0.01; done; : > "$1/finalized"; exit 23' TERM
+: > "$1/ready"
+while [ ! -e "$1/natural" ]; do sleep 0.01; done
+exit 17
+"#;
+
+    fn native<F, Fut>(scenario: F)
+    where
+        F: Fn(Cx) -> Fut + Copy + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let (send, receive) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                for workers in [1, 2] {
+                    for sharded in [false, true] {
+                        let builder = if workers == 1 {
+                            RuntimeBuilder::current_thread()
+                        } else {
+                            RuntimeBuilder::new().worker_threads(workers)
+                        };
+                        let runtime = builder.with_sharded_state(sharded).build().unwrap();
+                        runtime.block_on(async {
+                            let root = Cx::current().expect("native root context");
+                            let mut owner = root.spawn(scenario).unwrap();
+                            owner.join(&root).await.expect("native owner result");
+                        });
+                        let report = runtime.shutdown_drained(Duration::from_secs(5));
+                        assert_eq!(report.outcome, RootDrainOutcome::Quiescent, "{report:?}");
+                        assert_eq!(report.live_tasks, 0);
+                        assert_eq!(report.pending_spawns, 0);
+                        assert_eq!(report.pending_obligations, 0);
+                    }
+                }
+            }));
+            let _ = send.send(result);
+        });
+        let result = receive
+            .recv_timeout(Duration::from_secs(45))
+            .expect("owned OS-process native watchdog");
+        worker.join().unwrap();
+        if let Err(payload) = result {
+            resume_unwind(payload);
+        }
+    }
+
+    fn command(script: &str, directory: &Path) -> Command {
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg(script)
+            .arg("asupersync-owned-process-test")
+            .arg(directory)
+            .stdin(Stdio::Null)
+            .stdout(Stdio::Null)
+            .stderr(Stdio::Null)
+            .process_group_mode(ProcessGroupMode::NewProcessGroup)
+            .signal_target(ProcessSignalTarget::ProcessGroup);
+        command
+    }
+
+    async fn wait_file(cx: &Cx, path: &Path) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !path.exists() {
+            assert!(Instant::now() < deadline, "missing child witness {path:?}");
+            asupersync::time::sleep(cx.now(), Duration::from_millis(2)).await;
+        }
+    }
+
+    fn assert_reaped(pid: u32) {
+        assert!(
+            !Path::new(&format!("/proc/{pid}")).exists(),
+            "direct child {pid} is still running or remains an unreaped zombie"
+        );
+    }
+
+    async fn normal_exit(cx: Cx) {
+        let directory = tempfile::tempdir().unwrap();
+        let mut child = command(GRACEFUL, directory.path())
+            .spawn_owned(&cx, OwnedProcessConfig::default())
+            .await
+            .unwrap();
+        let pid = child.id();
+        assert_ne!(child.region_id(), cx.region_id());
+        assert_ne!(child.task_id(), cx.task_id());
+        wait_file(&cx, &directory.path().join("ready")).await;
+        assert!(!child.is_finished());
+
+        // The observation future genuinely parks. Dropping this one wait
+        // must not lose the result or cancel the still-retained owner.
+        let mut observing = Box::pin(child.join(&cx));
+        poll_fn(|task| {
+            assert!(observing.as_mut().poll(task).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        drop(observing);
+        std::fs::write(directory.path().join("natural"), []).unwrap();
+        let report = child.join(&cx).await.unwrap();
+        assert_eq!(report.status.code(), Some(17));
+        assert!(!report.termination_requested);
+        assert!(report.task_outcome.is_ok(), "{:?}", report.task_outcome);
+        assert!(report.region.descendant_panic.is_none());
+        assert_reaped(pid);
+        assert!(!directory.path().join("terminating").exists());
+        cx.checkpoint().expect("child completion keeps its owner healthy");
+    }
+
+    #[test]
+    fn owned_process_normal_exit_survives_dropped_join_and_reaps() {
+        native(normal_exit);
+    }
+
+    async fn cancellation(cx: Cx) {
+        let directory = tempfile::tempdir().unwrap();
+        let mut child = command(GRACEFUL, directory.path())
+            .spawn_owned(&cx, OwnedProcessConfig::new(Duration::from_secs(5)))
+            .await
+            .unwrap();
+        let pid = child.id();
+        wait_file(&cx, &directory.path().join("ready")).await;
+        child.cancel().unwrap();
+        wait_file(&cx, &directory.path().join("terminating")).await;
+        let mut joining = Box::pin(child.join(&cx));
+        poll_fn(|task| {
+            assert!(
+                joining.as_mut().poll(task).is_pending(),
+                "termination requested is not process completion"
+            );
+            Poll::Ready(())
+        })
+        .await;
+        assert!(Path::new(&format!("/proc/{pid}")).exists());
+        // Cleanup has started, so a cancelled observation must retain both
+        // the controller's outcome and the in-progress region-close future.
+        drop(joining);
+        std::fs::write(directory.path().join("release"), []).unwrap();
+        let report = child.join(&cx).await.unwrap();
+        assert_eq!(report.status.code(), Some(23));
+        assert!(report.termination_requested);
+        assert!(report.region.descendant_panic.is_none());
+        assert!(directory.path().join("finalized").exists());
+        assert_reaped(pid);
+        cx.checkpoint().expect("process cancellation is local");
+    }
+
+    #[test]
+    fn owned_process_cancel_waits_for_real_term_cleanup_and_reap() {
+        native(cancellation);
+    }
+
+    async fn cancelled_waiter(cx: Cx) {
+        let directory = tempfile::tempdir().unwrap();
+        let child_directory = directory.path().to_path_buf();
+        let (parked, mut parking) = oneshot::channel();
+        let mut waiter = cx
+            .spawn(move |owner| async move {
+                let mut child = command(GRACEFUL, &child_directory)
+                    .spawn_owned(&owner, OwnedProcessConfig::new(Duration::from_secs(5)))
+                    .await
+                    .unwrap();
+                let pid = child.id();
+                wait_file(&owner, &child_directory.join("ready")).await;
+                let mut parked = Some(parked);
+                let mut joining = Box::pin(child.join(&owner));
+                let report = poll_fn(|task| match joining.as_mut().poll(task) {
+                    Poll::Pending => {
+                        if let Some(parked) = parked.take() {
+                            parked.send_blocking(pid).unwrap();
+                        }
+                        Poll::Pending
+                    }
+                    Poll::Ready(report) => Poll::Ready(report),
+                })
+                .await
+                .unwrap();
+                assert!(owner.is_cancel_requested());
+                report
+            })
+            .unwrap();
+        let pid = parking.recv(&cx).await.unwrap();
+        // Cancel only this task, not the root region shared with the process
+        // subtree. join must forward cancellation and acknowledge it before
+        // its typed result crosses the native TaskHandle boundary.
+        waiter.abort();
+        wait_file(&cx, &directory.path().join("terminating")).await;
+        assert!(Path::new(&format!("/proc/{pid}")).exists());
+        std::fs::write(directory.path().join("release"), []).unwrap();
+        let report = waiter.join(&cx).await.expect("acknowledged waiter result");
+        assert_eq!(report.status.code(), Some(23));
+        assert!(report.termination_requested);
+        assert!(directory.path().join("finalized").exists());
+        assert_reaped(pid);
+        cx.checkpoint().expect("waiter abort leaves its sibling usable");
+    }
+
+    #[test]
+    fn owned_process_aborting_a_parked_waiter_drains_before_publishing_its_result() {
+        native(cancelled_waiter);
+    }
+
+    async fn cancelled_join_context(cx: Cx) {
+        let directory = tempfile::tempdir().unwrap();
+        let child_directory = directory.path().to_path_buf();
+        let request = Cx::for_testing();
+        let join_context = request.clone();
+        let (parked, mut parking) = oneshot::channel();
+        let mut waiter = cx
+            .spawn(move |owner| async move {
+                let mut child = command(GRACEFUL, &child_directory)
+                    .spawn_owned(&owner, OwnedProcessConfig::new(Duration::from_secs(5)))
+                    .await
+                    .unwrap();
+                let pid = child.id();
+                wait_file(&owner, &child_directory.join("ready")).await;
+                let mut parked = Some(parked);
+                let mut joining = Box::pin(child.join(&join_context));
+                let report = poll_fn(|task| match joining.as_mut().poll(task) {
+                    Poll::Pending => {
+                        if let Some(parked) = parked.take() {
+                            parked.send_blocking(pid).unwrap();
+                        }
+                        Poll::Pending
+                    }
+                    Poll::Ready(report) => Poll::Ready(report),
+                })
+                .await
+                .unwrap();
+                assert!(join_context.is_cancel_requested());
+                assert!(!owner.is_cancel_requested());
+                report
+            })
+            .unwrap();
+        let pid = parking.recv(&cx).await.unwrap();
+        // Only the explicit context changes. The parked runtime task is
+        // healthy and receives no abort wake; join must subscribe to this
+        // context's cancellation to start termination of the live child.
+        request.set_cancel_requested(true);
+        wait_file(&cx, &directory.path().join("terminating")).await;
+        assert!(Path::new(&format!("/proc/{pid}")).exists());
+        std::fs::write(directory.path().join("release"), []).unwrap();
+        let report = waiter.join(&cx).await.unwrap();
+        assert_eq!(report.status.code(), Some(23));
+        assert!(report.termination_requested);
+        assert!(directory.path().join("finalized").exists());
+        assert_reaped(pid);
+        cx.checkpoint().expect("request cancellation stays local");
+    }
+
+    #[test]
+    fn owned_process_separate_join_context_wakes_its_parked_observer() {
+        native(cancelled_join_context);
+    }
+
+    async fn dropped_owner(cx: Cx) {
+        let directory = tempfile::tempdir().unwrap();
+        let parent = cx.open_child_region(ChildRegionSpec::inherit()).await.unwrap();
+        let child = command(GRACEFUL, directory.path())
+            .spawn_owned(
+                parent.cx(),
+                OwnedProcessConfig::new(Duration::from_secs(5)),
+            )
+            .await
+            .unwrap();
+        let pid = child.id();
+        wait_file(&cx, &directory.path().join("ready")).await;
+        drop(child);
+        wait_file(&cx, &directory.path().join("terminating")).await;
+
+        // The caller owns no process/wait handle now. The real parent region
+        // must still retain the asynchronous cleanup and cannot close yet.
+        let mut closing = Box::pin(parent.close_with_result());
+        poll_fn(|task| {
+            assert!(
+                closing.as_mut().poll(task).is_pending(),
+                "region close escaped while its OS child was still alive"
+            );
+            Poll::Ready(())
+        })
+        .await;
+        assert!(Path::new(&format!("/proc/{pid}")).exists());
+        assert!(!directory.path().join("finalized").exists());
+        std::fs::write(directory.path().join("release"), []).unwrap();
+        let completion = closing.await.unwrap();
+        assert!(completion.descendant_panic.is_none());
+        assert!(directory.path().join("finalized").exists());
+        assert_reaped(pid);
+        cx.checkpoint().expect("subtree close leaves its sibling owner usable");
+    }
+
+    #[test]
+    fn owned_process_drop_keeps_term_and_reap_inside_ancestor_close() {
+        native(dropped_owner);
+    }
+
+    async fn ancestor_close_with_retained_handle(cx: Cx) {
+        let directory = tempfile::tempdir().unwrap();
+        let parent = cx.open_child_region(ChildRegionSpec::inherit()).await.unwrap();
+        let mut child = command(GRACEFUL, directory.path())
+            .spawn_owned(
+                parent.cx(),
+                OwnedProcessConfig::new(Duration::from_secs(5)),
+            )
+            .await
+            .unwrap();
+        let pid = child.id();
+        wait_file(&cx, &directory.path().join("ready")).await;
+        let mut closing = Box::pin(parent.close_with_result());
+        poll_fn(|task| {
+            assert!(closing.as_mut().poll(task).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        wait_file(&cx, &directory.path().join("terminating")).await;
+        std::fs::write(directory.path().join("release"), []).unwrap();
+        let completion = closing.await.unwrap();
+        assert!(completion.descendant_panic.is_none());
+        assert_reaped(pid);
+        // A retained handle must not keep the subtree open, and a late join
+        // must still recover the exact process result after ancestor close.
+        let report = child.join(&cx).await.unwrap();
+        assert_eq!(report.status.code(), Some(23));
+        assert!(report.termination_requested);
+        assert!(directory.path().join("finalized").exists());
+        cx.checkpoint().expect("ancestor cancellation remains confined");
+    }
+
+    #[test]
+    fn owned_process_ancestor_close_reaps_before_a_retained_handles_late_join() {
+        native(ancestor_close_with_retained_handle);
+    }
+
+    async fn escalation(cx: Cx) {
+        let directory = tempfile::tempdir().unwrap();
+        let mut child = command(
+            "trap '' TERM; : > \"$1/ready\"; while :; do sleep 0.01; done",
+            directory.path(),
+        )
+        .spawn_owned(&cx, OwnedProcessConfig::new(Duration::from_millis(25)))
+        .await
+        .unwrap();
+        let pid = child.id();
+        wait_file(&cx, &directory.path().join("ready")).await;
+        child.cancel().unwrap();
+        let report = child.join(&cx).await.unwrap();
+        assert!(report.termination_requested);
+        assert_eq!(report.status.signal(), Some(libc::SIGKILL));
+        assert_reaped(pid);
+        cx.checkpoint().expect("escalation leaves parent usable");
+    }
+
+    #[test]
+    fn owned_process_escalates_ignored_term_and_reports_reaped_signal() {
+        native(escalation);
+    }
+
+    async fn refused_before_spawn(cx: Cx) {
+        let directory = tempfile::tempdir().unwrap();
+        let command = command(": > \"$1/spawned\"", directory.path());
+        let detached = Cx::for_testing();
+        assert!(
+            command
+                .spawn_owned(&detached, OwnedProcessConfig::default())
+                .await
+                .is_err()
+        );
+        let denied = {
+            let _restriction = Cx::push_restriction(CapMask::none());
+            Cx::current().unwrap()
+        };
+        assert!(
+            command
+                .spawn_owned(&denied, OwnedProcessConfig::default())
+                .await
+                .is_err()
+        );
+        let mut cancelled_owner = cx
+            .spawn(move |cancelled| async move {
+                cancelled.set_cancel_requested(true);
+                assert!(
+                    command
+                        .spawn_owned(&cancelled, OwnedProcessConfig::default())
+                        .await
+                        .is_err()
+                );
+            })
+            .unwrap();
+        cancelled_owner.join(&cx).await.unwrap();
+        assert!(!directory.path().join("spawned").exists());
+        cx.checkpoint().expect("refused spawn cannot cancel parent");
+    }
+
+    #[test]
+    fn owned_process_refuses_missing_runtime_or_authority_before_os_spawn() {
+        native(refused_before_spawn);
+    }
+}

@@ -1510,6 +1510,43 @@ with `tls`.
 
 ---
 
+## Region-Owned Child Processes
+
+On Unix, `process::Command::spawn_owned` admits an OS child under a real child
+region, with asynchronous cleanup registered before the process starts. It
+requires a runtime context with spawn, I/O, time, and a timer driver. The
+monitor does not reserve a blocking-pool worker for the process lifetime.
+
+```rust,ignore
+use asupersync::process::{Command, OwnedProcessConfig, Stdio};
+
+let mut command = Command::new("worker");
+command.arg("--once").stdin(Stdio::Null);
+let mut child = command
+    .spawn_owned(&cx, OwnedProcessConfig::default())
+    .await?;
+let report = child.join(&cx).await?;
+```
+
+`OwnedChild::cancel`, dropping the handle, or closing an ancestor region
+requests TERM, allows the configured grace period, then escalates to KILL
+when needed. Cleanup retains the actual child until it is reaped. Cancelling
+the task awaiting `join` requests the same cleanup and waits for it; dropping
+only a borrowing join future preserves the owner and its eventual result.
+The report carries the OS exit status, whether termination was requested,
+the controller's task outcome, and the region's completion evidence.
+
+This report covers the direct child. Configured process-group signals are
+honored while its identity remains owned, without claiming quiescence of
+surviving or escaped descendants. Taken stdin/stdout/stderr handles become
+caller-owned, and piped output needs concurrent draining. The grace period
+bounds TERM escalation, not OS reap latency. Forced runtime destruction or
+cleanup-budget exhaustion can prevent orderly cleanup and cannot produce a
+successful reap report. Existing `Command::spawn` and `Child` behavior is
+unchanged.
+
+---
+
 ## Database Integration
 
 Asupersync includes async clients for three databases, each respecting structured concurrency and cancellation.

@@ -6150,3 +6150,9 @@ pub use bounded_output::{
 // Overlapped I/O for the Windows child stdio streams above.
 #[cfg(windows)]
 mod windows_pipe;
+
+// Region-owned process lifetimes preserve the legacy Child drop contract above.
+#[cfg(unix)]
+mod owned;
+#[cfg(unix)]
+pub use owned::{OwnedChild, OwnedProcessConfig, OwnedProcessError, OwnedProcessReport};

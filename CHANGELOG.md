@@ -112,6 +112,13 @@ artifacts.
 
 ### Added
 
+- **Region-owned Unix child processes.** `Command::spawn_owned` registers
+  asynchronous cleanup before OS creation and returns an `OwnedChild` with
+  cancellation, resumable join observation, and a direct-child reap report.
+  Handle drop, caller cancellation, and ancestor close drive TERM/grace/KILL
+  and actual reap without retaining a blocking-pool worker. Reports preserve
+  OS status and runtime/region outcomes; legacy `Child` semantics remain intact.
+
 - **PostgreSQL transaction streaming and bulk COPY.** Transaction handles now
   expose incremental simple/parameterized row queries, COPY FROM/TO handles,
   explicit COPY output-buffer limits, and fallible chunked imports. These
