@@ -112,6 +112,14 @@ artifacts.
 
 ### Added
 
+- **Bounded output and full-duplex communication for owned processes.** Unix
+  commands can collect independently bounded stdout/stderr while optionally
+  feeding borrowed stdin, preserving the region-owned child lifecycle.
+  Consuming capture futures retain termination/reap responsibility even before
+  their first poll. Cancellation, overflow, and I/O error reports include
+  bounded prefixes only after actual reap and region close; neither capture
+  nor cleanup occupies a blocking-pool worker for the process lifetime.
+
 - **Region-owned Unix child processes.** `Command::spawn_owned` registers
   asynchronous cleanup before OS creation and returns an `OwnedChild` with
   cancellation, resumable join observation, and a direct-child reap report.

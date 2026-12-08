@@ -1539,11 +1539,41 @@ the controller's task outcome, and the region's completion evidence.
 This report covers the direct child. Configured process-group signals are
 honored while its identity remains owned, without claiming quiescence of
 surviving or escaped descendants. Taken stdin/stdout/stderr handles become
-caller-owned, and piped output needs concurrent draining. The grace period
-bounds TERM escalation, not OS reap latency. Forced runtime destruction or
+caller-owned, and `spawn_owned` callers must drain piped output concurrently.
+The grace period bounds TERM escalation, not OS reap latency. Forced runtime destruction or
 cleanup-budget exhaustion can prevent orderly cleanup and cannot produce a
 successful reap report. Existing `Command::spawn` and `Child` behavior is
 unchanged.
+
+For bounded output collection, `Command::output_owned_bounded` pipes and
+drains stdout and stderr concurrently. `communicate_owned_bounded` also feeds
+borrowed input without copying it into another buffer. Each stream has its
+own byte limit, and stdin closes when input finishes or the child closes its
+read end. These methods use the same region-owned termination and reap path.
+
+```rust,ignore
+use asupersync::process::{Command, OwnedProcessConfig, OutputCaptureLimits};
+
+let captured = Command::new("worker")
+    .communicate_owned_bounded(
+        &cx,
+        b"request\n",
+        OwnedProcessConfig::default(),
+        OutputCaptureLimits::new(1024 * 1024, 256 * 1024),
+    )
+    .await?;
+let status = captured.process.status;
+```
+
+An existing `OwnedChild` can instead be consumed by
+`wait_with_output_bounded` or `communicate_bounded`. Dropping an unpolled or
+pending capture retains region-owned process cleanup and abandons captured
+bytes. Cancellation, overflow, and I/O errors carry bounded output prefixes
+and a process report only after actual reap and region close; infrastructure
+failures that cannot establish reap carry no successful report. Error cleanup
+drains while termination is pending, then closes retained pipes so a surviving
+descendant cannot keep that error pending indefinitely. Error prefixes are
+partial output; capture does not promise spill storage or descendant cleanup.
 
 ---
 

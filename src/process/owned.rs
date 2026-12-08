@@ -157,6 +157,7 @@ pub struct OwnedChild {
     task: TaskHandle<()>,
     task_outcome: Option<Result<(), JoinError>>,
     shared: Arc<Mutex<ProcessState>>,
+    timer: TimerDriverHandle,
     stdin: Option<ChildStdin>,
     stdout: Option<ChildStdout>,
     stderr: Option<ChildStderr>,
@@ -415,30 +416,69 @@ struct Started {
     stderr: Option<ChildStderr>,
 }
 
-/// A wait-local registration: dropping an observation removes its own waker
-/// without cancelling the operation or leaving the caller task retained.
-struct CallerCancellation<'a> {
-    cx: &'a Cx,
+/// Each wait owns its registrations, including a separately supplied caller
+/// and the native task that is actually polling it. Neither can hide the
+/// other's cancellation. Clones of the same context share one registration.
+struct CallerCancellation {
+    caller: CancellationSource,
+    owner: Option<CancellationSource>,
+}
+
+impl CallerCancellation {
+    fn new(cx: &Cx) -> Self {
+        let owner = Cx::current()
+            .filter(|owner| !Arc::ptr_eq(&owner.inner, &cx.inner))
+            .map(CancellationSource::new);
+        Self {
+            caller: CancellationSource::new(cx.clone()),
+            owner,
+        }
+    }
+
+    fn observe(&mut self, task: &mut Context<'_>) -> Option<CancelReason> {
+        let caller = self.caller.observe(task);
+        // Always acknowledge both sources, even when the explicit caller's
+        // reason wins. The native task must retain its typed cleanup result.
+        let owner = self.owner.as_mut().and_then(|owner| owner.observe(task));
+        caller.or(owner)
+    }
+}
+
+struct CancellationSource {
+    cx: Cx,
     token: Option<CancelWakerToken>,
+    deadline: Option<Sleep>,
     acknowledged: bool,
 }
 
-impl<'a> CallerCancellation<'a> {
-    const fn new(cx: &'a Cx) -> Self {
+impl CancellationSource {
+    fn new(cx: Cx) -> Self {
+        let deadline = cx.budget_deadline_sleep();
         Self {
             cx,
             token: None,
+            deadline,
             acknowledged: false,
         }
     }
 
-    fn observe(&mut self, task: &Context<'_>) -> Option<CancelReason> {
+    fn observe(&mut self, task: &mut Context<'_>) -> Option<CancelReason> {
         if self.acknowledged {
             return None;
         }
         // Register before checkpoint, retaining the registration when a
         // cancellation request is masked so mask exit can wake this wait.
         self.token = Some(self.cx.refresh_cancel_waker(self.token, task.waker()));
+        if self
+            .deadline
+            .as_mut()
+            .is_some_and(|deadline| Pin::new(deadline).poll_deadline(task).is_ready())
+        {
+            self.deadline = None;
+        }
+        // A driverless request's budget belongs to the process clock, not
+        // any virtual clock owned by the native task polling this operation.
+        let _clock = (!self.cx.has_timer()).then(|| Cx::set_current(Some(self.cx.clone())));
         if self.cx.checkpoint().is_err() {
             self.acknowledged = true;
             Some(
@@ -452,7 +492,7 @@ impl<'a> CallerCancellation<'a> {
     }
 }
 
-impl Drop for CallerCancellation<'_> {
+impl Drop for CancellationSource {
     fn drop(&mut self) {
         if let Some(token) = self.token.take() {
             self.cx.clear_cancel_waker(token);
@@ -528,9 +568,10 @@ impl Command {
         command.kill_on_drop = true;
         let process = Arc::clone(&shared);
         let caller = cx.clone();
+        let process_timer = timer.clone();
         let (started, mut startup) = oneshot::channel();
         let task = region.cx().spawn(move |body| async move {
-            monitor_process(command, caller, body, process, timer, started).await;
+            monitor_process(command, caller, body, process, process_timer, started).await;
         })?;
         let mut owner = OwnedChild {
             id: 0,
@@ -540,6 +581,7 @@ impl Command {
             task,
             task_outcome: None,
             shared,
+            timer,
             stdin: None,
             stdout: None,
             stderr: None,
@@ -723,3 +765,6 @@ async fn process_delay(timer: &TimerDriverHandle, duration: Duration) {
     let mut delay = std::pin::pin!(Sleep::with_timer_driver(timer.now() + duration, timer.clone()));
     poll_fn(|task| delay.as_mut().poll_deadline(task)).await;
 }
+
+mod output;
+pub use output::{OwnedOutput, OwnedOutputError};

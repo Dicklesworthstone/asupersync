@@ -725,9 +725,11 @@ mod owned_os_processes {
     use asupersync::channel::oneshot;
     use asupersync::cx::{ChildRegionSpec, Cx, cap::CapMask};
     use asupersync::process::{
-        Command, OwnedProcessConfig, ProcessGroupMode, ProcessSignalTarget, Stdio,
+        CapturedOutputStream, Command, OutputCaptureLimits, OwnedOutputError, OwnedProcessConfig,
+        ProcessGroupMode, ProcessSignalTarget, Stdio,
     };
     use asupersync::runtime::{RootDrainOutcome, RuntimeBuilder};
+    use asupersync::types::CancelReason;
     use std::future::{Future, poll_fn};
     use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
     use std::path::Path;
@@ -1132,5 +1134,340 @@ exit 17
     #[test]
     fn owned_process_refuses_missing_runtime_or_authority_before_os_spawn() {
         native(refused_before_spawn);
+    }
+
+    async fn owned_full_duplex(cx: Cx) {
+        let directory = tempfile::tempdir().unwrap();
+        let input = vec![b'x'; 256 * 1024];
+        // Both output bursts exceed pipe capacity before the child consumes
+        // any stdin. A write-all-before-read implementation deadlocks here.
+        let command = command(
+            r#"set -eu
+printf '%s' "$$" > "$1/pid"
+dd if=/dev/zero bs=4096 count=48 2>/dev/null
+dd if=/dev/zero bs=4096 count=48 >&2 2>/dev/null
+cat
+"#,
+            directory.path(),
+        );
+        let output = command
+            .communicate_owned_bounded(
+                &cx,
+                &input,
+                OwnedProcessConfig::default(),
+                OutputCaptureLimits::new(448 * 1024, 192 * 1024),
+            )
+            .await
+            .unwrap();
+        assert_eq!(output.process.status.code(), Some(0));
+        assert!(!output.process.termination_requested);
+        assert!(output.process.task_outcome.is_ok());
+        assert!(output.process.region.descendant_panic.is_none());
+        assert_eq!(output.stdout.len(), 448 * 1024);
+        assert!(output.stdout[..192 * 1024].iter().all(|byte| *byte == 0));
+        assert_eq!(&output.stdout[192 * 1024..], input.as_slice());
+        assert_eq!(output.stderr, vec![0; 192 * 1024]);
+        let pid = std::fs::read_to_string(directory.path().join("pid"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_reaped(pid);
+        cx.checkpoint().expect("full-duplex capture keeps parent healthy");
+    }
+
+    #[test]
+    fn owned_output_full_duplex_drains_both_pipes_before_finishing_input() {
+        native(owned_full_duplex);
+    }
+
+    async fn owned_capture_limits(cx: Cx) {
+        let directory = tempfile::tempdir().unwrap();
+        let output = command("printf abc; printf xyz >&2; exit 7", directory.path())
+            .output_owned_bounded(
+                &cx,
+                OwnedProcessConfig::default(),
+                OutputCaptureLimits::new(3, 3),
+            )
+            .await
+            .unwrap();
+        assert_eq!(output.stdout, b"abc");
+        assert_eq!(output.stderr, b"xyz");
+        assert_eq!(output.process.status.code(), Some(7));
+        let output = command("exit 0", directory.path())
+            .output_owned_bounded(
+                &cx,
+                OwnedProcessConfig::default(),
+                OutputCaptureLimits::new(0, 0),
+            )
+            .await
+            .unwrap();
+        assert!(output.stdout.is_empty());
+        assert!(output.stderr.is_empty());
+
+        for (stream, limit, emit) in [
+            (CapturedOutputStream::Stdout, 3, "printf abcd"),
+            (CapturedOutputStream::Stderr, 3, "printf abcd >&2"),
+            (CapturedOutputStream::Stdout, 0, "printf abcd"),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let script = format!(
+                "trap 'exit 23' TERM; {emit}; : > \"$1/ready\"; \
+                 while :; do sleep 0.01; done"
+            );
+            let mut command = command(&script, directory.path());
+            command.stdout(Stdio::Pipe).stderr(Stdio::Pipe);
+            let child = command
+                .spawn_owned(&cx, OwnedProcessConfig::new(Duration::from_secs(2)))
+                .await
+                .unwrap();
+            let pid = child.id();
+            wait_file(&cx, &directory.path().join("ready")).await;
+            let limits = OutputCaptureLimits::new(limit, limit);
+            let error = child.wait_with_output_bounded(&cx, limits).await.unwrap_err();
+            let OwnedOutputError::LimitExceeded {
+                stream: observed,
+                limits: observed_limits,
+                output,
+            } = error
+            else {
+                panic!("expected bounded overflow after reap");
+            };
+            assert_eq!(observed, stream);
+            assert_eq!(observed_limits, limits);
+            let bytes = if stream == CapturedOutputStream::Stdout {
+                &output.stdout
+            } else {
+                &output.stderr
+            };
+            assert_eq!(bytes, &b"abc"[..limit]);
+            assert!(output.stdout.len() <= limit);
+            assert!(output.stderr.len() <= limit);
+            assert!(output.process.termination_requested);
+            assert_eq!(output.process.status.code(), Some(23));
+            assert!(output.process.region.descendant_panic.is_none());
+            assert_reaped(pid);
+        }
+        cx.checkpoint().expect("overflow stays confined to its child");
+    }
+
+    #[test]
+    fn owned_output_exact_zero_and_overflow_limits_preserve_reaped_prefixes() {
+        native(owned_capture_limits);
+    }
+
+    async fn owned_input_boundaries(cx: Cx) {
+        let directory = tempfile::tempdir().unwrap();
+        let input = vec![b'x'; 256 * 1024];
+        let output = command(
+            "head -c 1 >/dev/null; printf accepted; printf diagnostic >&2",
+            directory.path(),
+        )
+        .communicate_owned_bounded(
+            &cx,
+            &input,
+            OwnedProcessConfig::default(),
+            OutputCaptureLimits::new(8, 10),
+        )
+        .await
+        .unwrap();
+        assert_eq!(output.process.status.code(), Some(0));
+        assert_eq!(output.stdout, b"accepted");
+        assert_eq!(output.stderr, b"diagnostic");
+
+        let mut command = command(
+            "trap 'printf refused; exit 23' TERM; : > \"$1/ready\"; \
+             while :; do sleep 0.01; done",
+            directory.path(),
+        );
+        command.stdout(Stdio::Pipe).stderr(Stdio::Pipe);
+        let child = command
+            .spawn_owned(&cx, OwnedProcessConfig::new(Duration::from_secs(2)))
+            .await
+            .unwrap();
+        let pid = child.id();
+        wait_file(&cx, &directory.path().join("ready")).await;
+        let error = child
+            .communicate_bounded(&cx, b"requires stdin", OutputCaptureLimits::new(32, 32))
+            .await
+            .unwrap_err();
+        let OwnedOutputError::Io { error, output } = error else {
+            panic!("missing stdin must report I/O failure after cleanup");
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(output.stdout, b"refused");
+        assert_eq!(output.process.status.code(), Some(23));
+        assert!(output.process.termination_requested);
+        assert_reaped(pid);
+    }
+
+    #[test]
+    fn owned_output_accepts_broken_pipe_and_drains_invalid_input_before_error() {
+        native(owned_input_boundaries);
+    }
+
+    const GRACEFUL_OUTPUT: &str = r#"
+set -eu
+trap 'printf term-out; printf term-err >&2; : > "$1/terminating"; while [ ! -e "$1/release" ]; do sleep 0.01; done; printf done-out; printf done-err >&2; : > "$1/finalized"; exit 23' TERM
+: > "$1/ready"
+while :; do sleep 0.01; done
+"#;
+
+    async fn capture_cancellation(cx: Cx, abort_owner: bool, close_outputs: bool) {
+        let directory = tempfile::tempdir().unwrap();
+        let child_directory = directory.path().to_path_buf();
+        let request = Cx::for_testing();
+        let request_for_waiter = request.clone();
+        let (parked, mut parking) = oneshot::channel();
+        let mut waiter = cx
+            .spawn(move |owner| async move {
+                let script = if close_outputs {
+                    r#"exec 1>&- 2>&-
+trap ': > "$1/terminating"; while [ ! -e "$1/release" ]; do sleep 0.01; done; : > "$1/finalized"; exit 23' TERM
+: > "$1/ready"
+while :; do sleep 0.01; done
+"#
+                } else {
+                    GRACEFUL_OUTPUT
+                };
+                let mut command = command(script, &child_directory);
+                command
+                    .stdout(Stdio::Pipe)
+                    .stderr(Stdio::Pipe)
+                    .signal_target(ProcessSignalTarget::Process);
+                let child = command
+                    .spawn_owned(&owner, OwnedProcessConfig::new(Duration::from_secs(5)))
+                    .await
+                    .unwrap();
+                let pid = child.id();
+                wait_file(&owner, &child_directory.join("ready")).await;
+                let mut capture = Box::pin(child.wait_with_output_bounded(
+                    &request_for_waiter,
+                    OutputCaptureLimits::new(64, 64),
+                ));
+                let mut parked = Some(parked);
+                let error = poll_fn(|task| {
+                    let mut result = capture.as_mut().poll(task);
+                    if result.is_pending() && parked.is_some() && close_outputs {
+                        // The first poll yields after seeing both EOFs. The
+                        // second parks inside the live child's final join.
+                        result = capture.as_mut().poll(task);
+                    }
+                    match result {
+                        Poll::Pending => {
+                            if let Some(parked) = parked.take() {
+                                parked.send_blocking(pid).unwrap();
+                            }
+                            Poll::Pending
+                        }
+                        Poll::Ready(output) => Poll::Ready(output),
+                    }
+                })
+                .await
+                .unwrap_err();
+                let OwnedOutputError::Cancelled { reason, output } = error else {
+                    panic!("capture cancellation needs its typed reaped result");
+                };
+                let source = if abort_owner { &owner } else { &request_for_waiter };
+                assert_eq!(reason, source.cancel_reason().unwrap());
+                assert_eq!(owner.is_cancel_requested(), abort_owner);
+                assert_eq!(request_for_waiter.is_cancel_requested(), !abort_owner);
+                output
+            })
+            .unwrap();
+        let pid = parking.recv(&cx).await.unwrap();
+        if abort_owner {
+            waiter.abort();
+        } else {
+            request.cancel_with_reason(CancelReason::user("owned output request cancelled"));
+        }
+        wait_file(&cx, &directory.path().join("terminating")).await;
+        assert!(!waiter.is_finished(), "capture returned before the TERM cleanup gate");
+        assert!(Path::new(&format!("/proc/{pid}")).exists());
+        std::fs::write(directory.path().join("release"), []).unwrap();
+        let output = waiter.join(&cx).await.expect("acknowledged capture cancellation");
+        assert_eq!(output.process.status.code(), Some(23));
+        assert!(output.process.termination_requested);
+        assert!(output.process.region.descendant_panic.is_none());
+        if close_outputs {
+            assert!(output.stdout.is_empty());
+            assert!(output.stderr.is_empty());
+        } else {
+            assert_eq!(output.stdout, b"term-outdone-out");
+            assert_eq!(output.stderr, b"term-errdone-err");
+        }
+        assert!(directory.path().join("finalized").exists());
+        assert_reaped(pid);
+        cx.checkpoint().expect("capture cancellation leaves parent usable");
+    }
+
+    async fn cancelled_capture_request(cx: Cx) {
+        capture_cancellation(cx, false, false).await;
+    }
+
+    async fn aborted_capture_owner(cx: Cx) {
+        capture_cancellation(cx, true, false).await;
+    }
+
+    async fn aborted_capture_after_eof(cx: Cx) {
+        capture_cancellation(cx, true, true).await;
+    }
+
+    #[test]
+    fn owned_output_request_cancellation_drains_term_output_and_reaps() {
+        native(cancelled_capture_request);
+    }
+
+    #[test]
+    fn owned_output_task_abort_cannot_hide_behind_a_healthy_request_context() {
+        native(aborted_capture_owner);
+    }
+
+    #[test]
+    fn owned_output_task_abort_after_pipe_eof_waits_for_real_reap() {
+        native(aborted_capture_after_eof);
+    }
+
+    async fn dropped_capture(cx: Cx) {
+        for first_poll in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let parent = cx.open_child_region(ChildRegionSpec::inherit()).await.unwrap();
+            let mut command = command(GRACEFUL, directory.path());
+            command.stdout(Stdio::Pipe).stderr(Stdio::Pipe);
+            let child = command
+                .spawn_owned(parent.cx(), OwnedProcessConfig::new(Duration::from_secs(5)))
+                .await
+                .unwrap();
+            let pid = child.id();
+            wait_file(&cx, &directory.path().join("ready")).await;
+            let mut capture = Box::pin(
+                child.wait_with_output_bounded(&cx, OutputCaptureLimits::new(32, 32)),
+            );
+            if first_poll {
+                poll_fn(|task| {
+                    assert!(capture.as_mut().poll(task).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+            }
+            drop(capture);
+            wait_file(&cx, &directory.path().join("terminating")).await;
+            let mut closing = Box::pin(parent.close_with_result());
+            poll_fn(|task| {
+                assert!(closing.as_mut().poll(task).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            assert!(Path::new(&format!("/proc/{pid}")).exists());
+            std::fs::write(directory.path().join("release"), []).unwrap();
+            assert!(closing.await.unwrap().descendant_panic.is_none());
+            assert!(directory.path().join("finalized").exists());
+            assert_reaped(pid);
+        }
+        cx.checkpoint().expect("dropped captures retain region cleanup");
+    }
+
+    #[test]
+    fn owned_output_dropped_and_unpolled_capture_still_blocks_ancestor_close_until_reap() {
+        native(dropped_capture);
     }
 }

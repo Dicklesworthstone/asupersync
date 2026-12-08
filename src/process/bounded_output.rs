@@ -261,7 +261,7 @@ impl Drop for CaptureOwner {
     }
 }
 
-enum ReadProgress {
+pub(super) enum ReadProgress {
     Pending,
     Data,
     Eof,
@@ -269,7 +269,7 @@ enum ReadProgress {
 }
 
 /// Read at most one small chunk so a busy stream cannot starve its sibling.
-fn read_bounded(
+pub(super) fn read_bounded(
     reader: &mut impl Read,
     output: &mut Vec<u8>,
     limit: usize,
