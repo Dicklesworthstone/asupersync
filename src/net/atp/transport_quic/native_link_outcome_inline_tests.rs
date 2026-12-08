@@ -54,6 +54,7 @@ struct Case {
     mode: TransferMode,
     proof_fault: ProofFault,
     cleanup_fault: bool,
+    sender_close_fault: bool,
     corrupt_manifest: bool,
     legacy: bool,
 }
@@ -64,6 +65,7 @@ impl Case {
             mode,
             proof_fault,
             cleanup_fault: false,
+            sender_close_fault: false,
             corrupt_manifest: false,
             legacy: false,
         }
@@ -133,6 +135,7 @@ impl Fixture {
 #[derive(Default)]
 struct ProofWitness {
     calls: usize,
+    sender_close_attempts: usize,
     receipt: Option<ReceiveReceipt>,
     cleanup_obstruction: Option<PathBuf>,
 }
@@ -331,21 +334,60 @@ fn transfer(case: Case) -> (Fixture, Observation) {
                 }
             })
             .unwrap();
+        let sender_witness = Arc::clone(&witness);
         let mut sender = cx
             .spawn_in(&scope, move |child| async move {
+                let options =
+                    super::super::QuicSendOptions::new().with_delta_chunks(case.mode.delta());
+                if case.sender_close_fault {
+                    let config = prepared.effective_config(&sender_config);
+                    let mut link =
+                        connect(&child, address, config.client_tls.as_ref().unwrap(), &config)
+                            .await?;
+                    link.outcome_proof_hook = Some(Box::new(move |_, receipt| {
+                        assert!(receipt.committed && receipt.sha_ok && receipt.merkle_ok);
+                        sender_witness.lock().unwrap().sender_close_attempts += 1;
+                        Err(QuicTransportError::Io(std::io::Error::new(
+                            std::io::ErrorKind::BrokenPipe,
+                            "native sender terminal Close unavailable",
+                        )))
+                    }));
+                    return erase_send(run_sender_session(
+                        &child,
+                        &mut link,
+                        &prepared,
+                        None,
+                        &config,
+                        "outcome-sender",
+                        options,
+                        None,
+                    ))
+                    .await;
+                }
                 send_prepared_over_udp(
                     &child,
                     address,
                     &prepared,
                     &sender_config,
                     "outcome-sender",
-                    super::super::QuicSendOptions::new().with_delta_chunks(case.mode.delta()),
+                    options,
                     None,
                 )
                 .await
                 .map(|(report, _limiter)| report)
             })
             .unwrap();
+        let early_sent = if case.sender_close_fault {
+            let sent = crate::time::timeout(cx.now(), TIMEOUT, sender.join(&cx))
+                .await
+                .expect("sender completes after observing the real peer Proof");
+            // Close was never queued. End the peer's bounded Proof recovery
+            // after the sender's report is independently owned.
+            receiver.abort_with_reason(CancelReason::user("drain missing Close peer"));
+            Some(sent)
+        } else {
+            None
+        };
         let received = crate::time::timeout(
             cx.now(),
             TIMEOUT + Duration::from_secs(15),
@@ -358,9 +400,12 @@ fn transfer(case: Case) -> (Fixture, Observation) {
             // This abort is harness cleanup, not a claim about peer receipt.
             sender.abort_with_reason(CancelReason::user("drain omitted Proof peer"));
         }
-        let sent = crate::time::timeout(cx.now(), TIMEOUT, sender.join(&cx))
-            .await
-            .expect("sender must retire");
+        let sent = match early_sent {
+            Some(sent) => sent,
+            None => crate::time::timeout(cx.now(), TIMEOUT, sender.join(&cx))
+                .await
+                .expect("sender must retire"),
+        };
         let received = received
             .expect("receiver must finish within its protocol deadlines")
             .expect("a retained publication must survive canonical native task join");
@@ -470,6 +515,31 @@ fn successful_native_receipt_retains_report_without_terminal_errors() {
         observed.proof.receipt.unwrap().committed_paths
     );
     fixture.assert_published(&retained.into_result().unwrap(), TransferMode::FullStream);
+}
+
+#[test]
+fn native_sender_retains_validated_proof_when_terminal_close_fails() {
+    for mode in [
+        TransferMode::FullStream,
+        TransferMode::FullFountain,
+        TransferMode::AlreadyInSync,
+        TransferMode::ChangedChunks,
+    ] {
+        let mut case = Case::new(mode, ProofFault::None);
+        case.sender_close_fault = true;
+        let (fixture, observed) = transfer(case);
+        let retained = outcome(observed.received);
+        fixture.assert_published(&retained.report, mode);
+        assert_eq!(observed.proof.sender_close_attempts, 1);
+        let sent = observed
+            .sent
+            .unwrap()
+            .expect("sender retains the peer's verified decision");
+        assert_eq!(sent.transfer_id, retained.report.transfer_id);
+        assert_eq!(sent.receipt.bytes_received, mode.transferred_bytes());
+        assert!(sent.receipt.committed && sent.receipt.sha_ok && sent.receipt.merkle_ok);
+        assert!(sent.receipt.reason.is_none());
+    }
 }
 
 #[test]

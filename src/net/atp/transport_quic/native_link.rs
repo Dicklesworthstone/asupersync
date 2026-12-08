@@ -8591,7 +8591,37 @@ async fn drive_native_source_stream_flush(
     }
 }
 
-/// A Close failure must not replace a peer's refusal or invalid Proof.
+/// A terminal Close releases the receiver's recovery loop. Its local I/O
+/// outcome cannot change the transfer decision already observed in a Proof.
+async fn close_after_sender_proof(
+    cx: &Cx,
+    link: &mut QuicLink,
+    control: &mut NativeQuicFrameTransport,
+    transfer_id: &str,
+    receipt: &ReceiveReceipt,
+) {
+    let close = async {
+        #[cfg(test)]
+        link.observe_outcome_proof(cx, receipt)?;
+        super::send_native_close(cx, &mut link.conn, control)?;
+        link.flush(cx).await?;
+        Ok::<(), QuicTransportError>(())
+    }
+    .await;
+    if let Err(error) = close {
+        let detail = error.to_string();
+        cx.trace_with_fields(
+            "atp_quic.send.terminal_close_failed",
+            &[("transfer_id", transfer_id), ("error", detail.as_str())],
+        );
+        super::quic_progress(format_args!(
+            "sender: terminal_close_failed transfer={transfer_id} peer_committed={} error={detail}",
+            receipt.committed
+        ));
+    }
+}
+
+/// Close even on a malformed full-object receipt, preserving its validation error.
 async fn acknowledge_full_receipt(
     cx: &Cx,
     link: &mut QuicLink,
@@ -8599,12 +8629,9 @@ async fn acknowledge_full_receipt(
     manifest: &TransferManifest,
     receipt: &ReceiveReceipt,
 ) -> Result<(), QuicTransportError> {
-    let close = match super::send_native_close(cx, &mut link.conn, control) {
-        Ok(()) => link.flush(cx).await.map(|_| ()),
-        Err(error) => Err(error),
-    };
-    super::validate_full_receipt(manifest, receipt)?;
-    close
+    let decision = super::validate_full_receipt(manifest, receipt);
+    close_after_sender_proof(cx, link, control, &manifest.transfer_id, receipt).await;
+    decision
 }
 
 /// Acknowledge a full-object refusal without replacing its reason if Close fails.
@@ -9611,8 +9638,8 @@ async fn run_sender_session(
                 };
                 let proof = super::parse_json::<super::QuicDeltaProof>(&proof_frame)?;
                 let receipt = super::validate_quic_delta_proof(proof, session, manifest)?;
-                super::send_native_close(cx, &mut link.conn, &mut control)?;
-                link.flush(cx).await?;
+                close_after_sender_proof(cx, link, &mut control, &manifest.transfer_id, &receipt)
+                    .await;
                 return Ok(SendReport {
                     transfer_id: manifest.transfer_id.clone(),
                     bytes_sent: 0,

@@ -10,7 +10,7 @@ use super::{
     Ordering, PROOF_WAIT_LIVENESS_MULTIPLIER, Path, QUIC_STAGING_SEQ, QuicConfig, QuicLink,
     QuicPreparedSource, QuicReceiveOptions, QuicReceiveOutcome, QuicStagedEntryReceive,
     QuicStagingDirGuard, QuicTransportError, ReceiveReport, SendReport, TerminalProofRecovery,
-    TransferManifest, check_source_stream_control, commit_staged_entries,
+    TransferManifest, check_source_stream_control, close_after_sender_proof, commit_staged_entries,
     create_quic_staging_dir_guard, drive_native_source_stream_flush, erase_send,
     keep_peer_alive_while, queue_source_stream_frame, quic_staging_nonce_hex,
     refuse_transfer_in_band, wait_source_stream_send_admission,
@@ -271,8 +271,7 @@ pub(super) async fn send(
             return Err(QuicTransportError::Integrity(reason));
         }
         let receipt = delta::validate_proof(proof, session, manifest, request)?;
-        send_native_close(cx, &mut link.conn, control)?;
-        link.flush(cx).await?;
+        close_after_sender_proof(cx, link, control, &manifest.transfer_id, &receipt).await;
         Ok(SendReport {
             transfer_id: manifest.transfer_id.clone(),
             bytes_sent: request.missing_bytes,
