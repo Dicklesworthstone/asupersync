@@ -295,7 +295,13 @@ pub(super) async fn plan(
     super::reject_quic_destination_symlink_prefix(&baseline, &baseline).await?;
     let metadata = match crate::fs::symlink_metadata(&baseline).await {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let empty = PersistentChunkManifest::new(flat_merkle_root_from_digests(&[]), Vec::new())
+                .map_err(|error| {
+                    QuicTransportError::Control(format!("build empty QUIC have-set: {error}"))
+                })?;
+            return plan_from_have_set(manifest, delta, baseline, empty, BTreeMap::new());
+        }
         Err(error) => return Err(io_error(cx, error)),
     };
     let chunk_size = u64::try_from(delta.chunk_size)
@@ -303,9 +309,8 @@ pub(super) async fn plan(
     let content_defined = super::delta_cdc::is_cdc(manifest);
     if chunk_size == 0
         || !metadata.is_file()
-        || metadata.len() == 0
         || metadata.len() > config.max_transfer_bytes
-        || (content_defined && !super::delta_cdc::size_may_fit(metadata.len()))
+        || (content_defined && metadata.len() != 0 && !super::delta_cdc::size_may_fit(metadata.len()))
         || (!content_defined
             && metadata.len().div_ceil(chunk_size) > QUIC_DELTA_MAX_MANIFEST_CHUNKS)
     {
@@ -372,9 +377,30 @@ pub(super) async fn plan(
     let receiver = PersistentChunkManifest::new(receiver_tree, chunks).map_err(|error| {
         QuicTransportError::Control(format!("build QUIC baseline manifest: {error}"))
     })?;
+    plan_from_have_set(manifest, delta, baseline, receiver, reusable)
+}
+
+#[cfg(feature = "tls")]
+fn plan_from_have_set(
+    manifest: &TransferManifest,
+    delta: &super::DeltaManifestWire,
+    baseline: PathBuf,
+    receiver: PersistentChunkManifest,
+    reusable: BTreeMap<String, ReusableRange>,
+) -> Result<Option<ReceivePlan>, QuicTransportError> {
     let diff = persistent_manifest(manifest)?.diff_against(&receiver);
-    if diff.shared_chunks == 0 || diff.missing_bytes >= delta.total_size_bytes {
-        return Ok(None);
+    let cold_copy = diff.shared_chunks == 0;
+    if cold_copy {
+        // With no matching local range, only repeated target chunks can
+        // avoid enough wire payload to justify switching from full transfer.
+        let mut seen = std::collections::BTreeSet::new();
+        if !delta
+            .chunks
+            .iter()
+            .any(|chunk| !seen.insert((chunk.content_id_hex.as_str(), chunk.size_bytes)))
+        {
+            return Ok(None);
+        }
     }
     let request = DeltaObjectRequest {
         mode: DeltaWireMode::DeltaChunks,
@@ -400,7 +426,16 @@ pub(super) async fn plan(
             })
             .collect::<Result<Vec<_>, _>>()?,
     };
-    ReceivePlan::from_baseline(manifest, request, baseline, reusable).map(Some)
+    let plan = ReceivePlan::from_baseline(manifest, request, baseline, reusable)?;
+    if cold_copy {
+        let saved = delta.total_size_bytes - plan.request.missing_bytes;
+        let descriptors = serde_json::to_vec(&plan.request)
+            .map_err(|error| QuicTransportError::Control(error.to_string()))?;
+        if descriptors.len() as u64 >= saved {
+            return Ok(None);
+        }
+    }
+    Ok(Some(plan))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

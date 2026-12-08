@@ -2430,6 +2430,52 @@ fn real_udp_quic_changed_chunks_reuse_reordered_and_repeated_content() {
 }
 
 #[test]
+fn real_udp_quic_cold_fixed_and_cdc_send_repeated_payload_once() {
+    let src = tempfile::tempdir().unwrap();
+    let source = src.path().join("payload.bin");
+    // Constant bytes yield a repeatable boundary for either chunk geometry.
+    let mut payload = vec![b'x'; 8 * DELTA_TEST_CHUNK_BYTES];
+    payload.extend_from_slice(b"unique tail");
+    std::fs::write(&source, &payload).unwrap();
+    for cdc in [false, true] {
+        for disjoint in [false, true] {
+            let dst = tempfile::tempdir().unwrap();
+            if disjoint {
+                std::fs::write(dst.path().join("payload.bin"), vec![b'y'; payload.len()]).unwrap();
+            }
+            let configs = changed_chunk_configs();
+            let (send_options, receive_options) = if cdc {
+                (
+                    QuicSendOptions::new().with_cdc_delta(true),
+                    QuicReceiveOptions::new().with_cdc_delta(true),
+                )
+            } else {
+                (
+                    QuicSendOptions::new().with_delta_chunks(true),
+                    QuicReceiveOptions::new().with_delta_chunks(true),
+                )
+            };
+            let (sent, received, wire) = run_counted_transfer_with_options(
+                configs.send,
+                configs.recv,
+                &source,
+                dst.path(),
+                send_options,
+                receive_options,
+            );
+            let sent = sent.unwrap();
+            assert!(sent.bytes_sent > 0 && sent.bytes_sent < payload.len() as u64 / 3);
+            assert_changed_chunk_reports(&sent, &received.unwrap(), sent.bytes_sent as usize);
+            assert!(
+                wire < payload.len() as u64 / 2,
+                "cdc={cdc} disjoint={disjoint}: {wire}"
+            );
+            assert_changed_chunk_destination(dst.path(), &payload);
+        }
+    }
+}
+
+#[test]
 fn real_udp_quic_changed_chunks_request_repeated_missing_content_once() {
     let src = tempfile::tempdir().unwrap();
     let dst = tempfile::tempdir().unwrap();
