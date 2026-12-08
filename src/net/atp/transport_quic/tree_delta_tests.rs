@@ -417,3 +417,44 @@ fn tree_have_set_reuses_target_files_and_stages_even_a_zero_byte_transfer() {
     );
     assert_eq!(std::fs::read(extra).unwrap(), b"private receiver data");
 }
+
+#[cfg(feature = "tls")]
+#[test]
+fn cold_tree_reuses_duplicate_packed_files_without_matching_receiver_content() {
+    let (scratch, cx, config, unique) = fixture();
+    let source = scratch.path().join("tree");
+    let dest = scratch.path().join("received");
+    assert!(
+        block_on(plan(&cx, &dest, &config, &unique.manifest))
+            .unwrap()
+            .is_none()
+    );
+
+    let copy = source.join("c-small.bin");
+    std::fs::copy(source.join("b-small.bin"), &copy).unwrap();
+    let mut prepared =
+        block_on(super::super::prepare_source_manifest(&cx, &source, &config)).unwrap();
+    assert!(block_on(select_manifest(&cx, &mut prepared, &config)).unwrap());
+    let manifest = &prepared.manifest;
+    let chunks = &manifest.delta_manifest.as_ref().unwrap().chunks;
+    let member = |name: &str| chunks.iter().find(|chunk| chunk.rel_path == name).unwrap();
+    let first = member("b-small.bin");
+    let duplicate = member("c-small.bin");
+    assert_eq!(first.entry_index, duplicate.entry_index);
+    assert_ne!(first.entry_offset, duplicate.entry_offset);
+    for disjoint in [false, true] {
+        if disjoint {
+            std::fs::create_dir_all(dest.join("tree")).unwrap();
+            std::fs::write(dest.join("tree/b-small.bin"), vec![0x99; 4096]).unwrap();
+        }
+        let selected = block_on(plan(&cx, &dest, &config, manifest))
+            .unwrap()
+            .unwrap();
+        super::super::delta_chunks::validate_request(manifest, &selected.request).unwrap();
+        assert_eq!(selected.request.shared_chunks, 1);
+        assert_eq!(selected.request.missing_bytes, manifest.total_bytes - 4096);
+        assert_eq!(selected.repeated.get(&duplicate.index), Some(&first.index));
+        assert!(!selected.reusable.contains_key(&duplicate.content_id_hex));
+        assert!(selected.resume.is_none());
+    }
+}

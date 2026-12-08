@@ -497,8 +497,18 @@ pub(super) async fn plan(
     let receiver = PersistentChunkManifest::new(flat_merkle_root_from_digests(&digests), chunks)
         .map_err(|error| QuicTransportError::Control(format!("tree receiver have-set: {error}")))?;
     let diff = persistent(delta)?.diff_against(&receiver);
-    if diff.shared_chunks == 0 || diff.missing_bytes >= manifest.total_bytes {
-        return Ok(None);
+    let cold_copy = diff.shared_chunks == 0;
+    if cold_copy {
+        // A peer can send one verified file and populate its other positions
+        // from owned staging, even when the on-disk have-set is empty.
+        let mut seen = std::collections::BTreeSet::new();
+        if !delta
+            .chunks
+            .iter()
+            .any(|chunk| !seen.insert((chunk.content_id_hex.as_str(), chunk.size_bytes)))
+        {
+            return Ok(None);
+        }
     }
     let request = DeltaObjectRequest {
         mode: DeltaWireMode::DeltaChunks,
@@ -514,7 +524,16 @@ pub(super) async fn plan(
             .map(|chunk| delta.chunks[chunk.index as usize].clone())
             .collect(),
     };
-    ReceivePlan::from_baseline(manifest, request, baseline, reusable).map(Some)
+    let plan = ReceivePlan::from_baseline(manifest, request, baseline, reusable)?;
+    if cold_copy {
+        let saved_bytes = manifest.total_bytes - plan.request.missing_bytes;
+        let request = serde_json::to_vec(&plan.request)
+            .map_err(|error| QuicTransportError::Control(error.to_string()))?;
+        if request.len() as u64 >= saved_bytes {
+            return Ok(None);
+        }
+    }
+    Ok(Some(plan))
 }
 
 #[cfg(any(feature = "tls", test))]
