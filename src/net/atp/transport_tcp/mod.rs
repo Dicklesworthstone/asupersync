@@ -2622,14 +2622,7 @@ async fn build_receiver_delta_state(
     }
     let receiver_merkle_root_hex = Some(baseline.manifest.merkle_root.to_hex());
     let request = match plan.mode {
-        DeltaResyncMode::AlreadyInSync if !baseline.metadata_matches_sender => {
-            DeltaObjectRequest::full(
-                plan.sender_merkle_root.to_hex(),
-                receiver_merkle_root_hex,
-                "delta_metadata_changed",
-            )
-        }
-        DeltaResyncMode::AlreadyInSync => DeltaObjectRequest {
+        DeltaResyncMode::AlreadyInSync if baseline.metadata_matches_sender => DeltaObjectRequest {
             mode: DeltaWireMode::AlreadyInSync,
             fallback_reason: None,
             sender_merkle_root_hex: plan.sender_merkle_root.to_hex(),
@@ -2655,16 +2648,22 @@ async fn build_receiver_delta_state(
             stale_chunks: plan.stale_chunks.len() as u64,
             missing_chunks: Vec::new(),
         },
-        DeltaResyncMode::DeltaChunks => DeltaObjectRequest {
-            mode: DeltaWireMode::DeltaChunks,
-            fallback_reason: None,
-            sender_merkle_root_hex: plan.sender_merkle_root.to_hex(),
-            receiver_merkle_root_hex,
-            missing_bytes: plan.missing_bytes,
-            shared_chunks: plan.shared_chunks,
-            stale_chunks: plan.stale_chunks.len() as u64,
-            missing_chunks: wire_missing_chunks(delta_manifest, &plan.missing_chunks)?,
-        },
+        DeltaResyncMode::AlreadyInSync | DeltaResyncMode::DeltaChunks => {
+            // A metadata-only change still needs a verified local publication.
+            // The baseline covers all content, so this request has zero data.
+            let (missing_chunks, missing_bytes) =
+                wire_missing_chunks(delta_manifest, &plan.missing_chunks)?;
+            DeltaObjectRequest {
+                mode: DeltaWireMode::DeltaChunks,
+                fallback_reason: None,
+                sender_merkle_root_hex: plan.sender_merkle_root.to_hex(),
+                receiver_merkle_root_hex,
+                missing_bytes,
+                shared_chunks: plan.shared_chunks,
+                stale_chunks: plan.stale_chunks.len() as u64,
+                missing_chunks,
+            }
+        }
     };
 
     Ok(ReceiverDeltaState {
@@ -2822,38 +2821,38 @@ fn receiver_directory_metadata_matches_sender(
         })
 }
 
+/// Select one advertised location per missing content ID and size. The delta
+/// spool verifies and reuses that payload at every matching target location.
 fn wire_missing_chunks(
     manifest: &DeltaManifestWire,
     missing_chunks: &[CasChunkRef],
-) -> Result<Vec<DeltaChunkWire>, TransportError> {
-    let mut by_ref = BTreeMap::new();
-    for chunk in &manifest.chunks {
-        by_ref.insert(
-            (
-                chunk.index,
-                chunk.stream_offset,
-                chunk.size_bytes,
-                chunk.content_id_hex.clone(),
-            ),
-            chunk,
-        );
-    }
-    missing_chunks
-        .iter()
-        .map(|chunk| {
-            let key = (
-                chunk.index,
-                chunk.byte_offset,
-                chunk.size_bytes,
-                chunk.content_id.to_hex(),
-            );
-            by_ref.get(&key).copied().cloned().ok_or_else(|| {
+) -> Result<(Vec<DeltaChunkWire>, u64), TransportError> {
+    let mut seen = BTreeSet::new();
+    let mut requested = Vec::new();
+    let mut missing_bytes = 0;
+    for chunk in missing_chunks {
+        // Manifest validation established that wire indices are canonical.
+        let wire = manifest
+            .chunks
+            .get(chunk.index as usize)
+            .filter(|wire| {
+                wire.index == chunk.index
+                    && wire.stream_offset == chunk.byte_offset
+                    && wire.size_bytes == chunk.size_bytes
+                    && wire.content_id_hex == chunk.content_id.to_hex()
+            })
+            .ok_or_else(|| {
                 TransportError::Frame(
                     "delta planner selected a chunk absent from wire manifest".into(),
                 )
-            })
-        })
-        .collect()
+            })?;
+        if seen.insert((wire.content_id_hex.as_str(), wire.size_bytes)) {
+            // A subset of the validated manifest fits its total byte count.
+            missing_bytes += wire.size_bytes;
+            requested.push(wire.clone());
+        }
+    }
+    Ok((requested, missing_bytes))
 }
 
 /// Most chunks a receiver splits its existing destination into for a delta.

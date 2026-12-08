@@ -1082,6 +1082,63 @@ fn negotiated_v2_native_full_delta_and_noop_transfers_preserve_legacy_identity()
 }
 
 #[test]
+fn tcp_delta_append_requests_repeated_new_content_only_once() {
+    let root = canonical_test_root("atp-tcp-delta-repeated-append");
+    let source = root.join("payload.bin");
+    let dest = root.join("inbox");
+    std::fs::create_dir(&dest).unwrap();
+    let config = merkle_transfer_config();
+    let mut payload = vec![b'a'; config.chunk_size];
+    std::fs::write(dest.join("payload.bin"), &payload).unwrap();
+    payload.resize(4 * config.chunk_size + 37, b'b');
+    std::fs::write(&source, &payload).unwrap();
+
+    let expected_bytes = config.chunk_size as u64 + 37;
+    let (sent, received) = run_merkle_transfer(source, &dest, config, None);
+    let sent = sent.expect("append transfer");
+    let received = received.expect("append receive");
+    assert!(received.committed && sent.receipt.committed);
+    assert!(sent.receipt.sha_ok && sent.receipt.merkle_ok);
+    assert_eq!(sent.bytes_sent, expected_bytes);
+    assert_eq!(sent.receipt.bytes_received, expected_bytes);
+    assert_eq!(received.bytes_received, expected_bytes);
+    assert_eq!(std::fs::read(dest.join("payload.bin")).unwrap(), payload);
+}
+
+#[cfg(unix)]
+#[test]
+fn tcp_delta_permission_change_commits_without_resending_file_bytes() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = canonical_test_root("atp-tcp-delta-permission-change");
+    let source = root.join("payload.bin");
+    let dest = root.join("inbox");
+    std::fs::create_dir(&dest).unwrap();
+    let installed = dest.join("payload.bin");
+    let payload = vec![0x37; 9000];
+    for (path, mode) in [(&source, 0o640), (&installed, 0o600)] {
+        std::fs::write(path, &payload).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+    let mut config = merkle_transfer_config();
+    config.metadata_policy.preserve_unix_permissions = true;
+
+    let (sent, received) = run_merkle_transfer(source, &dest, config, None);
+    let sent = sent.expect("metadata transfer");
+    let received = received.expect("metadata receive");
+    assert!(received.committed && sent.receipt.committed);
+    assert!(sent.receipt.sha_ok && sent.receipt.merkle_ok);
+    assert_eq!(sent.bytes_sent, 0);
+    assert_eq!(sent.receipt.bytes_received, 0);
+    assert_eq!(received.bytes_received, 0);
+    assert_eq!(
+        std::fs::metadata(&installed).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    assert_eq!(std::fs::read(installed).unwrap(), payload);
+}
+
+#[test]
 fn close_before_object_complete_refuses_publication_in_each_tcp_transfer_mode() {
     let previous = vec![b'a'; 3 * 4096];
     let mut payload = previous.clone();
