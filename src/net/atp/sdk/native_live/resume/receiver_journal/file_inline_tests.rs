@@ -1332,3 +1332,96 @@ fn torn_tail_recovery_refuses_corruption_and_never_overwrites_evidence() {
     assert!(recover().is_err());
     assert_eq!(std::fs::read(&output).unwrap(), b"existing operator file");
 }
+
+#[test]
+fn torn_tail_recovery_continues_after_partial_epoch_and_two_restarts() {
+    for compact in [false, true] {
+        for cut_in_completed_prefix in [false, true] {
+            let (journal, data) = files();
+            let intent = compact.then(|| journal.with_extension("intent"));
+            let store = if let Some(intent) = &intent {
+                ReceiverJournalFile::create_new_compact(&journal, &data, intent, compact_limits())
+            } else {
+                ReceiverJournalFile::create_new(&journal, &data, limits())
+            }
+            .unwrap();
+            let (start, pending, mut stable) = checkpoints();
+            store.storage.append(start).unwrap();
+            store.storage.append(pending.clone()).unwrap();
+            let pending_end = store.storage.state.lock().bytes;
+            append_data(&store, b"abcdefgh");
+            store.storage.append(stable.clone()).unwrap();
+            drop(store);
+            // Either the pending intent's outer checksum tore before any data
+            // write was required, or the following completed-prefix append tore
+            // after all eight bytes reached the data inode.
+            let length = if cut_in_completed_prefix {
+                pending_end + 18
+            } else {
+                pending_end - 3
+            };
+            OpenOptions::new()
+                .write(true)
+                .open(&journal)
+                .unwrap()
+                .set_len(length)
+                .unwrap();
+            if !cut_in_completed_prefix {
+                std::fs::write(&data, b"abc").unwrap();
+            }
+            let evidence = std::fs::read(&journal).unwrap();
+            let owner =
+                ReceiverJournalFile::recover_torn_tail(&journal, &data, intent.as_deref()).unwrap();
+            let recovered = owner.journal_path().to_owned();
+            let reopen = || {
+                if let Some(intent) = &intent {
+                    ReceiverJournalFile::open_existing_compact(&recovered, &data, intent)
+                } else {
+                    ReceiverJournalFile::open_existing(&recovered, &data)
+                }
+            };
+            assert!(reopen().is_err());
+            assert_eq!(owner.checkpoint().unwrap().pending_bytes(), 8);
+            let mut retry = pending;
+            retry.used += 1;
+            owner.storage.append(retry.clone()).unwrap();
+            if !cut_in_completed_prefix {
+                append_data(&owner, b"defgh");
+            }
+            stable.used = retry.used;
+            owner.storage.append(stable.clone()).unwrap();
+            drop(owner);
+
+            let owner = reopen().unwrap();
+            assert_eq!(owner.checkpoint().unwrap().attempts(), 2);
+            assert_eq!(owner.checkpoint().unwrap().prefix().bytes, 8);
+            let mut hash = Sha256::new();
+            hash.update(b"abcdefgh");
+            for epoch in [b"ijklmnop", b"qrstuvwx"] {
+                // A third epoch recycles the first compact intent slot. A
+                // subsequent reopen must rehydrate that history from data.
+                let (next, done) = compact_epoch(&stable, epoch, &mut hash);
+                owner.storage.append(next).unwrap();
+                append_data(&owner, epoch);
+                owner.storage.append(done.clone()).unwrap();
+                stable = done;
+            }
+            stable.phase = ReceiverCheckpointPhase::Finalizing;
+            owner.storage.append(stable.clone()).unwrap();
+            drop(owner);
+
+            let mut owner = reopen().unwrap();
+            let receipt = owner.resolve_finalizing().unwrap();
+            assert_eq!(receipt.prefix.bytes, 24);
+            assert_eq!(receipt.source_sha256, digest(&hash));
+            drop(owner);
+            let mut proof_only = reopen().unwrap();
+            assert_eq!(proof_only.checkpoint().unwrap().attempts(), 2);
+            let committed = std::fs::read(&recovered).unwrap();
+            assert_eq!(proof_only.resolve_finalizing().unwrap(), receipt);
+            assert_eq!(std::fs::read(&recovered).unwrap(), committed);
+            assert_eq!(std::fs::read(&data).unwrap(), b"abcdefghijklmnopqrstuvwx");
+            assert_eq!(std::fs::read(&journal).unwrap(), evidence);
+        }
+    }
+}

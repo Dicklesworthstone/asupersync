@@ -56,8 +56,8 @@ A receiver with a recorded checkpoint continues through `resume-receiver`.
 
 If initial binding used port zero, preserve the actual `ready.address` in the
 receiver settings before restarting. The sender retains its original endpoint;
-recovery does not redirect it. Missing, torn, unresolved, identity-mismatched, or
-exhausted history is refused without creating replacement files. Resume has no
+recovery does not redirect it. Ordinary restart requires a complete journal,
+matching inodes, and an available attempt. Resume has no
 `--attempts`, `--max-snapshots`, or `--max-journal-bytes` override.
 
 Reprovision the same client selector and server identity with current trust policy.
@@ -70,12 +70,12 @@ accept the shared service's `--revocations` reload option.
 
 When an interrupted write left an incomplete last WAL record, add
 `--recover-torn-tail` to `resume-receiver`. The new journal gets a fixed
-`.recovered` suffix in the same private directory outside the inbox. Supply the original data path and the original `--intent`
-for a compact journal.
+`.recovered` suffix in the same private directory outside the inbox.
+Supply the original data path and the original `--intent` for a compact journal.
 
 ```sh
 atpd-live resume-receiver --config /srv/atp/receiver.json \
-  --journal /srv/atp/state/receiver.wal --data /srv/atp/inbox/receiver.data \
+  --journal /srv/atp/state/receiver.wal --data /srv/atp/inbox/transfer.data \
   --recover-torn-tail
 ```
 
@@ -161,9 +161,9 @@ stable; neither journal can reconstruct an arbitrary lost producer.
 
 `Finalizing` remains unresolved. A crash after publication intent but before its
 successful durable observation is not automatically retried, even when the data
-looks complete. `Committed` can restore the final-Proof exchange. Torn journals
-are refused as a whole. This is not universal crash recovery or exactly-once
-execution of arbitrary application effects.
+looks complete. `Committed` can restore the final-Proof exchange. Ordinary
+restart refuses a torn journal. The explicit `--recover-torn-tail` operation
+above is limited to an interrupted final append on the built-in file receiver.
 
 An operator can complete such a receiver explicitly with
 `resume-receiver --resolve-finalizing`. Before the runtime starts, atpd re-hashes
