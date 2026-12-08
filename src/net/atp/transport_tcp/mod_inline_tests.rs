@@ -1044,6 +1044,8 @@ fn negotiated_v2_native_full_delta_and_noop_transfers_preserve_legacy_identity()
     let dest = root.join("inbox");
     std::fs::create_dir(&dest).expect("destination");
     let mut payload = vec![b'a'; 3 * 4096];
+    payload[4096..8192].fill(b'x');
+    payload[8192..].fill(b'c');
     std::fs::write(&source, &payload).expect("source");
 
     let (full, received) =
@@ -1079,6 +1081,42 @@ fn negotiated_v2_native_full_delta_and_noop_transfers_preserve_legacy_identity()
     assert!(noop.receipt.sha_ok && noop.receipt.merkle_ok && noop.receipt.committed);
     assert_eq!(noop.transfer_id, delta.transfer_id);
     assert_eq!(std::fs::read(dest.join("payload.bin")).unwrap(), payload);
+}
+
+#[test]
+fn tcp_cold_copy_reuses_content_across_entries_with_or_without_prior_files() {
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path().canonicalize().unwrap();
+    let source = root.join("tree");
+    std::fs::create_dir_all(source.join("nested")).unwrap();
+    let config = merkle_transfer_config();
+    let mut payload = vec![1; config.chunk_size];
+    payload.extend_from_slice(b"tail");
+    for path in [source.join("a"), source.join("nested/b")] {
+        std::fs::write(path, &payload).unwrap();
+    }
+    std::fs::write(source.join("empty"), []).unwrap();
+
+    for prior in [false, true] {
+        let dest = root.join(if prior { "disjoint" } else { "fresh" });
+        std::fs::create_dir(&dest).unwrap();
+        let tree = dest.join("tree");
+        if prior {
+            std::fs::create_dir(&tree).unwrap();
+            std::fs::write(tree.join("a"), vec![3; config.chunk_size]).unwrap();
+        }
+        let (sent, received) = run_merkle_transfer(source.clone(), &dest, config.clone(), None);
+        let sent = sent.expect("cold copy");
+        let received = received.expect("committed receive");
+        assert!(received.committed && sent.receipt.sha_ok && sent.receipt.merkle_ok);
+        assert_eq!(sent.bytes_sent, payload.len() as u64);
+        assert_eq!(sent.receipt.bytes_received, sent.bytes_sent);
+        assert_eq!(received.bytes_received, sent.bytes_sent);
+        for path in ["a", "nested/b"] {
+            assert_eq!(std::fs::read(tree.join(path)).unwrap(), payload);
+        }
+        assert!(std::fs::read(tree.join("empty")).unwrap().is_empty());
+    }
 }
 
 #[test]
@@ -1177,7 +1215,8 @@ fn tcp_delta_permission_change_commits_without_resending_file_bytes() {
 
 #[test]
 fn close_before_object_complete_refuses_publication_in_each_tcp_transfer_mode() {
-    let previous = vec![b'a'; 3 * 4096];
+    let mut previous = vec![b'a'; 3 * 4096];
+    previous[8192..].fill(b'c');
     let mut payload = previous.clone();
     payload[4096..8192].fill(b'b');
     for (mode, baseline, retry_bytes) in [
@@ -1240,7 +1279,8 @@ fn close_before_object_complete_refuses_publication_in_each_tcp_transfer_mode() 
 
 #[test]
 fn negotiated_v2_mismatch_refuses_full_delta_and_noop_publication() {
-    let previous = vec![b'a'; 3 * 4096];
+    let mut previous = vec![b'a'; 3 * 4096];
+    previous[8192..].fill(b'c');
     let mut payload = previous.clone();
     payload[4096..8192].fill(b'b');
     for (label, existing) in [

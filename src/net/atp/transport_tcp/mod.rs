@@ -2602,11 +2602,14 @@ async fn build_receiver_delta_state(
     .await?
     else {
         return Ok(ReceiverDeltaState {
-            request: DeltaObjectRequest::full(
-                sender_manifest.merkle_root.to_hex(),
-                None,
-                fallback_reason_label(DeltaResyncFallbackReason::NoReceiverManifest),
-            ),
+            request: cold_copy_request(
+                delta_manifest,
+                DeltaObjectRequest::full(
+                    sender_manifest.merkle_root.to_hex(),
+                    None,
+                    fallback_reason_label(DeltaResyncFallbackReason::NoReceiverManifest),
+                ),
+            )?,
             baseline: None,
         });
     };
@@ -2666,6 +2669,12 @@ async fn build_receiver_delta_state(
         }
     };
 
+    if plan.fallback_reason == Some(DeltaResyncFallbackReason::DeltaNotSmallerThanFullObject) {
+        return Ok(ReceiverDeltaState {
+            request: cold_copy_request(delta_manifest, request)?,
+            baseline: None,
+        });
+    }
     Ok(ReceiverDeltaState {
         baseline: matches!(
             request.mode,
@@ -2819,6 +2828,44 @@ fn receiver_directory_metadata_matches_sender(
                     )
                 })
         })
+}
+
+/// With no usable local content, the spool can still fan out payload from
+/// this transfer. Keep streaming full objects when the additional request
+/// descriptors would cost at least as much as the duplicate payload saved.
+fn cold_copy_request(
+    manifest: &DeltaManifestWire,
+    full: DeltaObjectRequest,
+) -> Result<DeltaObjectRequest, TransportError> {
+    let mut seen = BTreeSet::new();
+    let mut saved_bytes = 0;
+    for chunk in &manifest.chunks {
+        if !seen.insert((chunk.content_id_hex.as_str(), chunk.size_bytes)) {
+            // The validated manifest bounds this subset by total_size_bytes.
+            saved_bytes += chunk.size_bytes;
+        }
+    }
+    if saved_bytes == 0 {
+        return Ok(full);
+    }
+    let missing_chunks = manifest
+        .chunks
+        .iter()
+        .filter(|chunk| seen.remove(&(chunk.content_id_hex.as_str(), chunk.size_bytes)))
+        .cloned()
+        .collect();
+    let request = DeltaObjectRequest {
+        mode: DeltaWireMode::DeltaChunks,
+        fallback_reason: None,
+        missing_chunks,
+        missing_bytes: manifest.total_size_bytes - saved_bytes,
+        ..full.clone()
+    };
+    let request_size = serialized_json_size(&request)?;
+    if request_size > control::MAX_CONTROL_BYTES || request_size as u64 >= saved_bytes {
+        return Ok(full);
+    }
+    Ok(request)
 }
 
 /// Select one advertised location per missing content ID and size. The delta
@@ -4702,7 +4749,7 @@ async fn receive_delta_chunks_and_commit<S>(
     dest_dir: &Path,
     config: &TransferConfig,
     manifest: &TransferManifest,
-    baseline: &ReceiverDeltaBaseline,
+    baseline: Option<&ReceiverDeltaBaseline>,
     request: &DeltaObjectRequest,
 ) -> Result<ReceiveOutcome, TransportError>
 where
@@ -4883,12 +4930,14 @@ where
                             .read_verified(cx, &content_key, &mut chunk_scratch)
                             .await?;
                     } else {
-                        let source = baseline.chunks_by_content.get(&content_key).ok_or_else(|| {
-                            TransportError::Frame(format!(
-                                "delta reassembly missing chunk for {} at offset {}",
-                                chunk.rel_path, chunk.entry_offset
-                            ))
-                        })?;
+                        let source = baseline
+                            .and_then(|prior| prior.chunks_by_content.get(&content_key))
+                            .ok_or_else(|| {
+                                TransportError::Frame(format!(
+                                    "delta reassembly missing chunk for {} at offset {}",
+                                    chunk.rel_path, chunk.entry_offset
+                                ))
+                            })?;
                         source
                             .read_verified(cx, &content_key, &mut chunk_scratch)
                             .await?;
@@ -5339,9 +5388,6 @@ where
             .await;
         }
         DeltaWireMode::DeltaChunks => {
-            let baseline = delta_state.baseline.as_ref().ok_or_else(|| {
-                TransportError::Frame("delta request missing receiver baseline".to_string())
-            })?;
             return receive_delta_chunks_and_commit(
                 cx,
                 &mut transport,
@@ -5349,7 +5395,7 @@ where
                 dest_dir,
                 &config,
                 &manifest,
-                baseline,
+                delta_state.baseline.as_ref(),
                 &delta_state.request,
             )
             .await;
