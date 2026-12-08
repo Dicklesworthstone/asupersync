@@ -35,9 +35,8 @@ pub(super) struct PullArgs {
     #[arg(long, default_value_t = 4,
         value_parser = clap::value_parser!(u16).range(1..=64))]
     workers: u16,
-    /// Skip matching remote source paths; repeat for multiple patterns.
-    #[arg(long = "exclude", value_name = "PATTERN", value_parser = parse_exclude_pattern)]
-    exclude: Vec<String>,
+    #[command(flatten)]
+    selection: SourceSelection,
     /// Limit the remote sender's payload bytes per second.
     #[arg(long = "bwlimit", value_name = "BPS")]
     bwlimit_bps: Option<u64>,
@@ -93,9 +92,7 @@ fn sender_argv(args: &PullArgs, remote: &RemoteTarget, dial: SocketAddr) -> Vec<
         "--compress".to_string(),
         args.compress.cli_arg().to_string(),
     ];
-    for pattern in &args.exclude {
-        argv.push(format!("--exclude={pattern}"));
-    }
+    args.selection.append_sender_args(&mut argv);
     if let Some(limit) = args.bwlimit_bps {
         argv.push("--bwlimit".to_string());
         argv.push(limit.to_string());
@@ -542,7 +539,9 @@ mod tests {
             "pull",
             "host:-source",
             "dest",
+            "--include=/keep this file",
             "--exclude=--secret",
+            "--filter=- *",
             "--no-delta",
             "--bwlimit=1234",
         ])
@@ -551,7 +550,11 @@ mod tests {
         let tunnel = bond_pull_ssh_tunnel_plan("127.0.0.1:2345".parse().unwrap(), 3456);
         let argv = sender_argv(&args, &remote, tunnel.donor_dial);
         assert_eq!(&argv[argv.len() - 3..], ["--", "-source", "127.0.0.1:3456"]);
-        assert!(argv.iter().any(|arg| arg == "--exclude=--secret"));
+        let send_args = SendArgs::try_parse_from(&argv[1..]).unwrap();
+        let filter = send_filter(&send_args);
+        assert!(filter.is_path_included("keep this file"));
+        assert!(!filter.is_path_included("--secret"));
+        assert!(!filter.is_path_included("other"));
         assert!(argv.iter().any(|arg| arg == "--no-delta"));
         assert!(!argv.iter().any(|arg| arg == "--allow-plaintext"));
         assert_eq!(tunnel.forward_spec, "127.0.0.1:3456:127.0.0.1:2345");

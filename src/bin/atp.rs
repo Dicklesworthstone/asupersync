@@ -73,7 +73,7 @@ use asupersync::net::atp::transport_common::metadata::{
     path_is_link_or_reparse, path_is_link_or_reparse_sync,
 };
 use asupersync::net::atp::transport_common::{
-    CompressionLevel, CompressionMode, FilterRule, FilterSet, TransferProgress,
+    CompressionLevel, CompressionMode, FilterSet, TransferProgress,
     plan_transfer_filtered,
 };
 use asupersync::net::atp::transport_rq::{
@@ -98,6 +98,9 @@ mod checkpoint;
 mod local;
 #[path = "atp/pull.rs"]
 mod pull;
+#[path = "atp/selection.rs"]
+mod selection;
+use selection::SourceSelection;
 #[cfg(all(unix, feature = "tls", not(target_arch = "wasm32")))]
 #[path = "atpd_live/mod.rs"]
 mod live;
@@ -403,12 +406,8 @@ struct SendArgs {
     /// Maximum transfer size in bytes.
     #[arg(long, default_value_t = DEFAULT_MAX_TRANSFER_BYTES)]
     max_bytes: u64,
-    /// Skip matching source paths; repeat for multiple patterns. Basename globs
-    /// match at any depth; a leading or internal / anchors to the source root,
-    /// and a trailing / matches directories. Supports *, ?, and **. Excluded
-    /// directories are not visited. Existing receiver files are not deleted.
-    #[arg(long = "exclude", value_name = "PATTERN", value_parser = parse_exclude_pattern)]
-    exclude: Vec<String>,
+    #[command(flatten)]
+    selection: SourceSelection,
     /// Sender bandwidth cap in bytes per second (all transports).
     #[arg(long = "bwlimit", value_name = "BPS")]
     bwlimit_bps: Option<u64>,
@@ -2342,20 +2341,8 @@ fn resolve(target: &str) -> Result<Vec<SocketAddr>, String> {
     }
 }
 
-fn parse_exclude_pattern(pattern: &str) -> Result<String, String> {
-    if pattern.is_empty() || pattern.trim_matches('/').is_empty() {
-        return Err("--exclude requires a nonempty path pattern".to_string());
-    }
-    Ok(pattern.to_string())
-}
-
 fn send_filter(args: &SendArgs) -> FilterSet {
-    FilterSet::with_rules(
-        args.exclude
-            .iter()
-            .map(|pattern| FilterRule::exclude(pattern))
-            .collect(),
-    )
+    args.selection.compile()
 }
 
 fn run_send(mut args: SendArgs) -> Result<(), String> {
@@ -5403,7 +5390,7 @@ fn validate_user_transfer_namespace_entry(
     if (!is_root || !is_directory) && !filter.is_included(filter_path, is_directory) {
         if is_root {
             return Err(format!(
-                "source file is excluded by --exclude: {}",
+                "source file is excluded by selection rules: {}",
                 path.display()
             ));
         }

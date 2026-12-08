@@ -1,4 +1,5 @@
 use super::*;
+use asupersync::net::atp::transport_common::FilterRule;
 
 #[test]
 fn send_exclusions_parse_repeated_patterns_without_changing_receiver_options() {
@@ -14,7 +15,6 @@ fn send_exclusions_parse_repeated_patterns_without_changing_receiver_options() {
         "/root-only",
     ])
     .unwrap();
-    assert_eq!(args.exclude, ["target/", "*.tmp", "/root-only"]);
     let filter = send_filter(&args);
     assert!(!filter.is_included("nested/target", true));
     assert!(!filter.is_included("nested/file.tmp", false));
@@ -78,7 +78,9 @@ fn selective_dry_run_counts_only_selected_bytes_for_every_transport() {
     let temp = tempfile::tempdir().unwrap();
     let source = temp.path().join("payload");
     fs::create_dir_all(source.join("target/deep")).unwrap();
-    fs::write(source.join("keep.txt"), b"abc").unwrap();
+    fs::create_dir(source.join("src")).unwrap();
+    fs::write(source.join("src/keep.txt"), b"abc").unwrap();
+    fs::write(source.join("src/private.txt"), b"keep private").unwrap();
     fs::write(source.join("target/deep/large.bin"), vec![0_u8; 65_536]).unwrap();
     fs::write(source.join("skip.tmp"), b"discard").unwrap();
     let key = "42".repeat(32);
@@ -92,10 +94,9 @@ fn selective_dry_run_counts_only_selected_bytes_for_every_transport() {
             "--dry-run",
             "--max-bytes",
             "3",
-            "--exclude",
-            "target/",
-            "--exclude",
-            "*.tmp",
+            "--include=/src/",
+            "--include=/src/keep.txt",
+            "--exclude=*",
         ];
         if transport == "rq" {
             argv.extend(["--rq-auth-key-hex", key.as_str()]);
