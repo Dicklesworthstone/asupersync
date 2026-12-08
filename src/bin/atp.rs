@@ -98,6 +98,9 @@ mod checkpoint;
 mod local;
 #[path = "atp/pull.rs"]
 mod pull;
+#[cfg(unix)]
+#[path = "atp/push_tunnel.rs"]
+mod push_tunnel;
 #[path = "atp/selection.rs"]
 mod selection;
 use selection::SourceSelection;
@@ -423,6 +426,12 @@ struct SendArgs {
     /// Worker threads for the local runtime.
     #[arg(long, default_value_t = 4)]
     workers: usize,
+    /// Carry TCP over OpenSSH, using a private local socket and a remote loopback
+    /// receiver. Requires a Unix sender, an SSH target and TCP forwarding on the server.
+    #[arg(long, conflicts_with_all = ["data_host", "remote_listen", "prefer", "allow_plaintext",
+        "allow_plaintext_fallback", "rq_auth_key_hex", "rq_auth_key_stdin",
+        "rq_allow_unauthenticated_lab", "allow_unauthenticated_delta_sidecar"])]
+    ssh_tunnel: bool,
     /// Preferred path for SSH-bootstrapped transfers.
     #[arg(long, value_enum, default_value_t = PathPreference::Auto)]
     prefer: PathPreference,
@@ -2488,6 +2497,23 @@ fn run_send(mut args: SendArgs) -> Result<(), String> {
     }
     validate_user_transfer_namespace_filtered(&args.source, &send_filter(&args))?;
     validate_auto_security_policy(&args)?;
+    if args.ssh_tunnel {
+        if !cfg!(unix) {
+            return Err("--ssh-tunnel requires a Unix sender".to_owned());
+        }
+        if args.transport != Transport::Tcp {
+            return Err("--ssh-tunnel requires --transport tcp".to_owned());
+        }
+        let remote = RemoteTarget::parse(&args.target)
+            .ok_or_else(|| "--ssh-tunnel requires an SSH target such as user@host:/path".to_owned())?;
+        if args.dry_run {
+            return run_send_dry_run(&args);
+        }
+        #[cfg(unix)]
+        return push_tunnel::run(args, remote);
+        #[cfg(not(unix))]
+        let _ = remote;
+    }
     // `--dry-run` computes the transfer plan from the source and prints it
     // without resolving the target or opening any socket (rsync `--dry-run`).
     if args.dry_run {
@@ -2671,6 +2697,9 @@ fn run_send_dry_run(args: &SendArgs) -> Result<(), String> {
     if args.rq_delta_chunks || args.rq_cdc_delta {
         output["requested_rq_chunking"] =
             serde_json::json!(if args.rq_cdc_delta { "content_defined" } else { "fixed" });
+    }
+    if args.ssh_tunnel {
+        output["path"] = serde_json::json!("ssh");
     }
     if args.transport == Transport::Auto {
         output["requested_transport"] = serde_json::json!("auto");
@@ -4605,6 +4634,21 @@ fn try_auto_transports(
     Err(auto_transport_exhausted_error(&attempts))
 }
 
+fn print_tcp_send_progress(start: Instant, done: u64, total: u64) {
+    let mut progress = TransferProgress::new(total, 0);
+    progress.record_bytes(done);
+    let snap = progress.snapshot(start.elapsed());
+    let eta = snap
+        .eta
+        .map_or_else(String::new, |e| format!("  eta {e:.1?}"));
+    eprintln!(
+        "[atp] progress transport=tcp pct={:>3.0} bytes={done}/{total} \
+         throughput_bytes_per_sec={:.0}{eta} fanout=1",
+        snap.fraction * 100.0,
+        snap.rate_bytes_per_sec,
+    );
+}
+
 fn send_to_addr_with_transport(
     runtime: &asupersync::runtime::Runtime,
     args: &SendArgs,
@@ -4659,20 +4703,7 @@ fn send_to_addr_with_transport(
                         &peer_id,
                         &filter,
                         options,
-                        move |done, total| {
-                            let mut progress = TransferProgress::new(total, 0);
-                            progress.record_bytes(done);
-                            let snap = progress.snapshot(start.elapsed());
-                            let eta = snap
-                                .eta
-                                .map_or_else(String::new, |e| format!("  eta {e:.1?}"));
-                            eprintln!(
-                                "[atp] progress transport=tcp pct={:>3.0} bytes={done}/{total} \
-                                 throughput_bytes_per_sec={:.0}{eta} fanout=1",
-                                snap.fraction * 100.0,
-                                snap.rate_bytes_per_sec,
-                            );
-                        },
+                        move |done, total| print_tcp_send_progress(start, done, total),
                     )
                     .await
                 }))
