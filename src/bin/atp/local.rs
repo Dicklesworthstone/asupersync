@@ -10,6 +10,8 @@ mod atp_local_mirror;
 mod atp_local_recover;
 #[path = "../asupersync/atp_local_sync.rs"]
 mod atp_local_sync;
+#[path = "../asupersync/atp_local_watch.rs"]
+mod atp_local_watch;
 
 #[derive(Subcommand)]
 pub(super) enum LocalCommand {
@@ -19,6 +21,8 @@ pub(super) enum LocalCommand {
     LocalMirror(atp_local_mirror::MirrorArgs),
     /// Review and restore originals retained by local synchronization or mirroring.
     LocalRecover(atp_local_recover::RecoverArgs),
+    /// Watch local directories and optionally apply a finite number of settled changes.
+    LocalWatch(atp_local_watch::LocalWatchArgs),
 }
 
 pub(super) fn run(command: &LocalCommand) -> std::process::ExitCode {
@@ -27,6 +31,7 @@ pub(super) fn run(command: &LocalCommand) -> std::process::ExitCode {
         LocalCommand::LocalSync(args) => atp_local_sync::run(args, &mut output),
         LocalCommand::LocalMirror(args) => atp_local_mirror::run_mirror(args, &mut output),
         LocalCommand::LocalRecover(args) => atp_local_recover::run(args, &mut output),
+        LocalCommand::LocalWatch(args) => atp_local_watch::run(args, &mut output),
     };
 
     // A refused or partial apply may already have emitted a recovery receipt.

@@ -12,8 +12,8 @@ use std::path::PathBuf;
     overwrite, metadata replacement and deletion still require their separate grants. \
     Supported on Linux/glibc for ordinary file contents and directory structure. \
     This command does not contact a remote peer or record every intermediate filesystem event.",
-    after_long_help = "Examples:\n  asupersync --format stream-json atp local-watch \
-/srv/local /srv/peer --state-dir /srv/history --initialize --max-reviews 2\n  \
+    after_long_help = "Examples:\n  atp local-watch /srv/local /srv/peer \
+--state-dir /srv/history --initialize --max-reviews 2\n  \
 asupersync --format stream-json atp local-watch /srv/local /srv/peer \
 --state-dir /srv/history --apply-changes --staging-dir /srv/recovery \
 --max-applications 10 --allow-overwrite --allow-permission-change\n\n\
@@ -25,8 +25,9 @@ Only this command may publish into the trees; ordinary producer edits between sc
 must stop during each application. Unsupported symlinks and metadata are refused. \
 New files use 0600 and directories 0700; permissions, timestamps, hard-link topology, \
 sparse layout and platform metadata are not preserved.\n\n\
-Each event is flushed immediately; use --format stream-json for one JSON object per \
-line. The first settled pair is a review, including an unchanged pair. An application \
+Each event is flushed immediately. Standalone atp emits one JSON object per line. \
+Use --format stream-json with the asupersync CLI for the same output. The first \
+settled pair is a review, including an unchanged pair. An application \
 of that pair counts toward the finite application limit and records common history. \
 Review IDs identify this process's opaque pending plans; they do not authorize a \
 later invocation. In apply mode, conflicts or any incomplete application stop the command. Originals \

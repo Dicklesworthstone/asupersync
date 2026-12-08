@@ -37,6 +37,7 @@ const ALL_GRANTS: [&str; 3] = [
 ];
 
 struct Fixture {
+    binary: &'static str,
     root: PathBuf,
     local: PathBuf,
     remote: PathBuf,
@@ -63,6 +64,7 @@ impl Fixture {
             }
         };
         let fixture = Self {
+            binary: ASUPERSYNC_BIN,
             local: root.join("local"),
             remote: root.join("remote"),
             state: root.join("state"),
@@ -87,9 +89,12 @@ impl Fixture {
     }
 
     fn command(&self) -> Command {
-        let mut command = Command::new(ASUPERSYNC_BIN);
+        let mut command = Command::new(self.binary);
+        if self.binary == ASUPERSYNC_BIN {
+            command.args(["--format", "stream-json", "atp"]);
+        }
         command
-            .args(["--format", "stream-json", "atp", "local-watch"])
+            .arg("local-watch")
             .arg(&self.local)
             .arg(&self.remote)
             .arg("--state-dir")
@@ -138,7 +143,7 @@ impl Fixture {
         fs::write(
             self.root.join(format!("command-{sequence}.command.json")),
             serde_json::to_vec_pretty(&serde_json::json!({
-                "binary": ASUPERSYNC_BIN,
+                "binary": self.binary,
                 "arguments": arguments,
             }))
             .unwrap(),
@@ -537,7 +542,18 @@ fn local_watch_streams_a_live_preview_then_observes_external_edit_without_applyi
 
 #[test]
 fn local_watch_applies_live_edits_retains_original_inode_and_reopens_durable_history() {
-    let fixture = Fixture::new("live-apply-restart");
+    watch_apply_and_reopen(ASUPERSYNC_BIN);
+}
+
+#[cfg(feature = "atp-local")]
+#[test]
+fn standalone_local_watch_applies_settled_edits_and_reopens_history() {
+    watch_apply_and_reopen(env!("CARGO_BIN_EXE_atp"));
+}
+
+fn watch_apply_and_reopen(binary: &'static str) {
+    let mut fixture = Fixture::new("live-apply-restart");
+    fixture.binary = binary;
     private_directory(&fixture.local.join("nested"));
     let original = b"\0local original\xff\n";
     let updated = b"\0remote replacement\xfe\n";
@@ -705,8 +721,19 @@ fn local_watch_conflict_stops_with_real_refusal_and_keeps_unrelated_copy_unappli
 
 #[test]
 fn local_watch_idle_sigint_and_sigterm_drain_before_the_next_poll_and_release_history() {
+    watch_stop_and_reopen(ASUPERSYNC_BIN);
+}
+
+#[cfg(feature = "atp-local")]
+#[test]
+fn standalone_local_watch_drains_on_signal_and_releases_history() {
+    watch_stop_and_reopen(env!("CARGO_BIN_EXE_atp"));
+}
+
+fn watch_stop_and_reopen(binary: &'static str) {
     for signal in [Signal::SIGINT, Signal::SIGTERM] {
-        let fixture = Fixture::new(&format!("idle-signal-{}", signal as i32));
+        let mut fixture = Fixture::new(&format!("idle-signal-{}", signal as i32));
+        fixture.binary = binary;
         let mut command = fixture.command();
         command.args([
             "--initialize",
@@ -741,6 +768,29 @@ fn local_watch_idle_sigint_and_sigterm_drain_before_the_next_poll_and_release_hi
         assert_stopped(only_event(&events, "stopped"), "max_reviews", 1, 0, 0);
         assert_eq!(fixture.state_bytes(), state);
     }
+}
+
+#[cfg(feature = "atp-local")]
+#[test]
+fn standalone_local_watch_help_and_unbounded_apply_leave_history_empty() {
+    let mut fixture = Fixture::new("standalone-watch-help");
+    fixture.binary = env!("CARGO_BIN_EXE_atp");
+    let mut help = fixture.command();
+    help.arg("--help");
+    let result = fixture.run(help);
+    result.assert_success();
+    let text = std::str::from_utf8(&result.stdout).unwrap();
+    assert!(text.contains("atp local-watch /srv/local /srv/peer"));
+    assert!(text.contains("--max-applications"));
+    assert!(text.contains("SIGINT/SIGTERM"));
+
+    let mut unbounded = fixture.command();
+    unbounded
+        .args(["--initialize", "--apply-changes", "--staging-dir"])
+        .arg(&fixture.staging);
+    fixture.run(unbounded).assert_failure();
+    assert!(entries(&fixture.state).is_empty());
+    assert!(entries(&fixture.staging).is_empty());
 }
 
 #[test]
