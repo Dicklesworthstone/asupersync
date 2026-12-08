@@ -1390,10 +1390,14 @@ fn native_actor_graceful_drain_retires_secondary_panic_payloads_before_cleanup()
 mod managed_gen_server {
     use super::*;
     use asupersync::channel::mpsc;
+    use asupersync::cx::registry::{NameLeaseError, NameRegistry};
     use asupersync::cx::ChildRegion;
     use asupersync::gen_server::{CastOverflowPolicy, GenServerReadiness, ManagedGenServerConfig};
     use asupersync::runtime::RootDrainOutcome;
-    use asupersync::supervision::{BackoffStrategy, SupervisionConfig};
+    use asupersync::supervision::{
+        BackoffStrategy, ManagedSupervisorError, NameCollisionPolicy, NameRegistrationPolicy,
+        SupervisionConfig,
+    };
     use asupersync::types::{Budget, CancelReason, Outcome};
     use std::cell::Cell;
     use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
@@ -1614,6 +1618,13 @@ mod managed_gen_server {
                 .with_backoff(BackoffStrategy::None),
             Budget::INFINITE,
         )
+    }
+
+    fn registration(collision: NameCollisionPolicy) -> NameRegistrationPolicy {
+        NameRegistrationPolicy::Register {
+            name: "managed-service".into(),
+            collision,
+        }
     }
 
     #[test]
@@ -2154,6 +2165,326 @@ mod managed_gen_server {
             );
             assert_eq!(sender.evicted_count(), 1);
             assert!(sender.is_closed());
+        });
+    }
+
+    #[test]
+    fn named_restart_retains_old_identity_until_cleanup_and_releases_terminal_name() {
+        native(|cx| async move {
+            let registry = Arc::new(parking_lot::Mutex::new(NameRegistry::new()));
+            let identities = Arc::new(Mutex::new(Vec::new()));
+            let starts = Arc::new(AtomicUsize::new(0));
+            let cleaned = Arc::new(AtomicBool::new(false));
+            let finalizer_cleaned = Arc::clone(&cleaned);
+            let (release_cleanup, cleanup_gate) = oneshot::channel();
+            let (cleaning, mut cleaning_rx) = oneshot::channel();
+            let mut setup: Option<Setup> = Some(Box::new(move |cx| {
+                Box::pin(async move {
+                    let region = cx
+                        .open_child_region(ChildRegionSpec::inherit())
+                        .await
+                        .unwrap();
+                    region
+                        .defer_async(async move {
+                            pending_gate(cleanup_gate, cleaning).await;
+                            finalizer_cleaned.store(true, Ordering::Release);
+                        })
+                        .await
+                        .unwrap();
+                    region
+                })
+            }));
+            let (release_crash, crash_gate) = oneshot::channel();
+            let (crashing, mut crashing_rx) = oneshot::channel();
+            let mut crash = Some((crash_gate, crashing));
+            let factory_registry = Arc::clone(&registry);
+            let recorded_ids = Arc::clone(&identities);
+            let factories = Arc::clone(&starts);
+            let previous_cleaned = Arc::clone(&cleaned);
+            let mut handle = cx
+                .spawn_managed_gen_server_with_registry(
+                    move || {
+                        let task = Cx::current().expect("actual generation task").task_id();
+                        assert_eq!(
+                            factory_registry.lock().whereis("managed-service"),
+                            Some(task),
+                            "registration must precede the factory"
+                        );
+                        let generation = factories.fetch_add(1, Ordering::AcqRel) + 1;
+                        if generation > 1 {
+                            assert!(previous_cleaned.load(Ordering::Acquire));
+                        }
+                        let mut server = Probe::new(generation, Arc::new(Mutex::new(Vec::new())));
+                        server.identities = Arc::clone(&recorded_ids);
+                        server.setup = setup.take();
+                        server.crash = crash.take();
+                        let registry = Arc::clone(&factory_registry);
+                        server.startup = Some(Box::new(move |cx| {
+                            Box::pin(async move {
+                                assert!(cx.has_registry());
+                                assert_eq!(
+                                    registry.lock().whereis("managed-service"),
+                                    Some(cx.task_id())
+                                );
+                            })
+                        }));
+                        server
+                    },
+                    config(2),
+                    Arc::clone(&registry),
+                    registration(NameCollisionPolicy::Fail),
+                )
+                .unwrap();
+            let sender = handle.server_ref();
+            let first = handle.wait_ready(&cx).await.unwrap();
+            let first_id = identities.lock().unwrap()[0];
+            assert_eq!(first.generation, 1);
+            assert_eq!(registry.lock().whereis("managed-service"), Some(first_id.1));
+            assert_ne!(first_id.1, handle.task_id());
+            let mut failed = sender.begin_call(&cx, Request::Crash).await.unwrap();
+            crashing_rx.recv(&cx).await.unwrap();
+            release_crash.send_blocking(()).unwrap();
+            assert!(matches!(
+                failed.wait(&cx).await,
+                Err(CallReceiptError::NoReply)
+            ));
+            cleaning_rx.recv(&cx).await.unwrap();
+            assert_eq!(starts.load(Ordering::Acquire), 1);
+            assert!(!cleaned.load(Ordering::Acquire));
+            assert_eq!(handle.readiness().phase, GenServerReadiness::Starting);
+            assert_eq!(registry.lock().whereis("managed-service"), Some(first_id.1));
+            let mut joining = Box::pin(handle.join(&cx));
+            poll_fn(|task| {
+                assert!(joining.as_mut().poll(task).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            drop(joining);
+
+            release_cleanup.send_blocking(()).unwrap();
+            let second = handle
+                .wait_ready_after(&cx, first.generation)
+                .await
+                .unwrap();
+            let second_id = identities.lock().unwrap()[1];
+            assert_eq!(second.generation, 2);
+            assert_eq!(second.phase, GenServerReadiness::Ready);
+            assert_ne!(second_id.1, first_id.1);
+            assert_ne!(second_id.2, first_id.2);
+            assert_eq!(registry.lock().whereis("managed-service"), Some(second_id.1));
+            assert!(matches!(
+                registry.lock().unregister("managed-service", first_id.1),
+                Err(NameLeaseError::PermissionDenied { .. })
+            ));
+            assert_eq!(sender.call(&cx, Request::Read(1)).await.unwrap(), (2, 0));
+            handle.stop();
+            let report = handle.join(&cx).await.unwrap();
+            assert!(report.task_outcome.is_ok());
+            assert!(matches!(report.supervision.outcome, Outcome::Ok(())));
+            assert_eq!(report.supervision.started, 2);
+            assert_eq!(report.supervision.joined, 2);
+            assert_eq!(report.supervision.restart_batches, 1);
+            assert_eq!(report.supervision.children[0].generation.task, second_id.1);
+            assert!(report.supervision.children[0].region_outcome.is_some());
+            assert!(report.supervision.region_outcome.is_some());
+            assert_eq!(report.server.unwrap().unwrap().generation, 2);
+            assert!(sender.is_closed());
+            assert!(registry.lock().is_empty());
+            assert_eq!(registry.lock().waiter_count(), 0);
+            assert!(registry.lock().take_granted().is_empty());
+        });
+    }
+
+    #[test]
+    fn named_collision_refusal_and_cancelled_wait_preserve_live_owner_and_fifo_successor() {
+        native(|cx| async move {
+            let registry = Arc::new(parking_lot::Mutex::new(NameRegistry::new()));
+            let incumbent_ids = Arc::new(Mutex::new(Vec::new()));
+            let recorded_ids = Arc::clone(&incumbent_ids);
+            let (release_cleanup, cleanup_gate) = oneshot::channel();
+            let (cleaning, mut cleaning_rx) = oneshot::channel();
+            let cleaned = Arc::new(AtomicBool::new(false));
+            let cleanup_finished = Arc::clone(&cleaned);
+            let mut setup: Option<Setup> = Some(Box::new(move |cx| {
+                Box::pin(async move {
+                    let region = cx
+                        .open_child_region(ChildRegionSpec::inherit())
+                        .await
+                        .unwrap();
+                    region
+                        .defer_async(async move {
+                            pending_gate(cleanup_gate, cleaning).await;
+                            cleanup_finished.store(true, Ordering::Release);
+                        })
+                        .await
+                        .unwrap();
+                    region
+                })
+            }));
+            let mut incumbent = cx
+                .spawn_managed_gen_server_with_registry(
+                    move || {
+                        let mut server = Probe::new(1, Arc::new(Mutex::new(Vec::new())));
+                        server.identities = Arc::clone(&recorded_ids);
+                        server.setup = setup.take();
+                        server
+                    },
+                    config(1),
+                    Arc::clone(&registry),
+                    registration(NameCollisionPolicy::Fail),
+                )
+                .unwrap();
+            incumbent.wait_ready(&cx).await.unwrap();
+            let incumbent_id = incumbent_ids.lock().unwrap()[0].1;
+            assert_eq!(registry.lock().whereis("managed-service"), Some(incumbent_id));
+            let refused_starts = Arc::new(AtomicUsize::new(0));
+            let refused_factories = Arc::clone(&refused_starts);
+            let mut refused = cx
+                .spawn_managed_gen_server_with_registry(
+                    move || {
+                        refused_factories.fetch_add(1, Ordering::AcqRel);
+                        Probe::new(1, Arc::new(Mutex::new(Vec::new())))
+                    },
+                    config(0),
+                    Arc::clone(&registry),
+                    registration(NameCollisionPolicy::Fail),
+                )
+                .unwrap();
+            let refused_sender = refused.server_ref();
+            let report = refused.join(&cx).await.unwrap();
+            assert!(matches!(
+                report.supervision.outcome,
+                Outcome::Err(ManagedSupervisorError::Registration {
+                    error: NameLeaseError::NameTaken { current_holder, .. },
+                    ..
+                }) if current_holder == incumbent_id
+            ));
+            assert!(report.task_outcome.is_ok());
+            assert_eq!(report.supervision.started, 0);
+            assert_eq!(report.supervision.joined, 1);
+            assert!(report.supervision.children[0].region_outcome.is_some());
+            assert!(report.server.is_none());
+            assert_eq!(refused_starts.load(Ordering::Acquire), 0);
+            assert!(refused_sender.is_closed());
+            assert_eq!(refused.readiness().generation, 0);
+            assert_eq!(refused.readiness().phase, GenServerReadiness::Stopped);
+            assert_eq!(registry.lock().whereis("managed-service"), Some(incumbent_id));
+            assert_eq!(
+                incumbent.server_ref().call(&cx, Request::Read(1)).await.unwrap(),
+                (1, 0)
+            );
+
+            let cancelled_starts = Arc::new(AtomicUsize::new(0));
+            let cancelled_factories = Arc::clone(&cancelled_starts);
+            let mut cancelled = cx
+                .spawn_managed_gen_server_with_registry(
+                    move || {
+                        cancelled_factories.fetch_add(1, Ordering::AcqRel);
+                        Probe::new(1, Arc::new(Mutex::new(Vec::new())))
+                    },
+                    config(1),
+                    Arc::clone(&registry),
+                    registration(NameCollisionPolicy::Wait),
+                )
+                .unwrap();
+            assert!(yield_until(|| registry.lock().waiter_count() == 1).await);
+            let cancelled_sender = cancelled.server_ref();
+            let mut cancelled_call = cancelled_sender
+                .begin_call(&cx, Request::Read(2))
+                .await
+                .unwrap();
+            let mut waiting = Box::pin(cancelled.join(&cx));
+            poll_fn(|task| {
+                assert!(waiting.as_mut().poll(task).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            drop(waiting);
+            assert_eq!(cancelled_starts.load(Ordering::Acquire), 0);
+
+            let successor_starts = Arc::new(AtomicUsize::new(0));
+            let successor_factories = Arc::clone(&successor_starts);
+            let successor_ids = Arc::new(Mutex::new(Vec::new()));
+            let recorded_ids = Arc::clone(&successor_ids);
+            let incumbent_cleaned = Arc::clone(&cleaned);
+            let mut successor = cx
+                .spawn_managed_gen_server_with_registry(
+                    move || {
+                        assert!(incumbent_cleaned.load(Ordering::Acquire));
+                        successor_factories.fetch_add(1, Ordering::AcqRel);
+                        let mut server = Probe::new(1, Arc::new(Mutex::new(Vec::new())));
+                        server.identities = Arc::clone(&recorded_ids);
+                        server
+                    },
+                    config(1),
+                    Arc::clone(&registry),
+                    registration(NameCollisionPolicy::Wait),
+                )
+                .unwrap();
+            assert!(yield_until(|| registry.lock().waiter_count() == 2).await);
+            let successor_sender = successor.server_ref();
+            let mut queued = successor_sender
+                .begin_call(&cx, Request::Read(3))
+                .await
+                .unwrap();
+            cancelled.abort();
+            let report = cancelled.join(&cx).await.unwrap();
+            assert!(matches!(report.supervision.outcome, Outcome::Cancelled(_)));
+            assert!(report.task_outcome.is_ok());
+            assert_eq!(report.supervision.started, 0);
+            assert_eq!(report.supervision.joined, 1);
+            assert!(report.server.is_none());
+            assert_eq!(cancelled_starts.load(Ordering::Acquire), 0);
+            assert!(matches!(
+                cancelled_call.wait(&cx).await,
+                Err(CallReceiptError::NoReply)
+            ));
+            assert!(cancelled_sender.is_closed());
+            assert_eq!(registry.lock().waiter_count(), 1);
+            assert_eq!(registry.lock().whereis("managed-service"), Some(incumbent_id));
+            assert_eq!(successor_starts.load(Ordering::Acquire), 0);
+
+            incumbent.stop();
+            cleaning_rx.recv(&cx).await.unwrap();
+            assert!(!cleaned.load(Ordering::Acquire));
+            assert_eq!(registry.lock().whereis("managed-service"), Some(incumbent_id));
+            assert_eq!(registry.lock().waiter_count(), 1);
+            assert_eq!(successor_starts.load(Ordering::Acquire), 0);
+            assert!(!queued.is_finished());
+            let mut waiting = Box::pin(successor.join(&cx));
+            poll_fn(|task| {
+                assert!(waiting.as_mut().poll(task).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            drop(waiting);
+            assert!(!incumbent.is_finished());
+            release_cleanup.send_blocking(()).unwrap();
+            let old_report = incumbent.join(&cx).await.unwrap();
+            assert!(matches!(old_report.supervision.outcome, Outcome::Ok(())));
+            assert!(old_report.supervision.children[0].region_outcome.is_some());
+            let ready = successor.wait_ready(&cx).await.unwrap();
+            assert_eq!(ready.generation, 1);
+            assert_eq!(ready.phase, GenServerReadiness::Ready);
+            let successor_id = successor_ids.lock().unwrap()[0].1;
+            assert_ne!(successor_id, incumbent_id);
+            assert_ne!(successor_id, successor.task_id());
+            assert_eq!(registry.lock().whereis("managed-service"), Some(successor_id));
+            assert_eq!(registry.lock().waiter_count(), 0);
+            assert_eq!(queued.wait(&cx).await.unwrap(), (1, 0));
+            successor.stop();
+            let report = successor.join(&cx).await.unwrap();
+            assert!(report.task_outcome.is_ok());
+            assert!(matches!(report.supervision.outcome, Outcome::Ok(())));
+            assert_eq!(report.supervision.started, 1);
+            assert_eq!(report.supervision.joined, 1);
+            assert_eq!(successor_starts.load(Ordering::Acquire), 1);
+            assert_eq!(cancelled_starts.load(Ordering::Acquire), 0);
+            assert_eq!(refused_starts.load(Ordering::Acquire), 0);
+            assert!(successor_sender.is_closed());
+            assert!(registry.lock().is_empty());
+            assert_eq!(registry.lock().waiter_count(), 0);
+            assert!(registry.lock().take_granted().is_empty());
         });
     }
 }

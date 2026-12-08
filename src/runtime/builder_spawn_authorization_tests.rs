@@ -9,7 +9,9 @@ use crate::gen_server::{
 };
 use crate::runtime::{JoinError, SpawnError};
 use crate::security::key::AuthKey;
-use crate::supervision::{SupervisionConfig, SupervisionStrategy};
+use crate::supervision::{
+    NameCollisionPolicy, NameRegistrationPolicy, SupervisionConfig, SupervisionStrategy,
+};
 use crate::time::{TimerDriverHandle, VirtualClock};
 use crate::types::{Budget, Time};
 use std::cell::Cell;
@@ -344,6 +346,7 @@ fn assert_native_service_refusals(cx: &Cx, expected: &SpawnError) {
 
     let callbacks = Arc::new(AtomicUsize::new(0));
     let factories = Arc::new(AtomicUsize::new(0));
+    let registry = Arc::new(parking_lot::Mutex::new(crate::cx::NameRegistry::new()));
     let gateway = cx.spawn_gateway_handle();
     let before = gateway
         .as_ref()
@@ -411,6 +414,37 @@ fn assert_native_service_refusals(cx: &Cx, expected: &SpawnError) {
             };
             assert_eq!(&error, expected);
         }
+        let factory_calls = Arc::clone(&factories);
+        let server_callbacks = Arc::clone(&callbacks);
+        let registered_server = cx.spawn_managed_gen_server_with_registry(
+            move || {
+                factory_calls.fetch_add(1, Ordering::SeqCst);
+                ScopeServiceProbe::new(&server_callbacks)
+            },
+            ManagedGenServerConfig::new(
+                capacity,
+                SupervisionConfig::default(),
+                Budget::MINIMAL,
+            ),
+            Arc::clone(&registry),
+            NameRegistrationPolicy::Register {
+                name: "unauthorized-service".into(),
+                collision: NameCollisionPolicy::Wait,
+            },
+        );
+        if capacity == 0 {
+            assert!(matches!(
+                registered_server,
+                Err(ManagedGenServerSpawnError::InvalidMailboxCapacity)
+            ));
+        } else {
+            let Err(ManagedGenServerSpawnError::Spawn(error)) = registered_server else {
+                panic!("registered server must refuse before controller or registry setup");
+            };
+            assert_eq!(&error, expected);
+        }
+        assert!(registry.lock().is_empty());
+        assert_eq!(registry.lock().waiter_count(), 0);
         assert_eq!(callbacks.load(Ordering::SeqCst), 0);
         assert_eq!(factories.load(Ordering::SeqCst), 0);
         assert_eq!(pending.as_ref().map(|pending| pending.count()), pending_before);
@@ -422,6 +456,7 @@ fn assert_native_service_refusals(cx: &Cx, expected: &SpawnError) {
     }
     assert_eq!(Arc::strong_count(&callbacks), 1, "no refused service is retained");
     assert_eq!(Arc::strong_count(&factories), 1, "no refused factory is retained");
+    assert_eq!(Arc::strong_count(&registry), 1, "no refused registry is retained");
 }
 
 #[test]

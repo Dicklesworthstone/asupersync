@@ -112,6 +112,12 @@ artifacts.
 
 ### Added
 
+- **Registry-backed managed GenServers.**
+  `Cx::spawn_managed_gen_server_with_registry` acquires a generation's name
+  before its factory runs and retains the lease through owned cleanup.
+  Restart updates the name to the new task identity; terminal retirement
+  releases it. Existing fail, wait, and replace collision policies and
+  cancellation cleanup are provided by the managed supervisor.
 - **Managed GenServers own each restart generation.**
   `Cx::spawn_managed_gen_server` composes the existing managed supervisor with
   a stable bounded request/reply mailbox. A replacement waits for the previous

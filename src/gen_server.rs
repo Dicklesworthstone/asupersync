@@ -31,6 +31,9 @@
 //! info survive a handler panic, but a consumed request is never replayed.
 //! [`ManagedGenServerHandle::wait_ready_after`] observes a later initialized
 //! generation, and its join returns independent server and cleanup outcomes.
+//! [`Cx::spawn_managed_gen_server_with_registry`] additionally binds the
+//! supervisor to a shared registry, keeping each generation's name lease
+//! through its descendant and finalizer cleanup before replacement.
 //!
 //! # Callers must run in a non-root region
 //!
@@ -3620,6 +3623,101 @@ impl Cx {
         S: GenServer,
         F: FnMut() -> S + Send + 'static,
     {
+        self.spawn_managed_gen_server_inner(
+            factory,
+            config,
+            None,
+            crate::supervision::NameRegistrationPolicy::None,
+        )
+    }
+
+    /// Spawn a managed GenServer with a concrete shared registry capability.
+    ///
+    /// This has the mailbox, readiness, cancellation, restart and independent
+    /// outcome contracts of [`Self::spawn_managed_gen_server`]. The existing
+    /// registry-aware managed supervisor exclusively owns name acquisition and
+    /// release; this adapter does not create a separate lease lifetime.
+    ///
+    /// With [`Register`](crate::supervision::NameRegistrationPolicy::Register),
+    /// the name maps to the actual generation task, not the stable reference's
+    /// controller identity. Acquisition precedes factory construction. The
+    /// name remains owned throughout that generation's descendant and finalizer
+    /// cleanup and is released before its replacement acquires the name. Name
+    /// discovery is not readiness: the factory or `on_start` may still be
+    /// pending; use the returned handle's readiness methods before serving work.
+    ///
+    /// Collision handling uses the existing
+    /// [`NameCollisionPolicy`](crate::supervision::NameCollisionPolicy):
+    ///
+    /// - `Fail` refuses the generation without invoking its factory.
+    /// - `Wait` joins the registry's FIFO waiter queue using the generation's
+    ///   deadline; cancellation removes its unclaimed reservation.
+    /// - `Replace` requests cancellation of the displaced task before invoking
+    ///   this generation's factory. It does not establish that the displaced
+    ///   service's descendants or cleanup have drained.
+    ///
+    /// [`NameRegistrationPolicy::None`](crate::supervision::NameRegistrationPolicy::None)
+    /// is permitted: it publishes no service name while still propagating the
+    /// supplied registry capability to the server and its descendants. Share
+    /// this registry only among tasks in the same runtime because its task and
+    /// region identities belong to that runtime's arenas. Standalone name
+    /// leases outside the managed integration retain their existing contract.
+    ///
+    /// Strict spawn authority remains required at each actual controller and
+    /// generation target. Binding a registry grants no additional spawn rights.
+    /// A successful submission does not guarantee name acquisition or readiness.
+    ///
+    /// ```ignore
+    /// let registry = Arc::new(parking_lot::Mutex::new(NameRegistry::new()));
+    /// let registration = NameRegistrationPolicy::Register {
+    ///     name: "counter".to_owned(),
+    ///     collision: NameCollisionPolicy::Fail,
+    /// };
+    /// let mut server = cx.spawn_managed_gen_server_with_registry(
+    ///     Counter::default,
+    ///     ManagedGenServerConfig::new(32, SupervisionConfig::default(), Budget::MINIMAL),
+    ///     registry.clone(),
+    ///     registration,
+    /// )?;
+    /// server.wait_ready(&cx).await?;
+    /// let reference = server.server_ref();
+    /// // The same typed reference remains usable across supervised replacements.
+    /// server.stop();
+    /// let report = server.join(&cx).await?;
+    /// // Inspect all report outcomes; successful drain also retires the name.
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Immediate errors are the same as [`Self::spawn_managed_gen_server`].
+    /// Registry acquisition, cancellation, and later admission failures are
+    /// retained in the supervisor report. A failed acquisition never invokes
+    /// the user factory, and an acquired lease stays owned through cleanup.
+    pub fn spawn_managed_gen_server_with_registry<S, F>(
+        &self,
+        factory: F,
+        config: ManagedGenServerConfig,
+        registry: Arc<parking_lot::Mutex<crate::cx::NameRegistry>>,
+        registration: crate::supervision::NameRegistrationPolicy,
+    ) -> Result<ManagedGenServerHandle<S>, ManagedGenServerSpawnError>
+    where
+        S: GenServer,
+        F: FnMut() -> S + Send + 'static,
+    {
+        self.spawn_managed_gen_server_inner(factory, config, Some(registry), registration)
+    }
+
+    fn spawn_managed_gen_server_inner<S, F>(
+        &self,
+        factory: F,
+        config: ManagedGenServerConfig,
+        registry: Option<Arc<parking_lot::Mutex<crate::cx::NameRegistry>>>,
+        registration: crate::supervision::NameRegistrationPolicy,
+    ) -> Result<ManagedGenServerHandle<S>, ManagedGenServerSpawnError>
+    where
+        S: GenServer,
+        F: FnMut() -> S + Send + 'static,
+    {
         use crate::supervision::{
             ChildSpec, ManagedChildBinding, ManagedRestartMode, ManagedSupervisorBindError,
             SupervisorBuilder,
@@ -3643,7 +3741,8 @@ impl Cx {
             .with_restart_policy(config.supervision.restart_policy)
             .child(
                 ChildSpec::new("server", managed_only)
-                    .with_shutdown_budget(config.shutdown_budget),
+                    .with_shutdown_budget(config.shutdown_budget)
+                    .with_registration(registration),
             );
         if let Some(budget) = config.budget {
             builder = builder.with_budget(budget);
@@ -3680,16 +3779,18 @@ impl Cx {
                 retired: false,
             }),
         });
-        let managed = compiled
-            .bind_managed(
-                vec![ManagedChildBinding::new(
-                    "server",
-                    ManagedRestartMode::Transient,
-                    ManagedGenServerFactory(owner),
-                )],
-                config.supervision,
-            )
-            .map_err(ManagedGenServerSpawnError::Configuration)?;
+        let bindings = vec![ManagedChildBinding::new(
+            "server",
+            ManagedRestartMode::Transient,
+            ManagedGenServerFactory(owner),
+        )];
+        let managed = match registry {
+            Some(registry) => {
+                compiled.bind_managed_with_registry(bindings, config.supervision, registry)
+            }
+            None => compiled.bind_managed(bindings, config.supervision),
+        }
+        .map_err(ManagedGenServerSpawnError::Configuration)?;
         let report = Arc::new(parking_lot::Mutex::new(None));
         let report_for_task = Arc::clone(&report);
         let shared_for_task = Arc::clone(&shared);

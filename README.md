@@ -2373,6 +2373,21 @@ subtree. Both preserve ownership until the controller's join completes.
 stable mailbox, overriding the individual instance's policy hook; factories
 are invoked only in their admitted generation task.
 
+Use `Cx::spawn_managed_gen_server_with_registry(factory, config, registry,
+registration)` to bind the service to a shared `NameRegistry` and an existing
+`NameRegistrationPolicy`. A registered name identifies the actual generation
+task and is acquired before the server factory or initialization runs. Its
+lease stays owned through generation cleanup, is released before replacement,
+and is removed at terminal retirement. The stable `GenServerRef` remains the
+typed messaging handle across these identity changes.
+
+Registration uses the supervisor's established collision policies. `Fail`
+refuses a colliding generation without invoking its factory; `Wait` waits for
+the incumbent lease and removes its waiter on cancellation. `Replace` cancels
+the displaced task before invoking the new factory, but does not certify that
+the displaced service has drained. Share one registry only within the same
+runtime, whose task and region identities it contains.
+
 The adapter does not mint spawn authority for its generated child regions.
 With strict spawn authorization enabled, a token naming only the caller's
 region can admit the controller but cannot authorize a distinct generation
