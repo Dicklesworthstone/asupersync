@@ -117,7 +117,7 @@ fn payload(chunks: usize, tail: usize) -> Vec<u8> {
         .collect()
 }
 
-fn fixture(label: &str, source_bytes: &[u8], baseline: &[u8]) -> (PathBuf, PathBuf) {
+fn first_copy_fixture(label: &str, source_bytes: &[u8]) -> (PathBuf, PathBuf) {
     let root = unique_tmp(label);
     let source_dir = root.join("source");
     let destination = root.join("destination");
@@ -125,6 +125,11 @@ fn fixture(label: &str, source_bytes: &[u8], baseline: &[u8]) -> (PathBuf, PathB
     std::fs::create_dir_all(&destination).unwrap();
     let source = source_dir.join("payload.bin");
     std::fs::write(&source, source_bytes).unwrap();
+    (source, destination)
+}
+
+fn fixture(label: &str, source_bytes: &[u8], baseline: &[u8]) -> (PathBuf, PathBuf) {
+    let (source, destination) = first_copy_fixture(label, source_bytes);
     std::fs::write(destination.join("payload.bin"), baseline).unwrap();
     (source, destination)
 }
@@ -230,6 +235,39 @@ fn repeated_new_chunks_cross_the_wire_once_and_fill_every_destination_offset() {
         let data_frames = 2 * chunk_bytes.div_ceil(64 * 1024) + 1;
         assert_eq!(data.load(Ordering::SeqCst), literal_bytes + 12 * data_frames);
         assert_clean_destination(&destination, &updated);
+    }
+}
+
+#[test]
+fn first_copy_sends_each_repeated_chunk_once_without_a_matching_baseline() {
+    for (mode, chunk_bytes) in [
+        (SenderMode::Fixed, CHUNK_BYTES),
+        (SenderMode::Cdc, 64 * 1024),
+    ] {
+        // These runs end at the fixed or CDC maximum. Include a distinct
+        // short tail so the whole-file digest depends on the final offset.
+        let repeated = vec![0x22; chunk_bytes];
+        let updated = [repeated.as_slice(), &repeated, &repeated, &[0x44; 37]].concat();
+        for baseline in [None, Some(vec![0x55; chunk_bytes])] {
+            let (source, destination) = first_copy_fixture("delta_first_copy", &updated);
+            if let Some(bytes) = baseline {
+                std::fs::write(destination.join("payload.bin"), bytes).unwrap();
+            }
+            let (receiver_addr, receive) = match mode {
+                SenderMode::Cdc => cdc_receiver(destination.clone()),
+                _ => receiver(destination.clone()),
+            };
+            let (addr, relay, observed, data) =
+                proxy(receiver_addr, Attack::ObserveRequestMode("delta_chunks"));
+            let sent = sender_with_mode(addr, source, config(), mode).unwrap();
+            let received = receive.join().unwrap().unwrap();
+            relay.join().unwrap();
+            assert!(observed.load(Ordering::SeqCst));
+            assert_delta(&sent, &received, chunk_bytes + 37);
+            let frames = chunk_bytes.div_ceil(64 * 1024) + 1;
+            assert_eq!(data.load(Ordering::SeqCst), chunk_bytes + 37 + 12 * frames);
+            assert_clean_destination(&destination, &updated);
+        }
     }
 }
 

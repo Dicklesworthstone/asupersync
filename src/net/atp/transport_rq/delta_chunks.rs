@@ -349,7 +349,7 @@ pub(super) fn validate_request(
 
 pub(super) struct ReceivePlan {
     pub(super) request: DeltaObjectRequest,
-    baseline: PathBuf,
+    baseline: Option<PathBuf>,
     // One source location per content id; duplicates can reuse the same bytes.
     reusable: BTreeMap<String, (u64, u64)>,
     remote_offsets: BTreeMap<u32, Vec<u64>>,
@@ -371,7 +371,16 @@ pub(super) async fn plan(
     reject_destination_symlink_prefix(&baseline, &baseline).await?;
     let metadata = match crate::fs::metadata(&baseline).await {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return plan_from_inventory(
+                manifest,
+                baseline,
+                flat_merkle_root_from_digests(&[]),
+                Vec::new(),
+                &[],
+                BTreeMap::new(),
+            );
+        }
         Err(error) => return Err(error.into()),
     };
     // The receiver's old file may be larger than the sender's. Bound the old
@@ -381,7 +390,6 @@ pub(super) async fn plan(
     let content_defined = is_cdc(manifest);
     if chunk_size == 0
         || !metadata.is_file()
-        || metadata.len() == 0
         || metadata.len() > config.max_transfer_bytes
         || (content_defined && !cdc_size_supported(metadata.len()))
         || (!content_defined && metadata.len().div_ceil(chunk_size) > RQ_DELTA_MAX_MANIFEST_CHUNKS)
@@ -441,16 +449,38 @@ pub(super) async fn plan(
     if offset != metadata.len() {
         return Ok(None);
     }
-    let diff = rq_plan_delta_chunks(&delta.chunks, &receiver_chunks);
-    if diff.shared_chunks == 0 || diff.missing_bytes >= delta.total_size_bytes {
-        return Ok(None);
-    }
     let receiver_tree = flat_merkle_root_from_digests(&[EntryDigest {
         rel_path: entry.rel_path.clone(),
         size: offset,
         content_id: crate::atp::object::ObjectId::content(whole_content_id.finalize()),
         content_sha256: sha256.finalize().into(),
     }]);
+    plan_from_inventory(
+        manifest,
+        baseline,
+        receiver_tree,
+        planner_chunks,
+        &receiver_chunks,
+        reusable,
+    )
+}
+
+fn plan_from_inventory(
+    manifest: &TransferManifest,
+    baseline: PathBuf,
+    receiver_tree: String,
+    planner_chunks: Vec<CasChunkRef>,
+    receiver_chunks: &[DeltaChunkWire],
+    reusable: BTreeMap<String, (u64, u64)>,
+) -> Result<Option<ReceivePlan>, RqError> {
+    let delta = manifest
+        .delta_manifest
+        .as_ref()
+        .expect("validated RQ delta manifest");
+    let diff = rq_plan_delta_chunks(&delta.chunks, receiver_chunks);
+    if diff.missing_bytes >= delta.total_size_bytes {
+        return Ok(None);
+    }
     let receiver_manifest = PersistentChunkManifest::new(receiver_tree, planner_chunks)
         .map_err(|error| RqError::Control(format!("build RQ baseline manifest: {error}")))?;
     let request = DeltaObjectRequest {
@@ -466,10 +496,19 @@ pub(super) async fn plan(
         stale_chunks: diff.stale_chunks,
         missing_chunks: diff.missing_chunks,
     };
+    if diff.shared_chunks == 0 {
+        // The request descriptors must not cost more than the duplicate
+        // payload they eliminate on an otherwise full first copy.
+        let request_json =
+            serde_json::to_vec(&request).map_err(|error| RqError::Control(error.to_string()))?;
+        if request_json.len() as u64 >= delta.total_size_bytes - request.missing_bytes {
+            return Ok(None);
+        }
+    }
     validate_request(manifest, &request, 0, &[], false)?;
     Ok(Some(ReceivePlan {
         request,
-        baseline,
+        baseline: (diff.shared_chunks != 0).then_some(baseline),
         reusable,
         remote_offsets: diff.remote_offsets,
     }))
@@ -730,8 +769,12 @@ async fn copy_reused(
     plan: &ReceivePlan,
     decoder: &mut EntryDecoder,
 ) -> Result<(), RqError> {
-    reject_destination_symlink_prefix(&plan.baseline, &plan.baseline).await?;
-    let mut file = crate::fs::File::open(&plan.baseline).await?;
+    let Some(baseline) = &plan.baseline else {
+        // Every destination offset was filled by verified remote chunks.
+        return Ok(());
+    };
+    reject_destination_symlink_prefix(baseline, baseline).await?;
+    let mut file = crate::fs::File::open(baseline).await?;
     let delta = manifest
         .delta_manifest
         .as_ref()
