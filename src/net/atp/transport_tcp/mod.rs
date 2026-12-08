@@ -4865,6 +4865,9 @@ where
             let mut expected_offset = 0u64;
             if let Some(chunks) = chunks_by_entry.get(&idx) {
                 let mut file = create_owned_staging_file(&staging_path).await?;
+                if config.sparse_files {
+                    file.set_len(entry.size).await?;
+                }
                 state.mark_created();
                 for chunk in chunks {
                     if chunk.entry_offset != expected_offset {
@@ -4891,7 +4894,11 @@ where
                             .await?;
                     }
                     let bytes = chunk_scratch.as_slice();
-                    file.write_all(bytes).await?;
+                    if config.sparse_files {
+                        write_sparse_zero_runs(&mut file, bytes).await?;
+                    } else {
+                        file.write_all(bytes).await?;
+                    }
                     state.update_with_chunk(bytes);
                     expected_offset = expected_offset.checked_add(chunk.size_bytes).ok_or_else(|| {
                         TransportError::Frame("delta reassembly offset overflow".to_string())

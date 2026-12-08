@@ -1105,6 +1105,43 @@ fn tcp_delta_append_requests_repeated_new_content_only_once() {
     assert_eq!(std::fs::read(dest.join("payload.bin")).unwrap(), payload);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn tcp_delta_sparse_resync_preserves_holes_in_reused_and_received_chunks() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path().canonicalize().unwrap();
+    let source = root.join("image");
+    let dest = root.join("inbox");
+    std::fs::create_dir(&dest).unwrap();
+    let installed = dest.join("image");
+    let chunk_size = 128 * 1024;
+    let mut payload = vec![0; 4 * chunk_size];
+    payload[..4096].fill(1);
+    std::fs::write(&installed, &payload).unwrap();
+    payload[chunk_size..chunk_size + 4096].fill(2);
+    std::fs::write(&source, &payload).unwrap();
+
+    let mut config = merkle_transfer_config();
+    config.sparse_files = true;
+    config.chunk_size = chunk_size;
+    let (sent, received) = run_merkle_transfer(source, &dest, config, None);
+    let sent = sent.unwrap();
+    assert_eq!(sent.bytes_sent, chunk_size as u64);
+    assert!(sent.receipt.sha_ok && sent.receipt.merkle_ok && received.unwrap().committed);
+    assert_eq!(std::fs::read(&installed).unwrap(), payload);
+
+    // Some filesystems allocate even a freshly truncated sparse file. Only
+    // check physical allocation where the test directory implements holes.
+    let probe = std::fs::File::create(root.join("hole-probe")).unwrap();
+    probe.set_len(payload.len() as u64).unwrap();
+    if probe.metadata().unwrap().blocks() == 0 {
+        let allocated = std::fs::metadata(installed).unwrap().blocks() * 512;
+        assert!(allocated < payload.len() as u64 / 2, "allocated {allocated} bytes");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn tcp_delta_permission_change_commits_without_resending_file_bytes() {
