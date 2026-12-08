@@ -2385,6 +2385,71 @@ fn real_udp_quic_changed_chunks_reuse_reordered_and_repeated_content() {
     assert_changed_chunk_destination(dst.path(), &updated);
 }
 
+#[test]
+fn real_udp_quic_changed_chunks_request_repeated_missing_content_once() {
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let source = src.path().join("payload.bin");
+    let baseline = changed_chunk_payload(2, 0);
+    let missing = vec![0xE5; DELTA_TEST_CHUNK_BYTES];
+    let updated = [
+        missing.as_slice(),
+        &baseline[DELTA_TEST_CHUNK_BYTES..],
+        missing.as_slice(),
+        &baseline[..DELTA_TEST_CHUNK_BYTES],
+        missing.as_slice(),
+    ]
+    .concat();
+    std::fs::write(&source, &updated).unwrap();
+    std::fs::write(dst.path().join("payload.bin"), &baseline).unwrap();
+    let configs = changed_chunk_configs();
+    let (send, receive, _) = run_counted_transfer_with_options(
+        configs.send,
+        configs.recv,
+        &source,
+        dst.path(),
+        QuicSendOptions::new().with_delta_chunks(true),
+        QuicReceiveOptions::new().with_delta_chunks(true),
+    );
+    assert_changed_chunk_reports(&send.unwrap(), &receive.unwrap(), missing.len());
+    assert_changed_chunk_destination(dst.path(), &updated);
+}
+
+#[test]
+fn real_udp_quic_tree_delta_requests_one_copy_for_equal_new_files() {
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let root = src.path().join("tree");
+    let baseline = dst.path().join("tree");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(&baseline).unwrap();
+    let large = changed_chunk_payload(8, 0);
+    let small = changed_chunk_payload(0, DELTA_TEST_CHUNK_BYTES / 2);
+    let missing_bytes = (large.len() + small.len()) as u64;
+    let files = vec![
+        ("kept.bin".to_string(), b"unchanged".to_vec()),
+        ("large-a.bin".to_string(), large.clone()),
+        ("large-b.bin".to_string(), large),
+        ("small-a.bin".to_string(), small.clone()),
+        ("small-b.bin".to_string(), small),
+    ];
+    std::fs::write(baseline.join("kept.bin"), b"unchanged").unwrap();
+    for (path, bytes) in &files {
+        std::fs::write(root.join(path), bytes).unwrap();
+    }
+    let configs = changed_chunk_configs();
+    let (send, receive, _) = run_counted_transfer_with_options(
+        configs.send,
+        configs.recv,
+        &root,
+        dst.path(),
+        QuicSendOptions::new().with_tree_delta(true),
+        QuicReceiveOptions::new().with_tree_delta(true),
+    );
+    assert_tree_delta_reports(&send.unwrap(), &receive.unwrap(), missing_bytes);
+    assert_tree_delta_destination(dst.path(), &files);
+}
+
 #[cfg(unix)]
 #[test]
 fn real_udp_quic_changed_chunks_commit_metadata_without_literal_payload() {

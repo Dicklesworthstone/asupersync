@@ -371,6 +371,7 @@ async fn copy_reused(
     cx: &Cx,
     manifest: &TransferManifest,
     plan: &delta::ReceivePlan,
+    staging_dir: &Path,
     staged: &mut [QuicStagedEntryReceive],
 ) -> Result<u64, QuicTransportError> {
     let layout = manifest
@@ -378,7 +379,12 @@ async fn copy_reused(
         .as_ref()
         .expect("validated delta manifest");
     super::super::reject_quic_destination_symlink_prefix(&plan.baseline, &plan.baseline).await?;
-    let mut open_baseline: Option<(std::path::PathBuf, crate::fs::File)> = None;
+    if !plan.repeated.is_empty() {
+        // Representatives passed their wire content checks. Make their bytes
+        // visible to a separate read handle before copying any target ranges.
+        super::flush_cached_quic_staging_files(staged).await?;
+    }
+    let mut open_source: Option<(std::path::PathBuf, crate::fs::File)> = None;
     let mut buffer = vec![0u8; delta::DATA_FRAGMENT_BYTES];
     let missing: BTreeSet<_> = plan
         .request
@@ -392,9 +398,23 @@ async fn copy_reused(
             continue;
         }
         cx.checkpoint().map_err(|_| QuicTransportError::Cancelled)?;
-        let range = plan.reusable.get(&chunk.content_id_hex).ok_or_else(|| {
-            QuicTransportError::Integrity("baseline no longer supplies a reused chunk".to_string())
-        })?;
+        let staged_range;
+        let (root, range) = if let Some(&first) = plan.repeated.get(&chunk.index) {
+            let source = &layout.chunks[first as usize];
+            staged_range = delta::ReusableRange {
+                path: staging_dir.join(source.entry_index.to_string()),
+                offset: source.entry_offset,
+                size: source.size_bytes,
+            };
+            (staging_dir, &staged_range)
+        } else {
+            let range = plan.reusable.get(&chunk.content_id_hex).ok_or_else(|| {
+                QuicTransportError::Integrity(
+                    "baseline no longer supplies a reused chunk".to_string(),
+                )
+            })?;
+            (plan.baseline.as_path(), range)
+        };
         if range.size != chunk.size_bytes {
             return Err(QuicTransportError::Integrity(
                 "reused chunk length mismatch".to_string(),
@@ -408,20 +428,17 @@ async fn copy_reused(
         let staged_entry = staged.get_mut(index).ok_or_else(|| {
             QuicTransportError::Integrity("reused chunk has no staged entry".to_string())
         })?;
-        if open_baseline
+        if open_source
             .as_ref()
             .is_none_or(|(path, _)| path != &range.path)
         {
-            super::super::reject_quic_destination_symlink_prefix(&plan.baseline, &range.path)
-                .await?;
+            super::super::reject_quic_destination_symlink_prefix(root, &range.path).await?;
             let file = crate::fs::File::open(&range.path)
                 .await
                 .map_err(|error| delta::io_error(cx, error))?;
-            open_baseline = Some((range.path.clone(), file));
+            open_source = Some((range.path.clone(), file));
         }
-        let (_, file) = open_baseline
-            .as_mut()
-            .expect("opened verified baseline path");
+        let (_, file) = open_source.as_mut().expect("opened reusable range");
         file.seek(std::io::SeekFrom::Start(range.offset))
             .await
             .map_err(|error| delta::io_error(cx, error))?;
@@ -447,7 +464,7 @@ async fn copy_reused(
             chunk,
             offset,
             content_id.finalize(),
-            "QUIC baseline after planning",
+            "QUIC reused content after planning",
         )?;
         copied = copied
             .checked_add(range.size)
@@ -649,7 +666,7 @@ pub(super) async fn receive(
             cx,
             link,
             control,
-            copy_reused(cx, manifest, &plan, &mut staged),
+            copy_reused(cx, manifest, &plan, &staging_dir, &mut staged),
         )
         .await?;
         cx.checkpoint().map_err(|_| QuicTransportError::Cancelled)?;

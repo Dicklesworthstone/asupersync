@@ -190,7 +190,49 @@ pub(super) struct ReceivePlan {
     pub(super) baseline: PathBuf,
     // Repeated target chunks may use the same verified baseline range.
     pub(super) reusable: BTreeMap<String, ReusableRange>,
+    // Omitted target index -> the verified wire chunk that supplies its bytes.
+    pub(super) repeated: BTreeMap<u32, u32>,
     pub(super) resume: Option<std::sync::Arc<super::resume::Store>>,
+}
+
+#[cfg(feature = "tls")]
+impl ReceivePlan {
+    pub(super) fn from_baseline(
+        manifest: &TransferManifest,
+        mut request: DeltaObjectRequest,
+        baseline: PathBuf,
+        reusable: BTreeMap<String, ReusableRange>,
+    ) -> Result<Self, QuicTransportError> {
+        let mut first = BTreeMap::new();
+        let mut repeated = BTreeMap::new();
+        for chunk in &request.missing_chunks {
+            let representative = *first
+                .entry((chunk.content_id_hex.as_str(), chunk.size_bytes))
+                .or_insert(chunk.index);
+            if representative != chunk.index {
+                repeated.insert(chunk.index, representative);
+            }
+        }
+        request
+            .missing_chunks
+            .retain(|chunk| !repeated.contains_key(&chunk.index));
+        // Wire accounting counts all positions filled without another request.
+        // The receiver's root still authenticates its actual original baseline.
+        request.shared_chunks += repeated.len() as u64;
+        request.missing_bytes = request
+            .missing_chunks
+            .iter()
+            .map(|chunk| chunk.size_bytes)
+            .sum();
+        validate_request(manifest, &request)?;
+        Ok(Self {
+            request,
+            baseline,
+            reusable,
+            repeated,
+            resume: None,
+        })
+    }
 }
 
 #[cfg(feature = "tls")]
@@ -358,13 +400,7 @@ pub(super) async fn plan(
             })
             .collect::<Result<Vec<_>, _>>()?,
     };
-    validate_request(manifest, &request)?;
-    Ok(Some(ReceivePlan {
-        request,
-        baseline,
-        reusable,
-        resume: None,
-    }))
+    ReceivePlan::from_baseline(manifest, request, baseline, reusable).map(Some)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

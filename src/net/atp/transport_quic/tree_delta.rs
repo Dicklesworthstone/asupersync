@@ -514,13 +514,7 @@ pub(super) async fn plan(
             .map(|chunk| delta.chunks[chunk.index as usize].clone())
             .collect(),
     };
-    super::delta_chunks::validate_request(manifest, &request)?;
-    Ok(Some(ReceivePlan {
-        request,
-        baseline,
-        reusable,
-        resume: None,
-    }))
+    ReceivePlan::from_baseline(manifest, request, baseline, reusable).map(Some)
 }
 
 #[cfg(any(feature = "tls", test))]

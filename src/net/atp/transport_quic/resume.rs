@@ -768,6 +768,8 @@ mod storage {
             request,
             baseline: dest_dir.to_path_buf(),
             reusable,
+            // Resume requests name every unreceipted position for durable checkpointing.
+            repeated: BTreeMap::new(),
             resume: Some(store),
         })
     }
