@@ -184,7 +184,119 @@ struct Storage {
 enum OpenMode {
     Create(ReceiverFileLimits),
     Resume,
+    Recover,
     Unstarted(ReceiverFileLimits),
+}
+
+// A partial frame is an eligible tail only when every available header byte
+// still admits the expected sequence, bounded size, and zero reserved fields.
+fn frame_size(bytes: &[u8], records: u32, max_payload: usize) -> io::Result<Option<usize>> {
+    let sequence = u64::from(records).to_be_bytes();
+    let sequence_len = bytes.len().min(8);
+    let min_size = super::FIXED + 32;
+    if bytes[..sequence_len] != sequence[..sequence_len] || max_payload < min_size {
+        return Err(invalid());
+    }
+    let mut lower = [0; 4];
+    let mut upper = [u8::MAX; 4];
+    let size_prefix = bytes.get(8..bytes.len().min(12)).unwrap_or_default();
+    lower[..size_prefix.len()].copy_from_slice(size_prefix);
+    upper[..size_prefix.len()].copy_from_slice(size_prefix);
+    if u32::from_be_bytes(lower) as usize > max_payload
+        || (u32::from_be_bytes(upper) as usize) < min_size
+        || bytes
+            .get(12..)
+            .is_some_and(|reserved| reserved.iter().any(|&b| b != 0))
+    {
+        return Err(invalid());
+    }
+    Ok((bytes.len() == 16).then(|| u32::from_be_bytes(lower) as usize))
+}
+
+fn hash_prefix(file: &mut File, mut remaining: u64) -> io::Result<Sha256> {
+    let mut digest = Sha256::new();
+    let mut bytes = Zeroizing::new(vec![0; 65_536]);
+    while remaining != 0 {
+        let window = remaining.min(bytes.len() as u64) as usize;
+        file.read_exact(&mut bytes[..window])?;
+        digest.update(&bytes[..window]);
+        remaining -= window as u64;
+    }
+    Ok(digest)
+}
+
+fn verify_recovery_data(data: &File, saved: &ReceiverCheckpoint) -> io::Result<()> {
+    let mut file = data.try_clone()?;
+    file.seek(SeekFrom::Start(0))?;
+    let mut hash = hash_prefix(&mut file, saved.prefix.bytes)?;
+    let actual: [u8; 32] = hash.clone().finalize().into();
+    if actual != saved.prefix_hash {
+        return Err(invalid());
+    }
+    let pending = saved.pending.get(EPOCH_HEADER_BYTES..).unwrap_or_default();
+    hash.update(pending);
+    let expected: [u8; 32] = hash.finalize().into();
+    if expected != saved.pending_hash {
+        return Err(invalid());
+    }
+    let mut tail = Zeroizing::new(Vec::new());
+    file.take(pending.len() as u64 + 1).read_to_end(&mut tail)?;
+    if !pending.starts_with(&tail) {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+// Preserve the torn source as evidence. Publish the validated header only
+// after the entire recovered body is synced: an interrupted copy cannot look
+// like a valid but older checkpoint. Both WALs and data stay locked throughout.
+fn copy_torn_prefix(
+    state: &mut State,
+    header: &[u8],
+    length: u64,
+    body_hash: [u8; 32],
+    path: &Path,
+    parent: &File,
+) -> io::Result<File> {
+    let mut output = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    output.try_lock().map_err(io::Error::from)?;
+    identity(&output, path, parent, true)?;
+    let body = length.min(state.bytes) - header.len() as u64;
+    output.seek(SeekFrom::Start(header.len() as u64))?;
+    state.file.seek(SeekFrom::Start(header.len() as u64))?;
+    if io::copy(&mut Read::by_ref(&mut state.file).take(body), &mut output)? != body {
+        return Err(invalid());
+    }
+    // A fully decoded and validated checkpoint carries its own checksum.
+    // Preserve that transition, including Finalizing or Committed, even if
+    // only part of the outer chain checksum reached disk.
+    if state.bytes > length {
+        let missing = (state.bytes - length) as usize;
+        output.write_all(&state.previous[32 - missing..])?;
+    }
+    output.sync_all()?;
+    if state.file.metadata()?.len() != length || output.metadata()?.len() != state.bytes {
+        return Err(invalid());
+    }
+    output.seek(SeekFrom::Start(header.len() as u64))?;
+    let copied: [u8; 32] = hash_prefix(&mut output, state.bytes - header.len() as u64)?
+        .finalize()
+        .into();
+    if body_hash != copied {
+        return Err(invalid());
+    }
+    output.seek(SeekFrom::Start(0))?;
+    output.write_all(header)?;
+    output.sync_all()?;
+    parent.sync_all()?;
+    identity(&output, path, parent, true)?;
+    Ok(output)
 }
 
 impl Storage {
@@ -196,7 +308,7 @@ impl Storage {
     ) -> io::Result<Self> {
         let create = match mode {
             OpenMode::Create(limits) => Some(limits),
-            OpenMode::Resume | OpenMode::Unstarted(_) => None,
+            OpenMode::Resume | OpenMode::Recover | OpenMode::Unstarted(_) => None,
         };
         let validate_limits = |limits: ReceiverFileLimits| {
             if intent_path.is_some() {
@@ -213,7 +325,7 @@ impl Storage {
         if let Some(limits) = create {
             validate_limits(limits)?;
         }
-        let (journal_path, journal_directory) = private_parent(journal_path)?;
+        let (mut journal_path, journal_directory) = private_parent(journal_path)?;
         let (data_path, data_directory) = private_parent(data_path)?;
         let intent_path = intent_path
             .map(|path| private_parent(path).map(|(path, _)| path))
@@ -358,28 +470,33 @@ impl Storage {
             previous: header[checksum_at..].try_into().expect("bounded checksum"),
             poisoned: false,
         };
+        let mut body_hash = matches!(mode, OpenMode::Recover).then(Sha256::new);
         while state.bytes < length {
             if state.records >= limits.max_snapshots {
                 return Err(invalid());
             }
+            let remaining = length - state.bytes;
+            let frame_len = remaining.min(16) as usize;
             let mut frame = [0; 16];
-            state.file.read_exact(&mut frame)?;
-            let size =
-                u32::from_be_bytes(frame[8..12].try_into().expect("bounded record")) as usize;
-            if u64::from_be_bytes(frame[..8].try_into().expect("bounded sequence"))
-                != u64::from(state.records)
-                || frame[12..] != [0; 4]
-                || !(super::FIXED + 32..=max_checkpoint).contains(&size)
-                || state.bytes + 16 + size as u64 + 32 > length
-            {
-                return Err(invalid());
+            state.file.read_exact(&mut frame[..frame_len])?;
+            let max_payload = max_checkpoint.min(
+                usize::try_from(limits.max_journal_bytes.saturating_sub(state.bytes + 48))
+                    .unwrap_or(usize::MAX),
+            );
+            let Some(size) = frame_size(&frame[..frame_len], state.records, max_payload)? else {
+                break;
+            };
+            if remaining < 16 + size as u64 {
+                break;
             }
             let mut record = Zeroizing::new(vec![0; 16 + size]);
             record[..16].copy_from_slice(&frame);
             state.file.read_exact(&mut record[16..])?;
-            let mut checksum = [0; 32];
-            state.file.read_exact(&mut checksum)?;
-            if checksum != journal_hash(&state.previous, &record) {
+            let checksum = journal_hash(&state.previous, &record);
+            let checksum_len = (remaining - 16 - size as u64).min(32) as usize;
+            let mut retained = [0; 32];
+            state.file.read_exact(&mut retained[..checksum_len])?;
+            if checksum[..checksum_len] != retained[..checksum_len] {
                 return Err(invalid());
             }
             let checkpoint = if let Some(slots) = &slots {
@@ -388,18 +505,49 @@ impl Storage {
                 ReceiverCheckpoint::from_canonical_bytes(&record[16..])?
             };
             Self::check_transition(&checkpoint, state.latest.as_ref(), limits)?;
+            if let Some(hash) = &mut body_hash {
+                hash.update(&record[..]);
+                hash.update(checksum);
+            }
             state.latest = Some(checkpoint);
             state.previous = checksum;
             state.records += 1;
             state.bytes += record.len() as u64 + 32;
         }
-        if matches!(mode, OpenMode::Resume) && state.latest.is_none() {
+        if state.bytes != length && !matches!(mode, OpenMode::Recover)
+            || matches!(mode, OpenMode::Resume | OpenMode::Recover) && state.latest.is_none()
+        {
             return Err(invalid());
         }
         identity(&state.file, &journal_path, &journal_directory, true)?;
         identity(&data, &data_path, &data_directory, true)?;
         if let Some(intent) = &intent {
             intent.verify()?;
+        }
+        if let Some(body_hash) = body_hash {
+            if state.bytes == length || state.file.metadata()?.len() != length {
+                return Err(invalid());
+            }
+            let saved = state.latest.as_ref().ok_or_else(invalid)?;
+            verify_recovery_data(&data, saved)?;
+            let mut name = journal_path.as_os_str().to_owned();
+            name.push(".recovered");
+            let path = PathBuf::from(name);
+            let recovered = copy_torn_prefix(
+                &mut state,
+                &header,
+                length,
+                body_hash.finalize().into(),
+                &path,
+                &journal_directory,
+            )?;
+            identity(&state.file, &journal_path, &journal_directory, true)?;
+            identity(&data, &data_path, &data_directory, true)?;
+            if let Some(intent) = &intent {
+                intent.verify()?;
+            }
+            state.file = recovered;
+            journal_path = path;
         }
         state.file.sync_all()?;
         journal_directory.sync_all()?;
@@ -552,22 +700,10 @@ impl Storage {
         if file.metadata()?.len() != receipt.prefix.bytes {
             return Err(invalid());
         }
-        let mut remaining = receipt.prefix.bytes;
-        let mut digest = Sha256::new();
-        let mut bytes = Zeroizing::new(vec![0; 65_536]);
-        while remaining != 0 {
-            let window = usize::try_from(remaining)
-                .unwrap_or(usize::MAX)
-                .min(bytes.len());
-            let count = file.read(&mut bytes[..window])?;
-            if count == 0 {
-                return Err(invalid());
-            }
-            digest.update(&bytes[..count]);
-            remaining -= count as u64;
-        }
-        let actual: [u8; 32] = digest.finalize().into();
-        if actual != receipt.source_sha256 || file.read(&mut bytes[..1])? != 0 {
+        let actual: [u8; 32] = hash_prefix(&mut file, receipt.prefix.bytes)?
+            .finalize()
+            .into();
+        if actual != receipt.source_sha256 || file.read(&mut [0])? != 0 {
             return Err(invalid());
         }
         self.data.sync_all()?;
@@ -675,6 +811,32 @@ impl ReceiverJournalFile {
     pub fn open_existing(journal: &Path, data: &Path) -> io::Result<Self> {
         Self::reopen(journal, data, None, OpenMode::Resume)
     }
+    /// Absolute path of the locked WAL used for subsequent checkpoints and restarts.
+    #[must_use]
+    pub fn journal_path(&self) -> &Path {
+        &self.storage.journal_path
+    }
+
+    /// Recover an interrupted final WAL append to its previously absent `.recovered` sibling.
+    ///
+    /// The original WAL, data, and optional compact intent stay untouched and locked during
+    /// recovery. Every complete record must verify, the retained bytes must match the last
+    /// recoverable checkpoint, and at least one authenticated session checkpoint must survive.
+    /// A complete checkpoint with a shortened outer checksum is kept. An incomplete record
+    /// body permits only the preceding complete checkpoint. A clean history, invalid frame,
+    /// checksum mismatch, changed payload, or existing output is refused. Call only for a
+    /// trusted interrupted append; checksums alone cannot distinguish rollback or media loss.
+    /// Use the returned owner's `journal_path()` for subsequent restarts. The fixed suffix
+    /// prevents accidentally forking multiple live histories from the same torn WAL. An unresolved
+    /// Finalizing checkpoint still requires explicit reconciliation before reception resumes.
+    pub fn recover_torn_tail(
+        journal: &Path,
+        data: &Path,
+        intent: Option<&Path>,
+    ) -> io::Result<Self> {
+        Self::reopen(journal, data, intent, OpenMode::Recover)
+    }
+
     /// Create the compact metadata profile with a third, fixed-size intent file.
     ///
     /// All three paths must be distinct, absent, and inside trusted private

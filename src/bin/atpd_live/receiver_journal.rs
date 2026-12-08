@@ -56,6 +56,16 @@ impl WaitOptions {
     }
 }
 
+#[derive(Args, Clone, Debug, Default)]
+pub(super) struct RecoveryOptions {
+    /// Recover a torn final append to the new .recovered sibling for subsequent restarts.
+    #[arg(long)]
+    recover_torn_tail: bool,
+    /// Re-hash a built-in file receiver left in Finalizing and durably record its commit.
+    #[arg(long)]
+    resolve_finalizing: bool,
+}
+
 #[derive(Args, Clone, Copy, Debug)]
 pub(super) struct CreateOptions {
     /// Reopen an existing header-only receiver and empty data inode under the same
@@ -125,7 +135,7 @@ pub(super) fn receive(
         intent,
         Some(options),
         options.wait,
-        false,
+        RecoveryOptions::default(),
     )
 }
 
@@ -135,18 +145,10 @@ pub(super) fn resume(
     data: PathBuf,
     intent: Option<PathBuf>,
     wait: WaitOptions,
-    resolve_finalizing: bool,
+    recovery: RecoveryOptions,
 ) -> io::Result<()> {
     wait.validate()?;
-    execute(
-        config,
-        journal,
-        data,
-        intent,
-        None,
-        wait,
-        resolve_finalizing,
-    )
+    execute(config, journal, data, intent, None, wait, recovery)
 }
 
 fn checked_paths(
@@ -210,7 +212,7 @@ fn execute(
     intent: Option<PathBuf>,
     create: Option<CreateOptions>,
     wait: WaitOptions,
-    resolve_finalizing: bool,
+    recovery: RecoveryOptions,
 ) -> io::Result<()> {
     wait.validate()?;
     let (journal_path, data_path, intent_path) =
@@ -297,13 +299,31 @@ fn execute(
             (journal, options.attempts)
         }
         None => {
-            let mut journal = if let Some(intent) = &intent_path {
+            let mut journal = if recovery.recover_torn_tail {
+                if journal_path.starts_with(
+                    data_path
+                        .parent()
+                        .ok_or_else(|| invalid("no inbox parent"))?,
+                ) {
+                    return Err(invalid("recovered journal must be outside the inbox"));
+                }
+                let journal = ReceiverJournalFile::recover_torn_tail(
+                    &journal_path,
+                    &data_path,
+                    intent_path.as_deref(),
+                )?;
+                emit(
+                    json!({"schema_version": 1, "event": "receiver_journal_recovered",
+                    "journal": journal.journal_path(), "attempts": journal.checkpoint()?.attempts()}),
+                )?;
+                journal
+            } else if let Some(intent) = &intent_path {
                 ReceiverJournalFile::open_existing_compact(&journal_path, &data_path, intent)?
             } else {
                 ReceiverJournalFile::open_existing(&journal_path, &data_path)?
             };
             let mut saved = journal.checkpoint()?;
-            if resolve_finalizing
+            if recovery.resolve_finalizing
                 && saved.client() == client
                 && saved.phase() == ReceiverCheckpointPhase::Finalizing
             {

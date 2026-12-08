@@ -133,11 +133,8 @@ enum Command {
         /// Original compact-profile intent file; required if creation used --intent.
         #[arg(long)]
         intent: Option<PathBuf>,
-        /// Complete a receiver a crash left in `Finalizing`: re-hash the retained
-        /// data against the final intent and record `Committed` before restoring,
-        /// so only the final Proof can be resent. Without it, `Finalizing` is refused.
-        #[arg(long)]
-        resolve_finalizing: bool,
+        #[command(flatten)]
+        recovery: receiver_journal::RecoveryOptions,
         #[command(flatten)]
         options: receiver_journal::WaitOptions,
     },
@@ -278,9 +275,10 @@ pub fn run() -> io::Result<()> {
 
 pub(crate) fn run_cli(cli: Cli) -> io::Result<()> {
     match cli.command {
-        Command::Status { config, stream_nonce } => {
-            status::query(settings::load(&config)?, stream_nonce)
-        }
+        Command::Status {
+            config,
+            stream_nonce,
+        } => status::query(settings::load(&config)?, stream_nonce),
         Command::ServeSource { config, input } => {
             pull::serve_source(settings::load(&config)?, input)
         }
@@ -321,7 +319,7 @@ pub(crate) fn run_cli(cli: Cli) -> io::Result<()> {
             journal,
             data,
             intent,
-            resolve_finalizing,
+            recovery,
             options,
         } => receiver_journal::resume(
             settings::load(&config)?,
@@ -329,7 +327,7 @@ pub(crate) fn run_cli(cli: Cli) -> io::Result<()> {
             data,
             intent,
             options,
-            resolve_finalizing,
+            recovery,
         ),
         Command::SendJournaled {
             config,

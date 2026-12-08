@@ -66,6 +66,41 @@ renegotiate an old integrity chain. The original client must still authenticate,
 and the sender retains its verified server-certificate pin. These commands do not
 accept the shared service's `--revocations` reload option.
 
+## Recover an interrupted final journal write
+
+When an interrupted write left an incomplete last WAL record, add
+`--recover-torn-tail` to `resume-receiver`. The new journal gets a fixed
+`.recovered` suffix in the same private directory outside the inbox. Supply the original data path and the original `--intent`
+for a compact journal.
+
+```sh
+atpd-live resume-receiver --config /srv/atp/receiver.json \
+  --journal /srv/atp/state/receiver.wal --data /srv/atp/inbox/receiver.data \
+  --recover-torn-tail
+```
+
+Recovery scans the checksum chain, rehashes the retained data prefix, and
+compares any partially written epoch against its exact pending bytes. A complete
+checkpoint whose outer checksum was cut short is retained after its embedded
+checksum, transition, and surviving outer checksum bytes have been verified. A
+partial checkpoint body leaves the preceding verified checkpoint in force. The
+original WAL remains available for inspection. After the
+`receiver_journal_recovered` event, use the new path as `--journal` on future
+restarts, even when a later admission check fails. For this example the path is
+`/srv/atp/state/receiver.wal.recovered`. An existing sibling always wins;
+re-running the command cannot fork another history. A crash during the copy
+can leave an invalid sibling with no validated header. Preserve it separately
+after operator inspection before retrying from the original WAL.
+
+A clean journal, bad complete record, inconsistent frame, unavailable original
+inode, excess or mismatched data, or lack of any complete checkpoint fails
+recovery. Use this option for a known interrupted append on trusted storage.
+Media corruption that erases previous durable history and the rollback of all
+protected files cannot be distinguished by these checks. The attempt and
+storage budgets remain in force. Recovered Finalizing state still requires
+`--resolve-finalizing` for this built-in file sink; Committed state permits
+only final Proof replay.
+
 ## Compact journals for large files
 
 Pass `--intent` at creation to select the existing SDK compact profile. This

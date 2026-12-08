@@ -119,7 +119,9 @@ fn compact_receiver_cli_selects_its_own_limits_without_changing_legacy_defaults(
     ] {
         assert!(invalid.compact_limits(1024).is_err());
     }
-    let Command::ResumeReceiver { intent, .. } = Cli::try_parse_from([
+    let Command::ResumeReceiver {
+        intent, recovery, ..
+    } = Cli::try_parse_from([
         "atpd-live",
         "resume-receiver",
         "--config",
@@ -130,6 +132,8 @@ fn compact_receiver_cli_selects_its_own_limits_without_changing_legacy_defaults(
         "/inbox/receiver.data",
         "--intent",
         "/private/receiver.intent",
+        "--recover-torn-tail",
+        "--resolve-finalizing",
     ])
     .unwrap()
     .command
@@ -137,6 +141,8 @@ fn compact_receiver_cli_selects_its_own_limits_without_changing_legacy_defaults(
         panic!("wrong command");
     };
     assert_eq!(intent, Some(PathBuf::from("/private/receiver.intent")));
+    assert!(recovery.recover_torn_tail);
+    assert!(recovery.resolve_finalizing);
 }
 
 #[test]

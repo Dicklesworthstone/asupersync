@@ -1150,3 +1150,185 @@ fn compact_torn_reused_payload_falls_back_to_durable_history_and_continues() {
     assert_eq!(std::fs::read(&data).unwrap(), b"abcdefghijklmnopqrstuvwx");
     assert!(std::fs::read(&journal).unwrap().starts_with(&history));
 }
+
+#[test]
+fn torn_tail_recovery_preserves_effect_boundaries_across_profiles() {
+    for compact in [false, true] {
+        let (journal, data) = files();
+        let intent = compact.then(|| journal.with_extension("intent"));
+        let store = if let Some(intent) = &intent {
+            ReceiverJournalFile::create_new_compact(
+                &journal,
+                &data,
+                intent,
+                ReceiverCompactFileLimits::default(),
+            )
+        } else {
+            ReceiverJournalFile::create_new(&journal, &data, limits())
+        }
+        .unwrap();
+        let (start, pending, stable) = checkpoints();
+        store.storage.append(start.clone()).unwrap();
+        store.storage.append(pending.clone()).unwrap();
+        append_data(&store, b"abcdefgh");
+        store.storage.append(stable.clone()).unwrap();
+        let mut finalizing = stable.clone();
+        finalizing.phase = ReceiverCheckpointPhase::Finalizing;
+        store.storage.append(finalizing.clone()).unwrap();
+        let mut committed = finalizing.clone();
+        committed.phase = ReceiverCheckpointPhase::Committed;
+        store.storage.commit(&committed.receipt()).unwrap();
+        store.storage.append(committed.clone()).unwrap();
+        let mut proof_retry = committed.clone();
+        proof_retry.used += 1;
+        store.storage.append(proof_retry.clone()).unwrap();
+        drop(store);
+        let history = std::fs::read(&journal).unwrap();
+        let mut offset = if compact { compact::HEADER } else { HEADER };
+        let checkpoints = [start, pending, stable, finalizing, committed, proof_retry];
+        for (index, checkpoint) in checkpoints.iter().enumerate() {
+            let size =
+                u32::from_be_bytes(history[offset + 8..offset + 12].try_into().unwrap()) as usize;
+            let body = 16 + size;
+            let end = offset + body + 32;
+            // Test actual cuts in sequence, length, reserved bytes, canonical body,
+            // embedded checksum, and outer checksum. Partial writes never authorize
+            // a later effect. For the first two transitions use the original data
+            // length possible when that append was in flight.
+            for cut in [
+                1,
+                8,
+                9,
+                11,
+                12,
+                15,
+                16,
+                17,
+                body - 1,
+                body,
+                body + 1,
+                body + 31,
+            ] {
+                let partial = &history[..offset + cut];
+                let journal = journal.with_file_name(format!("case-{index}-{cut}.wal"));
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&journal)
+                    .unwrap()
+                    .write_all(partial)
+                    .unwrap();
+                std::fs::write(
+                    &data,
+                    if index <= 1 {
+                        &b""[..]
+                    } else {
+                        &b"abcdefgh"[..]
+                    },
+                )
+                .unwrap();
+                let output = journal.with_extension("wal.recovered");
+                let recovery =
+                    ReceiverJournalFile::recover_torn_tail(&journal, &data, intent.as_deref());
+                if index == 0 && cut < body {
+                    assert!(recovery.is_err());
+                    assert!(!output.exists());
+                    continue;
+                }
+                let recovered = recovery.unwrap();
+                assert_eq!(recovered.journal_path(), output);
+                let expected = if cut >= body {
+                    checkpoint
+                } else {
+                    &checkpoints[index - 1]
+                };
+                assert_eq!(
+                    recovered
+                        .checkpoint()
+                        .unwrap()
+                        .to_canonical_bytes()
+                        .unwrap()
+                        .as_slice(),
+                    expected.to_canonical_bytes().unwrap().as_slice()
+                );
+                assert_eq!(
+                    std::fs::read(&output).unwrap(),
+                    history[..if cut >= body { end } else { offset }]
+                );
+                assert_eq!(std::fs::read(&journal).unwrap(), partial);
+                assert!(
+                    ReceiverJournalFile::recover_torn_tail(&journal, &data, intent.as_deref(),)
+                        .is_err()
+                );
+                drop(recovered);
+                let mut resumed = if let Some(intent) = &intent {
+                    ReceiverJournalFile::open_existing_compact(&output, &data, intent)
+                } else {
+                    ReceiverJournalFile::open_existing(&output, &data)
+                }
+                .unwrap();
+                if expected.phase == ReceiverCheckpointPhase::Finalizing {
+                    assert_eq!(resumed.resolve_finalizing().unwrap(), expected.receipt());
+                } else if expected.phase == ReceiverCheckpointPhase::Committed {
+                    let before = std::fs::read(&output).unwrap();
+                    assert_eq!(resumed.resolve_finalizing().unwrap(), expected.receipt());
+                    assert_eq!(std::fs::read(&output).unwrap(), before);
+                }
+                assert_eq!(std::fs::read(&journal).unwrap(), partial);
+            }
+            offset = end;
+        }
+    }
+}
+
+#[test]
+fn torn_tail_recovery_refuses_corruption_and_never_overwrites_evidence() {
+    let (journal, data) = files();
+    let (start, pending, _) = checkpoints();
+    let store = ReceiverJournalFile::create_new(&journal, &data, limits()).unwrap();
+    store.storage.append(start).unwrap();
+    let start_end = store.storage.state.lock().bytes as usize;
+    store.storage.append(pending).unwrap();
+    drop(store);
+    let history = std::fs::read(&journal).unwrap();
+    let output = journal.with_extension("wal.recovered");
+    let recover = || ReceiverJournalFile::recover_torn_tail(&journal, &data, None);
+    assert!(recover().is_err()); // complete journal
+    for (cut, corrupt) in [
+        (history.len(), history.len() - 1),       // full outer checksum
+        (history.len() - 1, history.len() - 2),   // surviving outer checksum
+        (history.len() - 32, history.len() - 33), // full checkpoint checksum
+        (start_end + 1, start_end),               // incorrect partial sequence
+        (start_end + 9, start_end + 8),           // oversized partial length
+        (start_end + 15, start_end + 12),         // nonzero reserved
+        (start_end + 1, start_end - 1),           // invalid earlier complete record
+    ] {
+        let mut corrupted = history[..cut].to_vec();
+        corrupted[corrupt] ^= 0x80;
+        std::fs::write(&journal, &corrupted).unwrap();
+        assert!(recover().is_err());
+        assert_eq!(std::fs::read(&journal).unwrap(), corrupted);
+        assert!(!output.exists());
+    }
+    let torn = &history[..history.len() - 1];
+    std::fs::write(&journal, torn).unwrap();
+    std::fs::write(&data, b"abZ").unwrap();
+    assert!(recover().is_err());
+    assert!(!output.exists());
+    std::fs::write(&data, b"abcdefghi").unwrap();
+    assert!(recover().is_err());
+    assert!(!output.exists());
+    std::fs::write(&data, b"abc").unwrap();
+    let recovered = recover().unwrap();
+    assert_eq!(recovered.checkpoint().unwrap().pending_bytes(), 8);
+    assert_eq!(std::fs::read(&data).unwrap(), b"abc");
+    assert_eq!(std::fs::read(&journal).unwrap(), torn);
+    drop(recovered);
+    let existing = std::fs::read(&output).unwrap();
+    assert!(recover().is_err());
+    assert_eq!(std::fs::read(&output).unwrap(), existing);
+    std::fs::write(&output, b"existing operator file").unwrap();
+    assert!(recover().is_err());
+    assert_eq!(std::fs::read(&output).unwrap(), b"existing operator file");
+}
