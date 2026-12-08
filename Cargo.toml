@@ -381,6 +381,8 @@ remote-service = ["cli", "tls"]
 # parses `--transport quic` but exits immediately from the cfg-disabled QUIC
 # branch instead of running the TLS-1.3 data plane.
 atp-cli = ["full-runtime", "dep:clap", "tls", "dep:rustls-native-certs"]
+# Local directory reconciliation and recovery in the standalone ATP binary.
+atp-local = ["atp-cli", "cli"]
 # Enable SQLite async wrapper with blocking pool integration.
 sqlite = ["full-runtime", "dep:rusqlite", "dep:sqlparser"]
 # Enable PostgreSQL async client with wire protocol.

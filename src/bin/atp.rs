@@ -93,6 +93,9 @@ use zeroize::Zeroize;
 
 #[path = "atp/checkpoint.rs"]
 mod checkpoint;
+#[cfg(feature = "atp-local")]
+#[path = "atp/local.rs"]
+mod local;
 #[path = "atp/pull.rs"]
 mod pull;
 #[cfg(all(unix, feature = "tls", not(target_arch = "wasm32")))]
@@ -189,6 +192,9 @@ enum Command {
     Serve(RecvArgs),
     /// Prepare, send, inspect, or revoke a durable local upload checkpoint.
     Checkpoint(checkpoint::CheckpointArgs),
+    #[cfg(feature = "atp-local")]
+    #[command(flatten)]
+    Local(local::LocalCommand),
     /// Authenticated live transfers, durable sessions and recovery (Unix).
     #[cfg(all(unix, feature = "tls", not(target_arch = "wasm32")))]
     Live(live::Cli),
@@ -16729,6 +16735,8 @@ fn main() -> ExitCode {
         Command::Recv(args) => run_recv(args, false),
         Command::Serve(args) => run_recv(args, true),
         Command::Checkpoint(args) => checkpoint::run(args),
+        #[cfg(feature = "atp-local")]
+        Command::Local(command) => return local::run(&command),
         #[cfg(all(unix, feature = "tls", not(target_arch = "wasm32")))]
         Command::Live(args) => live::run_cli(args).map_err(|error| error.to_string()),
         Command::BondDonate(args) => run_bond_donate(args),

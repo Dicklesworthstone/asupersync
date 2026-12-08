@@ -22,6 +22,7 @@ const BIN: &str = env!("CARGO_BIN_EXE_asupersync");
 mod recovery;
 
 struct Fixture {
+    binary: &'static str,
     root: PathBuf,
     source: PathBuf,
     destination: PathBuf,
@@ -50,6 +51,7 @@ impl Fixture {
             }
         };
         let fixture = Self {
+            binary: BIN,
             source: root.join("source"),
             destination: root.join("destination"),
             staging: root.join("staging"),
@@ -115,10 +117,18 @@ impl Fixture {
         fixture
     }
 
-    fn command(&self) -> Command {
-        let mut command = Command::new(BIN);
+    fn local_command(&self, subcommand: &str) -> Command {
+        let mut command = Command::new(self.binary);
+        if self.binary == BIN {
+            command.args(["--format", "json", "atp"]);
+        }
+        command.arg(subcommand);
         command
-            .args(["--format", "json", "atp", "local-mirror"])
+    }
+
+    fn command(&self) -> Command {
+        let mut command = self.local_command("local-mirror");
+        command
             .arg(&self.source)
             .arg(&self.destination)
             .stdin(Stdio::null());
@@ -154,7 +164,7 @@ impl Fixture {
         fs::write(
             self.root
                 .join(format!("invocation-{sequence}.command.json")),
-            serde_json::to_vec_pretty(&serde_json::json!({ "binary": BIN, "args": args })).unwrap(),
+            serde_json::to_vec_pretty(&serde_json::json!({ "binary": self.binary, "args": args })).unwrap(),
         )
         .unwrap();
         let stdout = if let Some(path) = stdout_override {

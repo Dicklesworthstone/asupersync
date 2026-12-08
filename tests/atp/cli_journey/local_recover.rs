@@ -72,9 +72,8 @@ fn local_recover_restores_cross_filesystem_mirror_receipt_with_explicit_opt_in()
 
 impl Fixture {
     fn recovery_command(&self, receipt: &Path) -> Command {
-        let mut command = Command::new(BIN);
+        let mut command = self.local_command("local-recover");
         command
-            .args(["--format", "json", "atp", "local-recover"])
             .arg(receipt)
             .arg(&self.source)
             .arg(&self.destination)
@@ -288,7 +287,18 @@ fn saved_json(fixture: &Fixture, label: &str, value: &Value) -> PathBuf {
 
 #[test]
 fn local_recover_saved_mirror_receipt_restores_only_retained_originals() {
-    let fixture = Fixture::populated("recover-roundtrip");
+    recover_mirror_roundtrip(BIN);
+}
+
+#[cfg(feature = "atp-local")]
+#[test]
+fn standalone_local_mirror_and_recover_preserve_reviewed_originals() {
+    recover_mirror_roundtrip(env!("CARGO_BIN_EXE_atp"));
+}
+
+fn recover_mirror_roundtrip(binary: &'static str) {
+    let mut fixture = Fixture::populated("recover-roundtrip");
+    fixture.binary = binary;
     let (application, mirror) = applied_mirror(&fixture);
     let before = operation_trees(&fixture);
     let preview = fixture
@@ -703,9 +713,8 @@ fn local_recover_uses_output_error_receipts_without_inferring_rollback() {
 }
 
 fn sync_command(fixture: &Fixture, state: &Path) -> Command {
-    let mut command = Command::new(BIN);
+    let mut command = fixture.local_command("local-sync");
     command
-        .args(["--format", "json", "atp", "local-sync"])
         .arg(&fixture.source)
         .arg(&fixture.destination)
         .arg("--state-dir")
@@ -716,7 +725,18 @@ fn sync_command(fixture: &Fixture, state: &Path) -> Command {
 
 #[test]
 fn local_recover_accepts_legacy_local_sync_receipts_without_rewriting_history() {
-    let fixture = Fixture::new("recover-legacy-sync");
+    recover_sync_roundtrip(BIN);
+}
+
+#[cfg(feature = "atp-local")]
+#[test]
+fn standalone_local_sync_and_recover_preserve_history() {
+    recover_sync_roundtrip(env!("CARGO_BIN_EXE_atp"));
+}
+
+fn recover_sync_roundtrip(binary: &'static str) {
+    let mut fixture = Fixture::new("recover-legacy-sync");
+    fixture.binary = binary;
     let state = fixture.root.join("sync-history");
     private_dir(&state);
     for root in [&fixture.source, &fixture.destination] {
