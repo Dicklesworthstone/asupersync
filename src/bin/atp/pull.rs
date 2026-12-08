@@ -43,6 +43,9 @@ pub(super) struct PullArgs {
     /// Negotiate compression with the remote sender; zstd needs codec-enabled peers.
     #[arg(long, value_enum, default_value_t = Compress::Off)]
     compress: Compress,
+    /// Store long zero runs as filesystem holes on the local Unix receiver.
+    #[arg(long)]
+    sparse_files: bool,
     /// Disable receiver-driven delta reuse and transfer the full selection.
     #[arg(long)]
     no_delta: bool,
@@ -275,7 +278,8 @@ impl PullReceiver {
         let (ready_tx, ready_rx) = mpsc::channel();
         let dest = args.dest.clone();
         let workers = usize::from(args.workers);
-        let mut config = tcp_receive_config(args.max_bytes, !args.no_delta, true);
+        let mut config =
+            tcp_receive_config(args.max_bytes, !args.no_delta, true, args.sparse_files);
         config.accept_timeout = Duration::from_secs(args.accept_timeout_secs);
         config.idle_timeout = Duration::from_secs(args.idle_timeout_secs);
         let retained = Arc::new(Mutex::new(None));
@@ -378,6 +382,7 @@ impl Drop for PullReceiver {
 
 pub(super) fn run(mut args: PullArgs) -> Result<(), String> {
     let remote = source_target(&args.source)?;
+    validate_receiver_sparse_platform(args.sparse_files)?;
     args.bwlimit_bps = normalize_bwlimit_bps(args.bwlimit_bps)?;
     validate_requested_compression(Transport::Tcp, args.compress)?;
     // A detached/replaced SSH session would outlive the receiver and make
@@ -543,6 +548,7 @@ mod tests {
             "--exclude=--secret",
             "--filter=- *",
             "--no-delta",
+            "--sparse-files",
             "--bwlimit=1234",
         ])
         .unwrap();
@@ -555,6 +561,8 @@ mod tests {
         assert!(filter.is_path_included("keep this file"));
         assert!(!filter.is_path_included("--secret"));
         assert!(!filter.is_path_included("other"));
+        assert!(args.sparse_files);
+        assert!(!argv.iter().any(|arg| arg == "--sparse-files"));
         assert!(argv.iter().any(|arg| arg == "--no-delta"));
         assert!(!argv.iter().any(|arg| arg == "--allow-plaintext"));
         assert_eq!(tunnel.forward_spec, "127.0.0.1:3456:127.0.0.1:2345");

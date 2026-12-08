@@ -500,7 +500,7 @@ struct SendArgs {
     /// and device nodes remain skipped. Disabled by default.
     #[arg(long)]
     allow_special_files: bool,
-    /// Reconstruct long zero runs as filesystem holes on a supported Unix RQ or QUIC receiver.
+    /// Reconstruct long zero runs as filesystem holes on a supported Unix receiver.
     /// For `send`, this is forwarded only to an SSH-bootstrapped receiver.
     #[arg(long)]
     sparse_files: bool,
@@ -712,7 +712,7 @@ struct RecvArgs {
     /// nodes remain skipped. Disabled by default.
     #[arg(long)]
     allow_special_files: bool,
-    /// Reconstruct long zero runs as filesystem holes on a supported Unix RQ or QUIC receiver.
+    /// Reconstruct long zero runs as filesystem holes on a supported Unix receiver.
     #[arg(long)]
     sparse_files: bool,
     /// PEM certificate chain the QUIC receiver presents to senders (quic only).
@@ -1222,16 +1222,12 @@ fn validate_transport_metadata_options(
     transport: Transport,
     preserve_xattrs: bool,
     allow_special_files: bool,
-    sparse_files: bool,
 ) -> Result<(), String> {
     if preserve_xattrs && !matches!(transport, Transport::Rq | Transport::Quic) {
         return Err("--preserve-xattrs requires --transport rq or quic".to_string());
     }
     if allow_special_files && !matches!(transport, Transport::Rq | Transport::Quic) {
         return Err("--allow-special-files requires --transport rq or quic".to_string());
-    }
-    if sparse_files && !matches!(transport, Transport::Rq | Transport::Quic) {
-        return Err("--sparse-files requires --transport rq or quic".to_string());
     }
     Ok(())
 }
@@ -1246,8 +1242,14 @@ fn validate_receiver_sparse_platform(sparse_files: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn tcp_receive_config(max_bytes: u64, enable_delta: bool, one_shot: bool) -> TransferConfig {
+fn tcp_receive_config(
+    max_bytes: u64,
+    enable_delta: bool,
+    one_shot: bool,
+    sparse_files: bool,
+) -> TransferConfig {
     let mut config = tcp_config(max_bytes, enable_delta);
+    config.sparse_files = sparse_files;
     if !one_shot {
         // Delta refresh and commit mutate one destination-wide state tree.
         config.max_active_connections = 1;
@@ -2367,7 +2369,6 @@ fn run_send(mut args: SendArgs) -> Result<(), String> {
         args.transport,
         args.preserve_xattrs,
         args.allow_special_files,
-        args.sparse_files,
     )?;
     validate_requested_bwlimit_transport(args.transport, args.bwlimit_bps)?;
     validate_requested_compression(args.transport, args.compress)?;
@@ -8228,9 +8229,9 @@ fn append_remote_receiver_options(args: &SendArgs, argv: &mut Vec<String>) {
         if args.preserve_xattrs {
             argv.push("--preserve-xattrs".to_string());
         }
-        if args.sparse_files {
-            argv.push("--sparse-files".to_string());
-        }
+    }
+    if args.sparse_files {
+        argv.push("--sparse-files".to_string());
     }
 }
 
@@ -10120,7 +10121,6 @@ fn run_recv(mut args: RecvArgs, persistent: bool) -> Result<(), String> {
         args.transport,
         args.preserve_xattrs,
         args.allow_special_files,
-        args.sparse_files,
     )?;
     validate_receiver_sparse_platform(args.sparse_files)?;
     if args.allow_unauthenticated_delta_sidecar {
@@ -10174,7 +10174,8 @@ fn run_recv(mut args: RecvArgs, persistent: bool) -> Result<(), String> {
             "atp recv/serve --transport auto is sender-only; choose tcp, rq, or quic".to_string(),
         ),
         Transport::Tcp => {
-            let mut cfg = tcp_receive_config(args.max_bytes, !args.no_delta, one_shot);
+            let mut cfg =
+                tcp_receive_config(args.max_bytes, !args.no_delta, one_shot, args.sparse_files);
             cfg.accept_timeout = recv_listen_timeout(&args)?;
             runtime.block_on(runtime.handle().spawn(async move {
                 let cx = Cx::current().expect("receiver cx");
@@ -11221,6 +11222,38 @@ mod tests {
     }
 
     #[test]
+    fn tcp_sparse_policy_applies_at_the_receiving_endpoint() {
+        for cmd in ["recv", "serve"] {
+            let cli =
+                Cli::try_parse_from(["atp", cmd, "inbox", "--transport=tcp", "--sparse-files"])
+                    .unwrap();
+            let (Command::Recv(args) | Command::Serve(args)) = cli.command else {
+                panic!("expected receiver");
+            };
+            let config = tcp_receive_config(
+                args.max_bytes,
+                !args.no_delta,
+                cmd == "recv",
+                args.sparse_files,
+            );
+            assert!(config.sparse_files);
+            assert!(!tcp_receive_config(args.max_bytes, true, true, false).sparse_files);
+        }
+        let send = SendArgs::try_parse_from([
+            "send",
+            "image",
+            "peer:/inbox",
+            "--transport=tcp",
+            "--sparse-files",
+        ])
+        .unwrap();
+        let mut argv = Vec::new();
+        append_remote_receiver_options(&send, &mut argv);
+        assert_eq!(argv, ["--sparse-files"]);
+        assert!(validate_send_sparse_delivery(send.sparse_files, false).is_err());
+    }
+
+    #[test]
     fn rq_and_quic_metadata_cli_flags_are_opt_in_and_transport_scoped() {
         let send = Cli::try_parse_from([
             "atp",
@@ -11331,9 +11364,9 @@ mod tests {
         assert!(policy.preserve_timestamps);
         assert!(policy.preserve_extended_attributes);
         assert!(!selected_cli_opt_in_metadata_policy(false).preserve_extended_attributes);
-        validate_transport_metadata_options(Transport::Quic, true, true, true)
+        validate_transport_metadata_options(Transport::Quic, true, true)
             .expect("QUIC accepts explicit metadata options");
-        validate_transport_metadata_options(Transport::Rq, true, true, true)
+        validate_transport_metadata_options(Transport::Rq, true, true)
             .expect("RQ accepts explicit xattr, special-file, and sparse policies");
         let rq_options = rq_receive_options(true, true);
         assert!(rq_options.allow_special_files());
@@ -11342,17 +11375,13 @@ mod tests {
         assert!(!rq_defaults.allow_special_files());
         assert!(!rq_defaults.sparse_files());
         for transport in [Transport::Tcp, Transport::Auto] {
-            let error = validate_transport_metadata_options(transport, true, false, false)
+            let error = validate_transport_metadata_options(transport, true, false)
                 .expect_err("transport must reject unsupported xattr policy");
             assert!(error.contains("--preserve-xattrs"));
             assert!(error.contains("requires --transport rq or quic"));
-            let error = validate_transport_metadata_options(transport, false, true, false)
+            let error = validate_transport_metadata_options(transport, false, true)
                 .expect_err("transport must reject unsupported special-file policy");
             assert!(error.contains("--allow-special-files"));
-            assert!(error.contains("requires --transport rq or quic"));
-            let error = validate_transport_metadata_options(transport, false, false, true)
-                .expect_err("transport must reject unsupported sparse policy");
-            assert!(error.contains("--sparse-files"));
             assert!(error.contains("requires --transport rq or quic"));
         }
 
@@ -12710,11 +12739,11 @@ mod tests {
     #[test]
     fn persistent_tcp_receive_serializes_destination_commits() {
         assert_eq!(
-            tcp_receive_config(1024, true, false).max_active_connections,
+            tcp_receive_config(1024, true, false, false).max_active_connections,
             1
         );
         assert_eq!(
-            tcp_receive_config(1024, true, true).max_active_connections,
+            tcp_receive_config(1024, true, true, false).max_active_connections,
             TransferConfig::default().max_active_connections
         );
     }
