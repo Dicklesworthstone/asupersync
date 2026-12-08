@@ -34,8 +34,7 @@ use crate::web::request_region::{
     derive_request_budget,
 };
 use crate::web::sse::{
-    Http1SseResponse, StreamingSse, StreamingSseSource, StreamingSseTransportError,
-    StreamingSseTransportStep, VecSseSource,
+    Http1SseResponse, LiveSseProducer, StreamingSse, StreamingSseSource, VecSseSource,
 };
 use base64::Engine as _;
 use std::future::{Future, poll_fn};
@@ -2697,13 +2696,13 @@ where
     // bound instead of imposing the generic channel's 64 KiB default.
     let max_frame_bytes = std::num::NonZeroUsize::new(stream.event_bytes_limit())
         .unwrap_or(std::num::NonZeroUsize::MIN);
-    let guard = LiveSseCancelGuard::new(stream, cx);
+    let producer = LiveSseProducer::new(stream, cx);
     let mut response = Http1ProducedResponse::chunked_with_max_frame_bytes(
         capacity,
         max_frame_bytes,
         200,
         default_reason(200),
-        move |_producer_cx, sender| produce_live_sse(guard, sender),
+        move |producer_cx, sender| producer.produce(producer_cx, sender),
     );
     for (name, value) in StreamingSse::<VecSseSource>::headers() {
         response = response.with_header(name, value);
@@ -3607,91 +3606,6 @@ fn produced_head_only_response(produced: Http1ProducedResponse) -> Result<Respon
         .collect();
     add_connection_close(&mut response);
     Ok(response)
-}
-
-struct LiveSseCancelGuard<S: StreamingSseSource> {
-    stream: StreamingSse<S>,
-    cx: Cx,
-    armed: bool,
-    cancel_request_on_drop: bool,
-}
-
-impl<S: StreamingSseSource> LiveSseCancelGuard<S> {
-    fn new(stream: StreamingSse<S>, cx: Cx) -> Self {
-        Self {
-            stream,
-            cx,
-            armed: true,
-            cancel_request_on_drop: false,
-        }
-    }
-
-    fn arm_transport(&mut self) {
-        self.cancel_request_on_drop = true;
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl<S: StreamingSseSource> Drop for LiveSseCancelGuard<S> {
-    fn drop(&mut self) {
-        if self.armed {
-            if self.cancel_request_on_drop {
-                self.stream.cancel_for_disconnect(&self.cx);
-            } else {
-                self.stream.cancel_for_server_abort();
-            }
-        }
-    }
-}
-
-async fn produce_live_sse<S>(
-    mut guard: LiveSseCancelGuard<S>,
-    mut sender: OutgoingBodySender,
-) -> Result<OutgoingBodySender, HttpError>
-where
-    S: StreamingSseSource,
-{
-    guard.arm_transport();
-    loop {
-        // br-asupersync-sse7kp2: the live step is heartbeat-aware when the
-        // stream sets a heartbeat_interval (and its source overrides
-        // poll_next_event to idle), and is otherwise identical to
-        // send_next_h1_chunk.
-        match guard
-            .stream
-            .send_next_h1_chunk_live(&guard.cx, &mut sender)
-            .await
-        {
-            Ok(StreamingSseTransportStep::Sent { .. }) => {}
-            Ok(StreamingSseTransportStep::Complete) => {
-                if !sender.is_finished() {
-                    return Err(HttpError::BodyChannelClosed);
-                }
-                guard.disarm();
-                return Ok(sender);
-            }
-            Err(error) => {
-                // A source-side failure must not cancel the body receiver's
-                // context before it drains frames already committed to the
-                // bounded channel. Transport-side errors have already
-                // cancelled through `handle_h1_transport_error`; source
-                // cleanup is idempotent in either case.
-                guard.stream.cancel_for_server_abort();
-                guard.disarm();
-                return Err(live_sse_transport_error(error));
-            }
-        }
-    }
-}
-
-fn live_sse_transport_error(error: StreamingSseTransportError) -> HttpError {
-    match error {
-        StreamingSseTransportError::Transport(error) => error,
-        StreamingSseTransportError::Stream(error) => HttpError::Io(std::io::Error::other(error)),
-    }
 }
 
 #[cfg(test)]

@@ -43,6 +43,91 @@ fn body_has_no_more_data_after_cancel<B>(frame: Option<Result<Frame<B>, HttpErro
     matches!(frame, None | Some(Err(HttpError::BodyCancelled)))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+mod deferred_live_sse_drop_tests {
+    use super::*;
+    use std::panic::{AssertUnwindSafe, catch_unwind, panic_any};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct Counts {
+        polls: AtomicUsize,
+        cancels: AtomicUsize,
+        source_drops: AtomicUsize,
+        payload_drops: AtomicUsize,
+    }
+
+    struct CancelPanic(Arc<Counts>);
+
+    impl Drop for CancelPanic {
+        fn drop(&mut self) {
+            self.0.payload_drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct PanicOnCancelSource(Arc<Counts>);
+
+    impl StreamingSseSource for PanicOnCancelSource {
+        fn next_event(&mut self, _cx: &Cx) -> Result<Option<SseEvent>, StreamingSseError> {
+            self.0.polls.fetch_add(1, Ordering::SeqCst);
+            Ok(None)
+        }
+
+        fn cancel(&mut self) {
+            self.0.cancels.fetch_add(1, Ordering::SeqCst);
+            panic_any(CancelPanic(Arc::clone(&self.0)));
+        }
+    }
+
+    impl Drop for PanicOnCancelSource {
+        fn drop(&mut self) {
+            self.0.source_drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn prestart_drop_preserves_cancel_panic_and_retires_source_once() {
+        let counts = Arc::new(Counts::default());
+        let producer = LiveSseProducer::deferred(StreamingSse::from_source(PanicOnCancelSource(
+            Arc::clone(&counts),
+        )));
+
+        let payload = catch_unwind(AssertUnwindSafe(|| drop(producer)))
+            .expect_err("the cancellation callback panic remains observable");
+
+        assert!(payload.is::<CancelPanic>());
+        assert_eq!(counts.polls.load(Ordering::SeqCst), 0);
+        assert_eq!(counts.cancels.load(Ordering::SeqCst), 1);
+        assert_eq!(counts.source_drops.load(Ordering::SeqCst), 1);
+        assert_eq!(counts.payload_drops.load(Ordering::SeqCst), 0);
+        drop(payload);
+        assert_eq!(counts.payload_drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn handler_unwind_discards_cancel_payload_and_preserves_primary_panic() {
+        let counts = Arc::new(Counts::default());
+
+        let payload = catch_unwind(AssertUnwindSafe(|| {
+            let _producer = LiveSseProducer::deferred(StreamingSse::from_source(PanicOnCancelSource(
+                Arc::clone(&counts),
+            )));
+            panic!("primary handler panic");
+        }))
+        .expect_err("the original handler panic remains observable");
+
+        assert_eq!(
+            payload.downcast_ref::<&'static str>(),
+            Some(&"primary handler panic")
+        );
+        assert_eq!(counts.polls.load(Ordering::SeqCst), 0);
+        assert_eq!(counts.cancels.load(Ordering::SeqCst), 1);
+        assert_eq!(counts.source_drops.load(Ordering::SeqCst), 1);
+        assert_eq!(counts.payload_drops.load(Ordering::SeqCst), 1);
+    }
+}
+
 // ================================================================
 // SseEvent serialization
 // ================================================================

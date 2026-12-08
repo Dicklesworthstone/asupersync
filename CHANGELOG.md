@@ -112,6 +112,13 @@ artifacts.
 
 ### Added
 
+- **Live SSE from HTTP/1 and HTTP/2 Router handlers.**
+  `Http1StreamResponder::sse` and `Http2StreamResponder::sse` connect
+  `StreamingSse` sources to request-owned response producers. The shared
+  driver preserves idle heartbeats, bounded frame queues, event accounting,
+  and cancellation cleanup. Sources remain unpolled until response admission;
+  suppressed or rejected plans cancel their source without starting a
+  producer. HTTP/2 uses SSE headers without HTTP/1 hop-by-hop fields.
 - **Registry-backed managed GenServers.**
   `Cx::spawn_managed_gen_server_with_registry` acquires a generation's name
   before its factory runs and retains the lease through owned cleanup.

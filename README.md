@@ -774,8 +774,34 @@ upgrade authoring is provided separately
 by `web::websocket::WebSocketUpgrade`. The SSE lane is proof-backed:
 `Sse` finite bounded batch responses, plus a `StreamingSse` pull API carrying a
 request-region E2E proof and an HTTP/1 transport drain proof
-(`tests/e2e_web.rs` streaming artifact rows). It is not an
-axum/warp/tower-http-compatible framework: handlers operate on Asupersync's
+(`tests/e2e_web.rs` streaming artifact rows).
+
+Live SSE can also be authored inside Router handlers with
+`Http1StreamResponder::sse` or `Http2StreamResponder::sse`. Pass a
+`StreamingSse` and a nonzero frame capacity; the existing produced-handler
+adapter and listener retain ownership of the request, source, bounded body
+channel, and terminal response. The source is first polled under the
+listener's request context, after the final response head is admitted.
+Configured idle heartbeats, event-size and total-event-byte limits, and
+backpressure use the same SSE source state machine as the direct HTTP/1
+server. Middleware can inspect and decorate the returned response head.
+HTTP/2 responses omit the HTTP/1 `Connection` header. Suppressed `HEAD`
+responses and rejected plans cancel and drop their unpolled sources without
+starting a producer or cancelling the caller's context.
+
+```rust,ignore
+async fn events(responder: Http2StreamResponder) -> Response {
+    responder.sse(
+        StreamingSse::from_source(source())
+            .max_event_bytes(16 * 1024)
+            .heartbeat_interval(Some(Duration::from_secs(15))),
+        NonZeroUsize::new(4).unwrap(),
+    )
+}
+// Mount with an AsyncCxFnHandler wrapper and the H2 produced-handler adapter.
+```
+
+This is not an axum/warp/tower-http-compatible framework: handlers operate on Asupersync's
 lightweight `Request` / `Response` types, middleware wraps the local `Handler`
 trait rather than Tower layers, async handlers use explicit `Cx`-aware wrappers,
 and protocol-specific ingress/egress limits remain explicit. Treat this as

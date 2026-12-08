@@ -29,6 +29,7 @@
 
 use std::collections::VecDeque;
 use std::fmt::{self, Write};
+use std::future::Future;
 use std::num::NonZeroUsize;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -38,9 +39,64 @@ use crate::cx::Cx;
 use crate::http::h1::codec::HttpError;
 use crate::http::h1::stream::{OutgoingBodySender, StreamingResponse};
 use crate::http::h1::types as h1_types;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::http::h2::listener::Http2BodySender;
 use crate::time::{timeout, wall_now};
 
 use super::response::{IntoResponse, Response, StatusCode};
+
+/// The existing body senders retain ownership of capacity and terminal framing.
+/// This private interface only shares SSE's prepare/send/commit discipline.
+pub(crate) trait SseBodySender: Send {
+    fn send_bytes<'a>(
+        &'a mut self,
+        cx: &'a Cx,
+        bytes: Bytes,
+    ) -> impl Future<Output = Result<(), HttpError>> + Send + 'a;
+
+    fn finish(&mut self, cx: &Cx) -> Result<(), HttpError>;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn is_finished(&self) -> bool;
+}
+
+impl SseBodySender for OutgoingBodySender {
+    fn send_bytes<'a>(
+        &'a mut self,
+        cx: &'a Cx,
+        bytes: Bytes,
+    ) -> impl Future<Output = Result<(), HttpError>> + Send + 'a {
+        OutgoingBodySender::send_bytes(self, cx, bytes)
+    }
+
+    fn finish(&mut self, cx: &Cx) -> Result<(), HttpError> {
+        OutgoingBodySender::finish(self, cx)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn is_finished(&self) -> bool {
+        OutgoingBodySender::is_finished(self)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SseBodySender for Http2BodySender {
+    fn send_bytes<'a>(
+        &'a mut self,
+        cx: &'a Cx,
+        bytes: Bytes,
+    ) -> impl Future<Output = Result<(), HttpError>> + Send + 'a {
+        Http2BodySender::send_bytes(self, cx, bytes)
+    }
+
+    fn finish(&mut self, cx: &Cx) -> Result<(), HttpError> {
+        Http2BodySender::finish(self, cx)
+    }
+
+    fn is_finished(&self) -> bool {
+        Http2BodySender::is_finished(self)
+    }
+}
 
 // ─── SseEvent ────────────────────────────────────────────────────────────────
 
@@ -445,6 +501,130 @@ impl<S> Http1SseResponse<S> {
     }
 }
 
+/// One source owner shared by the dedicated H1 listener and Router producers.
+/// A deferred plan owns no request context until the transport starts it.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct LiveSseProducer<S: StreamingSseSource> {
+    stream: StreamingSse<S>,
+    cx: Option<Cx>,
+    armed: bool,
+    cancel_request_on_drop: bool,
+    protect_cancel_panic: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<S: StreamingSseSource> LiveSseProducer<S> {
+    /// Preserve the dedicated H1 listener's original request context and
+    /// cancellation behavior while sharing its producer implementation.
+    pub(crate) fn new(stream: StreamingSse<S>, cx: Cx) -> Self {
+        Self {
+            stream,
+            cx: Some(cx),
+            armed: true,
+            cancel_request_on_drop: false,
+            protect_cancel_panic: false,
+        }
+    }
+
+    /// Suppression, rejected registration and an unpolled producer may cancel
+    /// the source, but have no authority to cancel the handler's context.
+    pub(crate) fn deferred(stream: StreamingSse<S>) -> Self {
+        Self {
+            stream,
+            cx: None,
+            armed: true,
+            cancel_request_on_drop: false,
+            protect_cancel_panic: true,
+        }
+    }
+
+    pub(crate) async fn produce<T: SseBodySender>(
+        mut self,
+        producer_cx: Cx,
+        mut sender: T,
+    ) -> Result<T, HttpError> {
+        if self.cx.is_none() {
+            self.cx = Some(producer_cx);
+        }
+        self.cancel_request_on_drop = true;
+        loop {
+            let cx = self.cx.as_ref().expect("started SSE producer has a context");
+            match self.stream.send_next_chunk_live(cx, &mut sender).await {
+                Ok(StreamingSseTransportStep::Sent { .. }) => {}
+                Ok(StreamingSseTransportStep::Complete) => {
+                    if !sender.is_finished() {
+                        return Err(HttpError::BodyChannelClosed);
+                    }
+                    self.armed = false;
+                    return Ok(sender);
+                }
+                Err(error) => {
+                    // Preserve committed-frame drain: a source error must not
+                    // cancel the body receiver before it sends queued DATA.
+                    // Transport failures already cancel the request context.
+                    self.stream.cancel_for_server_abort();
+                    self.armed = false;
+                    return Err(match error {
+                        StreamingSseTransportError::Transport(error) => error,
+                        StreamingSseTransportError::Stream(error) => {
+                            HttpError::Io(std::io::Error::other(error))
+                        }
+                    });
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<S: StreamingSseSource> Drop for LiveSseProducer<S> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if !self.protect_cancel_panic {
+            if self.cancel_request_on_drop {
+                self.stream.cancel_for_disconnect(
+                    self.cx.as_ref().expect("started SSE producer has a context"),
+                );
+            } else {
+                self.stream.cancel_for_server_abort();
+            }
+            return;
+        }
+
+        // Router plans can be discarded while a handler is already unwinding.
+        // Close source state before its callback, complete any started request
+        // cancellation, and preserve the first panic without a double unwind.
+        let mut panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.stream.cancel_for_server_abort();
+        }))
+        .err();
+        if self.cancel_request_on_drop {
+            let cancelled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.cx
+                    .as_ref()
+                    .expect("started SSE producer has a context")
+                    .set_cancel_requested(true);
+            }));
+            if let Err(payload) = cancelled {
+                if panic.is_none() {
+                    panic = Some(payload);
+                } else {
+                    let _ = crate::runtime::blocking_pool::discard_panic_payload(payload);
+                }
+            }
+        }
+        if let Some(payload) = panic {
+            if std::thread::panicking() {
+                let _ = crate::runtime::blocking_pool::discard_panic_payload(payload);
+            } else {
+                std::panic::resume_unwind(payload);
+            }
+        }
+    }
+}
+
 impl StreamingSse<VecSseSource> {
     /// Create a streaming SSE response from a finite event list.
     #[must_use]
@@ -675,6 +855,16 @@ impl<S: StreamingSseSource> StreamingSse<S> {
         sender: &mut OutgoingBodySender,
         heartbeat_interval: Duration,
     ) -> Result<StreamingSseTransportStep, StreamingSseTransportError> {
+        self.send_next_chunk_with_heartbeat(cx, sender, heartbeat_interval)
+            .await
+    }
+
+    async fn send_next_chunk_with_heartbeat<T: SseBodySender>(
+        &mut self,
+        cx: &Cx,
+        sender: &mut T,
+        heartbeat_interval: Duration,
+    ) -> Result<StreamingSseTransportStep, StreamingSseTransportError> {
         let now = cx.timer_driver().map_or_else(wall_now, |timer| timer.now());
         let prepared = timeout(
             now,
@@ -685,17 +875,17 @@ impl<S: StreamingSseSource> StreamingSse<S> {
 
         match prepared {
             // No event within the interval → keep-alive heartbeat.
-            Err(_elapsed) => self.send_h1_heartbeat(cx, sender).await,
-            Ok(prepared) => self.send_prepared_h1_chunk(cx, sender, prepared).await,
+            Err(_elapsed) => self.send_heartbeat(cx, sender).await,
+            Ok(prepared) => self.send_prepared_chunk(cx, sender, prepared).await,
         }
     }
 
     /// Finish the body at stream completion, or commit the prepared event
     /// (as [`send_next_h1_chunk`](Self::send_next_h1_chunk) commits it).
-    async fn send_prepared_h1_chunk(
+    async fn send_prepared_chunk<T: SseBodySender>(
         &mut self,
         cx: &Cx,
-        sender: &mut OutgoingBodySender,
+        sender: &mut T,
         prepared: Result<bool, StreamingSseError>,
     ) -> Result<StreamingSseTransportStep, StreamingSseTransportError> {
         match prepared {
@@ -714,7 +904,7 @@ impl<S: StreamingSseSource> StreamingSse<S> {
                     &self
                         .pending_event_chunk
                         .as_ref()
-                        .expect("prepared event remains pending until H1 commit")
+                        .expect("prepared event remains pending until body commit")
                         .bytes,
                 );
                 let bytes = body_bytes.len();
@@ -754,16 +944,24 @@ impl<S: StreamingSseSource> StreamingSse<S> {
         cx: &Cx,
         sender: &mut OutgoingBodySender,
     ) -> Result<StreamingSseTransportStep, StreamingSseTransportError> {
+        self.send_next_chunk_live(cx, sender).await
+    }
+
+    async fn send_next_chunk_live<T: SseBodySender>(
+        &mut self,
+        cx: &Cx,
+        sender: &mut T,
+    ) -> Result<StreamingSseTransportStep, StreamingSseTransportError> {
         match self.heartbeat_interval {
             Some(interval) => {
-                self.send_next_h1_chunk_with_heartbeat(cx, sender, interval)
+                self.send_next_chunk_with_heartbeat(cx, sender, interval)
                     .await
             }
             None => {
                 let prepared =
                     std::future::poll_fn(|task_cx| self.poll_prepare_next_event_chunk(cx, task_cx))
                         .await;
-                self.send_prepared_h1_chunk(cx, sender, prepared).await
+                self.send_prepared_chunk(cx, sender, prepared).await
             }
         }
     }
@@ -779,6 +977,14 @@ impl<S: StreamingSseSource> StreamingSse<S> {
         &mut self,
         cx: &Cx,
         sender: &mut OutgoingBodySender,
+    ) -> Result<StreamingSseTransportStep, StreamingSseTransportError> {
+        self.send_heartbeat(cx, sender).await
+    }
+
+    async fn send_heartbeat<T: SseBodySender>(
+        &mut self,
+        cx: &Cx,
+        sender: &mut T,
     ) -> Result<StreamingSseTransportStep, StreamingSseTransportError> {
         // Do not write a heartbeat after the stream has completed. Writing
         // into the finished channel would turn a clean completion into a

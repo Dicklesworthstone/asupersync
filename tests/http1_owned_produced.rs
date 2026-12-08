@@ -27,7 +27,9 @@ use asupersync::net::TcpStream;
 use asupersync::runtime::{JoinError, RootDrainOutcome, RuntimeBuilder};
 use asupersync::server::shutdown::ShutdownSignal;
 use asupersync::types::CancelReason;
+use asupersync::web::middleware::RequestIdLayer;
 use asupersync::web::sse::{SseEvent, StreamingSse, StreamingSseError, StreamingSseSource};
+use asupersync::web::{AsyncCxFnHandler1, Http1StreamResponder, MethodRouter, Router, get};
 use std::future::{Future, poll_fn};
 use std::io::{self, Write};
 use std::num::NonZeroUsize;
@@ -173,6 +175,17 @@ fn pair(head: &[u8]) -> (Socket, TcpStream, Arc<Wire>) {
 async fn response(peer: &mut TcpStream) -> String {
     let mut bytes = Vec::new();
     peer.read_to_end(&mut bytes).await.unwrap();
+    String::from_utf8(bytes).unwrap()
+}
+
+async fn through_wire_event(peer: &mut TcpStream, event: &[u8]) -> String {
+    let mut bytes = Vec::new();
+    let mut buffer = [0_u8; 1024];
+    while !bytes.windows(event.len()).any(|window| window == event) {
+        let count = peer.read(&mut buffer).await.unwrap();
+        assert_ne!(count, 0, "SSE connection ended before the expected event");
+        bytes.extend_from_slice(&buffer[..count]);
+    }
     String::from_utf8(bytes).unwrap()
 }
 
@@ -720,7 +733,6 @@ struct Source {
     waker: Option<Waker>,
     cancelled: Arc<AtomicUsize>,
     dropped: Arc<AtomicUsize>,
-    wire: Arc<Wire>,
 }
 
 impl StreamingSseSource for Source {
@@ -748,12 +760,10 @@ impl StreamingSseSource for Source {
         {
             self.waker = Some(task.waker().clone());
         }
-        // The source can park after queuing an event but before the transport
-        // writes it. Require the actual wire event as well as source Pending
-        // before the test cancels the connection.
-        if self.wire.text().contains("data:owned event\n\n")
-            && let Some(ready) = self.ready.take()
-        {
+        // A source can park before the writer emits its queued event. Report
+        // that real Pending independently; the client separately reads the
+        // wire event before cancellation, without assuming a writer wakeup.
+        if let Some(ready) = self.ready.take() {
             ready.send_blocking(cx.clone()).unwrap();
         }
         Poll::Pending
@@ -782,7 +792,6 @@ async fn sse_source_and_terminal_follow_request_retirement(cx: Cx) {
         let dropped = Arc::new(AtomicUsize::new(0));
         let source_cancelled = Arc::clone(&cancelled);
         let source_dropped = Arc::clone(&dropped);
-        let source_wire = Arc::clone(&wire);
         let shutdown = ShutdownSignal::new();
         let server = Http1StreamingServer::with_config_sse(
             move |request_cx: Cx, _request: StreamingServerRequest| {
@@ -790,7 +799,6 @@ async fn sse_source_and_terminal_follow_request_retirement(cx: Cx) {
                 let (cleanup, ready) = setup.lock().unwrap().take().unwrap();
                 let cancelled = Arc::clone(&source_cancelled);
                 let dropped = Arc::clone(&source_dropped);
-                let wire = Arc::clone(&source_wire);
                 async move {
                     admit_child(&request_cx, cleanup).await;
                     let source = Source {
@@ -801,7 +809,6 @@ async fn sse_source_and_terminal_follow_request_retirement(cx: Cx) {
                         waker: None,
                         cancelled,
                         dropped,
-                        wire,
                     };
                     StreamingSse::from_source(source).into_http1_response(NonZeroUsize::MIN)
                 }
@@ -814,10 +821,12 @@ async fn sse_source_and_terminal_follow_request_retirement(cx: Cx) {
                 move |connection| async move { server.serve_sse_owned(&connection, socket).await },
             )
             .unwrap();
+        let mut received = String::new();
         if idle {
             let source = source_parked.recv(&cx).await.unwrap();
             assert_ne!(source.task_id(), serving.task_id());
             assert_ne!(source.region_id(), cx.region_id());
+            received = through_wire_event(&mut peer, b"data:owned event\n\n").await;
             assert!(shutdown.begin_drain(Duration::from_secs(5)));
             assert!(shutdown.begin_force_close());
         }
@@ -836,7 +845,7 @@ async fn sse_source_and_terminal_follow_request_retirement(cx: Cx) {
         release.send_blocking(()).unwrap();
         let joined = serving.join(&cx).await;
         assert!(!matches!(joined, Err(JoinError::Panicked(_))), "{joined:?}");
-        let received = response(&mut peer).await;
+        received.push_str(&response(&mut peer).await);
         assert!(received.starts_with("HTTP/1.1 200"), "{received:?}");
         assert!(
             received
@@ -853,6 +862,208 @@ async fn sse_source_and_terminal_follow_request_retirement(cx: Cx) {
 #[test]
 fn native_owned_sse_source_and_terminal_follow_request_retirement() {
     native(sse_source_and_terminal_follow_request_retirement);
+}
+
+async fn router_sse_uses_request_owner_and_retires_before_terminal(cx: Cx) {
+    for idle in [false, true] {
+        let (socket, mut peer, wire) = pair(
+            b"GET /events HTTP/1.1\r\nHost: localhost\r\nx-request-id: router-sse\r\n\r\n",
+        );
+        let (cleanup, mut cleanup_parked, release, drops) = gate(&cx);
+        let (ready, mut source_parked) = oneshot::channel();
+        let setup = Arc::new(Mutex::new(Some((cleanup, ready))));
+        let cancelled = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let source_cancelled = Arc::clone(&cancelled);
+        let source_dropped = Arc::clone(&dropped);
+        let router = Router::new()
+            .without_default_trace()
+            .route(
+                "/events",
+                get(AsyncCxFnHandler1::new(
+                    move |request_cx: Cx, responder: Http1StreamResponder| {
+                        assert_task(&request_cx);
+                        let (cleanup, ready) = setup.lock().unwrap().take().unwrap();
+                        let cancelled = Arc::clone(&source_cancelled);
+                        let dropped = Arc::clone(&source_dropped);
+                        async move {
+                            admit_child(&request_cx, cleanup).await;
+                            let source = Source {
+                                request: request_cx,
+                                event: Some(
+                                    SseEvent::default().event("update").data("owned event"),
+                                ),
+                                idle,
+                                ready: Some(ready),
+                                waker: None,
+                                cancelled,
+                                dropped,
+                            };
+                            responder
+                                .sse(StreamingSse::from_source(source), NonZeroUsize::MIN)
+                                .header("x-route", "events")
+                        }
+                    },
+                )),
+            )
+            .layer(RequestIdLayer::new("x-request-id"));
+        let shutdown = ShutdownSignal::new();
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let server = Http1StreamingServer::with_config_produced(
+            router.into_http1_produced_handler(),
+            config(),
+        )
+        .with_shutdown_signal(shutdown.clone())
+        .with_in_flight_requests(Arc::clone(&in_flight));
+        let mut serving = cx
+            .spawn(move |connection| async move {
+                server.serve_produced_owned(&connection, socket).await
+            })
+            .unwrap();
+        let mut received = String::new();
+        if idle {
+            let request = source_parked.recv(&cx).await.unwrap();
+            assert_ne!(request.task_id(), serving.task_id());
+            assert_ne!(request.region_id(), cx.region_id());
+            received = through_wire_event(&mut peer, b"data:owned event\n\n").await;
+            assert!(shutdown.begin_drain(Duration::from_secs(5)));
+            assert!(shutdown.begin_force_close());
+        }
+        cleanup_parked.recv(&cx).await.unwrap();
+        let pending = wire.text();
+        assert!(pending.contains("event:update\ndata:owned event\n\n"));
+        assert!(pending.to_ascii_lowercase().contains("x-route: events"));
+        assert!(pending.to_ascii_lowercase().contains("x-request-id: router-sse"));
+        assert!(!pending.contains("\r\n0\r\n"));
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+        assert_eq!(cancelled.load(Ordering::SeqCst), usize::from(idle));
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        assert_eq!(in_flight.load(Ordering::SeqCst), 1);
+        poll_fn(|task| {
+            assert!(serving.poll_join(task).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        release.send_blocking(()).unwrap();
+        let joined = serving.join(&cx).await;
+        assert!(!matches!(joined, Err(JoinError::Panicked(_))), "{joined:?}");
+        received.push_str(&response(&mut peer).await);
+        assert!(received.starts_with("HTTP/1.1 200"), "{received:?}");
+        assert!(received.to_ascii_lowercase().contains("content-type: text/event-stream"));
+        assert!(received.to_ascii_lowercase().contains("cache-control: no-cache"));
+        assert_eq!(received.ends_with("0\r\n\r\n"), !idle, "{received:?}");
+        assert_eq!(cancelled.load(Ordering::SeqCst), usize::from(idle));
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(wire.dropped.load(Ordering::SeqCst), 1);
+        assert_eq!(in_flight.load(Ordering::SeqCst), 0);
+        assert!(!cx.is_cancel_requested());
+    }
+}
+
+#[test]
+fn native_router_sse_uses_request_owner_and_retires_before_terminal() {
+    native(router_sse_uses_request_owner_and_retires_before_terminal);
+}
+
+struct UnpolledRouterSource {
+    polls: Arc<AtomicUsize>,
+    cancelled: Arc<AtomicUsize>,
+    dropped: Arc<AtomicUsize>,
+    // A live source needs Send, not Sync.
+    next: std::cell::Cell<usize>,
+}
+
+impl StreamingSseSource for UnpolledRouterSource {
+    fn next_event(&mut self, _cx: &Cx) -> Result<Option<SseEvent>, StreamingSseError> {
+        self.polls.fetch_add(1, Ordering::SeqCst);
+        self.next.set(self.next.get() + 1);
+        Ok(Some(SseEvent::default().data("must remain unpolled")))
+    }
+
+    fn cancel(&mut self) {
+        self.cancelled.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl Drop for UnpolledRouterSource {
+    fn drop(&mut self) {
+        self.dropped.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+async fn router_sse_suppressed_or_rejected_head_cancels_unpolled_source(cx: Cx) {
+    for head_only in [true, false] {
+        let request: &[u8] = if head_only {
+            b"HEAD /events HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        } else {
+            b"GET /events HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        };
+        let (socket, mut peer, wire) = pair(request);
+        let polls = Arc::new(AtomicUsize::new(0));
+        let cancelled = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let source_polls = Arc::clone(&polls);
+        let source_cancelled = Arc::clone(&cancelled);
+        let source_dropped = Arc::clone(&dropped);
+        let handler = AsyncCxFnHandler1::new(
+            move |_request: Cx, responder: Http1StreamResponder| {
+                let source = UnpolledRouterSource {
+                    polls: Arc::clone(&source_polls),
+                    cancelled: Arc::clone(&source_cancelled),
+                    dropped: Arc::clone(&source_dropped),
+                    next: std::cell::Cell::new(0),
+                };
+                async move {
+                    let response =
+                        responder.sse(StreamingSse::from_source(source), NonZeroUsize::MIN);
+                    if head_only {
+                        response
+                    } else {
+                        // A handler cannot add conflicting framing to its SSE plan.
+                        response.header("content-length", "1")
+                    }
+                }
+            },
+        );
+        let methods = if head_only {
+            MethodRouter::new().head(handler)
+        } else {
+            get(handler)
+        };
+        let router = Router::new()
+            .without_default_trace()
+            .route("/events", methods);
+        let server = Http1StreamingServer::with_config_produced(
+            router.into_http1_produced_handler(),
+            config(),
+        );
+        let mut serving = cx
+            .spawn(move |connection| async move {
+                server.serve_produced_owned(&connection, socket).await
+            })
+            .unwrap();
+        let state = serving.join(&cx).await.unwrap().unwrap();
+        assert_eq!(state.requests_served, 1);
+        let received = response(&mut peer).await;
+        let expected = if head_only { "HTTP/1.1 200" } else { "HTTP/1.1 500" };
+        assert!(received.starts_with(expected), "{received:?}");
+        assert!(!received.contains("must remain unpolled"));
+        if head_only {
+            assert!(received.ends_with("\r\n\r\n"));
+            assert!(!received.to_ascii_lowercase().contains("transfer-encoding:"));
+        }
+        assert_eq!(polls.load(Ordering::SeqCst), 0);
+        assert_eq!(cancelled.load(Ordering::SeqCst), 1);
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+        assert_eq!(wire.dropped.load(Ordering::SeqCst), 1);
+        assert!(!cx.is_cancel_requested());
+    }
+}
+
+#[test]
+fn native_router_sse_suppressed_or_rejected_head_cancels_unpolled_source() {
+    native(router_sse_suppressed_or_rejected_head_cancels_unpolled_source);
 }
 
 async fn borrowed_legacy_contract(cx: Cx) {

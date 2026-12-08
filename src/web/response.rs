@@ -27,6 +27,8 @@ use crate::http::h2::listener::{Http2BodySender, Http2ProducedResponse};
 
 #[cfg(not(target_arch = "wasm32"))]
 use super::extract::{ExtractionError, FromRequestParts, Request};
+#[cfg(not(target_arch = "wasm32"))]
+use super::sse::{LiveSseProducer, StreamingSse, StreamingSseSource};
 
 #[cfg(not(target_arch = "wasm32"))]
 mod body;
@@ -613,6 +615,48 @@ impl FromRequestParts for Http1StreamResponder {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Http1StreamResponder {
+    /// Serve live Server-Sent Events through this route's bounded producer.
+    ///
+    /// The handler returns an ordinary, middleware-visible response head with
+    /// `text/event-stream` and `no-cache`. Install the Router's produced-response
+    /// adapter on the listener. Source polling starts only after the listener
+    /// admits the response, under its authoritative request context. The
+    /// existing HTTP/1 producer owns chunk framing, backpressure, disconnect
+    /// cancellation and completion after request cleanup.
+    ///
+    /// `capacity` bounds queued event/heartbeat frames; each is limited by
+    /// [`StreamingSse::max_event_bytes`]. One additional event may be prepared
+    /// while a send awaits capacity. Idle sources can opt into
+    /// [`StreamingSse::heartbeat_interval`]. Total event-byte limits and source
+    /// errors retain the stream's existing policy. An incomplete response is
+    /// never turned into a successful EOF.
+    ///
+    /// Suppressed `HEAD` bodies, rejected registration and abandoned plans
+    /// cancel the source without polling it or cancelling the handler context.
+    /// Normal source EOF does not call its cancellation hook. A second
+    /// registration retains the responder's existing fail-closed behavior.
+    #[must_use]
+    pub fn sse<S>(self, stream: StreamingSse<S>, capacity: NonZeroUsize) -> Response
+    where
+        S: StreamingSseSource + Send + 'static,
+    {
+        let max_frame_bytes = NonZeroUsize::new(stream.event_bytes_limit())
+            .unwrap_or(NonZeroUsize::MIN);
+        let producer = LiveSseProducer::deferred(stream);
+        let response = self.chunked_with_max_frame_bytes(
+            StatusCode::OK,
+            capacity,
+            max_frame_bytes,
+            move |cx, sender| producer.produce(cx, sender),
+        );
+        if response.status != StatusCode::OK {
+            return response;
+        }
+        response
+            .header("content-type", "text/event-stream")
+            .header("cache-control", "no-cache")
+    }
+
     /// Register one bounded chunked producer and return its middleware-visible
     /// response head.
     ///
@@ -926,6 +970,48 @@ impl FromRequestParts for Http2StreamResponder {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Http2StreamResponder {
+    /// Serve live Server-Sent Events on one HTTP/2 response stream.
+    ///
+    /// The Router's produced-response adapter keeps ordinary middleware and
+    /// headers visible while the listener owns bounded DATA delivery, flow
+    /// control, stream reset and terminal END_STREAM after request cleanup.
+    /// Source polling uses the authoritative producer context only after
+    /// response admission. A reset cancels this source without borrowing
+    /// another stream's request context.
+    ///
+    /// `capacity` bounds queued frames and the stream's
+    /// [`StreamingSse::max_event_bytes`] sets their byte ceiling. One further
+    /// event may be prepared while a send awaits capacity. Existing heartbeat,
+    /// total event-byte and source-error policies remain in effect. Headers
+    /// include `text/event-stream` and `no-cache`, with no HTTP/1 connection or
+    /// transfer-coding fields.
+    ///
+    /// `HEAD` suppression, rejected registration and an abandoned plan cancel
+    /// the source before polling without cancelling the handler context.
+    /// Normal EOF does not invoke source cancellation; failed production
+    /// cannot publish successful END_STREAM.
+    #[must_use]
+    pub fn sse<S>(self, stream: StreamingSse<S>, capacity: NonZeroUsize) -> Response
+    where
+        S: StreamingSseSource + Send + 'static,
+    {
+        let max_frame_bytes = NonZeroUsize::new(stream.event_bytes_limit())
+            .unwrap_or(NonZeroUsize::MIN);
+        let producer = LiveSseProducer::deferred(stream);
+        let response = self.streaming(
+            StatusCode::OK,
+            capacity,
+            max_frame_bytes,
+            move |cx, sender| producer.produce(cx, sender),
+        );
+        if response.status != StatusCode::OK {
+            return response;
+        }
+        response
+            .header("content-type", "text/event-stream")
+            .header("cache-control", "no-cache")
+    }
+
     /// Register one bounded DATA-frame producer and return its
     /// middleware-visible response head.
     ///
