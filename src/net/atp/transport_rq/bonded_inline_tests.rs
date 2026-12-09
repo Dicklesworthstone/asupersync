@@ -1184,6 +1184,57 @@ async fn run_lab_bonded_datagram_scenario(
         return Err("block zero completed the entry before the late-source E-9 probe".to_string());
     }
 
+    // Block zero completed via FEC even though systematic ESI 10 is still
+    // missing. Feedback must ask only for the unfinished second block.
+    let mut round_blocks =
+        bonded_block_states(&descriptor, &decoders, 0).map_err(|error| error.to_string())?;
+    let replacement = [BondedDonorWindowWeight {
+        donor_index: 0,
+        weight: 1,
+    }];
+    let failed = [BondedDonorWindowWeight {
+        donor_index: 1,
+        weight: 1,
+    }];
+    for state in round_blocks.values_mut() {
+        let old = allocate_bonded_repair_windows(state.geometry, state.repair_cursor, 32, &failed)
+            .map_err(|error| error.to_string())?;
+        state.repair_cursor = old.next_repair_esi;
+        state.outstanding = old.windows;
+    }
+    let plan = plan_bonded_feedback(
+        &mut round_blocks,
+        &decoders,
+        &symbol_set,
+        &replacement,
+        true,
+    )
+    .map_err(|error| error.to_string())?;
+    let needs = plan
+        .needs
+        .get(&0)
+        .ok_or("unfinished block must request feedback")?;
+    let outstanding = &round_blocks[&(0, 1)];
+    let geometry1 = outstanding.geometry;
+    let coverage = symbol_set.block_coverage(geometry1.object_id, 1, outstanding.target_symbols);
+    if plan.deficit_blocks != 1
+        || !round_blocks[&(0, 0)].outstanding.is_empty()
+        || needs.len() != 1
+        || !needs.contains_key(&(0, 1))
+        || outstanding
+            .outstanding
+            .iter()
+            .map(|window| window.symbol_count)
+            .sum::<u32>()
+            != coverage.deficit_symbols
+        || plan.reallocated_symbols != u64::from(32u32.min(coverage.deficit_symbols))
+    {
+        return Err(
+            "bonded feedback requested persisted data or duplicated lost repair windows"
+                .to_string(),
+        );
+    }
+
     let progress = symbol_set.block_progress_metrics(
         geometry.object_id,
         geometry.source_block_number,
@@ -3144,7 +3195,7 @@ fn bonded_receive_tolerates_wrong_key_donor_and_commits_from_honest_donors() {
 /// (c) Two donors, one dies mid-transfer (after round 0 and after
 /// receiving a NeedMore it never serves): the receiver reallocates the
 /// dead donor's outstanding repair windows to the survivor
-/// (reallocate_failed_bonded_repair_windows) and the transfer still
+/// and the transfer still
 /// commits byte-identical.
 #[test]
 fn bonded_receive_survives_donor_death_via_repair_reallocation() {
@@ -3223,7 +3274,7 @@ fn assert_bonded_receive_survives_donor_death(
     // repair-window weight), acknowledges round 0, reads the first
     // NeedMore — and then drops the control connection without serving
     // it, leaving its freshly allocated repair windows outstanding for
-    // reallocate_failed_bonded_repair_windows.
+    // reallocation to the survivor.
     let dying = {
         let descriptor = descriptor.clone();
         let src = src_dir.clone();

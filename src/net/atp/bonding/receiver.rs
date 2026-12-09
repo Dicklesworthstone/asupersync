@@ -850,12 +850,7 @@ impl BondedReceiverSymbolSet {
         sbn: u8,
         target_symbols: u32,
     ) -> BondedBlockCoverage {
-        let accepted_symbols = self
-            .seen
-            .iter()
-            .filter(|key| key.object_id == object_id && key.sbn == sbn)
-            .count()
-            .min(u32::MAX as usize) as u32;
+        let accepted_symbols = self.block_symbol_count(object_id, sbn);
         BondedBlockCoverage {
             object_id,
             sbn,

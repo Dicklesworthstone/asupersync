@@ -31,8 +31,7 @@ use crate::net::atp::bonding::{
     BondedReceiverRetentionPolicy, BondedReceiverSymbolSet, BondedSymbolAuthVerdict,
     BondedSymbolDisposition, BondedSymbolKey, BondingHandshake, BondingReceiverControlPlane,
     EsiWindow, MAX_BONDING_DONORS, allocate_bonded_repair_windows,
-    reallocate_failed_bonded_repair_windows, schedule_bonded_repair_continuation,
-    verify_bonded_symbol_tag,
+    schedule_bonded_repair_continuation, verify_bonded_symbol_tag,
 };
 use crate::net::atp::sdk::{BondedTransferProgress, TransferPhase};
 
@@ -206,7 +205,7 @@ pub struct BondedReceiveReport {
     /// Donor control connections enrolled for this transfer.
     pub enrolled_donors: u32,
     /// Repair symbols whose windows were reallocated from dead donors to
-    /// survivors (`reallocate_failed_bonded_repair_windows`).
+    /// survivors.
     pub reallocated_repair_windows: u64,
     /// Per-donor ingress counters (sorted by donor index; only donors that
     /// delivered at least one datagram appear).
@@ -754,9 +753,20 @@ struct BondedBlockState {
     /// covered by the donors' round-0 budget or an allocated window.
     repair_cursor: u32,
     /// Repair windows allocated in the most recent feedback round. Windows
-    /// held by donors that die are reallocated to survivors
-    /// ([`reallocate_failed_bonded_repair_windows`]).
+    /// held by donors that die are replaced by fresh ESIs at the next
+    /// feedback round, up to the remaining deficit.
     outstanding: Vec<BondedDonorRepairWindow>,
+}
+
+impl BondedBlockState {
+    fn needs_symbols(&self, decoders: &[EntryDecoder]) -> bool {
+        let decoder = &decoders[self.decoder_pos];
+        !decoder.complete
+            && !decoder
+                .source_blocks
+                .get(usize::from(self.geometry.source_block_number))
+                .is_some_and(|block| block.complete)
+    }
 }
 
 fn bonded_block_states(
@@ -1937,7 +1947,7 @@ fn emit_bonded_progress(
     let blocks_remaining = u32::try_from(
         blocks
             .values()
-            .filter(|state| !decoders[state.decoder_pos].complete)
+            .filter(|state| state.needs_symbols(decoders))
             .count(),
     )
     .unwrap_or(u32::MAX);
@@ -2053,7 +2063,7 @@ fn validate_bonded_receiver_udp_endpoints(endpoints: &[SocketAddr]) -> Result<()
 /// feedback loop broadcast to all live donors (C3) as receiver-allocated
 /// disjoint repair windows plus source-first retransmit lists; a donor that
 /// dies mid-transfer has its outstanding windows reallocated to survivors
-/// ([`reallocate_failed_bonded_repair_windows`]). Commit is the single-source
+/// with fresh ESIs. Commit is the single-source
 /// staging → SHA-256 → merkle `verify_and_commit`: a failed transfer writes
 /// nothing to `dest_dir`.
 #[allow(clippy::too_many_arguments)]
@@ -2422,11 +2432,11 @@ pub async fn receive_bonded_with_enrollment_range(
             .filter(|d| !d.complete)
             .map(|d| d.index)
             .collect();
-        // Feedback targets cover only blocks of entries that still need
-        // symbols; completed entries must never re-enter the request plan.
+        // A staged block no longer needs donor symbols even while other
+        // blocks of the same file are still awaiting repair.
         let plan_blocks: Vec<(ObjectId, u8, u32)> = blocks
             .values()
-            .filter(|state| !decoders[state.decoder_pos].complete)
+            .filter(|state| state.needs_symbols(&decoders))
             .map(|state| {
                 (
                     state.geometry.object_id,
@@ -2448,8 +2458,8 @@ pub async fn receive_bonded_with_enrollment_range(
         }
 
         // Live progress snapshot at the round boundary (best-effort; never
-        // blocks or fails the transfer). `blocks_remaining` is the count of
-        // blocks whose owning entry has not yet decoded, and the per-donor
+        // blocks or fails the transfer). `blocks_remaining` counts unfinished
+        // blocks individually, and the per-donor
         // ingress mirrors the terminal report's `donor_ingress`.
         emit_bonded_progress(
             progress.as_ref(),
@@ -2620,162 +2630,22 @@ pub async fn receive_bonded_with_enrollment_range(
             })
             .collect();
 
-        // Rank-deficiency bump: a coverage-complete block inside an incomplete
-        // entry failed a K-exact solve; raise its target so it asks for more.
-        for state in blocks.values_mut() {
-            if decoders[state.decoder_pos].complete {
-                continue;
-            }
-            let coverage = symbol_set.block_coverage(
-                state.geometry.object_id,
-                state.geometry.source_block_number,
-                state.target_symbols,
-            );
-            if coverage.deficit_symbols == 0 {
-                let k = u32::from(state.geometry.source_symbols);
-                state.target_symbols = coverage.accepted_symbols.saturating_add((k / 32).max(2));
-            }
-        }
+        let mut plan = plan_bonded_feedback(
+            &mut blocks,
+            &decoders,
+            &symbol_set,
+            &live_weights,
+            feedback_rounds <= config.source_retransmit_rounds,
+        )?;
+        reallocated_repair_windows =
+            reallocated_repair_windows.saturating_add(plan.reallocated_symbols);
 
-        // C3 aggregate plan: source-first holes, then generic repair deficits.
-        // Holes are computed against the block's true systematic count `K`
-        // (never the rank-bumped coverage target — ESIs >= K are repair-only
-        // and donors fail closed on a "source" request for them); deficits are
-        // computed against the dynamic coverage target.
-        let source_first_need_more = symbol_set.blocks_with_source_holes(
-            blocks
-                .values()
-                .filter(|state| !decoders[state.decoder_pos].complete)
-                .map(|state| {
-                    (
-                        state.geometry.object_id,
-                        state.geometry.source_block_number,
-                        u32::from(state.geometry.source_symbols),
-                    )
-                }),
-        );
-        let need_more = symbol_set.blocks_needing_more(
-            blocks
-                .values()
-                .filter(|state| !decoders[state.decoder_pos].complete)
-                .map(|state| {
-                    (
-                        state.geometry.object_id,
-                        state.geometry.source_block_number,
-                        state.target_symbols,
-                    )
-                }),
-        );
-
-        let mut needs: BTreeMap<u32, BTreeMap<(u32, u8), BondedBlockNeed>> = BTreeMap::new();
-
-        // 1) Reallocate dead donors' outstanding windows to survivors before
-        //    fresh allocation, so their repair budget is never dropped.
-        let mut geometry_by_key: BTreeMap<(u32, u8), BondEntryBlockGeometry> = BTreeMap::new();
-        for state in blocks.values_mut() {
-            let failed: Vec<u32> = state
-                .outstanding
-                .iter()
-                .map(|window| window.donor_index)
-                .filter(|donor_index| !live.contains(donor_index))
-                .collect();
-            let mut next_outstanding = Vec::new();
-            if !failed.is_empty() {
-                let realloc = reallocate_failed_bonded_repair_windows(
-                    state.geometry,
-                    state.repair_cursor,
-                    &state.outstanding,
-                    &failed,
-                    &live_weights,
-                )
-                .map_err(|err| {
-                    RqError::Coding(format!("bonded repair reallocation failed: {err}"))
-                })?;
-                bondtrace!(
-                    "receiver: reallocated dead-donor windows entry={} sbn={} failed={:?} symbols={} next_cursor={}",
-                    state.geometry.entry_index,
-                    state.geometry.source_block_number,
-                    failed,
-                    realloc.allocated_symbol_count(),
-                    realloc.next_repair_esi
-                );
-                state.repair_cursor = realloc.next_repair_esi;
-                reallocated_repair_windows = reallocated_repair_windows
-                    .saturating_add(u64::from(realloc.allocated_symbol_count()));
-                next_outstanding.extend(realloc.windows.iter().copied());
-            }
-            state.outstanding = next_outstanding;
-            geometry_by_key.insert(
-                (
-                    state.geometry.entry_index,
-                    state.geometry.source_block_number,
-                ),
-                state.geometry,
-            );
-        }
-
-        // 2) Fresh disjoint windows for the aggregate coverage deficits.
-        for coverage in &need_more {
-            let Some((&key, _)) = geometry_by_key.iter().find(|(_, geometry)| {
-                geometry.object_id == coverage.object_id
-                    && geometry.source_block_number == coverage.sbn
-            }) else {
-                continue;
-            };
-            let Some(state) = blocks.get_mut(&key) else {
-                continue;
-            };
-            if coverage.deficit_symbols == 0 {
-                continue;
-            }
-            let alloc = allocate_bonded_repair_windows(
-                state.geometry,
-                state.repair_cursor,
-                coverage.deficit_symbols,
-                &live_weights,
-            )
-            .map_err(|err| RqError::Coding(format!("bonded repair allocation failed: {err}")))?;
-            state.repair_cursor = alloc.next_repair_esi;
-            state.outstanding.extend(alloc.windows.iter().copied());
-        }
-
-        // 3) Source-first retransmits, split receiver-side across live donors
-        //    (never by static residue — a dead donor's residue class would
-        //    otherwise be unreachable). Mirrors the single-source
-        //    source-retransmit round budget.
-        if feedback_rounds <= config.source_retransmit_rounds {
-            for holes in &source_first_need_more {
-                let Some(geometry) = geometry_by_key
-                    .values()
-                    .find(|geometry| {
-                        geometry.object_id == holes.object_id
-                            && geometry.source_block_number == holes.sbn
-                    })
-                    .copied()
-                else {
-                    continue;
-                };
-                for (position, &esi) in holes.missing_source_esis.iter().enumerate() {
-                    let donor_index = live[position % live.len()];
-                    bonded_need_entry(&mut needs, donor_index, geometry)
-                        .source_esis
-                        .push(esi);
-                }
-            }
-        }
-        for state in blocks.values() {
-            for window in &state.outstanding {
-                bonded_need_entry(&mut needs, window.donor_index, state.geometry)
-                    .repair_windows
-                    .push(window.esi_window);
-            }
-        }
-
-        // 4) Broadcast: EVERY live donor gets a NeedMore (possibly empty) so
+        // Broadcast: every live donor gets a NeedMore (possibly empty) so
         //    the round marker protocol stays lockstep across the fleet.
         round += 1;
         for conn in conns.iter_mut().filter(|conn| conn.alive) {
-            let donor_blocks: Vec<BondedBlockNeed> = needs
+            let donor_blocks: Vec<BondedBlockNeed> = plan
+                .needs
                 .remove(&conn.donor_index)
                 .map(|by_block| by_block.into_values().collect())
                 .unwrap_or_default();
@@ -2806,10 +2676,103 @@ pub async fn receive_bonded_with_enrollment_range(
             round,
             conns.iter().filter(|conn| conn.alive).count(),
             pending.len(),
-            need_more.len(),
-            source_first_need_more.len()
+            plan.deficit_blocks,
+            plan.source_hole_blocks
         );
     }
+}
+
+#[derive(Default)]
+struct BondedFeedbackPlan {
+    needs: BTreeMap<u32, BTreeMap<(u32, u8), BondedBlockNeed>>,
+    reallocated_symbols: u64,
+    deficit_blocks: usize,
+    source_hole_blocks: usize,
+}
+
+/// Plan a round directly from each unfinished block's decoder and schedule.
+/// The caller supplies the nonempty, ordered list of surviving donors.
+fn plan_bonded_feedback(
+    blocks: &mut BTreeMap<(u32, u8), BondedBlockState>,
+    decoders: &[EntryDecoder],
+    symbol_set: &BondedReceiverSymbolSet,
+    live_weights: &[BondedDonorWindowWeight],
+    request_sources: bool,
+) -> Result<BondedFeedbackPlan, RqError> {
+    let mut plan = BondedFeedbackPlan::default();
+    for state in blocks.values_mut() {
+        if !state.needs_symbols(decoders) {
+            state.outstanding.clear();
+            continue;
+        }
+        let geometry = state.geometry;
+        let k = u32::from(geometry.source_symbols);
+        let coverage = symbol_set.block_coverage(
+            geometry.object_id,
+            geometry.source_block_number,
+            state.target_symbols,
+        );
+        if coverage.deficit_symbols == 0 {
+            // The staged block is still incomplete at this rank. Ask for a
+            // fresh repair window to overcome a K-exact rank deficiency.
+            state.target_symbols = coverage.accepted_symbols.saturating_add((k / 32).max(2));
+        }
+
+        // Count lost assignments against the current deficit. One fresh
+        // allocation covers both replacement and additional demand, without
+        // budgeting failed windows twice or reusing any prior ESI.
+        let deficit = state
+            .target_symbols
+            .saturating_sub(coverage.accepted_symbols);
+        let failed_symbols = state
+            .outstanding
+            .iter()
+            .filter(|window| {
+                !live_weights
+                    .iter()
+                    .any(|donor| donor.donor_index == window.donor_index)
+            })
+            .fold(0u32, |total, window| {
+                total.saturating_add(window.symbol_count)
+            });
+        plan.reallocated_symbols = plan
+            .reallocated_symbols
+            .saturating_add(u64::from(failed_symbols.min(deficit)));
+        state.outstanding.clear();
+        if deficit > 0 {
+            plan.deficit_blocks += 1;
+            let alloc = allocate_bonded_repair_windows(
+                geometry,
+                state.repair_cursor,
+                deficit,
+                live_weights,
+            )
+            .map_err(|err| RqError::Coding(format!("bonded repair allocation failed: {err}")))?;
+            state.repair_cursor = alloc.next_repair_esi;
+            state.outstanding = alloc.windows;
+        }
+        for window in &state.outstanding {
+            bonded_need_entry(&mut plan.needs, window.donor_index, geometry)
+                .repair_windows
+                .push(window.esi_window);
+        }
+
+        if request_sources {
+            // Systematic ESIs are always bounded by K, independent of rank.
+            let holes =
+                symbol_set.block_source_holes(geometry.object_id, geometry.source_block_number, k);
+            if !holes.missing_source_esis.is_empty() {
+                plan.source_hole_blocks += 1;
+            }
+            for (position, esi) in holes.missing_source_esis.into_iter().enumerate() {
+                let donor_index = live_weights[position % live_weights.len()].donor_index;
+                bonded_need_entry(&mut plan.needs, donor_index, geometry)
+                    .source_esis
+                    .push(esi);
+            }
+        }
+    }
+    Ok(plan)
 }
 
 /// Fetch (creating on first use) one donor's per-block need row.
