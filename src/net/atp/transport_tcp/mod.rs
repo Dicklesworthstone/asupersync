@@ -5116,6 +5116,26 @@ pub async fn receive_connection_with_outcome(
     config: TransferConfig,
     peer_id: &str,
 ) -> Result<ReceiveOutcome, TransportError> {
+    receive_stream_with_outcome(cx, stream, peer, dest_dir, config, peer_id).await
+}
+
+/// Receive one ATP transfer over an established reliable duplex byte stream.
+///
+/// The caller owns stream establishment and peer authentication. `peer` is a
+/// diagnostic address for the resulting report. Every protocol frame uses the
+/// configured idle timeout. A completed publication is returned independently
+/// of a subsequent receipt delivery failure in [`ReceiveOutcome::receipt_error`].
+pub async fn receive_stream_with_outcome<S>(
+    cx: &Cx,
+    stream: S,
+    peer: SocketAddr,
+    dest_dir: &Path,
+    config: TransferConfig,
+    peer_id: &str,
+) -> Result<ReceiveOutcome, TransportError>
+where
+    S: AsyncReadExt + AsyncWriteExt + Unpin,
+{
     receive_on_transport_with_outcome(
         cx,
         FrameTransport::new(stream),

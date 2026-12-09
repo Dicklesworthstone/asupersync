@@ -4998,9 +4998,9 @@ fn supplied_duplex_sender_preflights_then_verifies_a_real_transfer() {
             .unwrap();
         runtime.block_on(runtime.handle().spawn(async move {
             let cx = Cx::current().unwrap();
-            receive_on_transport(
+            receive_stream_with_outcome(
                 &cx,
-                FrameTransport::new(receiver),
+                receiver,
                 peer,
                 &dest,
                 merkle_transfer_config(),
@@ -5050,6 +5050,11 @@ fn supplied_duplex_sender_preflights_then_verifies_a_real_transfer() {
         .unwrap();
     assert_eq!(report.peer, peer);
     assert!(report.receipt.sha_ok && report.receipt.merkle_ok);
-    assert!(worker.join().unwrap().unwrap().committed);
+    let outcome = worker.join().unwrap().unwrap();
+    assert!(outcome.report.committed);
+    assert_eq!(outcome.report.transfer_id, report.transfer_id);
+    assert_eq!(outcome.report.peer, peer);
+    assert_eq!(outcome.report.bytes_received, report.bytes_sent);
+    assert!(outcome.receipt_error.is_none());
     assert_eq!(std::fs::read(destination.join("payload")).unwrap(), content);
 }
