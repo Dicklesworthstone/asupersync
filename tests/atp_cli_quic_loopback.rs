@@ -53,8 +53,14 @@ mod checkpoint_cli {
     }
 
     fn command(operation: &str, path: &Path, remote: SocketAddr, ca: &Path, timeout: u64) -> Command {
+        let mut command = bound_command(operation, remote, ca, timeout);
+        command.arg(path);
+        command
+    }
+
+    fn bound_command(operation: &str, remote: SocketAddr, ca: &Path, timeout: u64) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_atp"));
-        command.args(["checkpoint", operation]).arg(path).args([
+        command.args(["checkpoint", operation]).args([
             "--remote", &remote.to_string(),
             "--server-name", "localhost",
             "--peer-id", "checkpoint-cli-test",
@@ -88,6 +94,59 @@ mod checkpoint_cli {
         assert_eq!(prepared["checkpoint"]["source_bytes"], fixture.payload.len());
         assert_eq!(prepared["delivery_uncertain"], false);
         PathBuf::from(prepared["checkpoint"]["directory"].as_str().unwrap())
+    }
+
+    #[test]
+    fn durable_checkpoint_accepts_finite_pipes_and_rejects_oversize_input() {
+        use std::io::Write as _;
+
+        let fixture = fixture("checkpoint_stdin");
+        let remote = "127.0.0.1:1".parse().unwrap();
+        // This subprocess has no source pathname or listening receiver.
+        let run_pipe = |bytes: &[u8], name: &str| {
+            let mut child = bound_command("prepare", remote, &fixture.ca, 10)
+                .args(["--stdin", "--name", name, "--spool-dir"])
+                .arg(&fixture.spool)
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+                .spawn().unwrap();
+            let mut pipe = child.stdin.take().unwrap();
+            let bytes = bytes.to_vec();
+            let writer = std::thread::spawn(move || pipe.write_all(&bytes));
+            let output = wait_with_timeout(child, "prepare piped checkpoint");
+            let write = writer.join().unwrap();
+            if output.status.success() { write.unwrap(); }
+            output
+        };
+        for (name, bytes) in [("empty.bin", &[][..]), ("backup.bin", fixture.payload.as_slice())] {
+            let output = run_pipe(bytes, name);
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            let report = parse_cli_json(&output, "prepared pipe");
+            let directory = PathBuf::from(report["checkpoint"]["directory"].as_str().unwrap());
+            let status = invoke(command("status", &directory, remote, &fixture.ca, 10), "reopen piped checkpoint", true);
+            assert_eq!(status["checkpoint"], report["checkpoint"]);
+            assert_eq!(status["checkpoint"]["source_bytes"], bytes.len());
+            assert_eq!(std::fs::read(directory.join("payload").join(name)).unwrap(), bytes);
+        }
+        let before = std::fs::read_dir(&fixture.spool).unwrap().count();
+        let output = run_pipe(&vec![1u8; 1048577], "too-large.bin");
+        assert!(!output.status.success());
+        assert_eq!(parse_cli_json(&output, "refused pipe")["ok"], false);
+        assert_eq!(std::fs::read_dir(&fixture.spool).unwrap().count(), before);
+
+        // Leave the writer open while waiting for the idle timeout and report.
+        let mut child = bound_command("prepare", remote, &fixture.ca, 1)
+            .args(["--stdin", "--name", "stalled.bin", "--spool-dir"]).arg(&fixture.spool)
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+            .spawn().unwrap();
+        let mut producer = child.stdin.take().unwrap();
+        producer.write_all(b"partial source").unwrap();
+        let output = wait_with_timeout(child, "idle producer that holds the pipe open");
+        drop(producer);
+        assert!(!output.status.success());
+        let refused = parse_cli_json(&output, "idle pipe");
+        assert_eq!(refused["error"]["code"], "source_timeout");
+        assert!(refused.get("shutdown_error").is_none());
+        assert_eq!(std::fs::read_dir(&fixture.spool).unwrap().count(), before);
     }
 
     #[test]

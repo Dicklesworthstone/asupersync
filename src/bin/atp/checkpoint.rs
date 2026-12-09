@@ -13,7 +13,9 @@ use std::num::NonZeroU64;
 use std::path::PathBuf;
 
 #[derive(Args)]
-#[command(after_help = "Each command prints one JSON report. Checkpoints retain complete source bytes; they do not resume at a remote byte offset. Sending may have committed before an acknowledgement was lost. An explicit retry may publish again, so this is not an exactly-once delivery guarantee. Cancel prevents later local attempts and cannot undo a remote publication. Checkpoint directories and their plaintext payloads are retained.")]
+#[command(
+    after_help = "Each command prints one JSON report. Checkpoints retain complete source bytes; they do not resume at a remote byte offset. Sending may have committed before an acknowledgement was lost. An explicit retry may publish again, so this is not an exactly-once delivery guarantee. Cancel prevents later local attempts and cannot undo a remote publication. Checkpoint directories and their plaintext payloads are retained."
+)]
 pub(super) struct CheckpointArgs {
     #[command(subcommand)]
     command: CheckpointCommand,
@@ -22,10 +24,14 @@ pub(super) struct CheckpointArgs {
 #[derive(Subcommand)]
 #[cfg_attr(not(all(unix, feature = "tls")), allow(dead_code))]
 enum CheckpointCommand {
-    /// Retain a complete regular file durably, without contacting the peer.
+    /// Retain a regular file or finite standard input durably, without contacting the peer.
     Prepare {
         /// Regular source file; symlinks and special files are refused.
-        source: PathBuf,
+        #[arg(required_unless_present = "stdin", conflicts_with = "stdin")]
+        source: Option<PathBuf>,
+        /// Consume standard input through EOF, with backpressure and the same byte and idle limits.
+        #[arg(long, requires = "name")]
+        stdin: bool,
         /// Existing private directory for retained plaintext; protect its ancestry.
         #[arg(long, value_name = "DIRECTORY")]
         spool_dir: PathBuf,
@@ -180,12 +186,15 @@ pub(super) fn run(args: CheckpointArgs) -> Result<(), String> {
 mod supported {
     use super::{CheckpointCommand, CommandReport, ConnectionArgs, Failure, Value, json};
     use asupersync::Cx;
+    use asupersync::io::AsyncRead;
     use asupersync::net::atp::protocol::PeerId;
     use asupersync::net::atp::sdk::native::upload::recovery::{
         NativeCheckpointError, NativeCheckpointRetry, NativeCheckpointState,
         NativeCheckpointStatus, NativeUploadCheckpoint,
     };
-    use asupersync::net::atp::sdk::native::{NativeTransferError, NativeUploadOptions};
+    use asupersync::net::atp::sdk::native::{
+        NativeTransferError, NativeUploadError, NativeUploadOptions,
+    };
     use asupersync::net::atp::sdk::{AtpSdk, NativeTransferClient, SessionConfig, TransferPolicy};
     use asupersync::net::atp::transport_quic::native_link::QuicClientTls;
     use asupersync::net::atp::transport_quic::{QuicConfig, SendReport};
@@ -218,12 +227,9 @@ mod supported {
         };
         let server_name = super::super::quic_server_name(options.server_name.clone())
             .map_err(|error| Failure::new("tls_configuration", error))?;
-        let tls = super::super::quic_cli_client_config(
-            roots,
-            pinned_leafs,
-            vec![ATP_QUIC_ALPN.to_vec()],
-        )
-        .map_err(|error| Failure::new("tls_configuration", format!("{error:?}")))?;
+        let tls =
+            super::super::quic_cli_client_config(roots, pinned_leafs, vec![ATP_QUIC_ALPN.to_vec()])
+                .map_err(|error| Failure::new("tls_configuration", format!("{error:?}")))?;
         let timeout = Duration::from_secs(options.timeout_secs);
         let config = QuicConfig {
             // Checkpoints target the same receivers as `atp send --transport quic`.
@@ -270,9 +276,7 @@ mod supported {
         Ok(())
     }
 
-    // Open once, then check the actual descriptor. O_NONBLOCK prevents a FIFO
-    // from parking the CLI before we can refuse its non-regular file type.
-    fn source_file(source: &Path, spool: &Path) -> Result<File, Failure> {
+    fn require_private_spool(spool: &Path) -> Result<(), Failure> {
         require_reportable_directory(spool)?;
         let parent = std::fs::symlink_metadata(spool).map_err(io_failure)?;
         if !parent.is_dir() || parent.permissions().mode() & 0o077 != 0 {
@@ -281,6 +285,12 @@ mod supported {
                 "spool-dir must be an existing private directory (Unix mode 0700)",
             ));
         }
+        Ok(())
+    }
+
+    // Open once, then check the actual descriptor. O_NONBLOCK prevents a FIFO
+    // from parking the CLI before we can refuse its non-regular file type.
+    fn source_file(source: &Path) -> Result<File, Failure> {
         let file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
@@ -369,13 +379,32 @@ mod supported {
     }
 
     pub(super) fn execute(command: CheckpointCommand) -> Result<CommandReport, Failure> {
+        let piped_input = matches!(&command, CheckpointCommand::Prepare { stdin: true, .. });
         let options = command.connection();
         let client = client(options)?;
         let workers = usize::from(options.workers);
-        let source = match &command {
+        let source: Option<Box<dyn AsyncRead + Unpin + Send>> = match &command {
             CheckpointCommand::Prepare {
-                source, spool_dir, ..
-            } => Some(source_file(source, spool_dir)?),
+                source,
+                stdin,
+                spool_dir,
+                ..
+            } => {
+                require_private_spool(spool_dir)?;
+                let reader: Box<dyn AsyncRead + Unpin + Send> = match (source, stdin) {
+                    (Some(path), false) => {
+                        Box::new(asupersync::fs::File::from_std(source_file(path)?))
+                    }
+                    (None, true) => Box::new(asupersync::io::stdin()),
+                    _ => {
+                        return Err(Failure::new(
+                            "invalid_source",
+                            "choose a source file or --stdin",
+                        ));
+                    }
+                };
+                Some(reader)
+            }
             CheckpointCommand::Send { directory, .. }
             | CheckpointCommand::Status { directory, .. }
             | CheckpointCommand::Cancel { directory, .. } => {
@@ -383,14 +412,25 @@ mod supported {
                 None
             }
         };
-        let runtime = super::super::build_runtime(workers)
-            .map_err(|error| Failure::new("runtime", error))?;
+        let runtime =
+            super::super::build_runtime(workers).map_err(|error| Failure::new("runtime", error))?;
         let work: Pin<Box<dyn Future<Output = Result<CommandReport, Failure>> + Send>> =
             Box::pin(async move {
                 let cx = Cx::current().expect("checkpoint runtime context");
                 execute_owned(&cx, client, command, source).await
             });
         let outcome = runtime.block_on(runtime.handle().spawn(work));
+        // The SDK has finished discarding its unpublished spool. A blocking
+        // OS read can still be waiting for a producer that kept stdin open.
+        // This command owns the process; let exit release that read promptly.
+        if piped_input
+            && outcome
+                .as_ref()
+                .is_err_and(|error| error.code == "source_timeout")
+        {
+            runtime.shutdown_background();
+            return outcome;
+        }
         let drained = runtime.shutdown_timeout(Duration::from_secs(10));
         let mut report = match outcome {
             Ok(report) => report,
@@ -413,17 +453,18 @@ mod supported {
         cx: &Cx,
         client: NativeTransferClient,
         command: CheckpointCommand,
-        source: Option<File>,
+        source: Option<Box<dyn AsyncRead + Unpin + Send>>,
     ) -> Result<CommandReport, Failure> {
         match command {
             CheckpointCommand::Prepare {
                 source: path,
+                stdin,
                 spool_dir,
                 name,
                 connection,
             } => {
                 let name = name
-                    .or_else(|| path.file_name()?.to_str().map(str::to_owned))
+                    .or_else(|| path.as_deref()?.file_name()?.to_str().map(str::to_owned))
                     .ok_or_else(|| {
                         Failure::new("invalid_filename", "source requires a portable --name")
                     })?;
@@ -435,10 +476,21 @@ mod supported {
                         cx,
                         connection.remote,
                         options,
-                        asupersync::fs::File::from_std(source.expect("validated source file")),
+                        source.expect("validated checkpoint input"),
                     )
                     .await
-                    .map_err(failure)?;
+                    .map_err(|error| {
+                        if stdin
+                            && matches!(
+                                error,
+                                NativeCheckpointError::Upload(NativeUploadError::SourceTimeout)
+                            )
+                        {
+                            Failure::new("source_timeout", error.to_string())
+                        } else {
+                            failure(error)
+                        }
+                    })?;
                 let cleanup = prepared.cleanup_error.as_ref().map(|error| {
                     json!({
                         "directory": error.directory,
@@ -466,12 +518,12 @@ mod supported {
                 acknowledge_uncertain_attempt,
                 connection,
             } => {
-                let retry = acknowledge_uncertain_attempt.map_or(
-                    NativeCheckpointRetry::Never,
-                    |attempt| NativeCheckpointRetry::AcknowledgeUncertain {
-                        attempt: attempt.get(),
-                    },
-                );
+                let retry =
+                    acknowledge_uncertain_attempt.map_or(NativeCheckpointRetry::Never, |attempt| {
+                        NativeCheckpointRetry::AcknowledgeUncertain {
+                            attempt: attempt.get(),
+                        }
+                    });
                 let attempt = client
                     .send_checkpoint(cx, &directory, connection.remote, retry)
                     .await
