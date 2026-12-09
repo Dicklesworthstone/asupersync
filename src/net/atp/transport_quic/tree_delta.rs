@@ -442,7 +442,10 @@ pub(super) async fn plan(
     let mut digests = Vec::new();
     let mut reusable = BTreeMap::new();
     let mut offset = 0u64;
-    for file in logical_files(manifest)? {
+    let files = logical_files(manifest)?;
+    let wanted_sizes: std::collections::BTreeSet<_> = files.iter().map(|file| file.size).collect();
+    let mut candidates = Vec::new();
+    for file in files {
         cx.checkpoint().map_err(|_| QuicTransportError::Cancelled)?;
         let path = super::quic_join_relative(&baseline, file.rel_path)?;
         super::reject_quic_destination_symlink_prefix(&baseline, &path).await?;
@@ -451,13 +454,24 @@ pub(super) async fn plan(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(io_error(cx, error)),
         };
-        if !metadata.is_file()
-            || metadata.len() != file.size
-            || metadata.len() > config.max_transfer_bytes
-        {
+        let size = metadata.len();
+        if metadata.is_file() && size <= config.max_transfer_bytes && wanted_sizes.contains(&size) {
+            candidates.push((file, path, size));
+        }
+    }
+    // Hash at most one logical tree. Reserve the existing same-size path
+    // optimization first, then look for moved content at other offered paths.
+    // Receiver-only paths are never enumerated or opened.
+    candidates.sort_by_key(|(file, _, size)| file.size != *size);
+    let mut read_budget = manifest.total_bytes;
+    for (file, path, size) in candidates {
+        cx.checkpoint().map_err(|_| QuicTransportError::Cancelled)?;
+        if size > read_budget {
             continue;
         }
-        let (cid, sha) = match read_range(cx, &path, 0, file.size, file.size, &mut buffer).await {
+        read_budget -= size;
+        super::reject_quic_destination_symlink_prefix(&baseline, &path).await?;
+        let (cid, sha) = match read_range(cx, &path, 0, size, size, &mut buffer).await {
             Ok(digest) => digest,
             Err(QuicTransportError::Source(_)) => continue,
             Err(QuicTransportError::Io(error))
@@ -474,11 +488,11 @@ pub(super) async fn plan(
         reusable.entry(cid.to_hex()).or_insert(ReusableRange {
             path,
             offset: 0,
-            size: file.size,
+            size,
         });
         digests.push(EntryDigest {
             rel_path: file.rel_path.to_string(),
-            size: file.size,
+            size,
             content_id: crate::atp::object::ObjectId::content(cid.clone()),
             content_sha256: sha,
         });
@@ -487,10 +501,10 @@ pub(super) async fn plan(
                 QuicTransportError::Control("tree baseline index overflow".to_string())
             })?,
             byte_offset: offset,
-            size_bytes: file.size,
+            size_bytes: size,
             content_id: cid,
         });
-        offset = offset.checked_add(file.size).ok_or_else(|| {
+        offset = offset.checked_add(size).ok_or_else(|| {
             QuicTransportError::Control("tree baseline size overflow".to_string())
         })?;
     }

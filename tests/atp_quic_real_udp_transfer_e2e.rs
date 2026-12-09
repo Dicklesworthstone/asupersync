@@ -2325,6 +2325,34 @@ fn real_udp_quic_tree_delta_reuses_plain_and_packed_files_and_noops() {
     );
 }
 
+/// Rotating a large plain file and two differently sized packed members
+/// leaves all content on the receiver, but at the wrong paths and offsets.
+#[test]
+fn real_udp_quic_tree_delta_rotates_different_size_files_without_payload() {
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let root = src.path().join("tree");
+    let baseline = dst.path().join("tree");
+    let files = write_tree_delta_fixture(&root);
+    write_tree_delta_fixture(&baseline);
+    let names = ["00-large.bin", "small/changed.bin", "small/kept-a.bin"];
+    for (target, previous) in names.iter().zip(names.iter().cycle().skip(1)) {
+        std::fs::copy(root.join(previous), baseline.join(target)).unwrap();
+    }
+    let configs = changed_chunk_configs();
+    let (send, receive, wire_bytes) = run_counted_transfer_with_options(
+        configs.send,
+        configs.recv,
+        &root,
+        dst.path(),
+        QuicSendOptions::new().with_tree_delta(true),
+        QuicReceiveOptions::new().with_tree_delta(true),
+    );
+    assert_tree_delta_reports(&send.unwrap(), &receive.unwrap(), 0);
+    assert_tree_delta_destination(dst.path(), &files);
+    assert!(wire_bytes < DELTA_TEST_CHUNK_BYTES as u64);
+}
+
 #[test]
 fn real_udp_quic_tree_delta_preserves_legacy_peer_fallback() {
     for (sender_tree, receiver_tree) in [(true, false), (false, true)] {

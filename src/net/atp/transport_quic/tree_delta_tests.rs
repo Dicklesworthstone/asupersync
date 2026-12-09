@@ -458,3 +458,39 @@ fn cold_tree_reuses_duplicate_packed_files_without_matching_receiver_content() {
         assert!(selected.resume.is_none());
     }
 }
+
+#[cfg(feature = "tls")]
+#[test]
+fn tree_scan_reserves_budget_for_in_place_matches_before_moved_candidates() {
+    let (scratch, cx, config, prepared) = fixture();
+    let source = scratch.path().join("tree");
+    let dest = scratch.path().join("received");
+    let base = dest.join("tree");
+    std::fs::create_dir_all(&base).unwrap();
+    // Two plausible moved candidates plus the in-place file exceed the
+    // whole tree's byte budget. The in-place match must still be admitted.
+    std::fs::write(base.join("a-large.bin"), vec![0x13; 8192]).unwrap();
+    std::fs::copy(source.join("a-large.bin"), base.join("b-small.bin")).unwrap();
+    std::fs::copy(source.join("c-small.bin"), base.join("c-small.bin")).unwrap();
+    let selected = block_on(plan(&cx, &dest, &config, &prepared.manifest))
+        .unwrap()
+        .unwrap();
+    let mut scanned = 0;
+    for range in selected.reusable.values() {
+        scanned += range.size;
+    }
+    assert!(scanned <= prepared.manifest.total_bytes);
+    assert!(
+        selected
+            .reusable
+            .values()
+            .any(|range| range.path == base.join("c-small.bin"))
+    );
+    assert!(
+        selected
+            .request
+            .missing_chunks
+            .iter()
+            .all(|chunk| chunk.rel_path != "c-small.bin")
+    );
+}
