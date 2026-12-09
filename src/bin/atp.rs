@@ -997,6 +997,10 @@ struct BondPullArgs {
     /// `bond-donate` leg is launched on each.
     #[arg(long, value_delimiter = ',', required = true, value_name = "HOSTS")]
     donors: Vec<String>,
+    /// Require this SHA-256 for a single regular source file before receiver startup.
+    /// The receiver verifies the same descriptor against staged bytes before publication.
+    #[arg(long, value_name = "HEX", value_parser = parse_bond_file_sha256)]
+    expect_file_sha256: Option<String>,
     /// Minimum successful enrollments needed to proceed when other donors are unavailable.
     /// Defaults to all requested donors. After this minimum is met, the receiver gives
     /// the remaining donors one shared --accept-timeout-secs window to join.
@@ -3370,6 +3374,46 @@ fn locked_log_snapshot(log: &Arc<Mutex<String>>) -> String {
 /// function of the source bytes + agreed symbol params, so any donor that
 /// truly holds the bytes can produce it; every other donor and the receiver
 /// then fail closed on any disagreement during enrollment and commit).
+fn parse_bond_file_sha256(value: &str) -> Result<String, String> {
+    if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("expected a 64-digit hexadecimal SHA-256".to_owned());
+    }
+    Ok(value.to_ascii_lowercase())
+}
+
+fn check_bond_file_identity(
+    descriptor: &BondTransferDescriptor,
+    source: &str,
+    expected: &str,
+) -> Result<(), String> {
+    // Portable single-file descriptors for plain files carry no topology
+    // records. In particular a link can have the same data digest as an empty
+    // file; checking the digest alone would accept the wrong kind of object.
+    let name = source.rsplit(['/', '\\']).next().unwrap_or("");
+    let [entry] = descriptor.entries.as_slice() else {
+        return Err("expected exactly one bonded file entry".to_owned());
+    };
+    if descriptor.is_directory
+        || name.is_empty()
+        || descriptor.root_name != name
+        || entry.rel_path != name
+        || entry.index != 0
+        || entry.size != descriptor.total_bytes
+        || !descriptor.metadata.as_ref().is_some_and(|metadata| {
+            metadata.entries.is_empty() && metadata.directories.is_none()
+        })
+    {
+        return Err("expected a portable regular file with the requested name".to_owned());
+    }
+    if entry.sha256_hex != expected {
+        return Err(format!(
+            "bonded file SHA-256 mismatch: expected {expected}, donor declared {}",
+            entry.sha256_hex
+        ));
+    }
+    Ok(())
+}
+
 fn bond_pull_fetch_descriptor(
     args: &BondPullArgs,
     host: &str,
@@ -3425,6 +3469,10 @@ fn bond_pull_fetch_descriptor(
     descriptor
         .validate()
         .map_err(|error| format!("descriptor from {host} is invalid: {error}"))?;
+    if let Some(expected) = &args.expect_file_sha256 {
+        check_bond_file_identity(&descriptor, &args.source, expected)
+            .map_err(|error| format!("descriptor from {host}: {error}"))?;
+    }
     Ok(descriptor)
 }
 
@@ -4169,14 +4217,18 @@ fn run_bond_pull(mut args: BondPullArgs) -> Result<(), String> {
                 chosen_fanout,
                 Some(elapsed),
             );
-            print_json(&serde_json::json!({
+            let mut result = serde_json::json!({
                 "event": "atp_bond_pull", "transport": "rq",
                 "control_advertise": control.to_string(),
                 "transport_preference": args.transport.as_str(),
                 "donor_hosts": donors, "minimum_donors": minimum, "descriptor_host": descriptor_host,
                 "receiver": bond_recv_json(&report, chosen_fanout, Some(elapsed)),
                 "donors": donor_outcomes,
-            }));
+            });
+            if report.committed && let Some(expected) = &args.expect_file_sha256 {
+                result["verified_file_sha256"] = serde_json::json!(expected);
+            }
+            print_json(&result);
             Ok(())
         }
         Err(error) => {
@@ -15745,6 +15797,32 @@ YuX2YYZ2gAU6aNU/up/PediXcN5u\n\
     }
 
     #[test]
+    fn pinned_bond_pull_requires_the_named_regular_file_even_for_an_empty_digest() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("artifact.bin");
+        fs::write(&file, b"").unwrap();
+        let runtime = build_runtime(2).unwrap();
+        let descriptor = bond_test_derive(&runtime, &file);
+        let digest = parse_bond_file_sha256(
+            "E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855",
+        ).unwrap();
+        assert!(check_bond_file_identity(&descriptor, "/srv/artifact.bin", &digest).is_ok());
+        assert!(check_bond_file_identity(&descriptor, "other.bin", &digest).is_err());
+        assert!(check_bond_file_identity(&descriptor, "artifact.bin", &"0".repeat(64)).is_err());
+        assert!(parse_bond_file_sha256(&"g".repeat(64)).is_err());
+        assert!(parse_bond_file_sha256("abcd").is_err());
+        let tree = bond_test_derive(&runtime, temp.path());
+        assert!(check_bond_file_identity(&tree, "artifact.bin", &digest).is_err());
+        #[cfg(unix)]
+        {
+            let link = temp.path().join("alias");
+            std::os::unix::fs::symlink("artifact.bin", &link).unwrap();
+            let alias = bond_test_derive(&runtime, &link);
+            assert!(check_bond_file_identity(&alias, "alias", &digest).is_err());
+        }
+    }
+
+    #[test]
     fn bond_descriptor_derivation_is_deterministic_and_content_addressed() {
         let temp = tempfile::tempdir().expect("temporary directory");
         let root = temp.path().join("payload");
@@ -16186,6 +16264,7 @@ YuX2YYZ2gAU6aNU/up/PediXcN5u\n\
             dest: PathBuf::from("/tmp/dst"),
             donors: vec!["donor@h1".to_string(), "donor@h2".to_string()],
             min_donors: None,
+            expect_file_sha256: None,
             advertise,
             listen,
             udp_bind: None,
