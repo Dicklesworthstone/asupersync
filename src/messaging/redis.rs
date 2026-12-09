@@ -32,6 +32,10 @@ use std::sync::Arc;
 use std::task::Context;
 use std::time::Duration;
 
+#[path = "redis/cluster.rs"]
+mod cluster;
+pub use cluster::{RedisCluster, RedisClusterOptions, redis_cluster_slot};
+
 /// Error type for Redis operations.
 #[derive(Debug)]
 pub enum RedisError {
@@ -2785,7 +2789,10 @@ impl RedisConnection {
                 resp3_push_backlog,
             });
         }
-        let addr = format!("{}:{}", config.host, config.port);
+        let addr = config.host.parse::<std::net::IpAddr>().map_or_else(
+            |_| format!("{}:{}", config.host, config.port),
+            |ip| std::net::SocketAddr::new(ip, config.port).to_string(),
+        );
         let tcp_stream = TcpStream::connect(addr).await?;
 
         let stream = if config.use_tls {
@@ -3372,6 +3379,12 @@ impl RedisClient {
         pool_config: PoolConfig,
     ) -> Result<Self, RedisError> {
         redis_checkpoint(cx)?;
+        Ok(Self::from_config(config, pool_config))
+    }
+
+    // Constructing a pool performs no I/O. Cluster routing uses this same
+    // factory under its node-cache lock, then acquires outside that lock.
+    fn from_config(config: RedisConfig, pool_config: PoolConfig) -> Self {
         let config_for_factory = config.clone();
         let resp3_push_backlog =
             Arc::new(parking_lot::Mutex::new(RedisResp3PushBacklog::default()));
@@ -3385,12 +3398,12 @@ impl RedisClient {
 
         let pool = GenericPool::new(factory, pool_config);
 
-        Ok(Self {
+        Self {
             config,
             pool,
             slot_map: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             resp3_push_backlog,
-        })
+        }
     }
 
     /// Returns the pool configuration used by this client.

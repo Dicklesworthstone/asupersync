@@ -1759,6 +1759,57 @@ was already consumed. An active transaction can still recover through a
 savepoint after a verified recoverable error. Cursor fetch and incremental
 upload failures retain their existing stronger connection-close behavior.
 
+### Redis Cluster Routing
+
+`messaging::redis::RedisCluster` discovers a complete primary-node slot map
+with `CLUSTER SLOTS`, routes commands directly by CRC16/hash tags, and reuses
+bounded per-node connection pools. Callers declare the command's routing keys;
+the client checks every supported key position, including destinations, and
+rejects cross-slot work before sending any command:
+
+```rust,ignore
+use asupersync::messaging::redis::RedisCluster;
+
+let cluster = RedisCluster::connect(&cx, "redis://127.0.0.1:7000").await?;
+cluster.cmd_for_key(
+    &cx, "{user:42}:name", &["SET", "{user:42}:name", "Ada"],
+).await?;
+let values = cluster.cmd_for_keys(
+    &cx,
+    &["{user:42}:name", "{user:42}:email"],
+    &["MGET", "{user:42}:name", "{user:42}:email"],
+).await?;
+```
+
+`MOVED` updates the permanent slot owner; `ASK` sends `ASKING` and exactly one
+command on the same exclusive connection without changing that owner.
+`refresh_slots` atomically replaces a validated topology and can try another
+known node if the seed transport fails. Only definite redirect refusals are
+retried. Cancellation, abandoned futures, framing errors, and uncertain I/O
+outcomes discard the affected transport; a write with an unknown result is
+never automatically replayed. The client creates no background refresh tasks.
+
+`RedisClusterOptions` defaults to 64 lifetime cached endpoints, four
+connections per endpoint, and five redirects per command. The cache includes
+the seed and retains old pools so concurrent calls cannot escape the resource
+bound; recreate the client when endpoint churn reaches its configured limit.
+Pool acquisition and connection limits are configurable. Binary key APIs and
+`redis_cluster_slot` expose the same hash-tag rules. This is an explicit
+command profile: ordinary single-key families and listed same-slot multi-key
+commands are supported; scripts, blocking commands, transactions, Pub/Sub,
+administrative commands, and unknown module commands are refused locally.
+Database zero is required.
+
+Every nonseed TLS endpoint must be authorized with `allow_node`, protecting
+both Redis credentials and any configured TLS client identity. Plaintext
+credential forwarding to other nodes is refused. Discovered endpoints cannot
+be interpreted as Unix socket paths or ambiguous numeric addresses. Existing
+single-node `RedisClient` APIs remain available. Thirteen tests in
+`src/messaging/redis/cluster_tests.rs` include scripted native topology,
+connection reuse, redirect, credential-refusal, and uncertain-write journeys,
+plus 24 parked cancellation/drop scenarios. Those Rust tests have not been
+compiled or executed in the GitHub API landing environment.
+
 ### Blocking Pool Safety Semantics
 
 `src/runtime/blocking_pool.rs` enforces several invariants that matter under cancellation and panic-heavy workloads:

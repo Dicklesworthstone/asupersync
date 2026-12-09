@@ -112,6 +112,14 @@ artifacts.
 
 ### Added
 
+- **Redis Cluster routing with reusable bounded node pools.** The opt-in
+  cluster client discovers and atomically refreshes complete slot maps,
+  checks explicit command keys and hash tags, routes directly to primary
+  owners, and handles bounded MOVED/ASK redirects. Interrupted or uncertain
+  exchanges discard their transports without replaying writes. Lifetime
+  endpoint limits, same-slot admission, exact TLS peer authorization, and
+  plaintext credential-forwarding refusal constrain discovery and reuse.
+
 - **Router handlers for ordinary HTTP/2 tunnels.** `connect_tunnel` registers
   authority-based dispatch with a transport-minted `Http2ConnectTarget`
   extractor, standard middleware, and the existing live body/response
