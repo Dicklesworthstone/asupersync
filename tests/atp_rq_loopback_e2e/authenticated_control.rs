@@ -68,8 +68,8 @@ fn fixture(label: &str) -> (PathBuf, PathBuf, Vec<u8>, Vec<u8>) {
 }
 
 #[derive(Clone)]
-enum RelayAction {
-    Pass,
+enum RelayAction {    Pass,
+    OmitDirectoryReuse,
     Tamper(FrameType),
     Capture(FrameType, Arc<Mutex<Option<Frame>>>),
     Replay(FrameType, Frame),
@@ -78,7 +78,7 @@ enum RelayAction {
 impl RelayAction {
     fn target(&self) -> Option<FrameType> {
         match self {
-            Self::Pass => None,
+            Self::Pass | Self::OmitDirectoryReuse => None,
             Self::Tamper(kind) | Self::Capture(kind, _) | Self::Replay(kind, _) => Some(*kind),
         }
     }
@@ -100,6 +100,12 @@ fn relay_direction(
             while let Some(mut frame) =
                 codec.decode(&mut buffered).map_err(std::io::Error::other)?
             {
+                if matches!(action, RelayAction::OmitDirectoryReuse)
+                    && frame.frame_type() == FrameType::ObjectManifest
+                    && frame.header.extensions.remove(&0x5257).is_some()
+                {
+                    handled.store(true, Ordering::SeqCst);
+                }
                 if action.target() == Some(frame.frame_type())
                     && frame
                         .header
@@ -108,7 +114,7 @@ fn relay_direction(
                     && !handled.swap(true, Ordering::SeqCst)
                 {
                     match &action {
-                        RelayAction::Pass => {}
+                        RelayAction::Pass | RelayAction::OmitDirectoryReuse => {}
                         RelayAction::Capture(_, slot) => {
                             *slot.lock().unwrap() = Some(frame.clone());
                         }
@@ -269,6 +275,62 @@ fn authenticated_tree_requires_capability_and_transfers_packed_members() {
     assert_eq!(std::fs::read(tree.join("first")).unwrap(), first);
     assert_eq!(std::fs::read(tree.join("nested/second")).unwrap(), second);
     assert!(tree.join("nested/empty").is_dir());
+}
+
+#[test]
+fn authenticated_directory_reuse_rechecks_contents_and_negotiates_with_older_peers() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    let dest = dir.path().join("inbox");
+    std::fs::create_dir_all(source.join("nested/empty")).unwrap();
+    std::fs::create_dir(&dest).unwrap();
+    let bytes = vec![0x42; 16385];
+    std::fs::write(source.join("one"), &bytes).unwrap();
+    std::fs::write(source.join("nested/two"), b"second").unwrap();
+    let transfer = || {
+        let (addr, rx) = strict_receiver(dest.clone(), strict_config(0));
+        let send = strict_sender(addr, source.clone(), strict_config(0)).unwrap();
+        let received = rx.join().unwrap().unwrap();
+        assert!(send.receipt.committed && send.receipt.sha_ok && send.receipt.merkle_ok);
+        assert_eq!(received.transfer_id, send.transfer_id);
+        assert_eq!(received.files, 2);
+        assert_eq!(send.files, 2);
+        assert_eq!(send.bytes_sent, received.bytes_received);
+        (send, received)
+    };
+    assert!(transfer().0.symbols_sent > 0);
+    let file = dest.join("source/one");
+    // The link is outside the transfer root; its inode survives a genuine no-op.
+    #[cfg(unix)]
+    std::fs::hard_link(&file, dir.path().join("retained-link")).unwrap();
+    let (repeat, rx) = transfer();
+    assert_eq!(
+        (repeat.bytes_sent, repeat.symbols_sent, rx.symbols_accepted),
+        (0, 0, 0)
+    );
+    assert!(repeat.receipt.committed_paths.is_empty());
+    assert!(rx.committed_paths.contains(&file));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(
+            file.metadata().unwrap().ino(),
+            dir.path().join("retained-link").metadata().unwrap().ino()
+        );
+    }
+    // Old full-manifest senders omit the optional extension and must still
+    // complete. Their strict full-object request is authenticated as before.
+    let (receiver_addr, rx) = strict_receiver(dest.clone(), strict_config(0));
+    let (addr, relay, omitted) = proxy(receiver_addr, RelayAction::OmitDirectoryReuse);
+    let full = strict_sender(addr, source.clone(), strict_config(0)).unwrap();
+    assert!(rx.join().unwrap().unwrap().committed);
+    relay.join().unwrap();
+    assert!(omitted.load(Ordering::SeqCst));
+    assert!(full.symbols_sent > 0);
+    std::fs::write(&file, vec![0x24; bytes.len()]).unwrap();
+    assert!(transfer().0.symbols_sent > 0);
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+    assert!(dest.join("source/nested/empty").is_dir());
 }
 
 #[test]

@@ -1294,7 +1294,8 @@ impl DeferredParentSyncs {
         Ok(())
     }
 
-    fn record_directory_tree(&mut self, path: &Path) {
+    /// Register an existing absolute directory and its ancestry for durable reuse.
+    pub(crate) fn record_directory_tree(&mut self, path: &Path) {
         self.parents.extend(
             path.ancestors()
                 .filter(|ancestor| !ancestor.as_os_str().is_empty())

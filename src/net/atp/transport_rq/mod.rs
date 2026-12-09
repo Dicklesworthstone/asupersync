@@ -63,6 +63,7 @@ pub mod adaptive;
 mod authenticated_control;
 use authenticated_control::{AuthenticatedControl, ControlRole, FULL_OBJECT_CONTROL_V1};
 mod delta_chunks;
+mod tree_noop;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -5000,9 +5001,11 @@ fn validate_rq_delta_request_envelope(
     let delta = manifest.delta_manifest.as_ref();
     let request = &envelope.request;
     if delta.is_none()
-        && (request.mode != DeltaWireMode::FullObject
-            || request.fallback_reason.as_deref() != Some(FULL_OBJECT_CONTROL_V1)
-            || control_source_stream)
+        && (control_source_stream || !match request.mode {
+            DeltaWireMode::FullObject => request.fallback_reason.as_deref() == Some(FULL_OBJECT_CONTROL_V1),
+            DeltaWireMode::AlreadyInSync => tree_noop::supported(manifest),
+            DeltaWireMode::DeltaChunks => false,
+        })
     {
         return Err(RqError::Control(
             "a full-only RQ manifest requires authenticated UDP delivery".into(),
@@ -5046,13 +5049,10 @@ fn validate_rq_delta_request_envelope(
             }
         }
         DeltaWireMode::AlreadyInSync => {
-            let delta = delta.ok_or_else(|| {
-                RqError::Control("AlreadyInSync requires a chunk manifest".into())
-            })?;
-            let expected_shared = u64::try_from(delta.chunks.len()).unwrap_or(u64::MAX);
+            let expected_shared = delta.map_or(0, |delta| u64::try_from(delta.chunks.len()).unwrap_or(u64::MAX));
             if request.fallback_reason.is_some()
                 || request.receiver_merkle_root_hex.as_deref()
-                    != Some(delta.merkle_root_hex.as_str())
+                    != Some(expected_root.as_str())
                 || request.missing_bytes != 0
                 || !request.missing_chunks.is_empty()
                 || request.stale_chunks != 0
@@ -5189,7 +5189,7 @@ fn validate_rq_delta_proof(
         || !proof.receipt.sha_ok
         || !proof.receipt.merkle_ok
         || proof.receipt.bytes_received != 0
-        || proof.receipt.files != 1
+        || proof.receipt.files != tree_noop::file_count(manifest)
         || proof.receipt.symbols_accepted != 0
         || proof.receipt.feedback_rounds != 0
         || proof.receipt.reason.is_some()
@@ -6607,6 +6607,16 @@ pub async fn source_integrity_roots_filtered(
     config: &RqConfig,
     filter: &FilterSet,
 ) -> Result<(String, String), RqError> {
+    let (digests, metadata) = source_integrity_snapshot(cx, source, config, filter).await?;
+    Ok((flat_merkle_root_from_digests(&digests), metadata))
+}
+
+async fn source_integrity_snapshot(
+    cx: &Cx,
+    source: &Path,
+    config: &RqConfig,
+    filter: &FilterSet,
+) -> Result<(Vec<EntryDigest>, String), RqError> {
     cx.checkpoint().map_err(|_| RqError::Cancelled)?;
     let (_, is_directory, mut entries, empty_directories) =
         collect_entries_filtered(source, filter).await?;
@@ -6637,10 +6647,7 @@ pub async fn source_integrity_roots_filtered(
     }
     let metadata = metadata_manifest_from_source_entries(&entries, directories);
     let (_, logical_digests, _pack_tempdir) = pack_small_files(entries, config).await?;
-    Ok((
-        flat_merkle_root_from_digests(&logical_digests),
-        metadata.commitment_hex,
-    ))
+    Ok((logical_digests, metadata.commitment_hex))
 }
 
 fn collect_dir<'a>(
@@ -9968,6 +9975,11 @@ async fn send_path_inner(
         })?;
         let envelope = make_rq_delta_manifest_envelope(context, session, &manifest)?;
         let mut manifest_frame = json_frame(FrameType::ObjectManifest, &envelope)?;
+        let offer_tree_reuse = full_manifest_only && control.expected_merkle_v2().is_some()
+            && tree_noop::supported(&manifest);
+        if offer_tree_reuse {
+            tree_noop::advertise(&mut manifest_frame, context, session, &manifest)?;
+        }
         if offer_delta_chunks {
             delta_chunks::advertise(&mut manifest_frame, context, session, &manifest)?;
         }
@@ -10033,14 +10045,22 @@ async fn send_path_inner(
                 udp_ports = advertised_udp_ports(request.udp_port, &request.udp_ports);
             }
             DeltaWireMode::AlreadyInSync => {
-                validate_rq_delta_source_unchanged_with_merkle(
-                    cx,
-                    &manifest,
-                    &entries,
-                    &config,
-                    control.expected_merkle_v2(),
-                )
-                .await?;
+                if manifest.delta_manifest.is_none() {
+                    if !offer_tree_reuse {
+                        return Err(RqError::Control("receiver selected unoffered directory reuse".into()));
+                    }
+                    let (digests, metadata) = source_integrity_snapshot(cx, source, &config, filter).await?;
+                    if flat_merkle_root_from_digests(&digests) != manifest.merkle_root_hex
+                        || manifest.metadata.as_ref().is_none_or(|m| m.commitment_hex != metadata)
+                    {
+                        return Err(RqError::Integrity("RQ source tree changed before zero-byte completion".into()));
+                    }
+                    merkle::verify_root_v2(&digests, control.expected_merkle_v2()).map_err(rq_merkle_error)?;
+                } else {
+                    validate_rq_delta_source_unchanged_with_merkle(
+                        cx, &manifest, &entries, &config, control.expected_merkle_v2(),
+                    ).await?;
+                }
                 let complete = make_rq_delta_complete(context, session, &manifest)?;
                 let complete_frame = json_frame(FrameType::ObjectComplete, &complete)?;
                 send_delta_control_frame(
@@ -10080,7 +10100,7 @@ async fn send_path_inner(
                 return Ok(SendReport {
                     transfer_id,
                     bytes_sent: 0,
-                    files: 1,
+                    files: receipt.files,
                     symbols_sent: 0,
                     feedback_rounds: 0,
                     merkle_root_hex,
@@ -13098,11 +13118,22 @@ where
             )
             .await?
         } else if options.authenticated_control() && !control_source_stream {
-            DeltaObjectRequest::full(
-                envelope.manifest.merkle_root_hex.clone(),
-                None,
-                FULL_OBJECT_CONTROL_V1,
-            )
+            let mut request = DeltaObjectRequest::full(
+                envelope.manifest.merkle_root_hex.clone(), None, FULL_OBJECT_CONTROL_V1,
+            );
+            if let Some(root) = control.expected_merkle_v2()
+                && tree_noop::supported(&envelope.manifest)
+                && tree_noop::offered(&manifest_frame, context, session, &envelope.manifest)?
+            {
+                // Keep optional filesystem scans inside the sender's control deadline.
+                let inspect = tree_noop::verify_destination(cx, dest_dir, &config, &envelope.manifest, root, false);
+                if let Ok(result) = crate::time::timeout(cx.now(), config.delta_control_timeout / 2, inspect).await
+                    && result?.is_some()
+                {
+                    request = tree_noop::request(&envelope.manifest);
+                }
+            }
+            request
         } else {
             return Err(RqError::Authentication(
                 "a full-only RQ manifest requires authenticated UDP delivery".into(),
@@ -13189,17 +13220,20 @@ where
                     handshake.receiver_nonce,
                     dest_dir,
                 )?;
-                let committed_path = crate::time::timeout(
+                let committed_paths = crate::time::timeout(
                     cx.now(),
                     config.delta_control_timeout,
-                    commit_rq_delta_noop(
-                        cx,
-                        dest_dir,
-                        &config,
-                        &envelope.manifest,
-                        control.expected_merkle_v2(),
-                        &request,
-                    ),
+                    async {
+                        if envelope.manifest.delta_manifest.is_none() {
+                            let root = control.expected_merkle_v2().ok_or_else(|| RqError::Integrity(
+                                "RQ directory reuse lost the negotiated Merkle commitment".into()))?;
+                            tree_noop::verify_destination(cx, dest_dir, &config, &envelope.manifest, root, true)
+                                .await?.ok_or_else(|| RqError::Integrity("RQ destination tree changed before Proof".into()))
+                        } else {
+                            commit_rq_delta_noop(cx, dest_dir, &config, &envelope.manifest,
+                                control.expected_merkle_v2(), &request).await.map(|path| vec![path])
+                        }
+                    },
                 )
                 .await
                 .map_err(|_| {
@@ -13211,7 +13245,7 @@ where
                 let receipt = ReceiveReceipt {
                     committed: true,
                     bytes_received: 0,
-                    files: 1,
+                    files: u32::try_from(committed_paths.len()).unwrap_or(u32::MAX),
                     sha_ok: true,
                     merkle_ok: true,
                     symbols_accepted: 0,
@@ -13224,11 +13258,11 @@ where
                 let report = ReceiveReport {
                     transfer_id: envelope.manifest.transfer_id.clone(),
                     bytes_received: 0,
-                    files: 1,
+                    files: u32::try_from(committed_paths.len()).unwrap_or(u32::MAX),
                     committed: true,
                     symbols_accepted: 0,
                     feedback_rounds: 0,
-                    committed_paths: vec![committed_path],
+                    committed_paths,
                     peer,
                 };
                 let receipt_result = async {
