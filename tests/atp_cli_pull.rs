@@ -56,6 +56,12 @@ if '-G' in options:
           'controlpath none\nforwardx11 no\npermitlocalcommand no\nremotecommand none')
     sys.exit(0)
 remote_command = arguments[separator + 2]
+with audit.joinpath('commands').open('a') as calls:
+    calls.write(remote_command + '\n')
+if mode.startswith('command-'):
+    assert 'ClearAllForwardings=yes' in options, options
+    assert all(x not in options for x in ('-W', '-L', '-D', '-R', '-J')), options
+    assert not remote_command.startswith('powershell.exe ')
 if remote_command.startswith('powershell.exe '):
     audit.joinpath('shell-probe.pid').write_text(str(os.getpid()))
     if mode == 'auto-probe-stall':
@@ -130,7 +136,8 @@ if mode == 'stall':
     while True:
         time.sleep(1)
 
-child = subprocess.Popen(['/bin/sh', '-c', remote_command], stdin=subprocess.DEVNULL)
+child = subprocess.Popen(['/bin/sh', '-c', remote_command],
+                         stdin=None if mode.startswith('command-') else subprocess.DEVNULL)
 audit.joinpath('sender.pid').write_text(str(child.pid))
 status = child.wait()
 audit.joinpath('sender-status').write_text(str(status))
@@ -140,7 +147,7 @@ if relay is not None:
     assert not relay.is_alive(), 'forwarding thread did not drain'
 if listener is not None:
     listener.close()
-if mode == 'after-commit-fail' and status == 0:
+if mode in ('after-commit-fail', 'command-late-fail') and status == 0:
     print('fixture: SSH failed after sender acknowledgement', file=sys.stderr)
     sys.exit(42)
 sys.exit(status if status >= 0 else 128 - status)
@@ -218,15 +225,16 @@ impl Fixture {
                 ATP_BIN,
                 "--remote-shell",
                 shell,
-                "--ssh-forward-port",
-                &forward_port.to_string(),
                 "--max-bytes",
                 "2097152",
                 "--workers",
                 "2",
             ])
-            .args(extra)
-            .current_dir(&self.root)
+            .args(extra);
+        if !extra.contains(&"--ssh-stdio") {
+            command.args(["--ssh-forward-port", &forward_port.to_string()]);
+        }
+        command.current_dir(&self.root)
             .env("PATH", std::env::join_paths(paths).unwrap())
             .env("ATP_PULL_SHIM_AUDIT", &audit)
             .env("ATP_PULL_SHIM_MODE", mode)
@@ -540,4 +548,45 @@ fn pull_rejects_detached_ssh_options_before_starting_a_child() {
     assert!(!result.status.success());
     assert!(!result.audit.join("ssh.pid").exists());
     assert!(!dest.exists());
+}
+
+#[test]
+fn pull_stdio_uses_one_command_without_forwarding_and_retains_late_failure() {
+    let fixture = Fixture::new("command_only");
+    let source = fixture.root.join("tree 'remote'");
+    let dest = fixture.root.join("receiver");
+    let data: Vec<_> = (0..271_009).map(|index| (index % 239) as u8).collect();
+    write_file(&source.join("nested/data"), &data);
+    write_file(&source.join("empty"), b"");
+    write_file(&source.join("private.tmp"), b"excluded");
+    let flags = ["--ssh-stdio", "--exclude=*.tmp"];
+    let plan = fixture.invoke_with_shell(
+        source.to_str().unwrap(), &dest, &["--ssh-stdio", "--exclude=*.tmp", "--dry-run"],
+        "command-plan", "auto",
+    );
+    assert_eq!(plan.report(true)["plan"]["total_bytes"], data.len() as u64);
+    assert_eq!(plan.report(true)["path"], "ssh-stdio");
+    assert!(!dest.exists());
+    for (i, mode) in ["command-first", "command-repeat", "command-late-fail"].into_iter().enumerate() {
+        let got = fixture.invoke_with_shell(source.to_str().unwrap(), &dest, &flags, mode, "auto");
+        let report = got.report(i < 2);
+        assert_eq!(report["path"], "ssh-stdio");
+        assert_eq!(report["committed"], true);
+        assert_eq!(report["sender"]["sha_ok"], true);
+        assert_eq!(report["sender"]["merkle_ok"], true);
+        assert_eq!(report["sender"]["transfer_id"], report["receiver"]["transfer_id"]);
+        assert_eq!(report["sender"]["bytes_sent"].as_u64().unwrap() == 0, i > 0);
+        assert_eq!(report["remote_exit_ok"], i < 2);
+        assert_eq!(report["delivery_uncertain"], i == 2);
+        let commands = fs::read_to_string(got.audit.join("commands")).unwrap();
+        assert_eq!(commands.lines().count(), 1);
+        assert!(commands.contains("__send-stdio"));
+        assert!(!got.audit.join("forward.json").exists());
+        assert!(!got.audit.join("shell-probe.pid").exists());
+        got.assert_ssh_reaped();
+    }
+    let tree = dest.join("tree 'remote'");
+    assert_eq!(fs::read(tree.join("nested/data")).unwrap(), data);
+    assert!(fs::read(tree.join("empty")).unwrap().is_empty());
+    assert!(!tree.join("private.tmp").exists());
 }

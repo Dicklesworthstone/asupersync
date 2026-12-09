@@ -1,4 +1,4 @@
-//! Ordinary file and directory pulls over an owned SSH reverse forward.
+//! File and directory pulls over an owned SSH forward or command channel.
 //!
 //! The existing TCP engine owns discovery, delta negotiation, verification and
 //! publication. SSH authenticates and encrypts the network hop; both ATP
@@ -27,6 +27,9 @@ pub(super) struct PullArgs {
     /// allocated receiver port. A forwarding collision fails the pull.
     #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
     ssh_forward_port: Option<u16>,
+    /// Run the transfer through one SSH command on a Unix peer. No TCP forwarding is needed.
+    #[arg(long, conflicts_with = "ssh_forward_port")]
+    ssh_stdio: bool,
     /// Maximum selected source bytes accepted by either endpoint.
     #[arg(long, default_value_t = DEFAULT_MAX_TRANSFER_BYTES,
         value_parser = clap::value_parser!(u64).range(1..))]
@@ -82,19 +85,21 @@ fn source_target(source: &str) -> Result<RemoteTarget, String> {
     })
 }
 
-fn sender_argv(args: &PullArgs, remote: &RemoteTarget, dial: SocketAddr) -> Vec<String> {
-    let mut argv = vec![
-        args.remote_atp.clone(),
-        "send".to_string(),
-        "--transport".to_string(),
-        "tcp".to_string(),
+fn sender_argv(args: &PullArgs, remote: &RemoteTarget, dial: Option<SocketAddr>) -> Vec<String> {
+    let mut argv = vec![args.remote_atp.clone()];
+    if dial.is_some() {
+        argv.extend(["send".to_string(), "--transport".to_string(), "tcp".to_string()]);
+    } else {
+        argv.push("__send-stdio".to_string());
+    }
+    argv.extend([
         "--max-bytes".to_string(),
         args.max_bytes.to_string(),
         "--workers".to_string(),
         args.workers.max(1).to_string(),
         "--compress".to_string(),
         args.compress.cli_arg().to_string(),
-    ];
+    ]);
     args.selection.append_sender_args(&mut argv);
     if let Some(limit) = args.bwlimit_bps {
         argv.push("--bwlimit".to_string());
@@ -108,17 +113,16 @@ fn sender_argv(args: &PullArgs, remote: &RemoteTarget, dial: SocketAddr) -> Vec<
     }
     // The separator protects option-shaped source names. The remote shell
     // encoder then quotes every word, including paths and exclusion patterns.
-    argv.extend([
-        "--".to_string(),
-        remote.remote_path.clone(),
-        dial.to_string(),
-    ]);
+    argv.extend(["--".to_string(), remote.remote_path.clone()]);
+    if let Some(dial) = dial {
+        argv.push(dial.to_string());
+    }
     argv
 }
 
 struct RemoteSender {
     child: Child,
-    stdout: fs::File,
+    stdout: Option<fs::File>,
     stderr: fs::File,
     status: Option<ExitStatus>,
     label: &'static str,
@@ -141,7 +145,7 @@ impl RemoteSender {
             &mut command,
             &options,
             shell,
-            &sender_argv(args, remote, dial),
+            &sender_argv(args, remote, Some(dial)),
             None,
         )?;
         Self::spawn(command, "SSH pull sender")
@@ -156,11 +160,31 @@ impl RemoteSender {
             .map_err(|error| format!("start {label}: {error}"))?;
         Ok(Self {
             child,
-            stdout,
+            stdout: Some(stdout),
             stderr,
             status: None,
             label,
         })
+    }
+
+    #[cfg(unix)]
+    fn start_stdio(
+        args: &PullArgs,
+        remote: &RemoteTarget,
+        endpoint: std::os::unix::net::UnixStream,
+    ) -> Result<Self, String> {
+        use std::os::fd::OwnedFd;
+        let label = "SSH pull sender";
+        let mut command = ssh_base_command(&args.ssh_options, &remote.ssh_host);
+        command.arg(remote_shell_command(RemoteShell::Posix, &sender_argv(args, remote, None))?);
+        let stderr = tempfile::tempfile().map_err(|error| format!("create {label} stderr: {error}"))?;
+        let input = endpoint.try_clone().map_err(|error| format!("clone SSH socket: {error}"))?;
+        let child = command
+            .stdin(Stdio::from(OwnedFd::from(input)))
+            .stdout(Stdio::from(OwnedFd::from(endpoint)))
+            .stderr(stderr.try_clone().map_err(|error| format!("clone {label} stderr: {error}"))?)
+            .spawn().map_err(|error| format!("start {label}: {error}"))?;
+        Ok(Self { child, stdout: None, stderr, status: None, label })
     }
 
     fn poll(&mut self) -> Result<Option<ExitStatus>, String> {
@@ -172,7 +196,7 @@ impl RemoteSender {
         }
         // Bound noisy peers as well as in-memory snapshots. Polling continues
         // while the receiver runs and during the bounded post-receipt wait.
-        for file in [&self.stdout, &self.stderr] {
+        for file in self.stdout.iter().chain(std::iter::once(&self.stderr)) {
             if file
                 .metadata()
                 .map_err(|error| format!("inspect {} output: {error}", self.label))?
@@ -220,7 +244,7 @@ impl RemoteSender {
             let bytes = read_ssh_preflight_output(snapshot, self.label)?;
             Ok::<_, String>(String::from_utf8_lossy(&bytes).into_owned())
         };
-        Ok((read(&self.stdout)?, read(&self.stderr)?))
+        Ok((self.stdout.as_ref().map(read).transpose()?.unwrap_or_default(), read(&self.stderr)?))
     }
 }
 
@@ -267,6 +291,53 @@ fn resolve_shell(
     }
 }
 
+enum PullInput {
+    Listen,
+    #[cfg(unix)]
+    Command(std::os::unix::net::UnixStream),
+}
+
+impl PullInput {
+    async fn receive(
+        self, cx: &Cx, dest: &Path, config: TransferConfig, ready: mpsc::Sender<SocketAddr>,
+    ) -> Result<transport_tcp::ReceiveOutcome, String> {
+        create_receive_destination(dest).await?;
+        let announce = |bound| ready.send(bound).map_err(|_| "pull receiver owner disappeared".to_owned());
+        match self {
+            Self::Listen => {
+                let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+                    .await.map_err(|error| format!("bind pull receiver: {error}"))?;
+                announce(listener.local_addr().map_err(|error| error.to_string())?)?;
+                transport_tcp::receive_once_with_outcome(cx, &listener, dest, config, "atp-pull")
+                    .await.map_err(|error| error.to_string())
+            }
+            #[cfg(unix)]
+            Self::Command(stream) => {
+                use asupersync::io::{AsyncBufRead, BufReader};
+                use std::pin::Pin;
+                let stream = asupersync::net::unix::UnixStream::from_std(stream)
+                    .map_err(|error| format!("open SSH command stream: {error}"))?;
+                let mut reader = BufReader::new(stream);
+                // Allow the remote sender its entire preflight budget to hash the source.
+                // Retain the first frame bytes for the normal ATP handshake/idle deadline.
+                let peer = SocketAddr::from(([127, 0, 0, 1], 0));
+                announce(peer)?;
+                let first = std::future::poll_fn(|context| {
+                    Pin::new(&mut reader).poll_fill_buf(context).map(|result| result.map(|bytes| !bytes.is_empty()))
+                });
+                let started = asupersync::time::timeout(cx.now_for_observability(), config.accept_timeout, first)
+                    .await.map_err(|_| "SSH pull sender timed out before its first frame".to_owned())?
+                    .map_err(|error| format!("read SSH pull sender: {error}"))?;
+                if !started {
+                    return Err("SSH pull sender closed before its first frame".to_owned());
+                }
+                transport_tcp::receive_stream_with_outcome(cx, reader, peer, dest, config, "atp-pull")
+                    .await.map_err(|error| error.to_string())
+            }
+        }
+    }
+}
+
 struct PullReceiver {
     stop: Arc<AtpServeStop>,
     join: Option<thread::JoinHandle<Result<ReceiveReport, String>>>,
@@ -274,7 +345,7 @@ struct PullReceiver {
 }
 
 impl PullReceiver {
-    fn start(args: &PullArgs, stop: Arc<AtpServeStop>) -> Result<(Self, SocketAddr), String> {
+    fn start(args: &PullArgs, stop: Arc<AtpServeStop>, input: PullInput) -> Result<(Self, SocketAddr), String> {
         let (ready_tx, ready_rx) = mpsc::channel();
         let dest = args.dest.clone();
         let workers = usize::from(args.workers);
@@ -292,31 +363,8 @@ impl PullReceiver {
                 runtime.block_on(runtime.handle().spawn(async move {
                     let cx = Cx::current().expect("pull receiver cx");
                     let _attached = worker_stop.attach(&cx);
-                    let setup = async {
-                        cx.checkpoint().map_err(|error| error.to_string())?;
-                        create_receive_destination(&dest).await?;
-                        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
-                            .await
-                            .map_err(|error| format!("bind pull receiver: {error}"))?;
-                        let bound = listener.local_addr().map_err(|error| error.to_string())?;
-                        Ok::<_, String>((listener, bound))
-                    }
-                    .await;
-                    let (listener, bound) = match setup {
-                        Ok(prepared) => prepared,
-                        Err(error) => {
-                            let _ = ready_tx.send(Err(error.clone()));
-                            return Err(error);
-                        }
-                    };
-                    ready_tx
-                        .send(Ok(bound))
-                        .map_err(|_| "pull receiver owner disappeared".to_string())?;
-                    let outcome = transport_tcp::receive_once_with_outcome(
-                        &cx, &listener, &dest, config, "atp-pull",
-                    )
-                    .await
-                    .map_err(|error| error.to_string())?;
+                    cx.checkpoint().map_err(|error| error.to_string())?;
+                    let outcome = input.receive(&cx, &dest, config, ready_tx).await?;
                     // Publication and receipt delivery are separate facts.
                     // Preserve verified local publication before propagating a
                     // failed receipt write or a late SSH/cancellation failure.
@@ -334,8 +382,7 @@ impl PullReceiver {
             retained,
         };
         match ready_rx.recv_timeout(Duration::from_secs(args.accept_timeout_secs)) {
-            Ok(Ok(bound)) => Ok((receiver, bound)),
-            Ok(Err(error)) => Err(error),
+            Ok(bound) => Ok((receiver, bound)),
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 let error = receiver
                     .finish()
@@ -390,7 +437,18 @@ pub(super) fn run(mut args: PullArgs) -> Result<(), String> {
     validate_ssh_secret_stdin_options(&args.ssh_options)?;
     args.ssh_options = bond_pull_ssh_session_options(&args.ssh_options);
     let (stop, _signals) = AtpServeStop::for_receive(false)?;
-    let shell = resolve_shell(&args, &remote, &stop)?;
+    let shell = if args.ssh_stdio {
+        if !cfg!(unix) || args.remote_shell == RemoteShell::Powershell {
+            return Err("--ssh-stdio requires Unix endpoints and a POSIX remote shell".to_owned());
+        }
+        // Also apply to the one-command remote dry-run. User SSH configuration
+        // can include local or remote forwards even without command-line -R.
+        args.ssh_options.splice(0..0, ["-o".to_owned(), "ClearAllForwardings=yes".to_owned()]);
+        RemoteShell::Posix
+    } else {
+        resolve_shell(&args, &remote, &stop)?
+    };
+    let path = if args.ssh_stdio { "ssh-stdio" } else { "ssh" };
     if shell == RemoteShell::Posix {
         validate_posix_ssh_path("remote source", &remote.remote_path)?;
         validate_posix_ssh_path("remote atp executable", &args.remote_atp)?;
@@ -415,16 +473,30 @@ pub(super) fn run(mut args: PullArgs) -> Result<(), String> {
             .find(|value| value.get("total_bytes").is_some())
             .ok_or_else(|| "remote sender printed no transfer plan".to_string())?;
         print_json(&serde_json::json!({
-            "event": "atp_pull_plan", "path": "ssh", "transport": "tcp",
+            "event": "atp_pull_plan", "path": path, "transport": "tcp",
             "source": args.source, "destination": args.dest, "plan": plan,
         }));
         return Ok(());
     }
 
     let start = Instant::now();
-    let (mut receiver, bound) = PullReceiver::start(&args, Arc::clone(&stop))?;
-    let tunnel = bond_pull_ssh_tunnel_plan(bound, args.ssh_forward_port.unwrap_or(bound.port()));
-    let mut sender = RemoteSender::start(&args, &remote, shell, Some(&tunnel))?;
+    let (mut receiver, mut sender) = if args.ssh_stdio {
+        #[cfg(unix)]
+        {
+            let (local, endpoint) = std::os::unix::net::UnixStream::pair()
+                .map_err(|error| format!("create SSH pull socket: {error}"))?;
+            let (receiver, _) = PullReceiver::start(&args, Arc::clone(&stop), PullInput::Command(local))?;
+            let sender = RemoteSender::start_stdio(&args, &remote, endpoint)?;
+            (receiver, sender)
+        }
+        #[cfg(not(unix))]
+        return Err("--ssh-stdio requires a Unix receiver".to_string());
+    } else {
+        let (receiver, bound) = PullReceiver::start(&args, Arc::clone(&stop), PullInput::Listen)?;
+        let tunnel = bond_pull_ssh_tunnel_plan(bound, args.ssh_forward_port.unwrap_or(bound.port()));
+        let sender = RemoteSender::start(&args, &remote, shell, Some(&tunnel))?;
+        (receiver, sender)
+    };
     let mut failure = None;
     while !receiver.finished() {
         match sender.poll() {
@@ -472,12 +544,26 @@ pub(super) fn run(mut args: PullArgs) -> Result<(), String> {
             (String::new(), String::new())
         }
     };
-    let sender_report = stdout
+    // Binary stdout belongs to the ATP protocol in command mode. The remote
+    // sender emits its JSON receipt on stderr after verifying the local Proof.
+    let receipt_output = if args.ssh_stdio { &stderr } else { &stdout };
+    let sender_report = receipt_output
         .lines()
         .rev()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
         .find(|value| value.get("event").and_then(serde_json::Value::as_str) == Some("atp_send"));
     let committed = report.as_ref().is_some_and(|report| report.committed);
+    if args.ssh_stdio && committed {
+        let matched = report.as_ref().zip(sender_report.as_ref()).is_some_and(|(local, remote)| {
+            remote["transfer_id"].as_str() == Some(local.transfer_id.as_str())
+                && remote["committed"].as_bool() == Some(true)
+                && remote["sha_ok"].as_bool() == Some(true)
+                && remote["merkle_ok"].as_bool() == Some(true)
+        });
+        if !matched {
+            failure.get_or_insert_with(|| "missing matching verified SSH sender receipt".to_string());
+        }
+    }
     if !committed {
         failure.get_or_insert_with(|| "pull produced no verified local commit".to_string());
     }
@@ -488,7 +574,7 @@ pub(super) fn run(mut args: PullArgs) -> Result<(), String> {
     // callers, including errors that cannot identify their publication phase.
     let delivery_uncertain = received.is_err() || (committed && failure.is_some());
     print_json(&serde_json::json!({
-        "event": "atp_pull", "transport": "tcp", "path": "ssh",
+        "event": "atp_pull", "transport": "tcp", "path": path,
         "source": args.source, "destination": args.dest,
         "committed": committed,
         "receiver": report.as_ref().map(|report| tcp_recv_json(report, Some(start.elapsed()))),
@@ -554,7 +640,7 @@ mod tests {
         .unwrap();
         let remote = source_target(&args.source).unwrap();
         let tunnel = bond_pull_ssh_tunnel_plan("127.0.0.1:2345".parse().unwrap(), 3456);
-        let argv = sender_argv(&args, &remote, tunnel.donor_dial);
+        let argv = sender_argv(&args, &remote, Some(tunnel.donor_dial));
         assert_eq!(&argv[argv.len() - 3..], ["--", "-source", "127.0.0.1:3456"]);
         let send_args = SendArgs::try_parse_from(&argv[1..]).unwrap();
         let filter = send_filter(&send_args);

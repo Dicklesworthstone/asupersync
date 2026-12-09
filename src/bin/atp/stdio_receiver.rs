@@ -28,9 +28,18 @@ pub(super) struct StdioReceiverArgs {
     sparse_files: bool,
 }
 
-struct StdioStream {
+pub(super) struct StdioStream {
     reader: Stdin,
     writer: Stdout,
+}
+
+impl StdioStream {
+    pub(super) fn new() -> Self {
+        Self {
+            reader: asupersync::io::stdin(),
+            writer: asupersync::io::stdout(),
+        }
+    }
 }
 
 impl AsyncRead for StdioStream {
@@ -70,10 +79,7 @@ pub(super) fn run(args: StdioReceiverArgs) -> Result<(), String> {
     let result = runtime.block_on(runtime.handle().spawn(async move {
         let cx = Cx::current().expect("stdio receiver context");
         create_receive_destination(&args.dest).await?;
-        let stream = StdioStream {
-            reader: asupersync::io::stdin(),
-            writer: asupersync::io::stdout(),
-        };
+        let stream = StdioStream::new();
         // SSH command channels have no ATP socket endpoint. Use port zero for
         // the diagnostic address; it grants no authority.
         let peer = SocketAddr::from(([127, 0, 0, 1], 0));

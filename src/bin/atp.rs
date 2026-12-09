@@ -104,6 +104,9 @@ mod push_tunnel;
 #[cfg(unix)]
 #[path = "atp/stdio_receiver.rs"]
 mod stdio_receiver;
+#[cfg(unix)]
+#[path = "atp/stdio_sender.rs"]
+mod stdio_sender;
 #[path = "atp/selection.rs"]
 mod selection;
 use selection::SourceSelection;
@@ -199,6 +202,10 @@ enum Command {
     #[cfg(unix)]
     #[command(name = "__recv-stdio", hide = true)]
     StdioReceiver(stdio_receiver::StdioReceiverArgs),
+    /// Send ATP frames to an SSH pull command on standard output.
+    #[cfg(unix)]
+    #[command(name = "__send-stdio", hide = true)]
+    StdioSender(stdio_sender::StdioSenderArgs),
     /// Receive transfers into a destination directory.
     Recv(RecvArgs),
     /// Alias for `recv` that listens persistently (daemon-style).
@@ -17304,6 +17311,8 @@ fn main() -> ExitCode {
         Command::Pull(args) => pull::run(args),
         #[cfg(unix)]
         Command::StdioReceiver(args) => stdio_receiver::run(args),
+        #[cfg(unix)]
+        Command::StdioSender(args) => stdio_sender::run(args),
         Command::Recv(args) => run_recv(args, false),
         Command::Serve(args) => run_recv(args, true),
         Command::Checkpoint(args) => checkpoint::run(args),
