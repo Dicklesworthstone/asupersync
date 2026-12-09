@@ -767,4 +767,4 @@ async fn process_delay(timer: &TimerDriverHandle, duration: Duration) {
 }
 
 mod output;
-pub use output::{OwnedOutput, OwnedOutputError};
+pub use output::{OwnedOutput, OwnedOutputError, OwnedOutputTransfer, OwnedOutputTransferError};

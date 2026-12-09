@@ -724,17 +724,20 @@ fn contract_04_json_summary_verdict() {
 mod owned_os_processes {
     use asupersync::channel::oneshot;
     use asupersync::cx::{ChildRegionSpec, Cx, cap::CapMask};
+    use asupersync::io::AsyncWrite;
     use asupersync::process::{
-        CapturedOutputStream, Command, OutputCaptureLimits, OwnedOutputError, OwnedProcessConfig,
-        ProcessGroupMode, ProcessSignalTarget, Stdio,
+        CapturedOutputStream, Command, OutputCaptureLimits, OwnedOutputError,
+        OwnedOutputTransferError, OwnedProcessConfig, ProcessGroupMode, ProcessSignalTarget, Stdio,
     };
     use asupersync::runtime::{RootDrainOutcome, RuntimeBuilder};
     use asupersync::types::CancelReason;
     use std::future::{Future, poll_fn};
+    use std::io;
     use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
     use std::path::Path;
-    use std::sync::mpsc;
-    use std::task::Poll;
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::task::{Context, Poll, Waker};
     use std::time::{Duration, Instant};
 
     const GRACEFUL: &str = r#"
@@ -1469,5 +1472,612 @@ while :; do sleep 0.01; done
     #[test]
     fn owned_output_dropped_and_unpolled_capture_still_blocks_ancestor_close_until_reap() {
         native(dropped_capture);
+    }
+
+    struct ShortOutputSink {
+        bytes: Vec<u8>,
+        chunk: usize,
+        pending_next: bool,
+        flush_pending: bool,
+        flushed: bool,
+    }
+
+    impl ShortOutputSink {
+        fn new(chunk: usize) -> Self {
+            Self {
+                bytes: Vec::new(),
+                chunk,
+                pending_next: true,
+                flush_pending: true,
+                flushed: false,
+            }
+        }
+    }
+
+    impl AsyncWrite for ShortOutputSink {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            task: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let this = self.get_mut();
+            assert!(!this.flushed);
+            assert!(bytes.len() <= 4096, "staging exceeded the public bound");
+            if this.pending_next {
+                this.pending_next = false;
+                task.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            this.pending_next = true;
+            let written = bytes.len().min(this.chunk);
+            this.bytes.extend_from_slice(&bytes[..written]);
+            Poll::Ready(Ok(written))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, task: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let this = self.get_mut();
+            assert!(!this.flushed, "completed flush must not be polled again");
+            if this.flush_pending {
+                this.flush_pending = false;
+                task.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            this.flushed = true;
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            panic!("borrowed process sinks must not be shut down");
+        }
+    }
+
+    async fn streaming_full_duplex(cx: Cx) {
+        let directory = tempfile::tempdir().unwrap();
+        let input = vec![b'x'; 256 * 1024];
+        let mut stdout = ShortOutputSink::new(127);
+        let mut stderr = ShortOutputSink::new(251);
+        let transfer = command(
+            r#"set -eu
+printf '%s' "$$" > "$1/pid"
+dd if=/dev/zero bs=4096 count=48 2>/dev/null
+dd if=/dev/zero bs=4096 count=48 >&2 2>/dev/null
+cat
+"#,
+            directory.path(),
+        )
+        .communicate_owned_to(
+            &cx,
+            &input,
+            &mut stdout,
+            &mut stderr,
+            OwnedProcessConfig::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(transfer.stdin_bytes, 256 * 1024);
+        assert_eq!(transfer.stdout_bytes, 448 * 1024);
+        assert_eq!(transfer.stderr_bytes, 192 * 1024);
+        assert!(stdout.bytes[..192 * 1024].iter().all(|byte| *byte == 0));
+        assert_eq!(&stdout.bytes[192 * 1024..], input.as_slice());
+        assert_eq!(stderr.bytes, vec![0; 192 * 1024]);
+        assert!(stdout.flushed && stderr.flushed);
+        assert_eq!(transfer.process.status.code(), Some(0));
+        assert!(!transfer.process.termination_requested);
+        assert!(transfer.process.task_outcome.is_ok());
+        assert!(transfer.process.region.descendant_panic.is_none());
+        let pid = std::fs::read_to_string(directory.path().join("pid"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_reaped(pid);
+    }
+
+    #[test]
+    fn owned_output_transfer_streams_large_full_duplex_to_short_pending_sinks() {
+        native(streaming_full_duplex);
+    }
+
+    struct OutputSinkGate {
+        bytes: Vec<u8>,
+        allow_write: bool,
+        allow_flush: bool,
+        write_pending: bool,
+        flush_pending: bool,
+        polls: usize,
+        flush_completions: usize,
+        waker: Option<Waker>,
+    }
+
+    struct GatedOutputSink(Arc<Mutex<OutputSinkGate>>);
+
+    impl GatedOutputSink {
+        fn new(allow_write: bool, allow_flush: bool) -> (Self, Arc<Mutex<OutputSinkGate>>) {
+            let gate = Arc::new(Mutex::new(OutputSinkGate {
+                bytes: Vec::new(),
+                allow_write,
+                allow_flush,
+                write_pending: false,
+                flush_pending: false,
+                polls: 0,
+                flush_completions: 0,
+                waker: None,
+            }));
+            (Self(Arc::clone(&gate)), gate)
+        }
+    }
+
+    impl AsyncWrite for GatedOutputSink {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            task: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let mut gate = self.0.lock().unwrap();
+            gate.polls += 1;
+            assert!(bytes.len() <= 4096);
+            if !gate.allow_write {
+                gate.write_pending = true;
+                gate.waker = Some(task.waker().clone());
+                return Poll::Pending;
+            }
+            gate.bytes.extend_from_slice(bytes);
+            Poll::Ready(Ok(bytes.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, task: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let mut gate = self.0.lock().unwrap();
+            gate.polls += 1;
+            assert_eq!(gate.flush_completions, 0, "completed sink was flushed twice");
+            if !gate.allow_flush {
+                gate.flush_pending = true;
+                gate.waker = Some(task.waker().clone());
+                return Poll::Pending;
+            }
+            gate.flush_completions += 1;
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            panic!("borrowed process sinks must not be shut down");
+        }
+    }
+
+    async fn wait_sink(
+        cx: &Cx,
+        gate: &Arc<Mutex<OutputSinkGate>>,
+        ready: impl Fn(&OutputSinkGate) -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let completed = {
+                let state = gate.lock().unwrap();
+                ready(&state)
+            };
+            if completed {
+                break;
+            }
+            assert!(Instant::now() < deadline, "missing output-sink state witness");
+            asupersync::time::sleep(cx.now(), Duration::from_millis(2)).await;
+        }
+    }
+
+    fn release_sink_flush(gate: &Arc<Mutex<OutputSinkGate>>) {
+        let wake = {
+            let mut gate = gate.lock().unwrap();
+            gate.allow_flush = true;
+            gate.waker.take()
+        };
+        if let Some(wake) = wake {
+            wake.wake();
+        }
+    }
+
+    async fn streaming_flush_barrier(cx: Cx) {
+        let directory = tempfile::tempdir().unwrap();
+        let child_directory = directory.path().to_path_buf();
+        let (mut stdout, stdout_gate) = GatedOutputSink::new(true, false);
+        let (mut stderr, stderr_gate) = GatedOutputSink::new(true, false);
+        let mut waiter = cx
+            .spawn(move |owner| async move {
+                command(
+                    "printf '%s' \"$$\" > \"$1/pid\"; printf out; printf err >&2; exit 7",
+                    &child_directory,
+                )
+                .output_owned_to(
+                    &owner,
+                    &mut stdout,
+                    &mut stderr,
+                    OwnedProcessConfig::default(),
+                )
+                .await
+                .unwrap()
+            })
+            .unwrap();
+        wait_sink(&cx, &stdout_gate, |gate| gate.flush_pending).await;
+        wait_sink(&cx, &stderr_gate, |gate| gate.flush_pending).await;
+        assert!(!waiter.is_finished(), "EOF cannot bypass sink flush");
+        release_sink_flush(&stdout_gate);
+        wait_sink(&cx, &stdout_gate, |gate| gate.flush_completions == 1).await;
+        assert!(!waiter.is_finished(), "the other flush is still pending");
+        release_sink_flush(&stderr_gate);
+        let transfer = waiter.join(&cx).await.unwrap();
+        assert_eq!(transfer.stdin_bytes, 0);
+        assert_eq!(transfer.stdout_bytes, 3);
+        assert_eq!(transfer.stderr_bytes, 3);
+        assert_eq!(transfer.process.status.code(), Some(7));
+        assert_eq!(stdout_gate.lock().unwrap().bytes, b"out");
+        assert_eq!(stderr_gate.lock().unwrap().bytes, b"err");
+        assert_eq!(stdout_gate.lock().unwrap().flush_completions, 1);
+        assert_eq!(stderr_gate.lock().unwrap().flush_completions, 1);
+        let pid = std::fs::read_to_string(directory.path().join("pid"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_reaped(pid);
+    }
+
+    #[test]
+    fn owned_output_transfer_requires_both_flushes_after_eof_without_shutdown() {
+        native(streaming_flush_barrier);
+    }
+
+    async fn streaming_cancel(cx: Cx) {
+        for abort_owner in [false, true] {
+            for at_flush in [false, true] {
+                let directory = tempfile::tempdir().unwrap();
+                let child_directory = directory.path().to_path_buf();
+                let request = Cx::for_testing();
+                let request_for_waiter = request.clone();
+                let (mut stdout, stdout_gate) = GatedOutputSink::new(at_flush, false);
+                let (mut stderr, stderr_gate) = GatedOutputSink::new(true, true);
+                let mut waiter = cx
+                    .spawn(move |owner| async move {
+                        let script = if at_flush {
+                            r#"set -eu
+trap ': > "$1/terminating"; : > "$1/drained"; while [ ! -e "$1/release" ]; do sleep 0.01; done; : > "$1/finalized"; exit 23' TERM
+printf initial-out; printf initial-err >&2
+exec 1>&- 2>&-
+: > "$1/ready"
+while :; do sleep 0.01; done
+"#
+                        } else {
+                            r#"set -eu
+trap ': > "$1/terminating"; dd if=/dev/zero bs=4096 count=48 2>/dev/null; dd if=/dev/zero bs=4096 count=48 >&2 2>/dev/null; : > "$1/drained"; while [ ! -e "$1/release" ]; do sleep 0.01; done; : > "$1/finalized"; exit 23' TERM
+printf initial-out; printf initial-err >&2
+: > "$1/ready"
+while :; do sleep 0.01; done
+"#
+                        };
+                        let mut command = command(script, &child_directory);
+                        command
+                            .stdout(Stdio::Pipe)
+                            .stderr(Stdio::Pipe)
+                            .signal_target(ProcessSignalTarget::Process);
+                        let child = command
+                            .spawn_owned(&owner, OwnedProcessConfig::new(Duration::from_secs(5)))
+                            .await
+                            .unwrap();
+                        let pid = child.id();
+                        wait_file(&owner, &child_directory.join("ready")).await;
+                        let error = child
+                            .wait_with_output_to(&request_for_waiter, &mut stdout, &mut stderr)
+                            .await
+                            .unwrap_err();
+                        let OwnedOutputTransferError::Cancelled { reason, transfer } = error else {
+                            panic!("pending-sink cancellation must retain its typed result");
+                        };
+                        let source = if abort_owner {
+                            &owner
+                        } else {
+                            &request_for_waiter
+                        };
+                        assert_eq!(reason, source.cancel_reason().unwrap());
+                        assert_eq!(owner.is_cancel_requested(), abort_owner);
+                        assert_eq!(request_for_waiter.is_cancel_requested(), !abort_owner);
+                        (pid, transfer)
+                    })
+                    .unwrap();
+                wait_sink(&cx, &stdout_gate, |gate| {
+                    if at_flush {
+                        gate.flush_pending
+                    } else {
+                        gate.write_pending
+                    }
+                })
+                .await;
+                wait_sink(&cx, &stderr_gate, |gate| gate.bytes == b"initial-err").await;
+                assert!(!waiter.is_finished());
+                if abort_owner {
+                    waiter.abort();
+                } else {
+                    request.cancel_with_reason(CancelReason::user("pending output sink cancelled"));
+                }
+                wait_file(&cx, &directory.path().join("terminating")).await;
+                wait_file(&cx, &directory.path().join("drained")).await;
+                let stopped_polls = stdout_gate.lock().unwrap().polls;
+                assert!(!waiter.is_finished(), "process cleanup gate is still held");
+                std::fs::write(directory.path().join("release"), []).unwrap();
+                let (pid, transfer) = waiter
+                    .join(&cx)
+                    .await
+                    .expect("acknowledged cancellation");
+                assert_eq!(stdout_gate.lock().unwrap().polls, stopped_polls);
+                assert_eq!(transfer.stdin_bytes, 0);
+                assert_eq!(transfer.stdout_bytes, if at_flush { 11 } else { 0 });
+                assert_eq!(transfer.stderr_bytes, 11);
+                assert_eq!(transfer.process.status.code(), Some(23));
+                assert!(transfer.process.termination_requested);
+                assert!(transfer.process.region.descendant_panic.is_none());
+                assert!(directory.path().join("finalized").exists());
+                assert_reaped(pid);
+                cx.checkpoint()
+                    .expect("cancelled transfer leaves its parent healthy");
+            }
+        }
+    }
+
+    #[test]
+    fn owned_output_transfer_cancels_parked_writes_and_flushes_then_drains_without_sinks() {
+        native(streaming_cancel);
+    }
+
+    #[derive(Clone, Copy)]
+    enum SinkFault {
+        Write,
+        Zero,
+        Oversized,
+        Flush,
+    }
+
+    struct FaultyOutputSink {
+        fault: SinkFault,
+        bytes: Vec<u8>,
+    }
+
+    impl AsyncWrite for FaultyOutputSink {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let this = self.get_mut();
+            if matches!(this.fault, SinkFault::Flush) || this.bytes.is_empty() {
+                let written = bytes.len().min(3);
+                this.bytes.extend_from_slice(&bytes[..written]);
+                return Poll::Ready(Ok(written));
+            }
+            Poll::Ready(match this.fault {
+                SinkFault::Write => Err(io::Error::other("fixture output sink write failure")),
+                SinkFault::Zero => Ok(0),
+                SinkFault::Oversized => Ok(bytes.len() + 1),
+                SinkFault::Flush => unreachable!(),
+            })
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            assert!(matches!(self.fault, SinkFault::Flush));
+            Poll::Ready(Err(io::Error::other("fixture output sink flush failure")))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            panic!("borrowed process sinks must not be shut down");
+        }
+    }
+
+    async fn streaming_sink_failures(cx: Cx) {
+        for fault in [
+            SinkFault::Write,
+            SinkFault::Zero,
+            SinkFault::Oversized,
+            SinkFault::Flush,
+        ] {
+            for stderr_fails in [false, true] {
+                let directory = tempfile::tempdir().unwrap();
+                let child_directory = directory.path().to_path_buf();
+                let mut waiter = cx
+                    .spawn(move |owner| async move {
+                        let mut command = command(
+                            r#"set -eu
+trap ': > "$1/terminating"; while [ ! -e "$1/release" ]; do sleep 0.01; done; : > "$1/finalized"; exit 23' TERM
+printf abcdef; printf ghijkl >&2
+exec 1>&- 2>&-
+: > "$1/ready"
+while :; do sleep 0.01; done
+"#,
+                            &child_directory,
+                        );
+                        command
+                            .stdout(Stdio::Pipe)
+                            .stderr(Stdio::Pipe)
+                            .signal_target(ProcessSignalTarget::Process);
+                        let child = command
+                            .spawn_owned(&owner, OwnedProcessConfig::new(Duration::from_secs(5)))
+                            .await
+                            .unwrap();
+                        let pid = child.id();
+                        wait_file(&owner, &child_directory.join("ready")).await;
+                        let mut faulty = FaultyOutputSink {
+                            fault,
+                            bytes: Vec::new(),
+                        };
+                        let mut healthy = Vec::new();
+                        let error = if stderr_fails {
+                            child
+                                .wait_with_output_to(&owner, &mut healthy, &mut faulty)
+                                .await
+                        } else {
+                            child
+                                .wait_with_output_to(&owner, &mut faulty, &mut healthy)
+                                .await
+                        }
+                        .unwrap_err();
+                        let (stdout, stderr) = if stderr_fails {
+                            (healthy, faulty.bytes)
+                        } else {
+                            (faulty.bytes, healthy)
+                        };
+                        (pid, error, stdout, stderr)
+                    })
+                    .unwrap();
+                wait_file(&cx, &directory.path().join("terminating")).await;
+                assert!(
+                    !waiter.is_finished(),
+                    "sink failure cannot escape process cleanup"
+                );
+                std::fs::write(directory.path().join("release"), []).unwrap();
+                let (pid, error, stdout, stderr) = waiter.join(&cx).await.unwrap();
+                let OwnedOutputTransferError::Io { error, transfer } = error else {
+                    panic!("sink failure must preserve its I/O error after reap");
+                };
+                let expected_kind = match fault {
+                    SinkFault::Write | SinkFault::Flush => io::ErrorKind::Other,
+                    SinkFault::Zero => io::ErrorKind::WriteZero,
+                    SinkFault::Oversized => io::ErrorKind::InvalidData,
+                };
+                assert_eq!(error.kind(), expected_kind);
+                assert_eq!(transfer.stdout_bytes, u64::try_from(stdout.len()).unwrap());
+                assert_eq!(transfer.stderr_bytes, u64::try_from(stderr.len()).unwrap());
+                let failed = if stderr_fails { &stderr } else { &stdout };
+                assert_eq!(
+                    failed.len(),
+                    if matches!(fault, SinkFault::Flush) { 6 } else { 3 }
+                );
+                assert_eq!(transfer.process.status.code(), Some(23));
+                assert!(transfer.process.termination_requested);
+                assert!(directory.path().join("finalized").exists());
+                assert_reaped(pid);
+            }
+        }
+    }
+
+    #[test]
+    fn owned_output_transfer_rejects_sink_errors_zero_and_invalid_counts_after_reap() {
+        native(streaming_sink_failures);
+    }
+
+    async fn streaming_input_boundaries(cx: Cx) {
+        let directory = tempfile::tempdir().unwrap();
+        let input = vec![b'x'; 256 * 1024];
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let transfer = command("exec 1>&- 2>&-; cat > \"$1/input\"", directory.path())
+            .communicate_owned_to(
+                &cx,
+                &input,
+                &mut stdout,
+                &mut stderr,
+                OwnedProcessConfig::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(transfer.stdin_bytes, 256 * 1024);
+        assert_eq!(transfer.stdout_bytes, 0);
+        assert_eq!(transfer.stderr_bytes, 0);
+        assert_eq!(std::fs::read(directory.path().join("input")).unwrap(), input);
+
+        let transfer = command(
+            "head -c 1 >/dev/null; printf accepted; printf diagnostic >&2",
+            directory.path(),
+        )
+        .communicate_owned_to(
+            &cx,
+            &input,
+            &mut stdout,
+            &mut stderr,
+            OwnedProcessConfig::default(),
+        )
+        .await
+        .unwrap();
+        assert!(transfer.stdin_bytes > 0 && transfer.stdin_bytes < 256 * 1024);
+        assert_eq!(transfer.stdout_bytes, 8);
+        assert_eq!(transfer.stderr_bytes, 10);
+        assert_eq!(stdout, b"accepted");
+        assert_eq!(stderr, b"diagnostic");
+
+        let mut command = command(
+            "trap 'exit 23' TERM; : > \"$1/ready\"; while :; do sleep 0.01; done",
+            directory.path(),
+        );
+        command
+            .stdout(Stdio::Pipe)
+            .stderr(Stdio::Pipe)
+            .signal_target(ProcessSignalTarget::Process);
+        let child = command
+            .spawn_owned(&cx, OwnedProcessConfig::new(Duration::from_secs(2)))
+            .await
+            .unwrap();
+        let pid = child.id();
+        wait_file(&cx, &directory.path().join("ready")).await;
+        let error = child
+            .communicate_to(&cx, b"missing stdin", &mut stdout, &mut stderr)
+            .await
+            .unwrap_err();
+        let OwnedOutputTransferError::Io { error, transfer } = error else {
+            panic!("missing stdin must fail after child cleanup");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(transfer.stdin_bytes, 0);
+        assert_eq!(transfer.stdout_bytes, 0);
+        assert_eq!(transfer.stderr_bytes, 0);
+        assert_eq!(transfer.process.status.code(), Some(23));
+        assert_reaped(pid);
+    }
+
+    #[test]
+    fn owned_output_transfer_handles_output_eof_broken_pipe_and_missing_stdin() {
+        native(streaming_input_boundaries);
+    }
+
+    async fn streaming_drop(cx: Cx) {
+        for first_poll in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let parent = cx.open_child_region(ChildRegionSpec::inherit()).await.unwrap();
+            let mut command = command(
+                "trap ': > \"$1/terminating\"; while [ ! -e \"$1/release\" ]; \
+                 do sleep 0.01; done; : > \"$1/finalized\"; exit 23' TERM; \
+                 printf staged; : > \"$1/ready\"; while :; do sleep 0.01; done",
+                directory.path(),
+            );
+            command
+                .stdout(Stdio::Pipe)
+                .stderr(Stdio::Pipe)
+                .signal_target(ProcessSignalTarget::Process);
+            let child = command
+                .spawn_owned(parent.cx(), OwnedProcessConfig::new(Duration::from_secs(5)))
+                .await
+                .unwrap();
+            let pid = child.id();
+            wait_file(&cx, &directory.path().join("ready")).await;
+            let (mut stdout, gate) = GatedOutputSink::new(false, false);
+            let mut stderr = Vec::new();
+            let mut transfer = Box::pin(child.wait_with_output_to(&cx, &mut stdout, &mut stderr));
+            if first_poll {
+                poll_fn(|task| {
+                    assert!(transfer.as_mut().poll(task).is_pending());
+                    assert!(gate.lock().unwrap().write_pending);
+                    Poll::Ready(())
+                })
+                .await;
+            }
+            drop(transfer);
+            wait_file(&cx, &directory.path().join("terminating")).await;
+            let mut closing = Box::pin(parent.close_with_result());
+            poll_fn(|task| {
+                assert!(closing.as_mut().poll(task).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            assert!(Path::new(&format!("/proc/{pid}")).exists());
+            std::fs::write(directory.path().join("release"), []).unwrap();
+            assert!(closing.await.unwrap().descendant_panic.is_none());
+            assert!(directory.path().join("finalized").exists());
+            assert!(gate.lock().unwrap().bytes.is_empty());
+            assert_reaped(pid);
+        }
+    }
+
+    #[test]
+    fn owned_output_transfer_dropped_and_unpolled_futures_keep_ancestor_reap_barrier() {
+        native(streaming_drop);
     }
 }

@@ -1575,6 +1575,23 @@ drains while termination is pending, then closes retained pipes so a surviving
 descendant cannot keep that error pending indefinitely. Error prefixes are
 partial output; capture does not promise spill storage or descendant cleanup.
 
+For output that should flow to files or another async destination,
+`Command::output_owned_to` and `communicate_owned_to` accept separate borrowed
+`AsyncWrite + Unpin` writers for stdout and stderr. Existing owners expose
+`wait_with_output_to` and `communicate_to`. Each output uses one 4 KiB staging
+buffer, with independent backpressure and concurrent stdin delivery; the
+process pump does not accumulate the full output in memory.
+
+Successful transfer requires output EOF, both writers' flush acknowledgements,
+and the same direct-child reap and region-close barrier. `OwnedOutputTransfer`
+reports the bytes acknowledged on stdin, stdout, and stderr. Cancellation or
+an I/O failure stops forwarding output and drains/discards child pipes through
+termination and reap, so a stalled writer cannot prevent process cleanup.
+The caller retains its writers: these APIs do not shut them down. Counts cover
+acknowledged writes; a writer's pending effects and flush durability follow
+that writer's own contract. Durable storage and object publication remain
+application responsibilities.
+
 ---
 
 ## Database Integration

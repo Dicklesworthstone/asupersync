@@ -6156,6 +6156,6 @@ mod windows_pipe;
 mod owned;
 #[cfg(unix)]
 pub use owned::{
-    OwnedChild, OwnedOutput, OwnedOutputError, OwnedProcessConfig, OwnedProcessError,
-    OwnedProcessReport,
+    OwnedChild, OwnedOutput, OwnedOutputError, OwnedOutputTransfer, OwnedOutputTransferError,
+    OwnedProcessConfig, OwnedProcessError, OwnedProcessReport,
 };

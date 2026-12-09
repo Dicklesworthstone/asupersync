@@ -112,6 +112,14 @@ artifacts.
 
 ### Added
 
+- **Owned process output streaming to async writers.** Unix commands and
+  existing owned children can forward stdout/stderr to separate borrowed
+  async writers while concurrently feeding stdin. Independent 4 KiB buffers
+  bound the pump's memory, partial writes and backpressure preserve byte
+  order, and successful transfer waits for both writer flushes and real
+  child reap. Cancellation and I/O failures stop sink delivery and drain
+  the child through the existing TERM/grace/KILL ownership barrier.
+
 - **MySQL transaction streams, cursors, and incremental uploads.** Transaction
   handles expose text/prepared row streaming, bounded read-only cursors, and
   chunked BLOB/TEXT bindings while retaining the transaction borrow. Reusable
