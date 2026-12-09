@@ -308,7 +308,7 @@ fn bonded_probe_pending_operation_wakes_on_external_cancellation() {
     let wakes = Arc::new(WakeCount(AtomicUsize::new(0)));
     let waker = Waker::from(Arc::clone(&wakes));
     let mut task_cx = Context::from_waker(&waker);
-    let mut pending = std::pin::pin!(bounded_bonded_probe(
+    let mut pending = std::pin::pin!(bounded_bonded_wait(
         &cx,
         Duration::from_secs(10),
         std::future::pending::<Result<(), RqError>>(),
@@ -405,7 +405,7 @@ fn bonded_probe_partial_evidence_requires_the_actual_socket_and_fresh_mac() {
             let ports = udp.local_ports()?;
             let listener = TcpListener::bind("127.0.0.1:0").await?;
             addr_tx.send(listener.local_addr()?).unwrap();
-            bounded_bonded_probe(&cx, Duration::from_secs(5), async {
+            bounded_bonded_wait(&cx, Duration::from_secs(5), async {
                 let (stream, _) = listener.accept().await?;
                 let mut control = FrameTransport::new(stream);
                 let hello = control.recv().await?;
@@ -434,7 +434,7 @@ fn bonded_probe_partial_evidence_requires_the_actual_socket_and_fresh_mac() {
     runtime
         .block_on(runtime.handle().spawn(async move {
             let cx = Cx::current().unwrap();
-            bounded_bonded_probe(&cx, Duration::from_secs(3), async {
+            bounded_bonded_wait(&cx, Duration::from_secs(3), async {
                 let auth = SecurityContext::for_testing(214);
                 let wrong_key = SecurityContext::for_testing(215);
                 let (hello, _) = bonded_probe_fixture(Some(&auth));
@@ -506,7 +506,7 @@ fn bonded_probe_after_enrollment_preserves_queued_symbol_datagrams() {
     runtime
         .block_on(runtime.handle().spawn(async move {
             let cx = Cx::current().unwrap();
-            bounded_bonded_probe(&cx, Duration::from_secs(3), async {
+            bounded_bonded_wait(&cx, Duration::from_secs(3), async {
                 let auth = SecurityContext::for_testing(214);
                 let (hello, _) = bonded_probe_fixture(Some(&auth));
                 let mut descriptor = bonded_enrollment_descriptor();
@@ -2715,6 +2715,72 @@ fn bonded_enrollment_range_repairs_for_absent_donors_and_requires_minimum() {
     }
 }
 
+#[test]
+fn bonded_receive_lost_final_marker_verifies_data_and_fails_closed_if_incomplete() {
+    for send_payload in [false, true] {
+        let mut config = bonded_lab_config();
+        config.accept_timeout = Duration::from_secs(1);
+        let root = bonded_e2e_tmp("lost_final_marker");
+        let src = root.join("src");
+        let dst = root.join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        let payload = bonded_e2e_payload(23_041);
+        std::fs::write(src.join("payload.bin"), &payload).unwrap();
+        let descriptor =
+            bonded_e2e_descriptor(&src, &["payload.bin"], "payload.bin", false, &config);
+        let (addr, receiver, _) =
+            spawn_bonded_receiver(descriptor.clone(), dst.clone(), 1, config.clone());
+        let runtime = RuntimeBuilder::multi_thread()
+            .worker_threads(2)
+            .enable_platform_reactor(true)
+            .build()
+            .unwrap();
+        runtime.block_on(runtime.handle().spawn(async move {
+            let cx = Cx::current().unwrap();
+            let mut control = FrameTransport::new(TcpStream::connect(addr).await.unwrap());
+            let mut hello = bonded_enrollment_hello(&descriptor);
+            hello.protocol = ATP_RQ_BONDED_STREAM_PROTOCOL;
+            control
+                .send(&json_frame(FrameType::Handshake, &hello).unwrap())
+                .await
+                .unwrap();
+            let welcome: BondedDonorWelcome = parse_json(&control.recv().await.unwrap()).unwrap();
+            let assignment = welcome.assignment.unwrap();
+            if send_payload {
+                donate_bonded_control_path(
+                    &cx,
+                    &descriptor,
+                    &assignment,
+                    &src,
+                    config,
+                    &mut control,
+                )
+                .await
+                .unwrap();
+            }
+            // Keep TCP open but withhold the final marker. The receiver must
+            // retire this participant without relying on the peer dropping it.
+            assert!(
+                crate::time::timeout(cx.now(), Duration::from_secs(8), control.recv())
+                    .await
+                    .expect("receiver retired stalled donor")
+                    .is_err()
+            );
+        }));
+        let result = receiver.join().unwrap();
+        if send_payload {
+            assert!(result.unwrap().committed);
+            assert_eq!(std::fs::read(dst.join("payload.bin")).unwrap(), payload);
+        } else {
+            assert!(
+                matches!(result, Err(RqError::Io(error)) if error.kind() == std::io::ErrorKind::TimedOut)
+            );
+            assert!(!dst.join("payload.bin").exists());
+        }
+    }
+}
+
 /// (b) Two donors, multi-block payload: commits byte-identical and BOTH
 /// donors contribute accepted symbols to the shared decoder set.
 #[test]
@@ -3082,16 +3148,32 @@ fn bonded_receive_tolerates_wrong_key_donor_and_commits_from_honest_donors() {
 /// commits byte-identical.
 #[test]
 fn bonded_receive_survives_donor_death_via_repair_reallocation() {
-    assert_bonded_receive_survives_donor_death(BondedSymbolTransport::Datagram);
+    assert_bonded_receive_survives_donor_death(BondedSymbolTransport::Datagram, false);
 }
 
 #[test]
 fn bonded_control_survivor_reallocates_a_disconnected_donors_repair_windows() {
-    assert_bonded_receive_survives_donor_death(BondedSymbolTransport::Control);
+    assert_bonded_receive_survives_donor_death(BondedSymbolTransport::Control, false);
 }
 
-fn assert_bonded_receive_survives_donor_death(symbol_transport: BondedSymbolTransport) {
-    let config = bonded_lab_config();
+#[test]
+fn bonded_receive_reassigns_repairs_while_an_enrolled_donor_only_sends_heartbeats() {
+    for transport in [
+        BondedSymbolTransport::Datagram,
+        BondedSymbolTransport::Control,
+    ] {
+        assert_bonded_receive_survives_donor_death(transport, true);
+    }
+}
+
+fn assert_bonded_receive_survives_donor_death(
+    symbol_transport: BondedSymbolTransport,
+    stays_connected: bool,
+) {
+    let mut config = bonded_lab_config();
+    if stays_connected {
+        config.accept_timeout = Duration::from_secs(2);
+    }
     let root = bonded_e2e_tmp("donor_death");
     let src_dir = root.join("src");
     let dst_dir = root.join("dst");
@@ -3225,8 +3307,30 @@ fn assert_bonded_receive_survives_donor_death(symbol_transport: BondedSymbolTran
                     FrameType::ObjectRequest,
                     "dying donor must receive a NeedMore before it dies"
                 );
-                // Die mid-transfer: drop the control connection without
-                // serving the allocated repair windows.
+                if stays_connected {
+                    // A responsive connection with no symbol or round progress
+                    // must be retired too. Bound the witness so an indefinitely
+                    // extended liveness lease fails the regression promptly.
+                    let heartbeat = Frame::empty(FrameType::KeepAlive).unwrap();
+                    let disconnected =
+                        crate::time::timeout(cx.now(), Duration::from_secs(10), async {
+                            loop {
+                                if control.send(&heartbeat).await.is_err() {
+                                    break;
+                                }
+                                match control.recv().await {
+                                    Ok(frame) => {
+                                        assert_eq!(frame.frame_type(), FrameType::KeepAlive)
+                                    }
+                                    Err(_) => break,
+                                }
+                                crate::time::Sleep::after(cx.now(), Duration::from_millis(100))
+                                    .await;
+                            }
+                        })
+                        .await;
+                    assert!(disconnected.is_ok(), "heartbeat-only donor was kept alive");
+                }
                 drop(control);
                 Ok::<u32, RqError>(assignment.donor_index)
             }))

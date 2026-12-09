@@ -477,10 +477,10 @@ where
     .await
 }
 
-/// One absolute deadline covers a probe, including cancellation while sockets
-/// are pending. A probe never waits for its timeout merely to notice a cancelled
+/// Bound a pending control operation, including liveness and path probes.
+/// The operation never waits for its timeout merely to notice a cancelled
 /// external Cx, and cancellation masks remain authoritative.
-async fn bounded_bonded_probe<T>(
+async fn bounded_bonded_wait<T>(
     cx: &Cx,
     timeout: Duration,
     operation: impl std::future::Future<Output = Result<T, RqError>>,
@@ -491,7 +491,7 @@ async fn bounded_bonded_probe<T>(
             .map_err(|_| {
                 RqError::Io(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
-                    "bonded path probe exceeded its absolute deadline",
+                    "bonded control operation exceeded its deadline",
                 ))
             })?
     })
@@ -541,7 +541,7 @@ pub async fn probe_bonded_path(
         ));
     }
     let auth = config.symbol_auth_context()?;
-    bounded_bonded_probe(cx, timeout, async {
+    bounded_bonded_wait(cx, timeout, async {
         let stream = TcpStream::connect(control_addr).await?;
         let mut control = FrameTransport::new(stream);
         control.codec = AtpFrameCodec::with_max_frame_size(BONDED_PROBE_FRAME_LIMIT);
@@ -1125,7 +1125,7 @@ async fn serve_bonded_path_probe(
     }
     control.codec = AtpFrameCodec::with_max_frame_size(BONDED_PROBE_FRAME_LIMIT);
     let timeout = Duration::from_millis(u64::from(hello.timeout_millis)).min(accept_timeout);
-    bounded_bonded_probe(cx, timeout, async {
+    bounded_bonded_wait(cx, timeout, async {
         let mut challenge = BondedProbeChallenge {
             protocol: BONDED_PATH_PROBE_PROTOCOL,
             client_nonce: hello.client_nonce,
@@ -1292,7 +1292,7 @@ async fn accept_bonded_donors(
         }
         attempts_left -= 1;
         let accept_window = preflight_remaining()?.unwrap_or(accept_timeout);
-        let (stream, peer) = match bounded_bonded_probe(cx, accept_window, async {
+        let (stream, peer) = match bounded_bonded_wait(cx, accept_window, async {
             control_listener.accept().await.map_err(RqError::Io)
         })
         .await
@@ -1315,7 +1315,7 @@ async fn accept_bonded_donors(
         let mut control = FrameTransport::new(stream);
         let hello_timeout = preflight_remaining()?
             .map_or(accept_timeout, |remaining| remaining.min(accept_timeout));
-        let hello_frame = match bounded_bonded_probe(cx, hello_timeout, control.recv()).await {
+        let hello_frame = match bounded_bonded_wait(cx, hello_timeout, control.recv()).await {
             Ok(frame) => frame,
             Err(RqError::Cancelled) => return Err(RqError::Cancelled),
             Err(_) => continue,
@@ -1381,7 +1381,7 @@ async fn accept_bonded_donors(
                     },
                 )?;
                 // Even an invalid/slow probe cannot park the enrollment loop.
-                let _ = bounded_bonded_probe(
+                let _ = bounded_bonded_wait(
                     cx,
                     preflight_remaining()?.map_or(Duration::from_millis(100), |remaining| {
                         remaining.min(Duration::from_millis(100))
@@ -1491,7 +1491,7 @@ async fn send_bonded_enrollment_frame(
     preflight_remaining: Option<Duration>,
 ) -> Result<(), RqError> {
     match preflight_remaining {
-        Some(remaining) => bounded_bonded_probe(cx, remaining, control.send(frame)).await,
+        Some(remaining) => bounded_bonded_wait(cx, remaining, control.send(frame)).await,
         None => bonded_precommit_wait(cx, control.send(frame)).await,
     }
 }
@@ -1537,8 +1537,25 @@ fn poll_bonded_control_reads(
     None
 }
 
+/// Only donors that finished this round can receive the next repair request.
+fn retire_stalled_bonded_donors(conns: &mut [BondedDonorConn], round: u32) {
+    for conn in conns
+        .iter_mut()
+        .filter(|conn| conn.alive && !conn.round_done)
+    {
+        bondtrace!(
+            "receiver: retiring stalled donor_index={} peer={} round={}",
+            conn.donor_index,
+            conn.peer,
+            round
+        );
+        conn.reject_control();
+    }
+}
+
 /// Pump donor symbols and control frames until every live donor has marked the
-/// current spray round complete (or every donor is dead).
+/// current spray round complete (or every donor is dead). Returns true when
+/// the useful-progress deadline retired the unfinished round participants.
 #[allow(clippy::too_many_arguments)]
 async fn pump_bonded_round(
     cx: &Cx,
@@ -1555,7 +1572,7 @@ async fn pump_bonded_round(
     symbol_size: u16,
     symbols_accepted: &mut u64,
     stall_window: Duration,
-) -> Result<(), RqError> {
+) -> Result<bool, RqError> {
     use std::future::poll_fn;
     use std::pin::Pin;
     use std::task::Poll;
@@ -1569,7 +1586,11 @@ async fn pump_bonded_round(
     loop {
         cx.checkpoint().map_err(|_| RqError::Cancelled)?;
         if conns.iter().all(|conn| !conn.alive || conn.round_done) {
-            return Ok(());
+            return Ok(false);
+        }
+        // Check even when buffered frames keep the pump continuously ready.
+        if stall_sleep.is_elapsed(cx.now_for_observability()) {
+            break;
         }
         let _ = drain_ready_decodes_if_pending(cx, decoders, symbol_size).await?;
 
@@ -1589,20 +1610,19 @@ async fn pump_bonded_round(
                     break;
                 }
                 Ok(None) => {}
-                Err(error) if conn.symbol_transport == BondedSymbolTransport::Control => {
+                Err(error) => {
                     bondtrace!(
                         "receiver: invalid_stream_frame donor_index={} error={error}",
                         conn.donor_index
                     );
                     conn.reject_control();
                 }
-                Err(error) => return Err(RqError::Frame(error.to_string())),
             }
         }
         if let Some((conn_index, frame)) = buffered {
             next_control = (conn_index + 1) % conns.len();
             prefer_control = false;
-            if frame.frame_type() == FrameType::ObjectData {
+            let progressed = if frame.frame_type() == FrameType::ObjectData {
                 if conns[conn_index].symbol_transport != BondedSymbolTransport::Control {
                     conns[conn_index].reject_control();
                     continue;
@@ -1647,14 +1667,20 @@ async fn pump_bonded_round(
                 if ingest.accepted {
                     *symbols_accepted = (*symbols_accepted).saturating_add(1);
                 }
+                ingest.accepted
             } else {
-                handle_bonded_donor_frame(cx, conns, conn_index, round, frame).await?;
+                let was_done = conns[conn_index].round_done;
+                handle_bonded_donor_frame(cx, conns, conn_index, round, frame, stall_window)
+                    .await?;
+                !was_done && conns[conn_index].round_done
+            };
+            if progressed {
+                stall_sleep.reset_after(cx.now_for_observability(), stall_window);
             }
-            stall_sleep.reset_after(cx.now_for_observability(), stall_window);
             continue;
         }
         if conns.iter().all(|conn| !conn.alive || conn.round_done) {
-            return Ok(());
+            return Ok(false);
         }
 
         let ready = bonded_precommit_wait(
@@ -1708,7 +1734,7 @@ async fn pump_bonded_round(
                         symbol_size,
                     )
                     .await?;
-                    progressed |= ingest.observed;
+                    progressed |= ingest.accepted;
                     if ingest.accepted {
                         *symbols_accepted = (*symbols_accepted).saturating_add(1);
                     }
@@ -1725,9 +1751,6 @@ async fn pump_bonded_round(
                     .control
                     .rbuf
                     .extend_from_slice(&cbuf[..len]);
-                if conns[conn_index].symbol_transport == BondedSymbolTransport::Datagram {
-                    stall_sleep.reset_after(cx.now_for_observability(), stall_window);
-                }
             }
             BondedReady::ControlClosed { conn_index } => {
                 next_control = (conn_index + 1) % conns.len();
@@ -1739,19 +1762,15 @@ async fn pump_bonded_round(
                     round
                 );
                 conns[conn_index].reject_control();
-                stall_sleep.reset_after(cx.now_for_observability(), stall_window);
             }
-            BondedReady::Stalled => {
-                trace_bonded_auth_rejections(cx, symbol_set, donor_count, "stalled");
-                return Err(RqError::Io(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    format!(
-                        "bonded receive stalled in round {round}: no donor symbols or control frames for {stall_window:?}"
-                    ),
-                )));
-            }
+            BondedReady::Stalled => break,
         }
     }
+    trace_bonded_auth_rejections(cx, symbol_set, donor_count, "stalled");
+    retire_stalled_bonded_donors(conns, round);
+    // Even the last donor may have delivered every byte before losing its
+    // round marker. Let the normal drain, decode and verification decide.
+    Ok(true)
 }
 
 /// Apply one decoded donor control frame to the receiver round state.
@@ -1761,15 +1780,17 @@ async fn handle_bonded_donor_frame(
     conn_index: usize,
     round: u32,
     frame: Frame,
+    stall_window: Duration,
 ) -> Result<(), RqError> {
     match frame.frame_type() {
         FrameType::ObjectComplete => {
-            let complete: BondedRoundComplete = parse_json(&frame)?;
-            if complete.round > round {
-                return Err(RqError::Frame(format!(
-                    "bonded donor {} reported future round {} (receiver round {round})",
-                    conns[conn_index].donor_index, complete.round
-                )));
+            let Ok(complete) = parse_json::<BondedRoundComplete>(&frame) else {
+                conns[conn_index].reject_control();
+                return Ok(());
+            };
+            if complete.donor_index != conns[conn_index].donor_index || complete.round > round {
+                conns[conn_index].reject_control();
+                return Ok(());
             }
             if complete.round == round {
                 conns[conn_index].round_done = true;
@@ -1778,7 +1799,13 @@ async fn handle_bonded_donor_frame(
         FrameType::KeepAlive => {
             let keep_alive =
                 Frame::empty(FrameType::KeepAlive).map_err(|e| RqError::Frame(e.to_string()))?;
-            match bonded_precommit_wait(cx, conns[conn_index].control.send(&keep_alive)).await {
+            match bounded_bonded_wait(
+                cx,
+                stall_window,
+                conns[conn_index].control.send(&keep_alive),
+            )
+            .await
+            {
                 Ok(()) => {}
                 Err(RqError::Cancelled) => return Err(RqError::Cancelled),
                 Err(_) => conns[conn_index].reject_control(),
@@ -2342,7 +2369,7 @@ pub async fn receive_bonded_with_enrollment_range(
 
     loop {
         cx.checkpoint().map_err(|_| RqError::Cancelled)?;
-        erase_send(pump_bonded_round(
+        let round_stalled = erase_send(pump_bonded_round(
             cx,
             &mut udp,
             &mut conns,
@@ -2457,8 +2484,13 @@ pub async fn receive_bonded_with_enrollment_range(
             .await?;
             let proof = json_frame(FrameType::Proof, &receipt)?;
             for conn in conns.iter_mut().filter(|conn| conn.alive) {
-                if conn.control.send(&proof).await.is_err() {
-                    conn.alive = false;
+                // Publication is final. A backpressured control must not
+                // keep later donors from receiving the verified receipt.
+                if !matches!(
+                    crate::time::timeout(cx.now(), stall_window, conn.control.send(&proof)).await,
+                    Ok(Ok(()))
+                ) {
+                    conn.reject_control();
                     continue;
                 }
                 drain_sender_close_after_proof(cx, &mut conn.control, "bonded").await;
@@ -2521,6 +2553,15 @@ pub async fn receive_bonded_with_enrollment_range(
             });
         }
 
+        if round_stalled && !conns.iter().any(|conn| conn.alive) {
+            return Err(RqError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "no bonded donor finished round {round} and {} entries still need data",
+                    pending.len()
+                ),
+            )));
+        }
         feedback_rounds += 1;
         if feedback_rounds > config.max_feedback_rounds {
             let receipt = ReceiveReceipt {
@@ -2540,7 +2581,7 @@ pub async fn receive_bonded_with_enrollment_range(
             if let Ok(proof) = json_frame(FrameType::Proof, &receipt) {
                 for conn in conns.iter_mut().filter(|conn| conn.alive) {
                     if matches!(
-                        bonded_precommit_wait(cx, conn.control.send(&proof)).await,
+                        bounded_bonded_wait(cx, stall_window, conn.control.send(&proof)).await,
                         Err(RqError::Cancelled)
                     ) {
                         return Err(RqError::Cancelled);
@@ -2745,7 +2786,7 @@ pub async fn receive_bonded_with_enrollment_range(
                     blocks: donor_blocks,
                 },
             )?;
-            match bonded_precommit_wait(cx, conn.control.send(&frame)).await {
+            match bounded_bonded_wait(cx, stall_window, conn.control.send(&frame)).await {
                 Ok(()) => {}
                 Err(RqError::Cancelled) => return Err(RqError::Cancelled),
                 Err(_) => {
