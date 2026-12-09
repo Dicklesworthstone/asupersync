@@ -19,6 +19,8 @@
 //!   fires instead of re-polling in a hot loop (GH#67)
 
 use crate::cx::Cx;
+#[cfg(target_os = "macos")]
+use crate::net::udp::ReceiveInterface;
 use crate::net::{
     UDP_MAX_GSO_SEGMENTS, UdpBufferConfig, UdpBufferTuneReport, UdpOutboundDatagram,
     UdpSendBatchStrategy, UdpSocket, UdpSocketCapabilities,
@@ -194,6 +196,8 @@ fn linux_udp_kernel_receive_snapshot(local_addr: SocketAddr) -> Option<UdpKernel
 #[derive(Debug)]
 pub struct QuicUdpEndpoint {
     socket: UdpSocket,
+    #[cfg(target_os = "macos")]
+    receive_interface: Option<ReceiveInterface>,
     /// Separate registration prevents pending reads and writes replacing each other's interest.
     managed_send_socket: Option<UdpSocket>,
     config: QuicUdpEndpointConfig,
@@ -341,6 +345,8 @@ impl QuicUdpEndpoint {
 
         Ok(Self {
             socket,
+            #[cfg(target_os = "macos")]
+            receive_interface: None,
             managed_send_socket: None,
             config,
             local_addr,
@@ -352,6 +358,25 @@ impl QuicUdpEndpoint {
             #[cfg(test)]
             injected_send_errors: std::collections::VecDeque::new(),
         })
+    }
+
+    /// Bind one concrete local address and require kernel packet information
+    /// from this interface on every received datagram.
+    ///
+    /// This check stays attached when the endpoint moves into a connection.
+    /// Missing, mismatched, ambiguous, and truncated receive evidence causes
+    /// the datagram to be discarded. The caller qualifies the interface and
+    /// remains responsible for revalidating that identity while serving.
+    #[cfg(target_os = "macos")]
+    pub async fn bind_on_receive_interface(
+        cx: &Cx,
+        addr: SocketAddr,
+        interface: std::num::NonZeroU32,
+        config: QuicUdpEndpointConfig,
+    ) -> Result<Self, QuicUdpEndpointError> {
+        let mut endpoint = Self::bind(cx, addr, config).await?;
+        endpoint.receive_interface = Some(endpoint.socket.require_receive_interface(interface)?);
+        Ok(endpoint)
     }
 
     /// Get the local socket address.
@@ -443,12 +468,7 @@ impl QuicUdpEndpoint {
             return Poll::Ready(Err(QuicUdpEndpointError::Cancelled));
         }
 
-        let batch = match self.socket.poll_recv_batch_from_reusing(
-            task_cx,
-            effective_max,
-            self.config.max_packet_size,
-            &mut self.recv_payload_pool,
-        ) {
+        let batch = match self.poll_udp_batch(task_cx, effective_max) {
             Poll::Ready(Ok(batch)) => batch,
             Poll::Pending => return Poll::Pending,
             Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {
@@ -570,6 +590,38 @@ impl QuicUdpEndpoint {
         }
 
         Poll::Ready(Ok(packets))
+    }
+
+    fn poll_udp_batch(
+        &mut self,
+        task_cx: &Context<'_>,
+        effective_max: usize,
+    ) -> Poll<io::Result<crate::net::udp::UdpRecvBatch>> {
+        #[cfg(target_os = "macos")]
+        if let Some(interface) = self.receive_interface {
+            let polled = self.socket.poll_recv_interface_batch_from_reusing(
+                task_cx,
+                effective_max,
+                self.config.max_packet_size,
+                &mut self.recv_payload_pool,
+                interface,
+            );
+            if matches!(&polled, Poll::Ready(Ok(batch)) if batch.packets.is_empty() && batch.report.error.is_none())
+            {
+                // A receive turn worked through only discarded datagrams.
+                // Yield before another bounded read and keep them out of the
+                // upper layer's discovery and connection packet budgets.
+                task_cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            return polled;
+        }
+        self.socket.poll_recv_batch_from_reusing(
+            task_cx,
+            effective_max,
+            self.config.max_packet_size,
+            &mut self.recv_payload_pool,
+        )
     }
 
     /// Return an acknowledged prefix before any wait, so a racing timer cannot

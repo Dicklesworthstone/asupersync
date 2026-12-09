@@ -1147,7 +1147,10 @@ fn div_ceil_usize(value: usize, divisor: usize) -> usize {
     value.div_ceil(divisor.max(1))
 }
 
-#[cfg(all(feature = "full-platform", any(target_os = "linux", target_os = "android")))]
+#[cfg(all(
+    feature = "full-platform",
+    any(target_os = "linux", target_os = "android")
+))]
 #[derive(Debug)]
 struct UdpGsoSuperPacket {
     dst_addr: SocketAddr,
@@ -1156,7 +1159,10 @@ struct UdpGsoSuperPacket {
     buffer: Vec<u8>,
 }
 
-#[cfg(all(feature = "full-platform", any(target_os = "linux", target_os = "android")))]
+#[cfg(all(
+    feature = "full-platform",
+    any(target_os = "linux", target_os = "android")
+))]
 impl UdpGsoSuperPacket {
     fn from_packets(packets: &[UdpOutboundDatagram<'_>]) -> Self {
         let first = packets
@@ -1319,7 +1325,10 @@ fn gso_send_error_disables_gso(error: nix::errno::Errno) -> bool {
     )
 }
 
-#[cfg(all(feature = "full-platform", any(target_os = "linux", target_os = "android")))]
+#[cfg(all(
+    feature = "full-platform",
+    any(target_os = "linux", target_os = "android")
+))]
 fn native_sendmmsg_addrs_for_gso_packets(
     packets: &[UdpGsoSuperPacket],
     connected_peer: Option<SocketAddr>,
@@ -2493,6 +2502,11 @@ pub struct UdpSocket {
     recverr: crate::sync::atomic::AtomicBool,
 }
 
+#[cfg(all(target_os = "macos", feature = "full-runtime"))]
+mod receive_interface;
+#[cfg(all(target_os = "macos", feature = "full-runtime"))]
+pub(crate) use receive_interface::ReceiveInterface;
+
 impl UdpSocket {
     /// Bind to the given address.
     ///
@@ -2700,24 +2714,39 @@ impl UdpSocket {
             if buf.is_empty() {
                 return Poll::Ready(Err(empty_udp_receive_buffer_error("recv_from")));
             }
-
-            if crate::cx::Cx::with_current(|c| c.checkpoint().is_err()).unwrap_or(false) {
-                return Poll::Ready(Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled")));
-            }
-            if let Some(error) = self.registration.take_error() {
-                return Poll::Ready(Err(error));
-            }
-            match self.inner.recv_from(buf) {
-                Ok(res) => Poll::Ready(Ok(res)),
-                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    if let Err(err) = self.register_interest(cx, Interest::READABLE) {
-                        return Poll::Ready(Err(err));
-                    }
-                    Poll::Pending
-                }
-                Err(e) => Poll::Ready(Err(e)),
-            }
+            self.poll_recv_datagram(cx, |socket| socket.recv_from(buf))
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn poll_recv_datagram<T>(
+        &mut self,
+        cx: &Context<'_>,
+        receive: impl FnOnce(&StdUdpSocket) -> io::Result<T>,
+    ) -> Poll<io::Result<T>> {
+        if crate::cx::Cx::with_current(|c| c.checkpoint().is_err()).unwrap_or(false) {
+            return Poll::Ready(Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled")));
+        }
+        if let Some(error) = self.registration.take_error() {
+            return Poll::Ready(Err(error));
+        }
+        match receive(&self.inner) {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                if let Err(err) = self.register_interest(cx, Interest::READABLE) {
+                    return Poll::Ready(Err(err));
+                }
+                Poll::Pending
+            }
+            result => Poll::Ready(result),
+        }
+    }
+
+    #[cfg(all(target_os = "macos", feature = "full-runtime"))]
+    pub(crate) fn require_receive_interface(
+        &self,
+        interface: std::num::NonZeroU32,
+    ) -> io::Result<ReceiveInterface> {
+        ReceiveInterface::install(&self.inner, interface)
     }
 
     /// Send a datagram to the connected peer.
@@ -3918,116 +3947,138 @@ impl UdpSocket {
 
         #[cfg(not(target_arch = "wasm32"))]
         {
-            if max_packets == 0 {
-                return Poll::Ready(Ok(UdpRecvBatch::default()));
+            self.poll_receive_batch(
+                cx,
+                max_packets,
+                packet_size,
+                spare_payloads,
+                |socket, buf| socket.recv_from(buf).map(Some),
+            )
+        }
+    }
+
+    #[cfg(all(target_os = "macos", feature = "full-runtime"))]
+    pub(crate) fn poll_recv_interface_batch_from_reusing(
+        &mut self,
+        cx: &Context<'_>,
+        max_packets: usize,
+        packet_size: usize,
+        spare_payloads: &mut Vec<Vec<u8>>,
+        ingress: ReceiveInterface,
+    ) -> Poll<io::Result<UdpRecvBatch>> {
+        self.poll_receive_batch(
+            cx,
+            max_packets,
+            packet_size,
+            spare_payloads,
+            |socket, buf| {
+                // The native receive reports MSG_TRUNC; give it precisely the limit.
+                ingress.receive(socket, &mut buf[..packet_size])
+            },
+        )
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn poll_receive_batch(
+        &mut self,
+        cx: &Context<'_>,
+        max_packets: usize,
+        packet_size: usize,
+        spare_payloads: &mut Vec<Vec<u8>>,
+        receive: impl Fn(&StdUdpSocket, &mut [u8]) -> io::Result<Option<(usize, SocketAddr)>>,
+    ) -> Poll<io::Result<UdpRecvBatch>> {
+        if max_packets == 0 {
+            return Poll::Ready(Ok(UdpRecvBatch::default()));
+        }
+        if packet_size == 0 {
+            return Poll::Ready(Err(empty_udp_receive_buffer_error("recv_batch_from")));
+        }
+
+        // Prevent DoS via unbounded memory allocation (asupersync-z30chg)
+        if max_packets > UDP_MAX_BATCH_SIZE {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "max_packets ({}) exceeds UDP_MAX_BATCH_SIZE ({})",
+                    max_packets, UDP_MAX_BATCH_SIZE
+                ),
+            )));
+        }
+        if packet_size > UDP_MAX_PACKET_SIZE {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "packet_size ({}) exceeds UDP_MAX_PACKET_SIZE ({})",
+                    packet_size, UDP_MAX_PACKET_SIZE
+                ),
+            )));
+        }
+
+        // One reusable scratch buffer serves every receive in the batch;
+        // each datagram is copied out into an exactly-sized payload Vec.
+        // A guard byte distinguishes exact-size packets from truncation.
+        // Winsock consumes an oversized datagram but returns WSAEMSGSIZE,
+        // so std cannot return its source address or copied prefix. Receive
+        // a complete ordinary UDP datagram there, then apply the caller's
+        // bound below. One scratch buffer is shared by the whole batch;
+        // non-Windows targets retain their small guard-byte allocation.
+        let guard_size = if cfg!(windows) {
+            packet_size.saturating_add(1).max(usize::from(u16::MAX))
+        } else {
+            packet_size.saturating_add(1)
+        };
+        let mut scratch = recv_batch_payload_buffer(spare_payloads, guard_size);
+        let mut received = match self.poll_recv_datagram(cx, |socket| receive(socket, &mut scratch))
+        {
+            Poll::Ready(Ok(received)) => received,
+            Poll::Ready(Err(err)) => {
+                recycle_unused_recv_batch_payload(spare_payloads, scratch);
+                return Poll::Ready(Err(err));
             }
-            if packet_size == 0 {
-                return Poll::Ready(Err(empty_udp_receive_buffer_error("recv_batch_from")));
+            Poll::Pending => {
+                recycle_unused_recv_batch_payload(spare_payloads, scratch);
+                return Poll::Pending;
             }
+        };
 
-            // Prevent DoS via unbounded memory allocation (asupersync-z30chg)
-            if max_packets > UDP_MAX_BATCH_SIZE {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "max_packets ({}) exceeds UDP_MAX_BATCH_SIZE ({})",
-                        max_packets, UDP_MAX_BATCH_SIZE
-                    ),
-                )));
-            }
-            if packet_size > UDP_MAX_PACKET_SIZE {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "packet_size ({}) exceeds UDP_MAX_PACKET_SIZE ({})",
-                        packet_size, UDP_MAX_PACKET_SIZE
-                    ),
-                )));
-            }
+        let mut batch = UdpRecvBatch {
+            packets: Vec::with_capacity(max_packets),
+            report: UdpBatchIoReport {
+                fallback_used: max_packets > 1,
+                ..UdpBatchIoReport::default()
+            },
+        };
 
-            // One reusable scratch buffer serves every receive in the batch;
-            // each datagram is copied out into an exactly-sized payload Vec.
-            // A guard byte distinguishes exact-size packets from truncation.
-            // Winsock consumes an oversized datagram but returns WSAEMSGSIZE,
-            // so std cannot return its source address or copied prefix. Receive
-            // a complete ordinary UDP datagram there, then apply the caller's
-            // bound below. One scratch buffer is shared by the whole batch;
-            // non-Windows targets retain their small guard-byte allocation.
-            let guard_size = if cfg!(windows) {
-                packet_size.saturating_add(1).max(usize::from(u16::MAX))
-            } else {
-                packet_size.saturating_add(1)
-            };
-            let mut scratch = recv_batch_payload_buffer(spare_payloads, guard_size);
-            let (bytes_read, src_addr) = match self.poll_recv_from(cx, &mut scratch) {
-                Poll::Ready(Ok(received)) => received,
-                Poll::Ready(Err(err)) => {
-                    recycle_unused_recv_batch_payload(spare_payloads, scratch);
-                    return Poll::Ready(Err(err));
-                }
-                Poll::Pending => {
-                    recycle_unused_recv_batch_payload(spare_payloads, scratch);
-                    return Poll::Pending;
-                }
-            };
-
-            let (stored_len, possibly_truncated) = if bytes_read > packet_size {
-                (packet_size, true)
-            } else {
-                (bytes_read, false)
-            };
-
-            let mut batch = UdpRecvBatch {
-                packets: Vec::with_capacity(max_packets),
-                report: UdpBatchIoReport {
-                    packets_processed: 1,
-                    bytes_processed: stored_len,
-                    fallback_used: max_packets > 1,
-                    native_send_batch_used: false,
-                    gso_send_used: false,
-                    error: None,
-                },
-            };
-            batch.packets.push(UdpInboundDatagram {
-                src_addr,
-                payload: scratch[..stored_len].to_vec(),
-                possibly_truncated,
-            });
-
-            for _ in 1..max_packets {
+        // A discarded datagram spends a slot just like an accepted one.
+        for index in 0..max_packets {
+            if index != 0 {
                 if crate::cx::Cx::with_current(|c| c.checkpoint().is_err()).unwrap_or(false) {
                     batch.report.error = Some("cancelled".to_string());
                     break;
                 }
-
-                match self.inner.recv_from(&mut scratch) {
-                    Ok((n, addr)) => {
-                        let (stored_len, possibly_truncated) = if n > packet_size {
-                            (packet_size, true)
-                        } else {
-                            (n, false)
-                        };
-                        batch.report.packets_processed += 1;
-                        batch.report.bytes_processed += stored_len;
-                        batch.packets.push(UdpInboundDatagram {
-                            src_addr: addr,
-                            payload: scratch[..stored_len].to_vec(),
-                            possibly_truncated,
-                        });
-                    }
-                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                        break;
-                    }
+                received = match receive(&self.inner, &mut scratch) {
+                    Ok(datagram) => datagram,
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
                     Err(err) => {
                         batch.report.error = Some(err.to_string());
                         break;
                     }
-                }
+                };
             }
-            recycle_unused_recv_batch_payload(spare_payloads, scratch);
-
-            Poll::Ready(Ok(batch))
+            if let Some((count, src_addr)) = received {
+                let stored_len = count.min(packet_size);
+                batch.report.packets_processed += 1;
+                batch.report.bytes_processed += stored_len;
+                batch.packets.push(UdpInboundDatagram {
+                    src_addr,
+                    payload: scratch[..stored_len].to_vec(),
+                    possibly_truncated: count > packet_size,
+                });
+            }
         }
+        recycle_unused_recv_batch_payload(spare_payloads, scratch);
+
+        Poll::Ready(Ok(batch))
     }
 
     /// Clone this socket via the underlying OS handle.

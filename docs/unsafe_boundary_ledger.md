@@ -167,6 +167,13 @@ the migration in the child bead closeout.
 | `observability-test-boundary` | invalid telemetry/resource data construction | Sanitization/rejection tests only. |
 | `atp-platform-boundary` | ATP platform capability or journal probes | Platform-gated RCH command or explicit no-host boundary. |
 
+The Darwin UDP receive-interface boundary installs packet-info reporting on a
+borrowed socket. It reads one nonblocking datagram and accepts only the exact
+destination and receiving interface. The payload and ancillary buffers have
+independent bounds, and truncation or ambiguous metadata discards the packet.
+Native IPv4 and IPv6 loopback tests exercise the socket and batch limits. The
+application still owns authorization and the lifetime of its interface proof.
+
 The `src/runtime/reactor/io_uring.rs` row includes the capability probes' unsafe
 submission helper and the fixed-buffer registration call. Fixed and provided
 probe backing allocations and nonblocking Unix stream pairs live through every
