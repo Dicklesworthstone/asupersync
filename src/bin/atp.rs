@@ -639,13 +639,14 @@ struct SendArgs {
         ]
     )]
     quic_tree_delta: bool,
-    /// Retain verified chunks so an interrupted regular-file QUIC transfer
+    /// Retain verified data so an interrupted QUIC transfer
     /// can resume on reconnect or re-invocation. Requires --transport quic, a
     /// shared key, --compress off, and --quic-resume on the receiver (forwarded
     /// over SSH). Supply the same shared key on every SSH attempt using
     /// --rq-auth-key-stdin, ATP_RQ_AUTH_KEY_HEX, or --rq-auth-key-hex.
     /// Use fixed 256 KiB chunks by default, or combine with --quic-cdc-delta on
-    /// both peers for FastCDC. Resumable manifests fit 4096 chunks and 1 GiB;
+    /// both peers for FastCDC. Combine with --quic-tree-delta on both peers to
+    /// retain whole files in a directory. Resumable manifests fit 4096 ranges and 1 GiB;
     /// persistence requires a Unix receiver. Resume data is retained beneath
     /// the destination. Peers without this option retain the existing
     /// authenticated transfer path.
@@ -655,8 +656,7 @@ struct SendArgs {
             "no_delta",
             "rq_allow_unauthenticated_lab",
             "rq_cdc_delta",
-            "quic_delta_chunks",
-            "quic_tree_delta"
+            "quic_delta_chunks"
         ]
     )]
     quic_resume: bool,
@@ -839,15 +839,15 @@ struct RecvArgs {
     /// destination, and reuse them after an interrupted connection or process.
     /// Requires Unix, --transport quic, and a shared authentication key. Stored bytes
     /// are rechecked before reuse; the destination is published only after full
-    /// verification. Combine with --quic-cdc-delta on both peers for FastCDC.
+    /// verification. Combine with --quic-cdc-delta for FastCDC or --quic-tree-delta
+    /// for whole files in directories. Both peers must select the same layout.
     #[arg(
         long,
         conflicts_with_all = [
             "no_delta",
             "rq_allow_unauthenticated_lab",
             "rq_cdc_delta",
-            "quic_delta_chunks",
-            "quic_tree_delta"
+            "quic_delta_chunks"
         ]
     )]
     quic_resume: bool,
@@ -2482,7 +2482,7 @@ fn run_send(mut args: SendArgs) -> Result<(), String> {
     if strict_rq
         || args.quic_delta_chunks
         || args.quic_cdc_delta
-        || args.quic_resume
+        || (args.quic_resume && !args.quic_tree_delta)
     {
         let option = if args.quic_resume {
             "--quic-resume"
@@ -11942,14 +11942,17 @@ mod tests {
                         argv.push("127.0.0.1:8472");
                     }
                     argv.extend(["--transport", "quic", flag, conflict]);
-                    if matches!((flag, conflict),
-                        ("--quic-cdc-delta", "--quic-resume") | ("--quic-resume", "--quic-cdc-delta")
-                    ) {
-                        let parsed = Cli::try_parse_from(argv).expect("composable CDC resume");
+                    let resume_layout = match (flag, conflict) {
+                        ("--quic-resume", layout) | (layout, "--quic-resume")
+                            if matches!(layout, "--quic-tree-delta" | "--quic-cdc-delta") => Some(layout),
+                        _ => None,
+                    };
+                    if let Some(layout) = resume_layout {
+                        let parsed = Cli::try_parse_from(argv).expect("composable resume layout");
                         if let Command::Send(args) = parsed.command {
                             let mut remote = Vec::new();
                             append_remote_receiver_options(&args, &mut remote);
-                            assert_eq!(remote, ["--quic-resume", "--quic-cdc-delta"]);
+                            assert_eq!(remote, ["--quic-resume", layout]);
                         }
                         continue;
                     }
@@ -12045,7 +12048,7 @@ mod tests {
         std::fs::write(directory.path().join("kept.txt"), b"tree contents")
             .expect("write source member");
         std::fs::write(directory.path().join("empty.txt"), b"").expect("write empty source member");
-        let args = SendArgs::try_parse_from([
+        let mut argv = vec![
             "atp-send",
             directory.path().to_str().expect("UTF-8 source path"),
             "target-must-not-be-resolved",
@@ -12055,9 +12058,15 @@ mod tests {
             "--rq-auth-key-hex",
             VALID_KEY_HEX,
             "--dry-run",
-        ])
-        .expect("parse directory delta plan");
-        run_send(args).expect("directory delta dry run needs no peer or TLS handshake");
+        ];
+        for resume in [false, true] {
+            if resume {
+                argv.push("--quic-resume");
+            }
+            let args =
+                SendArgs::try_parse_from(argv.iter().copied()).expect("parse directory delta plan");
+            run_send(args).expect("directory delta dry run needs no peer or TLS handshake");
+        }
     }
 
     #[test]

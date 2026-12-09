@@ -127,19 +127,23 @@ fn resume_admits_fixed_or_fastcdc_regular_files_under_strict_authority() {
     );
     for invalid in [
         send.with_delta_chunks(true),
-        send.with_tree_delta(true),
+        send.with_tree_delta(true).with_cdc_delta(true),
     ] {
         assert!(invalid.validate(&config).is_err());
     }
     for invalid in [
         receive.with_delta_chunks(true),
-        receive.with_tree_delta(true),
+        receive.with_tree_delta(true).with_cdc_delta(true),
     ] {
         assert!(invalid.validate().is_err());
     }
+    send.with_tree_delta(true).validate(&config).unwrap();
     send.with_cdc_delta(true).validate(&config).unwrap();
     #[cfg(unix)]
-    receive.with_cdc_delta(true).validate().unwrap();
+    {
+        receive.with_tree_delta(true).validate().unwrap();
+        receive.with_cdc_delta(true).validate().unwrap();
+    }
     let (mut manifest, _) = manifest();
     assert!(supported(&manifest));
     manifest.is_directory = true;

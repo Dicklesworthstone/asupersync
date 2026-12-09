@@ -1795,6 +1795,79 @@ fn assert_resume_reopens_durable_prefix(cdc: bool) {
     assert_no_staging_residue(dst.path());
 }
 
+/// Retire the receiver after two independent staging files have been retained.
+#[cfg(unix)]
+#[test]
+fn real_udp_quic_tree_resume_reopens_whole_files_and_packed_members() {
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let root = src.path().join("tree");
+    let mut files = write_tree_delta_fixture(&root);
+    let other = changed_chunk_payload(7, 17);
+    std::fs::write(root.join("01-large.bin"), &other).unwrap();
+    files.push(("01-large.bin".to_string(), other));
+    let total = files
+        .iter()
+        .map(|(_, bytes)| bytes.len() as u64)
+        .sum::<u64>();
+
+    let target = dst.path().join("tree");
+    std::fs::create_dir(&target).unwrap();
+    let previous = target.join("00-large.bin");
+    std::fs::write(&previous, b"previous publication").unwrap();
+    let send = QuicSendOptions::new()
+        .with_tree_delta(true)
+        .with_resume(true);
+    let recv = QuicReceiveOptions::new()
+        .with_tree_delta(true)
+        .with_resume(true);
+    let first_two = (15 * DELTA_TEST_CHUNK_BYTES + 17) as u64;
+    let interrupted = run_native_resume_transfer(
+        changed_chunk_configs(),
+        &root,
+        dst.path(),
+        send,
+        recv,
+        Some(first_two),
+    );
+    let durable = interrupted
+        .cancelled_after
+        .expect("receiver reached tree checkpoint");
+    assert!((first_two..total).contains(&durable), "{durable} / {total}");
+    assert!(matches!(
+        interrupted.send,
+        Err(QuicTransportError::Cancelled)
+    ));
+    assert!(matches!(
+        interrupted.receive,
+        Err(QuicTransportError::Cancelled)
+    ));
+    assert_eq!(std::fs::read(&previous).unwrap(), b"previous publication");
+    assert!(!target.join("01-large.bin").exists());
+    assert!(!target.join("small").exists());
+    assert_no_staging_residue(dst.path());
+    let cache = retained_resume_cache(dst.path());
+
+    let resumed =
+        run_native_resume_transfer(changed_chunk_configs(), &root, dst.path(), send, recv, None);
+    assert_tree_delta_reports(
+        &resumed.send.unwrap(),
+        &resumed.receive.unwrap(),
+        total - durable,
+    );
+    assert_tree_delta_destination(dst.path(), &files);
+    assert_eq!(retained_resume_cache(dst.path()), cache);
+
+    // Reopen the completed journal and restore both a standalone file and a
+    // packed member from retained bytes. No file content should cross the wire.
+    std::fs::remove_file(target.join("01-large.bin")).unwrap();
+    std::fs::write(target.join("small/kept-b.bin"), b"damaged").unwrap();
+    let rebuilt =
+        run_native_resume_transfer(changed_chunk_configs(), &root, dst.path(), send, recv, None);
+    assert_tree_delta_reports(&rebuilt.send.unwrap(), &rebuilt.receive.unwrap(), 0);
+    assert_tree_delta_destination(dst.path(), &files);
+}
+
 /// A complete durable cache cannot stand in for a changed final file. The
 /// receiver must rebuild and verify publication before returning a fresh Proof.
 #[cfg(unix)]

@@ -180,6 +180,38 @@ fn tree_capability_rejects_malformed_wrong_key_and_reflected_tags() {
 }
 
 #[test]
+fn tree_resume_challenges_layout_and_rejects_other_selectors() {
+    let (_scratch, _cx, _config, prepared) = fixture();
+    let manifest = &prepared.manifest;
+    let context = SecurityContext::for_testing(173);
+    let session = session();
+    let mut frame = json_frame(FrameType::ObjectManifest, manifest).unwrap();
+    let resume = super::super::resume::selector(manifest);
+    assert!(super::super::resume::supported(manifest));
+    super::super::resume::advertise(&mut frame, &context, session, manifest).unwrap();
+    assert!(super::super::resume::offered(&frame, &context, session, manifest).unwrap());
+    assert!(
+        super::super::resume::offered(
+            &frame,
+            &SecurityContext::for_testing(174),
+            session,
+            manifest
+        )
+        .is_err()
+    );
+    let mut request = missing_first(manifest);
+    request.fallback_reason = Some(resume.to_string());
+    super::super::delta_chunks::validate_request(manifest, &request).unwrap();
+    request.fallback_reason = Some(super::super::resume::SELECTOR.to_string());
+    assert!(super::super::delta_chunks::validate_request(manifest, &request).is_err());
+
+    let mut invalid = manifest.clone();
+    invalid.delta_manifest.as_mut().unwrap().chunks[1].stream_offset = 0;
+    assert!(!super::super::resume::supported(&invalid));
+    assert!(super::super::resume::offered(&frame, &context, session, &invalid).is_err());
+}
+
+#[test]
 fn tree_manifest_preserves_packed_offsets_and_cannot_bypass_negotiation() {
     let (_scratch, _cx, config, prepared) = fixture();
     let manifest = &prepared.manifest;

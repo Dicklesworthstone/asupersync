@@ -1131,23 +1131,19 @@ impl QuicReceiveOptions {
     /// Retain authenticated, durable chunks across interrupted transfers.
     ///
     /// Both peers must opt in. A fresh authenticated connection rehashes retained
-    /// chunks before requesting only the missing ranges. This profile supports
-    /// single regular files up to 1 GiB and 4096 chunks. By default they are fixed 256 KiB chunks.
-    /// The receiver requires Unix directory synchronization; other platforms
-    /// reject this option. The sender must use a [`QuicConfig::chunk_size`] of
-    /// 256 KiB for fixed resume. Combine with [`Self::with_cdc_delta`] on both peers for durable FastCDC ranges.
-    /// It retains a private `.atp-quic-resume-*` cache beneath the destination;
-    /// the application owns its retention. Each cache bounds journal history to
-    /// 8 MiB and 16,385 records. The final destination is published only after
-    /// the existing whole-file verification and durability checks.
-    /// Applications must protect destination/cache ancestry against concurrent
-    /// replacement and retain the same strict authentication key for recovery.
+    /// ranges before requesting the missing data. The default regular-file
+    /// profile requires a sender chunk size of 256 KiB. Combine with
+    /// [`Self::with_cdc_delta`] for FastCDC ranges or [`Self::with_tree_delta`]
+    /// for complete regular files in a directory, including packed members.
+    /// A partially received tree member is sent again on reconnect.
     ///
-    /// This implies changed-chunk support, requires strict delta authority,
-    /// and is incompatible with explicit fixed-chunk or directory delta selectors. Unsupported chunk
-    /// sizes, file shapes, manifests exceeding control-frame limits, and older
-    /// peers retain the existing full/no-op transfer behavior. Filesystem work
-    /// uses the supplied [`Cx`], including this fallback path.
+    /// Each manifest supports up to 1 GiB and 4096 nonempty ranges. The Unix
+    /// receiver keeps a private `.atp-quic-resume-*` cache below the destination,
+    /// with a journal limited to 8 MiB and 16,385 records. Applications control
+    /// cache retention, protect its ancestry against concurrent replacement,
+    /// and supply the same strict authentication key on later attempts.
+    /// Publication uses the selected layout's verification and durability checks.
+    /// Unsupported peers and layouts follow normal transfer negotiation.
     #[must_use]
     pub const fn with_resume(mut self, enabled: bool) -> Self {
         self.resume = enabled;
@@ -1176,9 +1172,9 @@ impl QuicReceiveOptions {
                 "QUIC durable resume currently requires Unix directory synchronization".to_string(),
             ));
         }
-        if self.resume && (self.delta_chunks || self.tree_delta) {
+        if self.resume && (self.delta_chunks || (self.tree_delta && self.cdc_delta)) {
             return Err(QuicTransportError::Config(
-                "QUIC resume conflicts with explicit fixed-chunk and directory delta selectors".to_string(),
+                "QUIC resume accepts its default fixed layout or one of the CDC and directory selectors".to_string(),
             ));
         }
         if self.sparse_files() && !cfg!(unix) {
@@ -1327,16 +1323,12 @@ impl QuicSendOptions {
 
     /// Offer authenticated chunk resume after disconnect or re-invocation.
     ///
-    /// A supporting receiver may request every chunk on the first attempt and
-    /// only the uncommitted chunks on later attempts. Requires strict delta
-    /// authority, compression off, and a single regular file of at most 1 GiB
-    /// and 4096 chunks. Fixed resume uses 256 KiB chunks. With [`Self::with_cdc_delta`],
-    /// matching peers can retain content-defined chunks.
-    /// Resume receivers require Unix directory synchronization. Old receivers,
-    /// unsupported chunk sizes or file shapes, and manifests exceeding control-
-    /// frame limits retain their existing behavior. Explicit fixed-chunk and tree
-    /// selectors are incompatible with resume. Filesystem work uses the supplied [`Cx`], including the
-    /// fallback path.
+    /// Requires strict delta authority and compression off. Matching Unix receivers
+    /// rehash retained data and request the missing ranges. The default regular-
+    /// file layout uses 256 KiB chunks. Use [`Self::with_cdc_delta`] for FastCDC
+    /// chunks or [`Self::with_tree_delta`] for whole regular files in directories.
+    /// Resume covers up to 1 GiB and 4096 nonempty ranges within the negotiated
+    /// manifest limit. Unsupported peers and layouts use normal negotiation.
     #[must_use]
     pub const fn with_resume(mut self, enabled: bool) -> Self {
         self.resume = enabled;
@@ -1350,9 +1342,9 @@ impl QuicSendOptions {
     }
 
     fn validate(&self, config: &QuicConfig) -> Result<(), QuicTransportError> {
-        if self.resume && (self.delta_chunks || self.tree_delta) {
+        if self.resume && (self.delta_chunks || (self.tree_delta && self.cdc_delta)) {
             return Err(QuicTransportError::Config(
-                "QUIC resume conflicts with explicit fixed-chunk and directory delta selectors".to_string(),
+                "QUIC resume accepts its default fixed layout or one of the CDC and directory selectors".to_string(),
             ));
         }
         validate_quic_delta_chunks_option(self.delta_chunks(), config)?;

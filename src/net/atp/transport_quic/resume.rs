@@ -1,4 +1,4 @@
-//! Durable fixed and content-defined chunk continuation for the authenticated native QUIC path.
+//! Durable file, content-defined chunk, and directory continuation for the authenticated native QUIC path.
 //!
 //! The persistent file is private recovery evidence, never the final output.
 //! Reconnect uses a fresh challenged manifest and rehashes every reused range.
@@ -15,6 +15,7 @@ use super::{
 
 pub(super) const SELECTOR: &str = "authenticated_resumable_fixed_chunks_v1";
 const CDC_SELECTOR: &str = "authenticated_resumable_cdc_chunks_v1";
+const TREE_SELECTOR: &str = "authenticated_resumable_whole_file_tree_v1";
 const OFFER_EXTENSION: u16 = 0x5157;
 const OFFER_DOMAIN: &[u8] = b"atp-quic-resumable-fixed-chunks-v1";
 const MAX_CHUNKS: usize = 4096;
@@ -22,34 +23,54 @@ const CHUNK_BYTES: usize = 256 * 1024;
 const MAX_BYTES: u64 = MAX_CHUNKS as u64 * CHUNK_BYTES as u64;
 
 pub(super) fn selected(request: &DeltaObjectRequest) -> bool {
-    matches!(request.fallback_reason.as_deref(), Some(SELECTOR | CDC_SELECTOR))
+    matches!(
+        request.fallback_reason.as_deref(),
+        Some(SELECTOR | CDC_SELECTOR | TREE_SELECTOR)
+    )
 }
 
 pub(super) fn selector(manifest: &TransferManifest) -> &'static str {
-    if super::delta_cdc::is_cdc(manifest) { CDC_SELECTOR } else { SELECTOR }
+    if super::tree_delta::is_tree(manifest) {
+        TREE_SELECTOR
+    } else if super::delta_cdc::is_cdc(manifest) {
+        CDC_SELECTOR
+    } else {
+        SELECTOR
+    }
 }
 
 fn offer_domain(manifest: &TransferManifest) -> &'static [u8] {
-    if super::delta_cdc::is_cdc(manifest) { b"atp-quic-resumable-cdc-v1" } else { OFFER_DOMAIN }
+    if super::tree_delta::is_tree(manifest) {
+        b"atp-quic-resumable-tree-v1"
+    } else if super::delta_cdc::is_cdc(manifest) {
+        b"atp-quic-resumable-cdc-v1"
+    } else {
+        OFFER_DOMAIN
+    }
 }
 
 pub(super) fn supported(manifest: &TransferManifest) -> bool {
-    super::quic_delta_manifest_entry(manifest).is_some()
-        && !super::tree_delta::is_tree(manifest)
-        && manifest.total_bytes > 0
-        && manifest.total_bytes <= MAX_BYTES
-        && manifest.delta_manifest.as_ref().is_some_and(|delta| {
-            let chunk_size = if super::delta_cdc::is_cdc(manifest) {
-                crate::net::atp::transport_common::delta::cdc::MAX_CHUNK_BYTES
-            } else if delta.schema == super::ATP_DELTA_CHUNK_MANIFEST_SCHEMA {
-                CHUNK_BYTES
-            } else {
-                return false;
-            };
-            delta.chunk_size == chunk_size
-                && !delta.chunks.is_empty()
-                && delta.chunks.len() <= MAX_CHUNKS
-        })
+    let Some(delta) = &manifest.delta_manifest else {
+        return false;
+    };
+    if manifest.total_bytes == 0
+        || manifest.total_bytes > MAX_BYTES
+        || delta.chunks.is_empty()
+        || delta.chunks.len() > MAX_CHUNKS
+    {
+        return false;
+    }
+    if super::tree_delta::is_tree(manifest) {
+        return super::tree_delta::validate_manifest(manifest).is_ok();
+    }
+    let chunk_size = if super::delta_cdc::is_cdc(manifest) {
+        crate::net::atp::transport_common::delta::cdc::MAX_CHUNK_BYTES
+    } else if delta.schema == super::ATP_DELTA_CHUNK_MANIFEST_SCHEMA {
+        CHUNK_BYTES
+    } else {
+        return false;
+    };
+    super::quic_delta_manifest_entry(manifest).is_some() && delta.chunk_size == chunk_size
 }
 
 pub(super) fn advertise(
@@ -330,7 +351,9 @@ mod storage {
                 QuicTransportError::Control(format!("encode QUIC resume identity: {error}"))
             })?;
         let mut hash = Sha256::new();
-        if super::super::delta_cdc::is_cdc(manifest) {
+        if super::super::tree_delta::is_tree(manifest) {
+            hash.update(b"ATP-QUIC-DURABLE-TREE-CACHE-V1\0");
+        } else if super::super::delta_cdc::is_cdc(manifest) {
             hash.update(b"ATP-QUIC-DURABLE-CDC-CACHE-V1\0");
         } else {
             hash.update(b"ATP-QUIC-DURABLE-FIXED-CACHE-V1\0");
@@ -339,8 +362,13 @@ mod storage {
         Ok(hash.finalize().into())
     }
 
-    fn verify_range(cx: &Cx, file: &mut File, chunk: &DeltaChunkWire) -> io::Result<()> {
-        file.seek(SeekFrom::Start(chunk.entry_offset))?;
+    fn verify_range(
+        cx: &Cx,
+        file: &mut File,
+        offset: u64,
+        chunk: &DeltaChunkWire,
+    ) -> io::Result<()> {
+        file.seek(SeekFrom::Start(offset))?;
         let mut bytes = vec![0u8; 64 * 1024];
         let mut left = chunk.size_bytes;
         let mut hash = ContentId::streaming();
@@ -357,6 +385,35 @@ mod storage {
             ));
         }
         Ok(())
+    }
+
+    // Each staging file or pack has its own local offsets. Retained bytes share
+    // one payload file and therefore use the manifest-wide stream offsets.
+    fn persist_range(
+        cx: &Cx,
+        source: &mut File,
+        payload: &mut File,
+        chunk: &DeltaChunkWire,
+    ) -> io::Result<ContentId> {
+        source.seek(SeekFrom::Start(chunk.entry_offset))?;
+        payload.seek(SeekFrom::Start(chunk.stream_offset))?;
+        let mut bytes = vec![0u8; 64 * 1024];
+        let mut left = chunk.size_bytes;
+        let mut hash = ContentId::streaming();
+        while left != 0 {
+            checkpoint(cx)?;
+            let len = usize::try_from(left.min(bytes.len() as u64)).expect("bounded buffer");
+            source.read_exact(&mut bytes[..len])?;
+            hash.update(&bytes[..len]);
+            payload.write_all(&bytes[..len])?;
+            left -= len as u64;
+        }
+        let hash = hash.finalize();
+        if hash.to_hex() != chunk.content_id_hex {
+            return Err(invalid("QUIC receive staging changed during checkpoint"));
+        }
+        payload.sync_all()?;
+        Ok(hash)
     }
 
     fn open(
@@ -516,7 +573,7 @@ mod storage {
                     "QUIC resume receipt does not match the authenticated chunk",
                 ));
             }
-            verify_range(cx, &mut payload, chunk)?;
+            verify_range(cx, &mut payload, chunk.stream_offset, chunk)?;
             durable.insert(chunk.index, (*chunk).clone());
         }
         #[cfg(feature = "test-internals")]
@@ -614,28 +671,11 @@ mod storage {
                 return Err(invalid("QUIC resume journal byte budget exhausted"));
             }
             let mut source = open_read(source, false)?;
-            verify_range(cx, &mut source, chunk)?;
-            source.seek(SeekFrom::Start(chunk.entry_offset))?;
+            verify_range(cx, &mut source, chunk.entry_offset, chunk)?;
             // Any partial storage effect poisons this owner; a later attempt
             // must reopen and authenticate the actual durable journal tail.
             state.failed = true;
-            state.payload.seek(SeekFrom::Start(chunk.entry_offset))?;
-            let mut bytes = vec![0u8; 64 * 1024];
-            let mut left = chunk.size_bytes;
-            let mut hash = ContentId::streaming();
-            while left != 0 {
-                checkpoint(cx)?;
-                let len = usize::try_from(left.min(bytes.len() as u64)).expect("bounded buffer");
-                source.read_exact(&mut bytes[..len])?;
-                hash.update(&bytes[..len]);
-                state.payload.write_all(&bytes[..len])?;
-                left -= len as u64;
-            }
-            let hash = hash.finalize();
-            if hash.to_hex() != chunk.content_id_hex {
-                return Err(invalid("QUIC receive staging changed during checkpoint"));
-            }
-            state.payload.sync_all()?;
+            let hash = persist_range(cx, &mut source, &mut state.payload, chunk)?;
             state.directory.sync_all()?;
             same_handle(&self.root, &state.directory, true)?;
             same_handle(&self.payload_path, &state.payload, false)?;
@@ -724,7 +764,7 @@ mod storage {
                 .entry(chunk.content_id_hex.clone())
                 .or_insert(delta_chunks::ReusableRange {
                     path: store.payload_path.clone(),
-                    offset: chunk.entry_offset,
+                    offset: chunk.stream_offset,
                     size: chunk.size_bytes,
                 });
         }
@@ -860,6 +900,69 @@ mod storage {
                 manifest.clone(),
                 123,
             )
+        }
+
+        #[test]
+        fn durable_directory_journal_reopens_entries_with_overlapping_local_offsets() {
+            use crate::net::atp::transport_quic::{
+                QuicConfig, prepare_source_manifest, tree_delta,
+            };
+            use futures_lite::future::block_on;
+
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("tree");
+            std::fs::create_dir(&root).unwrap();
+            for (name, size, byte) in [
+                ("a-large", 1_048_601, 11u8),
+                ("b-large", 1_048_603, 22),
+                ("c-small", 4_101, 33),
+                ("d-small", 8_103, 44),
+            ] {
+                std::fs::write(root.join(name), vec![byte; size]).unwrap();
+            }
+            let cx = Cx::for_testing();
+            let config = QuicConfig {
+                enable_delta: true,
+                metadata_policy: crate::net::atp::transport_quic::MetadataPolicy::portable(),
+                ..QuicConfig::default().allow_unauthenticated_for_trusted_transport()
+            }
+            .with_delta_control_auth(crate::security::SecurityContext::for_testing(138));
+            let mut prepared = block_on(prepare_source_manifest(&cx, &root, &config)).unwrap();
+            assert!(block_on(tree_delta::select_manifest(&cx, &mut prepared, &config)).unwrap());
+            let manifest = &prepared.manifest;
+            let chunks = &manifest.delta_manifest.as_ref().unwrap().chunks;
+            assert_eq!(chunks.len(), 4);
+            assert_eq!((chunks[0].entry_offset, chunks[1].entry_offset), (0, 0));
+            assert_ne!(chunks[0].entry_index, chunks[1].entry_index);
+            assert!(chunks[3].entry_offset > 0);
+            let store = reopen(dir.path(), manifest, 138).unwrap();
+            for chunk in &chunks[..2] {
+                let (path, offset) = tree_delta::source_for_chunk(&prepared, chunk).unwrap();
+                assert_eq!(offset, chunk.entry_offset);
+                store.checkpoint_sync(&cx, chunk, path, 124).unwrap();
+            }
+            drop(store);
+            let store = reopen(dir.path(), manifest, 138).unwrap();
+            assert!(store.contains(0) && store.contains(1));
+            assert!(!store.contains(2) && !store.contains(3));
+            for chunk in &chunks[2..] {
+                let (path, offset) = tree_delta::source_for_chunk(&prepared, chunk).unwrap();
+                assert_eq!(offset, chunk.entry_offset);
+                store.checkpoint_sync(&cx, chunk, path, 125).unwrap();
+            }
+            let payload_path = store.payload_path.clone();
+            drop(store);
+            let store = reopen(dir.path(), manifest, 138).unwrap();
+            assert!((0..4).all(|index| store.contains(index)));
+            drop(store);
+            let mut payload = OpenOptions::new().write(true).open(payload_path).unwrap();
+            payload
+                .seek(SeekFrom::Start(chunks[3].stream_offset))
+                .unwrap();
+            payload.write_all(&[0]).unwrap();
+            payload.sync_all().unwrap();
+            drop(payload);
+            assert!(reopen(dir.path(), manifest, 138).is_err());
         }
 
         #[test]
