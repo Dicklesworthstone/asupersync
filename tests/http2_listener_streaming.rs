@@ -47,6 +47,8 @@ const INITIAL_WINDOW: usize = 65_535;
 mod obligation_tests;
 #[path = "http2_listener_streaming/router_produced_tests.rs"]
 mod router_produced_tests;
+#[path = "http2_listener_streaming/router_connect_tests.rs"]
+mod router_connect_tests;
 
 fn run(workers: usize, future: impl Future<Output = ()> + 'static) {
     let builder = if workers == 1 {

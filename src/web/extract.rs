@@ -336,6 +336,60 @@ impl<T: FromRequestParts> FromRequest for T {
     }
 }
 
+/// The transport-validated destination of an ordinary HTTP/2 CONNECT tunnel.
+///
+/// Only the native HTTP/2 streaming listener can supply this metadata, after
+/// ordinary CONNECT has been explicitly enabled. Request headers, a manually
+/// constructed [`Request`], and RFC 8441 extended CONNECT cannot create it.
+/// The authority is a destination, not the service's Host identity: callers
+/// must authorize it before dialing or accepting the tunnel.
+///
+/// Extract this alongside [`super::Http2StreamResponder`] and
+/// [`StreamingRawBody`] in a [`super::Router::connect_tunnel`] handler.
+#[cfg(all(feature = "http2-streaming", not(target_arch = "wasm32")))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Http2ConnectTarget {
+    authority: String,
+}
+
+#[cfg(all(feature = "http2-streaming", not(target_arch = "wasm32")))]
+impl Http2ConnectTarget {
+    pub(crate) fn from_transport(authority: String) -> Self {
+        Self { authority }
+    }
+
+    /// Return the validated authority, including its explicit nonzero port.
+    ///
+    /// IPv6 addresses retain brackets, for example `[::1]:443`. No URL scheme,
+    /// user information, path, or query is present. Validation establishes
+    /// syntax only; it does not authorize access to the destination.
+    #[must_use]
+    pub fn authority(&self) -> &str {
+        &self.authority
+    }
+
+    pub(crate) fn matches_request(&self, request: &Request) -> bool {
+        request.method == "CONNECT"
+            && request.path == self.authority
+            && request.query.is_none()
+    }
+}
+
+#[cfg(all(feature = "http2-streaming", not(target_arch = "wasm32")))]
+impl FromRequestParts for Http2ConnectTarget {
+    fn from_request_parts(req: &Request) -> Result<Self, ExtractionError> {
+        req.extensions
+            .get_typed_cloned::<Self>()
+            .filter(|target| target.matches_request(req))
+            .ok_or_else(|| {
+                ExtractionError::new(
+                    super::response::StatusCode::BAD_REQUEST,
+                    "validated ordinary HTTP/2 CONNECT target unavailable",
+                )
+            })
+    }
+}
+
 // ─── Path<T> ─────────────────────────────────────────────────────────────────
 
 /// Extract path parameters.

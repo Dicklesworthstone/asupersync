@@ -112,6 +112,13 @@ artifacts.
 
 ### Added
 
+- **Router handlers for ordinary HTTP/2 tunnels.** `connect_tunnel` registers
+  authority-based dispatch with a transport-minted `Http2ConnectTarget`
+  extractor, standard middleware, and the existing live body/response
+  producer APIs. Paired listener admission retains router and application
+  body ceilings; path routes, forged headers, and public request construction
+  cannot select or impersonate the tunnel handler.
+
 - **Ordinary HTTP/2 CONNECT serving.** The native streaming listener can
   explicitly admit validated authority-form destinations with independent
   finite input/output DATA caps. Successful tunnels require a produced

@@ -894,6 +894,26 @@ does not enable RFC 8441 extended CONNECT. Native loopback tests are provided
 in `tests/http2_listener_connect.rs`; those new tests have not been compiled or
 executed in the GitHub API landing environment.
 
+`Router::connect_tunnel` exposes the same ordinary CONNECT lane to web
+handlers. Register it on the outer router and extract `Http2ConnectTarget`,
+`Http2StreamResponder`, and `StreamingRawBody`. The target comes from the
+listener's private metadata; headers or a manually constructed web request
+cannot mint it. Router applies its body policy and registered middleware,
+then dispatches by the validated authority without interpreting it as a URI
+path. URI-prefix mounts and path routes remain separate.
+
+Use `into_http2_streaming_produced_parts` to combine that handler with
+HEADERS-time policy admission, and bind/run the streaming-produced listener.
+A handler can authorize the destination and move its live input into a
+bounded response producer using `Http2StreamResponder::body` or `streaming`.
+Layers installed after `connect_tunnel` wrap it in the normal order, allowing
+authentication before acceptance. Paired admission preserves any tighter
+application policy already on the listener config. The Router does not open
+an outbound connection. Three native Router journeys in
+`tests/http2_listener_streaming/router_connect_tests.rs` cover authentication,
+live echo, forged metadata refusal, and layered admission limits; these new
+journeys are also uncompiled and unexecuted in this landing environment.
+
 Filesystem status is deliberately conservative. `src/fs/` currently exposes
 `File`, buffered readers/writers, metadata, directory/path helpers,
 `try_exists`, `write_atomic`, `UnixVfs`, and platform capability reports that

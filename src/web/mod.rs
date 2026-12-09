@@ -257,6 +257,8 @@ pub use extract::{
 pub use extract::{
     CollectedStreamingRawBody, DecodedStreamingBody, StreamingRawBody, StreamingRawBodyCollectError,
 };
+#[cfg(all(feature = "http2-streaming", not(target_arch = "wasm32")))]
+pub use extract::Http2ConnectTarget;
 pub use handler::{
     AsyncCxFnHandler, AsyncCxFnHandler1, AsyncCxFnHandler2, AsyncCxFnHandler3, AsyncCxFnHandler4,
     AsyncCxFnHandler5, AsyncCxFnHandler6, AsyncCxFnHandler7, AsyncCxFnHandler8, FnHandler,

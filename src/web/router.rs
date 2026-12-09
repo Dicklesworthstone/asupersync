@@ -725,6 +725,8 @@ pub struct Router {
     routes: Vec<(RoutePattern, MethodRouter)>,
     nested: Vec<(String, Self)>,
     fallback: Option<Box<dyn Handler>>,
+    #[cfg(all(feature = "http2-streaming", not(target_arch = "wasm32")))]
+    connect_tunnel: Option<Box<dyn Handler>>,
     implicit_not_found: Option<Box<dyn Handler>>,
     extensions: Extensions,
     server_body_policy: Option<RequestBodyPolicy>,
@@ -3139,6 +3141,8 @@ impl Default for Router {
             routes: Vec::new(),
             nested: Vec::new(),
             fallback: None,
+            #[cfg(all(feature = "http2-streaming", not(target_arch = "wasm32")))]
+            connect_tunnel: None,
             implicit_not_found: None,
             extensions: Extensions::new(),
             server_body_policy: None,
@@ -3258,6 +3262,10 @@ impl Router {
         if self.fallback.is_none() {
             self.fallback = other.fallback;
         }
+        #[cfg(all(feature = "http2-streaming", not(target_arch = "wasm32")))]
+        if self.connect_tunnel.is_none() {
+            self.connect_tunnel = other.connect_tunnel;
+        }
         if self.implicit_not_found.is_none() {
             self.implicit_not_found = other.implicit_not_found;
         }
@@ -3338,6 +3346,35 @@ impl Router {
     #[must_use]
     pub fn fallback(mut self, handler: impl Handler) -> Self {
         self.fallback = Some(Box::new(handler));
+        self
+    }
+
+    /// Register the handler for transport-validated ordinary HTTP/2 CONNECT.
+    ///
+    /// CONNECT targets are authorities such as `database.example:5432`, not
+    /// URI paths. This handler runs before path matching, after the router's
+    /// body-policy admission, and only when the native streaming listener
+    /// supplied [`super::Http2ConnectTarget`]. A forged method, path, or Host
+    /// header cannot select it. RFC 8441 extended CONNECT continues to use
+    /// ordinary path dispatch.
+    ///
+    /// Register this on the outer router: URI-prefix mounts cannot select an
+    /// authority-form target. It is separate from path-route introspection
+    /// and does not replace the normal fallback. A later call replaces the
+    /// handler. Layers added afterwards wrap it with the same registration
+    /// ordering as other handlers; use them for authentication and policy.
+    ///
+    /// Enable [`Http2StreamingListenerConfig::with_connect_tunnels`] and use
+    /// [`Self::into_http2_streaming_produced_parts`]. The handler can extract
+    /// [`super::Http2ConnectTarget`], [`super::Http2StreamResponder`], and
+    /// [`super::StreamingRawBody`], authorize the destination, then move the
+    /// live input into its bounded response producer. The listener retains
+    /// request ownership, enforces both tunnel byte ceilings, and supports
+    /// independent half-closes. No outbound connection is opened by Router.
+    #[cfg(all(feature = "http2-streaming", not(target_arch = "wasm32")))]
+    #[must_use]
+    pub fn connect_tunnel(mut self, handler: impl Handler) -> Self {
+        self.connect_tunnel = Some(Box::new(handler));
         self
     }
 
@@ -3460,6 +3497,10 @@ impl Router {
         }
         if let Some(fallback) = self.fallback.take() {
             self.fallback = Some(wrap(fallback));
+        }
+        #[cfg(all(feature = "http2-streaming", not(target_arch = "wasm32")))]
+        if let Some(handler) = self.connect_tunnel.take() {
+            self.connect_tunnel = Some(wrap(handler));
         }
         if include_not_found {
             let not_found = self.implicit_not_found.take().unwrap_or_else(|| {
@@ -4445,6 +4486,16 @@ impl Router {
             return response;
         }
 
+        #[cfg(all(feature = "http2-streaming", not(target_arch = "wasm32")))]
+        if let Some(handler) = &self.connect_tunnel
+            && req
+                .extensions
+                .get_typed::<super::Http2ConnectTarget>()
+                .is_some_and(|target| target.matches_request(&req))
+        {
+            return handler.call(cx, req).await;
+        }
+
         match self.select(&req.path) {
             Some(RouteSelection::Route(method_router, params)) => {
                 req.path_params = params;
@@ -4957,10 +5008,18 @@ fn web_request_from_http(request: HttpRequest) -> Request {
 fn web_request_from_streaming_http(
     request: StreamingServerRequest,
 ) -> Option<(Request, StreamingRawBodyControl)> {
+    #[cfg(feature = "http2-streaming")]
+    let connect_target = request
+        .connect_authority()
+        .map(|authority| super::Http2ConnectTarget::from_transport(authority.to_owned()));
     let (path, query) = split_http_request_target(&request.head.uri);
     let mut web_request = Request::new(request.head.method.as_str(), path);
     web_request.query = query;
     insert_wire_headers(&mut web_request, request.head.headers);
+    #[cfg(feature = "http2-streaming")]
+    if let Some(target) = connect_target {
+        web_request.extensions.insert_typed(target);
+    }
 
     let control = insert_streaming_raw_body(&mut web_request, request.body).ok()?;
     Some((web_request, control))
