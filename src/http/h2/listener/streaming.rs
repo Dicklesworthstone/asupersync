@@ -62,6 +62,7 @@ pub struct Http2StreamingListenerConfig {
     pub connection_request_body_buffer_bytes: NonZeroUsize,
     request_body_policy: Option<RequestBodyPolicy>,
     extended_connect_max_bytes: Option<NonZeroU64>,
+    connect_tunnel_max_bytes: Option<NonZeroU64>,
 }
 
 impl std::fmt::Debug for Http2StreamingListenerConfig {
@@ -81,6 +82,7 @@ impl std::fmt::Debug for Http2StreamingListenerConfig {
                 "extended_connect_max_bytes",
                 &self.extended_connect_max_bytes,
             )
+            .field("connect_tunnel_max_bytes", &self.connect_tunnel_max_bytes)
             .finish()
     }
 }
@@ -97,11 +99,38 @@ impl Default for Http2StreamingListenerConfig {
             .expect("positive connection reservation"),
             request_body_policy: None,
             extended_connect_max_bytes: None,
+            connect_tunnel_max_bytes: None,
         }
     }
 }
 
 impl Http2StreamingListenerConfig {
+    /// Accept ordinary RFC 9113 CONNECT with a finite DATA limit per direction.
+    ///
+    /// Use a streaming-produced handler to accept with a 2xx response; a
+    /// buffered response can refuse the request. The listener exposes the
+    /// validated destination through [`StreamingServerRequest::connect_authority`]
+    /// and as the authority-form request URI. It never resolves or dials it.
+    /// Application authorization must approve the target before accepting.
+    /// A request-body admission policy can inspect that URI before allocation.
+    ///
+    /// `listener.allowed_hosts` still checks ordinary requests and extended
+    /// CONNECT service authorities. It is not applied to ordinary CONNECT's
+    /// destination, which is a different authority. A supplied Host must
+    /// match that validated destination exactly, ignoring ASCII case.
+    ///
+    /// The limit bounds cumulative incoming DATA and, independently, DATA
+    /// committed by a successful tunnel's response producer. Existing queue,
+    /// connection, listener, deadline, and ownership limits remain in force.
+    /// Content-Length, HTTP transfer framing, and trailers are refused.
+    /// The output may half-close while the request-owned input drains.
+    /// This does not enable RFC 8441 extended CONNECT or advertise its setting.
+    #[must_use]
+    pub fn with_connect_tunnels(mut self, max_tunnel_bytes: NonZeroU64) -> Self {
+        self.connect_tunnel_max_bytes = Some(max_tunnel_bytes);
+        self
+    }
+
     /// Advertise and accept RFC 8441 extended CONNECT on this listener.
     ///
     /// The explicit limit bounds cumulative inbound tunnel DATA over the
@@ -265,6 +294,7 @@ struct LiveRequest {
     total_bytes: u64,
     declared_length: Option<u64>,
     max_body_size: u64,
+    connect_tunnel: bool,
     end_stream: bool,
     finished: bool,
     abandoned: bool,
@@ -530,6 +560,7 @@ impl StreamingRequests {
             head,
             declared_length,
             extended_connect,
+            connect_authority,
         } = match request_head_from_h2_headers(headers) {
             Ok(parts) => parts,
             Err(_) => {
@@ -548,7 +579,21 @@ impl StreamingRequests {
         let suppress_response_body = head.method == Method::Head;
         let extended_connect_request = extended_connect.is_some();
         let config = &self.dispatch.config;
-        if let Err(rejection) =
+        let connect_tunnel = connect_authority.is_some();
+        let connect_limit = if connect_tunnel {
+            let Some(limit) = config.connect_tunnel_max_bytes else {
+                conn.reset_stream(stream_id, ErrorCode::ProtocolError);
+                return false;
+            };
+            Some(limit.get())
+        } else {
+            None
+        };
+        // The regular service Host policy cannot authorize a proxy target.
+        // Its exact syntax and Host agreement were checked before this point;
+        // application/admission policy decides whether to accept the target.
+        if !connect_tunnel
+            && let Err(rejection) =
             validate_host_header(&head.headers, head.version, &config.listener.allowed_hosts)
         {
             self.reject(
@@ -566,7 +611,9 @@ impl StreamingRequests {
             );
             return false;
         }
-        let mut max_body_size = if extended_connect.is_some() {
+        let mut max_body_size = if let Some(limit) = connect_limit {
+            limit
+        } else if extended_connect.is_some() {
             let Some(limit) = config.extended_connect_max_bytes else {
                 conn.reset_stream(stream_id, ErrorCode::ProtocolError);
                 return false;
@@ -580,6 +627,13 @@ impl StreamingRequests {
                 Ok(Ok(Some(limit))) => max_body_size = max_body_size.min(limit),
                 Ok(Ok(None)) => {}
                 Ok(Err(response)) => {
+                    let response = if connect_tunnel && (200..300).contains(&response.status) {
+                        // A refusal policy cannot establish an unowned tunnel
+                        // by returning a successful buffered response.
+                        invalid_h2_response_fallback().response
+                    } else {
+                        response
+                    };
                     self.reject(
                         conn,
                         stream_id,
@@ -716,12 +770,30 @@ impl StreamingRequests {
                         if let Some((protocol, scheme, authority)) = extended_connect {
                             request = request.with_extended_connect(protocol, scheme, authority);
                         }
+                        if let Some(authority) = connect_authority {
+                            request = request.with_connect_authority(authority);
+                        }
                         match handler(request).await {
                             H2DispatchResponse::Buffered(response) => {
-                                StreamingHopResponse::Buffered(response)
+                                // Successful ordinary CONNECT must retain the
+                                // live duplex producer, never a buffered body
+                                // that skips the tunnel output/lifetime limits.
+                                StreamingHopResponse::Buffered(
+                                    if connect_tunnel
+                                        && (200..300).contains(&response.response.status)
+                                    {
+                                        invalid_h2_response_fallback()
+                                    } else {
+                                        response
+                                    },
+                                )
                             }
                             H2DispatchResponse::Produced(plan) => {
-                                let validation = if suppress_response_body {
+                                let ordinary_tunnel = connect_tunnel
+                                    && (200..300).contains(&plan.response.status);
+                                let validation = if ordinary_tunnel {
+                                    validate_h2_produced_connect_response(&plan.response)
+                                } else if suppress_response_body {
                                     validate_h2_produced_head_for_queue(&plan.response)
                                 } else {
                                     validate_h2_produced_response_for_queue(&plan.response)
@@ -740,10 +812,13 @@ impl StreamingRequests {
                                 // The producer and incoming body share this actual
                                 // admitted child Cx. Returning a plan never closes
                                 // the child or transfers production to an orphan.
-                                let (response, body, sender, producer) =
+                                let (response, body, mut sender, producer) =
                                     plan.into_parts(&request_cx);
-                                let duplex_tunnel = extended_connect_request
+                                let duplex_tunnel = (extended_connect_request || connect_tunnel)
                                     && (200..300).contains(&response.status);
+                                if ordinary_tunnel {
+                                    sender.connect_limit = connect_limit;
+                                }
                                 let Ok(permit) = body_response_sender.reserve(&request_cx).await
                                 else {
                                     return StreamingHopResponse::Produced(
@@ -758,7 +833,12 @@ impl StreamingRequests {
                                         cancellation: ProducedCancellationGuard::new(
                                             request_cx.clone(),
                                         )
-                                        .with_duplex_tunnel(duplex_tunnel),
+                                        .with_duplex_tunnel(duplex_tunnel)
+                                        .with_connect_limit(if ordinary_tunnel {
+                                            connect_limit
+                                        } else {
+                                            None
+                                        }),
                                         guard: body_guard,
                                     })
                                     .is_err()
@@ -879,6 +959,7 @@ impl StreamingRequests {
                 total_bytes: 0,
                 declared_length,
                 max_body_size,
+                connect_tunnel,
                 end_stream,
                 finished: false,
                 abandoned: false,
@@ -951,7 +1032,11 @@ impl StreamingRequests {
             return;
         }
         let checked = (|| {
-            if !end_stream || entry.end_stream || entry.pending_trailers.is_some() {
+            if entry.connect_tunnel
+                || !end_stream
+                || entry.end_stream
+                || entry.pending_trailers.is_some()
+            {
                 return Err(IncomingBodyError::BadHeader);
             }
             if entry

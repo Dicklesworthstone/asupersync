@@ -853,6 +853,7 @@ struct H2StreamingRequestHead {
     head: crate::http::h1::stream::RequestHead,
     declared_length: Option<u64>,
     extended_connect: Option<(String, String, String)>,
+    connect_authority: Option<String>,
 }
 
 #[cfg(feature = "http2-streaming")]
@@ -900,9 +901,36 @@ fn request_head_from_h2_headers(headers: Vec<Header>) -> Result<H2StreamingReque
     let method_text = method.ok_or_else(|| H2Error::protocol(":method pseudo-header missing"))?;
     let method = Method::from_bytes(method_text.as_bytes())
         .ok_or_else(|| H2Error::protocol("invalid :method token"))?;
-    let uri = path.ok_or_else(|| {
-        H2Error::protocol(":path pseudo-header missing (CONNECT is not supported by this listener)")
-    })?;
+    let connect_authority = if method == Method::Connect && protocol.is_none() {
+        if path.is_some() || scheme.is_some() {
+            return Err(H2Error::protocol("ordinary CONNECT forbids :path and :scheme"));
+        }
+        let target = authority
+            .as_ref()
+            .ok_or_else(|| H2Error::protocol("CONNECT requires :authority"))?;
+        crate::http::h2::validate_connect_authority(target).map_err(H2Error::protocol)?;
+        let mut host_seen = false;
+        for (name, value) in &regular {
+            if matches!(name.as_str(), "content-length" | "te" | "trailer")
+                || CONNECTION_SPECIFIC_HEADERS.contains(&name.as_str())
+            {
+                return Err(H2Error::protocol("CONNECT cannot declare HTTP body framing"));
+            }
+            if name.eq_ignore_ascii_case("host") {
+                if host_seen || !value.eq_ignore_ascii_case(target) {
+                    return Err(H2Error::protocol("CONNECT Host conflicts with :authority"));
+                }
+                host_seen = true;
+            }
+        }
+        Some(target.clone())
+    } else {
+        None
+    };
+    let uri = match &connect_authority {
+        Some(target) => target.clone(),
+        None => path.ok_or_else(|| H2Error::protocol(":path pseudo-header missing"))?,
+    };
 
     let extended_connect = match protocol {
         Some(protocol) => {
@@ -944,6 +972,7 @@ fn request_head_from_h2_headers(headers: Vec<Header>) -> Result<H2StreamingReque
         },
         declared_length,
         extended_connect,
+        connect_authority,
     })
 }
 
@@ -1092,6 +1121,23 @@ fn validate_h2_produced_response_for_queue(response: &Response) -> Result<(), H2
     Ok(())
 }
 
+fn validate_h2_produced_connect_response(response: &Response) -> Result<(), H2Error> {
+    validate_h2_produced_head_for_queue(response)?;
+    if !(200..300).contains(&response.status)
+        || response.headers.iter().any(|(name, _)| {
+            let lowered = name.to_ascii_lowercase();
+            matches!(lowered.as_str(), "content-length" | "te" | "trailer")
+                || CONNECTION_SPECIFIC_HEADERS.contains(&lowered.as_str())
+        })
+    {
+        return Err(H2Error::connection(
+            ErrorCode::InternalError,
+            "accepted CONNECT requires a 2xx head without HTTP body framing",
+        ));
+    }
+    Ok(())
+}
+
 fn invalid_h2_response_fallback() -> Http2Response {
     Http2Response::new(Response::new(500, "Internal Server Error", Vec::new()))
 }
@@ -1232,6 +1278,9 @@ pub struct Http2BodySender {
     inner: OutgoingBodySender,
     max_frame_bytes: NonZeroUsize,
     terminal: Http2ProducerTerminal,
+    // Only a validated ordinary CONNECT admission installs this lifetime
+    // output limit. Its DATA has no HTTP Content-Length or response trailers.
+    connect_limit: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1268,34 +1317,47 @@ impl Http2BodySender {
         self.inner.is_finished()
     }
 
+    fn check_data_size(&self, length: usize) -> Result<(), HttpError> {
+        let length = u64::try_from(length).unwrap_or(u64::MAX);
+        if length > self.max_frame_bytes.get() as u64 {
+            return Err(HttpError::BodyTooLargeDetailed {
+                actual: length,
+                limit: self.max_frame_bytes.get() as u64,
+            });
+        }
+        if let Some(limit) = self.connect_limit {
+            let total = self.inner.total_bytes().checked_add(length);
+            if total.is_none_or(|total| total > limit) {
+                return Err(HttpError::BodyTooLargeDetailed {
+                    actual: total.unwrap_or(u64::MAX),
+                    limit,
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Commit one bounded DATA frame.
     pub async fn send_bytes(
         &mut self,
         cx: &Cx,
         data: crate::bytes::Bytes,
     ) -> Result<(), HttpError> {
-        if data.len() > self.max_frame_bytes.get() {
-            return Err(HttpError::BodyTooLargeDetailed {
-                actual: u64::try_from(data.len()).unwrap_or(u64::MAX),
-                limit: u64::try_from(self.max_frame_bytes.get()).unwrap_or(u64::MAX),
-            });
-        }
+        self.check_data_size(data.len())?;
         self.inner.send_bytes(cx, data).await
     }
 
     /// Copy and commit one bounded DATA frame.
     pub async fn send_chunk(&mut self, cx: &Cx, data: &[u8]) -> Result<(), HttpError> {
-        if data.len() > self.max_frame_bytes.get() {
-            return Err(HttpError::BodyTooLargeDetailed {
-                actual: u64::try_from(data.len()).unwrap_or(u64::MAX),
-                limit: u64::try_from(self.max_frame_bytes.get()).unwrap_or(u64::MAX),
-            });
-        }
+        self.check_data_size(data.len())?;
         self.inner.send_chunk(cx, data).await
     }
 
     /// Finish the response with a trailing HEADERS block.
     pub async fn send_trailers(&mut self, cx: &Cx, trailers: HeaderMap) -> Result<(), HttpError> {
+        if self.connect_limit.is_some() {
+            return Err(HttpError::TrailersNotAllowed);
+        }
         self.inner.send_trailers(cx, trailers).await?;
         self.terminal = Http2ProducerTerminal::Trailers;
         Ok(())
@@ -1303,7 +1365,7 @@ impl Http2BodySender {
 
     /// Finish the response without trailers.
     ///
-    /// For a successful, explicitly enabled extended CONNECT, the listener
+    /// For a successful, explicitly enabled CONNECT, the listener
     /// may publish this output half-close while the request still drains its
     /// input. Its request region and in-flight credit remain owned until the
     /// producer and all descendants retire. Ordinary responses retain their
@@ -1450,6 +1512,7 @@ impl Http2ProducedPlan {
             inner,
             max_frame_bytes: self.max_frame_bytes,
             terminal: Http2ProducerTerminal::Open,
+            connect_limit: None,
         };
         (self.response, body, sender, self.producer)
     }
@@ -2196,8 +2259,11 @@ enum ProducedReceive {
 struct ProducedCancellationGuard {
     producer_cx: Cx,
     armed: bool,
-    // Minted only for a transport-admitted, successful extended CONNECT.
+    // Minted only for a transport-admitted, successful CONNECT.
     duplex_tunnel: bool,
+    // The ordinary CONNECT profile has a finite output cap and forbids HTTP
+    // trailers/framing, including any deferred initial header publication.
+    connect_limit: Option<u64>,
     // Output may close while the same owned request still drains its input.
     half_closed: bool,
 }
@@ -2208,6 +2274,7 @@ impl ProducedCancellationGuard {
             producer_cx,
             armed: true,
             duplex_tunnel: false,
+            connect_limit: None,
             half_closed: false,
         }
     }
@@ -2216,6 +2283,20 @@ impl ProducedCancellationGuard {
     fn with_duplex_tunnel(mut self, enabled: bool) -> Self {
         self.duplex_tunnel = enabled;
         self
+    }
+
+    #[cfg(feature = "http2-streaming")]
+    fn with_connect_limit(mut self, limit: Option<u64>) -> Self {
+        self.connect_limit = limit;
+        self
+    }
+
+    fn validate_response(&self, response: &Response) -> Result<(), H2Error> {
+        if self.connect_limit.is_some() {
+            validate_h2_produced_connect_response(response)
+        } else {
+            validate_h2_produced_response_for_queue(response)
+        }
     }
 
     fn reset_code(&self) -> ErrorCode {
@@ -2499,7 +2580,7 @@ fn finalize_produced_body_if_ready(
                 record_h2_body_diagnostic(
                     stream_id,
                     WebBodyDiagnostic::ResponseProducerFailure,
-                    "extended CONNECT output half-close could not be queued",
+                    "CONNECT output half-close could not be queued",
                 );
                 conn.reset_stream(stream_id, ErrorCode::Cancel);
                 cancel_produced_body(
@@ -4964,7 +5045,7 @@ where
                                         .headers
                                         .push((name.as_str().to_owned(), value.to_owned()));
                                 }
-                                validate_h2_produced_response_for_queue(&response)?;
+                                state.cancellation.validate_response(&response)?;
                                 conn.send_headers(
                                     stream_id,
                                     h2_headers_from_response(&response)?,
@@ -5009,6 +5090,19 @@ where
                             );
                             continue;
                         };
+                        if state
+                            .cancellation
+                            .connect_limit
+                            .is_some_and(|limit| emitted_bytes > limit)
+                        {
+                            conn.reset_stream(stream_id, reset_code);
+                            cancel_produced_body(
+                                &mut produced_bodies,
+                                stream_id,
+                                "HTTP/2 CONNECT output exceeded its lifetime DATA limit",
+                            );
+                            continue;
+                        }
                         state.emitted_bytes = emitted_bytes;
                         if conn.send_data(stream_id, data, false).is_err() {
                             record_h2_body_diagnostic(
@@ -5039,7 +5133,10 @@ where
                             continue;
                         };
                         let reset_code = state.cancellation.reset_code();
-                        if state.pending_trailers.replace(trailers).is_some() || state.body_eof {
+                        if state.cancellation.connect_limit.is_some()
+                            || state.pending_trailers.replace(trailers).is_some()
+                            || state.body_eof
+                        {
                             record_h2_body_diagnostic(
                                 stream_id,
                                 WebBodyDiagnostic::ResponseProducerFailure,
@@ -5183,7 +5280,7 @@ where
                         });
                         if !writable
                             || produced_bodies.contains_key(&stream_id)
-                            || validate_h2_produced_response_for_queue(&response).is_err()
+                            || cancellation.validate_response(&response).is_err()
                         {
                             record_h2_body_diagnostic(
                                 stream_id,
@@ -5865,7 +5962,7 @@ impl<F> Http2Listener<F> {
     /// incoming body after the handler returns. Cancellation, peer reset, and
     /// output rejection cancel that owner. Successful response completion waits
     /// for the producer and all of its descendants and finalizers to retire.
-    /// An explicitly enabled, successful extended CONNECT may publish a verified
+    /// An explicitly enabled, successful CONNECT may publish a verified
     /// output half-close before that barrier; its input, producer, and in-flight
     /// admission remain owned until the request region completes.
     #[cfg(feature = "http2-streaming")]

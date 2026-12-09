@@ -3511,6 +3511,9 @@ pub struct StreamingServerRequest {
     // negotiated extended-CONNECT pseudo-headers. Ordinary headers cannot
     // turn an HTTP/1 request into an HTTP/2 tunnel.
     extended_connect: Option<(String, String, String)>,
+    // Ordinary CONNECT's destination is distinct from the service authority
+    // carried by extended CONNECT, and cannot be minted by application headers.
+    connect_authority: Option<String>,
 }
 
 impl StreamingServerRequest {
@@ -3522,7 +3525,27 @@ impl StreamingServerRequest {
             peer_addr: None,
             body,
             extended_connect: None,
+            connect_authority: None,
         }
+    }
+
+    /// The validated destination of an ordinary HTTP/2 CONNECT request.
+    ///
+    /// This is populated only by an explicitly enabled native streaming
+    /// listener. The authority includes an explicit port and uses an
+    /// unambiguous hostname, IPv4 address, or bracketed IPv6 address. It is
+    /// not a service Host header and does not establish permission to dial
+    /// that destination; the application must authorize it before accepting.
+    /// Ordinary requests and RFC 8441 extended CONNECT return `None`.
+    #[must_use]
+    pub fn connect_authority(&self) -> Option<&str> {
+        self.connect_authority.as_deref()
+    }
+
+    #[cfg(all(feature = "http2-streaming", not(target_arch = "wasm32")))]
+    pub(crate) fn with_connect_authority(mut self, authority: String) -> Self {
+        self.connect_authority = Some(authority);
+        self
     }
 
     /// The negotiated extended-CONNECT protocol, when supplied by an

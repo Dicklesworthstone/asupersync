@@ -875,6 +875,25 @@ Sixteen of them run on both a current-thread runtime and a two-worker
 multi-thread runtime with sharded state. The feature stays opt-in and outside
 the default build. The buffered and produced-response APIs are unchanged.
 
+Ordinary HTTP/2 proxy CONNECT is separately enabled with
+`Http2StreamingListenerConfig::with_connect_tunnels(NonZeroU64)`. A
+streaming-produced handler receives the validated, explicit-port destination
+through `StreamingServerRequest::connect_authority()` and an authority-form
+request URI. The listener never resolves or dials that destination. Applications
+authorize it themselves; `with_request_body_policy` can refuse a target before
+body or request-region allocation. The service Host allowlist continues to
+govern ordinary requests and extended CONNECT, while an ordinary CONNECT Host
+must match its destination.
+
+Accepting a tunnel requires a produced 2xx response. Its input and output DATA
+have independent finite lifetime byte ceilings, bounded queues, and stream
+flow control; HTTP body framing and trailers are refused. Output can half-close
+while input continues, with the request owner, descendants, and admission
+credit retained until cleanup actually finishes. The ordinary CONNECT opt-in
+does not enable RFC 8441 extended CONNECT. Native loopback tests are provided
+in `tests/http2_listener_connect.rs`; those new tests have not been compiled or
+executed in the GitHub API landing environment.
+
 Filesystem status is deliberately conservative. `src/fs/` currently exposes
 `File`, buffered readers/writers, metadata, directory/path helpers,
 `try_exists`, `write_atomic`, `UnixVfs`, and platform capability reports that

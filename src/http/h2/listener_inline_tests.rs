@@ -907,6 +907,7 @@ fn body_diagnostic_cancelled_outgoing_body_uses_authoritative_hop_cause() {
                 inner,
                 max_frame_bytes: NonZeroUsize::new(8).expect("non-zero frame limit"),
                 terminal: Http2ProducerTerminal::Open,
+                connect_limit: None,
             };
             producer_cx.cancel_with(kind, Some("causal producer cancellation test"));
 
@@ -978,6 +979,7 @@ fn produced_sender_rejects_oversized_data_before_channel_commit() {
             inner,
             max_frame_bytes: NonZeroUsize::new(3).expect("non-zero limit"),
             terminal: Http2ProducerTerminal::Open,
+            connect_limit: None,
         };
 
         let error = sender
@@ -1013,6 +1015,7 @@ fn produced_sender_finish_preserves_trailers_terminal() {
             inner,
             max_frame_bytes: NonZeroUsize::new(8).expect("non-zero limit"),
             terminal: Http2ProducerTerminal::Open,
+            connect_limit: None,
         };
         let mut trailers = HeaderMap::new();
         trailers.insert(
@@ -1260,6 +1263,7 @@ fn produced_body_is_not_polled_until_stream_credit_arrives() {
             inner,
             max_frame_bytes: NonZeroUsize::new(8).expect("non-zero limit"),
             terminal: Http2ProducerTerminal::Open,
+            connect_limit: None,
         };
         sender
             .send_bytes(&cx, crate::bytes::Bytes::from_static(b"abc"))
@@ -1399,6 +1403,7 @@ fn a_ready_producer_does_not_hold_off_the_peers_frames() {
             inner,
             max_frame_bytes: NonZeroUsize::new(8).expect("non-zero limit"),
             terminal: Http2ProducerTerminal::Open,
+            connect_limit: None,
         };
         for chunk in [b"a", b"b"] {
             sender
@@ -1566,6 +1571,7 @@ fn produced_trailers_queue_one_terminal_headers_frame_after_body_completion() {
             inner,
             max_frame_bytes: NonZeroUsize::new(64).expect("non-zero limit"),
             terminal: Http2ProducerTerminal::Open,
+            connect_limit: None,
         };
         let mut trailers = HeaderMap::new();
         trailers.insert(
@@ -1662,6 +1668,7 @@ fn produced_trailers_committed_after_an_observed_cancellation_terminate_the_stre
             inner,
             max_frame_bytes: NonZeroUsize::new(64).expect("non-zero limit"),
             terminal: Http2ProducerTerminal::Open,
+            connect_limit: None,
         };
         let in_flight = Arc::new(AtomicUsize::new(0));
         let mut produced_bodies = BTreeMap::from([(

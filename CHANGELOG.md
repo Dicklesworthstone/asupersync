@@ -112,6 +112,14 @@ artifacts.
 
 ### Added
 
+- **Ordinary HTTP/2 CONNECT serving.** The native streaming listener can
+  explicitly admit validated authority-form destinations with independent
+  finite input/output DATA caps. Successful tunnels require a produced
+  response, support independent half-closes, and retain request ownership and
+  admission credit through cleanup. Destination authorization is distinct
+  from service Host policy; headers cannot forge tunnel metadata, and neither
+  HTTP body framing nor trailers can bypass the tunnel profile.
+
 - **SQLite row streaming inside exclusively owned transactions.** Deferred,
   immediate, and exclusive streaming BEGIN methods return an opaque
   `SqliteStreamingTransaction` with checked/trusted row streaming, buffered
