@@ -367,6 +367,24 @@ async fn next_data_frame(
     }
 }
 
+/// An existing journal receipt already covers its own position. Every other
+/// verified range must survive independently of the live destination before
+/// the receiver publishes a resumable reconstruction.
+async fn checkpoint_staged(
+    cx: &Cx,
+    plan: &delta::ReceivePlan,
+    chunk: &DeltaChunkWire,
+    staged: &mut QuicStagedEntryReceive,
+) -> Result<(), QuicTransportError> {
+    if let Some(store) = &plan.resume
+        && !store.contains(chunk.index)
+    {
+        cx.with_ambient(staged.flush_cached_staging_file()).await?;
+        store.checkpoint(cx, chunk, &staged.staging_path).await?;
+    }
+    Ok(())
+}
+
 async fn copy_reused(
     cx: &Cx,
     manifest: &TransferManifest,
@@ -466,6 +484,7 @@ async fn copy_reused(
             content_id.finalize(),
             "QUIC reused content after planning",
         )?;
+        checkpoint_staged(cx, plan, chunk, staged_entry).await?;
         copied = copied
             .checked_add(range.size)
             .ok_or_else(|| QuicTransportError::Control("reused byte count overflow".to_string()))?;
@@ -637,17 +656,13 @@ pub(super) async fn receive(
                 content_id.finalize(),
                 "received QUIC changed content",
             )?;
-            if let Some(resume) = &plan.resume {
-                // A staged write may still be buffered. The persistent cache
-                // copies only a complete verified chunk and syncs its own data
-                // before the authenticated journal permits future reuse.
-                keep_peer_alive_while(cx, link, control, async {
-                    cx.with_ambient(staged_entry.flush_cached_staging_file())
-                        .await?;
-                    resume
-                        .checkpoint(cx, chunk, &staged_entry.staging_path)
-                        .await
-                })
+            if plan.resume.is_some() {
+                keep_peer_alive_while(
+                    cx,
+                    link,
+                    control,
+                    checkpoint_staged(cx, &plan, chunk, staged_entry),
+                )
                 .await?;
             }
             received = received.checked_add(chunk.size_bytes).ok_or_else(|| {

@@ -531,8 +531,13 @@ mod storage {
     }
 
     impl Store {
-        /// Copy only a fully verified network chunk; sync it before recording
-        /// reuse authority. The source is ordinary ephemeral receive staging.
+        pub(in super::super) fn contains(&self, index: u32) -> bool {
+            self.state.lock().durable.contains_key(&index)
+        }
+
+        /// Sync a verified staging range before recording durable reuse authority.
+        /// Staging may contain bytes from the wire, the destination or another
+        /// position in this transfer. Each must pass the same content check.
         pub(in super::super) async fn checkpoint(
             self: &Arc<Self>,
             cx: &Cx,
@@ -764,22 +769,24 @@ mod storage {
             stale_chunks: 0,
             missing_chunks,
         };
-        delta_chunks::validate_request(manifest, &request)?;
+        // As with ordinary changed chunks, one wire representative can fill
+        // several positions. Each reconstructed position is checkpointed from
+        // verified staging, so reconnects retain the same durable coverage.
+        let mut plan = delta_chunks::ReceivePlan::from_baseline(
+            manifest,
+            request,
+            dest_dir.to_path_buf(),
+            reusable,
+        )?;
         super::super::quic_progress(format_args!(
             "receiver: resume transfer={} reused_chunks={} missing_chunks={} missing_bytes={}",
             manifest.transfer_id,
-            request.shared_chunks,
-            request.missing_chunks.len(),
-            request.missing_bytes,
+            plan.request.shared_chunks,
+            plan.request.missing_chunks.len(),
+            plan.request.missing_bytes,
         ));
-        Ok(delta_chunks::ReceivePlan {
-            request,
-            baseline: dest_dir.to_path_buf(),
-            reusable,
-            // Resume requests name every unreceipted position for durable checkpointing.
-            repeated: BTreeMap::new(),
-            resume: Some(store),
-        })
+        plan.resume = Some(store);
+        Ok(plan)
     }
 
     #[cfg(feature = "test-internals")]

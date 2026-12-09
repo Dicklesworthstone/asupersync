@@ -1818,6 +1818,53 @@ fn real_udp_quic_resume_rebuilds_changed_destination_from_complete_cache() {
     assert_no_staging_residue(dst.path());
 }
 
+/// Once a mixed-source reconstruction commits, the durable cache owns every
+/// position. A lost publication can be rebuilt with no baseline or wire data.
+#[cfg(unix)]
+#[test]
+fn real_udp_quic_resume_restores_baseline_and_repeated_ranges_after_publication_loss() {
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let source = src.path().join("payload.bin");
+    let final_path = dst.path().join("payload.bin");
+    let input = changed_chunk_payload(3, 0);
+    let mut chunks = input.chunks_exact(DELTA_TEST_CHUNK_BYTES);
+    let local = chunks.next().unwrap();
+    let fresh = chunks.next().unwrap();
+    let tail = chunks.next().unwrap();
+    let payload = [local, fresh, fresh, tail].concat();
+    std::fs::write(&source, &payload).unwrap();
+    let mut baseline = vec![0; payload.len()];
+    baseline[..local.len()].copy_from_slice(local);
+    std::fs::write(&final_path, &baseline).unwrap();
+
+    let transfer = || {
+        run_native_resume_transfer(
+            changed_chunk_configs(),
+            &source,
+            dst.path(),
+            QuicSendOptions::new().with_resume(true),
+            QuicReceiveOptions::new().with_resume(true),
+            None,
+        )
+    };
+    let mixed = transfer();
+    assert_changed_chunk_reports(
+        &mixed.send.unwrap(),
+        &mixed.receive.unwrap(),
+        fresh.len() + tail.len(),
+    );
+    assert_eq!(std::fs::read(&final_path).unwrap(), payload);
+    let cache = retained_resume_cache(dst.path());
+    assert_eq!(std::fs::read(cache.join("payload")).unwrap(), payload);
+
+    std::fs::remove_file(&final_path).unwrap();
+    let restored = transfer();
+    assert_changed_chunk_reports(&restored.send.unwrap(), &restored.receive.unwrap(), 0);
+    assert_eq!(std::fs::read(&final_path).unwrap(), payload);
+    assert_no_staging_residue(dst.path());
+}
+
 /// A signed receipt cannot authorize reuse after its payload is modified.
 /// Even an already-correct final file must not hide corrupt retained state.
 #[cfg(unix)]
