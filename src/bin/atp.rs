@@ -101,6 +101,9 @@ mod pull;
 #[cfg(unix)]
 #[path = "atp/push_tunnel.rs"]
 mod push_tunnel;
+#[cfg(unix)]
+#[path = "atp/stdio_receiver.rs"]
+mod stdio_receiver;
 #[path = "atp/selection.rs"]
 mod selection;
 use selection::SourceSelection;
@@ -192,6 +195,10 @@ enum Command {
     Send(SendArgs),
     /// Pull a remote file or directory through an encrypted SSH tunnel.
     Pull(pull::PullArgs),
+    /// Receive ATP frames from the SSH command channel.
+    #[cfg(unix)]
+    #[command(name = "__recv-stdio", hide = true)]
+    StdioReceiver(stdio_receiver::StdioReceiverArgs),
     /// Receive transfers into a destination directory.
     Recv(RecvArgs),
     /// Alias for `recv` that listens persistently (daemon-style).
@@ -432,6 +439,12 @@ struct SendArgs {
         "allow_plaintext_fallback", "rq_auth_key_hex", "rq_auth_key_stdin",
         "rq_allow_unauthenticated_lab", "allow_unauthenticated_delta_sidecar"])]
     ssh_tunnel: bool,
+    /// Push through a single SSH command on a Unix peer. No ATP port or SSH
+    /// TCP forwarding is required. Both endpoints must support this option.
+    #[arg(long, conflicts_with_all = ["ssh_tunnel", "data_host", "remote_listen", "prefer",
+        "allow_plaintext", "allow_plaintext_fallback", "rq_auth_key_hex", "rq_auth_key_stdin",
+        "rq_allow_unauthenticated_lab", "allow_unauthenticated_delta_sidecar"])]
+    ssh_stdio: bool,
     /// Preferred path for SSH-bootstrapped transfers.
     #[arg(long, value_enum, default_value_t = PathPreference::Auto)]
     prefer: PathPreference,
@@ -2282,6 +2295,9 @@ fn build_runtime(workers: usize) -> Result<asupersync::runtime::Runtime, String>
     // A blocking pool is required for CPU-bound fan-out (parallel RaptorQ per-block encode/decode,
     // F3/F6.3): without it `Cx::spawn_blocking` silently runs inline on a worker, capping parallelism
     // at `worker_threads`. Size it from the host parallelism so the encode/decode can use the cores.
+    if workers > 64 {
+        return Err("--workers must be at most 64".to_string());
+    }
     let max_blocking = std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(8)
@@ -2497,15 +2513,19 @@ fn run_send(mut args: SendArgs) -> Result<(), String> {
     }
     validate_user_transfer_namespace_filtered(&args.source, &send_filter(&args))?;
     validate_auto_security_policy(&args)?;
-    if args.ssh_tunnel {
+    if args.ssh_tunnel || args.ssh_stdio {
+        let option = if args.ssh_stdio { "--ssh-stdio" } else { "--ssh-tunnel" };
         if !cfg!(unix) {
-            return Err("--ssh-tunnel requires a Unix sender".to_owned());
+            return Err(format!("{option} requires a Unix sender"));
         }
         if args.transport != Transport::Tcp {
-            return Err("--ssh-tunnel requires --transport tcp".to_owned());
+            return Err(format!("{option} requires --transport tcp"));
+        }
+        if args.ssh_stdio && args.remote_shell == RemoteShell::Powershell {
+            return Err("--ssh-stdio requires a Unix remote with a POSIX shell".to_owned());
         }
         let remote = RemoteTarget::parse(&args.target)
-            .ok_or_else(|| "--ssh-tunnel requires an SSH target such as user@host:/path".to_owned())?;
+            .ok_or_else(|| format!("{option} requires an SSH target such as user@host:/path"))?;
         if args.dry_run {
             return run_send_dry_run(&args);
         }
@@ -2698,7 +2718,9 @@ fn run_send_dry_run(args: &SendArgs) -> Result<(), String> {
         output["requested_rq_chunking"] =
             serde_json::json!(if args.rq_cdc_delta { "content_defined" } else { "fixed" });
     }
-    if args.ssh_tunnel {
+    if args.ssh_stdio {
+        output["path"] = serde_json::json!("ssh-stdio");
+    } else if args.ssh_tunnel {
         output["path"] = serde_json::json!("ssh");
     }
     if args.transport == Transport::Auto {
@@ -17190,6 +17212,8 @@ fn main() -> ExitCode {
     let result = match cli.command {
         Command::Send(args) => run_send(args),
         Command::Pull(args) => pull::run(args),
+        #[cfg(unix)]
+        Command::StdioReceiver(args) => stdio_receiver::run(args),
         Command::Recv(args) => run_recv(args, false),
         Command::Serve(args) => run_recv(args, true),
         Command::Checkpoint(args) => checkpoint::run(args),
