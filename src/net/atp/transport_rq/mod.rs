@@ -4213,6 +4213,25 @@ where
         self.flush().await
     }
 
+    /// A verified Proof terminates the transfer. Try to flush Close while the
+    /// peer is still reading, but never wait for a closed or stalled socket.
+    async fn close_after_proof(&mut self) {
+        use std::future::{Future, poll_fn};
+        use std::task::Poll;
+
+        let Ok(frame) = Frame::empty(FrameType::Close) else {
+            return;
+        };
+        let sent = {
+            let mut write = std::pin::pin!(self.send(&frame));
+            poll_fn(|cx| Poll::Ready(write.as_mut().poll(cx))).await
+        };
+        if !matches!(sent, Poll::Ready(Ok(()))) {
+            // A partial authenticated write cannot be retried on this stream.
+            self.fail_control();
+        }
+    }
+
     async fn send_unflushed(&mut self, frame: &Frame) -> Result<usize, RqError> {
         let bytes = match &mut self.authenticated_control {
             Some(auth) => auth.prepare_send(frame)?,
@@ -9646,10 +9665,8 @@ async fn send_path_inner(
         }
         let receipt: ReceiveReceipt = parse_json(&reply)?;
         control.verify_merkle_proof(&reply, receipt.committed)?;
-        let _ = control
-            .send(&Frame::empty(FrameType::Close).map_err(|e| RqError::Frame(e.to_string()))?)
-            .await;
         validate_full_receipt(&receipt, total_bytes, files)?;
+        control.close_after_proof().await;
         return Ok(SendReport {
             transfer_id,
             bytes_sent: total_bytes,
@@ -10087,16 +10104,7 @@ async fn send_path_inner(
                 let proof: RqDeltaProofEnvelope = parse_json(&proof_frame)?;
                 let receipt = validate_rq_delta_proof(context, session, &manifest, proof)?;
                 control.verify_merkle_proof(&proof_frame, receipt.committed)?;
-                let close = Frame::empty(FrameType::Close)
-                    .map_err(|error| RqError::Frame(error.to_string()))?;
-                send_delta_control_frame(
-                    cx,
-                    &mut control,
-                    &close,
-                    config.delta_control_timeout,
-                    "send authenticated delta close",
-                )
-                .await?;
+                control.close_after_proof().await;
                 return Ok(SendReport {
                     transfer_id,
                     bytes_sent: 0,
@@ -10182,14 +10190,12 @@ async fn send_path_inner(
         }
         let receipt: ReceiveReceipt = parse_json(&reply)?;
         control.verify_merkle_proof(&reply, receipt.committed)?;
-        let _ = control
-            .send(&Frame::empty(FrameType::Close).map_err(|e| RqError::Frame(e.to_string()))?)
-            .await;
         validate_full_receipt(
             &receipt,
             total_bytes,
             u32::try_from(logical_digests.len()).unwrap_or(u32::MAX),
         )?;
+        control.close_after_proof().await;
         return Ok(SendReport {
             transfer_id,
             bytes_sent: total_bytes,
@@ -10352,17 +10358,12 @@ async fn send_path_inner(
                 );
                 let receipt: ReceiveReceipt = parse_json(&reply)?;
                 control.verify_merkle_proof(&reply, receipt.committed)?;
-                let _ = control
-                    .send(
-                        &Frame::empty(FrameType::Close)
-                            .map_err(|e| RqError::Frame(e.to_string()))?,
-                    )
-                    .await;
                 validate_full_receipt(
                     &receipt,
                     total_bytes,
                     u32::try_from(logical_digests.len()).unwrap_or(u32::MAX),
                 )?;
+                control.close_after_proof().await;
                 rqtrace!(
                     "sender: udp_send_acceleration flushes={} datagrams={} payload_bytes={} native_flushes={} native_datagrams={} gso_flushes={} gso_datagrams={} fallback_flushes={} fallback_datagrams={} partial_flushes={} error_flushes={}",
                     udp_send_acceleration.flushes,
@@ -13276,19 +13277,7 @@ where
                         "send authenticated no-op proof",
                     )
                     .await?;
-                    let close = recv_delta_control_frame(
-                        cx,
-                        &mut control,
-                        config.delta_control_timeout,
-                        "receive authenticated delta close",
-                    )
-                    .await?;
-                    if close.frame_type() != FrameType::Close {
-                        return Err(RqError::Unexpected {
-                            got: close.frame_type(),
-                            expected: "Close",
-                        });
-                    }
+                    drain_sender_close_after_proof(cx, &mut control, "authenticated no-op").await;
                     Ok(())
                 }
                 .await;

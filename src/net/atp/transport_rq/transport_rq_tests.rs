@@ -7446,6 +7446,40 @@ impl crate::io::AsyncWrite for PendingDeltaControlIo {
 }
 
 #[test]
+fn verified_proof_close_flushes_when_writable_and_returns_when_stalled() {
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+
+    let mut ready = FrameTransport::new(CountingControlIo::default());
+    futures_lite::future::block_on(ready.close_after_proof());
+    let close = Frame::empty(FrameType::Close)
+        .unwrap()
+        .to_wire_bytes()
+        .unwrap();
+    assert_eq!(ready.stream.bytes, close);
+    assert_eq!(ready.stream.flushes, 1);
+
+    let mut stalled = FrameTransport::new(PendingDeltaControlIo);
+    stalled
+        .enable_authenticated_control(
+            &SecurityContext::for_testing(138),
+            RqDeltaSessionContext {
+                session_id: [7; 32],
+                destination_root: [9; 32],
+            },
+            "verified-proof-close",
+            ControlRole::Sender,
+        )
+        .unwrap();
+    let mut task = Context::from_waker(Waker::noop());
+    assert!(matches!(
+        std::pin::pin!(stalled.close_after_proof()).poll(&mut task),
+        Poll::Ready(())
+    ));
+    assert!(stalled.ensure_healthy().is_err());
+}
+
+#[test]
 fn proof_close_drain_does_not_inherit_accept_timeout() {
     let cx = Cx::for_testing();
     let mut control = FrameTransport::new(PendingCloseControlIo);

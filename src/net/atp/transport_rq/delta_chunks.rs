@@ -708,14 +708,7 @@ where
             "receiver did not verify the changed-chunk transfer".to_string(),
         ));
     }
-    send_delta_control_frame(
-        cx,
-        control,
-        &Frame::empty(FrameType::Close).map_err(|error| RqError::Frame(error.to_string()))?,
-        config.delta_control_timeout,
-        "close changed-chunk transfer",
-    )
-    .await?;
+    control.close_after_proof().await;
     Ok(SendReport {
         transfer_id: manifest.transfer_id.clone(),
         bytes_sent: request.missing_bytes,
