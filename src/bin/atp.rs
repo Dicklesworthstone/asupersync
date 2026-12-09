@@ -3953,7 +3953,7 @@ fn run_bond_pull(mut args: BondPullArgs) -> Result<(), String> {
     let chosen_fanout = config.udp_fanout.max(1);
 
     let mut donor_outcomes = Vec::new();
-    let (descriptor, descriptor_host, candidates) = bond_pull_reference(
+    let reference = bond_pull_reference(
         &donors, minimum,
         |host| resolve_remote_shell(args.remote_shell, &args.ssh_options, host),
         |host, shell| {
@@ -3961,7 +3961,29 @@ fn run_bond_pull(mut args: BondPullArgs) -> Result<(), String> {
             bond_pull_fetch_descriptor(&args, host, &rq_auth, *shell)
         },
         &mut donor_outcomes,
-    )?;
+    );
+    let (descriptor, descriptor_host, candidates) = match reference {
+        Ok(reference) => reference,
+        Err(error) => {
+            // Only this preflight precedes both receiver creation and donor
+            // startup. A controller can safely retry these pinned requests.
+            if let Some(expected) = &args.expect_file_sha256 {
+                let failed_hosts: Vec<_> = donor_outcomes.iter()
+                    .filter_map(|outcome| outcome["host"].as_str())
+                    .collect();
+                print_json(&serde_json::json!({
+                    "event": "atp_bond_pull_preflight_failed",
+                    "phase": "reference_preflight",
+                    "receiver_started": false,
+                    "source": args.source,
+                    "donor_hosts": donors,
+                    "failed_donor_hosts": failed_hosts,
+                    "expected_file_sha256": expected,
+                }));
+            }
+            return Err(error);
+        }
+    };
     // Already unavailable hosts never occupy wire assignment slots.
     let expected_donors = candidates.len() as u32;
     enforce_transfer_size("bond-pull source", descriptor.total_bytes, args.max_bytes)?;

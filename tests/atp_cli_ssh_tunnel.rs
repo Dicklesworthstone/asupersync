@@ -76,3 +76,36 @@ sys.exit(int(os.environ.get("ATP_TEST_FORWARD_EXIT", "0")))
         }
     }
 }
+
+#[test]
+fn pinned_bond_pull_identifies_a_failed_donor_before_starting_the_receiver() {
+    let temp = tempfile::tempdir().unwrap();
+    let dest = temp.path().join("inbox");
+    let ssh = temp.path().join("ssh");
+    fs::write(&ssh, "#!/bin/sh\nexit 37\n").unwrap();
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut paths = vec![temp.path().to_owned()];
+    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    let pin = "a1".repeat(32);
+    let output = Command::new(env!("CARGO_BIN_EXE_atp"))
+        .args([
+            "bond-pull", "--donors", "first,second", "--remote-shell", "posix",
+            "--transport", "ssh", "--listen", "127.0.0.1:0",
+            "--expect-file-sha256", &pin, "--", "/srv/artifact",
+        ])
+        .arg(&dest)
+        .env("PATH", std::env::join_paths(paths).unwrap())
+        .env_remove("ATP_RQ_AUTH_KEY_HEX")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(!dest.exists());
+    let failure: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(failure["event"], "atp_bond_pull_preflight_failed");
+    assert_eq!(failure["phase"], "reference_preflight");
+    assert_eq!(failure["receiver_started"], false);
+    assert_eq!(failure["expected_file_sha256"], pin);
+    assert_eq!(failure["source"], "/srv/artifact");
+    assert_eq!(failure["donor_hosts"], serde_json::json!(["first", "second"]));
+    assert_eq!(failure["failed_donor_hosts"], serde_json::json!(["first"]));
+}
