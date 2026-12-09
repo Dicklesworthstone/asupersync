@@ -2343,11 +2343,12 @@ fn sqlite_row_metadata(row: &rusqlite::Row<'_>) -> (Arc<[String]>, Arc<BTreeMap<
 
 /// Streaming SQLite query result with bounded row buffering.
 ///
-/// The stream exclusively borrows its originating [`SqliteConnection`]. A
-/// SQLite statement borrows that physical connection while rows are stepped,
-/// so another operation cannot safely start until the stream is dropped. The
-/// lifetime makes that constraint explicit and prevents same-connection
-/// lock-order deadlocks in safe Rust (br-asupersync-n0lnu2).
+/// The stream exclusively borrows its originating [`SqliteConnection`] or
+/// [`SqliteStreamingTransaction`]. A SQLite statement borrows that physical
+/// connection while rows are stepped, so another operation cannot safely
+/// start until the stream is dropped. The lifetime makes that constraint
+/// explicit and prevents same-connection lock-order deadlocks in safe Rust
+/// (br-asupersync-n0lnu2).
 pub struct SqliteRowStream<'connection> {
     receiver: mpsc::Receiver<SqliteRowStreamMessage>,
     handle: crate::runtime::blocking_pool::BlockingTaskHandle,
@@ -2732,16 +2733,14 @@ pub struct SqliteConnection {
     /// Opening a connection alone does not allocate or start stream workers.
     stream_pool: Option<BlockingPoolHandle>,
     /// Per-connection owned row-stream pool (br-asupersync-gq84an.1). When
-    /// `stream_pool` is unset (the production path), `query_stream` lazily
-    /// creates a connection-owned `BlockingPool::new(0, 1)` here and installs
-    /// its handle above. A paused producer then holds its OWN worker instead of
-    /// a shared global slot, so a fifth nested stream opened on another
-    /// connection can no longer starve. Dropped with the connection — safe
-    /// because `query_stream` borrows `&'connection mut self`, so every stream
-    /// (and thus every worker) has already ended before this field drops, and
-    /// `BlockingPool::drop`'s bounded `shutdown_and_wait` only joins idle
-    /// threads. Tests may still pin an explicit `stream_pool` to exercise a
-    /// shared-pool configuration deliberately.
+    /// `stream_pool` is unset (the production path), the first connection
+    /// stream or streaming transaction creates `BlockingPool::new(0, 1)` here
+    /// and installs its handle above. A paused producer retains its own worker
+    /// instead of a shared global slot. Exclusive connection ownership means
+    /// every stream owner has been dropped before this field drops. Stream
+    /// drop requests interruption and receiver closure; the pool retains its
+    /// existing bounded shutdown while any final worker retires. Tests may
+    /// pin an explicit `stream_pool` to exercise shared-pool configurations.
     stream_pool_owner: Option<BlockingPool>,
     /// Mutex-guarded transaction state to prevent concurrency races.
     transaction_state: Arc<Mutex<TransactionState>>,
@@ -3996,13 +3995,11 @@ impl SqliteConnection {
     /// prevents a second operation from waiting behind a statement whose row
     /// delivery is itself waiting for the stream consumer.
     ///
-    /// Row producers share a bounded pool separate from ordinary SQLite
-    /// operations. A paused stream retains its producer worker. If every
-    /// producer is paused while its consumer awaits another row stream, the
-    /// nested producers cannot start, even on different connections. Drain or
-    /// drop an outer stream before awaiting a dependent stream; use bounded
-    /// batches when rows must drive further streaming queries. The separate
-    /// pool does not remove SQLite transaction or database-lock dependencies.
+    /// Each connection owns a producer pool separate from ordinary SQLite
+    /// operations and other connections' producers. A paused stream retains
+    /// that connection's worker without consuming another connection's
+    /// producer capacity. This isolation does not remove SQLite transaction
+    /// or database-lock dependencies between connections.
     ///
     /// ```compile_fail
     /// use asupersync::database::SqliteConnection;
@@ -4039,6 +4036,44 @@ impl SqliteConnection {
         sql: &str,
         params: &[SqliteValue],
     ) -> Outcome<SqliteRowStream<'connection>, SqliteError> {
+        if let Err(error) = ensure_unchecked_sql_surface(sql) {
+            return Outcome::Err(error);
+        }
+        if cx.checkpoint().is_err() {
+            return Outcome::Cancelled(sqlite_cancelled_reason(cx));
+        }
+        let stream_pool = self.row_stream_pool();
+        self.query_stream_on(cx, sql, params, None, stream_pool)
+            .await
+    }
+
+    /// Select the connection's sole producer pool before lending an exclusive
+    /// streaming owner. The pool itself remains owned by the connection, so a
+    /// transaction never installs a competing producer-capacity domain.
+    fn row_stream_pool(&mut self) -> BlockingPoolHandle {
+        if self.stream_pool.is_none() {
+            let owned = BlockingPool::new(0, 1);
+            self.stream_pool = Some(owned.handle());
+            self.stream_pool_owner = Some(owned);
+        }
+        self.stream_pool
+            .as_ref()
+            .expect("stream_pool installed above")
+            .clone()
+    }
+
+    /// The public callers retain an exclusive connection or transaction
+    /// borrow. Keeping this helper private is essential: a shared connection
+    /// caller could otherwise queue an operation behind a backpressured
+    /// producer and then wait for that operation before consuming more rows.
+    async fn query_stream_on<'stream>(
+        &'stream self,
+        cx: &Cx,
+        sql: &str,
+        params: &[SqliteValue],
+        expected_generation: Option<u64>,
+        stream_pool: BlockingPoolHandle,
+    ) -> Outcome<SqliteRowStream<'stream>, SqliteError> {
         if let Err(err) = ensure_unchecked_sql_surface(sql) {
             return Outcome::Err(err);
         }
@@ -4048,11 +4083,19 @@ impl SqliteConnection {
                     .unwrap_or_else(|| CancelReason::user("cancelled")),
             );
         }
-        match self.drain_orphaned_transaction(cx).await {
-            Outcome::Ok(()) => {}
-            Outcome::Err(e) => return Outcome::Err(e),
-            Outcome::Cancelled(r) => return Outcome::Cancelled(r),
-            Outcome::Panicked(p) => return Outcome::Panicked(p),
+        if let Some(generation) = expected_generation {
+            if self.transaction_generation.load(Ordering::Acquire) != generation
+                || *self.transaction_state.lock() != TransactionState::InTransaction
+            {
+                return Outcome::Err(SqliteError::TransactionFinished);
+            }
+        } else {
+            match self.drain_orphaned_transaction(cx).await {
+                Outcome::Ok(()) => {}
+                Outcome::Err(e) => return Outcome::Err(e),
+                Outcome::Cancelled(r) => return Outcome::Cancelled(r),
+                Outcome::Panicked(p) => return Outcome::Panicked(p),
+            }
         }
         if cx.checkpoint().is_err() {
             return Outcome::Cancelled(
@@ -4096,22 +4139,9 @@ impl SqliteConnection {
         });
         let worker_control = Arc::clone(&control);
 
-        // br-asupersync-gq84an.1: give each connection its OWN single-worker
-        // stream pool rather than a shared global one. A paused producer then
-        // retains only its own worker, so a fifth nested stream opened on
-        // another connection cannot starve on an exhausted shared pool. The
-        // owned pool is dropped with the connection (streams, and thus workers,
-        // have already ended by the `&'connection mut self` borrow). Tests may
-        // pre-install an explicit `stream_pool` to force a shared configuration.
-        if self.stream_pool.is_none() {
-            let owned = BlockingPool::new(0, 1);
-            self.stream_pool = Some(owned.handle());
-            self.stream_pool_owner = Some(owned);
-        }
-        let stream_pool = self
-            .stream_pool
-            .as_ref()
-            .expect("stream_pool installed above");
+        // br-asupersync-gq84an.1: both connection and transaction streams use
+        // the connection's own single-worker pool. A paused producer cannot
+        // exhaust the ordinary-operation pool or another connection's pool.
         let handle = stream_pool.spawn(move || {
             /// SQLite VM instructions between cancellation/deadline checks — see
             /// `run_connection_op`.
@@ -4148,8 +4178,13 @@ impl SqliteConnection {
                         conn,
                         transaction_state.as_ref(),
                         transaction_generation.as_ref(),
-                        None,
+                        expected_generation,
                     )?;
+                    if expected_generation.is_some()
+                        && *transaction_state.lock() != TransactionState::InTransaction
+                    {
+                        return Err(SqliteError::TransactionFinished);
+                    }
                     if worker_control.cancel_requested.load(Ordering::Acquire) {
                         return Ok(());
                     }
@@ -4234,6 +4269,21 @@ impl SqliteConnection {
                         Ok(())
                     })()
                 })();
+                // SQLITE_INTERRUPT and ON CONFLICT ROLLBACK can end the
+                // physical transaction during sqlite3_step. Retire its owner
+                // before publishing any terminal stream result, retaining the
+                // original query error rather than replacing it with cleanup.
+                if expected_generation.is_some_and(|expected| {
+                    transaction_generation.load(Ordering::Acquire) == expected
+                }) && worker_guard
+                    .guard
+                    .conn
+                    .as_ref()
+                    .is_some_and(rusqlite::Connection::is_autocommit)
+                {
+                    let _ = advance_transaction_generation(transaction_generation.as_ref());
+                    *transaction_state.lock() = TransactionState::Autocommit;
+                }
                 worker_guard.finish();
                 drop(worker_guard);
                 body_result
@@ -4590,6 +4640,95 @@ impl SqliteConnection {
     ) -> Outcome<SqliteTransaction<'_>, SqliteOperationError> {
         self.begin_with_sql_diagnosed(cx, "BEGIN EXCLUSIVE", "begin_exclusive_diagnosed")
             .await
+    }
+
+    /// Begins a deferred transaction that can stream rows without buffering
+    /// the full result set.
+    ///
+    /// This owner exclusively borrows the connection until commit, rollback,
+    /// or drop. Unlike [`Self::begin`], the exclusive borrow also prevents an
+    /// operation through the original connection while a row producer is
+    /// waiting for its consumer. Row streams use the same per-connection
+    /// producer pool and one-row channel as [`Self::query_stream`].
+    ///
+    /// ```no_run
+    /// use asupersync::Cx;
+    /// use asupersync::database::SqliteConnection;
+    ///
+    /// async fn scan(conn: &mut SqliteConnection, cx: &Cx) -> usize {
+    ///     let mut transaction = conn.begin_streaming(cx).await.unwrap();
+    ///     let mut rows = transaction.query_stream(cx, "SELECT id FROM jobs", &[]).await.unwrap();
+    ///     let mut count = 0;
+    ///     while rows.next(cx).await.unwrap().is_some() {
+    ///         count += 1;
+    ///     }
+    ///     drop(rows);
+    ///     transaction.commit(cx).await.unwrap();
+    ///     count
+    /// }
+    /// ```
+    ///
+    /// ```compile_fail
+    /// use asupersync::{Cx, Outcome};
+    /// use asupersync::database::SqliteConnection;
+    ///
+    /// async fn overlapping_connection(conn: &mut SqliteConnection, cx: &Cx) {
+    ///     let Outcome::Ok(mut transaction) = conn.begin_streaming(cx).await else { return };
+    ///     let Outcome::Ok(mut rows) = transaction.query_stream(cx, "SELECT 1", &[]).await
+    ///         else { return };
+    ///     let _ = conn.query(cx, "SELECT 2", &[]).await;
+    ///     let _ = rows.next(cx).await;
+    /// }
+    /// ```
+    pub async fn begin_streaming(
+        &mut self,
+        cx: &Cx,
+    ) -> Outcome<SqliteStreamingTransaction<'_>, SqliteError> {
+        self.begin_streaming_with_sql(cx, "BEGIN", "begin_streaming")
+            .await
+    }
+
+    /// Begins an immediate transaction with exclusive connection ownership
+    /// and bounded row streaming. Acquires the SQLite write lock immediately.
+    pub async fn begin_immediate_streaming(
+        &mut self,
+        cx: &Cx,
+    ) -> Outcome<SqliteStreamingTransaction<'_>, SqliteError> {
+        self.begin_streaming_with_sql(cx, "BEGIN IMMEDIATE", "begin_immediate_streaming")
+            .await
+    }
+
+    /// Begins an exclusive-lock SQLite transaction with exclusive connection
+    /// ownership and bounded row streaming. Lock behavior remains SQLite's
+    /// `BEGIN EXCLUSIVE` behavior for the configured journal mode.
+    pub async fn begin_exclusive_streaming(
+        &mut self,
+        cx: &Cx,
+    ) -> Outcome<SqliteStreamingTransaction<'_>, SqliteError> {
+        self.begin_streaming_with_sql(cx, "BEGIN EXCLUSIVE", "begin_exclusive_streaming")
+            .await
+    }
+
+    async fn begin_streaming_with_sql<'connection>(
+        &'connection mut self,
+        cx: &Cx,
+        sql: &'static str,
+        operation: &'static str,
+    ) -> Outcome<SqliteStreamingTransaction<'connection>, SqliteError> {
+        if cx.checkpoint().is_err() {
+            return Outcome::Cancelled(sqlite_cancelled_reason(cx));
+        }
+        let stream_pool = self.row_stream_pool();
+        match self.begin_with_sql(cx, sql, operation).await {
+            Outcome::Ok(transaction) => Outcome::Ok(SqliteStreamingTransaction {
+                transaction,
+                stream_pool,
+                _connection_lease: PhantomData,
+            }),
+            Outcome::Err(error) => Outcome::Err(error),
+            Outcome::Cancelled(reason) => Outcome::Cancelled(reason),
+            Outcome::Panicked(payload) => Outcome::Panicked(payload),
+        }
     }
 
     /// Updates SQLite busy timeout for lock-contention retries.
@@ -4974,6 +5113,178 @@ impl SqliteConnection {
             },
         )
         .await
+    }
+}
+
+/// A SQLite transaction with exclusive connection ownership and bounded row
+/// streaming.
+///
+/// Created by [`SqliteConnection::begin_streaming`],
+/// [`SqliteConnection::begin_immediate_streaming`], or
+/// [`SqliteConnection::begin_exclusive_streaming`]. The connection remains
+/// exclusively borrowed for the entire transaction. A live row stream in
+/// turn exclusively borrows this owner, so buffered statements and transaction
+/// completion cannot wait behind their own backpressured producer.
+///
+/// This wraps the existing transaction generation, cancellation, obligation,
+/// and rollback-on-drop machinery. It does not expose the inner shared
+/// transaction handle: replacing that handle would break the connection and
+/// producer-pool ownership relationship. Use [`SqliteTransaction`] for the
+/// existing savepoint and transaction-helper APIs; this owner provides
+/// streaming, buffered queries, statements, and explicit commit or rollback.
+///
+/// ```compile_fail
+/// use asupersync::{Cx, Outcome};
+/// use asupersync::database::SqliteStreamingTransaction;
+///
+/// async fn commit_with_rows(mut transaction: SqliteStreamingTransaction<'_>, cx: &Cx) {
+///     let Outcome::Ok(mut rows) = transaction.query_stream(cx, "SELECT 1", &[]).await
+///         else { return };
+///     let _ = transaction.commit(cx).await;
+///     let _ = rows.next(cx).await;
+/// }
+/// ```
+pub struct SqliteStreamingTransaction<'connection> {
+    transaction: SqliteTransaction<'connection>,
+    stream_pool: BlockingPoolHandle,
+    _connection_lease: PhantomData<&'connection mut SqliteConnection>,
+}
+
+impl fmt::Debug for SqliteStreamingTransaction<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SqliteStreamingTransaction")
+            .field("generation", &self.transaction.generation)
+            .field("finished", &self.transaction.finished)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SqliteStreamingTransaction<'_> {
+    fn check_stream_open(&self) -> Result<(), SqliteError> {
+        if self.transaction.finished
+            || self
+                .transaction
+                .conn
+                .transaction_generation
+                .load(Ordering::Acquire)
+                != self.transaction.generation
+            || *self.transaction.conn.transaction_state.lock() != TransactionState::InTransaction
+        {
+            return Err(SqliteError::TransactionFinished);
+        }
+        Ok(())
+    }
+
+    /// Streams a checked statement inside this transaction. At most one
+    /// converted row is queued between the SQLite worker and the consumer.
+    /// SQLite can still use its own memory for sorting or `RETURNING`.
+    ///
+    /// Drop or drain the stream before using this transaction again. Dropping
+    /// or cancelling the stream interrupts its statement and preserves the
+    /// existing worker cleanup protocol. SQLite may roll back a transaction
+    /// when a statement is interrupted; subsequent calls then refuse the
+    /// retired transaction instead of executing in autocommit mode.
+    pub async fn query_stream<'stream>(
+        &'stream mut self,
+        cx: &Cx,
+        sql: &str,
+        params: &[SqliteValue],
+    ) -> Outcome<SqliteRowStream<'stream>, SqliteError> {
+        if let Err(error) = self.check_stream_open() {
+            return Outcome::Err(error);
+        }
+        if let Err(error) = validate_checked_sql_statement(sql) {
+            return Outcome::Err(error);
+        }
+        self.query_stream_unchecked(cx, sql, params).await
+    }
+
+    /// Streams trusted raw SQL within this transaction. Like
+    /// [`SqliteConnection::query_stream_unchecked`], this bypasses the checked
+    /// SQL policy except for attachment restrictions. Use only static or
+    /// independently trusted SQL. A raw `COMMIT` or `ROLLBACK` ends this owner;
+    /// subsequent statements and completion refuse the retired generation.
+    pub async fn query_stream_unchecked<'stream>(
+        &'stream mut self,
+        cx: &Cx,
+        sql: &str,
+        params: &[SqliteValue],
+    ) -> Outcome<SqliteRowStream<'stream>, SqliteError> {
+        if let Err(error) = self.check_stream_open() {
+            return Outcome::Err(error);
+        }
+        self.transaction
+            .conn
+            .query_stream_on(
+                cx,
+                sql,
+                params,
+                Some(self.transaction.generation),
+                self.stream_pool.clone(),
+            )
+            .await
+    }
+
+    /// Executes a checked statement inside this transaction.
+    pub async fn execute(
+        &self,
+        cx: &Cx,
+        sql: &str,
+        params: &[SqliteValue],
+    ) -> Outcome<u64, SqliteError> {
+        self.transaction.execute(cx, sql, params).await
+    }
+
+    /// Executes a checked statement with structured engine diagnostics.
+    pub async fn execute_diagnosed(
+        &self,
+        cx: &Cx,
+        sql: &str,
+        params: &[SqliteValue],
+    ) -> Outcome<u64, SqliteOperationError> {
+        self.transaction.execute_diagnosed(cx, sql, params).await
+    }
+
+    /// Executes a checked query and buffers its rows inside this transaction.
+    pub async fn query(
+        &self,
+        cx: &Cx,
+        sql: &str,
+        params: &[SqliteValue],
+    ) -> Outcome<Vec<SqliteRow>, SqliteError> {
+        self.transaction.query(cx, sql, params).await
+    }
+
+    /// Executes a buffered query with structured engine diagnostics.
+    pub async fn query_diagnosed(
+        &self,
+        cx: &Cx,
+        sql: &str,
+        params: &[SqliteValue],
+    ) -> Outcome<Vec<SqliteRow>, SqliteOperationError> {
+        self.transaction.query_diagnosed(cx, sql, params).await
+    }
+
+    /// Commits the transaction after all row streams have been dropped.
+    pub async fn commit(self, cx: &Cx) -> Outcome<(), SqliteError> {
+        self.transaction.commit(cx).await
+    }
+
+    /// Commits with structured engine diagnostics. Like the established
+    /// transaction API, a failed COMMIT still consumes this owner.
+    pub async fn commit_diagnosed(self, cx: &Cx) -> Outcome<(), SqliteOperationError> {
+        self.transaction.commit_diagnosed(cx).await
+    }
+
+    /// Rolls back the transaction after all row streams have been dropped.
+    pub async fn rollback(self, cx: &Cx) -> Outcome<(), SqliteError> {
+        self.transaction.rollback(cx).await
+    }
+
+    /// Rolls back with structured engine diagnostics.
+    pub async fn rollback_diagnosed(self, cx: &Cx) -> Outcome<(), SqliteOperationError> {
+        self.transaction.rollback_diagnosed(cx).await
     }
 }
 

@@ -13,7 +13,10 @@ use asupersync::database::transaction::{
     with_sqlite_transaction_immediate_with_state, with_sqlite_transaction_retry,
     with_sqlite_transaction_retry_with_state, with_sqlite_transaction_with_state,
 };
-use asupersync::database::{SqliteConnection, SqliteError, SqliteTransaction, SqliteValue};
+use asupersync::database::sqlite::SqliteRowStream;
+use asupersync::database::{
+    SqliteConnection, SqliteError, SqliteStreamingTransaction, SqliteTransaction, SqliteValue,
+};
 use asupersync::runtime::{RootDrainOutcome, RuntimeBuilder};
 use asupersync::types::{Budget, CancelReason, Outcome, PanicPayload};
 use std::cell::Cell;
@@ -85,6 +88,391 @@ where
             .is_ready(),
         "scenario join must be ready after native workers retire"
     );
+}
+
+#[derive(Clone, Copy, Debug)]
+enum StreamingMode {
+    Deferred,
+    Immediate,
+    Exclusive,
+}
+
+async fn streaming_transaction<'connection>(
+    connection: &'connection mut SqliteConnection,
+    cx: &Cx,
+    mode: StreamingMode,
+) -> SqliteStreamingTransaction<'connection> {
+    match mode {
+        StreamingMode::Deferred => connection.begin_streaming(cx).await.unwrap(),
+        StreamingMode::Immediate => connection.begin_immediate_streaming(cx).await.unwrap(),
+        StreamingMode::Exclusive => connection.begin_exclusive_streaming(cx).await.unwrap(),
+    }
+}
+
+async fn stream_backpressure(rows: &mut SqliteRowStream<'_>) {
+    let start = std::time::Instant::now();
+    loop {
+        let stats = rows.stats();
+        if stats.rows_stepped >= 2 && stats.buffered_rows == 1 {
+            assert_eq!(stats.rows_yielded, 0);
+            assert_eq!(stats.channel_capacity, 1);
+            assert_eq!(stats.peak_buffered_rows, 1);
+            return;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "producer never reached its full row channel: {stats:?}"
+        );
+        asupersync::runtime::yield_now().await;
+    }
+}
+
+const STREAMING_INSERT: &str = "INSERT INTO t (id) VALUES (1),(2),(3),(4),(5),(6),(7),(8)";
+
+#[test]
+fn sqlite_streaming_transaction_reads_incrementally_and_finishes_in_all_modes() {
+    for workers in [1, 2] {
+        for mode in [
+            StreamingMode::Deferred,
+            StreamingMode::Immediate,
+            StreamingMode::Exclusive,
+        ] {
+            for commit in [false, true] {
+                native(workers, move |cx| async move {
+                    let mut connection = SqliteConnection::open_in_memory(&cx).await.unwrap();
+                    connection
+                        .execute_batch(&cx, "CREATE TABLE t (id INTEGER PRIMARY KEY)")
+                        .await
+                        .unwrap();
+                    let mut transaction = streaming_transaction(&mut connection, &cx, mode).await;
+                    assert_eq!(transaction.execute(&cx, STREAMING_INSERT, &[]).await.unwrap(), 8);
+                    let params = [SqliteValue::Integer(3)];
+                    let mut rows = transaction
+                        .query_stream(&cx, "SELECT id FROM t WHERE id >= ?1 ORDER BY id", &params)
+                        .await
+                        .unwrap();
+                    stream_backpressure(&mut rows).await;
+                    let mut actual = Vec::new();
+                    while let Some(row) = rows.next(&cx).await.unwrap() {
+                        actual.push(row.get_i64("id").unwrap());
+                        asupersync::runtime::yield_now().await;
+                    }
+                    assert_eq!(actual, vec![3, 4, 5, 6, 7, 8]);
+                    assert_eq!(rows.stats().rows_yielded, 6);
+                    assert_eq!(rows.stats().peak_buffered_rows, 1);
+                    drop(rows);
+                    let buffered = transaction
+                        .query_diagnosed(&cx, "SELECT SUM(id) AS total FROM t", &[])
+                        .await
+                        .unwrap();
+                    assert_eq!(buffered[0].get_i64("total").unwrap(), 36);
+                    assert_eq!(
+                        transaction
+                            .execute_diagnosed(&cx, "INSERT INTO t (id) VALUES (9)", &[])
+                            .await
+                            .unwrap(),
+                        1
+                    );
+                    if commit {
+                        transaction.commit_diagnosed(&cx).await.unwrap();
+                    } else {
+                        transaction.rollback_diagnosed(&cx).await.unwrap();
+                    }
+                    assert_eq!(count(&connection, &cx).await, if commit { 9 } else { 0 });
+                    connection.close_async(&cx).await.unwrap();
+                });
+            }
+        }
+    }
+}
+
+#[test]
+fn sqlite_streaming_transaction_drop_and_cancel_release_the_producer() {
+    for workers in [1, 2] {
+        for cancel in [false, true] {
+            for abandon_transaction in [false, true] {
+                native(workers, move |cx| async move {
+                    let healthy = Cx::current().unwrap();
+                    let mut connection = SqliteConnection::open_in_memory(&healthy).await.unwrap();
+                    connection
+                        .execute_batch(&healthy, "CREATE TABLE t (id INTEGER PRIMARY KEY)")
+                        .await
+                        .unwrap();
+                    let mut transaction = connection
+                        .begin_immediate_streaming(&healthy)
+                        .await
+                        .unwrap();
+                    transaction.execute(&healthy, STREAMING_INSERT, &[]).await.unwrap();
+                    let mut rows = transaction
+                        .query_stream(&cx, "SELECT id FROM t ORDER BY id", &[])
+                        .await
+                        .unwrap();
+                    stream_backpressure(&mut rows).await;
+                    if cancel {
+                        let reason = CancelReason::user("cancel SQLite transaction row stream");
+                        cx.cancel_with_reason(reason.clone());
+                        assert!(matches!(rows.next(&cx).await,
+                            Outcome::Cancelled(actual) if actual == reason));
+                        assert!(rows.next(&healthy).await.unwrap().is_none());
+                    }
+                    drop(rows);
+                    // A later statement must acquire the released mutex even
+                    // after the producer had been waiting on a full channel.
+                    let remaining = transaction
+                        .query(&healthy, "SELECT COUNT(*) AS n FROM t", &[])
+                        .await
+                        .unwrap();
+                    assert_eq!(remaining[0].get_i64("n").unwrap(), 8);
+                    if abandon_transaction {
+                        drop(transaction);
+                    } else {
+                        transaction.rollback(&healthy).await.unwrap();
+                    }
+                    assert_eq!(count(&connection, &healthy).await, 0);
+                    let fresh = connection.begin_immediate(&healthy).await.unwrap();
+                    fresh.execute(&healthy, INSERT, &[SqliteValue::Integer(20)]).await.unwrap();
+                    fresh.commit(&healthy).await.unwrap();
+                    assert_eq!(count(&connection, &healthy).await, 1);
+                    connection.close_async(&healthy).await.unwrap();
+                });
+            }
+        }
+    }
+}
+
+#[test]
+fn sqlite_streaming_transaction_engine_rollback_retires_the_generation() {
+    for workers in [1, 2] {
+        for commit in [false, true] {
+            native(workers, move |cx| async move {
+                let mut connection = SqliteConnection::open_in_memory(&cx).await.unwrap();
+                connection
+                    .execute_batch(&cx, "CREATE TABLE t (id INTEGER PRIMARY KEY)")
+                    .await
+                    .unwrap();
+                let mut transaction = connection.begin_streaming(&cx).await.unwrap();
+                transaction.execute(&cx, INSERT, &[SqliteValue::Integer(1)]).await.unwrap();
+                let mut rows = transaction
+                    .query_stream_unchecked(
+                        &cx,
+                        "INSERT OR ROLLBACK INTO t (id) VALUES (1) RETURNING id",
+                        &[],
+                    )
+                    .await
+                    .unwrap();
+                assert!(matches!(rows.next(&cx).await,
+                    Outcome::Err(SqliteError::Sqlite(message))
+                        if message.contains("UNIQUE constraint failed")));
+                drop(rows);
+                assert!(matches!(
+                    transaction.query_stream(&cx, "SELECT id FROM t", &[]).await,
+                    Outcome::Err(SqliteError::TransactionFinished)
+                ));
+                assert!(matches!(
+                    transaction.query_stream_unchecked(&cx, "SELECT id FROM t", &[]).await,
+                    Outcome::Err(SqliteError::TransactionFinished)
+                ));
+                assert!(matches!(
+                    transaction.execute(&cx, INSERT, &[SqliteValue::Integer(2)]).await,
+                    Outcome::Err(SqliteError::TransactionFinished)
+                ));
+                let completion = if commit {
+                    transaction.commit(&cx).await
+                } else {
+                    transaction.rollback(&cx).await
+                };
+                assert!(matches!(completion, Outcome::Err(SqliteError::TransactionFinished)));
+                assert_eq!(count(&connection, &cx).await, 0);
+
+                let mut replacement = connection.begin_streaming(&cx).await.unwrap();
+                let mut returned = replacement
+                    .query_stream_unchecked(
+                        &cx,
+                        "INSERT INTO t (id) VALUES (2),(3) RETURNING id",
+                        &[],
+                    )
+                    .await
+                    .unwrap();
+                let mut ids = Vec::new();
+                while let Some(row) = returned.next(&cx).await.unwrap() {
+                    ids.push(row.get_i64("id").unwrap());
+                }
+                assert_eq!(ids, vec![2, 3]);
+                drop(returned);
+                replacement.commit(&cx).await.unwrap();
+                assert_eq!(count(&connection, &cx).await, 2);
+                connection.close_async(&cx).await.unwrap();
+            });
+        }
+    }
+}
+
+#[test]
+fn sqlite_streaming_transaction_trusted_completion_cannot_silently_restart() {
+    for workers in [1, 2] {
+        for raw_commit in [false, true] {
+            native(workers, move |cx| async move {
+                let mut connection = SqliteConnection::open_in_memory(&cx).await.unwrap();
+                connection
+                    .execute_batch(&cx, "CREATE TABLE t (id INTEGER PRIMARY KEY)")
+                    .await
+                    .unwrap();
+                let mut transaction = connection.begin_streaming(&cx).await.unwrap();
+                transaction.execute(&cx, INSERT, &[SqliteValue::Integer(1)]).await.unwrap();
+                let mut control = transaction
+                    .query_stream_unchecked(
+                        &cx,
+                        if raw_commit { "COMMIT" } else { "ROLLBACK" },
+                        &[],
+                    )
+                    .await
+                    .unwrap();
+                assert!(control.next(&cx).await.unwrap().is_none());
+                drop(control);
+                assert!(matches!(
+                    transaction.query_stream(&cx, "SELECT id FROM t", &[]).await,
+                    Outcome::Err(SqliteError::TransactionFinished)
+                ));
+                assert!(matches!(
+                    transaction.commit(&cx).await,
+                    Outcome::Err(SqliteError::TransactionFinished)
+                ));
+                assert_eq!(count(&connection, &cx).await, if raw_commit { 1 } else { 0 });
+                connection.close_async(&cx).await.unwrap();
+            });
+        }
+    }
+}
+
+#[test]
+fn sqlite_streaming_transaction_paused_producers_leave_other_connections_live() {
+    for workers in [1, 2] {
+        native(workers, |cx| async move {
+            let mut sources = Vec::new();
+            for _ in 0..5 {
+                let source = SqliteConnection::open_in_memory(&cx).await.unwrap();
+                source
+                    .execute_batch(
+                        &cx,
+                        "CREATE TABLE t (id INTEGER PRIMARY KEY); \
+                         INSERT INTO t (id) VALUES (1),(2),(3)",
+                    )
+                    .await
+                    .unwrap();
+                sources.push(source);
+            }
+            let mut transactions = Vec::new();
+            for source in &mut sources {
+                transactions.push(source.begin_streaming(&cx).await.unwrap());
+            }
+            let mut streams = Vec::new();
+            for transaction in &mut transactions {
+                let mut rows = transaction
+                    .query_stream(&cx, "SELECT id FROM t", &[])
+                    .await
+                    .unwrap();
+                stream_backpressure(&mut rows).await;
+                streams.push(rows);
+            }
+            let mut destination = SqliteConnection::open_in_memory(&cx).await.unwrap();
+            destination
+                .execute_batch(&cx, "CREATE TABLE t (id INTEGER PRIMARY KEY)")
+                .await
+                .unwrap();
+            let mut nested = destination.begin_streaming(&cx).await.unwrap();
+            nested.execute(&cx, INSERT, &[SqliteValue::Integer(42)]).await.unwrap();
+            let mut rows = nested.query_stream(&cx, "SELECT id FROM t", &[]).await.unwrap();
+            assert_eq!(rows.next(&cx).await.unwrap().unwrap().get_i64("id").unwrap(), 42);
+            assert!(rows.next(&cx).await.unwrap().is_none());
+            drop(rows);
+            nested.commit(&cx).await.unwrap();
+            assert_eq!(count(&destination, &cx).await, 1);
+            drop(streams);
+            for transaction in transactions {
+                transaction.rollback(&cx).await.unwrap();
+            }
+            for source in sources {
+                source.close_async(&cx).await.unwrap();
+            }
+            destination.close_async(&cx).await.unwrap();
+        });
+    }
+}
+
+#[test]
+fn sqlite_streaming_transaction_cancelled_admission_has_no_statement_effect() {
+    for workers in [1, 2] {
+        native(workers, |cx| async move {
+            let healthy = Cx::current().unwrap();
+            let mut connection = SqliteConnection::open_in_memory(&healthy).await.unwrap();
+            connection
+                .execute_batch(&healthy, "CREATE TABLE t (id INTEGER PRIMARY KEY)")
+                .await
+                .unwrap();
+            let mut transaction = connection.begin_streaming(&healthy).await.unwrap();
+            let reason = CancelReason::user("cancel before SQLite stream admission");
+            cx.cancel_with_reason(reason.clone());
+            assert!(matches!(
+                transaction
+                    .query_stream_unchecked(
+                        &cx,
+                        "INSERT INTO t (id) VALUES (1) RETURNING id",
+                        &[],
+                    )
+                    .await,
+                Outcome::Cancelled(actual) if actual == reason
+            ));
+            let rows = transaction
+                .query(&healthy, "SELECT COUNT(*) AS n FROM t", &[])
+                .await
+                .unwrap();
+            assert_eq!(rows[0].get_i64("n").unwrap(), 0);
+            transaction.commit(&healthy).await.unwrap();
+            assert_eq!(count(&connection, &healthy).await, 0);
+            connection.close_async(&healthy).await.unwrap();
+        });
+    }
+}
+
+#[test]
+fn sqlite_streaming_transaction_statement_timeout_releases_the_engine() {
+    for workers in [1, 2] {
+        native(workers, |cx| async move {
+            let mut connection = SqliteConnection::open_in_memory(&cx).await.unwrap();
+            connection
+                .execute_batch(&cx, "CREATE TABLE t (id INTEGER PRIMARY KEY)")
+                .await
+                .unwrap();
+            let limit = Duration::from_millis(50);
+            connection.set_statement_timeout_override(Some(limit));
+            let mut transaction = connection.begin_streaming(&cx).await.unwrap();
+            transaction.execute(&cx, INSERT, &[SqliteValue::Integer(1)]).await.unwrap();
+            let mut rows = transaction
+                .query_stream_unchecked(
+                    &cx,
+                    "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) \
+                     SELECT count(*) FROM c",
+                    &[],
+                )
+                .await
+                .unwrap();
+            // This query has no finite first row. A successful EOF or a row
+            // would hide the timeout instead of proving worker retirement.
+            assert!(matches!(
+                rows.next(&cx).await,
+                Outcome::Err(SqliteError::StatementTimeout { limit: actual }) if actual == limit
+            ));
+            drop(rows);
+            let buffered = transaction
+                .query(&cx, "SELECT COUNT(*) AS n FROM t", &[])
+                .await
+                .unwrap();
+            assert_eq!(buffered[0].get_i64("n").unwrap(), 1);
+            transaction.rollback(&cx).await.unwrap();
+            assert_eq!(count(&connection, &cx).await, 0);
+            connection.close_async(&cx).await.unwrap();
+        });
+    }
 }
 
 async fn prepare(cx: &Cx, path: &std::path::Path) -> SqliteConnection {

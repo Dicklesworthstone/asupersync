@@ -489,6 +489,197 @@ mod tests {
     // sqlite3_interrupt.
     // ================================================================
 
+    #[test]
+    fn sqlite_streaming_transaction_worker_rechecks_generation_and_poison_before_sql() {
+        for workers in [1, 2] {
+            for replace_generation in [false, true] {
+                native_streaming_transaction(workers, move |cx| async move {
+                    let mut conn = SqliteConnection::open_in_memory(&cx).await.unwrap();
+                    conn.execute_batch(&cx, "CREATE TABLE t (id INTEGER PRIMARY KEY)")
+                        .await
+                        .unwrap();
+                    let mut transaction = conn.begin_streaming(&cx).await.unwrap();
+                    let expected = transaction.transaction.generation;
+                    let state = Arc::clone(&transaction.transaction.conn.transaction_state);
+                    let generation =
+                        Arc::clone(&transaction.transaction.conn.transaction_generation);
+                    let inner = Arc::clone(&transaction.transaction.conn.inner);
+                    let entered = Arc::new(AtomicBool::new(false));
+                    let worker_entered = Arc::clone(&entered);
+                    let (release, gate) = std::sync::mpsc::channel();
+                    let blocker = transaction.stream_pool.spawn(move || {
+                        worker_entered.store(true, Ordering::Release);
+                        let _ = gate.recv_timeout(Duration::from_secs(5));
+                    });
+                    let started = std::time::Instant::now();
+                    while !entered.load(Ordering::Acquire) {
+                        assert!(started.elapsed() < Duration::from_secs(3));
+                        crate::runtime::yield_now().await;
+                    }
+                    let mut rows = transaction
+                        .query_stream_unchecked(
+                            &cx,
+                            "INSERT INTO t (id) VALUES (99) RETURNING id",
+                            &[],
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(*rows.phase.lock(), SqliteConnectionOpPhase::Queued);
+                    if replace_generation {
+                        // The worker has been admitted but cannot reach inner.
+                        // Replace the physical transaction and generation at
+                        // the exact boundary an old deferred job must fence.
+                        let guard = inner.lock();
+                        guard
+                            .get()
+                            .unwrap()
+                            .execute_batch("ROLLBACK; BEGIN; INSERT INTO t (id) VALUES (7)")
+                            .unwrap();
+                        assert!(advance_transaction_generation(&generation).is_some());
+                    } else {
+                        *state.lock() = TransactionState::NeedsRollback;
+                    }
+                    release.send(()).unwrap();
+                    assert!(matches!(
+                        rows.next(&cx).await,
+                        Outcome::Err(SqliteError::TransactionFinished)
+                    ));
+                    drop(rows);
+                    assert!(blocker.is_done());
+
+                    if replace_generation {
+                        let replacement = generation.load(Ordering::Acquire);
+                        assert_ne!(replacement, expected);
+                        assert!(matches!(
+                            transaction.commit(&cx).await,
+                            Outcome::Err(SqliteError::TransactionFinished)
+                        ));
+                        assert_eq!(generation.load(Ordering::Acquire), replacement);
+                        let guard = inner.lock();
+                        let raw = guard.get().unwrap();
+                        assert!(!raw.is_autocommit());
+                        let ids: String = raw
+                            .query_row("SELECT group_concat(id) FROM t", [], |row| row.get(0))
+                            .unwrap();
+                        assert_eq!(ids, "7", "the stale stream must not insert id 99");
+                        raw.execute_batch("ROLLBACK").unwrap();
+                        let _ = advance_transaction_generation(&generation);
+                        *state.lock() = TransactionState::Autocommit;
+                    } else {
+                        assert!(matches!(
+                            transaction.query_stream(&cx, "SELECT id FROM t", &[]).await,
+                            Outcome::Err(SqliteError::TransactionFinished)
+                        ));
+                        drop(transaction);
+                        let rows = conn
+                            .query(&cx, "SELECT COUNT(*) AS n FROM t", &[])
+                            .await
+                            .unwrap();
+                        assert_eq!(rows[0].get_i64("n").unwrap(), 0);
+                    }
+                    conn.close_async(&cx).await.unwrap();
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn sqlite_streaming_transaction_dropped_queued_producer_never_steps_sql() {
+        for workers in [1, 2] {
+            native_streaming_transaction(workers, |cx| async move {
+                let mut conn = SqliteConnection::open_in_memory(&cx).await.unwrap();
+                conn.execute_batch(&cx, "CREATE TABLE t (id INTEGER PRIMARY KEY)")
+                    .await
+                    .unwrap();
+                let mut transaction = conn.begin_streaming(&cx).await.unwrap();
+                let entered = Arc::new(AtomicBool::new(false));
+                let worker_entered = Arc::clone(&entered);
+                let (release, gate) = std::sync::mpsc::channel();
+                let blocker = transaction.stream_pool.spawn(move || {
+                    worker_entered.store(true, Ordering::Release);
+                    let _ = gate.recv_timeout(Duration::from_secs(5));
+                });
+                let started = std::time::Instant::now();
+                while !entered.load(Ordering::Acquire) {
+                    assert!(started.elapsed() < Duration::from_secs(3));
+                    crate::runtime::yield_now().await;
+                }
+                let rows = transaction
+                    .query_stream_unchecked(
+                        &cx,
+                        "INSERT INTO t (id) VALUES (99) RETURNING id",
+                        &[],
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(*rows.phase.lock(), SqliteConnectionOpPhase::Queued);
+                assert_eq!(rows.stats().rows_stepped, 0);
+                drop(rows);
+                release.send(()).unwrap();
+                // The producer pool is FIFO; a second stream cannot reach
+                // SQLite until the cancelled queued job has been discarded.
+                let mut after = transaction
+                    .query_stream(&cx, "SELECT COUNT(*) AS n FROM t", &[])
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    after.next(&cx).await.unwrap().unwrap().get_i64("n").unwrap(),
+                    0
+                );
+                assert!(after.next(&cx).await.unwrap().is_none());
+                drop(after);
+                assert!(blocker.is_done());
+                transaction.commit(&cx).await.unwrap();
+                conn.close_async(&cx).await.unwrap();
+            });
+        }
+    }
+
+    fn native_streaming_transaction<F, Fut>(workers: usize, scenario: F)
+    where
+        F: FnOnce(Cx) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        use std::future::Future;
+        use std::task::{Context, Waker};
+
+        struct Completion(std::sync::mpsc::Sender<()>);
+        impl Drop for Completion {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+
+        let runtime = crate::runtime::RuntimeBuilder::multi_thread()
+            .worker_threads(workers)
+            .with_reactor(crate::runtime::reactor::create_reactor().unwrap())
+            .build()
+            .unwrap();
+        let cx = runtime.request_cx_with_budget(Budget::INFINITE);
+        let (finished, completion) = std::sync::mpsc::channel();
+        let guard = Completion(finished);
+        let task = runtime.handle().spawn(async move {
+            let _guard = guard;
+            assert!(Cx::current().is_some());
+            scenario(cx).await;
+        });
+        let limit = Duration::from_secs(10);
+        let completed = completion.recv_timeout(limit);
+        let drain = runtime.shutdown_drained(limit);
+        let stopped = runtime.shutdown_timeout(limit);
+        assert!(completed.is_ok(), "native transaction scenario: {completed:?}");
+        assert_eq!(drain.outcome, crate::runtime::RootDrainOutcome::Quiescent);
+        assert_eq!(drain.live_tasks, 0);
+        assert_eq!(drain.pending_obligations, 0);
+        assert_eq!(drain.queued_finalizers, 0);
+        assert!(stopped);
+        let mut task = std::pin::pin!(task);
+        assert!(task
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_ready());
+    }
+
     const INFINITE_QUERY: &str =
         "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT count(*) FROM c";
 

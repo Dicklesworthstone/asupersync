@@ -1611,6 +1611,39 @@ behavior. Native Windows builds work with the normal platform C toolchain;
 cross-compiling to `x86_64-pc-windows-gnu` also needs MinGW available because
 `libsqlite3-sys` compiles the bundled SQLite C source.
 
+### SQLite Streaming Within Transactions
+
+`SqliteConnection::begin_streaming`, `begin_immediate_streaming`, and
+`begin_exclusive_streaming` create a `SqliteStreamingTransaction` that
+exclusively borrows its connection. Its `query_stream` and trusted-SQL
+`query_stream_unchecked` methods step rows through the existing one-row
+channel. Each connection retains its own producer worker, so paused streams
+do not occupy the ordinary SQLite operation pool or another connection's
+producer pool. SQLite's own sorting, query execution, and `RETURNING`
+allocations remain outside that channel bound.
+
+```rust,ignore
+let mut transaction = connection.begin_streaming(&cx).await?;
+let mut rows = transaction
+    .query_stream(&cx, "SELECT id FROM jobs ORDER BY id", &[])
+    .await?;
+while let Some(row) = rows.next(&cx).await? {
+    consume(row).await;
+}
+drop(rows);
+transaction.commit(&cx).await?;
+```
+
+A row stream mutably borrows its transaction, preventing another statement
+or transaction completion from waiting behind that same paused producer.
+After dropping the stream, callers can issue buffered `query`/`execute`
+operations or commit/roll back, including through the diagnosed variants.
+Stream cancellation and drop use the existing interrupt and worker cleanup
+path. If SQLite rolls back the transaction during a streamed statement, its
+generation is retired before publishing the terminal result; subsequent
+calls refuse that expired owner. The original statement error is preserved.
+The streaming owner currently has no savepoint facade.
+
 ### PostgreSQL Streaming Within Transactions
 
 `PgTransaction` supports `query_stream`, `query_stream_params`, `copy_in`,

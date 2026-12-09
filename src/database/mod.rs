@@ -54,7 +54,9 @@ pub mod postgres;
 pub mod mysql;
 
 #[cfg(feature = "sqlite")]
-pub use sqlite::{SqliteConnection, SqliteError, SqliteRow, SqliteTransaction, SqliteValue};
+pub use sqlite::{
+    SqliteConnection, SqliteError, SqliteRow, SqliteStreamingTransaction, SqliteTransaction, SqliteValue,
+};
 
 #[cfg(feature = "postgres")]
 pub use postgres::{

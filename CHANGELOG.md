@@ -112,6 +112,15 @@ artifacts.
 
 ### Added
 
+- **SQLite row streaming inside exclusively owned transactions.** Deferred,
+  immediate, and exclusive streaming BEGIN methods return an opaque
+  `SqliteStreamingTransaction` with checked/trusted row streaming, buffered
+  statements, and commit/rollback plus diagnosed variants. Connection and
+  stream borrows prevent same-connection backpressure deadlocks. Producers
+  retain per-connection pool isolation, exact transaction-generation checks,
+  interrupt/drain cleanup, and rollback-on-drop; SQLite automatic rollback
+  retires the owner before terminal stream results become visible.
+
 - **Owned process output streaming to async writers.** Unix commands and
   existing owned children can forward stdout/stderr to separate borrowed
   async writers while concurrently feeding stdin. Independent 4 KiB buffers
