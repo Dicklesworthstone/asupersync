@@ -2360,7 +2360,7 @@
       "feature_or_platform_gate": "macOS full-runtime; loopback lookup is test-only",
       "why_safe_rust_is_insufficient": "Darwin attaches the receiving interface and original destination through UDP ancillary data, which std's recv_from does not expose.",
       "safety_invariant": "The configured socket is borrowed, nonblocking and remains open through each call. Socket address, payload and ancillary buffers have independent writable storage for the reported capacities; sizes, truncation flags and the exact packet-info layout are checked before accepting a packet. FFI does not retain pointers or accept ownership of the socket.",
-      "expected_evidence": "Native Darwin loopback exercises IPv4 and IPv6 packet-info acceptance, wrong-interface refusal, oversized packets and the bounded receive batch. Check the exact ledger locators after formatting.",
+      "expected_evidence": "Category-specific evidence for network FFI includes the syscall buffer and ownership contract. Native Darwin loopback exercises IPv4 and IPv6 packet-info acceptance, wrong-interface refusal, oversized packets and the bounded receive batch. Check the exact ledger locators after formatting.",
       "explicit_no_claims": [
         "Loopback tests qualify the receive primitive and do not establish Tailscale routing or peer authorization."
       ],
