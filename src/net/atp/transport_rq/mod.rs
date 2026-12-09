@@ -790,8 +790,8 @@ impl RqReceiveOptions {
     /// when a full transfer is needed.
     ///
     /// Requires `RqConfig::enable_delta` and a strict symbol-authentication key.
-    /// The sender must offer the bounded single-file delta shape. Existing
-    /// entry points retain their legacy wire behavior unless this is enabled.
+    /// Trees and fragmented files use the authenticated full-object path.
+    /// Bounded regular files can also offer a signed chunk manifest.
     /// A matching file uses the existing signed zero-byte delta completion.
     /// Authentication does not encrypt control payloads or receiver paths.
     #[must_use]
@@ -4770,11 +4770,7 @@ fn derive_rq_delta_session(
     receiver_peer_id: &str,
     manifest: &TransferManifest,
 ) -> Result<RqDeltaSessionContext, RqError> {
-    let delta = manifest.delta_manifest.as_ref().ok_or_else(|| {
-        RqError::Control("delta-bound RQ session requires a delta manifest".to_string())
-    })?;
     let outer_root = rq_decode_delta_root(&manifest.merkle_root_hex, "manifest Merkle root")?;
-    let delta_root = rq_decode_delta_root(&delta.merkle_root_hex, "delta manifest Merkle root")?;
     let metadata_root = manifest
         .metadata
         .as_ref()
@@ -4783,7 +4779,11 @@ fn derive_rq_delta_session(
         .as_str();
 
     let mut hasher = Sha256::new();
-    hasher.update(b"ATP-RQ-DELTA-SESSION-V1\0");
+    if manifest.delta_manifest.is_some() {
+        hasher.update(b"ATP-RQ-DELTA-SESSION-V1\0");
+    } else {
+        hasher.update(b"ATP-RQ-FULL-MANIFEST-SESSION-V1\0");
+    }
     hasher.update(ATP_RQ_PROTOCOL.to_be_bytes());
     hasher.update(handshake.sender_nonce.as_bytes());
     hasher.update(handshake.receiver_nonce.as_bytes());
@@ -4796,7 +4796,12 @@ fn derive_rq_delta_session(
     hasher.update([u8::from(manifest.is_directory)]);
     hasher.update(manifest.total_bytes.to_be_bytes());
     hasher.update(outer_root);
-    hasher.update(delta_root);
+    if let Some(delta) = &manifest.delta_manifest {
+        hasher.update(rq_decode_delta_root(
+            &delta.merkle_root_hex,
+            "delta manifest Merkle root",
+        )?);
+    }
     hasher.update(rq_decode_delta_root(
         metadata_root,
         "manifest metadata commitment",
@@ -4992,11 +4997,19 @@ fn validate_rq_delta_request_envelope(
         envelope.server_auth_tag,
         "RQ delta ObjectRequest",
     )?;
-    let delta = manifest.delta_manifest.as_ref().ok_or_else(|| {
-        RqError::Control("bound RQ delta request without a delta manifest".to_string())
-    })?;
+    let delta = manifest.delta_manifest.as_ref();
     let request = &envelope.request;
-    if request.sender_merkle_root_hex != delta.merkle_root_hex {
+    if delta.is_none()
+        && (request.mode != DeltaWireMode::FullObject
+            || request.fallback_reason.as_deref() != Some(FULL_OBJECT_CONTROL_V1)
+            || control_source_stream)
+    {
+        return Err(RqError::Control(
+            "a full-only RQ manifest requires authenticated UDP delivery".into(),
+        ));
+    }
+    let expected_root = delta.map_or(&manifest.merkle_root_hex, |chunks| &chunks.merkle_root_hex);
+    if request.sender_merkle_root_hex.as_str() != expected_root.as_str() {
         return Err(RqError::Control(
             "RQ delta ObjectRequest sender root mismatch".to_string(),
         ));
@@ -5033,6 +5046,9 @@ fn validate_rq_delta_request_envelope(
             }
         }
         DeltaWireMode::AlreadyInSync => {
+            let delta = delta.ok_or_else(|| {
+                RqError::Control("AlreadyInSync requires a chunk manifest".into())
+            })?;
             let expected_shared = u64::try_from(delta.chunks.len()).unwrap_or(u64::MAX);
             if request.fallback_reason.is_some()
                 || request.receiver_merkle_root_hex.as_deref()
@@ -9339,14 +9355,15 @@ pub async fn send_path_with_options_filtered(
     send_path_inner(cx, addr, source, config, peer_id, options, filter).await
 }
 
-/// Transfer a bounded single file with authenticated delta negotiation and a
-/// sequenced control channel for the FullObject fallback.
+/// Transfer files and directories with authenticated, sequenced control and
+/// session-bound UDP symbols. A bounded regular file can negotiate a no-op.
 ///
 /// Requires `RqConfig::enable_delta`, a strict symbol-authentication key, and
-/// receiver `RqReceiveOptions::with_authenticated_control(true)`. Unsupported
-/// transfer shapes or a peer selecting legacy control are refused before data
-/// is sent. Source and repair symbols are bound to the fresh negotiated session.
-/// A matching destination uses the existing signed zero-byte completion.
+/// receiver `RqReceiveOptions::with_authenticated_control(true)`. For a tree
+/// or file without a chunk manifest the receiver must explicitly acknowledge
+/// the full-manifest capability before the manifest is sent. Source and repair
+/// symbols are bound to the fresh session. Matching chunk manifests can use a
+/// signed zero-byte completion.
 ///
 /// This authenticates shared-key possession, not a unique peer identity. It
 /// does not encrypt the TCP control stream or hide full-transfer receipt paths.
@@ -9719,14 +9736,16 @@ async fn send_path_inner(
         entries: manifest_entries,
     };
     maybe_attach_rq_delta_manifest(cx, &mut manifest, &entries, &config).await?;
-    if require_authenticated_control && manifest.delta_manifest.is_none() {
+    let full_manifest_only = require_authenticated_control && manifest.delta_manifest.is_none();
+    if offer_delta_chunks && full_manifest_only {
         return Err(RqError::Authentication(
             "authenticated RQ control requires a supported bounded single-file delta manifest"
                 .to_string(),
         ));
     }
     let delta_auth = rq_delta_control_auth_context(&config).cloned();
-    let delta_transfer_nonce = if manifest.delta_manifest.is_some() && delta_auth.is_some() {
+    let offer_signed_manifest = manifest.delta_manifest.is_some() || full_manifest_only;
+    let delta_transfer_nonce = if offer_signed_manifest && delta_auth.is_some() {
         Some(fresh_rq_delta_nonce(cx, b"sender", None)?)
     } else {
         None
@@ -9847,6 +9866,12 @@ async fn send_path_inner(
     let control_source_stream = ack.control_source_stream;
     if delta_transfer_nonce.is_some() && delta_handshake.is_none() {
         manifest.delta_manifest = None;
+    }
+    if full_manifest_only {
+        let context = delta_auth.as_ref().ok_or_else(|| {
+            RqError::Authentication("missing authenticated RQ full-manifest key".into())
+        })?;
+        authenticated_control::require_full_manifest(&ack_frame, context, &hello, &ack)?;
     }
     if offer_cdc_delta && delta_handshake.is_some() {
         let context = delta_auth.as_ref().ok_or_else(|| {
@@ -12959,6 +12984,12 @@ where
     } else {
         false
     };
+    if options.authenticated_control() && delta_handshake.is_some() {
+        let context = strict_delta_context.ok_or_else(|| {
+            RqError::Authentication("missing authenticated RQ full-manifest key".into())
+        })?;
+        authenticated_control::advertise_full_manifest(&mut ack_frame, context, &hello, &ack)?;
+    }
     let cdc_negotiated = if options.cdc_delta() && delta_handshake.is_some() {
         let context = strict_delta_context.ok_or_else(|| {
             RqError::Authentication(
@@ -13057,15 +13088,28 @@ where
             dest_dir,
         )?;
 
-        let mut request = build_rq_receiver_delta_request_with_merkle(
-            cx,
-            dest_dir,
-            &config,
-            &envelope.manifest,
-            control.expected_merkle_v2(),
-        )
-        .await?;
-        let chunk_plan = if options.delta_chunks()
+        let mut request = if envelope.manifest.delta_manifest.is_some() {
+            build_rq_receiver_delta_request_with_merkle(
+                cx,
+                dest_dir,
+                &config,
+                &envelope.manifest,
+                control.expected_merkle_v2(),
+            )
+            .await?
+        } else if options.authenticated_control() && !control_source_stream {
+            DeltaObjectRequest::full(
+                envelope.manifest.merkle_root_hex.clone(),
+                None,
+                FULL_OBJECT_CONTROL_V1,
+            )
+        } else {
+            return Err(RqError::Authentication(
+                "a full-only RQ manifest requires authenticated UDP delivery".into(),
+            ));
+        };
+        let chunk_plan = if envelope.manifest.delta_manifest.is_some()
+            && options.delta_chunks()
             && delta_chunks::offered(&manifest_frame, context, session, &envelope.manifest)?
             && request.mode == DeltaWireMode::FullObject
         {

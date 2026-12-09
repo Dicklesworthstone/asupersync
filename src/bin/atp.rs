@@ -545,13 +545,11 @@ struct SendArgs {
     /// transfer path.
     #[arg(long)]
     no_delta: bool,
-    /// Require authenticated RQ control and session-bound symbols for one bounded
-    /// regular file. Requires --transport rq and a shared key (generated for SSH
-    /// targets). Enable this on the receiver too; legacy control is refused.
-    /// Sends the full file or a signed already-in-sync completion, without chunk
-    /// reuse unless --rq-delta-chunks or --rq-cdc-delta is also set. Uses delta negotiation, so conflicts
-    /// with --no-delta. This authenticates shared-key possession; it does not
-    /// encrypt payloads.
+    /// Authenticate RQ control, receipts and UDP symbols for a file or directory.
+    /// Use --transport rq and a shared key on both peers (forwarded over SSH).
+    /// Trees and files outside the delta limits use full transfer. A matching
+    /// bounded regular file can finish with a signed zero-byte receipt.
+    /// Payloads are plaintext. Requires delta negotiation; conflicts with --no-delta.
     #[arg(
         long,
         conflicts_with_all = [
@@ -750,12 +748,9 @@ struct RecvArgs {
     /// Disable receiver-side delta package application and state refresh.
     #[arg(long)]
     no_delta: bool,
-    /// Require authenticated RQ control and session-bound symbols for bounded
-    /// single regular-file transfers. Requires --transport rq and a shared key.
-    /// Accepts full files or signed already-in-sync completion; legacy control
-    /// and directory transfers are refused. Uses delta negotiation and conflicts
-    /// with --no-delta. This authenticates shared-key possession; it does not
-    /// encrypt payloads.
+    /// Require authenticated RQ control, receipts and session-bound UDP symbols
+    /// for files and directories. Use --transport rq and a shared key. Requires
+    /// delta negotiation and conflicts with --no-delta. Payloads are plaintext.
     #[arg(
         long,
         conflicts_with_all = [
@@ -2456,7 +2451,8 @@ fn run_send(mut args: SendArgs) -> Result<(), String> {
             );
         }
     }
-    let strict_rq = args.rq_authenticated_control || args.rq_delta_chunks || args.rq_cdc_delta;
+    let rq_chunks = args.rq_delta_chunks || args.rq_cdc_delta;
+    let strict_rq = args.rq_authenticated_control || rq_chunks;
     if strict_rq
         || args.quic_delta_chunks
         || args.quic_cdc_delta
@@ -2466,10 +2462,10 @@ fn run_send(mut args: SendArgs) -> Result<(), String> {
             "--quic-resume"
         } else if args.rq_delta_chunks {
             "--rq-delta-chunks"
-        } else if args.rq_authenticated_control {
-            "--rq-authenticated-control"
         } else if args.rq_cdc_delta {
             "--rq-cdc-delta"
+        } else if args.rq_authenticated_control {
+            "--rq-authenticated-control"
         } else if args.quic_cdc_delta {
             "--quic-cdc-delta"
         } else {
@@ -2477,18 +2473,22 @@ fn run_send(mut args: SendArgs) -> Result<(), String> {
         };
         let metadata = fs::symlink_metadata(&args.source)
             .map_err(|error| format!("inspect delta source {}: {error}", args.source.display()))?;
-        if !metadata.is_file()
+        let allow_tree = args.rq_authenticated_control && !rq_chunks;
+        if !(metadata.is_file() || (allow_tree && metadata.is_dir()))
             || (strict_rq
                 && path_is_link_or_reparse_sync(&args.source).map_err(|error| {
                     format!("inspect delta source {}: {error}", args.source.display())
                 })?)
         {
+            if allow_tree {
+                return Err(format!("{option} requires a regular file or directory"));
+            }
             return Err(format!(
                 "{option} requires one regular file; directories, symlinks, and special \
                  files are not supported in this mode"
             ));
         }
-        if strict_rq && metadata.len() > transport_rq::MAX_FIXED_DELTA_BYTES {
+        if rq_chunks && metadata.len() > transport_rq::MAX_FIXED_DELTA_BYTES {
             return Err(format!(
                 "{option} source exceeds the fixed RQ manifest limit of {} bytes",
                 transport_rq::MAX_FIXED_DELTA_BYTES,
@@ -12136,16 +12136,22 @@ mod tests {
         let temp = tempfile::tempdir().expect("source directory");
         let source = temp.path().join("payload.bin");
         fs::write(&source, b"authenticated source").expect("source bytes");
-        let unsupported = vec![temp.path().to_path_buf()];
+        let tree_plan = SendArgs::try_parse_from([
+            "atp-send",
+            temp.path().to_str().unwrap(),
+            "unresolved.invalid:/inbox",
+            "--transport",
+            "rq",
+            "--rq-authenticated-control",
+            "--rq-auth-key-stdin",
+            "--dry-run",
+        ])
+        .unwrap();
+        run_send(tree_plan).expect("directory preflight accepts strict control");
         #[cfg(unix)]
-        let unsupported = {
-            let link = temp.path().join("link.bin");
-            std::os::unix::fs::symlink(&source, &link).expect("source symlink");
-            let mut paths = unsupported;
-            paths.push(link);
-            paths
-        };
-        for source in unsupported {
+        {
+            let source = temp.path().join("link.bin");
+            std::os::unix::fs::symlink(temp.path().join("payload.bin"), &source).unwrap();
             for target in ["127.0.0.1:1", "user@example.invalid:/destination"] {
                 for dry_run in [false, true] {
                     let mut argv = vec![
@@ -12163,7 +12169,7 @@ mod tests {
                     let args = SendArgs::try_parse_from(argv).expect("parse strict source request");
                     let error = run_send(args).expect_err("refuse before stdin or SSH bootstrap");
                     assert!(
-                        error.contains("--rq-authenticated-control requires one regular file"),
+                        error.contains("--rq-authenticated-control requires a regular file or directory"),
                         "{error}"
                     );
                 }

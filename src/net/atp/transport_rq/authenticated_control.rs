@@ -12,6 +12,52 @@ use sha2::Digest;
 
 pub(super) const FULL_OBJECT_CONTROL_V1: &str = "full_object_authenticated_control_v1";
 
+// A receiver signs its support before a sender discloses a full-only manifest.
+// Peers using a chunk manifest continue to use the original transcript.
+const FULL_MANIFEST_ACK: u16 = 0x5256;
+const FULL_MANIFEST_ACK_KEY: &[u8] = b"atp-rq-full-manifest-ack-v1";
+
+pub(super) fn advertise_full_manifest(
+    frame: &mut Frame,
+    context: &SecurityContext,
+    hello: &super::Hello,
+    ack: &super::HelloAck,
+) -> Result<(), RqError> {
+    let tag = context
+        .derive_context(FULL_MANIFEST_ACK_KEY)
+        .sign_symbol_tag(&super::rq_delta_ack_auth_symbol(hello, ack)?);
+    frame
+        .header
+        .extensions
+        .insert(FULL_MANIFEST_ACK, tag.as_bytes().to_vec());
+    Ok(())
+}
+
+pub(super) fn require_full_manifest(
+    frame: &Frame,
+    context: &SecurityContext,
+    hello: &super::Hello,
+    ack: &super::HelloAck,
+) -> Result<(), RqError> {
+    let tag = frame
+        .header
+        .extensions
+        .get(&FULL_MANIFEST_ACK)
+        .and_then(|value| value.as_slice().try_into().ok())
+        .ok_or_else(|| {
+            RqError::Authentication(
+                "receiver did not acknowledge authenticated full RQ manifests".into(),
+            )
+        })?;
+    super::verify_rq_delta_auth_tag(
+        context,
+        FULL_MANIFEST_ACK_KEY,
+        super::rq_delta_ack_auth_symbol(hello, ack)?,
+        tag,
+        "authenticated RQ full-manifest acknowledgement",
+    )
+}
+
 /// RQ-private extension: sequence (8 bytes), then HMAC tag (32 bytes).
 const AUTH_EXTENSION: u16 = 0x5251;
 const AUTH_EXTENSION_BYTES: usize = 8 + 32;

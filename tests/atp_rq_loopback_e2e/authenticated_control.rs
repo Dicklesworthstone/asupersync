@@ -232,6 +232,46 @@ fn strict_full_object_roundtrips_with_loss_and_existing_legacy_mode_still_works(
 }
 
 #[test]
+fn authenticated_tree_requires_capability_and_transfers_packed_members() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("tree");
+    let destination = temp.path().join("received");
+    std::fs::create_dir_all(source.join("nested/empty")).unwrap();
+    std::fs::create_dir(&destination).unwrap();
+    let first = vec![0x51; 8192];
+    let second = vec![0x1c; 5123];
+    std::fs::write(source.join("first"), &first).unwrap();
+    std::fs::write(source.join("nested/second"), &second).unwrap();
+
+    let (addr, legacy) = spawn_receiver(destination.clone(), strict_config(0));
+    assert!(matches!(
+        strict_sender(addr, source.clone(), strict_config(0)),
+        Err(RqError::Authentication(_))
+    ));
+    assert!(legacy.join().unwrap().is_err());
+    assert!(!destination.join("tree").exists());
+
+    let (addr, receiver) = strict_receiver(destination.clone(), strict_config(0));
+    let sent = strict_sender(addr, source, strict_config(0)).unwrap();
+    let received = receiver.join().unwrap().unwrap();
+    assert!(
+        received.committed
+            && sent.receipt.committed
+            && sent.receipt.sha_ok
+            && sent.receipt.merkle_ok
+    );
+    assert_eq!(sent.transfer_id, received.transfer_id);
+    assert_eq!(sent.files, 2);
+    assert_eq!(received.files, 2);
+    assert!(sent.symbols_sent > 0 && received.symbols_accepted > 0);
+    assert_eq!(received.bytes_received, (first.len() + second.len()) as u64);
+    let tree = destination.join("tree");
+    assert_eq!(std::fs::read(tree.join("first")).unwrap(), first);
+    assert_eq!(std::fs::read(tree.join("nested/second")).unwrap(), second);
+    assert!(tree.join("nested/empty").is_dir());
+}
+
+#[test]
 fn strict_control_refuses_legacy_selection_and_preserves_signed_noop() {
     let (source, destination, payload, original) = fixture("strict_legacy_refusal");
     let (addr, receiver) = spawn_receiver(destination.clone(), strict_config(0));
