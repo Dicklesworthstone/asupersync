@@ -104,7 +104,7 @@ fn first_request(manifest: &TransferManifest) -> DeltaObjectRequest {
 }
 
 #[test]
-fn resume_is_explicit_strict_fixed_and_incompatible_with_other_selectors() {
+fn resume_admits_fixed_or_fastcdc_regular_files_under_strict_authority() {
     assert!(!QuicSendOptions::default().resume());
     assert!(!QuicReceiveOptions::default().resume());
     let send = QuicSendOptions::new().with_resume(true);
@@ -127,18 +127,19 @@ fn resume_is_explicit_strict_fixed_and_incompatible_with_other_selectors() {
     );
     for invalid in [
         send.with_delta_chunks(true),
-        send.with_cdc_delta(true),
         send.with_tree_delta(true),
     ] {
         assert!(invalid.validate(&config).is_err());
     }
     for invalid in [
         receive.with_delta_chunks(true),
-        receive.with_cdc_delta(true),
         receive.with_tree_delta(true),
     ] {
         assert!(invalid.validate().is_err());
     }
+    send.with_cdc_delta(true).validate(&config).unwrap();
+    #[cfg(unix)]
+    receive.with_cdc_delta(true).validate().unwrap();
     let (mut manifest, _) = manifest();
     assert!(supported(&manifest));
     manifest.is_directory = true;

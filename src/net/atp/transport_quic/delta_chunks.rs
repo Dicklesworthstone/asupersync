@@ -122,7 +122,7 @@ pub(super) fn validate_request(
         || (resume && !super::resume::supported(manifest))
         || request.fallback_reason.as_deref()
             != Some(if resume {
-                super::resume::SELECTOR
+                super::resume::selector(manifest)
             } else {
                 selector(manifest)
             })

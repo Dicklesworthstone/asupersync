@@ -1,4 +1,4 @@
-//! Durable fixed-chunk continuation for the authenticated native QUIC path.
+//! Durable fixed and content-defined chunk continuation for the authenticated native QUIC path.
 //!
 //! The persistent file is private recovery evidence, never the final output.
 //! Reconnect uses a fresh challenged manifest and rehashes every reused range.
@@ -14,6 +14,7 @@ use super::{
 };
 
 pub(super) const SELECTOR: &str = "authenticated_resumable_fixed_chunks_v1";
+const CDC_SELECTOR: &str = "authenticated_resumable_cdc_chunks_v1";
 const OFFER_EXTENSION: u16 = 0x5157;
 const OFFER_DOMAIN: &[u8] = b"atp-quic-resumable-fixed-chunks-v1";
 const MAX_CHUNKS: usize = 4096;
@@ -21,17 +22,31 @@ const CHUNK_BYTES: usize = 256 * 1024;
 const MAX_BYTES: u64 = MAX_CHUNKS as u64 * CHUNK_BYTES as u64;
 
 pub(super) fn selected(request: &DeltaObjectRequest) -> bool {
-    request.fallback_reason.as_deref() == Some(SELECTOR)
+    matches!(request.fallback_reason.as_deref(), Some(SELECTOR | CDC_SELECTOR))
+}
+
+pub(super) fn selector(manifest: &TransferManifest) -> &'static str {
+    if super::delta_cdc::is_cdc(manifest) { CDC_SELECTOR } else { SELECTOR }
+}
+
+fn offer_domain(manifest: &TransferManifest) -> &'static [u8] {
+    if super::delta_cdc::is_cdc(manifest) { b"atp-quic-resumable-cdc-v1" } else { OFFER_DOMAIN }
 }
 
 pub(super) fn supported(manifest: &TransferManifest) -> bool {
     super::quic_delta_manifest_entry(manifest).is_some()
-        && !super::delta_cdc::is_cdc(manifest)
         && !super::tree_delta::is_tree(manifest)
         && manifest.total_bytes > 0
         && manifest.total_bytes <= MAX_BYTES
         && manifest.delta_manifest.as_ref().is_some_and(|delta| {
-            delta.chunk_size == CHUNK_BYTES
+            let chunk_size = if super::delta_cdc::is_cdc(manifest) {
+                crate::net::atp::transport_common::delta::cdc::MAX_CHUNK_BYTES
+            } else if delta.schema == super::ATP_DELTA_CHUNK_MANIFEST_SCHEMA {
+                CHUNK_BYTES
+            } else {
+                return false;
+            };
+            delta.chunk_size == chunk_size
                 && !delta.chunks.is_empty()
                 && delta.chunks.len() <= MAX_CHUNKS
         })
@@ -45,12 +60,12 @@ pub(super) fn advertise(
 ) -> Result<(), QuicTransportError> {
     if !supported(manifest) || context.mode() != AuthMode::Strict {
         return Err(QuicTransportError::Config(
-            "QUIC resume requires strict authority and bounded fixed chunks".to_string(),
+            "QUIC resume requires strict authority and a bounded chunk manifest".to_string(),
         ));
     }
     let symbol = super::quic_delta_manifest_auth_symbol(session, manifest)?;
     let tag = context
-        .derive_context(OFFER_DOMAIN)
+        .derive_context(offer_domain(manifest))
         .sign_symbol_tag(&symbol);
     frame
         .header
@@ -77,7 +92,7 @@ pub(super) fn offered(
     if !supported(manifest)
         || context.mode() != AuthMode::Strict
         || context
-            .derive_context(OFFER_DOMAIN)
+            .derive_context(offer_domain(manifest))
             .verify_authenticated_symbol(&mut authenticated)
             .is_err()
         || !authenticated.is_verified()
@@ -96,7 +111,7 @@ mod storage {
         Digest, Path, PathBuf, PersistentChunkManifest, QuicConfig, QuicTransportError, Sha256,
         TransferManifest, delta_chunks, hex_encode, quic_decode_delta_root,
     };
-    use super::{MAX_BYTES, MAX_CHUNKS, SELECTOR, supported};
+    use super::{MAX_BYTES, MAX_CHUNKS, selector, supported};
     use crate::atp::journal::{AppendJournal, JournalConfig, JournalRecord, TransferResumeStatus};
     use crate::atp::manifest::MerkleRoot;
     use crate::atp::object::ObjectId;
@@ -308,14 +323,18 @@ mod storage {
 
     fn cache_identity(manifest: &TransferManifest) -> Result<[u8; 32], QuicTransportError> {
         let delta = manifest.delta_manifest.as_ref().ok_or_else(|| {
-            QuicTransportError::Control("QUIC resume lacks a fixed manifest".to_string())
+            QuicTransportError::Control("QUIC resume lacks a chunk manifest".to_string())
         })?;
         let encoded =
             serde_json::to_vec(&(manifest.root_name.as_str(), delta)).map_err(|error| {
                 QuicTransportError::Control(format!("encode QUIC resume identity: {error}"))
             })?;
         let mut hash = Sha256::new();
-        hash.update(b"ATP-QUIC-DURABLE-FIXED-CACHE-V1\0");
+        if super::super::delta_cdc::is_cdc(manifest) {
+            hash.update(b"ATP-QUIC-DURABLE-CDC-CACHE-V1\0");
+        } else {
+            hash.update(b"ATP-QUIC-DURABLE-FIXED-CACHE-V1\0");
+        }
         hash.update(encoded);
         Ok(hash.finalize().into())
     }
@@ -761,7 +780,7 @@ mod storage {
             })?;
         let request = DeltaObjectRequest {
             mode: DeltaWireMode::DeltaChunks,
-            fallback_reason: Some(SELECTOR.to_string()),
+            fallback_reason: Some(selector(manifest).to_string()),
             sender_merkle_root_hex: layout.merkle_root_hex.clone(),
             receiver_merkle_root_hex: Some(have.merkle_root.to_hex()),
             shared_chunks: (layout.chunks.len() - missing_chunks.len()) as u64,

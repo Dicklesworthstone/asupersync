@@ -632,12 +632,13 @@ struct SendArgs {
         ]
     )]
     quic_tree_delta: bool,
-    /// Retain verified fixed chunks so an interrupted regular-file QUIC transfer
+    /// Retain verified chunks so an interrupted regular-file QUIC transfer
     /// can resume on reconnect or re-invocation. Requires --transport quic, a
     /// shared key, --compress off, and --quic-resume on the receiver (forwarded
     /// over SSH). Supply the same shared key on every SSH attempt using
     /// --rq-auth-key-stdin, ATP_RQ_AUTH_KEY_HEX, or --rq-auth-key-hex.
-    /// Supports up to 1 GiB using the default 256 KiB fixed chunks;
+    /// Use fixed 256 KiB chunks by default, or combine with --quic-cdc-delta on
+    /// both peers for FastCDC. Resumable manifests fit 4096 chunks and 1 GiB;
     /// persistence requires a Unix receiver. Resume data is retained beneath
     /// the destination. Peers without this option retain the existing
     /// authenticated transfer path.
@@ -648,7 +649,6 @@ struct SendArgs {
             "rq_allow_unauthenticated_lab",
             "rq_cdc_delta",
             "quic_delta_chunks",
-            "quic_cdc_delta",
             "quic_tree_delta"
         ]
     )]
@@ -828,11 +828,11 @@ struct RecvArgs {
         ]
     )]
     quic_tree_delta: bool,
-    /// Persist verified fixed chunks from --quic-resume senders beneath the
+    /// Persist verified chunks from --quic-resume senders beneath the
     /// destination, and reuse them after an interrupted connection or process.
     /// Requires Unix, --transport quic, and a shared authentication key. Stored bytes
     /// are rechecked before reuse; the destination is published only after full
-    /// verification. Peers without this option retain their existing path.
+    /// verification. Combine with --quic-cdc-delta on both peers for FastCDC.
     #[arg(
         long,
         conflicts_with_all = [
@@ -840,7 +840,6 @@ struct RecvArgs {
             "rq_allow_unauthenticated_lab",
             "rq_cdc_delta",
             "quic_delta_chunks",
-            "quic_cdc_delta",
             "quic_tree_delta"
         ]
     )]
@@ -8524,7 +8523,8 @@ fn append_remote_receiver_options(args: &SendArgs, argv: &mut Vec<String>) {
     if args.transport == Transport::Quic {
         if args.quic_resume {
             argv.push("--quic-resume".to_string());
-        } else if args.quic_tree_delta {
+        }
+        if args.quic_tree_delta {
             argv.push("--quic-tree-delta".to_string());
         } else if args.quic_cdc_delta {
             argv.push("--quic-cdc-delta".to_string());
@@ -11913,6 +11913,17 @@ mod tests {
                         argv.push("127.0.0.1:8472");
                     }
                     argv.extend(["--transport", "quic", flag, conflict]);
+                    if matches!((flag, conflict),
+                        ("--quic-cdc-delta", "--quic-resume") | ("--quic-resume", "--quic-cdc-delta")
+                    ) {
+                        let parsed = Cli::try_parse_from(argv).expect("composable CDC resume");
+                        if let Command::Send(args) = parsed.command {
+                            let mut remote = Vec::new();
+                            append_remote_receiver_options(&args, &mut remote);
+                            assert_eq!(remote, ["--quic-resume", "--quic-cdc-delta"]);
+                        }
+                        continue;
+                    }
                     let error = Cli::try_parse_from(argv)
                         .err()
                         .expect("incompatible modes fail during parsing")

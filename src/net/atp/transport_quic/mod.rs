@@ -1128,14 +1128,14 @@ impl QuicReceiveOptions {
         self.tree_delta
     }
 
-    /// Retain authenticated, durable fixed chunks across interrupted transfers.
+    /// Retain authenticated, durable chunks across interrupted transfers.
     ///
     /// Both peers must opt in. A fresh authenticated connection rehashes retained
     /// chunks before requesting only the missing ranges. This profile supports
-    /// single regular files with at most 4096 fixed 256 KiB chunks (1 GiB).
+    /// single regular files up to 1 GiB and 4096 chunks. By default they are fixed 256 KiB chunks.
     /// The receiver requires Unix directory synchronization; other platforms
     /// reject this option. The sender must use a [`QuicConfig::chunk_size`] of
-    /// 256 KiB to negotiate resume.
+    /// 256 KiB for fixed resume. Combine with [`Self::with_cdc_delta`] on both peers for durable FastCDC ranges.
     /// It retains a private `.atp-quic-resume-*` cache beneath the destination;
     /// the application owns its retention. Each cache bounds journal history to
     /// 8 MiB and 16,385 records. The final destination is published only after
@@ -1144,7 +1144,7 @@ impl QuicReceiveOptions {
     /// replacement and retain the same strict authentication key for recovery.
     ///
     /// This implies changed-chunk support, requires strict delta authority,
-    /// and cannot be combined with another delta selector. Unsupported chunk
+    /// and is incompatible with explicit fixed-chunk or directory delta selectors. Unsupported chunk
     /// sizes, file shapes, manifests exceeding control-frame limits, and older
     /// peers retain the existing full/no-op transfer behavior. Filesystem work
     /// uses the supplied [`Cx`], including this fallback path.
@@ -1154,7 +1154,7 @@ impl QuicReceiveOptions {
         self
     }
 
-    /// Whether native UDP receivers may retain resumable fixed chunks.
+    /// Whether native UDP receivers may retain resumable chunks.
     #[must_use]
     pub const fn resume(&self) -> bool {
         self.resume
@@ -1176,9 +1176,9 @@ impl QuicReceiveOptions {
                 "QUIC durable resume currently requires Unix directory synchronization".to_string(),
             ));
         }
-        if self.resume && (self.delta_chunks || self.cdc_delta || self.tree_delta) {
+        if self.resume && (self.delta_chunks || self.tree_delta) {
             return Err(QuicTransportError::Config(
-                "QUIC resume cannot be combined with another delta selector".to_string(),
+                "QUIC resume conflicts with explicit fixed-chunk and directory delta selectors".to_string(),
             ));
         }
         if self.sparse_files() && !cfg!(unix) {
@@ -1325,16 +1325,17 @@ impl QuicSendOptions {
         self.tree_delta
     }
 
-    /// Offer authenticated fixed-chunk resume after disconnect or re-invocation.
+    /// Offer authenticated chunk resume after disconnect or re-invocation.
     ///
     /// A supporting receiver may request every chunk on the first attempt and
     /// only the uncommitted chunks on later attempts. Requires strict delta
     /// authority, compression off, and a single regular file of at most 1 GiB
-    /// (4096 fixed 256 KiB chunks), with [`QuicConfig::chunk_size`] set to 256 KiB.
+    /// and 4096 chunks. Fixed resume uses 256 KiB chunks. With [`Self::with_cdc_delta`],
+    /// matching peers can retain content-defined chunks.
     /// Resume receivers require Unix directory synchronization. Old receivers,
     /// unsupported chunk sizes or file shapes, and manifests exceeding control-
-    /// frame limits retain their existing behavior. Cannot accompany another
-    /// delta selector. Filesystem work uses the supplied [`Cx`], including the
+    /// frame limits retain their existing behavior. Explicit fixed-chunk and tree
+    /// selectors are incompatible with resume. Filesystem work uses the supplied [`Cx`], including the
     /// fallback path.
     #[must_use]
     pub const fn with_resume(mut self, enabled: bool) -> Self {
@@ -1342,16 +1343,16 @@ impl QuicSendOptions {
         self
     }
 
-    /// Whether native UDP senders advertise resumable fixed chunks.
+    /// Whether native UDP senders advertise resumable chunks.
     #[must_use]
     pub const fn resume(&self) -> bool {
         self.resume
     }
 
     fn validate(&self, config: &QuicConfig) -> Result<(), QuicTransportError> {
-        if self.resume && (self.delta_chunks || self.cdc_delta || self.tree_delta) {
+        if self.resume && (self.delta_chunks || self.tree_delta) {
             return Err(QuicTransportError::Config(
-                "QUIC resume cannot be combined with another delta selector".to_string(),
+                "QUIC resume conflicts with explicit fixed-chunk and directory delta selectors".to_string(),
             ));
         }
         validate_quic_delta_chunks_option(self.delta_chunks(), config)?;

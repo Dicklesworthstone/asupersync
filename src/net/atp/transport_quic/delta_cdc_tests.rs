@@ -352,6 +352,37 @@ fn session() -> QuicDeltaSessionContext {
 }
 
 #[test]
+fn durable_cdc_requires_its_signed_offer_and_layout_specific_selector() {
+    use super::super::{delta_chunks, resume};
+
+    let fixed = manifest_with_lengths(&[256 * 1024, 19], false);
+    let cdc = manifest_with_lengths(&[cdc::MIN_CHUNK_BYTES + 77, cdc::MAX_CHUNK_BYTES - 5, 19], true);
+    assert!(resume::supported(&fixed) && resume::supported(&cdc));
+    let layout = cdc.delta_manifest.as_ref().unwrap();
+    let mut request = DeltaObjectRequest {
+        mode: DeltaWireMode::DeltaChunks,
+        fallback_reason: Some(resume::selector(&fixed).to_string()),
+        sender_merkle_root_hex: layout.merkle_root_hex.clone(),
+        receiver_merkle_root_hex: Some("cd".repeat(32)),
+        missing_bytes: cdc.total_bytes,
+        shared_chunks: 0,
+        stale_chunks: 0,
+        missing_chunks: layout.chunks.clone(),
+    };
+    assert!(delta_chunks::validate_request(&cdc, &request).is_err());
+    request.fallback_reason = Some(resume::selector(&cdc).to_string());
+    delta_chunks::validate_request(&cdc, &request).unwrap();
+    let context = SecurityContext::for_testing(138);
+    let mut frame = json_frame(FrameType::ObjectManifest, &cdc).unwrap();
+    delta_chunks::advertise(&mut frame, &context, session(), &cdc).unwrap();
+    assert!(!resume::offered(&frame, &context, session(), &cdc).unwrap());
+    resume::advertise(&mut frame, &context, session(), &cdc).unwrap();
+    assert!(resume::offered(&frame, &context, session(), &cdc).unwrap());
+    assert!(resume::offered(&frame, &context, session(), &fixed).is_err());
+    assert!(resume::offered(&frame, &SecurityContext::for_testing(139), session(), &cdc).is_err());
+}
+
+#[test]
 fn cdc_manifest_capability_and_request_selector_cannot_be_substituted_for_fixed() {
     let context = SecurityContext::for_testing(138);
     let fixed = manifest_with_lengths(&[cdc::MAX_CHUNK_BYTES, cdc::MAX_CHUNK_BYTES], false);

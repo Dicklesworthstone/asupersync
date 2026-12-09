@@ -1672,6 +1672,17 @@ fn retained_resume_cache(destination: &Path) -> PathBuf {
 #[cfg(unix)]
 #[test]
 fn real_udp_quic_resume_reopens_durable_prefix_after_cancellation() {
+    assert_resume_reopens_durable_prefix(false);
+}
+
+#[cfg(unix)]
+#[test]
+fn real_udp_quic_cdc_resume_reopens_variable_ranges_after_cancellation() {
+    assert_resume_reopens_durable_prefix(true);
+}
+
+#[cfg(unix)]
+fn assert_resume_reopens_durable_prefix(cdc: bool) {
     let src = tempfile::tempdir().expect("resume source");
     let dst = tempfile::tempdir().expect("resume destination");
     let source = src.path().join("payload.bin");
@@ -1681,8 +1692,8 @@ fn real_udp_quic_resume_reopens_durable_prefix_after_cancellation() {
     std::fs::write(&source, &payload).unwrap();
     std::fs::write(&final_path, &baseline).unwrap();
     let half = (payload.len() / 2) as u64;
-    let send_options = QuicSendOptions::new().with_resume(true);
-    let receive_options = QuicReceiveOptions::new().with_resume(true);
+    let send_options = QuicSendOptions::new().with_resume(true).with_cdc_delta(cdc);
+    let receive_options = QuicReceiveOptions::new().with_resume(true).with_cdc_delta(cdc);
 
     let interrupted = run_native_resume_transfer(
         changed_chunk_configs(),
@@ -1695,10 +1706,11 @@ fn real_udp_quic_resume_reopens_durable_prefix_after_cancellation() {
     let durable = interrupted
         .cancelled_after
         .expect("durable halfway checkpoint was reached");
-    assert_eq!(
-        durable, half,
-        "cancel before the next receiver checkpoint is admitted"
-    );
+    if cdc {
+        assert!((half..half + DELTA_TEST_CHUNK_BYTES as u64).contains(&durable));
+    } else {
+        assert_eq!(durable, half, "cancel at the fixed chunk boundary");
+    }
     assert!(
         matches!(&interrupted.send, Err(QuicTransportError::Cancelled)),
         "interrupted sender: {:?}",
