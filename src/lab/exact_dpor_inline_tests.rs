@@ -675,8 +675,15 @@ fn causal_timer_handoff_does_not_generate_guidance() {
         let captures = RefCell::new(Vec::new());
         let report = ExactDporExplorer::new(LabConfig::new(2), limits())
             .explore(|runtime| {
-                let producer_region = runtime.state.create_root_region(Budget::INFINITE);
-                let consumer_region = runtime.state.create_root_region(Budget::INFINITE);
+                let root = runtime.state.create_root_region(Budget::INFINITE);
+                let producer_region = runtime
+                    .state
+                    .create_child_region(root, Budget::INFINITE)
+                    .unwrap();
+                let consumer_region = runtime
+                    .state
+                    .create_child_region(root, Budget::INFINITE)
+                    .unwrap();
                 let (tx, mut rx) = crate::channel::oneshot::channel();
                 let parked = Arc::clone(&parked);
                 let producer = async move {
@@ -1018,8 +1025,15 @@ mod modeled_io {
             let report = ExactDporExplorer::new(LabConfig::new(2), limits())
                 .explore_with_reactor_model(ReadinessMode::OneShot, |runtime, _model| {
                     let driver = runtime.state.io_driver_handle().unwrap();
-                    let producer_region = runtime.state.create_root_region(Budget::INFINITE);
-                    let consumer_region = runtime.state.create_root_region(Budget::INFINITE);
+                    let root = runtime.state.create_root_region(Budget::INFINITE);
+                    let producer_region = runtime
+                        .state
+                        .create_child_region(root, Budget::INFINITE)
+                        .unwrap();
+                    let consumer_region = runtime
+                        .state
+                        .create_child_region(root, Budget::INFINITE)
+                        .unwrap();
                     let (tx, mut rx) = crate::channel::oneshot::channel();
                     let parked = Arc::clone(&parked);
                     let producer = async move {
