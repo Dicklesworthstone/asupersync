@@ -244,6 +244,9 @@ fn ignore_missing(result: io::Result<()>) -> io::Result<()> {
 }
 
 fn checkpoint(cx: &Cx) -> Result<(), NativeUploadError> {
+    // Driverless contexts read wall_now during budget enforcement. Keep every
+    // upload checkpoint on the owner's timeline, even under a foreign driver.
+    let _owner = Cx::set_current(Some(cx.clone()));
     cx.checkpoint().map_err(|_| NativeUploadError::Cancelled {
         reason: cx.cancel_reason(),
     })
@@ -277,26 +280,45 @@ async fn read_source<R: AsyncRead + Unpin>(
     buffer: &mut [u8],
     timeout: Duration,
 ) -> Result<usize, NativeUploadError> {
+    // A caller-driven upload may be polled by a different runtime. Measure and
+    // wake the idle deadline on the explicit owner's clock, including when it
+    // has no timer driver and must use the wall clock.
+    let (deadline, mut idle) = {
+        let _owner = Cx::set_current(Some(cx.clone()));
+        let deadline = cx.now() + timeout;
+        (deadline, cx.sleep_until_on_clock(deadline))
+    };
     let mut cancellation = ReadCancellation {
         cx: cx.clone(),
         token: None,
     };
-    let read = poll_fn(|ctx| {
+    poll_fn(|ctx| {
+        {
+            let _owner = Cx::set_current(Some(cx.clone()));
+            // Preserve timeout's boundary ordering: a ready read may win at
+            // the deadline, but cannot start after the idle window expired.
+            if cx.now() > deadline && Pin::new(&mut idle).poll_deadline(ctx).is_ready() {
+                return Poll::Ready(Err(NativeUploadError::SourceTimeout));
+            }
+        }
         cancellation.token = Some(cx.refresh_cancel_waker(cancellation.token.take(), ctx.waker()));
         // Register then check: publication in between cannot lose the wake.
         if let Err(error) = checkpoint(cx) {
             return Poll::Ready(Err(error));
         }
+        // Keep user I/O on the polling task's authority. Only cancellation
+        // accounting and the deadline above install the explicit owner.
         let mut read_buf = ReadBuf::new(buffer);
         match Pin::new(&mut *reader).poll_read(ctx, &mut read_buf) {
-            Poll::Pending => Poll::Pending,
+            Poll::Pending => match Pin::new(&mut idle).poll_deadline(ctx) {
+                Poll::Ready(()) => Poll::Ready(Err(NativeUploadError::SourceTimeout)),
+                Poll::Pending => Poll::Pending,
+            },
             Poll::Ready(Ok(())) => Poll::Ready(Ok(read_buf.filled().len())),
             Poll::Ready(Err(error)) => Poll::Ready(Err(NativeUploadError::Io(error))),
         }
-    });
-    crate::time::timeout(cx.now(), timeout, read)
-        .await
-        .map_err(|_| NativeUploadError::SourceTimeout)?
+    })
+    .await
 }
 
 // Leave room for exactly one over-limit probe; it is never written to disk.
