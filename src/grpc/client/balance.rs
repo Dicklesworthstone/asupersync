@@ -310,8 +310,12 @@ impl<C: Codec> BalancedGrpcClient<C> {
         request: Request<C::Encode>,
     ) -> Result<Response<C::Decode>, Status> {
         with_context(cx, async {
-            let (mut client, mut deadline) = self.start(cx, path, &request)?;
-            let metadata = client.build_admitted_metadata(cx, &request, path, &mut deadline)?;
+            // Admission and nested context installations must retain the
+            // effective owner installed by with_context, including the
+            // poller's restrictions, rather than the original broader Cx.
+            let owner = Cx::current().expect("balanced call installs its owner");
+            let (mut client, mut deadline) = self.start(&owner, path, &request)?;
+            let metadata = client.build_admitted_metadata(&owner, &request, path, &mut deadline)?;
             client
                 .native_unary(path, metadata, request.into_inner(), Some(deadline))
                 .await
@@ -334,9 +338,10 @@ impl<C: Codec> BalancedGrpcClient<C> {
         Status,
     > {
         with_context(cx, async {
-            let (client, deadline) = self.start(cx, path, &request)?;
+            let owner = Cx::current().expect("balanced call installs its owner");
+            let (client, deadline) = self.start(&owner, path, &request)?;
             client
-                .native_server_streaming_admitted(cx, path, request, Some(deadline))
+                .native_server_streaming_admitted(&owner, path, request, Some(deadline))
                 .await
         })
         .await
@@ -358,9 +363,10 @@ impl<C: Codec> BalancedGrpcClient<C> {
         Status,
     > {
         with_context(cx, async {
-            let (client, deadline) = self.start(cx, path, &request)?;
+            let owner = Cx::current().expect("balanced call installs its owner");
+            let (client, deadline) = self.start(&owner, path, &request)?;
             client
-                .native_duplex_admitted(cx, path, request, Some(deadline))
+                .native_duplex_admitted(&owner, path, request, Some(deadline))
                 .await
         })
         .await

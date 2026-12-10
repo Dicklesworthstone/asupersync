@@ -135,6 +135,17 @@ async fn immediately<T>(future: impl Future<Output = T>) -> T {
     .await
 }
 
+fn immediate_error<T>(future: impl Future<Output = Result<T, Status>>) -> Status {
+    let mut future = pin!(future);
+    match future
+        .as_mut()
+        .poll(&mut Context::from_waker(std::task::Waker::noop()))
+    {
+        Poll::Ready(Err(status)) => status,
+        _ => panic!("local refusal must finish before waiting for transport"),
+    }
+}
+
 async fn channel(listener: &TcpListener, pool: usize, queue: Option<usize>) -> Channel {
     let mut builder = Channel::builder(format!("http://{}", listener.local_addr().unwrap()))
         .connect_timeout(WATCHDOG)
@@ -178,6 +189,9 @@ impl Observation {
 
 enum Reply {
     Echo,
+    // Unpooled calls close their transport after consuming the response. Keep
+    // the peer alive until that close, including while the caller is unpolled.
+    EchoAndAwaitClose,
     Messages(Vec<Bytes>),
     Unavailable,
     Disconnect,
@@ -318,8 +332,11 @@ fn peer(
                 )
                 .unwrap();
             let failed = matches!(reply, Reply::Unavailable);
+            let await_close = matches!(reply, Reply::EchoAndAwaitClose);
             match reply {
-                Reply::Echo => connection.send_data(stream, body, false).unwrap(),
+                Reply::Echo | Reply::EchoAndAwaitClose => {
+                    connection.send_data(stream, body, false).unwrap();
+                }
                 Reply::Messages(messages) => {
                     let mut encoded = BytesMut::new();
                     for message in messages {
@@ -347,6 +364,15 @@ fn peer(
                 )
                 .unwrap();
             flush(&mut socket, &mut connection);
+            if await_close {
+                // A parked caller may still owe SETTINGS acknowledgements or
+                // flow-control frames. Dropping a socket with that unread
+                // input can reset the connection before its response arrives.
+                // Client retirement is the bounded terminal handshake; a
+                // successful write alone does not prove response consumption.
+                wait_closed(&mut socket);
+                break;
+            }
         }
         drop(socket);
         retired
@@ -596,6 +622,142 @@ fn disabled_cancelled_and_unauthorized_calls_do_not_run_the_factory() {
 }
 
 #[test]
+fn polling_without_io_authority_refuses_before_selection_or_callbacks() {
+    type NoIo = crate::cx::cap::CapSet<true, true, true, false, true>;
+
+    let runtime = runtime(1);
+    runtime.block_on(Box::pin(async {
+        let owner = Cx::current().unwrap();
+        for pool in [0, 1] {
+            for mode in 0..3 {
+                let first = TcpListener::bind("127.0.0.1:0").unwrap();
+                let second = TcpListener::bind("127.0.0.1:0").unwrap();
+                let set = BalancedChannel::new(vec![
+                    channel(&first, pool, Some(0)).await,
+                    channel(&second, pool, Some(0)).await,
+                ])
+                .unwrap();
+                let callbacks = Arc::new(AtomicUsize::new(0));
+                let client = BalancedGrpcClient::with_codec_factory(set.clone(), {
+                    let callbacks = Arc::clone(&callbacks);
+                    move || {
+                        callbacks.fetch_or(1, Ordering::SeqCst);
+                        IdentityCodec
+                    }
+                })
+                .with_interceptor(Callback({
+                    let callbacks = Arc::clone(&callbacks);
+                    move |_: &mut Request<Bytes>| {
+                        callbacks.fetch_or(2, Ordering::SeqCst);
+                        Ok(())
+                    }
+                }));
+                let foreign = Cx::for_testing();
+                {
+                    let _poller = foreign.restrict::<NoIo>().set_current_restricted();
+                    let status = match mode {
+                        0 => {
+                            immediate_error(client.unary(&owner, PATH, Request::new(Bytes::new())))
+                        }
+                        1 => immediate_error(client.server_streaming(
+                            &owner,
+                            PATH,
+                            Request::new(Bytes::new()),
+                        )),
+                        _ => immediate_error(client.duplex(&owner, PATH, Request::new(()))),
+                    };
+                    assert_eq!(status.code(), Code::FailedPrecondition);
+                    assert_eq!(
+                        status.message(),
+                        "balanced gRPC calls require runtime I/O authority"
+                    );
+                    assert_eq!(Cx::current().unwrap().task_id(), foreign.task_id());
+                    assert!(!Cx::current().unwrap().capabilities().io);
+                }
+                assert_eq!(callbacks.load(Ordering::SeqCst), 0);
+                assert_eq!(set.select().unwrap().uri(), set.endpoint(0).unwrap().uri());
+                assert_no_connection(&first);
+                assert_no_connection(&second);
+                assert_eq!(Cx::current().unwrap().task_id(), owner.task_id());
+                assert_eq!(Cx::current().unwrap().runtime_mask, owner.runtime_mask);
+            }
+        }
+    }));
+    assert!(runtime.shutdown_timeout(WATCHDOG));
+}
+
+#[test]
+fn streaming_callbacks_keep_polling_permissions_and_explicit_owner_identity() {
+    use crate::cx::cap::{CapSet, CapSetRuntimeMask};
+
+    type IoTime = CapSet<false, true, false, true, false>;
+
+    fn inspect(owner: crate::types::TaskId) {
+        let current = Cx::current().expect("balanced streaming callback context");
+        assert_eq!(current.task_id(), owner);
+        assert_eq!(current.runtime_mask, IoTime::MASK);
+        assert!(!current.is_cancel_requested());
+        assert!(current.io_driver_handle().is_some());
+        assert!(current.timer_driver().is_some());
+    }
+
+    let runtime = runtime(1);
+    runtime.block_on(Box::pin(async {
+        let owner = Cx::current().unwrap();
+        let foreign = Cx::for_testing();
+        foreign.cancel_with(CancelKind::User, Some("unrelated polling task"));
+        for pool in [0, 1] {
+            for duplex in [false, true] {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let observed = Arc::new(AtomicUsize::new(0));
+                let owner_task = owner.task_id();
+                let client = BalancedGrpcClient::with_codec_factory(
+                    BalancedChannel::new(vec![channel(&listener, pool, Some(0)).await]).unwrap(),
+                    {
+                        let observed = Arc::clone(&observed);
+                        move || {
+                            inspect(owner_task);
+                            observed.fetch_or(1, Ordering::SeqCst);
+                            IdentityCodec
+                        }
+                    },
+                )
+                .with_interceptor(Callback({
+                    let observed = Arc::clone(&observed);
+                    move |_: &mut Request<Bytes>| {
+                        inspect(owner_task);
+                        observed.fetch_or(2, Ordering::SeqCst);
+                        Err(Status::aborted("restricted interceptor observed"))
+                    }
+                }));
+                {
+                    let _poller = foreign.restrict::<IoTime>().set_current_restricted();
+                    let status = if duplex {
+                        immediate_error(client.duplex(&owner, PATH, Request::new(())))
+                    } else {
+                        immediate_error(client.server_streaming(
+                            &owner,
+                            PATH,
+                            Request::new(Bytes::new()),
+                        ))
+                    };
+                    assert_eq!(status.code(), Code::Aborted);
+                    assert_eq!(status.message(), "restricted interceptor observed");
+                    assert_eq!(Cx::current().unwrap().task_id(), foreign.task_id());
+                    assert_eq!(Cx::current().unwrap().runtime_mask, IoTime::MASK);
+                    assert!(Cx::current().unwrap().is_cancel_requested());
+                }
+                assert_eq!(observed.load(Ordering::SeqCst), 3);
+                assert_no_connection(&listener);
+                assert_eq!(Cx::current().unwrap().task_id(), owner.task_id());
+                assert_eq!(Cx::current().unwrap().runtime_mask, owner.runtime_mask);
+            }
+        }
+    }));
+    assert!(runtime.shutdown_timeout(WATCHDOG));
+}
+
+#[test]
 fn endpoint_admission_deadline_and_cancellation_never_reroute() {
     for cancel in [false, true] {
         let clock = Arc::new(VirtualClock::starting_at(Time::from_secs(100)));
@@ -663,7 +825,7 @@ fn endpoint_admission_deadline_and_cancellation_never_reroute() {
 
             // B has its own admission capacity while A's original call is
             // still parked. The disabled A call remains usable until it ends.
-            b[0].reply.send(Reply::Echo).unwrap();
+            b[0].reply.send(Reply::EchoAndAwaitClose).unwrap();
             let response = within(
                 &cx,
                 client.unary(
@@ -682,7 +844,7 @@ fn endpoint_admission_deadline_and_cancellation_never_reroute() {
                     .payload(),
                 b"independent-b"
             );
-            a[0].reply.send(Reply::Echo).unwrap();
+            a[0].reply.send(Reply::EchoAndAwaitClose).unwrap();
             let response = within(&cx, active.as_mut()).await.unwrap();
             assert_eq!(response.get_ref().as_ref(), b"occupy-a");
             within(&cx, a_closed.recv(&cx)).await.unwrap();
