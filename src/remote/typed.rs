@@ -36,6 +36,8 @@ mod admission;
 #[cfg(not(target_arch = "wasm32"))]
 mod durable;
 mod owned;
+#[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
+mod reserved;
 #[cfg(not(target_arch = "wasm32"))]
 pub use durable::{TypedDurableRemoteError, TypedRemoteRecoveryRequest};
 #[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
@@ -44,6 +46,8 @@ pub use owned::{
     TypedRemoteRunError, TypedRemoteRunHandle, TypedRemoteRunReply, TypedRemoteRunReport,
     spawn_remote_typed_owned,
 };
+#[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
+pub use reserved::ReservedTypedRemoteCall;
 
 const CODEC_VERSION: u16 = 1;
 const MAX_COMPUTATION_NAME_BYTES: usize = 255;
@@ -587,6 +591,8 @@ fn caller_cancellation(cx: &Cx) -> Option<CancelReason> {
 /// them. On native TLS builds, reserve [`encoded_len`](Self::encoded_len),
 /// then use `commit` for a caller-owned handle or `run_admitted_owned` /
 /// `spawn_admitted_owned` for checked child-region ownership and native drain.
+/// To charge capacity before serialization, reserve an upper bound first and
+/// call `NativeRemoteReservation::prepare_typed` on native TLS builds.
 #[must_use = "a prepared call performs no remote work until it is published"]
 pub struct PreparedTypedRemoteCall<C: TypedRemoteComputation> {
     input: RemoteInput,

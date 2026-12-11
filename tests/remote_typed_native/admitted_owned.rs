@@ -16,6 +16,231 @@ async fn wait_unread<C: TypedRemoteComputation>(cx: &Cx, call: &mut TypedRemoteR
 }
 
 #[test]
+fn reserved_typed_envelopes_keep_one_charge_across_all_publication_modes() {
+    native(|cx, runtime| async move {
+        let mut fixture = Fixture::new(&cx, runtime).await;
+        let node = NodeId::new("worker");
+        let prepared = fixture
+            .admitted
+            .try_reserve(&cx, &node, 1024)
+            .unwrap()
+            .prepare_typed::<Add>(&cx, &(20, 22), limits())
+            .unwrap();
+        let exact = prepared.encoded_len();
+        assert!(exact > 0 && exact < 1024);
+        assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(fixture.admitted.usage().buffer_bytes, CHARGE);
+        assert!(fixture.admitted.try_reserve(&cx, &node, 0).is_err());
+        let mut handle = prepared.commit(&cx, LEASE).unwrap();
+        assert!(matches!(
+            handle.join(&cx).await,
+            Outcome::Ok(TypedRemoteOutcome::Success(42))
+        ));
+
+        let mut owned = fixture
+            .admitted
+            .reserve(&cx, &node, exact, WAIT)
+            .await
+            .unwrap()
+            .prepare_typed::<Add>(&cx, &(20, 22), limits())
+            .unwrap()
+            .spawn_owned(&cx, LEASE, owned_config())
+            .unwrap();
+        wait_unread(&cx, &mut owned).await;
+        assert_eq!(fixture.admitted.usage().buffer_bytes, CHARGE);
+        let report = owned.join(&cx).await.unwrap();
+        assert!(report.is_success());
+        assert!(matches!(
+            report.task.unwrap().outcome,
+            Outcome::Ok(TypedRemoteOutcome::Success(42))
+        ));
+
+        // A tighter response limit remains independent of the native request
+        // reservation. The server really executes and commits the computation.
+        let report = fixture
+            .admitted
+            .reserve(&cx, &node, 1024, WAIT)
+            .await
+            .unwrap()
+            .prepare_typed::<Add>(&cx, &(6, 7), TypedRemoteLimits::new(1024, 1))
+            .unwrap()
+            .run_owned(&cx, LEASE, owned_config())
+            .await
+            .unwrap();
+        let reply = report.task.unwrap();
+        assert_eq!(reply.settlement, RemoteLeaseSettlement::Committed);
+        assert!(matches!(
+            reply.outcome,
+            Outcome::Err(TypedRemoteError::LimitExceeded {
+                stage: TypedRemoteStage::Response,
+                limit: 1,
+            })
+        ));
+        assert_eq!(fixture.calls.load(Ordering::SeqCst), 3);
+        fixture.finish(&cx).await;
+    });
+}
+
+#[test]
+fn reserved_typed_bounds_and_unpublished_drops_release_all_native_credit() {
+    native(|cx, runtime| async move {
+        let mut fixture = Fixture::new(&cx, runtime).await;
+        let node = NodeId::new("worker");
+        let reserve = |size| fixture.admitted.try_reserve(&cx, &node, size).unwrap();
+        let prepared = reserve(1024)
+            .prepare_typed::<Add>(&cx, &(8, 9), limits())
+            .unwrap();
+        let short = prepared.encoded_len() - 1;
+        drop(prepared);
+        assert_eq!(fixture.admitted.usage().buffer_bytes, 0);
+        for (capacity, codec) in [(short, 1024), (1024, short)] {
+            let error = reserve(capacity)
+                .prepare_typed::<Add>(&cx, &(8, 9), TypedRemoteLimits::new(codec, 1024))
+                .unwrap_err();
+            assert!(matches!(
+                error,
+                TypedRemoteError::LimitExceeded {
+                    stage: TypedRemoteStage::Request,
+                    limit,
+                } if limit == short
+            ));
+            assert_eq!(fixture.admitted.usage().in_flight, 0);
+        }
+        let call = reserve(1024)
+            .prepare_typed::<Add>(&cx, &(8, 9), limits())
+            .unwrap();
+        let pending = call.run_owned(&cx, LEASE, owned_config());
+        assert_eq!(fixture.admitted.usage().buffer_bytes, CHARGE);
+        drop(pending);
+        assert_eq!(fixture.admitted.usage().buffer_bytes, 0);
+        assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
+        fixture.finish(&cx).await;
+    });
+}
+
+// This probe is local to the encoding boundary. It always refuses publication
+// by cancelling its caller or closing the domain during serialization.
+#[derive(serde::Deserialize)]
+#[serde(transparent)]
+struct EncodingProbe {
+    #[serde(skip)]
+    domain: Option<AdmittedNativeRemoteRuntime>,
+    drain: bool,
+}
+
+impl asupersync::distributed::HasSchema for EncodingProbe {
+    fn schema() -> asupersync::distributed::SchemaDescriptor {
+        asupersync::distributed::SchemaDescriptor::primitive("local-encoding-probe")
+    }
+}
+
+impl serde::Serialize for EncodingProbe {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let domain = self
+            .domain
+            .as_ref()
+            .expect("forbidden serializer invocation");
+        assert_eq!(domain.usage().buffer_bytes, CHARGE);
+        assert_eq!(domain.usage().waiters, 0);
+        if self.drain {
+            assert!(domain.begin_drain());
+        } else {
+            Cx::current()
+                .unwrap()
+                .cancel_with(CancelKind::User, Some("stop encoding"));
+        }
+        serializer.serialize_bool(self.drain)
+    }
+}
+
+struct ProbeCall;
+impl TypedRemoteComputation for ProbeCall {
+    const NAME: &'static str = "local.probe";
+    type Input = EncodingProbe;
+    type Output = ();
+}
+
+#[test]
+fn reserved_typed_encoding_rechecks_cancellation_authority_and_closure() {
+    native(|cx, runtime| async move {
+        let mut fixture = Fixture::new(&cx, runtime).await;
+        let node = NodeId::new("worker");
+        let reserve = || fixture.admitted.try_reserve(&cx, &node, 1024).unwrap();
+        let forbidden = EncodingProbe {
+            domain: None,
+            drain: false,
+        };
+        assert!(matches!(
+            fixture
+                .admitted
+                .try_reserve(&cx, &node, 0)
+                .unwrap()
+                .prepare_typed::<ProbeCall>(&cx, &forbidden, limits()),
+            Err(TypedRemoteError::LimitExceeded {
+                stage: TypedRemoteStage::Request,
+                limit: 0,
+            })
+        ));
+        let denied = reserve();
+        {
+            type LocalCaps = asupersync::cx::cap::CapSet<true, true, true, true, false>;
+            let _guard = cx.restrict::<LocalCaps>().set_current_restricted();
+            assert!(matches!(
+                denied.prepare_typed::<ProbeCall>(&cx, &forbidden, limits()),
+                Err(TypedRemoteError::Admission(
+                    NativeRemoteAdmissionError::Remote(RemoteError::NoCapability)
+                ))
+            ));
+        }
+        let prepared = reserve()
+            .prepare_typed::<Add>(&cx, &(1, 2), limits())
+            .unwrap();
+        {
+            type LocalCaps = asupersync::cx::cap::CapSet<true, true, true, true, false>;
+            let _guard = cx.restrict::<LocalCaps>().set_current_restricted();
+            assert!(matches!(
+                prepared.commit(&cx, LEASE),
+                Err(TypedRemoteError::Admission(
+                    NativeRemoteAdmissionError::Remote(RemoteError::NoCapability)
+                ))
+            ));
+        }
+        let caller = Cx::for_testing();
+        let cancel = EncodingProbe {
+            domain: Some(fixture.admitted.clone()),
+            drain: false,
+        };
+        assert!(matches!(
+            reserve().prepare_typed::<ProbeCall>(&caller, &cancel, limits()),
+            Err(TypedRemoteError::Admission(
+                NativeRemoteAdmissionError::Cancelled
+            ))
+        ));
+        assert!(caller.is_cancel_requested());
+        assert!(!cx.is_cancel_requested());
+        assert!(matches!(
+            reserve().prepare_typed::<ProbeCall>(&caller, &forbidden, limits()),
+            Err(TypedRemoteError::Admission(
+                NativeRemoteAdmissionError::Cancelled
+            ))
+        ));
+        let drain = EncodingProbe {
+            domain: Some(fixture.admitted.clone()),
+            drain: true,
+        };
+        assert!(matches!(
+            reserve().prepare_typed::<ProbeCall>(&cx, &drain, limits()),
+            Err(TypedRemoteError::Admission(
+                NativeRemoteAdmissionError::Closed
+            ))
+        ));
+        assert_eq!(fixture.admitted.usage().buffer_bytes, 0);
+        assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
+        fixture.finish(&cx).await;
+    });
+}
+
+#[test]
 fn typed_admitted_owned_success_retains_unread_credit_and_transfers_decoded_values() {
     native(|cx, runtime| async move {
         let mut fixture = Fixture::new(&cx, runtime).await;

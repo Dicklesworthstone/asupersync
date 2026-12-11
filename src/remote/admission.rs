@@ -545,6 +545,37 @@ impl fmt::Debug for NativeRemoteReservation {
 }
 
 impl NativeRemoteReservation {
+    // The typed codec may run user code. Check live authority before each
+    // callback boundary without holding the domain lock across serialization.
+    pub(super) fn check_encoding(&self, cx: &Cx) -> Result<usize, NativeRemoteAdmissionError> {
+        if cx.checkpoint().is_err() {
+            return Err(NativeRemoteAdmissionError::Cancelled);
+        }
+        if !cx.capabilities().remote {
+            return Err(NativeRemoteAdmissionError::Remote(
+                RemoteError::NoCapability,
+            ));
+        }
+        if *self.domain.closed.lock() {
+            return Err(NativeRemoteAdmissionError::Closed);
+        }
+        Ok(self.input_bytes)
+    }
+
+    // Only the in-domain encoder may bind a maximum to its actual length.
+    // The active charge covers the entire frame envelope, independent of
+    // input length. Never release or reacquire it during this transition.
+    pub(super) fn narrow_input(
+        mut self,
+        input_bytes: usize,
+    ) -> Result<Self, NativeRemoteAdmissionError> {
+        if input_bytes > self.input_bytes {
+            return Err(NativeRemoteAdmissionError::RequestTooLarge);
+        }
+        self.input_bytes = input_bytes;
+        Ok(self)
+    }
+
     /// Execute this reservation in an actual child region of `cx`.
     ///
     /// The proxy registers a checked Lease before publishing the native

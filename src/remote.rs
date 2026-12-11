@@ -125,6 +125,8 @@ pub use admission::{
 };
 #[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
 pub use service_recovery::RemoteServiceRejectionRecovery;
+#[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
+pub use typed::ReservedTypedRemoteCall;
 #[cfg(not(target_arch = "wasm32"))]
 pub use typed::{TypedDurableRemoteError, TypedRemoteRecoveryRequest};
 pub use typed::{
