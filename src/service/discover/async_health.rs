@@ -715,6 +715,10 @@ impl RefreshOwner {
         )
     }
 
+    #[cfg(all(
+        not(target_arch = "wasm32"),
+        any(not(feature = "slim-runtime-profile"), feature = "service-protocols")
+    ))]
     pub(super) fn with_authority<T>(&self, callback: impl FnOnce() -> T) -> T {
         let _current = self.authority_context().set_current_restricted();
         callback()

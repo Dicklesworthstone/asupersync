@@ -121,6 +121,10 @@ pub struct SecureDaemonController {
     /// Path to daemon executable.
     daemon_path: PathBuf,
     /// Path to daemon configuration.
+    #[cfg_attr(
+        all(feature = "slim-runtime-profile", not(feature = "process")),
+        allow(dead_code)
+    )]
     config_path: PathBuf,
     /// Caller-selected configuration directory, also used for the PID claim
     /// and child working directory when the configuration file is a symlink.

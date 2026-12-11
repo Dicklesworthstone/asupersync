@@ -545,7 +545,7 @@ impl Command {
         if cx.checkpoint().is_err() {
             let reason = cx.cancel_reason().unwrap_or_else(CancelReason::shutdown);
             region.cancel(reason.clone())?;
-            region.close_with_result().await?;
+            let _ = region.close_with_result().await?;
             return Err(OwnedProcessError::Cancelled(reason));
         }
         preflight(region.cx())?;
@@ -560,7 +560,7 @@ impl Command {
         if cx.checkpoint().is_err() {
             let reason = cx.cancel_reason().unwrap_or_else(CancelReason::shutdown);
             region.cancel(reason.clone())?;
-            region.close_with_result().await?;
+            let _ = region.close_with_result().await?;
             return Err(OwnedProcessError::Cancelled(reason));
         }
 

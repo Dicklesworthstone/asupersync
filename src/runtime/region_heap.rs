@@ -116,6 +116,9 @@ static GLOBAL_ALLOC_COUNT: AtomicU64 = AtomicU64::new(0);
 // is an ownership discriminator, not a replay-visible allocation identifier.
 static NEXT_HEAP_NAMESPACE: AtomicU64 = AtomicU64::new(1);
 
+// `fetch_update` is deprecated as `try_update` on the pinned nightly, which
+// the stable-lane toolchain lacks; keep the old name and allow the lint.
+#[allow(deprecated)]
 fn next_heap_namespace(counter: &AtomicU64) -> Option<u64> {
     counter
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
