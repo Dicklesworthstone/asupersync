@@ -24,7 +24,9 @@ impl<C: Codec> GrpcClient<C> {
     /// The explicit `cx` owns interceptors, producer polling and destruction,
     /// and codec callbacks, even if a different task polls or drops the call.
     /// Source ownership is captured before this method returns, including for
-    /// an unpolled start future. All work shares the captured call deadline.
+    /// an unpolled start future. Construction and first-poll restrictions
+    /// survive handoff to the driver and the response consumer. All work
+    /// shares the captured call deadline.
     /// Producer and codec errors preserve their gRPC status and reset only
     /// this stream. Once the peer ends its response, the driver drops any
     /// unfinished producer; an early response does not authorize more upload.
@@ -46,12 +48,16 @@ impl<C: Codec> GrpcClient<C> {
     where
         S: Streaming<Message = C::Encode> + 'static,
     {
-        let cx = cx.clone();
+        let cx = effective_call_owner(cx);
         let session = session.clone();
         let path = path.to_owned();
-        let request = request.map(|source| OwnedMessages::new(&cx, source));
+        let mut request = request.map(|source| OwnedMessages::new(&cx, source));
         async move {
             with_explicit_call_context(&cx, async {
+                // Capture this before any refusal or callback. Even a source
+                // discarded during preflight must retain both ceilings.
+                let cx = Cx::current().expect("shared upload installs its owner");
+                request.get_mut().cx = cx.clone();
                 check_cancellation(&cx)?;
                 validate_rpc_path(&path)?;
                 if path.contains('#') {
@@ -133,7 +139,7 @@ impl<C: Codec> GrpcClient<C> {
                 Ok(GrpcSessionResponseStream {
                     body: Some(response.body),
                     codec: response_codec,
-                    cx: cx.clone(),
+                    cx: effective_call_owner(&cx),
                     cancel_waker: None,
                     deadline,
                     timer,
@@ -170,7 +176,7 @@ impl<C: Codec> GrpcClient<C> {
         S: Streaming<Message = C::Encode> + 'static,
     {
         let call = self.bidi_streaming_on_session(cx, session, path, request);
-        let cx = cx.clone();
+        let cx = effective_call_owner(cx);
         async move {
             with_explicit_call_context(&cx, async move {
                 let mut response = call.await?;
@@ -236,16 +242,8 @@ impl<S> OwnedMessages<S> {
         }
     }
 
-    fn callback_owner(&self) -> Cx {
-        let mut owner = self.cx.clone();
-        if let Some(ambient) = Cx::current() {
-            owner.runtime_mask = owner.runtime_mask.intersect(ambient.runtime_mask);
-        }
-        owner
-    }
-
     fn clear(&mut self) {
-        let _owner = self.callback_owner().set_current_restricted();
+        let _owner = effective_call_owner(&self.cx).set_current_restricted();
         drop(self.source.take());
     }
 }
@@ -307,7 +305,7 @@ where
         if this.finished {
             return Poll::Ready(None);
         }
-        let _owner = this.source.callback_owner().set_current_restricted();
+        let _owner = effective_call_owner(&this.source.cx).set_current_restricted();
         if let Err(status) = this.gate(task) {
             return this.fail(status);
         }

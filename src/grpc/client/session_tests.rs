@@ -307,6 +307,131 @@ impl ClientInterceptor for OwnerInterceptor {
     }
 }
 
+type IoTime = crate::cx::cap::CapSet<false, true, false, true, false>;
+
+// A cancelled, restricted poller delegates to an uncancelled explicit owner.
+// Advance only to the admission wait, then return the call to a broader task.
+async fn first_poll_restricted<F: Future>(mut call: Pin<&mut F>, foreign: &Cx) {
+    use crate::cx::cap::CapSetRuntimeMask as _;
+    std::future::poll_fn(|task| {
+        let _poller = foreign.restrict::<IoTime>().set_current_restricted();
+        assert!(call.as_mut().poll(task).is_pending());
+        let restored = Cx::current().expect("poller restored after suspension");
+        assert_eq!(restored.task_id(), foreign.task_id());
+        assert_eq!(restored.runtime_mask, IoTime::MASK);
+        assert!(restored.is_cancel_requested());
+        Poll::Ready(())
+    })
+    .await;
+}
+
+#[derive(Clone)]
+struct RestrictedCallbacks {
+    owner: TaskId,
+    observed: Arc<AtomicUsize>,
+}
+
+impl RestrictedCallbacks {
+    fn observe(&self, bit: usize) {
+        use crate::cx::cap::CapSetRuntimeMask as _;
+        let current = Cx::current().expect("explicit callback context");
+        assert_eq!(current.task_id(), self.owner);
+        assert_eq!(current.runtime_mask, IoTime::MASK);
+        assert!(!current.is_cancel_requested());
+        self.observed.fetch_or(bit, Ordering::SeqCst);
+    }
+}
+
+impl ClientInterceptor for RestrictedCallbacks {
+    fn intercept(&self, _: &mut Request<Bytes>) -> Result<(), Status> {
+        self.observe(1);
+        Ok(())
+    }
+}
+
+impl Codec for RestrictedCallbacks {
+    type Encode = Bytes;
+    type Decode = Bytes;
+    type Error = io::Error;
+
+    fn encode(&mut self, message: &Bytes) -> Result<Bytes, io::Error> {
+        self.observe(2);
+        Ok(message.clone())
+    }
+
+    fn decode(&mut self, message: &Bytes) -> Result<Bytes, io::Error> {
+        self.observe(4);
+        Ok(message.clone())
+    }
+}
+
+#[test]
+fn shared_unary_retains_first_poll_permissions_through_response_decoding() {
+    let (listener, address) = listener();
+    let peer = std::thread::spawn(move || {
+        let mut peer = Peer::accept(listener);
+        let observed = peer.requests(1).pop().unwrap();
+        assert_eq!(observed.id, 1);
+        peer.echo(observed);
+        peer.closed();
+    });
+    run_native(1, move |owner, caller, foreign| async move {
+        let url = format!("http://{address}");
+        let (session, driver) = Http2Client::new()
+            .timeout(WATCHDOG)
+            .connect_session(&owner, &url, session_config())
+            .await
+            .unwrap();
+        let mut driver = Box::pin(driver);
+        let channel = Channel::builder(&url)
+            .timeout(WATCHDOG)
+            .connect()
+            .await
+            .unwrap();
+        let callbacks = RestrictedCallbacks {
+            owner: caller.task_id(),
+            observed: Arc::new(AtomicUsize::new(0)),
+        };
+        let mut client =
+            GrpcClient::with_codec(channel, callbacks.clone()).with_interceptor(callbacks.clone());
+        foreign.cancel_with(CancelKind::User, Some("unrelated poller"));
+        // The explicit owner's timer cannot bypass a poller's time restriction.
+        // Refusal must precede the interceptor and the first wire stream.
+        {
+            type NoTime = crate::cx::cap::CapSet<true, false, true, true, true>;
+            let _guard = foreign.restrict::<NoTime>().set_current_restricted();
+            let mut denied = std::pin::pin!(client.unary_on_session(
+                &caller,
+                &session,
+                PATH,
+                Request::new(Bytes::new()),
+            ));
+            let mut task = Context::from_waker(std::task::Waker::noop());
+            assert!(matches!(
+                denied.as_mut().poll(&mut task),
+                Poll::Ready(Err(status)) if status.code() == Code::FailedPrecondition
+            ));
+            assert_eq!(callbacks.observed.load(Ordering::SeqCst), 0);
+        }
+        let mut call = Box::pin(client.unary_on_session(
+            &caller,
+            &session,
+            PATH,
+            Request::new(Bytes::from_static(b"restricted")),
+        ));
+        first_poll_restricted(call.as_mut(), &foreign).await;
+        assert_eq!(callbacks.observed.load(Ordering::SeqCst), 3);
+        assert_eq!(Cx::current().unwrap().runtime_mask, owner.runtime_mask);
+        let response = drive(&mut driver, call).await.unwrap();
+        assert_eq!(response.into_inner().as_ref(), b"restricted");
+        assert_eq!(callbacks.observed.load(Ordering::SeqCst), 7);
+        assert_eq!(Cx::current().unwrap().task_id(), owner.task_id());
+        session.close();
+        driver.await.unwrap();
+    });
+    peer.join().unwrap();
+}
+
 #[test]
 fn shared_unary_multiplexes_out_of_order_and_preserves_codecs_and_metadata() {
     for workers in [1, 2] {

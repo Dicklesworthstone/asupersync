@@ -35,9 +35,11 @@ impl<C: Codec> GrpcClient<C> {
     ///
     /// The channel supplies interceptors, compression, message-size limits,
     /// and the call deadline. The supplied `cx` owns cancellation, inherited
-    /// budgets, and every interceptor/codec callback. Request metadata can
-    /// tighten the captured deadline but cannot extend it. Setup and local/peer
-    /// stream admission consume the same allowance as response delivery.
+    /// budgets, and every interceptor/codec callback. Callbacks retain the
+    /// first poll's capability ceiling and respect later pollers' restrictions.
+    /// Request metadata can tighten the captured deadline but cannot extend
+    /// it. Setup and local/peer stream admission consume the same allowance
+    /// as response delivery.
     ///
     /// Transport policy comes from the already-created session: its DNS, TLS,
     /// proxy route, receive windows, and connection ownership are retained.
@@ -62,6 +64,8 @@ impl<C: Codec> GrpcClient<C> {
         request: Request<C::Encode>,
     ) -> Result<Response<C::Decode>, Status> {
         with_explicit_call_context(cx, async {
+            let owner = Cx::current().expect("shared unary call installs its owner");
+            let cx = &owner;
             super::super::native_stream::check_cancellation(cx)?;
             validate_rpc_path(path)?;
             // HTTP URLs remove fragments. Refuse one instead of silently
@@ -159,10 +163,12 @@ impl<C: Codec> GrpcClient<C> {
     ///
     /// Interceptors, the codec, compression, message limits, and the absolute
     /// call deadline come from this client. The supplied `cx` owns every
-    /// callback and subsequent message wait. Setup, admission, response headers,
-    /// and all messages share that deadline. Metadata is bounded to 16 KiB per
-    /// field section, as on the dedicated native streaming path. Initial and
-    /// terminal metadata remain separate, including trailers-only responses.
+    /// callback and subsequent message wait. The response owner retains the
+    /// first poll's capability ceiling even after handoff. Setup, admission,
+    /// response headers, and all messages share that deadline. Metadata is
+    /// bounded to 16 KiB per field section, as on the dedicated native streaming
+    /// path. Initial and terminal metadata remain separate, including
+    /// trailers-only responses.
     ///
     /// The existing session supplies DNS, TLS, proxy routing, receive windows,
     /// connection ownership, and its total request deadline and response-body
@@ -184,6 +190,8 @@ impl<C: Codec> GrpcClient<C> {
         request: Request<C::Encode>,
     ) -> Result<GrpcSessionResponseStream<C>, Status> {
         with_explicit_call_context(cx, async {
+            let owner = Cx::current().expect("shared server stream installs its owner");
+            let cx = &owner;
             check_cancellation(cx)?;
             validate_rpc_path(path)?;
             if path.contains('#') {
@@ -253,7 +261,7 @@ impl<C: Codec> GrpcClient<C> {
             Ok(GrpcSessionResponseStream {
                 body: Some(response.body),
                 codec,
-                cx: cx.clone(),
+                cx: effective_call_owner(cx),
                 cancel_waker: None,
                 deadline,
                 timer,
@@ -348,7 +356,7 @@ impl<C: Codec> GrpcSessionResponseStream<C> {
     /// The driver sends a reset if the stream is still active. Later message
     /// waits return `Ok(None)`; the recorded terminal status is CANCELLED.
     pub fn cancel(&mut self) {
-        let _owner = self.callback_owner().set_current_restricted();
+        let _owner = effective_call_owner(&self.cx).set_current_restricted();
         if self.terminal.is_none() {
             self.finish(Status::cancelled(
                 "shared gRPC stream cancelled by its consumer",
@@ -364,20 +372,12 @@ impl<C: Codec> GrpcSessionResponseStream<C> {
         if self.terminal.is_some() {
             return Poll::Ready(Ok(None));
         }
-        let _owner = self.callback_owner().set_current_restricted();
+        let _owner = effective_call_owner(&self.cx).set_current_restricted();
         let result = self.poll_progress(task);
         if let Poll::Ready(Err(status)) = &result {
             self.finish(status.clone());
         }
         result
-    }
-
-    fn callback_owner(&self) -> Cx {
-        let mut owner = self.cx.clone();
-        if let Some(ambient) = Cx::current() {
-            owner.runtime_mask = owner.runtime_mask.intersect(ambient.runtime_mask);
-        }
-        owner
     }
 
     fn gate(&mut self, task: &mut Context<'_>) -> Result<(), Status> {
@@ -533,7 +533,7 @@ impl<C: Codec> GrpcSessionResponseStream<C> {
 #[cfg(feature = "http2-streaming")]
 impl<C: Codec> Drop for GrpcSessionResponseStream<C> {
     fn drop(&mut self) {
-        let _owner = self.callback_owner().set_current_restricted();
+        let _owner = effective_call_owner(&self.cx).set_current_restricted();
         self.clear_cancellation();
         drop(self.body.take());
     }

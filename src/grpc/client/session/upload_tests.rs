@@ -164,6 +164,131 @@ where
     .await;
 }
 
+struct RestrictedSource {
+    callbacks: RestrictedCallbacks,
+    sent: bool,
+}
+
+impl Streaming for RestrictedSource {
+    type Message = Bytes;
+
+    fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Result<Bytes, Status>>> {
+        self.callbacks.observe(8);
+        if std::mem::replace(&mut self.get_mut().sent, true) {
+            Poll::Ready(None)
+        } else {
+            Poll::Ready(Some(Ok(Bytes::from_static(b"restricted"))))
+        }
+    }
+}
+
+impl Drop for RestrictedSource {
+    fn drop(&mut self) {
+        self.callbacks.observe(16);
+    }
+}
+
+#[test]
+fn restrictions_survive_unpolled_drop_and_both_streaming_handoffs() {
+    let (listener, address) = listener();
+    let peer = std::thread::spawn(move || {
+        let mut peer = Peer::accept(listener);
+        for id in [1, 3, 5] {
+            let request = peer.requests(1).pop().unwrap();
+            assert_eq!(request.id, id);
+            assert_eq!(request.body.as_slice(), framed(b"restricted").as_ref());
+            peer.echo(request);
+        }
+        peer.closed();
+    });
+    run_native(2, move |owner, caller, foreign| async move {
+        let url = format!("http://{address}");
+        let (session, driver) = Http2Client::new()
+            .timeout(WATCHDOG)
+            .connect_session(&owner, &url, session_config())
+            .await
+            .unwrap();
+        let mut driver = Box::pin(driver);
+        let channel = Channel::builder(&url)
+            .timeout(WATCHDOG)
+            .connect()
+            .await
+            .unwrap();
+        let callbacks = RestrictedCallbacks {
+            owner: caller.task_id(),
+            observed: Arc::new(AtomicUsize::new(0)),
+        };
+        let mut client =
+            GrpcClient::with_codec(channel, callbacks.clone()).with_interceptor(callbacks.clone());
+        let source = || {
+            Request::new(RestrictedSource {
+                callbacks: callbacks.clone(),
+                sent: false,
+            })
+        };
+        foreign.cancel_with(CancelKind::User, Some("unrelated poller"));
+
+        // No start poll ever runs. A later, privileged drop must still see
+        // the restrictions in force when the producer changed hands.
+        let abandoned = {
+            let _poller = foreign.restrict::<IoTime>().set_current_restricted();
+            client.bidi_streaming_on_session(&caller, &session, PATH, source())
+        };
+        drop(abandoned);
+        assert_eq!(callbacks.observed.swap(0, Ordering::SeqCst), 16);
+
+        // Set up under a restricted poller, then drive all transport and
+        // response work from the broad runtime root.
+        let mut start = Box::pin(client.server_streaming_on_session(
+            &caller,
+            &session,
+            PATH,
+            Request::new(Bytes::from_static(b"restricted")),
+        ));
+        first_poll_restricted(start.as_mut(), &foreign).await;
+        let mut stream = drive(&mut driver, start).await.unwrap();
+        let message = drive(&mut driver, stream.message()).await.unwrap().unwrap();
+        assert_eq!(message.as_ref(), b"restricted");
+        assert!(
+            drive(&mut driver, stream.message())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(callbacks.observed.swap(0, Ordering::SeqCst), 7);
+
+        let mut start =
+            Box::pin(client.bidi_streaming_on_session(&caller, &session, PATH, source()));
+        first_poll_restricted(start.as_mut(), &foreign).await;
+        let mut stream = drive(&mut driver, start).await.unwrap();
+        let message = drive(&mut driver, stream.message()).await.unwrap().unwrap();
+        assert_eq!(message.as_ref(), b"restricted");
+        assert!(
+            drive(&mut driver, stream.message())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(callbacks.observed.swap(0, Ordering::SeqCst), 31);
+
+        // This time only the constructor is restricted. The wrapper must
+        // preserve that authority through the nested bidi call and decoding.
+        let start = {
+            let _poller = foreign.restrict::<IoTime>().set_current_restricted();
+            client.client_streaming_on_session(&caller, &session, PATH, source())
+        };
+        let response = drive(&mut driver, start).await.unwrap();
+        assert_eq!(response.into_inner().as_ref(), b"restricted");
+        assert_eq!(callbacks.observed.load(Ordering::SeqCst), 31);
+        assert_eq!(Cx::current().unwrap().task_id(), owner.task_id());
+        assert_eq!(Cx::current().unwrap().runtime_mask, owner.runtime_mask);
+        assert!(!caller.is_cancel_requested());
+        session.close();
+        driver.await.unwrap();
+    });
+    peer.join().unwrap();
+}
+
 #[test]
 fn bidi_responses_precede_upload_and_parked_producer_allows_a_unary_sibling() {
     for workers in [1, 2] {

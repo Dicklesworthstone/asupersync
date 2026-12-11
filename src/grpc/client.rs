@@ -1651,8 +1651,9 @@ impl<C: Codec> GrpcClient<C> {
     ///
     /// The supplied `cx` provides the native call's I/O authority, cancellation,
     /// and caller deadline even when this future is polled without an ambient
-    /// context or by another task. Each poll installs its restricted capability
-    /// view and restores the previous context before returning or unwinding.
+    /// context or by another task. The first poll bounds the call's capabilities.
+    /// Each poll also respects its current poller's restrictions and restores
+    /// the previous context before returning or unwinding.
     /// No context guard is held while the future is suspended.
     ///
     /// This delegates to [`Self::unary`], preserving the channel's transport,
@@ -2144,15 +2145,29 @@ impl<C: Codec> GrpcClient<C> {
     }
 }
 
+/// Keep the call's identity, cancellation and drivers, but never import
+/// authority unavailable to the task delegating the work. Installing a Cx
+/// replaces the ambient frame and does not intersect earlier frames for us.
+fn effective_call_owner(cx: &crate::cx::Cx) -> crate::cx::Cx {
+    let mut owner = cx.clone();
+    if let Some(ambient) = crate::cx::Cx::current() {
+        owner.runtime_mask = owner.runtime_mask.intersect(ambient.runtime_mask);
+    }
+    owner
+}
+
 /// Install explicit call authority only while the delegated future is polled.
 ///
 /// Streaming setup clones this context into its native owner before returning
 /// handles. Keeping the guard inside the poll also prevents capability state
 /// from leaking while setup is suspended or when an interceptor unwinds.
 async fn with_explicit_call_context<F: Future>(cx: &crate::cx::Cx, future: F) -> F::Output {
+    // Keep the first poll's ceiling even when a different, more privileged
+    // task resumes this call after admission or response I/O.
+    let owner = effective_call_owner(cx);
     let mut call = std::pin::pin!(future);
     std::future::poll_fn(|task| {
-        let _current = cx.clone().set_current_restricted();
+        let _current = effective_call_owner(&owner).set_current_restricted();
         call.as_mut().poll(task)
     })
     .await
