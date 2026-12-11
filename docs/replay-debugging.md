@@ -241,6 +241,56 @@ available through `report.production_schedule()` for a separate strict replay
 with reconstructed task bodies and external inputs. Analysis itself does not
 execute that schedule or inject cancellation.
 
+### Check cancellation evidence and replay a saved capture
+
+When cancellation matters, use
+`LabRuntime::analyze_native_capture_with_cancellation` or
+`LabRuntime::analyze_native_capture_archive_with_cancellation`. The returned
+schedule includes checked request and acknowledgement observations with their
+source sequence, task poll, reason and cleanup budget. An empty cancellation
+list means the checks ran and found no requests. An absent list on a task-order
+report means those checks did not run. Lost witnesses and publications that
+overlap native polls are refused even when task-order analysis still succeeds.
+
+For execution alone, `run_native_capture_archive_strict` goes from archive bytes
+to the strict driver without constructing the race detector or canonical layers.
+Reconstruct the task bodies and external inputs on a fresh Lab first. This
+function performs no file I/O and never downgrades missing cancellation evidence
+to a task-order replay.
+
+```rust
+use asupersync::lab::{LabRuntime, NativeArchiveReplayError, NativeArchiveReplayReport};
+use asupersync::lab::runtime::production_strict::StrictProductionReplayLimits;
+use asupersync::trace::capture::ScheduleCaptureArchiveLimits;
+
+fn replay_saved(
+    lab: &mut LabRuntime,
+    bytes: &[u8],
+) -> Result<NativeArchiveReplayReport, NativeArchiveReplayError> {
+    // The harness already scheduled the reconstructed tasks in spawn order.
+    let archive = ScheduleCaptureArchiveLimits::default();
+    let execution = StrictProductionReplayLimits::new(4_096, 8, 1_024, 4_096, 8);
+    lab.run_native_capture_archive_strict(bytes, archive, execution)
+}
+```
+
+Archive limits cover decoding and raw evidence. The execution limits above
+allow 4,096 projected events including cancellation observations, eight spawns,
+1,024 dispatches, 4,096 work units and eight waits per recorded choice.
+The receipt records the SHA-256 of the full archive, source workers and events,
+and the admitted request and acknowledgement counts. These counts describe the
+source even if execution stops early. Check `receipt.passed()` and inspect
+`receipt.report.termination` for the actual result. A digest lets you compare
+archives but cannot establish their origin.
+
+Decoding, projection and admission errors leave the Lab untouched. A divergence
+or exhausted execution budget returns a receipt with dispatch paused. Call
+`discard_production_replay` explicitly before ordinary cancellation and drain.
+The native escalation fixture in `tests/native_schedule_capture.rs` replays
+three requests and two checkpoint acknowledgements and compares the final
+reason. The ring fixture checks that an early completion stops sibling polls.
+The caller still supplies external inputs and verifies application values.
+
 ## Golden Replay-Delta Verification
 
 When the same scenario is expected to remain stable across releases, compare

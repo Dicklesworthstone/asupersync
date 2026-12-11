@@ -30,6 +30,9 @@
 //! ```
 
 use crate::lab::config::LabConfig;
+use crate::lab::runtime::production_strict::{
+    StrictProductionReplayError, StrictProductionReplayLimits, StrictProductionReplayReport,
+};
 use crate::lab::runtime::{CrashpackLink, LabRuntime, SporkHarnessReport};
 use crate::lab::spork_harness::{ScenarioRunnerError, SporkScenarioConfig, SporkScenarioRunner};
 use crate::trace::{TraceBuffer, TraceEvent};
@@ -2791,11 +2794,57 @@ impl NativeTraceAnalysis {
 
     /// Checked task-order projection of the same capture.
     ///
-    /// This does not inject cancellation or recreate external inputs. Strict
-    /// replay still requires reconstructed task bodies and its own validation.
+    /// Cancellation-aware analysis also retains a checked cancellation annex,
+    /// including an empty one when no cancellation was observed. Task-order
+    /// analysis leaves that annex absent. Analysis never executes the schedule.
     #[must_use]
     pub const fn production_schedule(&self) -> &crate::trace::ProductionSchedule {
         &self.schedule
+    }
+}
+
+/// Admission failed before native archive replay could execute any Lab work.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum NativeArchiveReplayError {
+    /// Archive framing, checksum, evidence joins or resource limits failed.
+    #[error(transparent)]
+    Archive(#[from] crate::trace::capture::ScheduleCaptureArchiveError),
+    /// Incomplete task history or unsupported cancellation evidence.
+    #[error(transparent)]
+    Capture(#[from] crate::trace::ScheduleCaptureError),
+    /// The strict driver's source limits or runtime preconditions failed.
+    #[error(transparent)]
+    Admission(#[from] StrictProductionReplayError),
+}
+
+/// A strict replay receipt tied to the exact native archive it consumed.
+///
+/// Source counts describe the admitted capture even on early termination.
+/// Consult the driver report for actual progress, divergence and Lab checks.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct NativeArchiveReplayReport {
+    /// SHA-256 over the complete archive, including its checksum. This binds
+    /// the receipt to bytes for comparison, without authenticating their origin.
+    pub archive_sha256: [u8; 32],
+    /// Worker count recorded by the native runtime.
+    pub source_workers: usize,
+    /// Original event count including caller and region observations.
+    pub source_events: usize,
+    /// Witnessed cancellation requests, including effective escalations.
+    pub cancellation_requests: usize,
+    /// Captured checkpoint acknowledgements, including later cleanup polls.
+    pub cancellation_acknowledgements: usize,
+    /// The strict driver's exact termination and execution evidence.
+    pub report: StrictProductionReplayReport,
+}
+
+impl NativeArchiveReplayReport {
+    /// Whether the strict driver matched the source and passed its Lab checks.
+    #[must_use]
+    pub fn passed(&self) -> bool {
+        self.report.passed()
     }
 }
 
@@ -2821,12 +2870,51 @@ impl LabRuntime {
         capture: &crate::trace::ScheduleCaptureSnapshot,
         limits: NativeTraceAnalysisLimits,
     ) -> Result<NativeTraceAnalysis, NativeTraceAnalysisError> {
+        Self::analyze_native_projection(
+            capture,
+            limits,
+            crate::trace::ScheduleCaptureSnapshot::production_schedule,
+        )
+    }
+
+    /// Analyze a native capture and retain its checked cancellation schedule.
+    ///
+    /// The report preserves request attribution, cleanup budgets and the
+    /// originating task polls of checkpoint acknowledgements. Even a capture
+    /// with no requests must have authoritative terminal witnesses. Passing
+    /// the returned schedule to [`Self::run_production_schedule_strict`] enables
+    /// cancellation injection and observation checks in the reconstructed Lab.
+    ///
+    /// # Errors
+    /// Includes all [`Self::analyze_native_capture`] refusals and the stricter
+    /// publication, ordering and terminal checks of
+    /// [`crate::trace::ScheduleCaptureSnapshot::production_schedule_with_cancellation`].
+    /// A refusal never falls back to task-order analysis.
+    pub fn analyze_native_capture_with_cancellation(
+        capture: &crate::trace::ScheduleCaptureSnapshot,
+        limits: NativeTraceAnalysisLimits,
+    ) -> Result<NativeTraceAnalysis, NativeTraceAnalysisError> {
+        Self::analyze_native_projection(
+            capture,
+            limits,
+            crate::trace::ScheduleCaptureSnapshot::production_schedule_with_cancellation,
+        )
+    }
+
+    fn analyze_native_projection(
+        capture: &crate::trace::ScheduleCaptureSnapshot,
+        limits: NativeTraceAnalysisLimits,
+        project: fn(
+            &crate::trace::ScheduleCaptureSnapshot,
+        )
+            -> Result<crate::trace::ProductionSchedule, crate::trace::ScheduleCaptureError>,
+    ) -> Result<NativeTraceAnalysis, NativeTraceAnalysisError> {
         let dropped_events = capture.dropped_events();
         if dropped_events != 0 {
             return Err(crate::trace::ScheduleCaptureError::Truncated { dropped_events }.into());
         }
         limits.admit(capture.events().len())?;
-        let schedule = capture.production_schedule()?;
+        let schedule = project(capture)?;
         let source_events = capture.events().to_vec();
         let canonical = crate::trace::canonicalize(&source_events);
         let detector = crate::trace::RaceDetector::from_trace(&source_events);
@@ -2855,6 +2943,81 @@ impl LabRuntime {
     ) -> Result<NativeTraceAnalysis, NativeTraceAnalysisError> {
         let capture = crate::trace::ScheduleCaptureSnapshot::from_bytes(bytes, archive_limits)?;
         Self::analyze_native_capture(&capture, analysis_limits)
+    }
+
+    /// Open a bounded archive and analyze its full cancellation evidence.
+    ///
+    /// # Errors
+    /// Returns the archive decoder's errors or the same typed refusals as
+    /// [`Self::analyze_native_capture_with_cancellation`].
+    pub fn analyze_native_capture_archive_with_cancellation(
+        bytes: &[u8],
+        archive_limits: crate::trace::capture::ScheduleCaptureArchiveLimits,
+        analysis_limits: NativeTraceAnalysisLimits,
+    ) -> Result<NativeTraceAnalysis, NativeTraceAnalysisError> {
+        let capture = crate::trace::ScheduleCaptureSnapshot::from_bytes(bytes, archive_limits)?;
+        Self::analyze_native_capture_with_cancellation(&capture, analysis_limits)
+    }
+
+    /// Execute a bounded native archive on a fresh, reconstructed Lab.
+    ///
+    /// The archive ceilings bound raw evidence before projection. The strict
+    /// driver separately bounds projected events, spawns, dispatches, waits
+    /// and execution work. This path skips the pairwise diagnostic analysis.
+    /// Every execution checks cancellation, including its witnessed absence.
+    /// Incomplete cancellation evidence cannot authorize task-only replay.
+    ///
+    /// Recreate task bodies in spawn order and supply external inputs before
+    /// calling. A match verifies observed scheduling, readiness, cancellation
+    /// and terminal severity within the strict driver's scope. Compare return
+    /// values and external effects separately. Worker interleavings inside
+    /// polls, timer registrations and I/O values are not reconstructed.
+    ///
+    /// # Errors
+    /// Decoding, projection and admission errors leave the Lab untouched.
+    /// Divergence and budget exhaustion after admission produce a receipt.
+    /// As with [`Self::run_production_schedule_strict`], ordinary dispatch stays
+    /// paused until [`Self::discard_production_replay`] releases it.
+    ///
+    /// # Panics
+    /// User task and observer panics follow the strict driver's unwind rules.
+    pub fn run_native_capture_archive_strict(
+        &mut self,
+        bytes: &[u8],
+        archive_limits: crate::trace::capture::ScheduleCaptureArchiveLimits,
+        replay_limits: StrictProductionReplayLimits,
+    ) -> Result<NativeArchiveReplayReport, NativeArchiveReplayError> {
+        use crate::trace::replay::ProductionCancellationPhase;
+        use sha2::{Digest, Sha256};
+
+        let capture = crate::trace::ScheduleCaptureSnapshot::from_bytes(bytes, archive_limits)?;
+        let source_workers = capture.worker_count();
+        let source_events = capture.events().len();
+        let schedule = capture.production_schedule_with_cancellation()?;
+        drop(capture);
+        let events = schedule.cancellation_events().ok_or(
+            StrictProductionReplayError::InvalidProjection {
+                reason: "native archive replay requires checked cancellation evidence",
+            },
+        )?;
+        let mut cancellation_requests = 0;
+        let mut cancellation_acknowledgements = 0;
+        for event in events {
+            match event.phase() {
+                ProductionCancellationPhase::Request => cancellation_requests += 1,
+                ProductionCancellationPhase::Acknowledgement => cancellation_acknowledgements += 1,
+            }
+        }
+        let archive_sha256 = Sha256::digest(bytes).into();
+        let report = self.run_production_schedule_strict(&schedule, replay_limits)?;
+        Ok(NativeArchiveReplayReport {
+            archive_sha256,
+            source_workers,
+            source_events,
+            cancellation_requests,
+            cancellation_acknowledgements,
+            report,
+        })
     }
 }
 

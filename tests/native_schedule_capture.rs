@@ -9,12 +9,15 @@ use asupersync::lab::runtime::production_strict::{
     StrictProductionReplayError, StrictProductionReplayLimits, StrictProductionReplayReport,
     StrictProductionReplayTermination,
 };
-use asupersync::lab::{LabConfig, LabRuntime};
+use asupersync::lab::{
+    LabConfig, LabRuntime, NativeArchiveReplayError, NativeTraceAnalysisError,
+    NativeTraceAnalysisLimits,
+};
 use asupersync::runtime::{
     BrowserHostServices, JoinError, RootDrainOutcome, Runtime, RuntimeBuilder, TaskHandle,
 };
 use asupersync::time::{TimerDriverHandle, VirtualClock};
-use asupersync::trace::capture::ScheduleCaptureArchiveLimits;
+use asupersync::trace::capture::{ScheduleCaptureArchiveError, ScheduleCaptureArchiveLimits};
 use asupersync::trace::replay::ProductionCancellationPhase;
 use asupersync::trace::{
     CompactTaskId, ProductionSchedule, ProjectionError, ProjectionOptions, ScheduleCaptureError,
@@ -1019,6 +1022,7 @@ fn native_cancellation_escalation_before_repoll_survives_archive_and_strict_repl
             Err(JoinError::Cancelled(reason)) => assert_eq!(reason, shutdown),
             other => panic!("replayed task must retain strongest cancellation: {other:?}"),
         }
+        assert_archived_cancellation_replay(&snapshot, &shutdown, dispatches);
         eprintln!(
             "{}",
             serde_json::json!({
@@ -1036,6 +1040,79 @@ fn native_cancellation_escalation_before_repoll_survives_archive_and_strict_repl
         assert!(runtime.is_quiescent());
         assert!(runtime.shutdown_timeout(WATCHDOG));
     }
+}
+
+fn assert_archived_cancellation_replay(
+    snapshot: &ScheduleCaptureSnapshot,
+    expected: &CancelReason,
+    dispatches: usize,
+) {
+    use sha2::{Digest, Sha256};
+
+    let archive_limits = ScheduleCaptureArchiveLimits::default();
+    let archive = snapshot.to_bytes(archive_limits).unwrap();
+    let limits = NativeTraceAnalysisLimits::default();
+    let memory = LabRuntime::analyze_native_capture_with_cancellation(snapshot, limits).unwrap();
+    let reopened = LabRuntime::analyze_native_capture_archive_with_cancellation(
+        archive.as_bytes(),
+        archive_limits,
+        limits,
+    )
+    .unwrap();
+    assert_eq!(reopened.source_events(), snapshot.events());
+    assert_eq!(reopened.fingerprint(), memory.fingerprint());
+    let events = reopened
+        .production_schedule()
+        .cancellation_events()
+        .unwrap();
+    assert_eq!(events.len(), 5);
+    assert_eq!(
+        Some(events),
+        memory.production_schedule().cancellation_events()
+    );
+    assert_eq!(events[4].reason(), expected);
+    assert_eq!(events[4].task_poll_ordinal(), dispatches);
+    assert_eq!(events[4].cleanup_budget(), expected.cleanup_budget());
+
+    let mut lab = LabRuntime::new(LabConfig::new(0xCA12).max_steps(128));
+    let region = lab.state.create_root_region(Budget::INFINITE);
+    let (sender, receiver) = oneshot::channel::<()>();
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let (task, mut join) = lab
+        .state
+        .create_task(
+            region,
+            Budget::new(),
+            cancellation_receiver(
+                receiver,
+                None,
+                Arc::clone(&observed),
+                Arc::new(CancellationCleanupGate::default()),
+                Some(dispatches - 1),
+            ),
+        )
+        .unwrap();
+    lab.scheduler.lock().schedule(task, 0);
+    let receipt = lab
+        .run_native_capture_archive_strict(
+            archive.as_bytes(),
+            archive_limits,
+            StrictProductionReplayLimits::new(512, 8, 128, 256, 0),
+        )
+        .unwrap();
+    let digest: [u8; 32] = Sha256::digest(archive.as_bytes()).into();
+    assert_eq!(receipt.archive_sha256, digest);
+    assert_eq!(receipt.source_workers, snapshot.worker_count());
+    assert_eq!(receipt.source_events, snapshot.events().len());
+    assert_eq!(receipt.cancellation_requests, 3);
+    assert_eq!(receipt.cancellation_acknowledgements, 2);
+    assert_eq!(receipt.report.replay.steps_matched, dispatches);
+    assert!(receipt.passed(), "{receipt:?}");
+    assert_eq!(*observed.lock().unwrap(), vec![expected.clone(); 2]);
+    assert!(matches!(join.try_join(), Err(JoinError::Cancelled(reason)) if &reason == expected));
+    assert!(lab.is_quiescent());
+    assert!(lab.scheduler.lock().is_empty());
+    drop(sender);
 }
 
 fn wait_native_task_event(runtime: &Runtime, task: TaskId, kind: TraceEventKind) -> u64 {
@@ -1381,6 +1458,7 @@ fn native_handle_abort_inside_trace_builder_preserves_cancellation_and_refuses_r
                         .unwrap_err(),
                     "persisting a contended publication cannot restore missing authority"
                 );
+                assert_lost_witness_never_replays_as_task_order(&restored);
                 assert_native_root_drained(&runtime);
                 drop(sender);
                 assert!(runtime.shutdown_timeout(WATCHDOG));
@@ -1398,6 +1476,54 @@ fn native_handle_abort_inside_trace_builder_preserves_cancellation_and_refuses_r
     if let Err(payload) = result {
         std::panic::resume_unwind(payload);
     }
+}
+
+fn assert_lost_witness_never_replays_as_task_order(snapshot: &ScheduleCaptureSnapshot) {
+    let archive_limits = ScheduleCaptureArchiveLimits::default();
+    let archive = snapshot.to_bytes(archive_limits).unwrap();
+    let expected = snapshot
+        .production_schedule_with_cancellation()
+        .unwrap_err();
+    let analysis_limits = NativeTraceAnalysisLimits::default();
+    // The same capture remains admissible for the legacy diagnostic path.
+    let diagnostic = LabRuntime::analyze_native_capture(snapshot, analysis_limits).unwrap();
+    assert!(
+        diagnostic
+            .production_schedule()
+            .cancellation_events()
+            .is_none()
+    );
+    assert_eq!(
+        LabRuntime::analyze_native_capture_archive_with_cancellation(
+            archive.as_bytes(),
+            archive_limits,
+            analysis_limits,
+        )
+        .unwrap_err(),
+        NativeTraceAnalysisError::Capture(expected.clone()),
+    );
+    let mut lab = LabRuntime::new(LabConfig::new(77));
+    let region = lab.state.create_root_region(Budget::INFINITE);
+    let (task, join) = lab
+        .state
+        .create_task(region, Budget::INFINITE, async {})
+        .unwrap();
+    lab.scheduler.lock().schedule(task, 0);
+    assert_eq!(
+        lab.run_native_capture_archive_strict(
+            archive.as_bytes(),
+            archive_limits,
+            StrictProductionReplayLimits::new(4096, 8, 1024, 4096, 8),
+        )
+        .unwrap_err(),
+        NativeArchiveReplayError::Capture(expected),
+    );
+    assert_eq!(lab.steps(), 0);
+    assert!(lab.production_replay_boundary().is_none());
+    assert!(!join.is_finished());
+    lab.run_until_quiescent();
+    assert!(join.is_finished());
+    assert!(lab.is_quiescent());
 }
 
 async fn cancellation_blind_handle_value(
@@ -2254,6 +2380,77 @@ fn native_ring_capture_replays_poll_order_and_channel_values() {
             assert_eq!(lab, native, "Lab replay reproduces every stage's values");
         }
     }
+}
+
+#[test]
+fn native_archive_replay_refuses_before_installation_then_reports_the_first_divergence() {
+    let (snapshot, _) = capture_ring(2, false);
+    let limits = ScheduleCaptureArchiveLimits::default();
+    let archive = snapshot.to_bytes(limits).unwrap();
+    let bytes = archive.as_bytes();
+    let schedule = snapshot.production_schedule_with_cancellation().unwrap();
+    assert!(schedule.cancellation_events().unwrap().is_empty());
+    let first = schedule.steps().next().unwrap().0;
+    let replay = StrictProductionReplayLimits::new(4_096, 8, 1_024, 4_096, 8);
+    let mut lab = LabRuntime::new(LabConfig::new(96).max_steps(128));
+    let region = lab.state.create_root_region(Budget::INFINITE);
+    let mut handles = Vec::new();
+    for _ in 0..RING_STAGES {
+        let (task, handle) = lab
+            .state
+            .create_task(region, Budget::INFINITE, async {})
+            .unwrap();
+        lab.scheduler.lock().schedule(task, 0);
+        handles.push(handle);
+    }
+    let mut corrupt = bytes.to_vec();
+    *corrupt.last_mut().unwrap() ^= 1;
+    assert_eq!(
+        lab.run_native_capture_archive_strict(&corrupt, limits, replay)
+            .unwrap_err(),
+        NativeArchiveReplayError::Archive(ScheduleCaptureArchiveError::Integrity),
+    );
+    let mut short = limits;
+    short.max_bytes = bytes.len() - 1;
+    assert_eq!(
+        lab.run_native_capture_archive_strict(bytes, short, replay)
+            .unwrap_err(),
+        NativeArchiveReplayError::Archive(ScheduleCaptureArchiveError::Limit("bytes")),
+    );
+    let mut no_dispatches = replay;
+    no_dispatches.max_dispatches = 0;
+    assert!(matches!(
+        lab.run_native_capture_archive_strict(bytes, limits, no_dispatches),
+        Err(NativeArchiveReplayError::Admission(
+            StrictProductionReplayError::SourceLimit { resource: "dispatches", found, limit: 0 }
+        )) if found == schedule.summary().steps
+    ));
+    assert_eq!(lab.steps(), 0);
+    assert!(lab.production_replay_boundary().is_none());
+    assert!(handles.iter().all(|handle| !handle.is_finished()));
+    // All three refusals left this same Lab reusable. The replacement bodies
+    // now complete too early, so dispatch must pause before any sibling runs.
+    let receipt = lab
+        .run_native_capture_archive_strict(bytes, limits, replay)
+        .unwrap();
+    assert!(!receipt.passed());
+    assert_eq!(receipt.cancellation_requests, 0);
+    assert_eq!(receipt.cancellation_acknowledgements, 0);
+    assert_eq!(
+        receipt.report.termination,
+        StrictProductionReplayTermination::PollCompletionMismatch {
+            ordinal: first,
+            dispatch_index: 0,
+            expected_ready: false,
+        },
+    );
+    assert_eq!(receipt.report.replay.steps_matched, 1);
+    for (ordinal, handle) in handles.iter().enumerate() {
+        assert_eq!(handle.is_finished(), ordinal == first);
+    }
+    let _ = lab.discard_production_replay();
+    lab.run_until_quiescent();
+    assert!(lab.is_quiescent());
 }
 
 /// A captured ring participant parked on its first poll. Reconstructing the
