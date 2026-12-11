@@ -371,6 +371,63 @@ impl AdmittedNativeRemoteRuntime {
         })
     }
 
+    /// Immediately reserve a native invocation without a timer or queue entry.
+    ///
+    /// A successful reservation owns the same full transport buffer charge as
+    /// [`Self::reserve`], including when the declared input is empty. Aliases
+    /// share the authenticated peer's limits. Busy or queued work returns a
+    /// [`NativeRemoteAdmissionError::Queue`] refusal with the underlying active
+    /// quota or fairness reason. This never consumes a waiting slot, overtakes
+    /// an eligible ticket or opens a transport connection.
+    ///
+    /// As with a waited reservation, the committing context must independently
+    /// authorize publication. Dropping the unused reservation returns credit.
+    pub fn try_reserve(
+        &self,
+        cx: &Cx,
+        node: &NodeId,
+        input_bytes: usize,
+    ) -> Result<NativeRemoteReservation, NativeRemoteAdmissionError> {
+        let route = self.reservation_route(node, input_bytes)?;
+        let reservation = self
+            .domain
+            .executor
+            .try_reserve(cx, &route.peer, route.charge)?;
+        Ok(self.bind_reservation(node, input_bytes, reservation))
+    }
+
+    fn reservation_route(
+        &self,
+        node: &NodeId,
+        input_bytes: usize,
+    ) -> Result<&RoutePolicy, NativeRemoteAdmissionError> {
+        let route = self
+            .domain
+            .routes
+            .get(node)
+            .ok_or(NativeRemoteAdmissionError::UnknownRoute)?;
+        if input_bytes > route.max_input_bytes {
+            return Err(NativeRemoteAdmissionError::RequestTooLarge);
+        }
+        Ok(route)
+    }
+
+    fn bind_reservation(
+        &self,
+        node: &NodeId,
+        input_bytes: usize,
+        reservation: QueueReservation,
+    ) -> NativeRemoteReservation {
+        NativeRemoteReservation {
+            domain: Arc::clone(&self.domain),
+            node: node.clone(),
+            input_bytes,
+            credit: Arc::new(NativeRemoteCredit {
+                _reservation: reservation,
+            }),
+        }
+    }
+
     /// Reserve one invocation before materializing any owned request buffers.
     ///
     /// This uses the normal application class. With [`Self::new`], FIFO is per
@@ -406,27 +463,13 @@ impl AdmittedNativeRemoteRuntime {
         wait: Duration,
         priority: RemotePriority,
     ) -> Result<NativeRemoteReservation, NativeRemoteAdmissionError> {
-        let route = self
-            .domain
-            .routes
-            .get(node)
-            .ok_or(NativeRemoteAdmissionError::UnknownRoute)?;
-        if input_bytes > route.max_input_bytes {
-            return Err(NativeRemoteAdmissionError::RequestTooLarge);
-        }
+        let route = self.reservation_route(node, input_bytes)?;
         let reservation = self
             .domain
             .executor
             .reserve_with_priority(cx, &route.peer, route.charge, wait, priority)
             .await?;
-        Ok(NativeRemoteReservation {
-            domain: Arc::clone(&self.domain),
-            node: node.clone(),
-            input_bytes,
-            credit: Arc::new(NativeRemoteCredit {
-                _reservation: reservation,
-            }),
-        })
+        Ok(self.bind_reservation(node, input_bytes, reservation))
     }
 
     /// Stop admission and cancel live sessions. Pending and issued reservations

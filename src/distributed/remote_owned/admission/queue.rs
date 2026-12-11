@@ -472,6 +472,34 @@ impl RemoteExecutor {
         )
     }
 
+    /// Reserve active quota immediately, without a timer or a waiting ticket.
+    ///
+    /// Works on both immediate and queued executors. This uses the same
+    /// admission lock as [`Self::run`]. A same-peer waiter or any currently
+    /// eligible queued head takes precedence, including on prioritized queues.
+    /// In that case the refusal is [`RemoteAdmissionError::Queued`]. Otherwise
+    /// the underlying admission error identifies the exhausted quota.
+    ///
+    /// Checks the explicit caller's cancellation and masking state on both
+    /// sides of acquisition. No payload, child task or network operation is
+    /// needed. Consume the permit with [`RemoteReservation::run`] or drop it
+    /// to release both the global and peer charges.
+    pub fn try_reserve(
+        &self,
+        cx: &Cx,
+        node: &NodeId,
+        bytes: usize,
+    ) -> Result<RemoteReservation, RemoteReserveError> {
+        cx.checkpoint().map_err(|_| RemoteReserveError::Cancelled)?;
+        let permit = self.acquire(node, bytes)?;
+        cx.checkpoint().map_err(|_| RemoteReserveError::Cancelled)?;
+        Ok(RemoteReservation {
+            node: node.clone(),
+            bytes,
+            permit,
+        })
+    }
+
     /// Reserve active quota, waiting with independent count/byte bounds when full.
     ///
     /// Enrollment happens on first poll, before any task or network dispatch.

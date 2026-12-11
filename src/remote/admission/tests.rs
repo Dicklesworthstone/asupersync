@@ -155,25 +155,29 @@ fn attenuated_commit_refuses_before_native_registration_and_releases_credit() {
             ComputationSchemaRegistry::new().fingerprint(),
         );
         let charge = 16 * (4096 + 4) + 256 * 1024;
+        let alias = NodeId::new("peer-alias");
+        let peer_limits = NativeRemotePeerAdmissionLimits {
+            max_in_flight: 1,
+            max_buffer_bytes: charge,
+            max_input_bytes: 1,
+        };
         let admitted = AdmittedNativeRemoteRuntime::new(
             handle,
             origin,
-            [(
-                NativeRemoteRoute::new(node.clone(), hello, client),
-                NativeRemotePeerAdmissionLimits {
-                    max_in_flight: 1,
-                    max_buffer_bytes: charge,
-                    max_input_bytes: 1,
-                },
-            )],
+            [node.clone(), alias.clone()].map(|destination| {
+                (
+                    NativeRemoteRoute::new(destination, hello.clone(), client.clone()),
+                    peer_limits,
+                )
+            }),
             NativeRemoteAdmissionLimits {
-                max_routes: 1,
-                max_in_flight: 1,
-                max_buffer_bytes: charge,
+                max_routes: 2,
+                max_in_flight: 2,
+                max_buffer_bytes: 2 * charge,
                 max_waiters: 0,
                 max_waiters_per_peer: 0,
             },
-            NativeRemoteRuntimeConfig::new().with_max_in_flight(1),
+            NativeRemoteRuntimeConfig::new().with_max_in_flight(2),
         )
         .unwrap();
         let restricted = {
@@ -192,6 +196,18 @@ fn attenuated_commit_refuses_before_native_registration_and_releases_credit() {
             .unwrap();
         assert_eq!(admitted.usage().in_flight, 1);
         assert_eq!(admitted.peer_usage(&node).unwrap().buffer_bytes, charge);
+        // Even a zero-length request to a different route has to acquire
+        // the same pinned peer's credit. Global capacity is still available.
+        assert!(matches!(
+            admitted.try_reserve(&cx, &alias, 0),
+            Err(NativeRemoteAdmissionError::Queue(
+                RemoteReserveError::Admission(
+                    crate::distributed::remote_owned::RemoteAdmissionError::PeerInFlight
+                )
+            ))
+        ));
+        assert_eq!(admitted.peer_usage(&alias), admitted.peer_usage(&node));
+        assert_eq!(admitted.usage().waiters, 0);
         assert!(matches!(
             reservation.commit(
                 &restricted,
@@ -216,12 +232,32 @@ fn attenuated_commit_refuses_before_native_registration_and_releases_credit() {
             );
             assert!(state.active.is_empty(), "no native driver was admitted");
         }
-        let reused = admitted
-            .reserve(&cx, &node, 1, Duration::from_secs(1))
-            .await
-            .unwrap();
+        assert!(matches!(
+            admitted.try_reserve(&cx, &alias, 2),
+            Err(NativeRemoteAdmissionError::RequestTooLarge)
+        ));
+        let reused = admitted.try_reserve(&cx, &alias, 0).unwrap();
         assert_eq!(admitted.usage().buffer_bytes, charge);
-        drop(reused);
+        assert!(matches!(
+            reused.commit(
+                &cx,
+                &ComputationName::new("echo"),
+                &[1],
+                Duration::from_secs(1)
+            ),
+            Err(NativeRemoteAdmissionError::InputLength)
+        ));
+        assert_eq!(admitted.usage(), NativeRemoteAdmissionUsage::default());
+        drop(admitted.try_reserve(&cx, &node, 1).unwrap());
+        assert!(admitted.begin_drain());
+        assert!(matches!(
+            admitted.try_reserve(&cx, &alias, 0),
+            Err(NativeRemoteAdmissionError::Queue(
+                RemoteReserveError::Admission(
+                    crate::distributed::remote_owned::RemoteAdmissionError::Closed
+                )
+            ))
+        ));
         assert_eq!(admitted.usage(), NativeRemoteAdmissionUsage::default());
     });
 }

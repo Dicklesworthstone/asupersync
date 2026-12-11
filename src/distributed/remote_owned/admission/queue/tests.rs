@@ -62,6 +62,114 @@ fn ready<F: Future>(future: Pin<&mut F>) -> F::Output {
 }
 
 #[test]
+fn try_reserve_works_without_a_timer_or_queue_and_rolls_back_every_refusal() {
+    let cx = Cx::new_with_drivers(
+        RegionId::new_for_test(0, 1),
+        TaskId::new_for_test(0, 1),
+        Budget::INFINITE,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+    assert!(cx.timer_driver().is_none());
+    let alpha = NodeId::new("alpha");
+    let beta = NodeId::new("beta");
+    let executor = RemoteExecutor::new(
+        RemoteAdmissionLimits {
+            max_peers: 2,
+            max_in_flight: 2,
+            max_input_bytes: 8,
+        },
+        [alpha.clone(), beta.clone()].map(|node| {
+            (
+                node,
+                RemotePeerLimits {
+                    max_in_flight: 1,
+                    max_input_bytes: 8,
+                    max_request_bytes: 8,
+                },
+            )
+        }),
+    )
+    .unwrap();
+    let first = executor.try_reserve(&cx, &alpha, 8).unwrap();
+    assert_eq!(first.input_bytes(), 8);
+    for (node, bytes, expected) in [
+        (&alpha, 0, RemoteAdmissionError::PeerInFlight),
+        (&beta, 1, RemoteAdmissionError::TotalBytes),
+        (&beta, 9, RemoteAdmissionError::RequestBytes),
+    ] {
+        assert!(matches!(
+            executor.try_reserve(&cx, node, bytes),
+            Err(RemoteReserveError::Admission(error)) if error == expected
+        ));
+    }
+    assert_eq!(
+        executor.usage(),
+        RemoteAdmissionUsage {
+            in_flight: 1,
+            input_bytes: 8
+        }
+    );
+    assert_eq!(
+        executor.peer_usage(&beta),
+        Some(RemoteAdmissionUsage::default())
+    );
+    let empty = executor.try_reserve(&cx, &beta, 0).unwrap();
+    assert_eq!(executor.usage().in_flight, 2);
+    drop((first, empty));
+    cx.cancel_with(CancelKind::User, Some("no dispatch"));
+    assert!(matches!(
+        executor.try_reserve(&cx, &alpha, 8),
+        Err(RemoteReserveError::Cancelled)
+    ));
+    assert!(cx.inner.read().cancel_acknowledged);
+    assert!(cx.inner.read().cancel_waker_registrations.is_empty());
+    assert_eq!(executor.usage(), RemoteAdmissionUsage::default());
+    assert_eq!(executor.queue_usage(), RemoteQueueUsage::default());
+}
+
+#[test]
+fn try_reserve_respects_parked_heads_and_never_enrolls_a_waiter() {
+    let (cx, _, timer) = context();
+    let alpha = NodeId::new("alpha");
+    let beta = NodeId::new("beta");
+    let executor = executor(2, 1, queue_limits());
+    let held = executor.try_reserve(&cx, &alpha, 16).unwrap();
+    let mut waiting = Box::pin(executor.reserve(&cx, &alpha, 32, WAIT));
+    assert!(poll(waiting.as_mut()).is_pending());
+    let before = executor.queue_usage();
+    assert_eq!(before.waiters, 1);
+    assert!(matches!(
+        executor.try_reserve(&cx, &alpha, 0),
+        Err(RemoteReserveError::Admission(RemoteAdmissionError::Queued))
+    ));
+    let independent = executor.try_reserve(&cx, &beta, 1).unwrap();
+    drop((independent, held));
+    // The peer head became feasible but has not yet received its wake poll.
+    // A new request on a different peer cannot steal its bytes.
+    assert!(matches!(
+        executor.try_reserve(&cx, &beta, 64),
+        Err(RemoteReserveError::Admission(RemoteAdmissionError::Queued))
+    ));
+    assert_eq!(executor.queue_usage(), before);
+    assert_eq!(timer.pending_count(), 1);
+    let admitted = ready(waiting.as_mut()).unwrap();
+    assert_eq!(admitted.input_bytes(), 32);
+    assert!(executor.close_admission());
+    assert!(matches!(
+        executor.try_reserve(&cx, &beta, 1),
+        Err(RemoteReserveError::Admission(RemoteAdmissionError::Closed))
+    ));
+    drop(admitted);
+    assert!(timer.is_empty());
+    assert_eq!(executor.usage(), RemoteAdmissionUsage::default());
+    assert_eq!(executor.queue_usage(), RemoteQueueUsage::default());
+}
+
+#[test]
 fn immediate_reservation_is_one_active_charge_until_dropped() {
     let (cx, _, timer) = context();
     let executor = executor(1, 1, queue_limits());
