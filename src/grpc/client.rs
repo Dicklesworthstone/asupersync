@@ -3171,17 +3171,17 @@ impl NativeUnaryAccumulator {
     fn observe_headers(&mut self, headers: Vec<Header>, end_stream: bool) -> Result<(), Status> {
         // Bound the entire call before retaining names/values or decoding
         // binary fields. A per-block H2 limit alone does not bound a sequence
-        // of informational responses. Header::size uses H2's name+value+32
-        // accounting, including an allowance for each retained field.
-        let metadata_bytes = headers
-            .iter()
-            .try_fold(self.metadata_bytes, |used, header| {
-                used.checked_add(header.size())
-            })
-            .filter(|used| *used <= MAX_NATIVE_UNARY_METADATA_BYTES)
-            .ok_or_else(|| {
-                Status::resource_exhausted("gRPC unary response metadata exceeds its byte limit")
-            })?;
+        // of informational responses. Preflight every expanded binary entry
+        // before publishing any part of this field section to the accumulator.
+        let mut metadata_bytes = self.metadata_bytes;
+        for header in &headers {
+            super::native_stream::charge_response_field(
+                &mut metadata_bytes,
+                &header.name,
+                &header.value,
+                MAX_NATIVE_UNARY_METADATA_BYTES,
+            )?;
+        }
 
         // Compression belongs to the initial final response headers. Retaining
         // a replacement from trailers (or a second initial field) would let a
@@ -3320,20 +3320,9 @@ impl NativeUnaryAccumulator {
             if name.starts_with(':') || name.eq_ignore_ascii_case("te") {
                 continue;
             }
-            let inserted = if name.ends_with("-bin") {
-                let decoded = base64::engine::general_purpose::STANDARD
-                    .decode(&value)
-                    .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(&value))
-                    .map_err(|_| {
-                        Status::internal(format!(
-                            "binary response metadata '{name}' is not valid base64"
-                        ))
-                    })?;
-                self.metadata.insert_bin(name, Bytes::from(decoded))
-            } else {
-                self.metadata.insert(name, value)
-            };
-            if !inserted {
+            if name.ends_with("-bin") {
+                super::native_stream::insert_binary_metadata(&mut self.metadata, &name, &value)?;
+            } else if !self.metadata.insert(name, value) {
                 return Err(Status::internal("gRPC response contains invalid metadata"));
             }
         }

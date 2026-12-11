@@ -122,22 +122,11 @@ impl ResponseHead {
                     return Err(Status::internal("connection-specific response metadata"));
                 }
                 _ => {
+                    charge_response_field(&mut retained, &name, &value, self.limit)?;
                     if name.ends_with("-bin") {
-                        // Intermediaries may comma-join binary metadata. Preserve
-                        // every value, including an explicitly empty value. Each
-                        // becomes an owned entry, so bound the repeated name and
-                        // entry overhead before cloning or decoding the value.
-                        for value in value.split(',') {
-                            charge_metadata(&mut retained, &name, value, self.limit)?;
-                            if !metadata.insert_bin(name.clone(), decode_binary(value.trim())?) {
-                                return Err(Status::internal("invalid binary response metadata"));
-                            }
-                        }
-                    } else {
-                        charge_metadata(&mut retained, &name, &value, self.limit)?;
-                        if !metadata.insert(name, value) {
-                            return Err(Status::internal("invalid response metadata"));
-                        }
+                        insert_binary_metadata(&mut metadata, &name, &value)?;
+                    } else if !metadata.insert(name, value) {
+                        return Err(Status::internal("invalid response metadata"));
                     }
                 }
             }
@@ -213,6 +202,39 @@ impl ResponseHead {
         }
         Ok(())
     }
+}
+
+// An intermediary can fold multiple binary values into one field. Charge
+// the repeated name and entry overhead for every retained value, including
+// empty ones. The reserved status details field is always a singleton.
+pub(crate) fn charge_response_field(
+    total: &mut usize,
+    name: &str,
+    value: &str,
+    limit: usize,
+) -> Result<(), Status> {
+    if name.ends_with("-bin") && !name.eq_ignore_ascii_case("grpc-status-details-bin") {
+        for part in value.split(',') {
+            charge_metadata(total, name, part, limit)?;
+        }
+        Ok(())
+    } else {
+        charge_metadata(total, name, value, limit)
+    }
+}
+
+// Both response paths preflight the full expanded field before retaining it.
+pub(crate) fn insert_binary_metadata(
+    metadata: &mut Metadata,
+    name: &str,
+    value: &str,
+) -> Result<(), Status> {
+    for part in value.split(',') {
+        if !metadata.insert_bin(name, decode_binary(part.trim())?) {
+            return Err(Status::internal("invalid binary response metadata"));
+        }
+    }
+    Ok(())
 }
 
 fn charge_metadata(total: &mut usize, name: &str, value: &str, limit: usize) -> Result<(), Status> {

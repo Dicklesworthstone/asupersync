@@ -880,6 +880,63 @@ fn sized_unary_headers(mut headers: Vec<Header>, padding_key: &str) -> Vec<Heade
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn native_unary_counts_expanded_binary_fields_across_headers_and_trailers() {
+    // The complete initial block leaves one block's worth of aggregate
+    // allowance. A single comma-separated field expands to three entries.
+    for excess in [0, 1] {
+        let mut accumulator = NativeUnaryAccumulator::new(1024);
+        accumulator
+            .observe_headers(
+                sized_unary_headers(
+                    vec![
+                        Header::new(":status", "200"),
+                        Header::new("content-type", "application/grpc"),
+                        Header::new("x-proof-bin", "YQ=="),
+                    ],
+                    "x-initial",
+                ),
+                false,
+            )
+            .unwrap();
+        let before = accumulator.metadata_bytes;
+        let status = Header::new("grpc-status", "0");
+        let expanded = ["Yg", "", "Yw=="]
+            .iter()
+            .map(|part| Header::new("x-proof-bin", *part).size())
+            .sum::<usize>();
+        let padding = MAX_NATIVE_UNARY_METADATA_BYTES - before - status.size() - expanded
+            - Header::new("x-pad", "").size();
+        let trailers = vec![
+            status,
+            Header::new("x-pad", "v".repeat(padding + excess)),
+            Header::new("x-proof-bin", "Yg,,Yw=="),
+        ];
+        let result = accumulator.observe_headers(trailers, true);
+        if excess != 0 {
+            assert_eq!(result.unwrap_err().code(), Code::ResourceExhausted);
+            assert_eq!(accumulator.metadata_bytes, before);
+            assert!(accumulator.grpc_status.is_none());
+            assert!(accumulator.metadata.get("x-pad").is_none());
+            assert_eq!(accumulator.metadata.len(), 2);
+            continue;
+        }
+        result.unwrap();
+        assert_eq!(accumulator.metadata_bytes, MAX_NATIVE_UNARY_METADATA_BYTES);
+        let response = accumulator.finish().unwrap();
+        let values: Vec<_> = response
+            .metadata
+            .iter()
+            .filter_map(|(name, value)| match value {
+                MetadataValue::Binary(bytes) if name == "x-proof-bin" => Some(bytes.as_ref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(values, [b"a".as_slice(), b"b", b"", b"c"]);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn native_unary_metadata_budget_preserves_full_initial_and_trailing_blocks() {
     let mut accumulator = NativeUnaryAccumulator::new(1024);
     accumulator

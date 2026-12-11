@@ -194,7 +194,7 @@ impl Peer {
             vec![
                 Header::new("grpc-status", "0"),
                 Header::new("x-terminal", "verified"),
-                Header::new("x-reply-bin", "AAEC"),
+                Header::new("x-reply-bin", "AQ==, ,AAEC"),
             ],
         );
     }
@@ -522,9 +522,15 @@ fn shared_unary_multiplexes_out_of_order_and_preserves_codecs_and_metadata() {
                 assert!(
                     matches!(response.metadata().get("x-terminal"), Some(MetadataValue::Ascii(value)) if value == "verified")
                 );
-                assert!(
-                    matches!(response.metadata().get("x-reply-bin"), Some(MetadataValue::Binary(value)) if value.as_ref() == &[0, 1, 2])
-                );
+                let values: Vec<_> = response
+                    .metadata()
+                    .iter()
+                    .filter_map(|(name, value)| match value {
+                        MetadataValue::Binary(bytes) if name == "x-reply-bin" => Some(bytes.as_ref()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(values, [&[1_u8][..], &[], &[0, 1, 2]]);
             }
             assert_eq!(calls.load(Ordering::SeqCst), 4);
             assert!(!session.is_closed());
@@ -615,6 +621,8 @@ enum BadReply {
     WebContentType,
     DuplicateContentType,
     TrailerContentType,
+    MalformedJoinedBinary,
+    JoinedStatusDetails,
     ExtraMessage,
     TruncatedMessage,
     InvalidCompressionFlag,
@@ -639,6 +647,8 @@ fn shared_unary_validates_terminal_status_and_reuses_client_after_framing_errors
         BadReply::WebContentType,
         BadReply::DuplicateContentType,
         BadReply::TrailerContentType,
+        BadReply::MalformedJoinedBinary,
+        BadReply::JoinedStatusDetails,
         BadReply::ExtraMessage,
         BadReply::TruncatedMessage,
         BadReply::InvalidCompressionFlag,
@@ -680,6 +690,12 @@ fn shared_unary_validates_terminal_status_and_reuses_client_after_framing_errors
                 BadReply::TrailerContentType => {
                     headers[1] = Header::new("content-type", "text/plain");
                     trailers.push(Header::new("content-type", "application/grpc"));
+                }
+                BadReply::MalformedJoinedBinary => {
+                    trailers.push(Header::new("x-proof-bin", "AQ==,???,Ag"));
+                }
+                BadReply::JoinedStatusDetails => {
+                    trailers.push(Header::new("grpc-status-details-bin", "AQ==,Ag=="));
                 }
                 BadReply::ExtraMessage => {
                     body = Bytes::from([framed(b"a").as_ref(), framed(b"b").as_ref()].concat());
