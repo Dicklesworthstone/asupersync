@@ -227,7 +227,7 @@ fn charge_metadata(total: &mut usize, name: &str, value: &str, limit: usize) -> 
     Ok(())
 }
 
-fn valid_content_type(value: &str) -> bool {
+pub(crate) fn valid_content_type(value: &str) -> bool {
     let value = value.split(';').next().unwrap_or_default().trim();
     value.eq_ignore_ascii_case("application/grpc")
         || value

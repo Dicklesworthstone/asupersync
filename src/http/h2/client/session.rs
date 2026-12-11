@@ -207,6 +207,17 @@ impl Http2SessionRequestBuilder {
         self.send_response(cx, ResponseMode::Buffered).await?.result
     }
 
+    /// Keep the final HEADERS frame's END_STREAM bit for protocols with a
+    /// trailers-only response. An empty body can also come from an empty DATA
+    /// frame or an empty trailing field section, so it cannot supply this bit.
+    pub(crate) async fn send_with_header_boundary(
+        self,
+        cx: &Cx,
+    ) -> Result<(Http2Response, bool), Http2ClientError> {
+        let completed = self.send_response(cx, ResponseMode::Buffered).await?;
+        Ok((completed.result?, completed.headers_end_stream))
+    }
+
     /// Return final response headers without buffering the complete body.
     ///
     /// The session driver continues both the buffered upload and response
@@ -386,6 +397,7 @@ struct PendingRequest {
 
 struct Completed {
     result: Result<Http2Response, Http2ClientError>,
+    headers_end_stream: bool,
     // A completed, unobserved response still occupies bounded admission.
     _credit: Option<OwnedSemaphorePermit>,
     #[cfg(feature = "http2-streaming")]
@@ -431,7 +443,15 @@ impl PendingRequest {
         self.control.check(task).err()
     }
 
-    fn complete(mut self, result: Result<Http2Response, Http2ClientError>) {
+    fn complete(self, result: Result<Http2Response, Http2ClientError>) {
+        self.complete_with_boundary(result, false);
+    }
+
+    fn complete_with_boundary(
+        mut self,
+        result: Result<Http2Response, Http2ClientError>,
+        headers_end_stream: bool,
+    ) {
         #[cfg(feature = "http2-streaming")]
         let streaming = self.streaming.take();
         #[cfg(feature = "http2-streaming")]
@@ -444,7 +464,9 @@ impl PendingRequest {
         // Result publication must not be vetoed by the failed request's Cx.
         if let Some(sender) = self.sender.take() {
             let _ = sender.send_blocking(Completed {
-                result, _credit: self.credit.take(),
+                result,
+                headers_end_stream,
+                _credit: self.credit.take(),
                 #[cfg(feature = "http2-streaming")]
                 body: None,
                 #[cfg(feature = "http2-streaming")]
@@ -464,7 +486,11 @@ impl PendingRequest {
             trailers: Vec::new(), body: Bytes::new(),
         };
         let _ = sender.send_blocking(Completed {
-            result: Ok(head), _credit: None, body: Some(body), _streaming_credit: None,
+            result: Ok(head),
+            headers_end_stream: end_stream,
+            _credit: None,
+            body: Some(body),
+            _streaming_credit: None,
         });
     }
 }
@@ -874,7 +900,6 @@ where T: AsyncRead + AsyncWrite + Unpin,
             // stream. Its HPACK and flow-control bookkeeping already ran.
             return;
         };
-        #[cfg(feature = "http2-streaming")]
         let had_final_headers = active.response.response.status != 0;
         let result = if let Some(error) = active.pending.stop(task) {
             Err(error)
@@ -909,7 +934,12 @@ where T: AsyncRead + AsyncWrite + Unpin,
                     // the reset; Connection discards later queued stream DATA.
                     conn.connection.reset_stream(id, ErrorCode::Cancel);
                 }
-                active.pending.complete(Ok(active.response.response));
+                // A successful transition from no final headers directly to
+                // complete is precisely a final HEADERS carrying END_STREAM.
+                active.pending.complete_with_boundary(
+                    Ok(active.response.response),
+                    !had_final_headers,
+                );
             }
             Err(error) => self.finish_stream(id, Err(error), true),
         }

@@ -115,14 +115,21 @@ impl<C: Codec> GrpcClient<C> {
             if let Some(timeout) = effective_native_call_timeout(&metadata) {
                 call = call.timeout(timeout);
             }
-            let response = deadline
-                .run(async { call.send(cx).await.map_err(session_status) })
+            let (response, headers_end_stream) = deadline
+                .run(async {
+                    call.send_with_header_boundary(cx)
+                        .await
+                        .map_err(session_status)
+                })
                 .await?;
             super::super::native_stream::check_cancellation(cx)?;
             deadline.check()?;
 
-            let response =
-                session_unary_response(response, self.channel.config.max_recv_message_size)?;
+            let response = session_unary_response(
+                response,
+                headers_end_stream,
+                self.channel.config.max_recv_message_size,
+            )?;
             if let Some(encoding) = response.grpc_encoding.as_deref() {
                 let selected = CompressionEncoding::from_header_value(encoding)
                     .ok_or_else(|| Status::internal("unsupported gRPC response encoding"))?;
@@ -600,6 +607,7 @@ fn validate_session_compression(metadata: &Metadata, config: &ChannelConfig) -> 
 /// field sections, Content-Length, END_STREAM, and the per-request byte cap.
 fn session_unary_response(
     response: Http2Response,
+    headers_end_stream: bool,
     max_message_size: usize,
 ) -> Result<NativeUnaryWireResponse, Status> {
     let mut accumulator = NativeUnaryAccumulator::new(max_message_size);
@@ -610,9 +618,9 @@ fn session_unary_response(
     }
     let mut headers = response.headers;
     headers.insert(0, Header::new(":status", response.status.to_string()));
-    accumulator.observe_headers(headers)?;
+    accumulator.observe_headers(headers, headers_end_stream)?;
     if !response.trailers.is_empty() {
-        accumulator.observe_headers(response.trailers)?;
+        accumulator.observe_headers(response.trailers, true)?;
     }
     // finish() validates terminal status and metadata independently of DATA.
     // Keep the owned HTTP body intact instead of copying it into the legacy

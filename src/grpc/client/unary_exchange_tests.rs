@@ -551,7 +551,10 @@ fn terminal_data_does_not_wait_for_its_connection_window_update() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let channel = channel(&listener, 64 * 1024, None).await;
         let payload = vec![93; 40 * 1024];
-        let mut io = ScriptIo::new(vec![(1, response(1, &payload, 16_384, true))]);
+        // Keep the final WINDOW_UPDATE blocked but deliver a valid gRPC
+        // result in terminal trailers. The early-status variant below must
+        // never be mistaken for this successful exchange.
+        let mut io = ScriptIo::new(vec![(1, response(1, &payload, 16_384, false))]);
         io.require_request_end = true;
         io.block_controls_after_read = true;
         let evidence = seed(&channel, io);
@@ -561,11 +564,44 @@ fn terminal_data_does_not_wait_for_its_connection_window_update() {
         .unwrap();
         assert_eq!(reply.get_ref().as_ref(), payload.as_slice());
         let evidence = lock_unpoisoned(&evidence);
-        assert!(evidence.blocked_writes > 0, "terminal DATA queued a WINDOW_UPDATE");
+        assert!(evidence.blocked_writes > 0, "response DATA queued a WINDOW_UPDATE");
         assert_eq!(complete_requests(&evidence.written), vec![(1, framed(b"get receipt"))]);
         assert_eq!(evidence.drops, 1);
         assert_eq!(pool_len(&channel), 0);
         no_dial(&listener);
+    }));
+    assert!(runtime.shutdown_timeout(WATCHDOG));
+}
+
+#[test]
+fn early_status_followed_by_data_fin_never_succeeds_or_reenters_the_pool() {
+    let runtime = runtime(1);
+    runtime.block_on(Box::pin(async {
+        let owner = Cx::current().unwrap();
+        for balanced in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let channel = channel(&listener, 1024, None).await;
+            let mut io = ScriptIo::new(vec![(1, response(1, b"unconfirmed", 16_384, true))]);
+            io.require_request_end = true;
+            let evidence = seed(&channel, io);
+            let error = finish_scripted(call(
+                channel.clone(),
+                &owner,
+                balanced,
+                Bytes::from_static(b"mutation"),
+            ))
+            .unwrap_err();
+            assert_eq!(error.code(), Code::Internal);
+            assert!(error.message().contains("before terminal trailers"));
+            let evidence = lock_unpoisoned(&evidence);
+            assert_eq!(
+                complete_requests(&evidence.written),
+                vec![(1, framed(b"mutation"))]
+            );
+            assert_eq!(evidence.drops, 1);
+            assert_eq!(pool_len(&channel), 0);
+            no_dial(&listener);
+        }
     }));
     assert!(runtime.shutdown_timeout(WATCHDOG));
 }

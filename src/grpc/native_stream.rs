@@ -72,7 +72,7 @@ use std::time::Duration;
 
 mod response;
 pub(crate) use response::ResponseHead;
-pub(crate) use response::http_fallback;
+pub(crate) use response::{http_fallback, valid_content_type};
 mod connect;
 pub(crate) use connect::DialedStream;
 pub use connect::NativeStreamEndpoint;

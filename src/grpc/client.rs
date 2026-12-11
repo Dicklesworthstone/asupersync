@@ -3130,7 +3130,7 @@ impl NativeUnaryAccumulator {
                 headers,
                 end_stream,
             } if received_stream == stream_id => {
-                self.observe_headers(headers)?;
+                self.observe_headers(headers, end_stream)?;
                 self.stream_ended |= end_stream;
             }
             ReceivedFrame::Data {
@@ -3168,7 +3168,7 @@ impl NativeUnaryAccumulator {
         Ok(())
     }
 
-    fn observe_headers(&mut self, headers: Vec<Header>) -> Result<(), Status> {
+    fn observe_headers(&mut self, headers: Vec<Header>, end_stream: bool) -> Result<(), Status> {
         // Bound the entire call before retaining names/values or decoding
         // binary fields. A per-block H2 limit alone does not bound a sequence
         // of informational responses. Header::size uses H2's name+value+32
@@ -3203,11 +3203,34 @@ impl NativeUnaryAccumulator {
                 "gRPC unary response exceeds its informational-header limit",
             ));
         }
+        // Only terminal trailers or a single trailers-only response can
+        // carry status. Never let an early OK turn a later DATA FIN into
+        // success, or let an initial error replace the real terminal result.
+        if informational && end_stream {
+            return Err(Status::internal(
+                "informational gRPC response ended the stream",
+            ));
+        }
+        if !initial_headers && !end_stream {
+            return Err(Status::internal("gRPC trailers must end the stream"));
+        }
+        if !end_stream
+            && headers.iter().any(|header| {
+                header.name.eq_ignore_ascii_case("grpc-status")
+                    || header.name.eq_ignore_ascii_case("grpc-message")
+                    || header.name.eq_ignore_ascii_case("grpc-status-details-bin")
+            })
+        {
+            return Err(Status::internal(
+                "gRPC status appeared before terminal trailers",
+            ));
+        }
         self.metadata_bytes = metadata_bytes;
         if informational {
             self.informational_responses += 1;
         }
 
+        let mut seen_content_type = false;
         for Header { name, value } in headers {
             if name == ":status" {
                 let status = value
@@ -3223,8 +3246,13 @@ impl NativeUnaryAccumulator {
                 continue;
             }
             if name.eq_ignore_ascii_case("content-type") {
-                self.content_type_valid =
-                    value.to_ascii_lowercase().starts_with("application/grpc");
+                if !initial_headers || seen_content_type {
+                    return Err(Status::internal("duplicate or trailing gRPC content-type"));
+                }
+                seen_content_type = true;
+                if !informational {
+                    self.content_type_valid = super::native_stream::valid_content_type(&value);
+                }
                 continue;
             }
             if name.eq_ignore_ascii_case("grpc-encoding") {
@@ -3251,6 +3279,9 @@ impl NativeUnaryAccumulator {
                     return Err(Status::internal(
                         "gRPC response contains duplicate grpc-status",
                     ));
+                }
+                if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return Err(Status::internal("gRPC response has malformed grpc-status"));
                 }
                 let raw = value
                     .parse::<i32>()

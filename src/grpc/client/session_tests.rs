@@ -607,7 +607,14 @@ enum BadReply {
     MissingStatus,
     MissingMessage,
     DuplicateStatus,
+    EarlyStatus,
+    EarlyErrorEmptyData,
+    EarlyMessage,
+    SignedStatus,
     WrongContentType,
+    WebContentType,
+    DuplicateContentType,
+    TrailerContentType,
     ExtraMessage,
     TruncatedMessage,
     InvalidCompressionFlag,
@@ -624,7 +631,14 @@ fn shared_unary_validates_terminal_status_and_reuses_client_after_framing_errors
         BadReply::MissingStatus,
         BadReply::MissingMessage,
         BadReply::DuplicateStatus,
+        BadReply::EarlyStatus,
+        BadReply::EarlyErrorEmptyData,
+        BadReply::EarlyMessage,
+        BadReply::SignedStatus,
         BadReply::WrongContentType,
+        BadReply::WebContentType,
+        BadReply::DuplicateContentType,
+        BadReply::TrailerContentType,
         BadReply::ExtraMessage,
         BadReply::TruncatedMessage,
         BadReply::InvalidCompressionFlag,
@@ -644,9 +658,28 @@ fn shared_unary_validates_terminal_status_and_reuses_client_after_framing_errors
             match case {
                 BadReply::MissingStatus => trailers.clear(),
                 BadReply::MissingMessage => body = Bytes::new(),
-                BadReply::DuplicateStatus => headers.push(Header::new("grpc-status", "0")),
+                BadReply::DuplicateStatus => trailers.push(Header::new("grpc-status", "0")),
+                BadReply::EarlyStatus => {
+                    headers.push(Header::new("grpc-status", "0"));
+                    trailers.clear();
+                }
+                BadReply::EarlyErrorEmptyData => {
+                    headers.push(Header::new("grpc-status", "7"));
+                }
+                BadReply::EarlyMessage => headers.push(Header::new("grpc-message", "premature")),
+                BadReply::SignedStatus => trailers[0] = Header::new("grpc-status", "+0"),
                 BadReply::WrongContentType => {
                     headers[1] = Header::new("content-type", "text/plain");
+                }
+                BadReply::WebContentType => {
+                    headers[1] = Header::new("content-type", "application/grpc-web");
+                }
+                BadReply::DuplicateContentType => {
+                    headers.push(Header::new("content-type", "application/grpc"));
+                }
+                BadReply::TrailerContentType => {
+                    headers[1] = Header::new("content-type", "text/plain");
+                    trailers.push(Header::new("content-type", "application/grpc"));
                 }
                 BadReply::ExtraMessage => {
                     body = Bytes::from([framed(b"a").as_ref(), framed(b"b").as_ref()].concat());
@@ -680,7 +713,15 @@ fn shared_unary_validates_terminal_status_and_reuses_client_after_framing_errors
                     body = Bytes::new();
                 }
             }
-            peer.reply(id, headers, body, trailers);
+            if matches!(case, BadReply::EarlyErrorEmptyData) {
+                // This buffers to exactly the same body and trailer values
+                // as a legal trailers-only response. Only the wire flag differs.
+                peer.connection.send_headers(id, headers, false).unwrap();
+                peer.connection.send_data(id, Bytes::new(), true).unwrap();
+                peer.flush();
+            } else {
+                peer.reply(id, headers, body, trailers);
+            }
             // A failed RPC must not retire the shared connection or poison
             // framing for the next call made by the same typed client.
             let next = peer.requests(1).pop().unwrap();

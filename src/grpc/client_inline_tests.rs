@@ -587,6 +587,88 @@ fn native_unary_response_without_grpc_status_completes_with_the_http_mapping() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn native_unary_status_and_content_type_are_bound_to_their_wire_sections() {
+    let initial = [(":status", "200"), ("content-type", "application/grpc")];
+    for (key, value) in [
+        ("grpc-status", "0"),
+        ("grpc-message", "too%20early"),
+        ("grpc-status-details-bin", "AQID"),
+    ] {
+        for status in ["103", "200"] {
+            let mut accumulator = NativeUnaryAccumulator::new(1024);
+            let error = accumulator
+                .observe(
+                    1,
+                    unary_headers(&[(":status", status), (key, value)], false),
+                )
+                .expect_err("status fields require END_STREAM");
+            assert_eq!(error.code(), Code::Internal);
+            assert!(accumulator.grpc_status.is_none());
+            assert!(accumulator.grpc_message.is_none());
+            assert!(accumulator.grpc_details.is_none());
+        }
+    }
+    // A valid 103 media type must not authenticate a final response without one.
+    let mut accumulator = NativeUnaryAccumulator::new(1024);
+    accumulator
+        .observe(
+            1,
+            unary_headers(
+                &[(":status", "103"), ("content-type", "application/grpc")],
+                false,
+            ),
+        )
+        .unwrap();
+    accumulator
+        .observe(1, unary_headers(&[(":status", "200")], false))
+        .unwrap();
+    accumulator
+        .observe(1, unary_headers(&[("grpc-status", "0")], true))
+        .unwrap();
+    assert_eq!(accumulator.finish().unwrap_err().code(), Code::Internal);
+
+    for fields in [
+        vec![("grpc-status", "+0")],
+        vec![("grpc-status", "-0")],
+        vec![("grpc-status", "0"), ("content-type", "application/grpc")],
+    ] {
+        let mut accumulator = NativeUnaryAccumulator::new(1024);
+        accumulator
+            .observe(1, unary_headers(&initial, false))
+            .unwrap();
+        let error = accumulator
+            .observe(1, unary_headers(&fields, true))
+            .unwrap_err();
+        assert_eq!(error.code(), Code::Internal);
+    }
+    for content_type in [
+        "application/grpc",
+        "application/grpc+proto",
+        "Application/Grpc; charset=utf-8",
+    ] {
+        let mut accumulator = NativeUnaryAccumulator::new(1024);
+        accumulator
+            .observe(
+                1,
+                unary_headers(
+                    &[
+                        (":status", "200"),
+                        ("content-type", content_type),
+                        ("grpc-status", "7"),
+                    ],
+                    true,
+                ),
+            )
+            .unwrap();
+        assert_eq!(
+            accumulator.finish().unwrap_err().code(),
+            Code::PermissionDenied
+        );
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn native_unary_encoding_is_a_single_initial_final_header() {
     for encoding in ["gzip", "deflate", "identity"] {
         let mut accumulator = NativeUnaryAccumulator::new(1024);
@@ -801,13 +883,16 @@ fn sized_unary_headers(mut headers: Vec<Header>, padding_key: &str) -> Vec<Heade
 fn native_unary_metadata_budget_preserves_full_initial_and_trailing_blocks() {
     let mut accumulator = NativeUnaryAccumulator::new(1024);
     accumulator
-        .observe_headers(sized_unary_headers(
-            vec![
-                Header::new(":status", "200"),
-                Header::new("content-type", "application/grpc"),
-            ],
-            "x-initial",
-        ))
+        .observe_headers(
+            sized_unary_headers(
+                vec![
+                    Header::new(":status", "200"),
+                    Header::new("content-type", "application/grpc"),
+                ],
+                "x-initial",
+            ),
+            false,
+        )
         .expect("the existing full initial block remains admissible");
     accumulator
         .observe(
@@ -844,19 +929,22 @@ fn native_unary_metadata_budget_preserves_full_initial_and_trailing_blocks() {
 fn native_unary_metadata_budget_covers_every_block_before_decoding_or_mutation() {
     let mut accumulator = NativeUnaryAccumulator::new(1024);
     accumulator
-        .observe_headers(sized_unary_headers(
-            vec![Header::new(":status", "103")],
-            "x-early",
-        ))
+        .observe_headers(
+            sized_unary_headers(vec![Header::new(":status", "103")], "x-early"),
+            false,
+        )
         .unwrap();
     accumulator
-        .observe_headers(sized_unary_headers(
-            vec![
-                Header::new(":status", "200"),
-                Header::new("content-type", "application/grpc"),
-            ],
-            "x-initial",
-        ))
+        .observe_headers(
+            sized_unary_headers(
+                vec![
+                    Header::new(":status", "200"),
+                    Header::new("content-type", "application/grpc"),
+                ],
+                "x-initial",
+            ),
+            false,
+        )
         .unwrap();
     assert_eq!(accumulator.metadata_bytes, MAX_NATIVE_UNARY_METADATA_BYTES);
     let retained_fields = accumulator.metadata.len();
