@@ -104,6 +104,20 @@ without waiting, and performs a bounded number of scheduler steps. Tasks and
 local spawn requests remain owned between turns. Keep `!Send` tasks on their
 owner thread; the step budget does not preempt a blocking task poll.
 
+For host-side `Rc`, widget state, and other `!Send` futures, obtain
+`let host = runtime.native_host()?` **before the first drive**. Submit them with
+`host.try_spawn_local(future)` before or between turns, then call
+`host.pump(max_steps)`. The returned join reports a typed result. Tasks use the
+same root-region admission, cancellation, and pending-spawn accounting as other
+runtime work.
+
+This explicitly binds local execution to the current thread for the runtime's
+lifetime. The view cannot be sent or shared across threads. Dropping a view
+preserves pending work and the binding; the owner can obtain another view.
+Pumping through a raw runtime clone on another thread returns `Busy`.
+Other threads can still submit `Send` work and request shutdown. Call
+`shutdown_drained` on the owner thread before tearing down the event loop.
+
 Install `Runtime::set_wake_notifier` to latch a host event when another thread
 publishes work, publishes an earlier timer deadline, or registers I/O on the
 shared reactor. Independently constructed handles of that same reactor also
@@ -115,7 +129,8 @@ the reactor between turns. Clear an old wake **before** pumping so a concurrent
 new wake remains latched.
 
 The runnable [native host-loop example](./examples/native_host_loop.rs) combines
-a bounded wake channel, timers, an external producer, and root-drain cleanup
+a bounded wake channel, an `Rc<Cell<_>>` local task, timers, an external producer,
+and root-drain cleanup
 without using `block_on`. It also forbids blocking-pool admission, so the only
 extra thread is the producer explicitly created by the example.
 

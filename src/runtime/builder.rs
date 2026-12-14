@@ -4587,11 +4587,119 @@ pub enum RuntimePumpError {
     #[error("native pumping requires RuntimeBuilder::caller_driven()")]
     UnsupportedTopology,
     /// Another turn, `block_on`, or root drain currently owns the worker.
+    /// Also returned when a native local host belongs to another thread or
+    /// its initial binding is attempted after the worker has already run.
     #[error("the caller-driven runtime worker is already being driven")]
     Busy,
     /// Runtime teardown has stopped the scheduler or retired the worker.
     #[error("the caller-driven runtime has shut down")]
     Shutdown,
+}
+
+/// A native event loop's thread-bound view of a caller-driven runtime.
+///
+/// Create this with [`Runtime::native_host`] before driving the runtime for
+/// the first time. It allows the host to submit `!Send` futures directly,
+/// including between pump turns. The futures remain owned by the runtime's
+/// root region and are polled only on the bound host thread.
+///
+/// The view is neither `Send` nor `Sync`. Its thread binding is permanent for
+/// this runtime: dropping a view does not cancel work or release the binding.
+/// The same thread can obtain another view, but transferring local execution
+/// to a different thread requires a new runtime. Use
+/// [`Runtime::shutdown_drained`] on the owner thread for structured cleanup.
+///
+/// The view cannot be transferred to another thread:
+///
+/// ```compile_fail
+/// use asupersync::runtime::RuntimeBuilder;
+///
+/// let runtime = RuntimeBuilder::caller_driven().build().unwrap();
+/// let host = runtime.native_host().unwrap();
+/// std::thread::scope(|scope| {
+///     scope.spawn(move || host.pump(1));
+/// });
+/// ```
+#[cfg(not(target_arch = "wasm32"))]
+pub struct NativeLocalHost<'runtime> {
+    runtime: &'runtime Runtime,
+    _thread_affine: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::fmt::Debug for NativeLocalHost<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeLocalHost").finish_non_exhaustive()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl NativeLocalHost<'_> {
+    /// Runs one bounded host turn on this view's owner thread.
+    ///
+    /// This has the same budget, wake hints, and shutdown behavior as
+    /// [`Runtime::pump`]. The budget counts scheduler steps; it does not
+    /// preempt a blocking poll or destructor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimePumpError::Busy`] for recursive or concurrent driving,
+    /// or [`RuntimePumpError::Shutdown`] after runtime shutdown.
+    pub fn pump(&self, max_steps: usize) -> Result<RuntimePumpReport, RuntimePumpError> {
+        self.runtime.pump(max_steps)
+    }
+
+    /// Queues a local future in the runtime's root region.
+    ///
+    /// This may be called before or between turns, outside a task poll. The
+    /// future and its output may contain `Rc` or other `!Send` values. The
+    /// host's wake notifier is signalled, but the future is not polled until
+    /// the owner drives the runtime. Awaiting its join returns
+    /// `Result<F::Output, JoinError>`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if spawn authority is unavailable or admission is denied.
+    pub fn spawn_local<F>(&self, future: F) -> LocalJoinHandle<F::Output>
+    where
+        F: Future + 'static,
+        F::Output: 'static,
+    {
+        self.try_spawn_local(future)
+            .expect("failed to spawn native host local task")
+    }
+
+    /// Tries to queue a local future without borrowing or driving the worker.
+    ///
+    /// The normal spawn-authority checks, root-region admission limits,
+    /// pending-spawn accounting, and cancellation protocol all apply. This
+    /// grants access only to the bound thread's local lane.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpawnError::RuntimeUnavailable`] after admission closes, or
+    /// the existing spawn-authority and admission errors when refused.
+    pub fn try_spawn_local<F>(&self, future: F) -> Result<LocalJoinHandle<F::Output>, SpawnError>
+    where
+        F: Future + 'static,
+        F::Output: 'static,
+    {
+        self.runtime
+            .require_native_pump()
+            .map_err(|_| SpawnError::RuntimeUnavailable)?;
+        let driver = self
+            .runtime
+            .inner
+            .current_thread_driver
+            .get()
+            .ok_or(SpawnError::RuntimeUnavailable)?;
+        if !driver.native_host_is_owned_by_current_thread() {
+            return Err(SpawnError::LocalSchedulerUnavailable);
+        }
+        self.runtime
+            .inner
+            .spawn_local_with_host_authority(future, true)
+    }
 }
 
 /// The runtime owns callbacks; retained task wakers hold only a weak reference
@@ -4917,6 +5025,66 @@ impl Runtime {
         self.inner.browser_pump.get().map(Arc::clone)
     }
 
+    /// Binds native local execution to this thread and returns a host view.
+    ///
+    /// Requires [`RuntimeBuilder::caller_driven`]. Establish the binding before
+    /// the first nonzero [`Self::pump`], [`Self::block_on`], or root-drain drive.
+    /// Queuing `Send` tasks, installing a notifier, and inspecting `pump(0)`
+    /// before binding are allowed. Binding after a drive is refused because a
+    /// previous thread may already own parked local work.
+    ///
+    /// The binding lasts for the runtime's lifetime, even when every view has
+    /// been dropped. Repeated calls on the owner thread return new views.
+    /// Other threads may publish `Send` work and request shutdown, but cannot
+    /// pump the bound worker. Calls through raw `Runtime` clones obey the same
+    /// ownership check. An unbound runtime keeps its existing driving behavior.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimePumpError::UnsupportedTopology`] for other runtime
+    /// topologies, [`RuntimePumpError::Busy`] if first binding is too late,
+    /// the worker is unavailable, or another thread owns the binding, and
+    /// [`RuntimePumpError::Shutdown`] after shutdown.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use asupersync::runtime::RuntimeBuilder;
+    /// use std::{cell::Cell, rc::Rc};
+    ///
+    /// let runtime = RuntimeBuilder::caller_driven().build().unwrap();
+    /// let host = runtime.native_host().unwrap();
+    /// let value = Rc::new(Cell::new(41));
+    /// let task_value = Rc::clone(&value);
+    /// let task = host.spawn_local(async move {
+    ///     task_value.set(task_value.get() + 1);
+    /// });
+    /// while !task.is_finished() {
+    ///     host.pump(16).unwrap();
+    /// }
+    /// assert_eq!(value.get(), 42);
+    /// ```
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn native_host(&self) -> Result<NativeLocalHost<'_>, RuntimePumpError> {
+        use crate::runtime::current_thread::DriverHostBindError;
+
+        self.require_native_pump()?;
+        let driver = self
+            .inner
+            .current_thread_driver
+            .get()
+            .ok_or(RuntimePumpError::Shutdown)?;
+        driver.try_bind_native_host().map_err(|error| match error {
+            DriverHostBindError::Busy => RuntimePumpError::Busy,
+            DriverHostBindError::Closed => RuntimePumpError::Shutdown,
+        })?;
+        self.require_native_pump()?;
+        Ok(NativeLocalHost {
+            runtime: self,
+            _thread_affine: std::marker::PhantomData,
+        })
+    }
+
     /// Runs one bounded, non-parking turn of a native caller-driven runtime.
     ///
     /// This requires [`RuntimeBuilder::caller_driven`]. Each nonzero turn
@@ -4928,7 +5096,9 @@ impl Runtime {
     ///
     /// A turn retains parked tasks and pending local spawns for later turns.
     /// Drive on the same thread that owns any `!Send` tasks. Their futures
-    /// cannot migrate merely because another thread calls this method.
+    /// cannot migrate merely because another thread calls this method. Bind
+    /// a [native local host](Self::native_host) before the first drive to
+    /// enforce that ownership and submit local futures between turns.
     /// Concurrent or recursive driving returns [`RuntimePumpError::Busy`]
     /// without waiting for the borrowed worker or taking it from another
     /// thread. The worker is returned even if task code unwinds.
@@ -4946,7 +5116,8 @@ impl Runtime {
     ///
     /// Returns [`RuntimePumpError::UnsupportedTopology`] for worker-driven or
     /// browser runtimes, [`RuntimePumpError::Busy`] while the worker is already
-    /// borrowed, or [`RuntimePumpError::Shutdown`] after scheduler shutdown.
+    /// borrowed or bound to another thread, or [`RuntimePumpError::Shutdown`]
+    /// after scheduler shutdown.
     /// Observing shutdown also retires this thread's retained local admissions
     /// and parked local futures before returning the error.
     ///
@@ -7916,6 +8087,18 @@ impl RuntimeInner {
         F: Future + 'static,
         F::Output: 'static,
     {
+        self.spawn_local_with_host_authority(future, false)
+    }
+
+    fn spawn_local_with_host_authority<F>(
+        &self,
+        future: F,
+        native_host: bool,
+    ) -> Result<LocalJoinHandle<F::Output>, SpawnError>
+    where
+        F: Future + 'static,
+        F::Output: 'static,
+    {
         self.check_unscoped_spawn_authority()?;
         let spawn_guard = self.spawn_liveness_guard()?;
         // A `!Send` request parks on the calling thread's lane and is only
@@ -7924,7 +8107,11 @@ impl RuntimeInner {
         // runtime a caller outside this runtime's worker threads or its
         // current-thread `block_on` root would strand the request and its
         // join handle forever, so refuse it the way `Cx::spawn_local` does.
-        if self.browser_pump.get().is_none()
+        // NativeLocalHost proves a permanent owner-thread binding before
+        // granting between-turn access; it does not fabricate worker TLS or
+        // bypass the authority and liveness checks above.
+        if !native_host
+            && self.browser_pump.get().is_none()
             && (crate::runtime::scheduler::three_lane::current_worker_id().is_none()
                 || !crate::runtime::spawn_mailbox::local_spawn_lane_is_owned_by_mailbox(
                     &self.local_lane_mailbox,

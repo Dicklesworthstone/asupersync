@@ -150,6 +150,14 @@ pub(crate) enum DriverPumpOutcome {
     Closed,
 }
 
+/// Why a native local host cannot bind this driver to its calling thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) enum DriverHostBindError {
+    Busy,
+    Closed,
+}
+
 /// How often (in dispatch turns) the caller-driven root-region drain
 /// re-checks its deadline while runnable work keeps it busy.
 const DRAIN_DEADLINE_CHECK_TURNS: u32 = 16;
@@ -187,6 +195,16 @@ enum WorkerSlot {
 /// Loan protocol between the background worker thread and `block_on`.
 pub struct CurrentThreadDriver {
     slot: Mutex<WorkerSlot>,
+    /// An explicit native local host permanently binds an unused caller-driven
+    /// runtime. Unbound runtimes retain their ordinary cross-thread loan rules.
+    /// Publication is serialized with acquisition by the worker-slot mutex.
+    #[cfg(not(target_arch = "wasm32"))]
+    native_host_owner: std::sync::OnceLock<ThreadId>,
+    /// Read and written only while holding the worker-slot mutex. Even an idle
+    /// nonzero turn may have serviced owner-local work, so binding must precede
+    /// the first acquisition rather than infer ownership from empty queues.
+    #[cfg(not(target_arch = "wasm32"))]
+    has_driven: AtomicBool,
     changed: Condvar,
     /// Raised while a `block_on` caller waits for the worker; the background
     /// thread's dispatch loop stops at its next boundary when it sees it.
@@ -214,6 +232,10 @@ impl CurrentThreadDriver {
     pub fn new(gateway: Option<Arc<SpawnGateway>>, store_key: usize) -> Self {
         Self {
             slot: Mutex::new(WorkerSlot::Background),
+            #[cfg(not(target_arch = "wasm32"))]
+            native_host_owner: std::sync::OnceLock::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            has_driven: AtomicBool::new(false),
             changed: Condvar::new(),
             handover_requested: AtomicBool::new(false),
             retirement_requested: AtomicBool::new(false),
@@ -250,6 +272,48 @@ impl CurrentThreadDriver {
         drop(rejected);
     }
 
+    /// Permanently binds an unused caller-driven worker to this native thread.
+    ///
+    /// The first binding requires a returned worker that has never been driven.
+    /// A zero-budget probe does not count as a drive. Subsequent binding on the
+    /// same thread is idempotent, including during that owner's active loan;
+    /// another thread cannot bind or borrow the worker. No thread-local value
+    /// retains the driver, and dropping a host does not remove this binding.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn try_bind_native_host(&self) -> Result<(), DriverHostBindError> {
+        let slot = match self.slot.try_lock() {
+            Ok(slot) => slot,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return Err(DriverHostBindError::Busy),
+        };
+        if matches!(*slot, WorkerSlot::Closed) {
+            return Err(DriverHostBindError::Closed);
+        }
+        let requester = std::thread::current().id();
+        if let Some(owner) = self.native_host_owner.get() {
+            return if *owner == requester {
+                Ok(())
+            } else {
+                Err(DriverHostBindError::Busy)
+            };
+        }
+        if !matches!(*slot, WorkerSlot::Returned(_)) || self.has_driven.load(Ordering::Relaxed) {
+            return Err(DriverHostBindError::Busy);
+        }
+        self.native_host_owner
+            .set(requester)
+            .map_err(|_| DriverHostBindError::Busy)
+    }
+
+    /// Whether this is the explicitly bound native local host's thread.
+    /// The immutable identity remains valid between turns and after host drop.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn native_host_is_owned_by_current_thread(&self) -> bool {
+        self.native_host_owner
+            .get()
+            .is_some_and(|owner| *owner == std::thread::current().id())
+    }
+
     /// Runs at most `max_steps` scheduling steps without parking or waiting
     /// for a worker handover.
     ///
@@ -261,6 +325,8 @@ impl CurrentThreadDriver {
     /// A thread that owns this runtime's `!Send` tasks or queued local
     /// admissions must drive them on that same thread on subsequent turns.
     /// The worker's ordinary scoped TLS guards select the owner's stores.
+    /// An explicitly bound native host rejects every foreign-thread turn,
+    /// including zero-budget probes.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn try_pump(&self, max_steps: usize) -> DriverPumpOutcome {
         let worker = {
@@ -274,9 +340,17 @@ impl CurrentThreadDriver {
                 WorkerSlot::Returned(_) => {}
                 _ => return DriverPumpOutcome::Busy,
             }
+            if self
+                .native_host_owner
+                .get()
+                .is_some_and(|owner| *owner != std::thread::current().id())
+            {
+                return DriverPumpOutcome::Busy;
+            }
             if max_steps == 0 {
                 return DriverPumpOutcome::BudgetExhausted(0);
             }
+            self.has_driven.store(true, Ordering::Relaxed);
             let WorkerSlot::Returned(worker) = std::mem::replace(&mut *slot, WorkerSlot::Loaned)
             else {
                 unreachable!("only a returned worker can start a host turn");
@@ -469,10 +543,22 @@ impl CurrentThreadDriver {
         }
         let requester = std::thread::current().id();
         let mut slot = self.lock_slot();
+        #[cfg(not(target_arch = "wasm32"))]
+        if self
+            .native_host_owner
+            .get()
+            .is_some_and(|owner| *owner != requester)
+        {
+            return None;
+        }
         match std::mem::replace(&mut *slot, WorkerSlot::Loaned) {
             // Fast path: the previous borrower handed the worker back and the
             // background thread has not resumed it yet.
-            WorkerSlot::Returned(worker) => return Some(recover_worker(worker)),
+            WorkerSlot::Returned(worker) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                self.has_driven.store(true, Ordering::Relaxed);
+                return Some(recover_worker(worker));
+            }
             WorkerSlot::Background => *slot = WorkerSlot::Requested(requester),
             other => {
                 *slot = other;
@@ -485,6 +571,8 @@ impl CurrentThreadDriver {
         loop {
             match std::mem::replace(&mut *slot, WorkerSlot::Loaned) {
                 WorkerSlot::Offered(owner, worker) if owner == requester => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    self.has_driven.store(true, Ordering::Relaxed);
                     self.handover_requested.store(false, Ordering::Release);
                     return Some(recover_worker(worker));
                 }
@@ -1262,5 +1350,221 @@ mod host_pump_tests {
         assert!(!failed.load(Ordering::Acquire));
         assert_eq!(fixture.state.lock().unwrap().live_task_count(), 0);
         assert_eq!(fixture.driver.try_pump(1), DriverPumpOutcome::Idle);
+    }
+
+    #[test]
+    fn native_host_binding_rejects_foreign_turns_and_worker_acquisition() {
+        let fixture = PumpFixture::new();
+        assert_eq!(fixture.driver.try_bind_native_host(), Ok(()));
+        assert!(fixture.driver.native_host_is_owned_by_current_thread());
+        let driver = Arc::clone(&fixture.driver);
+        let scheduler = &fixture.scheduler;
+        std::thread::scope(|scope| {
+            scope
+                .spawn(move || {
+                    assert!(!driver.native_host_is_owned_by_current_thread());
+                    assert_eq!(
+                        driver.try_bind_native_host(),
+                        Err(DriverHostBindError::Busy)
+                    );
+                    assert_eq!(driver.try_pump(0), DriverPumpOutcome::Busy);
+                    assert_eq!(driver.try_pump(1), DriverPumpOutcome::Busy);
+                    assert!(driver.acquire(scheduler, None).is_none());
+                    let mut observations = 0;
+                    assert_eq!(
+                        driver.drain_until(
+                            scheduler,
+                            Instant::now(),
+                            Duration::ZERO,
+                            &mut || {
+                                observations += 1;
+                                true
+                            },
+                        ),
+                        None
+                    );
+                    assert_eq!(observations, 0);
+                })
+                .join()
+                .expect("foreign native host requests fail without stealing the worker");
+        });
+        assert!(matches!(*fixture.driver.lock_slot(), WorkerSlot::Returned(_)));
+        assert_eq!(fixture.driver.try_pump(1), DriverPumpOutcome::Idle);
+    }
+
+    #[test]
+    fn first_native_host_binding_must_precede_actual_drive_acquisition() {
+        let probe = PumpFixture::new();
+        let slot = probe.driver.lock_slot();
+        assert_eq!(
+            probe.driver.try_bind_native_host(),
+            Err(DriverHostBindError::Busy),
+            "binding never waits for the worker-slot mutex"
+        );
+        drop(slot);
+        assert_eq!(probe.driver.try_pump(0), DriverPumpOutcome::BudgetExhausted(0));
+        assert_eq!(probe.driver.try_bind_native_host(), Ok(()));
+        probe.driver.shutdown();
+        assert_eq!(
+            probe.driver.try_bind_native_host(),
+            Err(DriverHostBindError::Closed)
+        );
+
+        let pumped = PumpFixture::new();
+        assert_eq!(pumped.driver.try_pump(1), DriverPumpOutcome::Idle);
+        assert_eq!(
+            pumped.driver.try_bind_native_host(),
+            Err(DriverHostBindError::Busy),
+            "even an idle nonzero turn fixes the existing unbound drive contract"
+        );
+
+        let acquired = PumpFixture::new();
+        let worker = acquired
+            .driver
+            .acquire(&acquired.scheduler, None)
+            .expect("an unused caller-driven worker is available");
+        acquired.driver.release(worker);
+        assert_eq!(
+            acquired.driver.try_bind_native_host(),
+            Err(DriverHostBindError::Busy),
+            "block_on acquisition prevents a later first binding"
+        );
+
+        let drained = PumpFixture::new();
+        assert_eq!(
+            drained.driver.drain_until(
+                &drained.scheduler,
+                Instant::now(),
+                Duration::ZERO,
+                &mut || true,
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            drained.driver.try_bind_native_host(),
+            Err(DriverHostBindError::Busy),
+            "root-drain acquisition also prevents a later first binding"
+        );
+    }
+
+    #[test]
+    fn native_host_binding_is_idempotent_through_same_thread_reentry() {
+        let fixture = PumpFixture::new();
+        assert_eq!(fixture.driver.try_bind_native_host(), Ok(()));
+        assert_eq!(fixture.driver.try_bind_native_host(), Ok(()));
+        let mut outer = fixture
+            .driver
+            .borrow_for_drive(&fixture.scheduler)
+            .expect("the bound owner can borrow its worker");
+        assert_eq!(fixture.driver.try_bind_native_host(), Ok(()));
+        fixture.driver.park_reentrant(
+            outer
+                .worker
+                .take()
+                .expect("the outer root parks its borrowed worker"),
+        );
+        {
+            let nested = fixture
+                .driver
+                .borrow_for_drive(&fixture.scheduler)
+                .expect("same-thread root reentry retains the worker");
+            assert!(matches!(&nested.return_to, LoanReturn::Reentrant));
+            assert_eq!(fixture.driver.try_bind_native_host(), Ok(()));
+            assert_eq!(fixture.driver.try_pump(0), DriverPumpOutcome::Busy);
+        }
+        outer.worker = fixture.driver.take_reentrant();
+        assert!(outer.worker.is_some(), "the nested loan returned its worker");
+        drop(outer);
+        assert_eq!(fixture.driver.try_bind_native_host(), Ok(()));
+        assert_eq!(fixture.driver.try_pump(1), DriverPumpOutcome::Idle);
+        assert!(fixture.driver.native_host_is_owned_by_current_thread());
+    }
+
+    #[test]
+    fn initial_native_host_binding_has_one_thread_winner() {
+        let fixture = PumpFixture::new();
+        let start = Arc::new(std::sync::Barrier::new(3));
+        let contenders: Vec<_> = (0..2)
+            .map(|_| {
+                let driver = Arc::clone(&fixture.driver);
+                let start = Arc::clone(&start);
+                std::thread::spawn(move || {
+                    start.wait();
+                    (std::thread::current().id(), driver.try_bind_native_host())
+                })
+            })
+            .collect();
+        start.wait();
+        let results: Vec<_> = contenders
+            .into_iter()
+            .map(|thread| thread.join().expect("binding contender returns"))
+            .collect();
+        assert_eq!(results.iter().filter(|(_, result)| result.is_ok()).count(), 1);
+        let winner = results
+            .iter()
+            .find_map(|(thread, result)| result.is_ok().then_some(*thread))
+            .expect("one thread bound the unused worker");
+        assert_eq!(fixture.driver.native_host_owner.get(), Some(&winner));
+        assert!(results.iter().all(|(_, result)| {
+            matches!(result, Ok(()) | Err(DriverHostBindError::Busy))
+        }));
+        assert_eq!(
+            fixture.driver.try_bind_native_host(),
+            Err(DriverHostBindError::Busy),
+            "owner exit does not make a permanently bound runtime transferable"
+        );
+        assert_eq!(fixture.driver.try_pump(0), DriverPumpOutcome::Busy);
+        assert_eq!(Arc::strong_count(&fixture.driver), 1, "binding retains no driver");
+    }
+
+    #[test]
+    fn unbound_send_work_can_still_move_between_host_threads() {
+        let fixture = PumpFixture::new();
+        let polled_on = Arc::new(Mutex::new(Vec::new()));
+        let observed = Arc::clone(&polled_on);
+        let (task, handle) = fixture
+            .state
+            .lock()
+            .unwrap()
+            .create_task(
+                fixture.root,
+                Budget::INFINITE,
+                std::future::poll_fn(move |cx| {
+                    let mut threads = observed.lock().unwrap();
+                    threads.push(std::thread::current().id());
+                    if threads.len() == 1 {
+                        cx.waker().wake_by_ref();
+                        Poll::Pending
+                    } else {
+                        Poll::Ready(29_u32)
+                    }
+                }),
+            )
+            .expect("create movable Send work");
+        fixture.scheduler.spawn(task, 0);
+        let driver = Arc::clone(&fixture.driver);
+        let first_thread = std::thread::spawn(move || {
+            assert_eq!(driver.try_pump(1), DriverPumpOutcome::BudgetExhausted(1));
+            std::thread::current().id()
+        })
+        .join()
+        .expect("first unbound host thread returns its worker");
+        assert!(!handle.is_finished());
+        assert_eq!(
+            fixture.driver.try_pump(1),
+            DriverPumpOutcome::BudgetExhausted(1)
+        );
+        assert!(handle.is_finished());
+        assert_eq!(
+            polled_on.lock().unwrap().as_slice(),
+            &[first_thread, std::thread::current().id()]
+        );
+        assert!(!fixture.driver.native_host_is_owned_by_current_thread());
+        assert_eq!(fixture.driver.try_pump(1), DriverPumpOutcome::Idle);
+        assert_eq!(
+            fixture.driver.try_bind_native_host(),
+            Err(DriverHostBindError::Busy),
+            "using the unbound drive contract does not silently create a binding"
+        );
     }
 }

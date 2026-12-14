@@ -241,7 +241,7 @@ pub use builder::{
     RootDrainOutcome, RootDrainReport, Runtime, RuntimeBuilder, RuntimeHandle,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use builder::{RuntimePumpError, RuntimePumpReport};
+pub use builder::{NativeLocalHost, RuntimePumpError, RuntimePumpReport};
 pub use cache::{
     ArtifactCache, ArtifactCacheConfig, ArtifactMemoryPressureSnapshot, ArtifactMetadata,
     CacheStatistics, EvictionPolicy,

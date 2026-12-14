@@ -7,6 +7,8 @@
 //! to demonstrate a wake arriving while the host is waiting for external work.
 //!
 //! Integration recipe:
+//! Bind `runtime.native_host()` before the first turn to allow local futures
+//! containing `Rc` or other thread-bound application state.
 //! 1. Install a short, nonblocking wake callback. A one-slot channel coalesces
 //!    repeated notifications without blocking a task's waker or growing a queue.
 //! 2. Clear the previous notification **before** each bounded `pump` call. A wake
@@ -36,11 +38,15 @@ fn main() {
 mod native {
     use asupersync::Cx;
     use asupersync::channel::oneshot;
-    use asupersync::runtime::{BlockingAdmissionPolicy, RootDrainOutcome, Runtime, RuntimeBuilder};
+    use asupersync::runtime::{
+        BlockingAdmissionPolicy, NativeLocalHost, RootDrainOutcome, RuntimeBuilder,
+    };
     use asupersync::time::sleep;
+    use std::cell::Cell;
     use std::error::Error;
     use std::future::Future;
     use std::io;
+    use std::rc::Rc;
     use std::sync::Arc;
     use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
     use std::task::{Context, Poll, Waker};
@@ -54,6 +60,7 @@ mod native {
         let runtime = RuntimeBuilder::caller_driven()
             .blocking_admission_policy(BlockingAdmissionPolicy::Forbidden)
             .build()?;
+        let host = runtime.native_host()?;
         let (wake_sender, wake_receiver) = mpsc::sync_channel(1);
         runtime.set_wake_notifier(Arc::new(move || {
             // Full means a turn is already requested. Disconnected means the
@@ -61,14 +68,20 @@ mod native {
             let _ = wake_sender.try_send(());
         }))?;
 
+        // A GUI can keep its widget state in Rc without moving it to a
+        // scheduler thread or wrapping submission inside a Send parent task.
+        let updates = Rc::new(Cell::new(0_usize));
+        let task_updates = Rc::clone(&updates);
         let (sender, mut receiver) = oneshot::channel::<&'static str>();
-        let task = runtime.handle().spawn(async move {
+        let task = host.try_spawn_local(async move {
             let cx = Cx::current().expect("the host pump installs the task context");
             let started = Instant::now();
             sleep(cx.now(), Duration::from_millis(25)).await;
+            task_updates.set(task_updates.get() + 1);
             let message = receiver.recv(&cx).await;
+            task_updates.set(task_updates.get() + 1);
             (message, started.elapsed())
-        });
+        })?;
         let producer = std::thread::Builder::new()
             .name("native-host-producer".into())
             .spawn(move || {
@@ -78,7 +91,7 @@ mod native {
                 let _ = sender.send_blocking("message from the external producer");
             })?;
 
-        let driven = drive_until(&runtime, &wake_receiver, || task.is_finished());
+        let driven = drive_until(&host, &wake_receiver, || task.is_finished());
 
         // Perform cleanup even when the host loop reports a deadline or driver
         // error, and join the application-owned thread before propagating it.
@@ -101,17 +114,20 @@ mod native {
         }
 
         let turns = driven?;
-        let (message, elapsed) = completed(task)?;
+        let (message, elapsed) = completed(task)?
+            .map_err(|error| io::Error::other(format!("local host task failed: {error:?}")))?;
         println!(
-            "Received {:?} after {elapsed:?} in {turns} bounded host turns; root drain is quiescent.",
-            message?
+            "Received {:?} after {elapsed:?} in {turns} bounded host turns; \
+             {} local state updates; root drain is quiescent.",
+            message?,
+            updates.get()
         );
         Ok(())
     }
 
     /// Drive until the application condition holds, with no unbounded host wait.
     fn drive_until(
-        runtime: &Runtime,
+        host: &NativeLocalHost<'_>,
         wakes: &Receiver<()>,
         finished: impl Fn() -> bool,
     ) -> Result<usize, Box<dyn Error>> {
@@ -130,7 +146,7 @@ mod native {
                 Err(TryRecvError::Disconnected) => return Err(host_disconnected().into()),
             }
 
-            let report = runtime.pump(STEPS_PER_TURN)?;
+            let report = host.pump(STEPS_PER_TURN)?;
             let report_observed = Instant::now();
             turns += 1;
             if report_observed >= deadline {

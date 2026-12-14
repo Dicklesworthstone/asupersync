@@ -1190,3 +1190,329 @@ mod io_registration_wakes {
         after_shutdown.deregister().expect("remove post-shutdown registration");
     }
 }
+
+
+mod native_local_hosts {
+    use super::*;
+    use asupersync::runtime::{NativeLocalHost, SpawnError};
+
+    fn pump_host_until(host: &NativeLocalHost<'_>, mut finished: impl FnMut() -> bool) {
+        for _ in 0..MAX_TURNS {
+            if finished() {
+                return;
+            }
+            let report = host.pump(TURN_BUDGET).expect("bound host turn succeeds");
+            assert!(report.steps <= TURN_BUDGET);
+        }
+        assert!(finished(), "bound host did not finish ready local work");
+    }
+
+    #[test]
+    fn a_native_host_submits_non_send_work_before_and_between_turns() {
+        let runtime = caller_runtime();
+        assert_eq!(runtime.pump(0).expect("probe without binding").steps, 0);
+        let host = runtime.native_host().expect("bind before the first turn");
+        let state = Rc::new(Cell::new(40_usize));
+        let task_state = Rc::clone(&state);
+        let first = host
+            .try_spawn_local(async move {
+                task_state.set(task_state.get() + 1);
+                yield_now().await;
+                task_state.set(task_state.get() + 1);
+                task_state
+            })
+            .expect("submit a local future from the host thread");
+
+        assert_eq!(state.get(), 40);
+        assert!(!first.is_finished());
+        let zero = host.pump(0).expect("bound zero-budget turn");
+        assert_eq!(zero.steps, 0);
+        assert!(zero.budget_exhausted);
+        assert_eq!(state.get(), 40);
+
+        for _ in 0..MAX_TURNS {
+            if state.get() == 41 {
+                break;
+            }
+            assert!(host.pump(1).expect("start the local future").steps <= 1);
+        }
+        assert_eq!(state.get(), 41);
+        assert!(!first.is_finished());
+
+        let second_state = Rc::new(Cell::new(0));
+        let task_second_state = Rc::clone(&second_state);
+        let second = host.spawn_local(async move {
+            task_second_state.set(1);
+            yield_now().await;
+            task_second_state.set(2);
+            73_usize
+        });
+
+        // A host view grants explicit local submission authority; holding it
+        // does not install ambient worker TLS for the legacy Runtime method.
+        assert!(matches!(
+            runtime.try_spawn_local(async {}),
+            Err(SpawnError::LocalSchedulerUnavailable)
+        ));
+        pump_host_until(&host, || first.is_finished() && second.is_finished());
+
+        let returned = completed(first).expect("join the non-Send output");
+        assert!(Rc::ptr_eq(&returned, &state));
+        assert_eq!(returned.get(), 42);
+        assert_eq!(completed(second).expect("join the later local task"), 73);
+        assert_eq!(second_state.get(), 2);
+        assert!(runtime.is_quiescent());
+    }
+
+    #[test]
+    fn recreating_a_host_view_preserves_queued_and_parked_local_work() {
+        let runtime = caller_runtime();
+        let started = Rc::new(Cell::new(false));
+        let ready = Rc::new(Cell::new(false));
+        let queued_polled = Rc::new(Cell::new(false));
+        let wake = Arc::new(Mutex::new(None::<Waker>));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let (parked, queued) = {
+            let host = runtime.native_host().expect("bind the local host");
+            let task_started = Rc::clone(&started);
+            let task_ready = Rc::clone(&ready);
+            let task_wake = Arc::clone(&wake);
+            let parked_capture = CountDrop(Arc::clone(&drops));
+            let parked = host.spawn_local(async move {
+                let _capture = parked_capture;
+                task_started.set(true);
+                poll_fn(move |cx| {
+                    if task_ready.get() {
+                        Poll::Ready(17_usize)
+                    } else {
+                        *task_wake.lock().expect("store the local task waker") =
+                            Some(cx.waker().clone());
+                        Poll::Pending
+                    }
+                })
+                .await
+            });
+            pump_host_until(&host, || started.get());
+            assert!(!parked.is_finished());
+
+            let task_queued_polled = Rc::clone(&queued_polled);
+            let queued_capture = CountDrop(Arc::clone(&drops));
+            let queued = host.spawn_local(async move {
+                let _capture = queued_capture;
+                task_queued_polled.set(true);
+                29_usize
+            });
+            (parked, queued)
+        };
+
+        assert!(!parked.is_finished());
+        assert!(!queued.is_finished());
+        assert!(!queued_polled.get());
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+        let host = runtime.native_host().expect("recreate on the bound thread");
+        ready.set(true);
+        wake.lock()
+            .expect("take the local task waker")
+            .take()
+            .expect("the parked task registered its waker")
+            .wake();
+        pump_host_until(&host, || parked.is_finished() && queued.is_finished());
+
+        assert_eq!(completed(parked).expect("join the parked task"), 17);
+        assert_eq!(completed(queued).expect("join the queued task"), 29);
+        assert!(queued_polled.get());
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn binding_survives_view_drop_and_refuses_foreign_runtime_driving() {
+        let runtime = caller_runtime();
+        let polled = Rc::new(Cell::new(false));
+        let task_polled = Rc::clone(&polled);
+        let task = {
+            let host = runtime.native_host().expect("bind the original owner");
+            host.spawn_local(async move {
+                task_polled.set(true);
+                43_usize
+            })
+        };
+        let foreign_runtime = runtime.clone();
+        let refused = std::thread::spawn(move || {
+            (
+                matches!(foreign_runtime.native_host(), Err(RuntimePumpError::Busy)),
+                matches!(foreign_runtime.pump(0), Err(RuntimePumpError::Busy)),
+                matches!(foreign_runtime.pump(1), Err(RuntimePumpError::Busy)),
+            )
+        })
+        .join()
+        .expect("foreign affinity probes return");
+
+        assert_eq!(refused, (true, true, true));
+        assert!(!polled.get());
+        assert!(!task.is_finished());
+        let host = runtime.native_host().expect("the original owner still binds");
+        pump_host_until(&host, || task.is_finished());
+        assert_eq!(completed(task).expect("join on the original owner"), 43);
+        assert!(polled.get());
+    }
+
+    #[test]
+    fn late_binding_is_refused_without_pinning_an_unbound_send_runtime() {
+        let runtime = caller_runtime();
+        let first = runtime.pump(1).expect("perform an unbound host turn");
+        assert_eq!(first.steps, 0);
+        assert!(matches!(runtime.native_host(), Err(RuntimePumpError::Busy)));
+
+        let task = runtime.handle().spawn(async { 61_usize });
+        let transferred_runtime = runtime.clone();
+        let value = std::thread::spawn(move || {
+            pump_until(&transferred_runtime, || task.is_finished());
+            completed(task)
+        })
+        .join()
+        .expect("an unbound Send-only runtime can move between threads");
+        assert_eq!(value, 61);
+        assert!(matches!(runtime.native_host(), Err(RuntimePumpError::Busy)));
+
+        let previously_driven = caller_runtime();
+        assert_eq!(previously_driven.block_on(async { 19_usize }), 19);
+        assert!(matches!(
+            previously_driven.native_host(),
+            Err(RuntimePumpError::Busy)
+        ));
+    }
+
+    #[test]
+    fn native_host_binding_refuses_ordinary_worker_topologies() {
+        for builder in [
+            RuntimeBuilder::current_thread(),
+            RuntimeBuilder::new().worker_threads(2),
+        ] {
+            let runtime = builder.build().expect("build an ordinary worker runtime");
+            assert!(matches!(
+                runtime.native_host(),
+                Err(RuntimePumpError::UnsupportedTopology)
+            ));
+        }
+    }
+
+    #[test]
+    fn native_host_shutdown_cancels_queued_work_and_refuses_new_admissions() {
+        let runtime = caller_runtime();
+        let host = runtime.native_host().expect("bind before shutdown");
+        let drops = Arc::new(AtomicUsize::new(0));
+        let polled = Rc::new(Cell::new(false));
+        let task_polled = Rc::clone(&polled);
+        let queued_capture = CountDrop(Arc::clone(&drops));
+        let retained_runtime = runtime.handle();
+        let task = host.spawn_local(async move {
+            let _capture = queued_capture;
+            let _retained_runtime = retained_runtime;
+            task_polled.set(true);
+        });
+
+        // An idle host view must not retain an apparent worker loan. Shutdown
+        // must also release the runtime captured by this unadmitted future.
+        assert!(
+            runtime.clone().shutdown_timeout(WATCHDOG),
+            "shutdown completes while the borrowed host view is still live"
+        );
+        assert!(!polled.get());
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert!(task.is_finished());
+        assert!(matches!(
+            completed(task),
+            Err(asupersync::runtime::JoinError::Cancelled(reason)) if reason.is_shutdown()
+        ));
+
+        let rejected_capture = CountDrop(Arc::clone(&drops));
+        let rejected_local = Rc::clone(&polled);
+        assert!(matches!(
+            host.try_spawn_local(async move {
+                let _capture = rejected_capture;
+                rejected_local.set(true);
+            }),
+            Err(SpawnError::RuntimeUnavailable)
+        ));
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+        assert!(!polled.get());
+        assert!(matches!(host.pump(1), Err(RuntimePumpError::Shutdown)));
+        assert!(matches!(
+            runtime.native_host(),
+            Err(RuntimePumpError::Shutdown)
+        ));
+    }
+
+    #[test]
+    fn owner_thread_exit_cancels_bound_local_tasks_on_their_owner() {
+        struct OwnerDrop {
+            owner: std::thread::ThreadId,
+            drops: Arc<AtomicUsize>,
+            wrong_thread: Arc<AtomicBool>,
+        }
+
+        impl Drop for OwnerDrop {
+            fn drop(&mut self) {
+                if std::thread::current().id() != self.owner {
+                    self.wrong_thread.store(true, Ordering::SeqCst);
+                }
+                self.drops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let runtime = caller_runtime();
+        let thread_runtime = runtime.clone();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let wrong_thread = Arc::new(AtomicBool::new(false));
+        let thread_drops = Arc::clone(&drops);
+        let thread_wrong = Arc::clone(&wrong_thread);
+        let (parked, queued) = std::thread::spawn(move || {
+            let host = thread_runtime.native_host().expect("bind the owner thread");
+            let started = Rc::new(Cell::new(false));
+            let task_started = Rc::clone(&started);
+            let parked_capture = OwnerDrop {
+                owner: std::thread::current().id(),
+                drops: Arc::clone(&thread_drops),
+                wrong_thread: Arc::clone(&thread_wrong),
+            };
+            let parked = host.spawn_local(async move {
+                let _capture = parked_capture;
+                task_started.set(true);
+                std::future::pending::<()>().await;
+            });
+            pump_host_until(&host, || started.get());
+            assert!(!parked.is_finished());
+
+            let queued_local = Rc::new(());
+            let queued_capture = OwnerDrop {
+                owner: std::thread::current().id(),
+                drops: thread_drops,
+                wrong_thread: thread_wrong,
+            };
+            let queued = host.spawn_local(async move {
+                let _local = queued_local;
+                let _capture = queued_capture;
+                std::future::pending::<()>().await;
+            });
+            (parked, queued)
+        })
+        .join()
+        .expect("owner exits with both admitted and unadmitted local work");
+
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+        assert!(!wrong_thread.load(Ordering::SeqCst));
+        for task in [parked, queued] {
+            assert!(task.is_finished());
+            assert!(matches!(
+                completed(task),
+                Err(asupersync::runtime::JoinError::Cancelled(reason)) if reason.is_shutdown()
+            ));
+        }
+        // Binding is permanent: owner exit retires its local work rather than
+        // silently assigning the runtime's local lane to another OS thread.
+        assert!(matches!(runtime.native_host(), Err(RuntimePumpError::Busy)));
+        assert!(matches!(runtime.pump(0), Err(RuntimePumpError::Busy)));
+        assert!(runtime.shutdown_timeout(WATCHDOG));
+    }
+}
