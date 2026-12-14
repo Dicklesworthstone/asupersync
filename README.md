@@ -105,8 +105,10 @@ local spawn requests remain owned between turns. Keep `!Send` tasks on their
 owner thread; the step budget does not preempt a blocking task poll.
 
 Install `Runtime::set_wake_notifier` to latch a host event when another thread
-publishes work or an earlier timer deadline. The callback must stay short and
-nonblocking. After a turn, retry an exhausted budget immediately; otherwise
+publishes work, publishes an earlier timer deadline, or registers I/O on the
+shared reactor. Independently constructed handles of that same reactor also
+notify the host. The callback must stay short and nonblocking. After a turn,
+retry an exhausted budget immediately; otherwise
 wait for that event or the report's `next_wake_after`, whichever comes first.
 Pending native I/O caps that delay at 250 ms because no scheduler worker polls
 the reactor between turns. Clear an old wake **before** pumping so a concurrent

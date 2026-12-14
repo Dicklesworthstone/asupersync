@@ -52,6 +52,59 @@ pub(super) struct DriverOwner {
     poll_gate: Arc<PollGate>,
     events_capacity: usize,
     slot: Arc<ReactorSlot>,
+    registration_notifiers: Mutex<Vec<Weak<dyn Fn() + Send + Sync>>>,
+    registration_notifications_armed: AtomicBool,
+}
+
+impl DriverOwner {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn register_host_notifier(&self, notifier: Weak<dyn Fn() + Send + Sync>) {
+        let mut registered = self.registration_notifiers.lock();
+        registered.retain(|notifier| notifier.strong_count() != 0);
+        if !registered.iter().any(|current| current.ptr_eq(&notifier)) {
+            registered.push(notifier);
+        }
+        self.registration_notifications_armed
+            .store(!registered.is_empty(), Ordering::Release);
+    }
+
+    /// Publishing a registration can invalidate a host's indefinite idle wait.
+    /// Share this boundary across every participant of the physical dispatcher,
+    /// including independently constructed handles of the same reactor Arc.
+    pub(super) fn notify_registration(&self) {
+        if !self.registration_notifications_armed.load(Ordering::Acquire) {
+            return;
+        }
+        let mut live = smallvec::SmallVec::<[Arc<dyn Fn() + Send + Sync>; 2]>::new();
+        {
+            let mut registered = self.registration_notifiers.lock();
+            registered.retain(|notifier| {
+                if let Some(notifier) = notifier.upgrade() {
+                    live.push(notifier);
+                    true
+                } else {
+                    false
+                }
+            });
+            self.registration_notifications_armed
+                .store(!registered.is_empty(), Ordering::Release);
+        }
+        // Neither the driver gate nor the subscription list is held. The
+        // callback and its final captured destructor may reenter either one.
+        for notifier in live {
+            Self::contain_registration_notification(|| notifier());
+            Self::contain_registration_notification(|| drop(notifier));
+        }
+    }
+
+    fn contain_registration_notification(effect: impl FnOnce()) {
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(effect))
+            && let Err(secondary) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)))
+        {
+            std::mem::forget(secondary);
+        }
+    }
 }
 
 pub(super) fn handle(reactor: Arc<dyn Reactor>, capacity: Option<usize>) -> IoDriverHandle {
@@ -96,6 +149,8 @@ pub(super) fn handle(reactor: Arc<dyn Reactor>, capacity: Option<usize>) -> IoDr
                         poll_gate: Arc::new(PollGate::default()),
                         events_capacity,
                         slot: Arc::clone(&slot),
+                        registration_notifiers: Mutex::new(Vec::new()),
+                        registration_notifications_armed: AtomicBool::new(false),
                     });
                     *state = SlotState::Live(Arc::downgrade(&owner));
                     break owner;
@@ -118,6 +173,12 @@ pub(super) fn handle(reactor: Arc<dyn Reactor>, capacity: Option<usize>) -> IoDr
 }
 
 impl IoDriverHandle {
+    /// Subscribe without retaining an embedding host in the shared dispatcher.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn register_host_notifier(&self, notifier: Weak<dyn Fn() + Send + Sync>) {
+        self._shared_owner.register_host_notifier(notifier);
+    }
+
     /// Give each runtime its own poll election and retained wake state while
     /// sharing the existing dispatcher, registrations and physical poll gate.
     /// Ordinary clones within that runtime still share the same election.
@@ -917,6 +978,244 @@ mod tests {
             .turn_with(Some(Duration::from_secs(1)), |_, _| {})
             .unwrap();
         assert_eq!(backend.now(), before.saturating_add_nanos(1_000_000_000));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    mod host_notifications {
+        use super::*;
+
+        type HostCallback = Arc<dyn Fn() + Send + Sync>;
+
+        fn counting_host_callback(calls: &Arc<AtomicUsize>) -> HostCallback {
+            let calls = Arc::clone(calls);
+            Arc::new(move || {
+                calls.fetch_add(1, Ordering::SeqCst);
+            })
+        }
+
+        #[test]
+        fn shared_registration_notifies_each_host_through_independent_handles() {
+            let backend = Arc::new(LabReactorModel::new());
+            let first = IoDriverHandle::new(backend.clone()).for_runtime();
+            let second = IoDriverHandle::with_capacity(backend.clone(), 7).for_runtime();
+            let publisher = IoDriverHandle::new(backend.clone());
+            assert!(Arc::ptr_eq(&first._shared_owner, &second._shared_owner));
+            assert!(Arc::ptr_eq(&first._shared_owner, &publisher._shared_owner));
+            assert!(!Arc::ptr_eq(&first.is_polling, &second.is_polling));
+
+            let first_calls = Arc::new(AtomicUsize::new(0));
+            let second_calls = Arc::new(AtomicUsize::new(0));
+            let first_callback = counting_host_callback(&first_calls);
+            let second_callback = counting_host_callback(&second_calls);
+            first.register_host_notifier(Arc::downgrade(&first_callback));
+            second.register_host_notifier(Arc::downgrade(&second_callback));
+
+            // A separately constructed producer has no runtime-local subscriber
+            // state. Both hosts must still learn about its new physical I/O work.
+            std::thread::spawn(move || {
+                let (source, _peer) = UnixStream::pair().unwrap();
+                let (_registration, _) = register(&publisher, &source);
+            })
+            .join()
+            .expect("external registration completes");
+            assert_eq!(first_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(second_calls.load(Ordering::SeqCst), 1);
+
+            let (source, _peer) = UnixStream::pair().unwrap();
+            let (_registration, _) = register(&first, &source);
+            assert_eq!(first_calls.load(Ordering::SeqCst), 2);
+            assert_eq!(second_calls.load(Ordering::SeqCst), 2);
+
+            backend
+                .fail_next(ReactorOperation::Register, None, io::ErrorKind::Other)
+                .unwrap();
+            let (rejected, _rejected_peer) = UnixStream::pair().unwrap();
+            let error = second
+                .register(&rejected, Interest::READABLE, Waker::noop().clone())
+                .err()
+                .expect("injected backend registration failure");
+            assert_eq!(error.kind(), io::ErrorKind::Other);
+            assert_eq!(first_calls.load(Ordering::SeqCst), 2);
+            assert_eq!(second_calls.load(Ordering::SeqCst), 2);
+        }
+
+        #[test]
+        fn host_notifier_registrations_are_weak_deduplicated_and_pruned() {
+            let backend = Arc::new(LabReactorModel::new());
+            let first = IoDriverHandle::new(backend.clone());
+            let second = IoDriverHandle::new(backend);
+            let calls = Arc::new(AtomicUsize::new(0));
+            let callback = counting_host_callback(&calls);
+            let weak = Arc::downgrade(&callback);
+            first.register_host_notifier(weak.clone());
+            first.register_host_notifier(weak.clone());
+            second.register_host_notifier(weak.clone());
+            assert_eq!(first._shared_owner.registration_notifiers.lock().len(), 1);
+
+            let (source, _peer) = UnixStream::pair().unwrap();
+            let (_registration, _) = register(&second, &source);
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            drop(callback);
+            assert!(
+                weak.upgrade().is_none(),
+                "a shared driver must not retain a host callback"
+            );
+
+            // Adding a new subscriber prunes the expired identity immediately.
+            let replacement_calls = Arc::new(AtomicUsize::new(0));
+            let replacement = counting_host_callback(&replacement_calls);
+            second.register_host_notifier(Arc::downgrade(&replacement));
+            assert_eq!(first._shared_owner.registration_notifiers.lock().len(), 1);
+            let (next_source, _next_peer) = UnixStream::pair().unwrap();
+            let (_next_registration, _) = register(&first, &next_source);
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(replacement_calls.load(Ordering::SeqCst), 1);
+
+            // Publication also prunes a subscriber that expired without a replacement.
+            drop(replacement);
+            let (last_source, _last_peer) = UnixStream::pair().unwrap();
+            let (_last_registration, _) = register(&second, &last_source);
+            assert!(
+                first
+                    ._shared_owner
+                    .registration_notifiers
+                    .lock()
+                    .is_empty()
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(replacement_calls.load(Ordering::SeqCst), 1);
+        }
+
+        #[test]
+        fn host_registration_callbacks_run_outside_driver_and_subscriber_locks() {
+            let backend = Arc::new(LabReactorModel::new());
+            let driver = IoDriverHandle::new(backend.clone());
+            let weak_owner = Arc::downgrade(&driver._shared_owner);
+            let verified = Arc::new(AtomicUsize::new(0));
+            let callback_verified = Arc::clone(&verified);
+            let late_calls = Arc::new(AtomicUsize::new(0));
+            let late_callback = counting_host_callback(&late_calls);
+            let callback: HostCallback = Arc::new(move || {
+                let owner = weak_owner.upgrade().expect("dispatcher remains live");
+                assert!(
+                    owner.inner.try_lock().is_some(),
+                    "host callback must not run under the driver gate"
+                );
+                assert!(
+                    owner.registration_notifiers.try_lock().is_some(),
+                    "host callback must not run under the subscriber lock"
+                );
+                let reentered = IoDriverHandle::new(backend.clone());
+                assert!(Arc::ptr_eq(&owner, &reentered._shared_owner));
+                assert!(reentered.waker_count() > 0);
+                reentered.register_host_notifier(Arc::downgrade(&late_callback));
+                // A swallowed assertion panic must not count as a successful probe.
+                callback_verified.fetch_add(1, Ordering::SeqCst);
+            });
+            driver.register_host_notifier(Arc::downgrade(&callback));
+
+            let (source, _peer) = UnixStream::pair().unwrap();
+            let (_registration, _) = register(&driver, &source);
+            assert_eq!(verified.load(Ordering::SeqCst), 1);
+            assert_eq!(driver._shared_owner.registration_notifiers.lock().len(), 2);
+
+            let (next_source, _next_peer) = UnixStream::pair().unwrap();
+            let (_next_registration, _) = register(&driver, &next_source);
+            assert_eq!(verified.load(Ordering::SeqCst), 2);
+            assert!(late_calls.load(Ordering::SeqCst) >= 1);
+            assert_eq!(driver._shared_owner.registration_notifiers.lock().len(), 2);
+        }
+
+        #[test]
+        fn host_callback_and_panic_payload_panics_do_not_skip_other_hosts() {
+            struct PanicPayload(Arc<AtomicUsize>);
+
+            impl Drop for PanicPayload {
+                fn drop(&mut self) {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                    panic!("injected host panic-payload destructor failure");
+                }
+            }
+
+            let driver = IoDriverHandle::new(Arc::new(LabReactorModel::new()));
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let callback_attempts = Arc::clone(&attempts);
+            let payload_drops = Arc::new(AtomicUsize::new(0));
+            let callback_payload_drops = Arc::clone(&payload_drops);
+            let panicking: HostCallback = Arc::new(move || {
+                callback_attempts.fetch_add(1, Ordering::SeqCst);
+                std::panic::panic_any(PanicPayload(Arc::clone(&callback_payload_drops)));
+            });
+            let healthy_calls = Arc::new(AtomicUsize::new(0));
+            let healthy = counting_host_callback(&healthy_calls);
+            driver.register_host_notifier(Arc::downgrade(&panicking));
+            driver.register_host_notifier(Arc::downgrade(&healthy));
+
+            let (source, _peer) = UnixStream::pair().unwrap();
+            let (_registration, _) = register(&driver, &source);
+            assert_eq!(attempts.load(Ordering::SeqCst), 1);
+            assert_eq!(payload_drops.load(Ordering::SeqCst), 1);
+            assert_eq!(healthy_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(driver.waker_count(), 1);
+        }
+
+        #[test]
+        fn host_callback_capture_retirement_runs_unlocked_and_contains_panics() {
+            struct Capture {
+                owner: Weak<DriverOwner>,
+                verified: Arc<AtomicUsize>,
+            }
+
+            impl Drop for Capture {
+                fn drop(&mut self) {
+                    let owner = self.owner.upgrade().expect("dispatcher remains live");
+                    assert!(
+                        owner.inner.try_lock().is_some(),
+                        "capture destruction must not hold the driver gate"
+                    );
+                    assert!(
+                        owner.registration_notifiers.try_lock().is_some(),
+                        "capture destruction must not hold the subscriber lock"
+                    );
+                    self.verified.fetch_add(1, Ordering::SeqCst);
+                    panic!("injected host capture destructor failure");
+                }
+            }
+
+            let driver = IoDriverHandle::new(Arc::new(LabReactorModel::new()));
+            let verified = Arc::new(AtomicUsize::new(0));
+            let owner: Arc<Mutex<Option<HostCallback>>> = Arc::new(Mutex::new(None));
+            let weak_owner = Arc::downgrade(&owner);
+            let capture = Capture {
+                owner: Arc::downgrade(&driver._shared_owner),
+                verified: Arc::clone(&verified),
+            };
+            let callback: HostCallback = Arc::new(move || {
+                let _keep_capture = &capture;
+                let owner = weak_owner.upgrade().expect("callback owner remains live");
+                let retired = owner.lock().take();
+                drop(retired);
+            });
+            let weak_callback = Arc::downgrade(&callback);
+            driver.register_host_notifier(weak_callback.clone());
+            *owner.lock() = Some(callback);
+
+            let healthy_calls = Arc::new(AtomicUsize::new(0));
+            let healthy = counting_host_callback(&healthy_calls);
+            driver.register_host_notifier(Arc::downgrade(&healthy));
+            let (source, _peer) = UnixStream::pair().unwrap();
+            let (_registration, _) = register(&driver, &source);
+            assert!(owner.lock().is_none());
+            assert!(weak_callback.upgrade().is_none());
+            assert_eq!(verified.load(Ordering::SeqCst), 1);
+            assert_eq!(healthy_calls.load(Ordering::SeqCst), 1);
+
+            let (next_source, _next_peer) = UnixStream::pair().unwrap();
+            let (_next_registration, _) = register(&driver, &next_source);
+            assert_eq!(healthy_calls.load(Ordering::SeqCst), 2);
+            assert_eq!(verified.load(Ordering::SeqCst), 1);
+            assert_eq!(driver._shared_owner.registration_notifiers.lock().len(), 1);
+        }
     }
 
     #[cfg(target_os = "linux")]

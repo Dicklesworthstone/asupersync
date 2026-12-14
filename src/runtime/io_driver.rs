@@ -975,6 +975,10 @@ impl IoDriverHandle {
             crate::trace::event::IoRegistrationAction::Register,
         );
         trace.publish();
+        // A threadless host may have observed no I/O before this publication.
+        // Wake its event loop only after the registration and trace commit,
+        // outside the driver gate. Reactor wake alone cannot reach that host.
+        self._shared_owner.notify_registration();
         Ok(registration)
     }
 

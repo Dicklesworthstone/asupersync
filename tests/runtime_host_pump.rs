@@ -737,3 +737,212 @@ fn root_drain_cleans_up_a_task_parked_by_a_host_turn() {
     assert_eq!(drops.load(Ordering::SeqCst), 1);
     assert!(runtime.is_quiescent());
 }
+
+#[cfg(all(feature = "full-runtime", any(unix, windows)))]
+mod io_registration_wakes {
+    use super::{CountDrop, WATCHDOG};
+    use asupersync::runtime::{
+        Interest, IoDriverHandle, LabReactor, Runtime, RuntimeBuilder, RuntimePumpError,
+    };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::Waker;
+    use std::time::Duration;
+
+    // The lab reactor uses only the registration token, not an OS descriptor.
+    struct LabSource;
+
+    #[cfg(unix)]
+    impl std::os::fd::AsRawFd for LabSource {
+        fn as_raw_fd(&self) -> std::os::fd::RawFd {
+            0
+        }
+    }
+
+    #[cfg(windows)]
+    impl std::os::windows::io::AsRawSocket for LabSource {
+        fn as_raw_socket(&self) -> std::os::windows::io::RawSocket {
+            0
+        }
+    }
+
+    fn host_runtime(driver: IoDriverHandle) -> Runtime {
+        RuntimeBuilder::caller_driven()
+            .with_io_driver(driver)
+            .build()
+            .expect("build caller-driven I/O host")
+    }
+
+    fn notifications(runtime: &Runtime) -> Arc<AtomicUsize> {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let callback_calls = Arc::clone(&calls);
+        runtime
+            .set_wake_notifier(Arc::new(move || {
+                callback_calls.fetch_add(1, Ordering::SeqCst);
+            }))
+            .expect("install I/O host notifier");
+        calls
+    }
+
+    #[test]
+    fn external_registration_wakes_an_idle_host_before_its_next_turn() {
+        let lab = Arc::new(LabReactor::new());
+        let driver = IoDriverHandle::new(lab);
+        let runtime = host_runtime(driver.clone());
+        let calls = notifications(&runtime);
+        let idle = runtime.pump(1).expect("observe an empty I/O host");
+        assert_eq!(idle.steps, 0);
+        assert_eq!(idle.next_wake_after, None);
+        let before_calls = calls.load(Ordering::SeqCst);
+        let before_stats = driver.stats();
+
+        let registering = driver.clone();
+        let mut registration = std::thread::spawn(move || {
+            registering.register(&LabSource, Interest::READABLE, Waker::noop().clone())
+        })
+        .join()
+        .expect("external registration thread completes")
+        .expect("external source is registered");
+
+        // No host turn has run since the indefinite-sleep hint. Publishing the
+        // registration itself must interrupt that sleep without polling I/O.
+        assert!(
+            calls.load(Ordering::SeqCst) > before_calls,
+            "new I/O must wake a host that previously had no deadline"
+        );
+        assert_eq!(driver.stats().polls, before_stats.polls);
+        assert_eq!(driver.stats().events_received, before_stats.events_received);
+        let report = runtime.pump(1).expect("observe newly registered I/O");
+        let wait = report
+            .next_wake_after
+            .expect("the registration gives the awakened host a finite polling bound");
+        assert!(wait > Duration::ZERO);
+        assert!(wait <= Duration::from_millis(250));
+
+        registration.deregister().expect("remove external registration");
+        runtime.clear_wake_notifier().expect("detach I/O host");
+    }
+
+    #[test]
+    fn independently_constructed_handles_notify_and_respect_host_detachment() {
+        let lab = Arc::new(LabReactor::new());
+        let serviced = IoDriverHandle::new(lab.clone());
+        let runtime = host_runtime(serviced);
+        let calls = notifications(&runtime);
+        assert_eq!(
+            runtime.pump(1).expect("observe an empty host").next_wake_after,
+            None
+        );
+
+        // This is a separate constructor after the host subscribed, not a
+        // clone of the handle installed in the runtime.
+        let publisher = IoDriverHandle::new(lab.clone());
+        let before = calls.load(Ordering::SeqCst);
+        let mut first = publisher
+            .register(&LabSource, Interest::READABLE, Waker::noop().clone())
+            .expect("register through an independent shared-reactor handle");
+        assert!(
+            calls.load(Ordering::SeqCst) > before,
+            "host subscriptions belong to the shared physical dispatcher"
+        );
+
+        runtime.clear_wake_notifier().expect("detach host notification");
+        let after_clear = calls.load(Ordering::SeqCst);
+        let mut detached = publisher
+            .register(&LabSource, Interest::READABLE, Waker::noop().clone())
+            .expect("I/O remains usable while its host callback is detached");
+        assert_eq!(calls.load(Ordering::SeqCst), after_clear);
+
+        let replacement_calls = notifications(&runtime);
+        let replacement_before = replacement_calls.load(Ordering::SeqCst);
+        let another_publisher = IoDriverHandle::new(lab);
+        let mut reattached = another_publisher
+            .register(&LabSource, Interest::READABLE, Waker::noop().clone())
+            .expect("register after the host attaches a replacement callback");
+        assert!(replacement_calls.load(Ordering::SeqCst) > replacement_before);
+        assert_eq!(calls.load(Ordering::SeqCst), after_clear);
+
+        first.deregister().expect("remove first registration");
+        detached.deregister().expect("remove detached-host registration");
+        reattached.deregister().expect("remove replacement-host registration");
+        runtime.clear_wake_notifier().expect("detach replacement callback");
+    }
+
+    #[test]
+    fn shared_reactor_preserves_live_host_notifications_after_peer_shutdown() {
+        let lab = Arc::new(LabReactor::new());
+        let publisher = IoDriverHandle::new(lab.clone());
+        let first = host_runtime(IoDriverHandle::new(lab.clone()));
+        let second = host_runtime(IoDriverHandle::new(lab));
+        let first_calls = Arc::new(AtomicUsize::new(0));
+        let first_drops = Arc::new(AtomicUsize::new(0));
+        let first_capture = CountDrop(Arc::clone(&first_drops));
+        let first_callback_calls = Arc::clone(&first_calls);
+        first
+            .set_wake_notifier(Arc::new(move || {
+                let _keep_capture = &first_capture;
+                first_callback_calls.fetch_add(1, Ordering::SeqCst);
+            }))
+            .expect("install first host notifier");
+
+        let second_calls = Arc::new(AtomicUsize::new(0));
+        let second_drops = Arc::new(AtomicUsize::new(0));
+        let second_capture = CountDrop(Arc::clone(&second_drops));
+        let second_callback_calls = Arc::clone(&second_calls);
+        second
+            .set_wake_notifier(Arc::new(move || {
+                let _keep_capture = &second_capture;
+                second_callback_calls.fetch_add(1, Ordering::SeqCst);
+            }))
+            .expect("install second host notifier");
+        assert_eq!(
+            first.pump(1).expect("observe first idle host").next_wake_after,
+            None
+        );
+        assert_eq!(
+            second.pump(1).expect("observe second idle host").next_wake_after,
+            None
+        );
+
+        let first_before = first_calls.load(Ordering::SeqCst);
+        let second_before = second_calls.load(Ordering::SeqCst);
+        let mut shared = publisher
+            .register(&LabSource, Interest::READABLE, Waker::noop().clone())
+            .expect("publish work to both I/O hosts");
+        assert!(first_calls.load(Ordering::SeqCst) > first_before);
+        assert!(second_calls.load(Ordering::SeqCst) > second_before);
+
+        // The manually retained driver must not keep a dropped host or its
+        // callback captures alive, and pruning that host must preserve peers.
+        drop(first);
+        assert_eq!(first_drops.load(Ordering::SeqCst), 1);
+        assert_eq!(second_drops.load(Ordering::SeqCst), 0);
+        let first_after_drop = first_calls.load(Ordering::SeqCst);
+        let second_before = second_calls.load(Ordering::SeqCst);
+        let mut surviving = publisher
+            .register(&LabSource, Interest::READABLE, Waker::noop().clone())
+            .expect("publish work after one host drops");
+        assert_eq!(first_calls.load(Ordering::SeqCst), first_after_drop);
+        assert!(second_calls.load(Ordering::SeqCst) > second_before);
+
+        // A retained Runtime value after explicit shutdown must also stop
+        // notifications, while the independent manual driver remains usable.
+        second.clone().shutdown_background();
+        assert!(matches!(second.pump(1), Err(RuntimePumpError::Shutdown)));
+        let second_after_shutdown = second_calls.load(Ordering::SeqCst);
+        let mut after_shutdown = publisher
+            .register(&LabSource, Interest::READABLE, Waker::noop().clone())
+            .expect("manual registration survives runtime-service shutdown");
+        assert_eq!(first_calls.load(Ordering::SeqCst), first_after_drop);
+        assert_eq!(second_calls.load(Ordering::SeqCst), second_after_shutdown);
+        second
+            .clear_wake_notifier()
+            .expect("release the stopped host callback");
+        assert_eq!(second_drops.load(Ordering::SeqCst), 1);
+        assert!(second.shutdown_timeout(WATCHDOG));
+
+        shared.deregister().expect("remove shared registration");
+        surviving.deregister().expect("remove surviving-host registration");
+        after_shutdown.deregister().expect("remove post-shutdown registration");
+    }
+}

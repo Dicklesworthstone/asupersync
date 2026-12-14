@@ -5015,6 +5015,8 @@ impl Runtime {
     /// lock. The callback is invoked once on installation so existing work
     /// cannot be missed. Later calls may coalesce; they are wake hints, not
     /// task counts. Earlier timer publication also signals this boundary.
+    /// New registrations through [`IoDriverHandle::register`] signal it as well,
+    /// including registrations made through an independently constructed handle.
     ///
     /// Invocation and capture destruction occur outside the callback-slot
     /// lock; panics are contained. A callback already in flight may finish
@@ -7758,6 +7760,9 @@ impl RuntimeInner {
                 scheduler.set_host_wake_notifier(Arc::clone(&notify));
                 if let Some(timer) = spawn_clock.as_ref() {
                     timer.register_deadline_notifier(Arc::downgrade(&notify));
+                }
+                if let Some(io) = io_service.as_ref() {
+                    io.register_host_notifier(Arc::downgrade(&notify));
                 }
                 host
             });
