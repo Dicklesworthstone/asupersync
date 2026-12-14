@@ -204,6 +204,10 @@ const EMPTY_BACKOFF_PARK_THRESHOLD: u32 = SPIN_LIMIT + YIELD_LIMIT;
 const STALE_DUE_DEADLINE_PARK_NANOS: u64 = 1;
 const SHORT_WAIT_LE_5MS_NANOS: u64 = 5_000_000;
 const IDLE_IO_POLL_MAX_TIMEOUT: Duration = Duration::from_millis(250);
+/// Detached cleanup/cancellation completion can release its final credit on
+/// another thread without publishing a runnable task or a new wake.
+#[cfg(not(target_arch = "wasm32"))]
+const HOST_CLEANUP_RECHECK_MAX_TIMEOUT: Duration = Duration::from_millis(250);
 const IO_POLL_ERROR_RETRY_NANOS: u64 = 1_000_000;
 #[cfg(any(test, feature = "test-internals"))]
 const DEFAULT_SCHEDULER_EVIDENCE_MAX_INFLIGHT_MULTIPLIER: usize = 4;
@@ -1536,6 +1540,9 @@ pub(crate) struct WorkerCoordinator {
     /// Installed with the deferred-cancellation hook, before workers start.
     heap_retirements:
         OnceLock<Arc<crate::runtime::spawn_mailbox::RegionHeapRetirementMailbox>>,
+    /// Queue-only hint installed at the existing post-construction state seam.
+    /// Workers do not acquire RuntimeState when no prepared retirement exists.
+    prepared_cleanup_retirement_ready: OnceLock<Arc<AtomicBool>>,
     /// One LIFO slot per worker, indexed like `parkers`.
     lifo_slots: Box<[CachePadded<LifoSlot>]>,
     /// Dispatch loops that found nothing to run and have not run a task or
@@ -1572,6 +1579,7 @@ impl WorkerCoordinator {
             io_reactor: io_driver.map(|driver| driver.downgrade_reactor()),
             wake_notifier: WakeNotifier::new(),
             heap_retirements: OnceLock::new(),
+            prepared_cleanup_retirement_ready: OnceLock::new(),
             lifo_slots: (0..count).map(|_| CachePadded::default()).collect(),
             idle_workers: CachePadded::new(AtomicUsize::new(0)),
             lifo_watch: CachePadded::new(AtomicU8::new(LIFO_WATCH_NONE)),
@@ -3290,7 +3298,7 @@ impl ThreeLaneScheduler {
         &self,
         state: &Arc<ContendedMutex<RuntimeState>>,
     ) {
-        let (signal, heap_retirements) = {
+        let (signal, heap_retirements, prepared_retirement_ready) = {
             let mut guard = state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -3298,6 +3306,7 @@ impl ThreeLaneScheduler {
             (
                 guard.pending_cancel_dispatch_wake_handle(),
                 guard.heap_retirement_mailbox(),
+                guard.prepared_cleanup_retirement_ready_handle(),
             )
         };
         // This existing post-construction seam may acquire state. Preserve the
@@ -3310,10 +3319,14 @@ impl ThreeLaneScheduler {
         if !heap_retirements.is_empty() {
             Self::contain_publication_effect(|| self.coordinator.wake_one());
         }
+        let _ = self
+            .coordinator
+            .prepared_cleanup_retirement_ready
+            .set(prepared_retirement_ready);
         let hook_signal = Arc::clone(&signal);
         state.install_post_unlock_hook(Arc::new(move || hook_signal.dispatch()));
-        // A manual state owner may have queued cancellation before the first
-        // scheduler was installed. Deliver that pending signal as well.
+        // A manual state owner may have queued cancellation or prepared cleanup
+        // before the first scheduler was installed. Deliver that signal too.
         signal.dispatch();
     }
 
@@ -3772,7 +3785,7 @@ impl ThreeLaneScheduler {
         // admission/cancellation batch. None of it is necessarily represented
         // by a runnable task yet. A contended state snapshot must also keep
         // the host awake rather than blocking an embedding event loop.
-        let state_now = {
+        let (state_now, cleanup_pending) = {
             let state = match self.state.try_lock() {
                 Ok(state) => state,
                 Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
@@ -3781,10 +3794,15 @@ impl ThreeLaneScheduler {
             if state.has_deferred_cancel_dispatches()
                 || state.has_pending_obligation_posts()
                 || state.has_ready_async_finalizers()
+                || state.has_queued_prepared_cleanup_retirements()
             {
                 return Some(Duration::ZERO);
             }
-            state.now
+            (
+                state.now,
+                state.has_outstanding_cancel_dispatches()
+                    || state.has_prepared_cleanup_retirements(),
+            )
         };
         let now = self
             .timer_driver
@@ -3846,7 +3864,12 @@ impl ThreeLaneScheduler {
         // runtime. Keep readiness observable even when the host has no way
         // to integrate the platform poller into its own event loop.
         let io_wait = io_pending.then_some(IDLE_IO_POLL_MAX_TIMEOUT);
-        timer_wait.into_iter().chain(io_wait).min()
+        let cleanup_wait = cleanup_pending.then_some(HOST_CLEANUP_RECHECK_MAX_TIMEOUT);
+        timer_wait
+            .into_iter()
+            .chain(io_wait)
+            .chain(cleanup_wait)
+            .min()
     }
 
     /// Read-only task table access for inject/spawn methods.
@@ -6496,6 +6519,7 @@ impl ThreeLaneWorker {
             || self.global.has_cancel_work()
             || self.global.has_ready_work()
             || self.pending_cancel_dispatch_ready.load(Ordering::Acquire)
+            || self.prepared_cleanup_retirements_queued()
             || self.heap_retirements_queued()
             || self
                 .spawn_mailbox
@@ -6628,6 +6652,7 @@ impl ThreeLaneWorker {
                 timeout,
                 self.fast_queue.is_empty(),
                 self.pending_cancel_dispatch_ready.load(Ordering::Acquire)
+                    || self.prepared_cleanup_retirements_queued()
                     || self.heap_retirements_queued()
                     || self
                         .spawn_mailbox
@@ -6791,6 +6816,25 @@ impl ThreeLaneWorker {
             if should_stop() {
                 break;
             }
+            if let Some(retirement) = self.take_prepared_cleanup_retirement() {
+                lifo_idle.leave();
+                self.reset_empty_backoff();
+                // Storage destructors can run user code. Release carried
+                // reactor ownership just as before an ordinary task poll.
+                if std::mem::take(&mut left_reactor) {
+                    self.coordinator.release_reactor();
+                } else if std::mem::take(&mut carried_reactor) {
+                    if let Some(io) = self.io_driver.as_ref() {
+                        self.coordinator.cover_free_reactor(io);
+                    }
+                }
+                if let Some(timer) = &self.timer_driver {
+                    let _ = timer.process_timers();
+                }
+                drop(retirement);
+                self.poll_busy_io_if_due();
+                continue;
+            }
             if let Some(task) = self.next_task() {
                 lifo_idle.leave();
                 self.reset_empty_backoff();
@@ -6871,6 +6915,7 @@ impl ThreeLaneWorker {
                     || self.global.has_cancel_work()
                     || self.global.has_ready_work()
                     || self.pending_cancel_dispatch_ready.load(Ordering::Acquire)
+                    || self.prepared_cleanup_retirements_queued()
                     || self.heap_retirements_queued()
                     || self
                         .spawn_mailbox
@@ -6924,6 +6969,7 @@ impl ThreeLaneWorker {
                         if local_has_runnable
                             || local_ready_has_work
                             || self.pending_cancel_dispatch_ready.load(Ordering::Acquire)
+                            || self.prepared_cleanup_retirements_queued()
                             || self.heap_retirements_queued()
                             || spawn_mailbox_has_work
                             || local_spawn_lane_has_work
@@ -8145,6 +8191,27 @@ impl ThreeLaneWorker {
         let publication = self.publish_ready_finalizers(finalizers);
         self.finish_ready_finalizer_publication(publication);
         observers.dispatch();
+    }
+
+    fn prepared_cleanup_retirements_queued(&self) -> bool {
+        self.coordinator
+            .prepared_cleanup_retirement_ready
+            .get()
+            .is_some_and(|ready| ready.load(Ordering::Acquire))
+    }
+
+    /// Takes one storage-retirement payload, preserving its outstanding credit
+    /// until the caller drops it after every runtime/table lock is released.
+    fn take_prepared_cleanup_retirement(
+        &self,
+    ) -> Option<crate::runtime::state::PreparedCleanupRetirement> {
+        if !self.prepared_cleanup_retirements_queued() {
+            return None;
+        }
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop_prepared_cleanup_retirement()
     }
 
     fn heap_retirements_queued(&self) -> bool {
@@ -9385,7 +9452,8 @@ impl ThreeLaneWorker {
 
     /// Runs a single scheduling step.
     ///
-    /// Returns `true` if a task was executed.
+    /// Returns `true` if a task was executed or one prepared cleanup reservation
+    /// finished its post-lock storage retirement.
     pub fn run_once(&mut self) -> bool {
         if self.shutdown.load(Ordering::Relaxed) {
             self.publish_preemption_fairness_certificate();
@@ -9396,6 +9464,15 @@ impl ThreeLaneWorker {
         // Keep the budget on the worker so repeated single turns cannot reset it.
         self.poll_busy_io_if_due();
         self.scheduler_ticks.resolve(&self.state);
+        if let Some(retirement) = self.take_prepared_cleanup_retirement() {
+            // next_task normally services timers. This maintenance-only turn
+            // must keep that guarantee without removing any ready task.
+            if let Some(timer) = &self.timer_driver {
+                let _ = timer.process_timers();
+            }
+            drop(retirement);
+            return true;
+        }
         let task = self.next_task().or_else(|| {
             // Lifecycle commands can close a region after its last body task
             // has already retired. A self-waking current-thread root only
@@ -9434,7 +9511,8 @@ impl ThreeLaneWorker {
     /// Sets up worker-local scheduler state, local ready queue, fast queue,
     /// worker id, spawn lane owner, and local store key before executing `run_once`.
     ///
-    /// Returns `true` if a task was executed.
+    /// Returns `true` when task execution, admission, or lifecycle maintenance
+    /// made progress. At most one prepared cleanup payload retires in a step.
     pub fn run_pump_step(&mut self) -> bool {
         let _guard = ScopedLocalScheduler::new(Arc::clone(&self.local));
         let _queue_guard = LocalQueue::set_current(self.fast_queue.clone());
@@ -11654,6 +11732,47 @@ mod host_wake_tests {
         );
         clock.advance(1_000_000_000);
         assert_eq!(scheduler.host_next_wake_after(false), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn host_sleep_hint_caps_in_flight_cancellation_until_effects_finish() {
+        let clock = Arc::new(VirtualClock::new());
+        let timer = TimerDriverHandle::with_virtual_clock(Arc::clone(&clock));
+        let mut state = RuntimeState::new();
+        state.set_timer_driver(timer.clone());
+        let state = Arc::new(ContendedMutex::new("host_cancel_hint_test", state));
+        let scheduler = ThreeLaneScheduler::new(1, &state);
+
+        state
+            .lock()
+            .unwrap()
+            .defer_cancel_dispatch(CancellationEffects::ready(Vec::new()));
+        assert_eq!(scheduler.host_next_wake_after(false), Some(Duration::ZERO));
+        let effects = state.lock().unwrap().take_deferred_cancel_dispatches();
+        assert!(!effects.is_empty());
+        assert_eq!(
+            scheduler.host_next_wake_after(false),
+            Some(HOST_CLEANUP_RECHECK_MAX_TIMEOUT)
+        );
+        let _timer = timer.register(Time::from_secs(1), Waker::noop().clone());
+        assert_eq!(
+            scheduler.host_next_wake_after(false),
+            Some(HOST_CLEANUP_RECHECK_MAX_TIMEOUT)
+        );
+
+        std::thread::spawn(move || {
+            for effect in effects {
+                let (_, wakes) = effect.into_parts();
+                wakes.dispatch();
+            }
+        })
+        .join()
+        .unwrap();
+        assert!(!state.lock().unwrap().has_outstanding_cancel_dispatches());
+        assert_eq!(
+            scheduler.host_next_wake_after(false),
+            Some(Duration::from_secs(1))
+        );
     }
 }
 

@@ -2628,6 +2628,270 @@ mod prepared_cleanup_manual_tests {
             }
         }
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    mod native_pump_retirement_tests {
+        use super::*;
+        use crate::runtime::current_thread::{CurrentThreadDriver, DriverPumpOutcome};
+        use crate::runtime::scheduler::three_lane::ThreeLaneScheduler;
+        use crate::sync::ContendedMutex;
+        use crate::time::{TimerDriverHandle, VirtualClock};
+        use std::time::Duration;
+
+        struct Fixture {
+            runtime: Arc<ContendedMutex<RuntimeState>>,
+            scheduler: ThreeLaneScheduler,
+            driver: CurrentThreadDriver,
+            root: RegionId,
+            clock: Arc<VirtualClock>,
+            timer: TimerDriverHandle,
+            drops: Arc<AtomicUsize>,
+            would_deadlock: Arc<AtomicBool>,
+            wakes: Arc<AtomicUsize>,
+            notified_under_lock: Arc<AtomicBool>,
+        }
+
+        impl Fixture {
+            fn new(count: usize, panic_on_drop: bool) -> Self {
+                let runtime = Arc::new(ContendedMutex::new(
+                    "prepared-pump-test",
+                    RuntimeState::new(),
+                ));
+                let clock = Arc::new(VirtualClock::new());
+                let timer = TimerDriverHandle::with_virtual_clock(Arc::clone(&clock));
+                let drops = Arc::new(AtomicUsize::new(0));
+                let would_deadlock = Arc::new(AtomicBool::new(false));
+                let (root, child) = {
+                    let mut state = runtime.lock().unwrap();
+                    state.set_timer_driver(timer.clone());
+                    let root = state.create_root_region(Budget::INFINITE);
+                    let child = state.create_child_region(root, Budget::INFINITE).unwrap();
+                    state.configure_prepared_cleanup(count).unwrap();
+                    let original_entropy = std::mem::replace(
+                        &mut state.entropy_source,
+                        Arc::new(DropProbeEntropy {
+                            runtime: Arc::downgrade(&runtime),
+                            drops: Arc::clone(&drops),
+                            would_deadlock: Arc::clone(&would_deadlock),
+                            panic_on_drop,
+                            child: false,
+                        }),
+                    );
+                    for _ in 0..count {
+                        assert!(
+                            state
+                                .prepare_async_cleanup_in(
+                                    child,
+                                    async {},
+                                    &mut AdmissionTaskTarget::Embedded,
+                                    None,
+                                )
+                                .is_ok()
+                        );
+                    }
+                    state.entropy_source = original_entropy;
+                    let region = state.region(child).unwrap();
+                    region.begin_close(None);
+                    assert!(region.begin_finalize());
+                    (root, child)
+                };
+
+                let mut scheduler = ThreeLaneScheduler::new(1, &runtime);
+                let wakes = Arc::new(AtomicUsize::new(0));
+                let notified_under_lock = Arc::new(AtomicBool::new(false));
+                let observed_wakes = Arc::clone(&wakes);
+                let observed_lock = Arc::clone(&notified_under_lock);
+                let weak_runtime = Arc::downgrade(&runtime);
+                scheduler.set_host_wake_notifier(Arc::new(move || {
+                    if let Some(runtime) = weak_runtime.upgrade()
+                        && runtime.try_lock().is_err()
+                    {
+                        observed_lock.store(true, Ordering::Release);
+                    }
+                    observed_wakes.fetch_add(1, Ordering::AcqRel);
+                }));
+
+                for _ in 0..count {
+                    let (finalizer, mut receipt) =
+                        runtime.lock().unwrap().pop_region_finalizer(child).unwrap();
+                    // Manual handoff, unlike ordinary native finalizer polling,
+                    // places dormant infrastructure in the retirement queue.
+                    drop(finalizer);
+                    runtime
+                        .lock()
+                        .unwrap()
+                        .abandon_manual_finalizer(&mut receipt)
+                        .unwrap();
+                }
+                {
+                    let state = runtime.lock().unwrap();
+                    assert_eq!(state.prepared_cleanup_retirements.len(), count);
+                    assert!(state.has_queued_prepared_cleanup_retirements());
+                    assert!(state.has_prepared_cleanup_retirements());
+                }
+                let driver = CurrentThreadDriver::new(None, scheduler.local_store_key());
+                driver.hold_worker(scheduler.take_workers().pop().unwrap());
+                Self {
+                    runtime,
+                    scheduler,
+                    driver,
+                    root,
+                    clock,
+                    timer,
+                    drops,
+                    would_deadlock,
+                    wakes,
+                    notified_under_lock,
+                }
+            }
+        }
+
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                self.driver.shutdown();
+            }
+        }
+
+        struct TimerWake(Arc<AtomicUsize>);
+
+        impl std::task::Wake for TimerWake {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+
+        #[test]
+        fn native_pump_retires_manual_storage_in_bounded_turns_with_ready_work() {
+            for panic_on_drop in [false, true] {
+                let fixture = Fixture::new(2, panic_on_drop);
+                let polls = Arc::new(AtomicUsize::new(0));
+                let task_polls = Arc::clone(&polls);
+                let (task, handle) = fixture
+                    .runtime
+                    .lock()
+                    .unwrap()
+                    .create_task(
+                        fixture.root,
+                        Budget::INFINITE,
+                        std::future::poll_fn(move |cx| {
+                            let poll = task_polls.fetch_add(1, Ordering::AcqRel) + 1;
+                            if poll == 3 {
+                                Poll::Ready(31_u8)
+                            } else {
+                                cx.waker().wake_by_ref();
+                                Poll::Pending
+                            }
+                        }),
+                    )
+                    .unwrap();
+                fixture.scheduler.spawn(task, 0);
+
+                let timer_wakes = Arc::new(AtomicUsize::new(0));
+                let _timer = fixture.timer.register(
+                    Time::from_nanos(1_000_000),
+                    Waker::from(Arc::new(TimerWake(Arc::clone(&timer_wakes)))),
+                );
+                fixture.clock.advance(1_000_000);
+                assert_eq!(
+                    fixture.driver.try_pump(0),
+                    DriverPumpOutcome::BudgetExhausted(0)
+                );
+                assert_eq!(fixture.drops.load(Ordering::Acquire), 0);
+                assert_eq!(timer_wakes.load(Ordering::Acquire), 0);
+                assert_eq!(polls.load(Ordering::Acquire), 0);
+
+                assert_eq!(
+                    fixture.driver.try_pump(1),
+                    DriverPumpOutcome::BudgetExhausted(1)
+                );
+                assert_eq!(fixture.drops.load(Ordering::Acquire), 1);
+                assert_eq!(timer_wakes.load(Ordering::Acquire), 1);
+                assert_eq!(polls.load(Ordering::Acquire), 0);
+                assert_eq!(
+                    fixture.scheduler.host_next_wake_after(false),
+                    Some(Duration::ZERO)
+                );
+                assert_eq!(
+                    fixture.runtime.lock().unwrap().prepared_cleanup_retirements.len(),
+                    1
+                );
+
+                assert_eq!(
+                    fixture.driver.try_pump(1),
+                    DriverPumpOutcome::BudgetExhausted(1)
+                );
+                assert_eq!(fixture.drops.load(Ordering::Acquire), 2);
+                assert_eq!(polls.load(Ordering::Acquire), 0);
+                assert_eq!(
+                    fixture.driver.try_pump(1),
+                    DriverPumpOutcome::BudgetExhausted(1)
+                );
+                assert_eq!(polls.load(Ordering::Acquire), 1);
+                let _ = fixture.driver.try_pump(4);
+                assert!(handle.is_finished());
+                assert_eq!(polls.load(Ordering::Acquire), 3);
+                assert_eq!(fixture.scheduler.host_next_wake_after(false), None);
+                assert!(!fixture.would_deadlock.load(Ordering::Acquire));
+                assert!(!fixture.notified_under_lock.load(Ordering::Acquire));
+                assert!(fixture.wakes.load(Ordering::Acquire) >= 2);
+
+                let mut state = fixture.runtime.lock().unwrap();
+                assert!(!state.has_prepared_cleanup_retirements());
+                assert!(!state.has_queued_prepared_cleanup_retirements());
+                assert!(state.prepared_cleanup_retirements.capacity() >= 2);
+                state.configure_prepared_cleanup(2).unwrap();
+            }
+        }
+
+        #[test]
+        fn native_pump_observes_in_flight_retirement_without_busy_spinning() {
+            let fixture = Fixture::new(1, false);
+            let batch = fixture
+                .runtime
+                .lock()
+                .unwrap()
+                .take_prepared_cleanup_retirements();
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let retire = std::thread::spawn(move || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                drop(batch);
+            });
+            entered_rx.recv().unwrap();
+
+            let before_hint = fixture.scheduler.host_next_wake_after(false);
+            let before_drop_count = fixture.drops.load(Ordering::Acquire);
+            let before_pump = fixture.driver.try_pump(1);
+            let (queued, outstanding) = {
+                let state = fixture.runtime.lock().unwrap();
+                (
+                    state.has_queued_prepared_cleanup_retirements(),
+                    state.has_prepared_cleanup_retirements(),
+                )
+            };
+            // Release the helper before checking observations so a failing
+            // assertion cannot leave a live thread waiting for the test.
+            release_tx.send(()).unwrap();
+            retire.join().unwrap();
+
+            assert_eq!(before_hint, Some(Duration::from_millis(250)));
+            assert_eq!(before_drop_count, 0);
+            assert_eq!(before_pump, DriverPumpOutcome::Idle);
+            assert!(!queued);
+            assert!(outstanding);
+            assert_eq!(fixture.drops.load(Ordering::Acquire), 1);
+            assert!(!fixture.would_deadlock.load(Ordering::Acquire));
+            assert!(
+                !fixture
+                    .runtime
+                    .lock()
+                    .unwrap()
+                    .has_prepared_cleanup_retirements()
+            );
+            assert_eq!(fixture.scheduler.host_next_wake_after(false), None);
+        }
+    }
 }
 
 impl fmt::Debug for PreparedCleanupRetirement {
@@ -3184,6 +3448,9 @@ pub struct RuntimeState {
     prepared_cleanup_limit: usize,
     prepared_cleanup_tasks: HashMap<u64, PreparedCleanupTask>,
     prepared_cleanup_retirements: Vec<PreparedCleanupRetirement>,
+    /// Queue-only readiness for scheduler maintenance. Detached payloads retain
+    /// the separate outstanding credit until their destructors finish.
+    prepared_cleanup_retirement_ready: Arc<AtomicBool>,
     outstanding_prepared_retirements: Arc<AtomicUsize>,
     /// Debt monitor receipts retained through queueing, execution, and manual
     /// handoff until the logical finalizer retires.
@@ -3445,6 +3712,7 @@ impl RuntimeState {
             prepared_cleanup_limit: 0,
             prepared_cleanup_tasks: HashMap::new(),
             prepared_cleanup_retirements: Vec::new(),
+            prepared_cleanup_retirement_ready: Arc::new(AtomicBool::new(false)),
             outstanding_prepared_retirements: Arc::new(AtomicUsize::new(0)),
             finalizer_debt: FinalizerDebt {
                 monitor: Arc::clone(&debt_monitor),
@@ -4914,7 +5182,9 @@ impl RuntimeState {
         // A former scheduler may have disappeared after a previous hook
         // claimed the signal. Installing a live target must re-notify any
         // cancellation batches that still await publication.
-        if self.pending_cancel_dispatch_ready.load(Ordering::Acquire) {
+        if self.pending_cancel_dispatch_ready.load(Ordering::Acquire)
+            || self.prepared_cleanup_retirement_ready.load(Ordering::Acquire)
+        {
             self.pending_cancel_dispatch_wake.request();
         }
     }
@@ -11081,7 +11351,29 @@ impl RuntimeState {
             != 0
     }
 
+    /// Whether cleanup storage is still queued, excluding a destructor already
+    /// running outside the state lock.
+    pub(crate) fn has_queued_prepared_cleanup_retirements(&self) -> bool {
+        !self.prepared_cleanup_retirements.is_empty()
+    }
+
+    pub(crate) fn prepared_cleanup_retirement_ready_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.prepared_cleanup_retirement_ready)
+    }
+
+    /// Detaches one unused task reservation for post-lock destruction.
+    /// This preserves the startup-reserved queue allocation. Callback ordering
+    /// and close eligibility remain governed by the separate manual receipts.
+    pub(crate) fn pop_prepared_cleanup_retirement(&mut self) -> Option<PreparedCleanupRetirement> {
+        let retirement = self.prepared_cleanup_retirements.pop();
+        self.prepared_cleanup_retirement_ready
+            .store(self.has_queued_prepared_cleanup_retirements(), Ordering::Release);
+        retirement
+    }
+
     pub(crate) fn take_prepared_cleanup_retirements(&mut self) -> Vec<PreparedCleanupRetirement> {
+        self.prepared_cleanup_retirement_ready
+            .store(false, Ordering::Release);
         if self.prepared_cleanup_retirements.is_empty() {
             return Vec::new();
         }
@@ -11866,6 +12158,12 @@ impl RuntimeState {
                 });
         if let Some(retirement) = prepared_retirement {
             self.prepared_cleanup_retirements.push(retirement);
+            self.prepared_cleanup_retirement_ready
+                .store(true, Ordering::Release);
+            // Reuse the owning mutex's post-unlock notification boundary:
+            // neither a native parker nor an embedding host may sleep through
+            // a new retirement after observing an empty queue.
+            self.pending_cancel_dispatch_wake.request();
         }
         self.validate_live_region_protocol_transition_in(
             regions,
