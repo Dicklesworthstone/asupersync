@@ -3756,6 +3756,99 @@ impl ThreeLaneScheduler {
         self.global.clone()
     }
 
+    /// Installs the native embedding notification boundary without exposing
+    /// the coordinator or transferring ownership of a scheduler worker.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_host_wake_notifier(&self, notifier: Arc<dyn Fn() + Send + Sync>) {
+        self.coordinator.set_wake_notifier(notifier);
+    }
+
+    /// A conservative host sleep bound after a caller-driven scheduling turn.
+    /// The host must also observe its wake notifier before sleeping: this is
+    /// a snapshot, not an atomic subscription to future work.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn host_next_wake_after(&self, io_pending: bool) -> Option<Duration> {
+        // An idle pump can still have lifecycle work left after a bounded
+        // admission/cancellation batch. None of it is necessarily represented
+        // by a runnable task yet. A contended state snapshot must also keep
+        // the host awake rather than blocking an embedding event loop.
+        let state_now = {
+            let state = match self.state.try_lock() {
+                Ok(state) => state,
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return Some(Duration::ZERO),
+            };
+            if state.has_deferred_cancel_dispatches()
+                || state.has_pending_obligation_posts()
+                || state.has_ready_async_finalizers()
+            {
+                return Some(Duration::ZERO);
+            }
+            state.now
+        };
+        let now = self
+            .timer_driver
+            .as_ref()
+            .map_or(state_now, TimerDriverHandle::now);
+        if self.global.has_runnable_work(now)
+            || self
+                .fast_queue_lengths
+                .iter()
+                .any(|length| length.load(Ordering::Acquire) != 0)
+            || self.local_ready.iter().any(|queue| !queue.lock().is_empty())
+            || self
+                .coordinator
+                .lifo_slots
+                .iter()
+                .any(|slot| slot.task.load(Ordering::Acquire) != 0)
+            || self
+                .coordinator
+                .heap_retirements
+                .get()
+                .is_some_and(|mailbox| !mailbox.is_empty())
+            || self.spawn_mailbox.as_ref().is_some_and(|mailbox| {
+                // Includes handle cancels, region commands and local-task
+                // retirements as well as ordinary Send spawn requests.
+                if !mailbox.is_empty() {
+                    return true;
+                }
+                // run_pump_step restores the ambient owner on return.
+                // Select this runtime's retained !Send admissions without
+                // draining them or counting another nested runtime's lane.
+                let _owner =
+                    crate::runtime::spawn_mailbox::ScopedLocalSpawnLaneOwner::new(Arc::clone(
+                        mailbox,
+                    ));
+                !crate::runtime::spawn_mailbox::local_spawn_lane_is_empty()
+            })
+        {
+            return Some(Duration::ZERO);
+        }
+        let mut deadline = self
+            .timer_driver
+            .as_ref()
+            .and_then(TimerDriverHandle::next_deadline);
+        deadline = deadline
+            .into_iter()
+            .chain(self.global.peek_earliest_deadline())
+            .min();
+        for scheduler in &self.local_schedulers {
+            let mut scheduler = scheduler.lock();
+            if scheduler.has_runnable_work(now) {
+                return Some(Duration::ZERO);
+            }
+            deadline = deadline.into_iter().chain(scheduler.next_deadline()).min();
+        }
+        let timer_wait = deadline.map(|deadline| {
+            Duration::from_nanos(deadline.as_nanos().saturating_sub(now.as_nanos()))
+        });
+        // No native worker is waiting in the reactor for a caller-driven
+        // runtime. Keep readiness observable even when the host has no way
+        // to integrate the platform poller into its own event loop.
+        let io_wait = io_pending.then_some(IDLE_IO_POLL_MAX_TIMEOUT);
+        timer_wait.into_iter().chain(io_wait).min()
+    }
+
     /// Read-only task table access for inject/spawn methods.
     ///
     /// Uses the sharded task table when available, otherwise falls back to
@@ -9319,6 +9412,13 @@ impl ThreeLaneWorker {
         self.coordinator.set_wake_notifier(notifier);
     }
 
+    /// Poll native readiness once without waiting before an embedding host's
+    /// bounded turn. Timer expiry is processed by every `run_pump_step`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn prepare_host_turn(&mut self) {
+        self.poll_busy_io();
+    }
+
     /// Runs a single scheduling pump step with thread-local worker context installed.
     ///
     /// Sets up worker-local scheduler state, local ready queue, fast queue,
@@ -11420,6 +11520,132 @@ impl Wake for ThreeLaneLocalCancelWaker {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "reactor_handoff_tests.rs"]
 mod reactor_handoff_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod host_wake_tests {
+    use super::*;
+    use crate::runtime::spawn_mailbox::{
+        LocalSpawnRequest, ScopedLocalSpawnLaneOwner, SpawnMailbox,
+        cancel_local_spawns_for_mailbox, enqueue_local_spawn_for_mailbox,
+        local_spawn_lane_is_owned_by_mailbox,
+    };
+    use crate::time::VirtualClock;
+    use crate::types::task_context::CancellationEffects;
+    use crate::types::{Budget, CancelReason, Outcome};
+
+    #[test]
+    fn host_sleep_hint_keeps_control_only_work_awake() {
+        let state = Arc::new(ContendedMutex::new("host_wake_test", RuntimeState::new()));
+        let mut scheduler = ThreeLaneScheduler::new(1, &state);
+        let mailbox = Arc::new(SpawnMailbox::new());
+        scheduler.attach_spawn_mailbox(Arc::clone(&mailbox));
+        let mut worker = scheduler.take_workers().pop().unwrap();
+
+        let mut guard = state.lock().unwrap();
+        assert_eq!(scheduler.host_next_wake_after(false), Some(Duration::ZERO));
+        guard.defer_cancel_dispatch(CancellationEffects::ready(Vec::new()));
+        drop(guard);
+        assert_eq!(scheduler.host_next_wake_after(false), Some(Duration::ZERO));
+        assert!(!worker.run_pump_step());
+        assert_eq!(scheduler.host_next_wake_after(false), None);
+
+        mailbox.enqueue_handle_cancel(
+            TaskId::new_for_test(1, 0),
+            CancelReason::user("host cancellation"),
+        );
+        assert_eq!(scheduler.host_next_wake_after(false), Some(Duration::ZERO));
+        assert!(!worker.run_pump_step());
+        assert_eq!(scheduler.host_next_wake_after(false), None);
+    }
+
+    #[test]
+    fn host_sleep_hint_includes_retained_owner_local_admissions() {
+        let mut state = RuntimeState::new();
+        let root = state.create_root_region(Budget::INFINITE);
+        let state = Arc::new(ContendedMutex::new("host_wake_test", state));
+        let mut scheduler = ThreeLaneScheduler::new(1, &state);
+        let mailbox = Arc::new(SpawnMailbox::new());
+        let foreign = Arc::new(SpawnMailbox::new());
+        scheduler.attach_spawn_mailbox(Arc::clone(&mailbox));
+        let _foreign_owner = ScopedLocalSpawnLaneOwner::new(Arc::clone(&foreign));
+        let make_request = |owner: &Arc<SpawnMailbox>| LocalSpawnRequest {
+            task_id: owner.allocate_task_id(),
+            region: root,
+            budget: Budget::INFINITE,
+            factory: Box::new(|_| Box::pin(async { Outcome::Ok(()) })),
+            on_unadmitted_cancel: None,
+            on_admission_error: None,
+            pending_reservation: None,
+            admitted_slot: None,
+        };
+
+        enqueue_local_spawn_for_mailbox(make_request(&foreign), &foreign);
+        assert_eq!(scheduler.host_next_wake_after(false), None);
+        enqueue_local_spawn_for_mailbox(make_request(&mailbox), &mailbox);
+        assert_eq!(scheduler.host_next_wake_after(false), Some(Duration::ZERO));
+        assert!(local_spawn_lane_is_owned_by_mailbox(&foreign));
+        // A hint observes the request without consuming or rejecting it.
+        assert_eq!(scheduler.host_next_wake_after(false), Some(Duration::ZERO));
+        cancel_local_spawns_for_mailbox(&mailbox);
+        assert_eq!(scheduler.host_next_wake_after(false), None);
+        cancel_local_spawns_for_mailbox(&foreign);
+    }
+
+    #[test]
+    fn host_sleep_hint_observes_lifo_work_outside_the_ready_queues() {
+        let state = Arc::new(ContendedMutex::new("host_wake_test", RuntimeState::new()));
+        let scheduler = ThreeLaneScheduler::new(1, &state);
+        assert_eq!(scheduler.host_next_wake_after(false), None);
+        scheduler.coordinator.lifo_slots[0].task.store(
+            lifo_word(TaskId::new_for_test(1, 0)).unwrap(),
+            Ordering::Release,
+        );
+        assert_eq!(scheduler.host_next_wake_after(false), Some(Duration::ZERO));
+        scheduler.coordinator.lifo_slots[0]
+            .task
+            .store(0, Ordering::Release);
+        assert_eq!(scheduler.host_next_wake_after(false), None);
+    }
+
+    #[test]
+    fn host_sleep_hint_uses_earliest_timer_or_edf_and_caps_pending_io() {
+        let clock = Arc::new(VirtualClock::new());
+        let timer = TimerDriverHandle::with_virtual_clock(Arc::clone(&clock));
+        let mut state = RuntimeState::new();
+        state.set_timer_driver(timer.clone());
+        let state = Arc::new(ContendedMutex::new("host_wake_test", state));
+        let scheduler = ThreeLaneScheduler::new(1, &state);
+        assert_eq!(scheduler.host_next_wake_after(false), None);
+        assert_eq!(
+            scheduler.host_next_wake_after(true),
+            Some(IDLE_IO_POLL_MAX_TIMEOUT)
+        );
+
+        scheduler.inject_timed(TaskId::new_for_test(1, 0), Time::from_secs(3));
+        assert_eq!(
+            scheduler.host_next_wake_after(false),
+            Some(Duration::from_secs(3))
+        );
+        scheduler.local_schedulers[0]
+            .lock()
+            .schedule_timed(TaskId::new_for_test(2, 0), Time::from_secs(2));
+        assert_eq!(
+            scheduler.host_next_wake_after(false),
+            Some(Duration::from_secs(2))
+        );
+        let _timer = timer.register(Time::from_secs(1), Waker::noop().clone());
+        assert_eq!(
+            scheduler.host_next_wake_after(false),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            scheduler.host_next_wake_after(true),
+            Some(IDLE_IO_POLL_MAX_TIMEOUT.min(Duration::from_secs(1)))
+        );
+        clock.advance(1_000_000_000);
+        assert_eq!(scheduler.host_next_wake_after(false), Some(Duration::ZERO));
+    }
+}
 
 #[cfg(test)]
 #[path = "three_lane_tests.rs"]

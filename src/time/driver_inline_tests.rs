@@ -145,6 +145,189 @@ fn timer_publication_reactor_registrations_are_weak_and_deduplicated() {
 }
 
 #[test]
+fn timer_publication_wakes_shared_host_notifiers_only_for_earlier_deadlines() {
+    use crate::sync::atomic::AtomicUsize;
+
+    let driver = Arc::new(TimerDriver::new());
+    let handle = TimerDriverHandle::new(Arc::clone(&driver));
+    let first = Arc::new(AtomicUsize::new(0));
+    let second = Arc::new(AtomicUsize::new(0));
+    let make_notifier = |calls: &Arc<AtomicUsize>| -> Arc<dyn Fn() + Send + Sync> {
+        let calls = Arc::clone(calls);
+        Arc::new(move || {
+            calls.fetch_add(1, Ordering::SeqCst);
+        })
+    };
+    let callbacks = [make_notifier(&first), make_notifier(&second)];
+    for callback in &callbacks {
+        handle.register_deadline_notifier(Arc::downgrade(callback));
+    }
+    let assert_calls = |expected| {
+        assert_eq!(first.load(Ordering::SeqCst), expected);
+        assert_eq!(second.load(Ordering::SeqCst), expected);
+    };
+
+    let far = driver.register(Time::from_secs(60), futures_waker());
+    assert_calls(1);
+    let later = driver.register(Time::from_secs(90), futures_waker());
+    assert_calls(1);
+    assert_eq!(driver.next_deadline(), Some(Time::from_secs(60)));
+
+    let near = driver.update(&later, Time::from_secs(10), futures_waker());
+    assert_calls(2);
+    assert_eq!(driver.pending_count(), 2);
+    assert_eq!(
+        driver.update(&later, Time::from_secs(1), futures_waker()),
+        later,
+        "a stale update must not notify a host"
+    );
+    assert_calls(2);
+    assert_eq!(driver.pending_count(), 2);
+
+    assert!(driver.cancel(&near));
+    assert_eq!(driver.next_deadline(), Some(Time::from_secs(60)));
+    let replacement = driver.register(Time::from_secs(20), futures_waker());
+    assert_calls(3);
+    assert!(driver.cancel(&replacement));
+    assert!(driver.cancel(&far));
+    assert_eq!(driver.next_deadline(), None);
+    driver.register(Time::from_secs(120), futures_waker());
+    assert_calls(4);
+}
+
+#[test]
+fn timer_publication_host_notifier_registrations_are_weak_and_deduplicated() {
+    use crate::sync::atomic::AtomicUsize;
+
+    let driver = Arc::new(TimerDriver::new());
+    let handle = TimerDriverHandle::new(Arc::clone(&driver));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let callback_calls = Arc::clone(&calls);
+    let callback: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        callback_calls.fetch_add(1, Ordering::SeqCst);
+    });
+    let weak = Arc::downgrade(&callback);
+    handle.register_deadline_notifier(weak.clone());
+    handle.register_deadline_notifier(weak.clone());
+    assert_eq!(driver.deadline_notifiers.lock().len(), 1);
+    driver.register(Time::from_secs(60), futures_waker());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    drop(callback);
+    assert!(
+        weak.upgrade().is_none(),
+        "timer must not retain the host callback"
+    );
+    driver.register(Time::from_secs(30), futures_waker());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(driver.deadline_notifiers.lock().is_empty());
+}
+
+#[test]
+fn timer_publication_host_notifier_can_reenter_driver() {
+    use crate::sync::atomic::AtomicUsize;
+
+    let driver = Arc::new(TimerDriver::new());
+    let weak_driver = Arc::downgrade(&driver);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let callback_calls = Arc::clone(&calls);
+    let additional: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+    let callback: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let driver = weak_driver.upgrade().expect("driver remains alive");
+        assert!(driver.wheel.try_lock().is_some());
+        assert!(driver.deadline_reactors.try_lock().is_some());
+        assert!(driver.deadline_notifiers.try_lock().is_some());
+        assert_eq!(driver.next_deadline(), Some(Time::from_secs(60)));
+        driver.register_deadline_notifier(Arc::downgrade(&additional));
+        driver.register(Time::from_secs(100), futures_waker());
+        callback_calls.fetch_add(1, Ordering::SeqCst);
+    });
+    driver.register_deadline_notifier(Arc::downgrade(&callback));
+
+    driver.register(Time::from_secs(60), futures_waker());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(driver.pending_count(), 2);
+    assert_eq!(driver.deadline_notifiers.lock().len(), 2);
+}
+
+#[test]
+fn timer_publication_host_notifier_panic_does_not_suppress_other_listeners() {
+    use crate::runtime::reactor::LabReactor;
+    use crate::sync::atomic::AtomicUsize;
+
+    struct PanicsOnDrop;
+
+    impl Drop for PanicsOnDrop {
+        fn drop(&mut self) {
+            panic!("host callback panic payload also panics on drop");
+        }
+    }
+
+    let driver = TimerDriver::new();
+    let reactor = Arc::new(LabReactor::new());
+    let erased: Arc<dyn Reactor> = reactor.clone();
+    driver.register_deadline_reactor(Arc::downgrade(&erased));
+    let panicking: Arc<dyn Fn() + Send + Sync> = Arc::new(|| std::panic::panic_any(PanicsOnDrop));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let callback_calls = Arc::clone(&calls);
+    let healthy: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        callback_calls.fetch_add(1, Ordering::SeqCst);
+    });
+    driver.register_deadline_notifier(Arc::downgrade(&panicking));
+    driver.register_deadline_notifier(Arc::downgrade(&healthy));
+
+    driver.register(Time::from_secs(60), futures_waker());
+    assert!(reactor.check_and_clear_wake());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn timer_publication_host_notifier_retirement_can_reenter_driver() {
+    struct ReenterOnDrop {
+        driver: Weak<TimerDriver<VirtualClock>>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl Drop for ReenterOnDrop {
+        fn drop(&mut self) {
+            let driver = self.driver.upgrade().expect("driver remains alive");
+            assert!(driver.wheel.try_lock().is_some());
+            assert!(driver.deadline_reactors.try_lock().is_some());
+            assert!(driver.deadline_notifiers.try_lock().is_some());
+            assert_eq!(driver.next_deadline(), Some(Time::from_secs(60)));
+            self.dropped.store(true, Ordering::Release);
+        }
+    }
+
+    let driver = Arc::new(TimerDriver::new());
+    let dropped = Arc::new(AtomicBool::new(false));
+    let owner: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>> = Arc::new(Mutex::new(None));
+    let weak_owner = Arc::downgrade(&owner);
+    let retirement = ReenterOnDrop {
+        driver: Arc::downgrade(&driver),
+        dropped: Arc::clone(&dropped),
+    };
+    let callback: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let _keep_capture = &retirement;
+        let owner = weak_owner.upgrade().expect("callback owner remains alive");
+        let retired = owner.lock().take();
+        drop(retired);
+    });
+    driver.register_deadline_notifier(Arc::downgrade(&callback));
+    *owner.lock() = Some(callback);
+
+    // The dispatch snapshot becomes the last callback owner while it runs.
+    driver.register(Time::from_secs(60), futures_waker());
+    assert!(owner.lock().is_none());
+    assert!(
+        dropped.load(Ordering::Acquire),
+        "callback captures retire after every timer registry lock is released"
+    );
+    driver.register(Time::from_secs(30), futures_waker());
+    assert!(driver.deadline_notifiers.lock().is_empty());
+}
+
+#[test]
 fn virtual_clock_starts_at_zero() {
     init_test("virtual_clock_starts_at_zero");
     let clock = VirtualClock::new();
@@ -718,6 +901,7 @@ fn timer_driver_next_deadline_reports_the_window_end_for_a_coalesced_group() {
         observed_deadline: AtomicU64::new(u64::MAX),
         armed: AtomicBool::new(false),
         deadline_reactors: Mutex::new(Vec::new()),
+        deadline_notifiers: Mutex::new(Vec::new()),
         wheel: Mutex::new(TimerWheel::with_config(
             Time::ZERO,
             TimerWheelConfig::default(),

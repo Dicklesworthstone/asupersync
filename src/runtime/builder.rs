@@ -185,13 +185,13 @@ use crate::runtime::scheduler::three_lane::{
     AdaptiveBatchSizingProfile, PreemptionFairnessCertificate, SchedulerConstructionHandles,
 };
 use crate::runtime::scheduler::{ThreeLaneScheduler, ThreeLaneWorker};
+use crate::sync::pl::{Condvar, Mutex, MutexGuard};
 use crate::time::TimerDriverHandle;
 use crate::trace::distributed::LogicalClockMode;
 use crate::types::{Budget, CancelAttributionConfig};
 use crate::util::EntropySource;
 #[cfg(target_arch = "wasm32")]
 use js_sys::{Reflect, global};
-use crate::sync::pl::{Condvar, Mutex, MutexGuard};
 use std::cell::RefCell;
 use std::future::Future;
 use std::io;
@@ -2466,7 +2466,10 @@ impl std::fmt::Display for BrowserRuntimeBuildError {
         match self {
             Self::Unsupported { message, .. } => f.write_str(message),
             Self::RuntimeCreate { source, .. } => {
-                write!(f, "failed to create preview browser runtime handle: {source}")
+                write!(
+                    f,
+                    "failed to create preview browser runtime handle: {source}"
+                )
             }
         }
     }
@@ -4267,7 +4270,7 @@ impl RuntimeBuilder {
 
     /// Preset: one scheduler worker that runs only while a caller drives it.
     ///
-    /// [`Runtime::block_on`] and root-region drains borrow the worker on the
+    /// [`Runtime::pump`], [`Runtime::block_on`] and root-region drains borrow the worker on the
     /// calling thread, with the same registered root, local-task affinity,
     /// re-entry and bounded post-root drain as [`Self::current_thread`]. No
     /// background worker runs between calls: spawned tasks, wheel timers and
@@ -4549,6 +4552,90 @@ pub struct RootDrainReport {
     pub has_pending_obligation_posts: bool,
 }
 
+/// Observation from one bounded turn of a native caller-driven runtime.
+///
+/// Idle is a scheduling observation, not a quiescence certificate. Parked
+/// tasks, obligations, and regions remain owned by the runtime between turns.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RuntimePumpReport {
+    /// Successful scheduler steps, including task polls and lifecycle work.
+    /// This never exceeds the budget passed to [`Runtime::pump`].
+    pub steps: usize,
+    /// The entire step budget was consumed. Schedule another host turn before
+    /// waiting for an external wake; ready work may still remain.
+    pub budget_exhausted: bool,
+    /// Maximum suggested delay before the next turn, relative to this report.
+    ///
+    /// Ready work and an exhausted budget report zero. Otherwise this includes
+    /// the earliest timer or scheduler deadline. Registered I/O also caps the
+    /// delay at the runtime's native readiness polling interval (250 ms),
+    /// because no worker polls the OS reactor between caller-driven turns.
+    /// `None` means no such deadline or I/O registration was observed.
+    ///
+    /// This is a snapshot. A host must latch notifications installed through
+    /// [`Runtime::set_wake_notifier`] and check that latch before sleeping.
+    /// With a virtual clock, the host remains responsible for advancing time.
+    pub next_wake_after: Option<Duration>,
+}
+
+/// Why a native embedding operation could not drive or configure its runtime.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum RuntimePumpError {
+    /// Only the [`RuntimeBuilder::caller_driven`] topology supports host turns.
+    #[error("native pumping requires RuntimeBuilder::caller_driven()")]
+    UnsupportedTopology,
+    /// Another turn, `block_on`, or root drain currently owns the worker.
+    #[error("the caller-driven runtime worker is already being driven")]
+    Busy,
+    /// Runtime teardown has stopped the scheduler or retired the worker.
+    #[error("the caller-driven runtime has shut down")]
+    Shutdown,
+}
+
+/// The runtime owns callbacks; retained task wakers hold only a weak reference
+/// to this slot. Capture retirement must happen outside its lock, including
+/// when a callback replaces itself or a producer drops the last snapshot.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct NativeHostWake {
+    callback: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl NativeHostWake {
+    fn contain(effect: impl FnOnce()) {
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(effect))
+            && let Err(secondary) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)))
+        {
+            std::mem::forget(secondary);
+        }
+    }
+
+    fn notify(&self) {
+        let callback = self.callback.lock().clone();
+        if let Some(callback) = callback {
+            Self::contain(|| callback());
+            Self::contain(|| drop(callback));
+        }
+    }
+
+    fn replace(&self, callback: Option<Arc<dyn Fn() + Send + Sync>>) {
+        let previous = std::mem::replace(&mut *self.callback.lock(), callback);
+        Self::contain(|| drop(previous));
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for NativeHostWake {
+    fn drop(&mut self) {
+        let previous = self.callback.get_mut().take();
+        Self::contain(|| drop(previous));
+    }
+}
+
 #[cfg(test)]
 mod root_drain_tests;
 
@@ -4637,10 +4724,12 @@ impl Runtime {
         terminal_io_reactor_snapshot: Option<IoReactorCapabilitySnapshot>,
         host_services: &dyn RuntimeHostServices,
         current_thread: bool,
-        #[cfg(feature = "full-runtime")]
-        scheduler_evidence_sink: Option<Arc<dyn crate::evidence_sink::EvidenceSink>>,
-        #[cfg(feature = "full-runtime")]
-        required_spawn_authorization: Option<crate::security::key::AuthKey>,
+        #[cfg(feature = "full-runtime")] scheduler_evidence_sink: Option<
+            Arc<dyn crate::evidence_sink::EvidenceSink>,
+        >,
+        #[cfg(feature = "full-runtime")] required_spawn_authorization: Option<
+            crate::security::key::AuthKey,
+        >,
         blocking_queue_policy: BlockingQueuePolicy,
         blocking_admission_policy: BlockingAdmissionPolicy,
         blocking_thread_stack_size: Option<usize>,
@@ -4675,10 +4764,12 @@ impl Runtime {
         terminal_io_reactor_snapshot: Option<IoReactorCapabilitySnapshot>,
         host_services: &dyn RuntimeHostServices,
         current_thread: bool,
-        #[cfg(feature = "full-runtime")]
-        scheduler_evidence_sink: Option<Arc<dyn crate::evidence_sink::EvidenceSink>>,
-        #[cfg(feature = "full-runtime")]
-        required_spawn_authorization: Option<crate::security::key::AuthKey>,
+        #[cfg(feature = "full-runtime")] scheduler_evidence_sink: Option<
+            Arc<dyn crate::evidence_sink::EvidenceSink>,
+        >,
+        #[cfg(feature = "full-runtime")] required_spawn_authorization: Option<
+            crate::security::key::AuthKey,
+        >,
         blocking_queue_policy: BlockingQueuePolicy,
         blocking_admission_policy: BlockingAdmissionPolicy,
         blocking_thread_stack_size: Option<usize>,
@@ -4824,6 +4915,158 @@ impl Runtime {
     #[must_use]
     pub fn browser_pump(&self) -> Option<Arc<BrowserWorkerPump>> {
         self.inner.browser_pump.get().map(Arc::clone)
+    }
+
+    /// Runs one bounded, non-parking turn of a native caller-driven runtime.
+    ///
+    /// This requires [`RuntimeBuilder::caller_driven`]. Each nonzero turn
+    /// checks native I/O readiness without waiting, processes due timers, and
+    /// performs at most `max_steps` scheduler steps. A zero budget polls
+    /// nothing and reports an exhausted budget. Steps can include admission
+    /// and lifecycle work as well as polling a task; this is not a wall-clock
+    /// limit on user code, destructors, or internal synchronization.
+    ///
+    /// A turn retains parked tasks and pending local spawns for later turns.
+    /// Drive on the same thread that owns any `!Send` tasks. Their futures
+    /// cannot migrate merely because another thread calls this method.
+    /// Concurrent or recursive driving returns [`RuntimePumpError::Busy`]
+    /// without waiting for the borrowed worker or taking it from another
+    /// thread. The worker is returned even if task code unwinds.
+    ///
+    /// Inspect both fields of the report that describe the next turn. An
+    /// exhausted budget requires another turn; otherwise wait for a latched
+    /// host notification or `next_wake_after`, whichever comes first. Native
+    /// I/O requires that timed turn even when no callback fires. Virtual time
+    /// advances only when the host advances its supplied clock.
+    ///
+    /// This does not close the root region. Use [`Self::shutdown_drained`] for
+    /// the structured close protocol and inspect its outcome before teardown.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimePumpError::UnsupportedTopology`] for worker-driven or
+    /// browser runtimes, [`RuntimePumpError::Busy`] while the worker is already
+    /// borrowed, or [`RuntimePumpError::Shutdown`] after scheduler shutdown.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use asupersync::runtime::{BlockingAdmissionPolicy, RuntimeBuilder};
+    /// use std::sync::Arc;
+    ///
+    /// let runtime = RuntimeBuilder::caller_driven()
+    ///     .blocking_admission_policy(BlockingAdmissionPolicy::Forbidden)
+    ///     .build().unwrap();
+    /// let (signal, turns) = std::sync::mpsc::channel();
+    /// runtime.set_wake_notifier(Arc::new(move || {
+    ///     let _ = signal.send(());
+    /// })).unwrap();
+    /// let task = runtime.handle().spawn(async { 42 });
+    /// let report = runtime.pump(32).unwrap();
+    /// assert!(report.steps <= 32);
+    /// assert!(task.is_finished());
+    /// runtime.clear_wake_notifier().unwrap();
+    /// drop(turns);
+    /// ```
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn pump(&self, max_steps: usize) -> Result<RuntimePumpReport, RuntimePumpError> {
+        use crate::runtime::current_thread::DriverPumpOutcome;
+
+        self.require_native_pump()?;
+        let driver = self
+            .inner
+            .current_thread_driver
+            .get()
+            // Teardown uses the driver's strong count to wait for every
+            // caller-owned worker loan before retiring shared task storage.
+            .cloned()
+            .ok_or(RuntimePumpError::Shutdown)?;
+        let _runtime = ScopedRuntimeHandle::new(RuntimeHandle::weak(&self.inner));
+        let (steps, budget_exhausted) = match driver.try_pump(max_steps) {
+            DriverPumpOutcome::Idle => (0, false),
+            DriverPumpOutcome::Progress(steps) => (steps, false),
+            DriverPumpOutcome::BudgetExhausted(steps) => (steps, true),
+            DriverPumpOutcome::Busy => return Err(RuntimePumpError::Busy),
+            DriverPumpOutcome::Closed => return Err(RuntimePumpError::Shutdown),
+        };
+        let next_wake_after = if budget_exhausted {
+            Some(Duration::ZERO)
+        } else {
+            let io_pending = self
+                .inner
+                .io_service
+                .as_ref()
+                .is_some_and(|driver| !driver.is_empty());
+            self.inner.scheduler.host_next_wake_after(io_pending)
+        };
+        Ok(RuntimePumpReport {
+            steps,
+            budget_exhausted,
+            next_wake_after,
+        })
+    }
+
+    /// Installs or replaces a native caller-driven host's wake notification.
+    ///
+    /// The callback runs on the thread publishing work, possibly another OS
+    /// thread. It must be short and nonblocking: latch an event or queue a
+    /// host-loop turn. Do not synchronously drive the runtime from it, because
+    /// the worker may still be borrowed or a producer may own an internal
+    /// lock. The callback is invoked once on installation so existing work
+    /// cannot be missed. Later calls may coalesce; they are wake hints, not
+    /// task counts. Earlier timer publication also signals this boundary.
+    ///
+    /// Invocation and capture destruction occur outside the callback-slot
+    /// lock; panics are contained. A callback already in flight may finish
+    /// after replacement, clearing, or shutdown. Retained task wakers do not
+    /// retain the callback after the runtime is dropped. Avoid capturing a
+    /// strong clone of this runtime in its own callback.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimePumpError::UnsupportedTopology`] unless the runtime
+    /// is caller-driven, or [`RuntimePumpError::Shutdown`] if it has stopped.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_wake_notifier(
+        &self,
+        notifier: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<(), RuntimePumpError> {
+        let host = self.require_native_pump()?;
+        host.replace(Some(notifier));
+        host.notify();
+        Ok(())
+    }
+
+    /// Removes a native host's wake callback and retires it outside the slot
+    /// lock. An invocation already in flight may finish. Clearing is allowed
+    /// after shutdown and does not cancel pending work.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimePumpError::UnsupportedTopology`] unless the runtime
+    /// was constructed with [`RuntimeBuilder::caller_driven`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn clear_wake_notifier(&self) -> Result<(), RuntimePumpError> {
+        let host = self
+            .inner
+            .native_host_wake
+            .as_ref()
+            .ok_or(RuntimePumpError::UnsupportedTopology)?;
+        host.replace(None);
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn require_native_pump(&self) -> Result<&Arc<NativeHostWake>, RuntimePumpError> {
+        let host = self
+            .inner
+            .native_host_wake
+            .as_ref()
+            .ok_or(RuntimePumpError::UnsupportedTopology)?;
+        if self.inner.scheduler.is_shutdown() {
+            return Err(RuntimePumpError::Shutdown);
+        }
+        Ok(host)
     }
 
     /// Configure bounded startup preparation of root async cleanup.
@@ -6465,9 +6708,8 @@ impl<F: Future> Future for CatchUnwind<F> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         // SAFETY: `inner` is structurally pinned and never moved out.
         let mut inner = unsafe { self.map_unchecked_mut(|this| &mut this.inner) };
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            inner.as_mut().poll(cx)
-        }));
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| inner.as_mut().poll(cx)));
         match result {
             Ok(Poll::Pending) => Poll::Pending,
             Ok(Poll::Ready(v)) => Poll::Ready(Ok(v)),
@@ -6607,6 +6849,9 @@ struct RuntimeInner {
         std::sync::OnceLock<Arc<crate::runtime::current_thread::CurrentThreadDriver>>,
     /// Browser worker pump if initialized with `BrowserHostServices`.
     browser_pump: std::sync::OnceLock<Arc<BrowserWorkerPump>>,
+    /// Runtime-owned callback slot for bounded native embedding turns.
+    #[cfg(not(target_arch = "wasm32"))]
+    native_host_wake: Option<Arc<NativeHostWake>>,
 }
 
 /// An erased registration boundary keeps request contexts independent of the
@@ -7316,8 +7561,9 @@ impl RuntimeInner {
         entropy_source: Option<Arc<dyn EntropySource>>,
         terminal_io_reactor_snapshot: Option<IoReactorCapabilitySnapshot>,
         host_services: &dyn RuntimeHostServices,
-        #[cfg(feature = "full-runtime")]
-        scheduler_evidence_sink: Option<Arc<dyn crate::evidence_sink::EvidenceSink>>,
+        #[cfg(feature = "full-runtime")] scheduler_evidence_sink: Option<
+            Arc<dyn crate::evidence_sink::EvidenceSink>,
+        >,
         blocking_queue_policy: BlockingQueuePolicy,
         blocking_admission_policy: BlockingAdmissionPolicy,
         blocking_thread_stack_size: Option<usize>,
@@ -7496,6 +7742,26 @@ impl RuntimeInner {
             guard.set_blocking_pool(pool.handle());
         }
 
+        #[cfg(not(target_arch = "wasm32"))]
+        let native_host_wake =
+            (host_services.kind() == RuntimeHostServicesKind::NativeCallerDriven).then(|| {
+                let host = Arc::new(NativeHostWake::default());
+                let weak = Arc::downgrade(&host);
+                let shutdown = scheduler.shutdown_signal();
+                let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                    if !shutdown.load(Ordering::Acquire)
+                        && let Some(host) = weak.upgrade()
+                    {
+                        host.notify();
+                    }
+                });
+                scheduler.set_host_wake_notifier(Arc::clone(&notify));
+                if let Some(timer) = spawn_clock.as_ref() {
+                    timer.register_deadline_notifier(Arc::downgrade(&notify));
+                }
+                host
+            });
+
         (
             Self {
                 config,
@@ -7521,6 +7787,8 @@ impl RuntimeInner {
                 shutdown_completion: Arc::new(RuntimeShutdownCompletion::new()),
                 current_thread_driver: std::sync::OnceLock::new(),
                 browser_pump: std::sync::OnceLock::new(),
+                #[cfg(not(target_arch = "wasm32"))]
+                native_host_wake,
             },
             workers,
         )

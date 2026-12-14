@@ -96,6 +96,27 @@ Continue with the four-level [graduated on-ramp](./docs/onramp.md) to add the
 prelude, capability context, outcomes, budgets, structured fan-out, two-phase
 effects, and deterministic lab oracles.
 
+### Embedding in a native host loop
+
+Use `RuntimeBuilder::caller_driven()` and `Runtime::pump(max_steps)` when your
+application owns the event loop. A turn processes timers, polls native I/O
+without waiting, and performs a bounded number of scheduler steps. Tasks and
+local spawn requests remain owned between turns. Keep `!Send` tasks on their
+owner thread; the step budget does not preempt a blocking task poll.
+
+Install `Runtime::set_wake_notifier` to latch a host event when another thread
+publishes work or an earlier timer deadline. The callback must stay short and
+nonblocking. After a turn, retry an exhausted budget immediately; otherwise
+wait for that event or the report's `next_wake_after`, whichever comes first.
+Pending native I/O caps that delay at 250 ms because no scheduler worker polls
+the reactor between turns. Clear an old wake **before** pumping so a concurrent
+new wake remains latched.
+
+The runnable [native host-loop example](./examples/native_host_loop.rs) combines
+a bounded wake channel, timers, an external producer, and root-drain cleanup
+without using `block_on`. It also forbids blocking-pool admission, so the only
+extra thread is the producer explicitly created by the example.
+
 ---
 
 ## Coming from tokio?

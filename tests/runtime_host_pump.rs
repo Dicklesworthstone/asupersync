@@ -1,0 +1,739 @@
+//! Native host-loop integration for bounded, caller-driven runtime turns.
+//!
+//! These tests drive public runtime handles exclusively through `pump`; joining
+//! a completed task never supplies hidden `block_on` progress.
+
+#![cfg(not(target_arch = "wasm32"))]
+#![allow(missing_docs)]
+
+use asupersync::Cx;
+use asupersync::channel::oneshot;
+use asupersync::runtime::{RootDrainOutcome, Runtime, RuntimeBuilder, RuntimePumpError, yield_now};
+use asupersync::time::{TimerDriverHandle, sleep};
+use std::cell::Cell;
+use std::future::{Future, poll_fn};
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
+
+const TURN_BUDGET: usize = 8;
+const MAX_TURNS: usize = 128;
+const WATCHDOG: Duration = Duration::from_secs(10);
+
+fn caller_runtime() -> Runtime {
+    RuntimeBuilder::caller_driven()
+        .build()
+        .expect("build caller-driven runtime")
+}
+
+fn pump_until(runtime: &Runtime, mut finished: impl FnMut() -> bool) {
+    for _ in 0..MAX_TURNS {
+        if finished() {
+            return;
+        }
+        let report = runtime.pump(TURN_BUDGET).expect("host turn succeeds");
+        assert!(report.steps <= TURN_BUDGET, "host turn exceeded its budget");
+    }
+    assert!(
+        finished(),
+        "ready work did not complete within bounded host turns"
+    );
+}
+
+fn completed<F: Future>(future: F) -> F::Output {
+    let mut future = std::pin::pin!(future);
+    let mut cx = Context::from_waker(Waker::noop());
+    match future.as_mut().poll(&mut cx) {
+        Poll::Ready(value) => value,
+        Poll::Pending => panic!("host turns must complete the task before it is joined"),
+    }
+}
+
+struct CountDrop(Arc<AtomicUsize>);
+
+impl Drop for CountDrop {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn an_idle_turn_returns_without_waiting_for_work() {
+    let runtime = caller_runtime();
+    let report = runtime.pump(TURN_BUDGET).expect("idle host turn");
+
+    assert_eq!(report.steps, 0);
+    assert!(!report.budget_exhausted);
+    assert_eq!(report.next_wake_after, None);
+}
+
+#[test]
+fn tasks_run_only_when_the_host_supplies_a_nonzero_turn() {
+    let runtime = caller_runtime();
+    let polls = Arc::new(AtomicUsize::new(0));
+    let tasks = [10_usize, 20, 30].map(|value| {
+        let polls = Arc::clone(&polls);
+        runtime.handle().spawn(async move {
+            polls.fetch_add(1, Ordering::SeqCst);
+            value
+        })
+    });
+
+    assert_eq!(polls.load(Ordering::SeqCst), 0);
+    let zero = runtime.pump(0).expect("zero-budget host turn");
+    assert_eq!(zero.steps, 0);
+    assert_eq!(polls.load(Ordering::SeqCst), 0);
+
+    let first = runtime.pump(1).expect("single-step host turn");
+    assert!(first.steps <= 1);
+    assert!(polls.load(Ordering::SeqCst) <= 1);
+    pump_until(&runtime, || tasks.iter().all(|task| task.is_finished()));
+
+    assert_eq!(polls.load(Ordering::SeqCst), 3);
+    assert_eq!(tasks.into_iter().map(completed).sum::<usize>(), 60);
+    assert!(runtime.is_quiescent());
+}
+
+#[test]
+fn a_self_waking_task_cannot_extend_the_hosts_turn_budget() {
+    let runtime = caller_runtime();
+    let polls = Arc::new(AtomicUsize::new(0));
+    let finish = Arc::new(AtomicBool::new(false));
+    let task_polls = Arc::clone(&polls);
+    let task_finish = Arc::clone(&finish);
+    let task = runtime.handle().spawn(poll_fn(move |cx| {
+        let count = task_polls.fetch_add(1, Ordering::SeqCst) + 1;
+        // A broken implementation must fail the budget assertions instead of
+        // hanging the entire test binary in an unbounded self-wake loop.
+        if task_finish.load(Ordering::SeqCst) || count >= 1_024 {
+            Poll::Ready(count)
+        } else {
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    }));
+
+    // Admission itself may consume a turn step. Once polled, the task remains
+    // continuously ready, so later turns test the actual dispatch budget.
+    for _ in 0..MAX_TURNS {
+        if polls.load(Ordering::SeqCst) != 0 {
+            break;
+        }
+        assert!(runtime.pump(1).expect("admit self-waking task").steps <= 1);
+    }
+    assert!(polls.load(Ordering::SeqCst) > 0);
+
+    for budget in [3, 2, 1] {
+        let before = polls.load(Ordering::SeqCst);
+        let report = runtime.pump(budget).expect("bounded busy turn");
+        let polled = polls.load(Ordering::SeqCst) - before;
+        assert_eq!(report.steps, budget);
+        assert!(report.budget_exhausted);
+        assert!(polled > 0, "ready task stopped making progress");
+        assert!(polled <= budget, "a task was polled beyond the host budget");
+        assert!(!task.is_finished());
+    }
+
+    finish.store(true, Ordering::SeqCst);
+    pump_until(&runtime, || task.is_finished());
+    assert_eq!(completed(task), polls.load(Ordering::SeqCst));
+}
+
+#[test]
+fn ordinary_worker_topologies_refuse_host_pumping() {
+    for builder in [
+        RuntimeBuilder::current_thread(),
+        RuntimeBuilder::new().worker_threads(2),
+    ] {
+        let runtime = builder.build().expect("build ordinary worker runtime");
+        assert!(matches!(
+            runtime.pump(1),
+            Err(RuntimePumpError::UnsupportedTopology)
+        ));
+        assert!(matches!(
+            runtime.set_wake_notifier(Arc::new(|| {})),
+            Err(RuntimePumpError::UnsupportedTopology)
+        ));
+        assert!(matches!(
+            runtime.clear_wake_notifier(),
+            Err(RuntimePumpError::UnsupportedTopology)
+        ));
+    }
+}
+
+#[test]
+fn a_stopped_runtime_refuses_new_host_turns_and_notifiers() {
+    let runtime = caller_runtime();
+    runtime.clone().shutdown_background();
+
+    assert!(matches!(runtime.pump(1), Err(RuntimePumpError::Shutdown)));
+    assert!(matches!(
+        runtime.set_wake_notifier(Arc::new(|| {})),
+        Err(RuntimePumpError::Shutdown)
+    ));
+    runtime
+        .clear_wake_notifier()
+        .expect("a stopped runtime can detach its host notifier");
+}
+
+#[test]
+fn concurrent_shutdown_waits_for_the_host_turn_before_retiring_task_storage() {
+    struct Retired {
+        drops: Arc<AtomicUsize>,
+        in_poll: Arc<AtomicBool>,
+        dropped_during_poll: Arc<AtomicBool>,
+    }
+
+    impl Drop for Retired {
+        fn drop(&mut self) {
+            if self.in_poll.load(Ordering::Acquire) {
+                self.dropped_during_poll.store(true, Ordering::Release);
+            }
+            self.drops.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    let runtime = caller_runtime();
+    let started = Arc::new(AtomicBool::new(false));
+    let drops = Arc::new(AtomicUsize::new(0));
+    let in_poll = Arc::new(AtomicBool::new(false));
+    let dropped_during_poll = Arc::new(AtomicBool::new(false));
+    let retired = Retired {
+        drops: Arc::clone(&drops),
+        in_poll: Arc::clone(&in_poll),
+        dropped_during_poll: Arc::clone(&dropped_during_poll),
+    };
+    let task_started = Arc::clone(&started);
+    let parked = runtime.handle().spawn(async move {
+        let _retired = retired;
+        task_started.store(true, Ordering::Release);
+        std::future::pending::<()>().await;
+    });
+    pump_until(&runtime, || started.load(Ordering::Acquire));
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let occupied = runtime.handle().spawn(async move {
+        in_poll.store(true, Ordering::Release);
+        entered_tx.send(()).expect("announce occupied task poll");
+        release_rx
+            .recv_timeout(WATCHDOG)
+            .expect("release the occupied task poll");
+        in_poll.store(false, Ordering::Release);
+    });
+    let pumping_runtime = runtime.clone();
+    let pumping = std::thread::spawn(move || pumping_runtime.pump(TURN_BUDGET));
+    entered_rx
+        .recv_timeout(WATCHDOG)
+        .expect("host turn owns the worker while polling");
+
+    // Give the reaper an opportunity to retire the parked sibling while the
+    // other task is inside its poll. The worker loan must keep that table live.
+    let completed_while_polling = runtime.clone().shutdown_timeout(Duration::from_millis(100));
+    let retired_before_return = drops.load(Ordering::Acquire);
+    // Always unblock and join the pumping thread before any regression assert.
+    let _ = release_tx.send(());
+    let pump_result = pumping.join().expect("host turn returns its worker loan");
+    let eventually_completed = runtime.shutdown_timeout(WATCHDOG);
+
+    assert!(
+        !completed_while_polling,
+        "an active host turn prevents final teardown"
+    );
+    assert_eq!(
+        retired_before_return, 0,
+        "the host turn still owns task storage"
+    );
+    assert!(
+        !dropped_during_poll.load(Ordering::Acquire),
+        "the reaper retired a sibling while a host turn was polling"
+    );
+    assert!(matches!(pump_result, Err(RuntimePumpError::Shutdown)));
+    assert!(
+        eventually_completed,
+        "teardown completes after the host turn"
+    );
+    assert_eq!(drops.load(Ordering::Acquire), 1);
+    assert!(parked.is_finished());
+    assert!(occupied.is_finished());
+}
+
+#[test]
+fn reentrant_pumping_returns_busy_and_preserves_the_outer_turn() {
+    let runtime = Arc::new(caller_runtime());
+    let nested_runtime = Arc::clone(&runtime);
+    let task = runtime.handle().spawn(async move {
+        assert!(matches!(
+            nested_runtime.pump(1),
+            Err(RuntimePumpError::Busy)
+        ));
+        73_usize
+    });
+
+    pump_until(&runtime, || task.is_finished());
+    assert_eq!(completed(task), 73);
+    let next = runtime.handle().spawn(async { 19_usize });
+    pump_until(&runtime, || next.is_finished());
+    assert_eq!(completed(next), 19);
+}
+
+#[test]
+fn non_send_children_survive_between_host_turns() {
+    let runtime = caller_runtime();
+    let started = Arc::new(AtomicBool::new(false));
+    let finished = Arc::new(AtomicBool::new(false));
+    let drops = Arc::new(AtomicUsize::new(0));
+    let child_started = Arc::clone(&started);
+    let child_finished = Arc::clone(&finished);
+    let child_drops = Arc::clone(&drops);
+
+    let parent = runtime.handle().spawn(async move {
+        let cx = Cx::current().expect("task has an installed context");
+        let mut child = {
+            let local = Rc::new(Cell::new(40_usize));
+            cx.spawn_local(move |_| async move {
+                let _drop = CountDrop(child_drops);
+                child_started.store(true, Ordering::SeqCst);
+                local.set(local.get() + 1);
+                yield_now().await;
+                assert_eq!(local.get(), 41);
+                local.set(local.get() + 1);
+                child_finished.store(true, Ordering::SeqCst);
+                local.get()
+            })
+            .expect("host turn installs the local spawn lane")
+        };
+        child.join(&cx).await.expect("local child completes")
+    });
+
+    for _ in 0..MAX_TURNS {
+        if started.load(Ordering::SeqCst) {
+            break;
+        }
+        assert!(runtime.pump(1).expect("single local-task turn").steps <= 1);
+    }
+    assert!(started.load(Ordering::SeqCst));
+    assert!(!finished.load(Ordering::SeqCst));
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    assert!(!parent.is_finished());
+
+    pump_until(&runtime, || parent.is_finished());
+    assert_eq!(completed(parent), 42);
+    assert!(finished.load(Ordering::SeqCst));
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn cross_thread_wakes_notify_the_host_without_driving_tasks() {
+    let runtime = caller_runtime();
+    let notifications = Arc::new(AtomicUsize::new(0));
+    let callback_notifications = Arc::clone(&notifications);
+    runtime
+        .set_wake_notifier(Arc::new(move || {
+            callback_notifications.fetch_add(1, Ordering::SeqCst);
+        }))
+        .expect("install host wake notifier");
+
+    let (sender, mut receiver) = oneshot::channel::<usize>();
+    let started = Arc::new(AtomicBool::new(false));
+    let task_started = Arc::clone(&started);
+    let task = runtime.handle().spawn(async move {
+        let cx = Cx::current().expect("task context");
+        task_started.store(true, Ordering::SeqCst);
+        receiver.recv(&cx).await.expect("cross-thread value")
+    });
+    pump_until(&runtime, || started.load(Ordering::SeqCst));
+    assert!(!task.is_finished());
+    let before = notifications.load(Ordering::SeqCst);
+
+    std::thread::spawn(move || sender.send_blocking(91).expect("publish cross-thread value"))
+        .join()
+        .expect("sender thread completes");
+
+    assert!(
+        notifications.load(Ordering::SeqCst) > before,
+        "an external wake must signal the host before its next turn"
+    );
+    assert!(!task.is_finished(), "a notifier must not drive the runtime");
+    pump_until(&runtime, || task.is_finished());
+    assert_eq!(completed(task), 91);
+}
+
+#[test]
+fn installing_a_notifier_signals_work_queued_before_the_host_attaches() {
+    let runtime = caller_runtime();
+    let task = runtime.handle().spawn(async { 47_usize });
+    let notifications = Arc::new(AtomicUsize::new(0));
+    let callback_notifications = Arc::clone(&notifications);
+
+    runtime
+        .set_wake_notifier(Arc::new(move || {
+            callback_notifications.fetch_add(1, Ordering::SeqCst);
+        }))
+        .expect("attach host to existing runtime work");
+
+    assert!(
+        notifications.load(Ordering::SeqCst) > 0,
+        "installation must signal work queued before the callback existed"
+    );
+    assert!(
+        !task.is_finished(),
+        "initial notification only schedules a host turn"
+    );
+    pump_until(&runtime, || task.is_finished());
+    assert_eq!(completed(task), 47);
+}
+
+#[test]
+fn replacing_and_clearing_notifiers_releases_their_captures() {
+    let runtime = caller_runtime();
+    let first_calls = Arc::new(AtomicUsize::new(0));
+    let first_drops = Arc::new(AtomicUsize::new(0));
+    let first_capture = CountDrop(Arc::clone(&first_drops));
+    let callback_first_calls = Arc::clone(&first_calls);
+    runtime
+        .set_wake_notifier(Arc::new(move || {
+            let _keep_capture = &first_capture;
+            callback_first_calls.fetch_add(1, Ordering::SeqCst);
+        }))
+        .expect("install first notifier");
+    assert_eq!(first_drops.load(Ordering::SeqCst), 0);
+    let first_before = first_calls.load(Ordering::SeqCst);
+
+    let second_calls = Arc::new(AtomicUsize::new(0));
+    let second_drops = Arc::new(AtomicUsize::new(0));
+    let second_capture = CountDrop(Arc::clone(&second_drops));
+    let callback_second_calls = Arc::clone(&second_calls);
+    runtime
+        .set_wake_notifier(Arc::new(move || {
+            let _keep_capture = &second_capture;
+            callback_second_calls.fetch_add(1, Ordering::SeqCst);
+        }))
+        .expect("replace notifier");
+    assert_eq!(first_drops.load(Ordering::SeqCst), 1);
+    assert_eq!(second_drops.load(Ordering::SeqCst), 0);
+    let second_before = second_calls.load(Ordering::SeqCst);
+
+    let first_task = runtime.handle().spawn(async { 11_usize });
+    assert_eq!(first_calls.load(Ordering::SeqCst), first_before);
+    assert!(second_calls.load(Ordering::SeqCst) > second_before);
+    pump_until(&runtime, || first_task.is_finished());
+    assert_eq!(completed(first_task), 11);
+
+    runtime.clear_wake_notifier().expect("detach host notifier");
+    assert_eq!(second_drops.load(Ordering::SeqCst), 1);
+    let detached_calls = second_calls.load(Ordering::SeqCst);
+    let second_task = runtime.handle().spawn(async { 29_usize });
+    pump_until(&runtime, || second_task.is_finished());
+    assert_eq!(completed(second_task), 29);
+    assert_eq!(first_calls.load(Ordering::SeqCst), first_before);
+    assert_eq!(second_calls.load(Ordering::SeqCst), detached_calls);
+    runtime.clear_wake_notifier().expect("clearing twice is harmless");
+}
+
+#[test]
+fn retained_wakers_and_timer_handles_do_not_keep_host_captures_alive() {
+    let timers = TimerDriverHandle::with_wall_clock();
+    let runtime = RuntimeBuilder::caller_driven()
+        .with_timer_driver(timers.clone())
+        .build()
+        .expect("build runtime with externally retained timers");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let drops = Arc::new(AtomicUsize::new(0));
+    let capture = CountDrop(Arc::clone(&drops));
+    let callback_calls = Arc::clone(&calls);
+    runtime
+        .set_wake_notifier(Arc::new(move || {
+            let _keep_capture = &capture;
+            callback_calls.fetch_add(1, Ordering::SeqCst);
+        }))
+        .expect("install host notifier");
+
+    let saved_waker = Arc::new(Mutex::new(None));
+    let task_waker = Arc::clone(&saved_waker);
+    let task = runtime.handle().spawn(poll_fn(move |cx| {
+        *task_waker.lock().expect("waker slot") = Some(cx.waker().clone());
+        Poll::<()>::Pending
+    }));
+    pump_until(&runtime, || saved_waker.lock().expect("waker slot").is_some());
+    let waker = saved_waker
+        .lock()
+        .expect("waker slot")
+        .take()
+        .expect("task exported its waker");
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+    drop(task);
+    drop(runtime);
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    let after_drop = calls.load(Ordering::SeqCst);
+    waker.wake_by_ref();
+    let timer = timers.register(
+        timers.now() + Duration::from_secs(30),
+        Waker::noop().clone(),
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), after_drop);
+    assert!(timers.cancel(&timer));
+}
+
+#[test]
+fn external_earlier_timer_registration_and_update_notify_the_host() {
+    let timers = TimerDriverHandle::with_wall_clock();
+    let runtime = RuntimeBuilder::caller_driven()
+        .with_timer_driver(timers.clone())
+        .build()
+        .expect("build runtime with shared native timer driver");
+    let notifications = Arc::new(AtomicUsize::new(0));
+    let callback_notifications = Arc::clone(&notifications);
+    runtime
+        .set_wake_notifier(Arc::new(move || {
+            callback_notifications.fetch_add(1, Ordering::SeqCst);
+        }))
+        .expect("install timer host notifier");
+
+    let later = timers.register(
+        timers.now() + Duration::from_secs(60),
+        Waker::noop().clone(),
+    );
+    let before_register = notifications.load(Ordering::SeqCst);
+    let registration_timers = timers.clone();
+    let earlier = std::thread::spawn(move || {
+        registration_timers.register(
+            registration_timers.now() + Duration::from_secs(20),
+            Waker::noop().clone(),
+        )
+    })
+    .join()
+    .expect("external timer registration completes");
+    assert!(
+        notifications.load(Ordering::SeqCst) > before_register,
+        "an earlier external timer must invalidate the host's previous wake time"
+    );
+    let next = runtime
+        .pump(1)
+        .expect("observe externally registered deadline")
+        .next_wake_after
+        .expect("external timer has a host deadline");
+    assert!(next <= Duration::from_secs(20));
+
+    let before_update = notifications.load(Ordering::SeqCst);
+    let update_timers = timers.clone();
+    let updated = std::thread::spawn(move || {
+        update_timers.update(
+            &later,
+            update_timers.now() + Duration::from_secs(10),
+            Waker::noop().clone(),
+        )
+    })
+    .join()
+    .expect("external timer update completes");
+    assert!(
+        notifications.load(Ordering::SeqCst) > before_update,
+        "moving an existing timer earlier must signal the host"
+    );
+    let next = runtime
+        .pump(1)
+        .expect("observe updated external deadline")
+        .next_wake_after
+        .expect("updated timer has a host deadline");
+    assert!(next <= Duration::from_secs(10));
+    assert!(timers.cancel(&earlier));
+    assert!(timers.cancel(&updated));
+}
+
+#[cfg(all(feature = "full-runtime", any(unix, windows)))]
+#[test]
+fn native_readiness_is_polled_on_each_nonzero_host_turn() {
+    use asupersync::runtime::{Event, Interest, IoDriverHandle, LabReactor};
+    use std::task::Wake;
+
+    // LabReactor never inspects the source descriptor. These implementations
+    // name a virtual registration without opening an OS resource.
+    struct LabSource;
+
+    #[cfg(unix)]
+    impl std::os::fd::AsRawFd for LabSource {
+        fn as_raw_fd(&self) -> std::os::fd::RawFd {
+            0
+        }
+    }
+
+    #[cfg(windows)]
+    impl std::os::windows::io::AsRawSocket for LabSource {
+        fn as_raw_socket(&self) -> std::os::windows::io::RawSocket {
+            0
+        }
+    }
+
+    struct CountWake(Arc<AtomicUsize>);
+
+    impl Wake for CountWake {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let lab = Arc::new(LabReactor::new());
+    let driver = IoDriverHandle::new(lab.clone());
+    let runtime = RuntimeBuilder::caller_driven()
+        .with_io_driver(driver.clone())
+        .build()
+        .expect("build host runtime with lab I/O");
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let waker = Waker::from(Arc::new(CountWake(Arc::clone(&wakes))));
+    let mut registration = driver
+        .register(&LabSource, Interest::READABLE, waker.clone())
+        .expect("register virtual readable source");
+    let token = registration.token();
+    let initial_time = lab.now();
+
+    // There are no ready tasks or events, but the registration still needs
+    // future polling. The host must receive a finite, nonzero sleep bound.
+    let before = driver.stats();
+    let idle = runtime.pump(1).expect("poll pending I/O");
+    assert_eq!(idle.steps, 0);
+    assert!(!idle.budget_exhausted);
+    let wait = idle
+        .next_wake_after
+        .expect("pending I/O must prevent indefinite host sleep");
+    assert!(wait > Duration::ZERO);
+    assert!(wait <= Duration::from_millis(250));
+    assert_eq!(driver.stats().polls, before.polls + 1);
+    assert_eq!(wakes.load(Ordering::SeqCst), 0);
+    assert_eq!(lab.now(), initial_time);
+
+    // A blocking or time-advancing reactor turn would consume this event
+    // before the test advances virtual time.
+    lab.inject_event(token, Event::readable(token), Duration::from_secs(1));
+
+    // Four turns are far below the ordinary worker's 64-step busy-I/O
+    // cadence. Every nonzero host turn must independently poll readiness.
+    for expected_wakes in 1..=4_usize {
+        assert!(
+            registration
+                .rearm(Interest::READABLE, &waker)
+                .expect("rearm virtual readable source")
+        );
+        lab.set_ready(token, Event::readable(token));
+        let before = driver.stats();
+
+        let zero = runtime.pump(0).expect("zero-budget I/O turn");
+        assert_eq!(zero.steps, 0);
+        assert_eq!(driver.stats().polls, before.polls);
+        assert_eq!(driver.stats().events_received, before.events_received);
+        assert_eq!(wakes.load(Ordering::SeqCst), expected_wakes - 1);
+
+        let report = runtime.pump(1).expect("deliver immediate readiness");
+        let after = driver.stats();
+        assert_eq!(report.steps, 0);
+        assert!(!report.budget_exhausted);
+        assert_eq!(after.polls, before.polls + 1);
+        assert_eq!(after.events_received, before.events_received + 1);
+        assert_eq!(after.wakers_dispatched, before.wakers_dispatched + 1);
+        assert_eq!(wakes.load(Ordering::SeqCst), expected_wakes);
+        assert_eq!(lab.now(), initial_time);
+    }
+
+    // Only the delayed event remains. Polling must return immediately
+    // without advancing virtual time or delivering that future readiness.
+    let before = driver.stats();
+    let waiting = runtime.pump(1).expect("poll future readiness without waiting");
+    let after = driver.stats();
+    assert_eq!(waiting.steps, 0);
+    assert!(!waiting.budget_exhausted);
+    assert_eq!(after.polls, before.polls + 1);
+    assert_eq!(after.events_received, before.events_received);
+    assert_eq!(after.wakers_dispatched, before.wakers_dispatched);
+    assert_eq!(wakes.load(Ordering::SeqCst), 4);
+    assert_eq!(lab.now(), initial_time);
+    let wait = waiting
+        .next_wake_after
+        .expect("pending I/O retains its finite host wake bound");
+    assert!(wait > Duration::ZERO);
+    assert!(wait <= Duration::from_millis(250));
+
+    registration.deregister().expect("remove virtual I/O registration");
+    assert_eq!(
+        runtime.pump(1).expect("idle after deregistration").next_wake_after,
+        None
+    );
+}
+
+#[test]
+fn a_pending_native_timer_provides_the_hosts_next_wake_hint() {
+    let runtime = caller_runtime();
+    let delay = Duration::from_secs(30);
+    let task = runtime.handle().spawn(async move {
+        let cx = Cx::current().expect("timer task context");
+        sleep(cx.now(), delay).await;
+    });
+
+    let report = runtime.pump(TURN_BUDGET).expect("register native timer");
+    assert!(report.steps <= TURN_BUDGET);
+    assert!(!report.budget_exhausted);
+    assert!(!task.is_finished(), "a host turn must not wait for the timer");
+    let next = report.next_wake_after.expect("pending timer has a host hint");
+    assert!(next <= delay);
+}
+
+#[test]
+fn native_timer_deadlines_advance_between_host_turns() {
+    let runtime = caller_runtime();
+    let delay = Duration::from_millis(25);
+    let task = runtime.handle().spawn(async move {
+        let cx = Cx::current().expect("timer task context");
+        let started = Instant::now();
+        sleep(cx.now(), delay).await;
+        started.elapsed()
+    });
+
+    let watchdog = Instant::now();
+    while !task.is_finished() {
+        assert!(watchdog.elapsed() < WATCHDOG, "native timer stopped advancing");
+        let report = runtime.pump(TURN_BUDGET).expect("native timer host turn");
+        assert!(report.steps <= TURN_BUDGET);
+        if !task.is_finished() {
+            let next = report.next_wake_after.expect("parked timer has a wake hint");
+            std::thread::sleep(next.min(Duration::from_millis(5)));
+        }
+    }
+
+    assert!(
+        completed(task) >= delay,
+        "native timer fired before its deadline"
+    );
+}
+
+#[test]
+fn root_drain_cleans_up_a_task_parked_by_a_host_turn() {
+    let runtime = caller_runtime();
+    let (_sender, mut receiver) = oneshot::channel::<()>();
+    let started = Arc::new(AtomicBool::new(false));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let drops = Arc::new(AtomicUsize::new(0));
+    let task_started = Arc::clone(&started);
+    let task_cancelled = Arc::clone(&cancelled);
+    let task_drops = Arc::clone(&drops);
+    let task = runtime.handle().spawn(async move {
+        let cx = Cx::current().expect("cancelled task context");
+        let _drop = CountDrop(task_drops);
+        task_started.store(true, Ordering::SeqCst);
+        task_cancelled.store(receiver.recv(&cx).await.is_err(), Ordering::SeqCst);
+    });
+    pump_until(&runtime, || started.load(Ordering::SeqCst));
+    assert!(!task.is_finished());
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+    let report = runtime.shutdown_drained(WATCHDOG);
+    assert_eq!(report.outcome, RootDrainOutcome::Quiescent);
+    assert!(task.is_finished());
+    assert!(cancelled.load(Ordering::SeqCst));
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert!(runtime.is_quiescent());
+}

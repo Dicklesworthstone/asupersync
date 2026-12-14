@@ -480,6 +480,9 @@ pub struct TimerDriver<T: TimeSource = VirtualClock> {
     /// Weak registrations avoid cycles through reactor task wakers and allow
     /// an explicitly shared timer driver to notify more than one runtime.
     deadline_reactors: Mutex<Vec<Weak<dyn Reactor>>>,
+    /// Caller-driven hosts need the same earlier-deadline signal without an
+    /// OS thread waiting in the reactor. Each runtime retains its own callback.
+    deadline_notifiers: Mutex<Vec<Weak<dyn Fn() + Send + Sync>>>,
 }
 
 impl<T: TimeSource> TimerDriver<T> {
@@ -515,6 +518,7 @@ impl<T: TimeSource> TimerDriver<T> {
             observed_deadline: AtomicU64::new(u64::MAX),
             armed: AtomicBool::new(false),
             deadline_reactors: Mutex::new(Vec::new()),
+            deadline_notifiers: Mutex::new(Vec::new()),
         }
     }
 
@@ -623,6 +627,26 @@ impl<T: TimeSource> TimerDriver<T> {
         }
     }
 
+    fn register_deadline_notifier(&self, notifier: Weak<dyn Fn() + Send + Sync>) {
+        let mut notifiers = self.deadline_notifiers.lock();
+        notifiers.retain(|registered| registered.strong_count() != 0);
+        if !notifiers
+            .iter()
+            .any(|registered| registered.ptr_eq(&notifier))
+        {
+            notifiers.push(notifier);
+        }
+    }
+
+    fn contain_deadline_notification(effect: impl FnOnce()) {
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(effect))
+            && let Err(secondary) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)))
+        {
+            std::mem::forget(secondary);
+        }
+    }
+
     fn wake_deadline_reactors(&self) {
         let mut live = smallvec::SmallVec::<[Arc<dyn Reactor>; 2]>::new();
         {
@@ -636,10 +660,32 @@ impl<T: TimeSource> TimerDriver<T> {
                 }
             });
         }
-        // A backend may re-enter the timer driver. Release both locks first,
-        // and do not let a custom backend panic prevent other runtimes waking.
+        let mut notifiers = smallvec::SmallVec::<[Arc<dyn Fn() + Send + Sync>; 2]>::new();
+        {
+            let mut registered = self.deadline_notifiers.lock();
+            registered.retain(|notifier| {
+                if let Some(notifier) = notifier.upgrade() {
+                    notifiers.push(notifier);
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+        // Release the wheel and both registry locks before invoking foreign
+        // code. A shared driver must attempt every runtime even if a callback
+        // or the destructor of its panic payload panics.
         for reactor in live {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reactor.wake()));
+            Self::contain_deadline_notification(|| {
+                let _ = reactor.wake();
+            });
+            Self::contain_deadline_notification(|| drop(reactor));
+        }
+        for notifier in notifiers {
+            Self::contain_deadline_notification(|| notifier());
+            // The snapshot may own the last strong reference after a callback
+            // removes itself. Its captures can also re-enter the timer driver.
+            Self::contain_deadline_notification(|| drop(notifier));
         }
     }
 
@@ -844,11 +890,16 @@ impl<T: TimeSource + std::fmt::Debug + 'static> TimerDriverApi for TimerDriver<T
 // gain no new required method, and TimerDriverHandle stays one Arc wide.
 trait NativeTimerDriverApi: TimerDriverApi {
     fn register_deadline_reactor(&self, reactor: Weak<dyn Reactor>);
+    fn register_deadline_notifier(&self, notifier: Weak<dyn Fn() + Send + Sync>);
 }
 
 impl<T: TimeSource + std::fmt::Debug + 'static> NativeTimerDriverApi for TimerDriver<T> {
     fn register_deadline_reactor(&self, reactor: Weak<dyn Reactor>) {
         Self::register_deadline_reactor(self, reactor);
+    }
+
+    fn register_deadline_notifier(&self, notifier: Weak<dyn Fn() + Send + Sync>) {
+        Self::register_deadline_notifier(self, notifier);
     }
 }
 
@@ -897,6 +948,12 @@ impl TimerDriverHandle {
 
     pub(crate) fn register_deadline_reactor(&self, reactor: Weak<dyn Reactor>) {
         self.inner.register_deadline_reactor(reactor);
+    }
+
+    /// Registers a weak host callback for newly published earlier deadlines.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn register_deadline_notifier(&self, notifier: Weak<dyn Fn() + Send + Sync>) {
+        self.inner.register_deadline_notifier(notifier);
     }
 
     /// Creates a handle with a wall clock timer driver for production use.

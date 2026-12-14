@@ -135,6 +135,21 @@ const DRAIN_IDLE_SLICE: Duration = Duration::from_millis(1);
 /// The worker can check more than once per dispatch turn.
 pub const POST_ROOT_DRAIN_TURNS: u32 = 64;
 
+/// Observation from a bounded, non-parking native host turn.
+///
+/// Step counts describe successful scheduler pump steps, which can include
+/// admission or lifecycle work as well as task polls. An idle turn does not
+/// establish that the runtime is quiescent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) enum DriverPumpOutcome {
+    Idle,
+    Progress(usize),
+    BudgetExhausted(usize),
+    Busy,
+    Closed,
+}
+
 /// How often (in dispatch turns) the caller-driven root-region drain
 /// re-checks its deadline while runnable work keeps it busy.
 const DRAIN_DEADLINE_CHECK_TURNS: u32 = 16;
@@ -233,6 +248,71 @@ impl CurrentThreadDriver {
         };
         self.changed.notify_all();
         drop(rejected);
+    }
+
+    /// Runs at most `max_steps` scheduling steps without parking or waiting
+    /// for a worker handover.
+    ///
+    /// Only a worker already held in the `Returned` slot can be borrowed.
+    /// Reentrant and concurrent calls report `Busy`; they never take a
+    /// worker from the separate `block_on` reentrancy slot. A zero budget
+    /// performs no scheduler, timer, or reactor work.
+    ///
+    /// A thread that owns this runtime's `!Send` tasks or queued local
+    /// admissions must drive them on that same thread on subsequent turns.
+    /// The worker's ordinary scoped TLS guards select the owner's stores.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn try_pump(&self, max_steps: usize) -> DriverPumpOutcome {
+        let worker = {
+            let mut slot = match self.slot.try_lock() {
+                Ok(slot) => slot,
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return DriverPumpOutcome::Busy,
+            };
+            match &*slot {
+                WorkerSlot::Closed => return DriverPumpOutcome::Closed,
+                WorkerSlot::Returned(_) => {}
+                _ => return DriverPumpOutcome::Busy,
+            }
+            if max_steps == 0 {
+                return DriverPumpOutcome::BudgetExhausted(0);
+            }
+            let WorkerSlot::Returned(worker) = std::mem::replace(&mut *slot, WorkerSlot::Loaned)
+            else {
+                unreachable!("only a returned worker can start a host turn");
+            };
+            recover_worker(worker)
+        };
+        let mut loan = WorkerLoan {
+            driver: self,
+            worker: Some(worker),
+            return_to: LoanReturn::Background,
+        };
+        let worker = loan
+            .worker
+            .as_mut()
+            .expect("worker stays on loan for the whole host turn");
+        if worker.shutdown.load(Ordering::Acquire) {
+            return DriverPumpOutcome::Closed;
+        }
+        worker.prepare_host_turn();
+
+        // run_pump_step installs all worker TLS for each dispatch. Do not use
+        // with_thread_context here: its block_on exit cleanup rejects queued
+        // local spawns, while a host-turn boundary must retain those requests.
+        for completed in 0..max_steps {
+            if worker.shutdown.load(Ordering::Acquire) {
+                return DriverPumpOutcome::Closed;
+            }
+            if !worker.run_pump_step() {
+                return if completed == 0 {
+                    DriverPumpOutcome::Idle
+                } else {
+                    DriverPumpOutcome::Progress(completed)
+                };
+            }
+        }
+        DriverPumpOutcome::BudgetExhausted(max_steps)
     }
 
     fn lock_slot(&self) -> MutexGuard<'_, WorkerSlot> {
@@ -972,3 +1052,215 @@ impl RootRegistration {
 #[cfg(test)]
 #[path = "current_thread_inline_tests.rs"]
 mod tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod host_pump_tests {
+    use super::*;
+    use crate::runtime::RuntimeState;
+    use crate::runtime::spawn_mailbox::LocalSpawnRequest;
+    use crate::sync::ContendedMutex;
+    use crate::types::{Budget, Outcome, RegionId};
+    use std::sync::atomic::AtomicUsize;
+
+    struct PumpFixture {
+        driver: Arc<CurrentThreadDriver>,
+        scheduler: ThreeLaneScheduler,
+        state: Arc<ContendedMutex<RuntimeState>>,
+        mailbox: Arc<SpawnMailbox>,
+        root: RegionId,
+    }
+
+    impl PumpFixture {
+        fn new() -> Self {
+            let mut state = RuntimeState::new();
+            let root = state.create_root_region(Budget::INFINITE);
+            let state = Arc::new(ContendedMutex::new("host_pump_test", state));
+            let mailbox = Arc::new(SpawnMailbox::new());
+            let mut scheduler = ThreeLaneScheduler::new(1, &state);
+            scheduler.attach_spawn_mailbox(Arc::clone(&mailbox));
+            let driver = Arc::new(CurrentThreadDriver::new(None, scheduler.local_store_key()));
+            driver.hold_worker(scheduler.take_workers().pop().expect("one native worker"));
+            Self {
+                driver,
+                scheduler,
+                state,
+                mailbox,
+                root,
+            }
+        }
+    }
+
+    impl Drop for PumpFixture {
+        fn drop(&mut self) {
+            self.driver.shutdown();
+        }
+    }
+
+    #[test]
+    fn host_pump_bounds_self_waking_work_and_preserves_it_for_later_turns() {
+        let fixture = PumpFixture::new();
+        let polls = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&polls);
+        let (task, handle) = fixture
+            .state
+            .lock()
+            .unwrap()
+            .create_task(
+                fixture.root,
+                Budget::INFINITE,
+                std::future::poll_fn(move |cx| {
+                    let poll = observed.fetch_add(1, Ordering::SeqCst) + 1;
+                    if poll == 4 {
+                        Poll::Ready(37_u32)
+                    } else {
+                        cx.waker().wake_by_ref();
+                        Poll::Pending
+                    }
+                }),
+            )
+            .expect("create self-waking task");
+        fixture.scheduler.spawn(task, 0);
+
+        assert_eq!(
+            fixture.driver.try_pump(0),
+            DriverPumpOutcome::BudgetExhausted(0)
+        );
+        assert_eq!(polls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            fixture.driver.try_pump(2),
+            DriverPumpOutcome::BudgetExhausted(2)
+        );
+        assert_eq!(polls.load(Ordering::SeqCst), 2);
+        assert!(!handle.is_finished());
+
+        assert_eq!(fixture.driver.try_pump(8), DriverPumpOutcome::Progress(2));
+        assert_eq!(polls.load(Ordering::SeqCst), 4);
+        assert!(handle.is_finished());
+        assert_eq!(fixture.state.lock().unwrap().live_task_count(), 0);
+        assert_eq!(fixture.driver.try_pump(1), DriverPumpOutcome::Idle);
+    }
+
+    #[test]
+    fn host_pump_returns_busy_without_waiting_or_requesting_a_handover() {
+        let fixture = PumpFixture::new();
+        let slot = fixture.driver.lock_slot();
+        assert_eq!(fixture.driver.try_pump(1), DriverPumpOutcome::Busy);
+        assert!(!fixture.driver.handover_requested.load(Ordering::Acquire));
+        drop(slot);
+
+        let worker = {
+            let mut slot = fixture.driver.lock_slot();
+            let WorkerSlot::Returned(worker) =
+                std::mem::replace(&mut *slot, WorkerSlot::Loaned)
+            else {
+                panic!("fixture starts with a returned worker");
+            };
+            worker
+        };
+        assert_eq!(fixture.driver.try_pump(1), DriverPumpOutcome::Busy);
+        assert!(!fixture.driver.handover_requested.load(Ordering::Acquire));
+        *fixture.driver.lock_slot() = WorkerSlot::Returned(worker);
+        assert_eq!(fixture.driver.try_pump(1), DriverPumpOutcome::Idle);
+
+        fixture.driver.shutdown();
+        assert_eq!(fixture.driver.try_pump(1), DriverPumpOutcome::Closed);
+    }
+
+    #[test]
+    fn host_pump_reentrant_call_is_busy_and_returns_the_worker() {
+        let fixture = PumpFixture::new();
+        let nested = Arc::new(Mutex::new(None));
+        let observed = Arc::clone(&nested);
+        let driver = Arc::clone(&fixture.driver);
+        let (task, handle) = fixture
+            .state
+            .lock()
+            .unwrap()
+            .create_task(fixture.root, Budget::INFINITE, async move {
+                *observed.lock().unwrap() = Some(driver.try_pump(1));
+            })
+            .expect("create reentrant pump task");
+        fixture.scheduler.spawn(task, 0);
+
+        assert_eq!(
+            fixture.driver.try_pump(1),
+            DriverPumpOutcome::BudgetExhausted(1)
+        );
+        assert!(handle.is_finished());
+        assert_eq!(*nested.lock().unwrap(), Some(DriverPumpOutcome::Busy));
+        assert_eq!(fixture.driver.try_pump(1), DriverPumpOutcome::Idle);
+    }
+
+    #[test]
+    fn host_pump_retains_local_spawns_queued_by_the_last_poll_of_a_turn() {
+        let fixture = PumpFixture::new();
+        let pending = fixture
+            .state
+            .lock()
+            .unwrap()
+            .region(fixture.root)
+            .expect("root region")
+            .pending_spawn_handle();
+        let reservation = pending.clone();
+        let mailbox = Arc::clone(&fixture.mailbox);
+        let root = fixture.root;
+        let completed = Arc::new(AtomicUsize::new(0));
+        let local_completed = Arc::clone(&completed);
+        let failed = Arc::new(AtomicBool::new(false));
+        let local_failed = Arc::clone(&failed);
+        let (parent, parent_handle) = fixture
+            .state
+            .lock()
+            .unwrap()
+            .create_task(root, Budget::INFINITE, async move {
+                let local_value = Rc::new(19_u32);
+                spawn_mailbox::enqueue_local_spawn_for_mailbox(
+                    LocalSpawnRequest {
+                        task_id: mailbox.allocate_task_id(),
+                        region: root,
+                        budget: Budget::INFINITE,
+                        factory: Box::new(move |_| {
+                            Box::pin(async move {
+                                assert_eq!(*local_value, 19);
+                                local_completed.fetch_add(1, Ordering::Release);
+                                Outcome::Ok(())
+                            })
+                        }),
+                        on_unadmitted_cancel: None,
+                        on_admission_error: Some(Box::new(move |_| {
+                            local_failed.store(true, Ordering::Release);
+                        })),
+                        pending_reservation: Some(reservation.reserve()),
+                        admitted_slot: None,
+                    },
+                    &mailbox,
+                );
+            })
+            .expect("create parent task");
+        fixture.scheduler.spawn(parent, 0);
+
+        assert_eq!(
+            fixture.driver.try_pump(1),
+            DriverPumpOutcome::BudgetExhausted(1)
+        );
+        assert!(parent_handle.is_finished());
+        assert_eq!(
+            completed.load(Ordering::Acquire),
+            0,
+            "child awaits its host turn"
+        );
+        assert_eq!(
+            pending.count(),
+            1,
+            "the pending local admission is still owned"
+        );
+        assert!(!failed.load(Ordering::Acquire));
+
+        assert_eq!(fixture.driver.try_pump(4), DriverPumpOutcome::Progress(1));
+        assert_eq!(completed.load(Ordering::Acquire), 1);
+        assert_eq!(pending.count(), 0);
+        assert!(!failed.load(Ordering::Acquire));
+        assert_eq!(fixture.state.lock().unwrap().live_task_count(), 0);
+        assert_eq!(fixture.driver.try_pump(1), DriverPumpOutcome::Idle);
+    }
+}
