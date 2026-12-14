@@ -2,7 +2,9 @@
 //!
 //! Token-bucket, sliding-window, and fixed-window limiters enforce throughput
 //! limits on operations. [`ConfiguredRateLimiter`] selects an algorithm from
-//! a policy; [`RateLimiter`] retains its token-bucket contract.
+//! a policy. [`RateLimiter::new`] retains its token-bucket contract, while
+//! [`RateLimiterRegistry`] returns compatible handles backed by the named
+//! policy's selected implementation.
 //!
 //! # Example
 //!
@@ -50,7 +52,7 @@ use crate::types::{CancelReason, Time};
 // =========================================================================
 
 /// Rate limiter configuration.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RateLimitPolicy {
     /// Name for logging/metrics.
     pub name: String,
@@ -64,7 +66,10 @@ pub struct RateLimitPolicy {
     /// so a period of 100 us counts as 1 ms and 1.9 ms as 2 ms.
     pub period: Duration,
 
-    /// Maximum burst capacity (tokens can accumulate up to this).
+    /// Maximum token-bucket burst capacity.
+    ///
+    /// Window algorithms use `rate` as their capacity and do not accumulate
+    /// burst tokens. Inspect the limiter's `capacity()` for its effective limit.
     pub burst: u32,
 
     /// How to handle rate exceeded.
@@ -73,13 +78,14 @@ pub struct RateLimitPolicy {
     /// Cost per operation (default 1, allows weighted operations).
     pub default_cost: u32,
 
-    /// Algorithm selected by [`ConfiguredRateLimiter`]. [`RateLimiter`]
+    /// Algorithm selected by [`ConfiguredRateLimiter`] and
+    /// [`RateLimiterRegistry`]. The explicit [`RateLimiter::new`] constructor
     /// preserves its token-bucket behavior whichever variant is set.
     pub algorithm: RateLimitAlgorithm,
 }
 
 /// Strategy when rate limit is exceeded.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum WaitStrategy {
     /// Wait until tokens available (requires polling).
     #[default]
@@ -94,28 +100,27 @@ pub enum WaitStrategy {
 
 /// Rate limiting algorithm.
 ///
-/// [`RateLimiter`] implements only [`TokenBucket`](Self::TokenBucket) and
-/// runs a token bucket for the other variants too. For a sliding window use
+/// [`RateLimiter::new`] runs a token bucket for every variant. For a sliding window use
 /// [`SlidingWindowRateLimiter`], whose window is the policy's `period`, or
 /// [`FixedWindowRateLimiter`] for epoch-aligned fixed windows.
-/// [`ConfiguredRateLimiter`] selects the implementation from this enum and
-/// uses `window_size` for the sliding-window period.
-#[derive(Clone, Debug, Default)]
+/// [`ConfiguredRateLimiter`] and [`RateLimiterRegistry`] select the implementation
+/// from this enum and use `window_size` for the sliding-window period.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum RateLimitAlgorithm {
     /// Classic token bucket.
     #[default]
     TokenBucket,
 
-    /// Sliding window log (more memory, smoother). Not implemented by
-    /// [`RateLimiter`]; see the type docs.
+    /// Sliding window log (more memory, smoother). The explicit
+    /// [`RateLimiter::new`] constructor does not select this algorithm.
     SlidingWindowLog {
         /// Window size used by [`ConfiguredRateLimiter`]. The explicit
         /// [`SlidingWindowRateLimiter`] uses `RateLimitPolicy::period` instead.
         window_size: Duration,
     },
 
-    /// Fixed window (simpler, allows bursts at boundaries). Not implemented
-    /// by [`RateLimiter`]; use [`FixedWindowRateLimiter`] explicitly.
+    /// Fixed window (simpler, allows bursts at boundaries). Use a configured
+    /// or named limiter, or [`FixedWindowRateLimiter`] explicitly.
     FixedWindow,
 }
 
@@ -275,9 +280,20 @@ struct TokenBucketGrant {
     generation: Option<u64>,
 }
 
-/// Thread-safe rate limiter using token bucket algorithm.
+/// Thread-safe rate limiter with a compatible named-policy handle.
+///
+/// [`Self::new`] always constructs a token bucket. Handles returned by
+/// [`RateLimiterRegistry`] use the same implementation as
+/// [`ConfiguredRateLimiter`] for their policy, including native window queues,
+/// cancellation, metrics, and refundable permits.
 pub struct RateLimiter {
     policy: RateLimitPolicy,
+
+    /// Named window policies retain the native implementation and its queue.
+    window: Option<Box<RegistryWindowLimiter>>,
+
+    /// Named token handles count rejected try-acquires like the dispatcher.
+    configured: bool,
 
     /// Protected bucket state.
     state: Mutex<BucketState>,
@@ -316,12 +332,26 @@ pub struct RateLimitPermit<'a> {
     cost: u32,
     generation: Option<u64>,
     refund: bool,
+    window: Option<RegistryWindowPermit<'a>>,
 }
 
-impl RateLimitPermit<'_> {
+impl<'a> RateLimitPermit<'a> {
+    fn from_window(limiter: &'a RateLimiter, cost: u32, permit: RegistryWindowPermit<'a>) -> Self {
+        Self {
+            limiter,
+            cost,
+            generation: None,
+            refund: false,
+            window: Some(permit),
+        }
+    }
+
     /// Mark the protected work as successfully completed.
     pub fn commit(mut self) {
         self.refund = false;
+        if let Some(permit) = self.window.take() {
+            permit.commit();
+        }
     }
 }
 
@@ -349,6 +379,7 @@ impl Drop for RateLimitPermit<'_> {
 #[must_use = "dropping the guard cancels the acquisition and refunds any granted tokens"]
 pub struct QueuedRateLimitAcquire<'a> {
     limiter: &'a RateLimiter,
+    window: Option<RegistryWindowAcquire<'a>>,
     entry_id: Option<u64>,
     cost: u32,
     generation: Option<u64>,
@@ -358,6 +389,23 @@ pub struct QueuedRateLimitAcquire<'a> {
 }
 
 impl<'a> QueuedRateLimitAcquire<'a> {
+    fn from_window(
+        limiter: &'a RateLimiter,
+        cost: u32,
+        now: Time,
+        window: RegistryWindowAcquire<'a>,
+    ) -> Self {
+        Self {
+            limiter,
+            window: Some(window),
+            entry_id: None,
+            cost,
+            generation: None,
+            last_observed_now: now,
+            drop_timer: None,
+        }
+    }
+
     /// Claim the refundable permit once the acquisition is granted.
     ///
     /// Returns `Ok(None)` while waiting, `Ok(Some(permit))` on a grant, or the
@@ -372,6 +420,11 @@ impl<'a> QueuedRateLimitAcquire<'a> {
         &mut self,
         now: Time,
     ) -> Result<Option<RateLimitPermit<'a>>, RateLimitError<()>> {
+        if let Some(window) = &mut self.window {
+            return window.poll_claim(now).map(|permit| {
+                permit.map(|permit| RateLimitPermit::from_window(self.limiter, self.cost, permit))
+            });
+        }
         let Some(entry_id) = self.entry_id else {
             return Err(RateLimitError::Cancelled);
         };
@@ -385,6 +438,7 @@ impl<'a> QueuedRateLimitAcquire<'a> {
                     cost: self.cost,
                     generation: self.generation,
                     refund: true,
+                    window: None,
                 }))
             }
             Ok(false) => Ok(None),
@@ -420,13 +474,19 @@ impl Drop for QueuedRateLimitAcquire<'_> {
 }
 
 impl RateLimiter {
-    /// Create a new rate limiter with the given policy.
+    /// Create a token bucket with the given policy.
+    ///
+    /// This constructor retains its token-bucket behavior even when the policy
+    /// names another algorithm. Use a named registry or `ConfiguredRateLimiter`
+    /// to select the algorithm.
     #[must_use]
     #[allow(clippy::cast_precision_loss)]
     pub fn new(policy: RateLimitPolicy) -> Self {
         let burst = policy.burst;
         Self {
             policy,
+            window: None,
+            configured: false,
             state: Mutex::new(BucketState {
                 tokens: burst,
                 fractional: 0,
@@ -445,6 +505,28 @@ impl RateLimiter {
         }
     }
 
+    /// Construct a named handle through the authoritative policy dispatcher.
+    fn from_configured_policy(policy: RateLimitPolicy) -> Self {
+        let mut limiter = match ConfiguredRateLimiter::new(policy).inner {
+            ConfiguredRateLimiterInner::TokenBucket(limiter) => limiter,
+            ConfiguredRateLimiterInner::SlidingWindow(limiter) => {
+                Self::from_registry_window(RegistryWindowLimiter::SlidingWindow(limiter))
+            }
+            ConfiguredRateLimiterInner::FixedWindow(limiter) => {
+                Self::from_registry_window(RegistryWindowLimiter::FixedWindow(limiter))
+            }
+        };
+        limiter.configured = true;
+        limiter
+    }
+
+    fn from_registry_window(window: RegistryWindowLimiter) -> Self {
+        window.reserve_legacy_queue_ids();
+        let mut limiter = Self::new(window.policy().clone());
+        limiter.window = Some(Box::new(window));
+        limiter
+    }
+
     /// Get policy name.
     #[must_use]
     pub fn name(&self) -> &str {
@@ -457,10 +539,32 @@ impl RateLimiter {
         &self.policy
     }
 
-    /// Get current metrics.
+    /// Maximum quota available at once: token burst or a window's rate.
+    #[must_use]
+    pub fn capacity(&self) -> u32 {
+        if self.window.is_some() {
+            self.policy.rate
+        } else {
+            self.policy.burst
+        }
+    }
+
+    /// Retained queue entries, including grants and timeouts not yet claimed.
+    #[must_use]
+    pub fn queued_count(&self) -> usize {
+        self.window.as_ref().map_or_else(
+            || self.wait_queue.read().len(),
+            |window| window.queued_count(),
+        )
+    }
+
+    /// Get current metrics without advancing the clock.
     #[must_use]
     #[allow(clippy::cast_precision_loss)]
     pub fn metrics(&self) -> RateLimitMetrics {
+        if let Some(window) = &self.window {
+            return window.metrics();
+        }
         // Avoid lock-order inversion with process_queue() by not holding
         // metrics and state locks at the same time.
         let available_tokens = {
@@ -523,6 +627,10 @@ impl RateLimiter {
 
     /// Refill tokens based on elapsed time from the provided deterministic clock.
     pub fn refill(&self, now: Time) {
+        if let Some(window) = &self.window {
+            window.refill(now);
+            return;
+        }
         let mut state = self.state.lock();
         let previous_tokens = state.tokens;
         self.refill_inner(&mut state, now.as_millis());
@@ -539,6 +647,15 @@ impl RateLimiter {
     #[must_use]
     #[allow(clippy::cast_precision_loss)]
     pub fn try_acquire(&self, cost: u32, now: Time) -> bool {
+        if self.configured {
+            return match self.acquire_permit(cost, now) {
+                Ok(permit) => {
+                    permit.commit();
+                    true
+                }
+                Err(_) => false,
+            };
+        }
         self.try_acquire_generation(cost, now).is_some()
     }
 
@@ -655,6 +772,11 @@ impl RateLimiter {
         cost: u32,
         now: Time,
     ) -> Result<RateLimitPermit<'_>, RateLimitError<()>> {
+        if let Some(window) = &self.window {
+            return window
+                .acquire_permit(cost, now)
+                .map(|permit| RateLimitPermit::from_window(self, cost, permit));
+        }
         let Some(TokenBucketGrant { generation }) = self.try_acquire_generation(cost, now) else {
             self.total_rejected.fetch_add(1, Ordering::Relaxed);
             return Err(RateLimitError::RateLimitExceeded);
@@ -665,6 +787,7 @@ impl RateLimiter {
             cost,
             generation,
             refund: true,
+            window: None,
         })
     }
 
@@ -724,6 +847,9 @@ impl RateLimiter {
         clippy::cast_sign_loss
     )]
     pub fn time_until_available(&self, cost: u32, now: Time) -> Duration {
+        if let Some(window) = &self.window {
+            return window.retry_after(cost, now);
+        }
         if cost > self.policy.burst {
             return Duration::MAX;
         }
@@ -789,6 +915,9 @@ impl RateLimiter {
     #[must_use]
     #[allow(clippy::cast_precision_loss)]
     pub fn available_tokens(&self) -> u32 {
+        if let Some(window) = &self.window {
+            return window.available_tokens();
+        }
         let state = self.state.lock();
         state.tokens
     }
@@ -811,9 +940,15 @@ impl RateLimiter {
         cost: u32,
         now: Time,
     ) -> Result<QueuedRateLimitAcquire<'_>, RateLimitError<()>> {
+        if let Some(window) = &self.window {
+            return window
+                .acquire_queued(cost, now, None)
+                .map(|owner| QueuedRateLimitAcquire::from_window(self, cost, now, owner));
+        }
         let (entry_id, generation) = self.enqueue_with_limit(cost, now, None)?;
         Ok(QueuedRateLimitAcquire {
             limiter: self,
+            window: None,
             entry_id: Some(entry_id),
             cost,
             generation,
@@ -840,9 +975,15 @@ impl RateLimiter {
         now: Time,
         max_queued: usize,
     ) -> Result<QueuedRateLimitAcquire<'_>, RateLimitError<()>> {
+        if let Some(window) = &self.window {
+            return window
+                .acquire_queued(cost, now, Some(max_queued))
+                .map(|owner| QueuedRateLimitAcquire::from_window(self, cost, now, owner));
+        }
         let (entry_id, generation) = self.enqueue_with_limit(cost, now, Some(max_queued))?;
         Ok(QueuedRateLimitAcquire {
             limiter: self,
+            window: None,
             entry_id: Some(entry_id),
             cost,
             generation,
@@ -857,6 +998,9 @@ impl RateLimiter {
     /// and policy is Reject, or `Err(QueueIdExhausted)` if the queue-handle
     /// ID space has been exhausted and the limiter must fail closed.
     pub fn enqueue(&self, cost: u32, now: Time) -> Result<u64, RateLimitError<()>> {
+        if let Some(window) = &self.window {
+            return window.enqueue(cost, now);
+        }
         self.enqueue_with_limit(cost, now, None)
             .map(|(entry_id, _)| entry_id)
     }
@@ -933,6 +1077,9 @@ impl RateLimiter {
     /// Returns the ID of any entry that was granted, or None.
     #[allow(clippy::cast_precision_loss, clippy::significant_drop_tightening)]
     pub fn process_queue(&self, now: Time) -> Option<u64> {
+        if let Some(window) = &self.window {
+            return window.process_queue(now);
+        }
         let now_millis = now.as_millis();
 
         let mut queue = self.wait_queue.write();
@@ -1062,6 +1209,9 @@ impl RateLimiter {
     /// - `Err(Cancelled)` if cancelled
     #[allow(clippy::option_if_let_else, clippy::significant_drop_tightening)]
     pub fn check_entry(&self, entry_id: u64, now: Time) -> Result<bool, RateLimitError<()>> {
+        if let Some(window) = &self.window {
+            return window.check_entry(entry_id, now);
+        }
         // Special sentinel for already acquired
         if entry_id == IMMEDIATE_ACQUIRE_SENTINEL {
             return Ok(true);
@@ -1096,6 +1246,10 @@ impl RateLimiter {
 
     /// Cancel a queued entry.
     pub fn cancel_entry(&self, entry_id: u64, now: Time) {
+        if let Some(window) = &self.window {
+            window.cancel_entry(entry_id, now);
+            return;
+        }
         if entry_id == IMMEDIATE_ACQUIRE_SENTINEL {
             return; // Special sentinel, nothing to cancel
         }
@@ -1135,6 +1289,10 @@ impl RateLimiter {
     /// Queued entries are invalidated. Existing grants remain usable, but
     /// their eventual drops cannot refund tokens into the new generation.
     pub fn reset(&self) {
+        if let Some(window) = &self.window {
+            window.reset();
+            return;
+        }
         let initial_tokens = self.policy.burst;
 
         // Refill, clear and zero under the queue lock (taken before `state`,
@@ -1163,6 +1321,9 @@ impl fmt::Debug for RateLimiter {
             .field("available_tokens", &self.available_tokens())
             .field("rate", &self.policy.rate)
             .field("burst", &self.policy.burst)
+            .field("period", &self.policy.period)
+            .field("algorithm", &self.policy.algorithm)
+            .field("capacity", &self.capacity())
             .finish_non_exhaustive()
     }
 }
@@ -1208,6 +1369,9 @@ struct SlidingWindow {
     generation: Option<u64>,
     queue: VecDeque<SlidingWindowQueueEntry>,
     next_id: Option<u64>,
+    // Named limiters expose the legacy raw queue API, which reserves MAX for
+    // immediate admission. Explicit window limiters retain the full ID range.
+    reserve_legacy_sentinel: bool,
 }
 
 impl Default for SlidingWindow {
@@ -1219,6 +1383,7 @@ impl Default for SlidingWindow {
             generation: Some(0),
             queue: VecDeque::new(),
             next_id: Some(0),
+            reserve_legacy_sentinel: false,
         }
     }
 }
@@ -1246,7 +1411,8 @@ enum SlidingWindowAdmission<'a> {
 struct SlidingWindowQueueOwner<'a> {
     limiter: &'a SlidingWindowRateLimiter,
     entry_id: Option<u64>,
-    driver: crate::time::TimerDriverHandle,
+    driver: Option<crate::time::TimerDriverHandle>,
+    last_observed_now: Time,
 }
 
 /// A reservation charged at its original sliding-window admission time.
@@ -1603,7 +1769,7 @@ impl SlidingWindowRateLimiter {
         cost: u32,
         now: Time,
         max_queued: usize,
-        driver: crate::time::TimerDriverHandle,
+        driver: Option<crate::time::TimerDriverHandle>,
     ) -> Result<SlidingWindowAdmission<'_>, RateLimitError<()>> {
         let mut window = self.window.write();
         window.observe(now, period_to_millis_ceil(self.policy.period));
@@ -1619,7 +1785,11 @@ impl SlidingWindowRateLimiter {
                 self.total_rejected.fetch_add(1, Ordering::Relaxed);
                 return Err(RateLimitError::RateLimitExceeded);
             }
-            let Some(id) = window.next_id else {
+            let Some(id) = window
+                .next_id
+                .filter(|id| !window.reserve_legacy_sentinel || *id != IMMEDIATE_ACQUIRE_SENTINEL)
+            else {
+                window.next_id = None;
                 self.total_rejected.fetch_add(1, Ordering::Relaxed);
                 return Err(RateLimitError::QueueIdExhausted);
             };
@@ -1646,6 +1816,7 @@ impl SlidingWindowRateLimiter {
                 limiter: self,
                 entry_id: Some(id),
                 driver,
+                last_observed_now: now,
             }))
         })();
         drop(window);
@@ -1725,14 +1896,15 @@ impl SlidingWindowRateLimiter {
         let now = driver.now();
         cx.checkpoint()
             .map_err(|_| RateLimitAcquireError::cancelled(cx))?;
-        let mut owner = match self.begin_async_acquire(cost, now, max_queued, driver.clone())? {
-            SlidingWindowAdmission::Immediate(permit) => {
-                cx.checkpoint()
-                    .map_err(|_| RateLimitAcquireError::cancelled(cx))?;
-                return Ok(permit);
-            }
-            SlidingWindowAdmission::Queued(owner) => owner,
-        };
+        let mut owner =
+            match self.begin_async_acquire(cost, now, max_queued, Some(driver.clone()))? {
+                SlidingWindowAdmission::Immediate(permit) => {
+                    cx.checkpoint()
+                        .map_err(|_| RateLimitAcquireError::cancelled(cx))?;
+                    return Ok(permit);
+                }
+                SlidingWindowAdmission::Queued(owner) => owner,
+            };
         let mut cancellation = super::AdmissionCancellation::new(cx);
         loop {
             let mut changed = std::pin::pin!(self.changed.notified());
@@ -1779,6 +1951,7 @@ impl<'a> SlidingWindowQueueOwner<'a> {
         let Some(id) = self.entry_id else {
             return Err(RateLimitError::Cancelled);
         };
+        self.last_observed_now = now;
         let mut window = self.limiter.window.write();
         window.observe(now, period_to_millis_ceil(self.limiter.policy.period));
         let changed = self.limiter.process_queue_locked(&mut window);
@@ -1824,7 +1997,11 @@ impl Drop for SlidingWindowQueueOwner<'_> {
         // Sample outside the lock. Even a panicking custom clock must not
         // strand the owner's entry or grant; without fresh time, wake followers
         // to recheck instead of granting from a stale timeout observation.
-        let sampled = catch_unwind(AssertUnwindSafe(|| self.driver.now()));
+        let sampled = catch_unwind(AssertUnwindSafe(|| {
+            self.driver
+                .as_ref()
+                .map_or(self.last_observed_now, |driver| driver.now())
+        }));
         let mut window = self.limiter.window.write();
         if let Ok(now) = &sampled {
             window.observe(*now, period_to_millis_ceil(self.limiter.policy.period));
@@ -1908,6 +2085,8 @@ struct FixedWindowState {
     generation: Option<u64>,
     queue: VecDeque<FixedWindowQueueEntry>,
     next_id: Option<u64>,
+    // Preserve MAX for the legacy raw queue API on named limiters only.
+    reserve_legacy_sentinel: bool,
 }
 
 struct FixedWindowQueueEntry {
@@ -1929,7 +2108,8 @@ enum FixedWindowAdmission<'a> {
 struct FixedWindowQueueOwner<'a> {
     limiter: &'a FixedWindowRateLimiter,
     entry_id: Option<u64>,
-    driver: crate::time::TimerDriverHandle,
+    driver: Option<crate::time::TimerDriverHandle>,
+    last_observed_now: Time,
 }
 
 impl FixedWindowState {
@@ -2002,6 +2182,7 @@ impl FixedWindowRateLimiter {
                 generation: Some(0),
                 queue: VecDeque::new(),
                 next_id: Some(0),
+                reserve_legacy_sentinel: false,
             }),
             changed: Notify::new(),
             total_allowed: AtomicU64::new(0),
@@ -2273,7 +2454,7 @@ impl FixedWindowRateLimiter {
         cost: u32,
         now: Time,
         max_queued: usize,
-        driver: crate::time::TimerDriverHandle,
+        driver: Option<crate::time::TimerDriverHandle>,
     ) -> Result<FixedWindowAdmission<'_>, RateLimitError<()>> {
         let mut state = self.state.lock();
         state.observe(now, period_to_millis_ceil(self.policy.period));
@@ -2300,7 +2481,11 @@ impl FixedWindowRateLimiter {
                 self.total_rejected.fetch_add(1, Ordering::Relaxed);
                 return Err(RateLimitError::RateLimitExceeded);
             }
-            let Some(id) = state.next_id else {
+            let Some(id) = state
+                .next_id
+                .filter(|id| !state.reserve_legacy_sentinel || *id != IMMEDIATE_ACQUIRE_SENTINEL)
+            else {
+                state.next_id = None;
                 self.total_rejected.fetch_add(1, Ordering::Relaxed);
                 return Err(RateLimitError::QueueIdExhausted);
             };
@@ -2327,6 +2512,7 @@ impl FixedWindowRateLimiter {
                 limiter: self,
                 entry_id: Some(id),
                 driver,
+                last_observed_now: now,
             }))
         })();
         drop(state);
@@ -2424,14 +2610,15 @@ impl FixedWindowRateLimiter {
         let now = driver.now();
         cx.checkpoint()
             .map_err(|_| RateLimitAcquireError::cancelled(cx))?;
-        let mut owner = match self.begin_async_acquire(cost, now, max_queued, driver.clone())? {
-            FixedWindowAdmission::Immediate(permit) => {
-                cx.checkpoint()
-                    .map_err(|_| RateLimitAcquireError::cancelled(cx))?;
-                return Ok(permit);
-            }
-            FixedWindowAdmission::Queued(owner) => owner,
-        };
+        let mut owner =
+            match self.begin_async_acquire(cost, now, max_queued, Some(driver.clone()))? {
+                FixedWindowAdmission::Immediate(permit) => {
+                    cx.checkpoint()
+                        .map_err(|_| RateLimitAcquireError::cancelled(cx))?;
+                    return Ok(permit);
+                }
+                FixedWindowAdmission::Queued(owner) => owner,
+            };
         let mut cancellation = super::AdmissionCancellation::new(cx);
 
         loop {
@@ -2490,6 +2677,7 @@ impl<'a> FixedWindowQueueOwner<'a> {
         let Some(id) = self.entry_id else {
             return Err(RateLimitError::Cancelled);
         };
+        self.last_observed_now = now;
         let mut state = self.limiter.state.lock();
         state.observe(now, period_to_millis_ceil(self.limiter.policy.period));
         let changed = self.limiter.process_queue_locked(&mut state);
@@ -2534,7 +2722,10 @@ impl Drop for FixedWindowQueueOwner<'_> {
         };
         // The captured clock is read before locking. A stale last-poll time
         // must not grant a follower whose queue timeout has already elapsed.
-        let now = self.driver.now();
+        let now = self
+            .driver
+            .as_ref()
+            .map_or(self.last_observed_now, |driver| driver.now());
         let mut state = self.limiter.state.lock();
         state.observe(now, period_to_millis_ceil(self.limiter.policy.period));
         let removed = if let Some(index) = state.queue.iter().position(|entry| entry.id == id) {
@@ -2647,6 +2838,12 @@ impl RateLimiter {
     where
         Caps: HasTime,
     {
+        if let Some(window) = &self.window {
+            return window
+                .acquire_async_bounded(cx, cost, max_queued)
+                .await
+                .map(|permit| RateLimitPermit::from_window(self, cost, permit));
+        }
         cx.checkpoint()
             .map_err(|_| RateLimitAcquireError::cancelled(cx))?;
         let Some(driver) = cx.timer_driver() else {
@@ -2740,6 +2937,7 @@ impl RateLimiter {
             cost,
             generation,
             refund: true,
+            window: None,
         })
     }
 
@@ -2829,6 +3027,327 @@ impl<E: fmt::Display> fmt::Display for RateLimitError<E> {
 }
 
 impl<E: fmt::Debug + fmt::Display> std::error::Error for RateLimitError<E> {}
+
+// =========================================================================
+// Named Window Compatibility
+// =========================================================================
+
+// A named limiter keeps the established Arc<RateLimiter> surface while using
+// the same window state, queue, counters and refund owners as the configured
+// implementation. Every window admission uses this native state; the legacy
+// token fields on its compatible handle are unused.
+enum RegistryWindowLimiter {
+    SlidingWindow(SlidingWindowRateLimiter),
+    FixedWindow(FixedWindowRateLimiter),
+}
+
+enum RegistryWindowPermit<'a> {
+    SlidingWindow(SlidingWindowRateLimitPermit<'a>),
+    FixedWindow(FixedWindowRateLimitPermit<'a>),
+}
+
+impl RegistryWindowPermit<'_> {
+    fn commit(self) {
+        match self {
+            Self::SlidingWindow(permit) => permit.commit(),
+            Self::FixedWindow(permit) => permit.commit(),
+        }
+    }
+}
+
+enum RegistryWindowAcquire<'a> {
+    Immediate(Option<RegistryWindowPermit<'a>>),
+    SlidingWindow(SlidingWindowQueueOwner<'a>),
+    FixedWindow(FixedWindowQueueOwner<'a>),
+}
+
+impl<'a> RegistryWindowAcquire<'a> {
+    fn poll_claim(
+        &mut self,
+        now: Time,
+    ) -> Result<Option<RegistryWindowPermit<'a>>, RateLimitError<()>> {
+        match self {
+            Self::Immediate(permit) => Ok(Some(permit.take().ok_or(RateLimitError::Cancelled)?)),
+            Self::SlidingWindow(owner) => owner
+                .claim(now)
+                .map(|permit| permit.map(RegistryWindowPermit::SlidingWindow)),
+            Self::FixedWindow(owner) => owner
+                .claim(now)
+                .map(|permit| permit.map(RegistryWindowPermit::FixedWindow)),
+        }
+    }
+
+    // The legacy raw API transfers queue ownership to the caller. An immediate
+    // grant has no raw owner to carry its cost, so it is committed as before.
+    fn into_raw_entry_id(self) -> u64 {
+        match self {
+            Self::Immediate(permit) => {
+                permit.expect("unclaimed immediate window permit").commit();
+                IMMEDIATE_ACQUIRE_SENTINEL
+            }
+            Self::SlidingWindow(mut owner) => {
+                owner.entry_id.take().expect("live sliding-window owner")
+            }
+            Self::FixedWindow(mut owner) => owner.entry_id.take().expect("live fixed-window owner"),
+        }
+    }
+
+    // A temporary view used by check_entry must not cancel a still-waiting
+    // raw entry when that view goes out of scope.
+    fn relinquish_raw_entry(&mut self) {
+        match self {
+            Self::Immediate(_) => unreachable!("raw entry views are queued owners"),
+            Self::SlidingWindow(owner) => owner.entry_id = None,
+            Self::FixedWindow(owner) => owner.entry_id = None,
+        }
+    }
+}
+
+impl fmt::Debug for RegistryWindowAcquire<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Immediate(permit) => f.debug_tuple("Immediate").field(&permit.is_some()).finish(),
+            Self::SlidingWindow(owner) => f
+                .debug_tuple("SlidingWindow")
+                .field(&owner.entry_id)
+                .finish(),
+            Self::FixedWindow(owner) => {
+                f.debug_tuple("FixedWindow").field(&owner.entry_id).finish()
+            }
+        }
+    }
+}
+
+impl RegistryWindowLimiter {
+    fn policy(&self) -> &RateLimitPolicy {
+        match self {
+            Self::SlidingWindow(limiter) => &limiter.policy,
+            Self::FixedWindow(limiter) => &limiter.policy,
+        }
+    }
+
+    // Reserve the raw immediate-admission sentinel without changing the ID
+    // contract of explicitly constructed sliding/fixed-window limiters.
+    fn reserve_legacy_queue_ids(&self) {
+        match self {
+            Self::SlidingWindow(limiter) => {
+                limiter.window.write().reserve_legacy_sentinel = true;
+            }
+            Self::FixedWindow(limiter) => {
+                limiter.state.lock().reserve_legacy_sentinel = true;
+            }
+        }
+    }
+
+    fn metrics(&self) -> RateLimitMetrics {
+        match self {
+            Self::SlidingWindow(limiter) => limiter.metrics(),
+            Self::FixedWindow(limiter) => limiter.metrics(),
+        }
+    }
+
+    fn available_tokens(&self) -> u32 {
+        match self {
+            Self::SlidingWindow(limiter) => limiter
+                .policy
+                .rate
+                .saturating_sub(u32::try_from(limiter.window.read().cost).unwrap_or(u32::MAX)),
+            Self::FixedWindow(limiter) => limiter.available_tokens(),
+        }
+    }
+
+    fn refill(&self, now: Time) {
+        let _ = self.process_queue(now);
+    }
+
+    fn retry_after(&self, cost: u32, now: Time) -> Duration {
+        match self {
+            Self::SlidingWindow(limiter) => limiter.retry_after(cost, now),
+            Self::FixedWindow(limiter) => limiter.retry_after(cost, now),
+        }
+    }
+
+    fn reset(&self) {
+        match self {
+            Self::SlidingWindow(limiter) => limiter.reset(),
+            Self::FixedWindow(limiter) => limiter.reset(),
+        }
+    }
+
+    fn queued_count(&self) -> usize {
+        match self {
+            Self::SlidingWindow(limiter) => limiter.queued_count(),
+            Self::FixedWindow(limiter) => limiter.queued_count(),
+        }
+    }
+
+    fn acquire_permit(
+        &self,
+        cost: u32,
+        now: Time,
+    ) -> Result<RegistryWindowPermit<'_>, RateLimitError<()>> {
+        match self {
+            Self::SlidingWindow(limiter) => limiter
+                .acquire_permit(cost, now)
+                .map(RegistryWindowPermit::SlidingWindow),
+            Self::FixedWindow(limiter) => limiter
+                .acquire_permit(cost, now)
+                .map(RegistryWindowPermit::FixedWindow),
+        }
+    }
+
+    async fn acquire_async_bounded<Caps>(
+        &self,
+        cx: &Cx<Caps>,
+        cost: u32,
+        max_queued: usize,
+    ) -> Result<RegistryWindowPermit<'_>, RateLimitAcquireError>
+    where
+        Caps: HasTime,
+    {
+        match self {
+            Self::SlidingWindow(limiter) => limiter
+                .acquire_async_bounded(cx, cost, max_queued)
+                .await
+                .map(RegistryWindowPermit::SlidingWindow),
+            Self::FixedWindow(limiter) => limiter
+                .acquire_async_bounded(cx, cost, max_queued)
+                .await
+                .map(RegistryWindowPermit::FixedWindow),
+        }
+    }
+
+    fn acquire_queued(
+        &self,
+        cost: u32,
+        now: Time,
+        max_queued: Option<usize>,
+    ) -> Result<RegistryWindowAcquire<'_>, RateLimitError<()>> {
+        let max_queued = max_queued.unwrap_or(usize::MAX);
+        match self {
+            Self::SlidingWindow(limiter) => {
+                match limiter.begin_async_acquire(cost, now, max_queued, None)? {
+                    SlidingWindowAdmission::Immediate(permit) => {
+                        let permit = RegistryWindowPermit::SlidingWindow(permit);
+                        Ok(RegistryWindowAcquire::Immediate(Some(permit)))
+                    }
+                    SlidingWindowAdmission::Queued(owner) => {
+                        Ok(RegistryWindowAcquire::SlidingWindow(owner))
+                    }
+                }
+            }
+            Self::FixedWindow(limiter) => {
+                match limiter.begin_async_acquire(cost, now, max_queued, None)? {
+                    FixedWindowAdmission::Immediate(permit) => {
+                        let permit = RegistryWindowPermit::FixedWindow(permit);
+                        Ok(RegistryWindowAcquire::Immediate(Some(permit)))
+                    }
+                    FixedWindowAdmission::Queued(owner) => {
+                        Ok(RegistryWindowAcquire::FixedWindow(owner))
+                    }
+                }
+            }
+        }
+    }
+
+    fn enqueue(&self, cost: u32, now: Time) -> Result<u64, RateLimitError<()>> {
+        self.acquire_queued(cost, now, None)
+            .map(RegistryWindowAcquire::into_raw_entry_id)
+    }
+
+    fn process_queue(&self, now: Time) -> Option<u64> {
+        match self {
+            Self::SlidingWindow(limiter) => {
+                let mut window = limiter.window.write();
+                let previous_cost = window.cost;
+                let first_pending = window.queue.iter().position(|entry| entry.result.is_none());
+                window.observe(now, period_to_millis_ceil(limiter.policy.period));
+                let changed = limiter.process_queue_locked(&mut window);
+                // Grants only consume a live FIFO prefix. A grant at or after
+                // the previously first pending entry must be newly published.
+                let granted = first_pending.and_then(|start| {
+                    window
+                        .queue
+                        .iter()
+                        .skip(start)
+                        .find(|entry| matches!(entry.result, Some(Ok(_))))
+                        .map(|entry| entry.id)
+                });
+                let changed = changed || window.cost != previous_cost;
+                drop(window);
+                if changed {
+                    limiter.notify_change();
+                }
+                granted
+            }
+            Self::FixedWindow(limiter) => {
+                let mut state = limiter.state.lock();
+                let previous_used = state.used;
+                let first_pending = state.queue.iter().position(|entry| entry.result.is_none());
+                state.observe(now, period_to_millis_ceil(limiter.policy.period));
+                let changed = limiter.process_queue_locked(&mut state);
+                let granted = first_pending.and_then(|start| {
+                    state
+                        .queue
+                        .iter()
+                        .skip(start)
+                        .find(|entry| matches!(entry.result, Some(Ok(_))))
+                        .map(|entry| entry.id)
+                });
+                let changed = changed || state.used != previous_used;
+                drop(state);
+                if changed {
+                    limiter.notify_change();
+                }
+                granted
+            }
+        }
+    }
+
+    fn raw_owner(&self, entry_id: u64, now: Time) -> RegistryWindowAcquire<'_> {
+        match self {
+            Self::SlidingWindow(limiter) => {
+                RegistryWindowAcquire::SlidingWindow(SlidingWindowQueueOwner {
+                    limiter,
+                    entry_id: Some(entry_id),
+                    driver: None,
+                    last_observed_now: now,
+                })
+            }
+            Self::FixedWindow(limiter) => {
+                RegistryWindowAcquire::FixedWindow(FixedWindowQueueOwner {
+                    limiter,
+                    entry_id: Some(entry_id),
+                    driver: None,
+                    last_observed_now: now,
+                })
+            }
+        }
+    }
+
+    fn check_entry(&self, entry_id: u64, now: Time) -> Result<bool, RateLimitError<()>> {
+        if entry_id == IMMEDIATE_ACQUIRE_SENTINEL {
+            return Ok(true);
+        }
+        let mut owner = self.raw_owner(entry_id, now);
+        let result = owner.poll_claim(now);
+        owner.relinquish_raw_entry();
+        result.map(|permit| {
+            if let Some(permit) = permit {
+                permit.commit();
+                true
+            } else {
+                false
+            }
+        })
+    }
+
+    fn cancel_entry(&self, entry_id: u64, now: Time) {
+        if entry_id != IMMEDIATE_ACQUIRE_SENTINEL {
+            drop(self.raw_owner(entry_id, now));
+        }
+    }
+}
 
 // =========================================================================
 // Policy-Selected Implementation
@@ -2928,6 +3447,16 @@ impl ConfiguredRateLimiter {
             ConfiguredRateLimiterInner::TokenBucket(limiter) => &limiter.policy,
             ConfiguredRateLimiterInner::SlidingWindow(limiter) => &limiter.policy,
             ConfiguredRateLimiterInner::FixedWindow(limiter) => &limiter.policy,
+        }
+    }
+
+    /// Maximum quota available at once: token burst or a window's rate.
+    #[must_use]
+    pub fn capacity(&self) -> u32 {
+        match &self.inner {
+            ConfiguredRateLimiterInner::TokenBucket(limiter) => limiter.capacity(),
+            ConfiguredRateLimiterInner::SlidingWindow(limiter) => limiter.policy.rate,
+            ConfiguredRateLimiterInner::FixedWindow(limiter) => limiter.policy.rate,
         }
     }
 
@@ -3128,8 +3657,8 @@ impl RateLimitPolicyBuilder {
         self
     }
 
-    /// Set the algorithm used by [`Self::build_configured`]. [`RateLimiter`]
-    /// preserves its token-bucket behavior for every variant.
+    /// Set the algorithm used by [`Self::build_configured`] and named registries.
+    /// [`RateLimiter::new`] preserves its token-bucket behavior for every variant.
     #[must_use]
     pub fn algorithm(mut self, algorithm: RateLimitAlgorithm) -> Self {
         self.policy.algorithm = algorithm;
@@ -3153,7 +3682,43 @@ impl RateLimitPolicyBuilder {
 // Registry for Named Rate Limiters
 // =========================================================================
 
+/// A checked named lookup requested a different policy for an existing budget.
+///
+/// Both policies contain the registry key as their name and the effective
+/// sliding-window period. A conflict never replaces, resets, or removes the
+/// existing limiter, so outstanding permits and waiters keep their owner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RateLimitPolicyConflict {
+    /// The policy already associated with the name.
+    pub existing: Box<RateLimitPolicy>,
+    /// The incompatible effective policy requested by the caller.
+    pub requested: Box<RateLimitPolicy>,
+}
+
+impl fmt::Display for RateLimitPolicyConflict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "[ASUP-E901] rate-limit policy conflict for {:?}: existing {:?}, requested {:?}",
+            self.existing.name, self.existing, self.requested
+        )
+    }
+}
+
+impl std::error::Error for RateLimitPolicyConflict {}
+
 /// Registry for managing multiple named rate limiters.
+///
+/// Both creation paths use [`ConfiguredRateLimiter`]'s algorithm selection.
+/// Returned [`RateLimiter`] handles preserve the existing public API while
+/// delegating window admission, queues, and permits to that implementation.
+/// The registry key is also the effective policy name.
+///
+/// A name identifies one budget until [`Self::remove`]. The original getters
+/// use the first registered policy and never reconfigure an existing limiter.
+/// Use [`Self::try_get_or_create_with`] when a differing policy must be reported
+/// as a typed conflict. Removing a name does not reset or revoke live handles;
+/// recreating it creates an independent budget.
 pub struct RateLimiterRegistry {
     limiters: RwLock<HashMap<String, Arc<RateLimiter>>>,
     default_policy: RateLimitPolicy,
@@ -3161,6 +3726,9 @@ pub struct RateLimiterRegistry {
 
 impl RateLimiterRegistry {
     /// Create a new registry with a default policy.
+    ///
+    /// The default algorithm applies when a name is first created without an
+    /// explicit policy. Looking up an existing name retains its original policy.
     #[must_use]
     pub fn new(default_policy: RateLimitPolicy) -> Self {
         Self {
@@ -3169,60 +3737,126 @@ impl RateLimiterRegistry {
         }
     }
 
-    /// Get or create a named rate limiter.
+    fn named_policy(name: &str, mut policy: RateLimitPolicy) -> RateLimitPolicy {
+        policy.name = name.to_owned();
+        if let RateLimitAlgorithm::SlidingWindowLog { window_size } = policy.algorithm {
+            policy.period = window_size;
+        }
+        policy
+    }
+
+    /// Get an existing named budget or create one with the default policy.
+    ///
+    /// This is a lookup when the name exists, even if an explicit policy was
+    /// used to register it. Inspect [`RateLimiter::policy`] or
+    /// [`Self::all_policies`] for the effective configuration.
     pub fn get_or_create(&self, name: &str) -> Arc<RateLimiter> {
-        // Fast path: read lock
         {
             let limiters = self.limiters.read();
-            if let Some(l) = limiters.get(name) {
-                return l.clone();
+            if let Some(limiter) = limiters.get(name) {
+                return Arc::clone(limiter);
             }
         }
 
-        // Slow path: write lock
         let mut limiters = self.limiters.write();
         limiters
-            .entry(name.to_string())
+            .entry(name.to_owned())
             .or_insert_with(|| {
-                Arc::new(RateLimiter::new(RateLimitPolicy {
-                    name: name.to_string(),
-                    ..self.default_policy.clone()
-                }))
+                Arc::new(RateLimiter::from_configured_policy(Self::named_policy(
+                    name,
+                    self.default_policy.clone(),
+                )))
             })
             .clone()
     }
 
-    /// Get or create with custom policy.
+    /// Get an existing named budget or create one with an explicit policy.
+    ///
+    /// The first registration wins. If the name already exists, `policy` is
+    /// ignored and the same handle is returned without changing its budget.
+    /// Use [`Self::try_get_or_create_with`] to reject an incompatible policy.
+    /// On creation the registry key overrides `policy.name`.
     pub fn get_or_create_with(&self, name: &str, policy: RateLimitPolicy) -> Arc<RateLimiter> {
         let mut limiters = self.limiters.write();
         limiters
-            .entry(name.to_string())
-            .or_insert_with(|| Arc::new(RateLimiter::new(policy)))
+            .entry(name.to_owned())
+            .or_insert_with(|| {
+                Arc::new(RateLimiter::from_configured_policy(Self::named_policy(
+                    name, policy,
+                )))
+            })
             .clone()
     }
 
-    /// Get metrics for all limiters, keyed by limiter name in a
-    /// deterministic (lexicographic) iteration order.
+    /// Get or create a named budget only if its effective policy matches.
     ///
-    /// br-asupersync-sap5a9: returns [`std::collections::BTreeMap`]
-    /// instead of `HashMap` so callers that fold this into a content
-    /// hash (crashpack manifests, trace certificates, debug
-    /// snapshots) get a stable result across replays. The internal
-    /// `limiters` map remains a `HashMap` for O(1) named lookup; the
-    /// public iteration view is sorted to close the determinism gap.
-    /// Mirrors the closed asupersync-q6vujm /
-    /// asupersync-ks0t6j fix-shape (deterministic iteration for any
-    /// view a hash consumer might fold over).
+    /// The registry key overrides `policy.name`, and a sliding-window policy
+    /// uses its `window_size` as its period. All other policy fields must match,
+    /// including the configured burst, wait strategy, and default cost.
+    ///
+    /// Lookup, comparison, and insertion share one lock. A conflicting request
+    /// never creates a second limiter or changes the existing quota, metrics,
+    /// queue, or permit ownership.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RateLimitPolicyConflict`] with both effective policies if the
+    /// name is already registered with incompatible parameters.
+    pub fn try_get_or_create_with(
+        &self,
+        name: &str,
+        policy: RateLimitPolicy,
+    ) -> Result<Arc<RateLimiter>, RateLimitPolicyConflict> {
+        let policy = Self::named_policy(name, policy);
+        let mut limiters = self.limiters.write();
+        if let Some(limiter) = limiters.get(name) {
+            return if limiter.policy() == &policy {
+                Ok(Arc::clone(limiter))
+            } else {
+                Err(RateLimitPolicyConflict {
+                    existing: Box::new(limiter.policy().clone()),
+                    requested: Box::new(policy),
+                })
+            };
+        }
+
+        let limiter = Arc::new(RateLimiter::from_configured_policy(policy));
+        limiters.insert(name.to_owned(), Arc::clone(&limiter));
+        Ok(limiter)
+    }
+
+    /// Get metrics for all limiters in lexicographic name order.
+    ///
+    /// br-asupersync-sap5a9: the sorted public view preserves deterministic
+    /// metric exports and replay hashes while internal named lookup stays O(1).
+    /// Each snapshot comes from the selected algorithm without advancing time.
     #[must_use]
     pub fn all_metrics(&self) -> std::collections::BTreeMap<String, RateLimitMetrics> {
         let limiters = self.limiters.read();
         limiters
             .iter()
-            .map(|(name, l)| (name.clone(), l.metrics()))
+            .map(|(name, limiter)| (name.clone(), limiter.metrics()))
             .collect()
     }
 
-    /// Remove a named limiter.
+    /// Inspect effective named policies in deterministic lexicographic order.
+    ///
+    /// Sliding-window periods reflect `window_size`. A window's capacity is
+    /// its `rate`; `burst` is retained as configuration but applies only to
+    /// token buckets. [`RateLimiter::capacity`] exposes the selected capacity.
+    #[must_use]
+    pub fn all_policies(&self) -> std::collections::BTreeMap<String, RateLimitPolicy> {
+        let limiters = self.limiters.read();
+        limiters
+            .iter()
+            .map(|(name, limiter)| (name.clone(), limiter.policy().clone()))
+            .collect()
+    }
+
+    /// Detach a named limiter without changing outstanding handles or permits.
+    ///
+    /// Recreating the name yields a fresh, independent budget. Refunds and
+    /// cancellations from the removed limiter cannot affect its replacement.
     pub fn remove(&self, name: &str) -> Option<Arc<RateLimiter>> {
         let mut limiters = self.limiters.write();
         limiters.remove(name)

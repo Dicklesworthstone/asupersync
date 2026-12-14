@@ -2318,6 +2318,522 @@ mod configured_tests {
     }
 }
 
+// br-asupersync-y6naky / GitHub #118 / RTM.03. Fixed virtual timestamps and barrier-controlled threads;
+// no random seed or wall-clock sleeps are needed for these registry contracts.
+mod registry_policy_tests {
+    use super::*;
+
+    pub(super) fn algorithms(window: Duration) -> [RateLimitAlgorithm; 3] {
+        [
+            RateLimitAlgorithm::TokenBucket,
+            RateLimitAlgorithm::FixedWindow,
+            RateLimitAlgorithm::SlidingWindowLog {
+                window_size: window,
+            },
+        ]
+    }
+
+    pub(super) fn stalled_policy(algorithm: RateLimitAlgorithm) -> RateLimitPolicy {
+        RateLimitPolicy {
+            name: "source-policy-name".into(),
+            rate: 3,
+            burst: 3,
+            period: Duration::ZERO,
+            algorithm,
+            ..Default::default()
+        }
+    }
+
+    pub(super) fn assert_metrics_match(actual: &RateLimitMetrics, expected: &RateLimitMetrics) {
+        assert_eq!(actual.available_tokens, expected.available_tokens);
+        assert_eq!(actual.total_allowed, expected.total_allowed);
+        assert_eq!(actual.total_rejected, expected.total_rejected);
+        assert_eq!(actual.total_waited, expected.total_waited);
+        assert_eq!(actual.total_wait_time, expected.total_wait_time);
+        assert_eq!(actual.avg_wait_time, expected.avg_wait_time);
+        assert_eq!(actual.max_wait_time, expected.max_wait_time);
+        assert_eq!(actual.current_rate, expected.current_rate);
+        assert_eq!(actual.next_token_available, expected.next_token_available);
+    }
+
+    #[test]
+    fn registry_both_creation_paths_match_configured_weighted_boundaries() {
+        let cases = [
+            (
+                RateLimitAlgorithm::TokenBucket,
+                [true, false, true, false, true, false],
+                Duration::from_millis(99),
+            ),
+            (
+                RateLimitAlgorithm::FixedWindow,
+                [true, true, false, true, true, false],
+                Duration::from_millis(60),
+            ),
+            (
+                RateLimitAlgorithm::SlidingWindowLog {
+                    window_size: Duration::from_millis(250),
+                },
+                [true, false, false, false, false, true],
+                Duration::from_millis(250),
+            ),
+        ];
+        for (algorithm, expected, final_retry) in cases {
+            for explicit in [false, true] {
+                let policy = RateLimitPolicy {
+                    name: "ignored-source-name".into(),
+                    rate: 3,
+                    burst: 3,
+                    period: Duration::from_millis(100),
+                    default_cost: 3,
+                    wait_strategy: WaitStrategy::Reject,
+                    algorithm: algorithm.clone(),
+                };
+                let registry = RateLimiterRegistry::new(if explicit {
+                    RateLimitPolicy::default()
+                } else {
+                    policy.clone()
+                });
+                // Preserve the established public return type.
+                let named: Arc<RateLimiter> = if explicit {
+                    registry.get_or_create_with("api", policy.clone())
+                } else {
+                    registry.get_or_create("api")
+                };
+                let direct = ConfiguredRateLimiter::new(RateLimitPolicy {
+                    name: "api".into(),
+                    ..policy
+                });
+                assert_eq!(named.policy(), direct.policy());
+                assert_eq!(named.name(), "api");
+                assert_eq!(named.capacity(), 3);
+                assert_eq!(named.capacity(), direct.capacity());
+
+                for (millis, admitted) in [90, 100, 190, 200, 339, 340].into_iter().zip(expected) {
+                    let now = Time::from_millis(millis);
+                    assert_eq!(
+                        named.try_acquire_default(now),
+                        admitted,
+                        "named {algorithm:?}, explicit={explicit}, at={millis}"
+                    );
+                    assert_eq!(
+                        direct.try_acquire_default(now),
+                        admitted,
+                        "direct {algorithm:?}, at={millis}"
+                    );
+                    assert_metrics_match(&named.metrics(), &direct.metrics());
+                }
+                let now = Time::from_millis(340);
+                assert_eq!(named.retry_after_default(now), final_retry);
+                assert_eq!(direct.retry_after_default(now), final_retry);
+                let allowed = expected.into_iter().filter(|admitted| *admitted).count() as u64;
+                assert_eq!(named.metrics().total_allowed, allowed);
+                assert_eq!(named.metrics().total_rejected, 6 - allowed);
+                assert_eq!(named.metrics().total_waited, 0);
+
+                // Zero cost and impossible weighted work must use the same
+                // admission and rejection accounting as the selected backend.
+                assert!(named.try_acquire(0, now));
+                assert!(direct.try_acquire(0, now));
+                assert!(!named.try_acquire(4, now));
+                assert!(!direct.try_acquire(4, now));
+                assert_eq!(named.retry_after(4, now), Duration::MAX);
+                assert_metrics_match(&named.metrics(), &direct.metrics());
+                assert_metrics_match(&registry.all_metrics()["api"], &direct.metrics());
+            }
+        }
+    }
+
+    #[test]
+    fn registry_expired_permit_refunds_follow_the_selected_algorithm() {
+        for algorithm in algorithms(Duration::from_millis(250)) {
+            let token_bucket = matches!(algorithm, RateLimitAlgorithm::TokenBucket);
+            let policy = RateLimitPolicy {
+                period: Duration::from_millis(100),
+                ..stalled_policy(algorithm)
+            };
+            let registry = RateLimiterRegistry::new(policy.clone());
+            let named = registry.get_or_create("expiry");
+            let direct = ConfiguredRateLimiter::new(policy);
+            let old_named = named.acquire_permit(3, Time::from_millis(90)).unwrap();
+            let old_direct = direct.acquire_permit(3, Time::from_millis(90)).unwrap();
+            let expired = Time::from_millis(340);
+            assert!(named.try_acquire(3, expired));
+            assert!(direct.try_acquire(3, expired));
+            drop(old_named);
+            drop(old_direct);
+            // Token reservations belong to the reset generation; window
+            // reservations additionally expire with their original window.
+            assert_eq!(named.try_acquire(1, expired), token_bucket);
+            assert_eq!(direct.try_acquire(1, expired), token_bucket);
+            assert_metrics_match(&named.metrics(), &direct.metrics());
+        }
+    }
+
+    #[test]
+    fn registry_effective_policies_and_metrics_have_sorted_names() {
+        let registry = RateLimiterRegistry::new(RateLimitPolicy::default());
+        for (name, algorithm) in [
+            ("zeta", RateLimitAlgorithm::FixedWindow),
+            (
+                "alpha",
+                RateLimitAlgorithm::SlidingWindowLog {
+                    window_size: Duration::from_millis(250),
+                },
+            ),
+            ("mu", RateLimitAlgorithm::TokenBucket),
+        ] {
+            let expected_capacity = if matches!(algorithm, RateLimitAlgorithm::TokenBucket) {
+                7
+            } else {
+                3
+            };
+            let expected_period =
+                if matches!(algorithm, RateLimitAlgorithm::SlidingWindowLog { .. }) {
+                    Duration::from_millis(250)
+                } else {
+                    Duration::from_millis(100)
+                };
+            let limiter = registry.get_or_create_with(
+                name,
+                RateLimitPolicy {
+                    name: "not-the-registry-key".into(),
+                    rate: 3,
+                    burst: 7,
+                    period: Duration::from_millis(100),
+                    default_cost: 2,
+                    algorithm: algorithm.clone(),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(limiter.name(), name);
+            assert_eq!(limiter.policy().algorithm, algorithm);
+            assert_eq!(limiter.policy().period, expected_period);
+            assert_eq!(limiter.policy().burst, 7);
+            assert_eq!(limiter.capacity(), expected_capacity);
+            assert_eq!(limiter.policy().default_cost, 2);
+        }
+
+        let policies = registry.all_policies();
+        let metrics = registry.all_metrics();
+        assert_eq!(
+            policies.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["alpha", "mu", "zeta"]
+        );
+        assert_eq!(
+            metrics.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["alpha", "mu", "zeta"]
+        );
+        for (name, policy) in policies {
+            assert_eq!(policy.name, name);
+            assert_eq!(&policy, registry.get_or_create(&name).policy());
+        }
+    }
+
+    #[test]
+    fn registry_checked_conflicts_preserve_policy_queue_and_budget_ownership() {
+        for algorithm in algorithms(Duration::ZERO) {
+            let registry = RateLimiterRegistry::new(RateLimitPolicy::default());
+            let policy = stalled_policy(algorithm);
+            let limiter = registry.get_or_create_with("shared", policy.clone());
+            let held = limiter.acquire_permit(3, Time::ZERO).unwrap();
+            let queued = limiter.acquire_queued_bounded(1, Time::ZERO, 1).unwrap();
+            let before = limiter.metrics();
+
+            let mut equivalent = policy.clone();
+            equivalent.name = "another-source-name".into();
+            if matches!(
+                equivalent.algorithm,
+                RateLimitAlgorithm::SlidingWindowLog { .. }
+            ) {
+                // Configured sliding windows use window_size, not period.
+                equivalent.period = Duration::from_secs(99);
+            }
+            let same = registry
+                .try_get_or_create_with("shared", equivalent)
+                .unwrap();
+            assert!(Arc::ptr_eq(&limiter, &same));
+
+            let mut conflicts = Vec::new();
+            let mut changed = policy.clone();
+            changed.rate += 1;
+            conflicts.push(changed);
+            let mut changed = policy.clone();
+            changed.burst += 1;
+            conflicts.push(changed);
+            let mut changed = policy.clone();
+            changed.default_cost += 1;
+            conflicts.push(changed);
+            let mut changed = policy.clone();
+            changed.wait_strategy = WaitStrategy::Reject;
+            conflicts.push(changed);
+            let mut changed = policy.clone();
+            changed.period = Duration::from_millis(1);
+            if matches!(
+                changed.algorithm,
+                RateLimitAlgorithm::SlidingWindowLog { .. }
+            ) {
+                changed.algorithm = RateLimitAlgorithm::SlidingWindowLog {
+                    window_size: Duration::from_millis(1),
+                };
+            }
+            conflicts.push(changed);
+            let mut changed = policy.clone();
+            changed.algorithm = if matches!(changed.algorithm, RateLimitAlgorithm::TokenBucket) {
+                RateLimitAlgorithm::FixedWindow
+            } else {
+                RateLimitAlgorithm::TokenBucket
+            };
+            conflicts.push(changed);
+
+            for requested in conflicts {
+                let conflict = registry
+                    .try_get_or_create_with("shared", requested.clone())
+                    .unwrap_err();
+                assert!(conflict.to_string().starts_with("[ASUP-E901]"));
+                assert_eq!(conflict.existing.as_ref(), limiter.policy());
+                assert_eq!(conflict.existing.name, "shared");
+                assert_eq!(conflict.requested.name, "shared");
+                assert_ne!(conflict.existing, conflict.requested);
+                assert!(Arc::ptr_eq(&limiter, &registry.get_or_create("shared")));
+                assert_eq!(limiter.queued_count(), 1);
+                assert_eq!(limiter.available_tokens(), 0);
+                assert_metrics_match(&limiter.metrics(), &before);
+
+                // The infallible API retains its documented lookup semantics:
+                // the first registration wins, with no hidden reconfiguration.
+                let old_api = registry.get_or_create_with("shared", requested);
+                assert!(Arc::ptr_eq(&limiter, &old_api));
+                assert_eq!(old_api.policy(), limiter.policy());
+            }
+            drop(queued);
+            assert_eq!(limiter.queued_count(), 0);
+            drop(held);
+            assert!(limiter.try_acquire(3, Time::ZERO));
+            assert!(!limiter.try_acquire(1, Time::ZERO));
+        }
+    }
+
+    #[test]
+    fn registry_removal_recreation_cannot_transfer_refunds_or_waiters() {
+        for algorithm in algorithms(Duration::ZERO) {
+            let registry = RateLimiterRegistry::new(stalled_policy(algorithm));
+            let old = registry.get_or_create("shared");
+            let held = old.acquire_permit(3, Time::ZERO).unwrap();
+            let mut waiting = old.acquire_queued_bounded(1, Time::ZERO, 1).unwrap();
+            let removed = registry.remove("shared").unwrap();
+            assert!(Arc::ptr_eq(&old, &removed));
+            assert!(registry.all_metrics().is_empty());
+            assert!(registry.all_policies().is_empty());
+
+            let fresh = registry
+                .try_get_or_create_with("shared", stalled_policy(RateLimitAlgorithm::FixedWindow))
+                .unwrap();
+            assert!(!Arc::ptr_eq(&old, &fresh));
+            assert!(fresh.try_acquire(3, Time::ZERO));
+            assert_eq!(fresh.queued_count(), 0);
+            drop(held);
+            waiting
+                .poll_claim(Time::ZERO)
+                .unwrap()
+                .expect("the old waiter retains the old budget")
+                .commit();
+            drop(waiting);
+            assert_eq!(old.queued_count(), 0);
+            assert_eq!(old.available_tokens(), 2);
+            assert_eq!(fresh.available_tokens(), 0);
+            assert!(!fresh.try_acquire(1, Time::ZERO));
+            assert_eq!(registry.all_metrics()["shared"].total_allowed, 1);
+            assert!(Arc::ptr_eq(&fresh, &registry.remove("shared").unwrap()));
+            assert!(registry.remove("shared").is_none());
+        }
+    }
+
+    #[test]
+    fn registry_reset_invalidates_old_queue_and_refund_generations() {
+        for algorithm in algorithms(Duration::ZERO) {
+            let registry = RateLimiterRegistry::new(stalled_policy(algorithm));
+            let limiter = registry.get_or_create("reset");
+            let old = limiter.acquire_permit(3, Time::ZERO).unwrap();
+            let mut pending = limiter.acquire_queued_bounded(1, Time::ZERO, 1).unwrap();
+            limiter.reset();
+            assert_eq!(limiter.queued_count(), 0);
+            assert!(limiter.try_acquire(3, Time::ZERO));
+            assert!(matches!(
+                pending.poll_claim(Time::ZERO),
+                Err(RateLimitError::Cancelled)
+            ));
+            drop(pending);
+            drop(old);
+            assert_eq!(limiter.available_tokens(), 0);
+            assert!(!limiter.try_acquire(1, Time::ZERO));
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn registry_concurrent_lookup_shares_one_admission_budget() {
+        for algorithm in algorithms(Duration::ZERO) {
+            for explicit in [false, true] {
+                let policy = stalled_policy(algorithm.clone());
+                let registry = Arc::new(RateLimiterRegistry::new(policy.clone()));
+                let barrier = Arc::new(std::sync::Barrier::new(8));
+                let workers: Vec<_> = (0..8)
+                    .map(|_| {
+                        let registry = Arc::clone(&registry);
+                        let barrier = Arc::clone(&barrier);
+                        let policy = policy.clone();
+                        std::thread::spawn(move || {
+                            barrier.wait();
+                            let limiter = if explicit {
+                                registry.get_or_create_with("shared", policy)
+                            } else {
+                                registry.get_or_create("shared")
+                            };
+                            let admitted = limiter.try_acquire(1, Time::ZERO);
+                            (limiter, admitted)
+                        })
+                    })
+                    .collect();
+                let results: Vec<_> = workers
+                    .into_iter()
+                    .map(|worker| worker.join().unwrap())
+                    .collect();
+                assert_eq!(results.iter().filter(|(_, admitted)| *admitted).count(), 3);
+                for (limiter, _) in &results {
+                    assert!(Arc::ptr_eq(&results[0].0, limiter));
+                }
+                assert_eq!(registry.all_metrics().len(), 1);
+                assert_eq!(results[0].0.metrics().total_allowed, 3);
+                assert_eq!(results[0].0.metrics().total_rejected, 5);
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn registry_concurrent_conflicting_registration_selects_one_policy() {
+        let registry = Arc::new(RateLimiterRegistry::new(RateLimitPolicy::default()));
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let workers: Vec<_> = (0..8)
+            .map(|index| {
+                let registry = Arc::clone(&registry);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    let policy = stalled_policy(if index % 2 == 0 {
+                        RateLimitAlgorithm::FixedWindow
+                    } else {
+                        RateLimitAlgorithm::SlidingWindowLog {
+                            window_size: Duration::ZERO,
+                        }
+                    });
+                    barrier.wait();
+                    registry.try_get_or_create_with("shared", policy)
+                })
+            })
+            .collect();
+        let results: Vec<_> = workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect();
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 4);
+        assert_eq!(results.iter().filter(|result| result.is_err()).count(), 4);
+        let winner = registry.get_or_create("shared");
+        for result in results {
+            match result {
+                Ok(limiter) => assert!(Arc::ptr_eq(&winner, &limiter)),
+                Err(conflict) => {
+                    assert_eq!(conflict.existing.as_ref(), winner.policy());
+                    assert_ne!(conflict.existing.algorithm, conflict.requested.algorithm);
+                }
+            }
+        }
+        assert!(winner.try_acquire(3, Time::ZERO));
+        assert!(!winner.try_acquire(1, Time::ZERO));
+        assert_eq!(registry.all_metrics().len(), 1);
+    }
+
+    #[test]
+    fn registry_raw_and_owned_queue_paths_share_weighted_fifo() {
+        for algorithm in algorithms(Duration::ZERO) {
+            let registry = RateLimiterRegistry::new(stalled_policy(algorithm));
+            let limiter = registry.get_or_create("shared");
+            let held = limiter.acquire_permit(1, Time::ZERO).unwrap();
+            let head = limiter.enqueue(3, Time::ZERO).unwrap();
+            assert_ne!(head, IMMEDIATE_ACQUIRE_SENTINEL);
+            let mut follower = limiter.acquire_queued_bounded(1, Time::ZERO, 2).unwrap();
+            assert!(!limiter.try_acquire(1, Time::ZERO));
+            assert_eq!(limiter.queued_count(), 2);
+            drop(held);
+            assert_eq!(limiter.process_queue(Time::ZERO), Some(head));
+            assert_eq!(limiter.process_queue(Time::ZERO), None);
+            assert!(follower.poll_claim(Time::ZERO).unwrap().is_none());
+            assert!(matches!(
+                limiter.acquire_queued_bounded(1, Time::ZERO, 2),
+                Err(RateLimitError::RateLimitExceeded)
+            ));
+            limiter.cancel_entry(head, Time::ZERO);
+            follower
+                .poll_claim(Time::ZERO)
+                .unwrap()
+                .expect("cancelling the raw grant refunds the same queue")
+                .commit();
+            assert!(matches!(
+                follower.poll_claim(Time::ZERO),
+                Err(RateLimitError::Cancelled)
+            ));
+            drop(follower);
+            assert_eq!(limiter.queued_count(), 0);
+            assert_eq!(limiter.available_tokens(), 2);
+            assert!(matches!(
+                limiter.check_entry(head, Time::ZERO),
+                Err(RateLimitError::Cancelled)
+            ));
+            let immediate = limiter.enqueue(2, Time::ZERO).unwrap();
+            assert_eq!(immediate, IMMEDIATE_ACQUIRE_SENTINEL);
+            assert_eq!(limiter.check_entry(immediate, Time::ZERO), Ok(true));
+            assert_eq!(limiter.available_tokens(), 0);
+        }
+    }
+
+    #[test]
+    fn registry_window_queue_ids_cannot_alias_the_raw_immediate_sentinel() {
+        for algorithm in [
+            RateLimitAlgorithm::FixedWindow,
+            RateLimitAlgorithm::SlidingWindowLog {
+                window_size: Duration::ZERO,
+            },
+        ] {
+            let registry = RateLimiterRegistry::new(stalled_policy(algorithm));
+            let limiter = registry.get_or_create("ids");
+            assert!(limiter.try_acquire(3, Time::ZERO));
+            match limiter.window.as_deref().unwrap() {
+                RegistryWindowLimiter::SlidingWindow(window) => {
+                    window.window.write().next_id = Some(u64::MAX - 1);
+                }
+                RegistryWindowLimiter::FixedWindow(window) => {
+                    window.state.lock().next_id = Some(u64::MAX - 1);
+                }
+            }
+            let last = limiter.enqueue(1, Time::ZERO).unwrap();
+            assert_eq!(last, u64::MAX - 1);
+            assert_eq!(limiter.check_entry(last, Time::ZERO), Ok(false));
+            assert!(matches!(
+                limiter.enqueue(1, Time::ZERO),
+                Err(RateLimitError::QueueIdExhausted)
+            ));
+            assert_eq!(limiter.queued_count(), 1);
+            limiter.cancel_entry(last, Time::ZERO);
+            limiter.reset();
+            assert!(limiter.try_acquire(3, Time::ZERO));
+            assert!(matches!(
+                limiter.acquire_queued(1, Time::ZERO),
+                Err(RateLimitError::QueueIdExhausted)
+            ));
+            assert_eq!(limiter.queued_count(), 0);
+        }
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 mod async_admission_tests {
     use super::*;
@@ -2390,6 +2906,14 @@ mod async_admission_tests {
             ConfiguredRateLimiterInner::TokenBucket(limiter) => limiter.changed.waiter_count(),
             ConfiguredRateLimiterInner::SlidingWindow(limiter) => limiter.changed.waiter_count(),
             ConfiguredRateLimiterInner::FixedWindow(limiter) => limiter.changed.waiter_count(),
+        }
+    }
+
+    fn registry_waiters(limiter: &RateLimiter) -> usize {
+        match limiter.window.as_deref() {
+            None => limiter.changed.waiter_count(),
+            Some(RegistryWindowLimiter::SlidingWindow(window)) => window.changed.waiter_count(),
+            Some(RegistryWindowLimiter::FixedWindow(window)) => window.changed.waiter_count(),
         }
     }
 
@@ -2471,6 +2995,268 @@ mod async_admission_tests {
                     drop(held);
                     assert!(limiter.try_acquire(1, cx.now()));
                     assert_eq!(limiter.metrics().total_waited, 1);
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn registry_async_fifo_bounds_and_dropped_permits_match_configured() {
+        use super::registry_policy_tests::{algorithms, assert_metrics_match, stalled_policy};
+
+        macro_rules! exercise {
+            ($limiter:expr) => {{
+                let limiter = $limiter;
+                let (cx, _) = virtual_context(Budget::INFINITE);
+                let held = limiter.acquire_permit(1, Time::ZERO).unwrap();
+                let mut task = Context::from_waker(Waker::noop());
+                let mut head = Box::pin(limiter.acquire_async_bounded(&cx, 3, 2));
+                let mut follower = Box::pin(limiter.acquire_async_bounded(&cx, 1, 2));
+                assert!(head.as_mut().poll(&mut task).is_pending());
+                assert!(follower.as_mut().poll(&mut task).is_pending());
+                assert_eq!(limiter.queued_count(), 2);
+                let mut overflow = Box::pin(limiter.acquire_async_bounded(&cx, 1, 2));
+                assert!(matches!(
+                    overflow.as_mut().poll(&mut task),
+                    Poll::Ready(Err(RateLimitAcquireError::Admission(
+                        RateLimitError::RateLimitExceeded
+                    )))
+                ));
+                drop(overflow);
+
+                drop(held);
+                // FIFO governs admission; Notify broadcasts do not promise
+                // callback ordering. Polling the follower drives the head's
+                // grant but cannot steal the reserved quota or queue slot.
+                assert!(follower.as_mut().poll(&mut task).is_pending());
+                assert_eq!(limiter.metrics().total_allowed, 2);
+                assert_eq!(limiter.queued_count(), 2);
+                drop(head);
+                match follower.as_mut().poll(&mut task) {
+                    Poll::Ready(Ok(permit)) => permit.commit(),
+                    _ => panic!("dropping the unclaimed head must admit its FIFO successor"),
+                }
+                drop(follower);
+                assert_eq!(limiter.queued_count(), 0);
+
+                let reserved = limiter.acquire_permit(2, Time::ZERO).unwrap();
+                drop(reserved);
+                assert!(limiter.try_acquire(2, Time::ZERO));
+                assert!(!limiter.try_acquire(1, Time::ZERO));
+                let metrics = limiter.metrics();
+                assert_eq!(metrics.total_allowed, 5);
+                assert_eq!(metrics.total_rejected, 2);
+                assert_eq!(metrics.total_waited, 2);
+                assert_eq!(metrics.total_wait_time, Duration::ZERO);
+                assert_eq!(metrics.avg_wait_time, Duration::ZERO);
+                assert_eq!(metrics.max_wait_time, Duration::ZERO);
+                metrics
+            }};
+        }
+
+        for algorithm in algorithms(Duration::ZERO) {
+            for explicit in [false, true] {
+                let policy = stalled_policy(algorithm.clone());
+                let registry = RateLimiterRegistry::new(policy.clone());
+                let named = if explicit {
+                    registry.get_or_create_with("fifo", policy.clone())
+                } else {
+                    registry.get_or_create("fifo")
+                };
+                let direct = ConfiguredRateLimiter::new(policy);
+                let named_metrics = exercise!(named.as_ref());
+                let direct_metrics = exercise!(&direct);
+                assert_metrics_match(&named_metrics, &direct_metrics);
+                assert_eq!(registry_waiters(&named), 0);
+                assert_eq!(configured_waiters(&direct), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn registry_async_cancel_and_timeout_match_configured_cleanup_and_metrics() {
+        use super::registry_policy_tests::{algorithms, assert_metrics_match, stalled_policy};
+
+        macro_rules! exercise {
+            ($limiter:expr, $cancel:expr) => {{
+                let limiter = $limiter;
+                let cancel = $cancel;
+                let (cx, clock) = virtual_context(Budget::INFINITE);
+                let held = limiter.acquire_permit(3, Time::ZERO).unwrap();
+                let mut task = Context::from_waker(Waker::noop());
+                let mut waiting = Box::pin(limiter.acquire_async_bounded(&cx, 1, 1));
+                assert!(waiting.as_mut().poll(&mut task).is_pending());
+                assert_eq!(limiter.queued_count(), 1);
+                let elapsed = Duration::from_millis(if cancel { 5 } else { 10 });
+                clock.advance_to(Time::ZERO + elapsed);
+                if cancel {
+                    cx.cancel_fast(CancelKind::User);
+                    assert!(matches!(
+                        waiting.as_mut().poll(&mut task),
+                        Poll::Ready(Err(RateLimitAcquireError::Cancelled(reason)))
+                            if reason.kind == CancelKind::User
+                    ));
+                } else {
+                    assert!(matches!(
+                        waiting.as_mut().poll(&mut task),
+                        Poll::Ready(Err(RateLimitAcquireError::Admission(
+                            RateLimitError::Timeout { waited }
+                        ))) if waited == elapsed
+                    ));
+                }
+                drop(waiting);
+                assert_eq!(limiter.queued_count(), 0);
+                assert_eq!(cx.inner.read().cancel_waker_registrations.len(), 0);
+                drop(held);
+                assert!(limiter.try_acquire(3, cx.now()));
+                assert!(!limiter.try_acquire(1, cx.now()));
+                let metrics = limiter.metrics();
+                assert_eq!(metrics.total_allowed, 2);
+                assert_eq!(metrics.total_rejected, 1);
+                assert_eq!(metrics.total_waited, 1);
+                assert_eq!(metrics.total_wait_time, elapsed);
+                assert_eq!(metrics.avg_wait_time, elapsed);
+                assert_eq!(metrics.max_wait_time, elapsed);
+                metrics
+            }};
+        }
+
+        for algorithm in algorithms(Duration::ZERO) {
+            for explicit in [false, true] {
+                for cancel in [false, true] {
+                    let policy = RateLimitPolicy {
+                        wait_strategy: WaitStrategy::BlockWithTimeout(Duration::from_millis(10)),
+                        ..stalled_policy(algorithm.clone())
+                    };
+                    let registry = RateLimiterRegistry::new(policy.clone());
+                    let named = if explicit {
+                        registry.get_or_create_with("owner", policy.clone())
+                    } else {
+                        registry.get_or_create("owner")
+                    };
+                    let direct = ConfiguredRateLimiter::new(policy);
+                    let named_metrics = exercise!(named.as_ref(), cancel);
+                    let direct_metrics = exercise!(&direct, cancel);
+                    assert_metrics_match(&named_metrics, &direct_metrics);
+                    assert_eq!(registry_waiters(&named), 0);
+                    assert_eq!(configured_waiters(&direct), 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn registry_raw_owned_and_async_callers_share_one_queue_bound() {
+        use super::registry_policy_tests::{algorithms, stalled_policy};
+
+        for algorithm in algorithms(Duration::ZERO) {
+            let registry = RateLimiterRegistry::new(stalled_policy(algorithm));
+            let limiter = registry.get_or_create("mixed");
+            let (cx, _) = virtual_context(Budget::INFINITE);
+            let held = limiter.acquire_permit(3, Time::ZERO).unwrap();
+            let raw = limiter.enqueue(1, Time::ZERO).unwrap();
+            let mut owned = limiter.acquire_queued_bounded(1, Time::ZERO, 3).unwrap();
+            let mut task = Context::from_waker(Waker::noop());
+            let mut asynchronous = Box::pin(limiter.acquire_async_bounded(&cx, 1, 3));
+            assert!(asynchronous.as_mut().poll(&mut task).is_pending());
+            assert_eq!(limiter.queued_count(), 3);
+            let mut overflow = Box::pin(limiter.acquire_async_bounded(&cx, 1, 3));
+            assert!(matches!(
+                overflow.as_mut().poll(&mut task),
+                Poll::Ready(Err(RateLimitAcquireError::Admission(
+                    RateLimitError::RateLimitExceeded
+                )))
+            ));
+            drop(overflow);
+            limiter.cancel_entry(raw, Time::ZERO);
+            assert_eq!(limiter.queued_count(), 2);
+            drop(held);
+            match asynchronous.as_mut().poll(&mut task) {
+                Poll::Ready(Ok(permit)) => permit.commit(),
+                _ => panic!("the same refund must serve all queue APIs"),
+            }
+            drop(asynchronous);
+            assert_eq!(limiter.queued_count(), 1);
+            owned.poll_claim(Time::ZERO).unwrap().unwrap().commit();
+            drop(owned);
+            assert_eq!(limiter.queued_count(), 0);
+            assert_eq!(registry_waiters(&limiter), 0);
+            assert!(limiter.try_acquire(1, Time::ZERO));
+            assert!(!limiter.try_acquire(1, Time::ZERO));
+            assert_eq!(limiter.metrics().total_allowed, 4);
+            assert_eq!(limiter.metrics().total_waited, 3);
+            assert_eq!(limiter.metrics().total_rejected, 2);
+        }
+    }
+
+    #[test]
+    fn registry_native_cancel_and_refund_wake_parked_named_owners() {
+        use super::registry_policy_tests::{algorithms, stalled_policy};
+
+        for workers in [1, 2] {
+            native(workers, |cx| async move {
+                for algorithm in algorithms(Duration::ZERO) {
+                    for explicit in [false, true] {
+                        for cancel in [false, true] {
+                            let policy = stalled_policy(algorithm.clone());
+                            let registry = RateLimiterRegistry::new(policy.clone());
+                            let limiter = if explicit {
+                                registry.get_or_create_with("parked", policy.clone())
+                            } else {
+                                registry.get_or_create("parked")
+                            };
+                            let mut held = Some(limiter.acquire_permit(3, cx.now()).unwrap());
+                            let child_limiter = Arc::clone(&limiter);
+                            let mut child = cx
+                                .spawn(move |owner| async move {
+                                    let result =
+                                        child_limiter.acquire_async_bounded(&owner, 1, 1).await;
+                                    if cancel {
+                                        assert!(matches!(
+                                            result,
+                                            Err(RateLimitAcquireError::Cancelled(reason))
+                                                if reason.kind == CancelKind::User
+                                        ));
+                                    } else {
+                                        result.unwrap().commit();
+                                    }
+                                })
+                                .unwrap();
+                            while registry_waiters(&limiter) != 1 {
+                                yield_now().await;
+                            }
+                            assert_eq!(limiter.queued_count(), 1);
+                            let conflict = registry
+                                .try_get_or_create_with(
+                                    "parked",
+                                    RateLimitPolicy { burst: 4, ..policy },
+                                )
+                                .unwrap_err();
+                            assert_eq!(conflict.existing.as_ref(), limiter.policy());
+                            assert_eq!(registry_waiters(&limiter), 1);
+                            if cancel {
+                                child = std::thread::spawn(move || {
+                                    child.abort();
+                                    child
+                                })
+                                .join()
+                                .unwrap();
+                            } else {
+                                std::thread::scope(|scope| {
+                                    scope.spawn(|| drop(held.take())).join().unwrap();
+                                });
+                            }
+                            child.join(&cx).await.unwrap();
+                            assert_eq!(limiter.queued_count(), 0);
+                            assert_eq!(registry_waiters(&limiter), 0);
+                            drop(held);
+                            assert!(limiter.try_acquire(if cancel { 3 } else { 2 }, cx.now()));
+                            assert!(!limiter.try_acquire(1, cx.now()));
+                            assert_eq!(limiter.metrics().total_waited, 1);
+                            assert_eq!(limiter.metrics().total_allowed, if cancel { 2 } else { 3 });
+                            assert_eq!(limiter.metrics().total_rejected, 1);
+                        }
+                    }
                 }
             });
         }
