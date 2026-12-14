@@ -17,6 +17,12 @@
 //! sandbox or deterministic lab effects. Both I/O and spawn authority, a live
 //! runtime gateway, and a blocking pool (a `RuntimeBuilder` default) are required.
 //! No path confinement, atomic replacement, rollback, or fsync is implied.
+//!
+//! [`ScopedFs::run_io_charged`] and [`ScopedFs::write_charged`] explicitly
+//! participate in blocking-pool live-byte admission. Ordinary methods keep
+//! their existing uncharged behavior. A charged submission cancelled before
+//! admission can return while its region still owns capture disposal; an
+//! admitted operation retains its reservation through physical retirement.
 
 use crate::cx::Cx;
 use crate::cx::cap::{All, CapSetRuntimeMask, HasIo, HasSpawn};
@@ -31,9 +37,12 @@ use std::task::Poll;
 
 #[path = "scoped/bounded.rs"]
 mod bounded;
+#[path = "scoped/charged.rs"]
+mod charged;
 #[path = "scoped/directory.rs"]
 mod directory;
 
+pub use charged::ChargedScopedFsError;
 pub use directory::{DirectoryReadLimits, ScopedDirEntry};
 
 /// Failure of region-owned filesystem work.
@@ -148,7 +157,7 @@ where
             return Err(ScopedFsError::CapabilityDenied);
         }
         self.cx.checkpoint().map_err(ScopedFsError::Checkpoint)?;
-        let mut handle = self
+        let handle = self
             .cx
             .spawn_blocking_drained(move |child| {
                 let _ambient = child.clone().set_current_restricted();
@@ -161,7 +170,18 @@ where
                 operation(child)
             })
             .map_err(ScopedFsError::Admission)?;
+        self.finish_io(handle).await
+    }
 
+    // Both admission paths preserve the real result and wait for physical
+    // retirement after an operation has been admitted to its blocking pool.
+    async fn finish_io<T>(
+        &self,
+        mut handle: crate::runtime::spawn_blocking::DrainedBlockingHandle<io::Result<T>>,
+    ) -> Result<T, ScopedFsError>
+    where
+        T: Send + 'static,
+    {
         let completed = {
             let mut cancelled = pin!(self.cx.cancelled());
             let mut joining = pin!(handle.join());

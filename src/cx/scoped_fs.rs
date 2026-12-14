@@ -6,7 +6,9 @@
 //! capability kernel. `Cx::scoped_fs` keeps its existing admission checks.
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use crate::fs::scoped::{DirectoryReadLimits, ScopedDirEntry, ScopedFs, ScopedFsError};
+pub use crate::fs::scoped::{
+    ChargedScopedFsError, DirectoryReadLimits, ScopedDirEntry, ScopedFs, ScopedFsError,
+};
 
 // The root fs module is native-only. Keep the historical facade available on
 // wasm too, with the same implementation and fail-closed blocking admission;
@@ -15,4 +17,6 @@ pub use crate::fs::scoped::{DirectoryReadLimits, ScopedDirEntry, ScopedFs, Scope
 #[path = "../fs/scoped.rs"]
 mod provider;
 #[cfg(target_arch = "wasm32")]
-pub use provider::{DirectoryReadLimits, ScopedDirEntry, ScopedFs, ScopedFsError};
+pub use provider::{
+    ChargedScopedFsError, DirectoryReadLimits, ScopedDirEntry, ScopedFs, ScopedFsError,
+};

@@ -153,7 +153,7 @@ pub use scoped_first_ok::{
     ScopedFirstOkStop, ScopedFirstOkTask,
 };
 #[cfg(feature = "full-runtime")]
-pub use scoped_fs::{ScopedFs, ScopedFsError};
+pub use scoped_fs::{ChargedScopedFsError, ScopedFs, ScopedFsError};
 pub use scoped_hedge::{
     ScopedHedgeBranch, ScopedHedgeBranchReport, ScopedHedgeClose, ScopedHedgeError,
     ScopedHedgeReport, ScopedHedgeStop, ScopedHedgeTask,
