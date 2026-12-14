@@ -4947,6 +4947,8 @@ impl Runtime {
     /// Returns [`RuntimePumpError::UnsupportedTopology`] for worker-driven or
     /// browser runtimes, [`RuntimePumpError::Busy`] while the worker is already
     /// borrowed, or [`RuntimePumpError::Shutdown`] after scheduler shutdown.
+    /// Observing shutdown also retires this thread's retained local admissions
+    /// and parked local futures before returning the error.
     ///
     /// # Example
     ///
@@ -4972,7 +4974,12 @@ impl Runtime {
     pub fn pump(&self, max_steps: usize) -> Result<RuntimePumpReport, RuntimePumpError> {
         use crate::runtime::current_thread::DriverPumpOutcome;
 
-        self.require_native_pump()?;
+        if let Err(error) = self.require_native_pump() {
+            if error == RuntimePumpError::Shutdown {
+                self.inner.retire_stopped_local_work_on_current_thread();
+            }
+            return Err(error);
+        }
         let driver = self
             .inner
             .current_thread_driver
@@ -4982,12 +4989,23 @@ impl Runtime {
             .cloned()
             .ok_or(RuntimePumpError::Shutdown)?;
         let _runtime = ScopedRuntimeHandle::new(RuntimeHandle::weak(&self.inner));
-        let (steps, budget_exhausted) = match driver.try_pump(max_steps) {
+        let outcome = driver.try_pump(max_steps);
+        // Shutdown can arrive during the final permitted poll, after the
+        // driver's last pre-poll check. Retire this thread's local work while
+        // its driver Arc still keeps shared task storage behind the loan fence.
+        if self.inner.scheduler.is_shutdown() {
+            self.inner.retire_stopped_local_work_on_current_thread();
+            return Err(RuntimePumpError::Shutdown);
+        }
+        let (steps, budget_exhausted) = match outcome {
             DriverPumpOutcome::Idle => (0, false),
             DriverPumpOutcome::Progress(steps) => (steps, false),
             DriverPumpOutcome::BudgetExhausted(steps) => (steps, true),
             DriverPumpOutcome::Busy => return Err(RuntimePumpError::Busy),
-            DriverPumpOutcome::Closed => return Err(RuntimePumpError::Shutdown),
+            DriverPumpOutcome::Closed => {
+                self.inner.retire_stopped_local_work_on_current_thread();
+                return Err(RuntimePumpError::Shutdown);
+            }
         };
         let next_wake_after = if budget_exhausted {
             Some(Duration::ZERO)
@@ -5390,6 +5408,12 @@ impl Runtime {
     /// shutdown, and runs the normal teardown. The caller waits at most
     /// `timeout` for that teardown to complete.
     ///
+    /// Pending local admissions owned by the calling thread are cancelled
+    /// after its spawn gateway closes. Their `!Send` captures must be destroyed
+    /// on that thread; arbitrary capture destructors can extend the call beyond
+    /// the timeout. Native host threads retire their parked local futures when
+    /// they next observe shutdown through `Runtime::pump` or exit.
+    ///
     /// Returns `true` when teardown fully completed within the bound.
     /// Returns `false` when the bound elapsed first or the reaper thread could
     /// not be created. After a timeout, teardown continues on the background
@@ -5465,6 +5489,13 @@ impl Runtime {
         if let Some(pool) = self.inner.blocking_pool.as_ref() {
             pool.close_admission();
         }
+        // A reaper cannot retire this thread's queued !Send captures. Resolve
+        // them here after closing admission, including when another publisher
+        // delays scheduler shutdown. Captures may themselves hold the strong
+        // RuntimeHandle that would otherwise keep the reaper alive forever.
+        crate::runtime::spawn_mailbox::cancel_local_spawns_for_mailbox(
+            &self.inner.local_lane_mailbox,
+        );
         if spawn_publishers
             .as_ref()
             .is_some_and(|publishers| publishers.strong_count() == 0)
@@ -7415,6 +7446,15 @@ impl RuntimeInner {
         self.retire_shared_stopped_tasks();
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn retire_stopped_local_work_on_current_thread(&self) {
+        // Touch only the caller's TLS ownership. Shared task tables remain the
+        // reaper's responsibility, behind worker joins and the driver Arc fence.
+        // Both helpers detach storage before running captured destructors.
+        crate::runtime::spawn_mailbox::cancel_local_spawns_for_mailbox(&self.local_lane_mailbox);
+        crate::runtime::local::retire_local_store(self.scheduler.local_store_key());
+    }
+
     fn retire_tasks_from_stopped_loan(&self) {
         crate::runtime::spawn_mailbox::cancel_local_spawns_for_mailbox(&self.local_lane_mailbox);
         crate::runtime::local::retire_local_store(self.scheduler.local_store_key());
@@ -8218,13 +8258,12 @@ impl Drop for RuntimeInner {
             driver.shutdown();
         }
         self.notify_revoked_io();
+        // Native host turns and browser pumps can retain local admissions
+        // between turns. Cancel this runtime's owner-thread requests before
+        // destroying its mailbox, leaving other runtimes' lanes intact.
+        crate::runtime::spawn_mailbox::cancel_local_spawns_for_mailbox(&self.local_lane_mailbox);
         if let Some(pump) = self.browser_pump.get() {
-            // Threadless hosts have no worker exit loop to retire pending
-            // admissions or parked local futures. Leave other runtimes' local
-            // lanes intact, and run captured destructors outside their locks.
-            crate::runtime::spawn_mailbox::cancel_local_spawns_for_mailbox(
-                &self.local_lane_mailbox,
-            );
+            // Browser hosts have no worker exit loop to retire parked futures.
             pump.retire_stopped_worker();
             crate::runtime::local::retire_local_store(self.scheduler.local_store_key());
         } else {

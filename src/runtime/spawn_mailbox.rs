@@ -1013,16 +1013,19 @@ impl LocalSpawnRequest {
         let Self {
             factory,
             on_unadmitted_cancel,
+            on_admission_error,
             pending_reservation,
             admitted_slot,
             ..
         } = self;
         contain_denied_cleanup(move || drop(factory));
+        contain_denied_cleanup(move || drop(on_admission_error));
         let requested = admitted_slot.as_ref().and_then(unadmitted_cancel_reason);
         if let Some(slot) = on_unadmitted_cancel {
             let reason = strengthen_with_requested_reason(reason, requested.as_ref());
             contain_denied_cleanup(move || slot(reason));
         }
+        contain_denied_cleanup(move || drop(admitted_slot));
         drop(pending_reservation);
     }
 
@@ -1044,8 +1047,14 @@ impl LocalSpawnRequest {
         let requested = admitted_slot.as_ref().and_then(unadmitted_cancel_reason);
         let requested_failure = requested_admission_failure_reason(&error, requested.as_ref());
         match (requested_failure, on_unadmitted_cancel, on_admission_error) {
-            (Some(reason), Some(slot), _) => contain_denied_cleanup(move || slot(reason)),
-            (_, _, Some(slot)) => contain_denied_cleanup(move || slot(error)),
+            (Some(reason), Some(slot), discarded) => {
+                contain_denied_cleanup(move || drop(discarded));
+                contain_denied_cleanup(move || slot(reason));
+            }
+            (_, discarded, Some(slot)) => {
+                contain_denied_cleanup(move || drop(discarded));
+                contain_denied_cleanup(move || slot(error));
+            }
             (None, Some(slot), None) => {
                 let mut reason = CancelReason::user("spawn admission failed");
                 reason.message = Some(error.to_string());
@@ -1053,6 +1062,7 @@ impl LocalSpawnRequest {
             }
             (_, None, None) => {}
         }
+        contain_denied_cleanup(move || drop(admitted_slot));
         drop(pending_reservation);
     }
 }
@@ -1075,13 +1085,36 @@ impl LocalSpawnLaneEntry {
     }
 }
 
+/// Retires requests that outlive every drive on their owning OS thread.
+/// User cleanup runs one request at a time, without consulting other TLS or
+/// holding a lane borrow. Ordinary pump returns leave this queue intact.
+struct LocalSpawnLane {
+    entries: std::collections::VecDeque<LocalSpawnLaneEntry>,
+}
+
+impl Drop for LocalSpawnLane {
+    fn drop(&mut self) {
+        while let Some(entry) = self.entries.pop_front() {
+            let LocalSpawnLaneEntry { owner, request } = entry;
+            let region_id = request.region;
+            request.resolve_cancelled(CancelReason::shutdown());
+            if let Some(mailbox) = owner.and_then(|owner| owner.upgrade()) {
+                mailbox.publish_local_spawn_retirement(region_id);
+                contain_denied_cleanup(move || drop(mailbox));
+            }
+        }
+    }
+}
+
 thread_local! {
     /// Owner-thread lane of pending local spawn requests. Filled by
     /// `Cx::spawn_local[_in]` on workers, or by `Runtime::spawn_local` on
     /// workers and browser host threads. Each worker drains only its runtime's
     /// requests alongside the shared mailbox.
-    static LOCAL_SPAWN_LANE: std::cell::RefCell<std::collections::VecDeque<LocalSpawnLaneEntry>> =
-        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+    static LOCAL_SPAWN_LANE: std::cell::RefCell<LocalSpawnLane> =
+        const { std::cell::RefCell::new(LocalSpawnLane {
+            entries: std::collections::VecDeque::new(),
+        }) };
     /// Runtime identity for the worker that owns [`LOCAL_SPAWN_LANE`].
     ///
     /// Ambient runtime handles can be replaced by nested `Runtime::block_on`,
@@ -1131,6 +1164,7 @@ pub(crate) fn enqueue_local_spawn(request: LocalSpawnRequest) {
     let owner = LOCAL_SPAWN_OWNER.with(|owner| owner.borrow().as_ref().map(Arc::downgrade));
     LOCAL_SPAWN_LANE.with(|lane| {
         lane.borrow_mut()
+            .entries
             .push_back(LocalSpawnLaneEntry { owner, request });
     });
 }
@@ -1142,7 +1176,7 @@ pub(crate) fn enqueue_local_spawn_for_mailbox(
     mailbox: &Arc<SpawnMailbox>,
 ) {
     LOCAL_SPAWN_LANE.with(|lane| {
-        lane.borrow_mut().push_back(LocalSpawnLaneEntry {
+        lane.borrow_mut().entries.push_back(LocalSpawnLaneEntry {
             owner: Some(Arc::downgrade(mailbox)),
             request,
         });
@@ -1155,10 +1189,13 @@ pub(crate) fn local_spawn_lane_is_empty() -> bool {
         let lane = lane.borrow();
         // Keep the usual empty-lane scheduler check free of owner lookups and
         // reference-count traffic. The queued Weak keeps its identity unique.
-        lane.is_empty()
+        lane.entries.is_empty()
             || LOCAL_SPAWN_OWNER.with(|owner| {
                 let owner = owner.borrow();
-                !lane.iter().any(|entry| entry.belongs_to(owner.as_ref()))
+                !lane
+                    .entries
+                    .iter()
+                    .any(|entry| entry.belongs_to(owner.as_ref()))
             })
     })
 }
@@ -1177,19 +1214,26 @@ fn drain_local_spawn_lane_matching(
     into: &mut Vec<LocalSpawnRequest>,
     matches: impl Fn(&LocalSpawnLaneEntry) -> bool,
 ) -> usize {
-    LOCAL_SPAWN_LANE.with(|lane| {
-        let mut lane = lane.borrow_mut();
-        let mut moved = 0;
-        while moved < max {
-            let Some(index) = lane.iter().position(&matches) else {
-                break;
-            };
-            let entry = lane.remove(index).expect("matching lane entry exists");
-            into.push(entry.request);
-            moved += 1;
-        }
-        moved
-    })
+    LOCAL_SPAWN_LANE
+        .try_with(|lane| {
+            let mut lane = lane.borrow_mut();
+            let mut moved = 0;
+            while moved < max {
+                let Some(index) = lane.entries.iter().position(&matches) else {
+                    break;
+                };
+                let entry = lane
+                    .entries
+                    .remove(index)
+                    .expect("matching lane entry exists");
+                into.push(entry.request);
+                moved += 1;
+            }
+            moved
+        })
+        // A captured runtime can be dropped from LocalSpawnLane::drop. Its
+        // teardown must leave the already-retiring TLS lane to its destructor.
+        .unwrap_or(0)
 }
 
 /// Sets aside legacy unowned requests during a native drive. Owned requests
@@ -1199,13 +1243,13 @@ pub(crate) fn take_unowned_local_spawn_lane() -> std::collections::VecDeque<Loca
     LOCAL_SPAWN_LANE.with(|lane| {
         let mut lane = lane.borrow_mut();
         let mut unowned = std::collections::VecDeque::new();
-        let count = lane.len();
+        let count = lane.entries.len();
         for _ in 0..count {
-            let entry = lane.pop_front().expect("original lane entry exists");
+            let entry = lane.entries.pop_front().expect("original lane entry exists");
             if entry.owner.is_none() {
                 unowned.push_back(entry);
             } else {
-                lane.push_back(entry);
+                lane.entries.push_back(entry);
             }
         }
         unowned
@@ -1220,8 +1264,8 @@ pub(crate) fn restore_local_spawn_lane(
         let mut lane = lane.borrow_mut();
         // Requests queued during the nested drive follow the older outer
         // requests, including when they belong to the same browser runtime.
-        entries.append(&mut lane);
-        *lane = entries;
+        entries.append(&mut lane.entries);
+        lane.entries = entries;
     });
 }
 
@@ -1237,17 +1281,18 @@ pub(crate) fn cancel_local_spawns_for_mailbox(mailbox: &Arc<SpawnMailbox>) {
             .is_some_and(|queued| Weak::ptr_eq(queued, &owner))
     });
     for request in requests {
+        let region_id = request.region;
         request.resolve_cancelled(CancelReason::shutdown());
+        mailbox.publish_local_spawn_retirement(region_id);
     }
 }
 
 /// Cancels a runtime's local spawns still queued on this thread when dropped.
 ///
-/// A native worker thread holds one while it runs. Its loop ends at shutdown
-/// even when the thread's lane still holds that runtime's unadmitted
-/// `spawn_local` requests, and thread exit would otherwise drop them during
-/// thread-local teardown: their handles never resolve, and their captures are
-/// destroyed where a panic aborts the process (br-asupersync-01oghn M1).
+/// A native worker thread holds one while it runs, resolving leftover local
+/// requests before worker teardown finishes. The TLS lane also resolves any
+/// leftovers at actual thread exit, including requests retained across native
+/// host pump turns that have no enclosing worker loop.
 pub(crate) struct CancelLocalSpawnsOnExit(pub(crate) Arc<SpawnMailbox>);
 
 impl Drop for CancelLocalSpawnsOnExit {
@@ -1463,16 +1508,19 @@ impl SpawnRequestParts {
         let Self {
             payload,
             on_unadmitted_cancel,
+            on_admission_error,
             pending_reservation,
             admitted_slot,
             ..
         } = self;
         contain_denied_cleanup(move || drop(payload));
+        contain_denied_cleanup(move || drop(on_admission_error));
         let requested = admitted_slot.as_ref().and_then(unadmitted_cancel_reason);
         if let Some(slot) = on_unadmitted_cancel {
             let reason = strengthen_with_requested_reason(reason, requested.as_ref());
             contain_denied_cleanup(move || slot(reason));
         }
+        contain_denied_cleanup(move || drop(admitted_slot));
         drop(pending_reservation);
     }
 
@@ -1495,21 +1543,30 @@ impl SpawnRequestParts {
         let requested = admitted_slot.as_ref().and_then(unadmitted_cancel_reason);
         let requested_failure = requested_admission_failure_reason(&error, requested.as_ref());
         match (requested_failure, on_unadmitted_cancel, on_admission_error) {
-            (Some(reason), Some(slot), _) => contain_denied_cleanup(move || slot(reason)),
-            (_, _, Some(slot)) => contain_denied_cleanup(move || slot(error)),
+            (Some(reason), Some(slot), discarded) => {
+                contain_denied_cleanup(move || drop(discarded));
+                contain_denied_cleanup(move || slot(reason));
+            }
+            (_, discarded, Some(slot)) => {
+                contain_denied_cleanup(move || drop(discarded));
+                contain_denied_cleanup(move || slot(error));
+            }
             (None, Some(slot), None) => contain_denied_cleanup(move || {
                 slot(CancelReason::user("spawn admission failed"));
             }),
             (_, None, None) => {}
         }
+        contain_denied_cleanup(move || drop(admitted_slot));
         drop(pending_reservation);
     }
 }
 
 /// Runs one step of a denied request's resolution that can reach user code:
 /// dropping the captured future (a capture's `Drop`, such as an unconsumed
-/// `ObligationToken`, may panic) or invoking its completion slot (which wakes
-/// joiners). A panic there used to skip the completion slot, so the handle's
+/// `ObligationToken`, may panic), discarding an unused completion slot, or
+/// invoking the selected completion slot (which wakes joiners). Each independent
+/// payload is retired separately so one destructor cannot unwind through another
+/// hostile field. A panic there used to skip the completion slot, so the handle's
 /// join never resolved, and to unwind out of the worker's admission drain,
 /// killing the worker. The panic payload is forgotten: it may itself panic on
 /// destruction (br-asupersync-01oghn).
@@ -1645,6 +1702,10 @@ pub(crate) enum RegionCommand {
     /// `Drop` backstop for abandoned handles (whose body may still be
     /// running; the close protocol cancels whatever remains).
     Close { region_id: RegionId },
+    /// Recheck lifecycle progress after an owner-thread local request releases
+    /// its pending-spawn credit. This never requests cancellation or closes an
+    /// otherwise open region.
+    Advance { region_id: RegionId },
     /// Establish or remove a runtime monitor or link
     /// (br-asupersync-issue65-criticisms-kpmoy5.6.1).
     Watch(crate::monitor::WatchCommand),
@@ -2102,6 +2163,14 @@ pub(crate) trait TeardownWake: Send + Sync {
     fn wake_for_teardown(&self);
 }
 
+/// Weak publication route for owner-thread retirement after a drive has ended.
+/// Multiple gateways may share one mailbox; none may retain the runtime or
+/// replace another live gateway's wake route.
+struct LocalSpawnRetirementPublisher {
+    notify: Weak<dyn Fn() + Send + Sync>,
+    runtime_liveness: Weak<()>,
+}
+
 /// Lock-free multi-producer intake mailbox for spawn requests, handle cancellations,
 /// and region lifecycle commands.
 ///
@@ -2132,6 +2201,7 @@ pub struct SpawnMailbox {
     handle_cancels: GlobalFifoQueue<HandleCancelRequest>,
     region_commands: GlobalFifoQueue<RegionCommand>,
     local_task_retirements: GlobalFifoQueue<LocalTaskRetirement>,
+    local_spawn_retirement_publishers: Mutex<Vec<LocalSpawnRetirementPublisher>>,
     ids: SpawnIdAllocator,
     trace: Option<TraceBufferHandle>,
     total_enqueued: AtomicU64,
@@ -2150,11 +2220,63 @@ impl SpawnMailbox {
             handle_cancels: GlobalFifoQueue::default(),
             region_commands: GlobalFifoQueue::default(),
             local_task_retirements: GlobalFifoQueue::default(),
+            local_spawn_retirement_publishers: Mutex::new(Vec::new()),
             ids: SpawnIdAllocator::new(),
             trace: None,
             total_enqueued: AtomicU64::new(0),
             total_dequeued: AtomicU64::new(0),
             teardown_watches: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn register_local_spawn_retirement_publisher(
+        &self,
+        notify: &Arc<dyn Fn() + Send + Sync>,
+        runtime_liveness: &Weak<()>,
+    ) {
+        let notify = Arc::downgrade(notify);
+        let mut publishers = self.local_spawn_retirement_publishers.lock();
+        publishers.retain(|publisher| {
+            publisher.notify.strong_count() > 0 && publisher.runtime_liveness.strong_count() > 0
+        });
+        if !publishers.iter().any(|publisher| {
+            Weak::ptr_eq(&publisher.notify, &notify)
+                && Weak::ptr_eq(&publisher.runtime_liveness, runtime_liveness)
+        }) {
+            publishers.push(LocalSpawnRetirementPublisher {
+                notify,
+                runtime_liveness: runtime_liveness.clone(),
+            });
+        }
+    }
+
+    /// Called only after the factory, completion slots and pending credit have
+    /// retired on their owner thread. Publication holds the same liveness guard
+    /// as ordinary spawn producers, so final shutdown cannot miss the command.
+    fn publish_local_spawn_retirement(&self, region_id: RegionId) {
+        let notifications: Vec<_> = {
+            let mut publishers = self.local_spawn_retirement_publishers.lock();
+            publishers.retain(|publisher| {
+                publisher.notify.strong_count() > 0 && publisher.runtime_liveness.strong_count() > 0
+            });
+            publishers
+                .iter()
+                .filter_map(|publisher| {
+                    let liveness = publisher.runtime_liveness.upgrade()?;
+                    let notify = publisher.notify.upgrade()?;
+                    Some((liveness, notify))
+                })
+                .collect()
+        };
+        if notifications.is_empty() {
+            return;
+        }
+        self.enqueue_region_command(RegionCommand::Advance { region_id });
+        for (_liveness, notify) in notifications {
+            contain_denied_cleanup(|| notify());
+            // The callback can release its owning gateway while it runs. Its
+            // last capture destructor belongs outside the registry lock too.
+            contain_denied_cleanup(move || drop(notify));
         }
     }
 
@@ -2435,6 +2557,7 @@ impl SpawnGateway {
         clock: Option<crate::time::TimerDriverHandle>,
         runtime_liveness: std::sync::Weak<()>,
     ) -> Self {
+        mailbox.register_local_spawn_retirement_publisher(&notify, &runtime_liveness);
         Self {
             mailbox,
             notify,

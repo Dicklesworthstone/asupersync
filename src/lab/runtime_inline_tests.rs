@@ -6951,3 +6951,49 @@ fn a_denied_spawn_re_advances_its_closing_region() {
         "the closing region closed after the denied spawn"
     );
 }
+
+#[test]
+fn released_local_spawn_credit_resumes_lab_region_cleanup() {
+    use crate::runtime::spawn_mailbox::RegionCommand;
+
+    let mut lab = LabRuntime::new(LabConfig::new(0x0053_5001).max_steps(128));
+    let closing = lab.state.create_root_region(Budget::INFINITE);
+    let untouched = lab.state.create_root_region(Budget::INFINITE);
+    let pending = lab.state.region(closing).unwrap().pending_spawn_handle();
+    let reservation = pending.reserve();
+    let finalized = Arc::new(Mutex::new(Vec::new()));
+    let observed = Arc::clone(&finalized);
+    assert!(lab.state.register_sync_finalizer(closing, move || {
+        observed.lock().push("closed");
+    }));
+    lab.state.close_region_command(closing, &CancelReason::shutdown());
+    assert_eq!(pending.count(), 1);
+    assert_eq!(lab.run_until_idle(), 0);
+    assert!(finalized.lock().is_empty());
+    assert!(!lab.state.region_was_closed(closing));
+
+    drop(reservation);
+    lab.spawn_mailbox.enqueue_region_command(RegionCommand::Advance {
+        region_id: untouched,
+    });
+    lab.spawn_mailbox.enqueue_region_command(RegionCommand::Advance {
+        region_id: closing,
+    });
+    assert!(lab.run_until_idle() < 128);
+    assert_eq!(*finalized.lock(), ["closed"]);
+    assert!(lab.state.region_was_closed(closing));
+    assert!(lab.state.region(closing).is_none());
+    assert!(lab.state.region(untouched).is_some());
+    assert!(!lab.state.region_was_closed(untouched));
+
+    lab.spawn_mailbox.enqueue_region_command(RegionCommand::Advance {
+        region_id: closing,
+    });
+    assert!(lab.run_until_idle() < 128);
+    assert_eq!(*finalized.lock(), ["closed"]);
+    lab.state.close_region_command(untouched, &CancelReason::shutdown());
+    assert!(lab.run_until_idle() < 128);
+    assert_eq!(lab.state.live_task_count(), 0);
+    assert_eq!(lab.state.pending_obligation_count(), 0);
+    assert!(lab.is_quiescent());
+}

@@ -1112,3 +1112,85 @@ fn native_async_finalizer_handoff_preserves_identity_and_rejects_retired_destina
         assert!(state.region(fixture.root).unwrap().task_ids().is_empty());
     }
 }
+
+#[test]
+fn released_local_spawn_credit_advances_close_and_finalizers_without_recancelling() {
+    use crate::runtime::spawn_mailbox::RegionCommand;
+    use std::sync::atomic::AtomicUsize;
+
+    for layout in [
+        TableLayout::Embedded,
+        TableLayout::Sharded,
+        TableLayout::ExternalOnly,
+    ] {
+        let mut fixture = Fixture::new(layout);
+        let child = fixture.open_child();
+        let child_id = child.region_id();
+        fixture.finish_healthy();
+
+        let pending = fixture
+            .state
+            .lock()
+            .unwrap()
+            .region(child_id)
+            .unwrap()
+            .pending_spawn_handle();
+        let reservation = pending.reserve();
+        let finalized = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&finalized);
+        let finalizer_state = Arc::clone(&fixture.state);
+        let finalizer_table = fixture.table.clone();
+        assert!(fixture.state.lock().unwrap().register_sync_finalizer(
+            child_id,
+            move || {
+                assert!(finalizer_state.try_lock().is_ok());
+                if let Some(table) = finalizer_table {
+                    assert!(table.try_lock().is_ok());
+                }
+                observed.fetch_add(1, Ordering::SeqCst);
+            },
+        ));
+
+        let mut close = std::pin::pin!(child.close_with_outcome());
+        let mut poll = Context::from_waker(Waker::noop());
+        assert!(close.as_mut().poll(&mut poll).is_pending());
+        assert_eq!(fixture.worker.drain_region_commands(), 1);
+        assert_eq!(pending.count(), 1);
+        assert_eq!(finalized.load(Ordering::SeqCst), 0);
+        assert!(close.as_mut().poll(&mut poll).is_pending());
+
+        // A departed owner's TLS lane releases this last admission credit.
+        // The retirement publication must resume close even though no task
+        // was admitted whose completion could perform that transition.
+        drop(reservation);
+        assert_eq!(pending.count(), 0);
+        assert!(close.as_mut().poll(&mut poll).is_pending());
+        let mailbox = fixture.worker.spawn_mailbox.as_ref().unwrap().clone();
+        mailbox.enqueue_region_command(RegionCommand::Advance {
+            region_id: fixture.root,
+        });
+        mailbox.enqueue_region_command(RegionCommand::Advance {
+            region_id: child_id,
+        });
+        assert_eq!(fixture.worker.drain_region_commands(), 2);
+        assert!(fixture.worker.run_once(), "released credit must make cleanup runnable");
+        assert_eq!(finalized.load(Ordering::SeqCst), 1);
+        assert!(matches!(close.as_mut().poll(&mut poll), Poll::Ready(Ok(_))));
+
+        // Retrying a stale completion is harmless, and a recheck is never a
+        // request to close an otherwise open region.
+        mailbox.enqueue_region_command(RegionCommand::Advance {
+            region_id: child_id,
+        });
+        assert_eq!(fixture.worker.drain_region_commands(), 1);
+        assert!(!fixture.worker.run_once());
+        assert_eq!(finalized.load(Ordering::SeqCst), 1);
+        let state = fixture.state.lock().unwrap();
+        assert!(state.region_was_closed(child_id));
+        assert!(state.region(child_id).is_none());
+        assert!(state.region(fixture.root).is_some());
+        assert!(!state.region_was_closed(fixture.root));
+        assert_eq!(state.region(fixture.root).unwrap().child_count(), 0);
+        assert_eq!(state.pending_obligation_count(), 0);
+    }
+}

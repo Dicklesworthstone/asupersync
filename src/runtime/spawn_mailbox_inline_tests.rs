@@ -4406,3 +4406,460 @@ fn teardown_wakes_an_established_monitor_awaited_outside_the_runtime() {
         std::task::Poll::Ready(Err(crate::monitor::WatchError::RuntimeUnavailable))
     ));
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+mod local_spawn_owner_exit_tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Counts {
+        factory_runs: AtomicUsize,
+        factory_drops: AtomicUsize,
+        callback_capture_drops: AtomicUsize,
+        cancelled: AtomicUsize,
+        failed: AtomicUsize,
+        panic_payload_drops: AtomicUsize,
+        released_early: AtomicBool,
+        wrong_thread: AtomicBool,
+        wrong_reason: AtomicBool,
+    }
+
+    struct PayloadBomb(Arc<Counts>);
+
+    impl Drop for PayloadBomb {
+        fn drop(&mut self) {
+            self.0.panic_payload_drops.fetch_add(1, Ordering::SeqCst);
+            panic!("a contained cleanup panic payload must not be dropped");
+        }
+    }
+
+    struct Capture {
+        counts: Arc<Counts>,
+        pending: Arc<PendingSpawnCounter>,
+        owner: thread::ThreadId,
+        factory: bool,
+        panic_on_drop: bool,
+    }
+
+    impl Capture {
+        fn new(
+            counts: &Arc<Counts>,
+            pending: &Arc<PendingSpawnCounter>,
+            factory: bool,
+            panic_on_drop: bool,
+        ) -> Self {
+            Self {
+                counts: Arc::clone(counts),
+                pending: Arc::clone(pending),
+                owner: thread::current().id(),
+                factory,
+                panic_on_drop,
+            }
+        }
+    }
+
+    impl Drop for Capture {
+        fn drop(&mut self) {
+            if thread::current().id() != self.owner {
+                self.counts.wrong_thread.store(true, Ordering::SeqCst);
+            }
+            if self.pending.count() == 0 {
+                self.counts.released_early.store(true, Ordering::SeqCst);
+            }
+            let drops = if self.factory {
+                &self.counts.factory_drops
+            } else {
+                &self.counts.callback_capture_drops
+            };
+            drops.fetch_add(1, Ordering::SeqCst);
+            if self.panic_on_drop {
+                std::panic::panic_any(PayloadBomb(Arc::clone(&self.counts)));
+            }
+        }
+    }
+
+    fn local_request(
+        pending: &Arc<PendingSpawnCounter>,
+        counts: &Arc<Counts>,
+        hostile: bool,
+    ) -> LocalSpawnRequest {
+        let factory_capture = std::rc::Rc::new(Capture::new(counts, pending, true, hostile));
+        let cancel_capture = Capture::new(counts, pending, false, false);
+        let error_capture = Capture::new(counts, pending, false, hostile);
+        let factory_counts = Arc::clone(counts);
+        let cancel_counts = Arc::clone(counts);
+        let error_counts = Arc::clone(counts);
+        LocalSpawnRequest {
+            task_id: SpawnIdAllocator::new().allocate(),
+            region: test_region(),
+            budget: Budget::INFINITE,
+            factory: Box::new(move |_cx| {
+                factory_counts.factory_runs.fetch_add(1, Ordering::SeqCst);
+                drop(factory_capture);
+                Box::pin(async { Outcome::Ok(()) })
+            }),
+            on_unadmitted_cancel: Some(Box::new(move |reason| {
+                drop(cancel_capture);
+                cancel_counts.cancelled.fetch_add(1, Ordering::SeqCst);
+                if !reason.is_shutdown() {
+                    cancel_counts.wrong_reason.store(true, Ordering::SeqCst);
+                }
+                if hostile {
+                    std::panic::panic_any(PayloadBomb(cancel_counts));
+                }
+            })),
+            on_admission_error: Some(Box::new(move |_error| {
+                drop(error_capture);
+                error_counts.failed.fetch_add(1, Ordering::SeqCst);
+            })),
+            pending_reservation: Some(pending.reserve()),
+            admitted_slot: None,
+        }
+    }
+
+    fn assert_retired(pending: &PendingSpawnCounter, counts: &Counts, cancelled: bool) {
+        assert_eq!(pending.count(), 0, "the pending credit is released");
+        assert_eq!(pending.underflow_count(), 0, "the credit is released once");
+        assert_eq!(counts.factory_runs.load(Ordering::SeqCst), 0);
+        assert_eq!(counts.factory_drops.load(Ordering::SeqCst), 1);
+        assert_eq!(counts.callback_capture_drops.load(Ordering::SeqCst), 2);
+        assert_eq!(counts.cancelled.load(Ordering::SeqCst), if cancelled { 1 } else { 0 });
+        assert_eq!(counts.failed.load(Ordering::SeqCst), if cancelled { 0 } else { 1 });
+        assert_eq!(counts.panic_payload_drops.load(Ordering::SeqCst), 0);
+        assert!(!counts.released_early.load(Ordering::SeqCst));
+        assert!(!counts.wrong_thread.load(Ordering::SeqCst));
+        assert!(!counts.wrong_reason.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn owner_exit_retires_all_lanes_and_contains_independent_cleanup_panics() {
+        let pending: Vec<_> = (0..4)
+            .map(|_| Arc::new(PendingSpawnCounter::new()))
+            .collect();
+        let counts: Vec<_> = (0..4).map(|_| Arc::new(Counts::default())).collect();
+        let first = Arc::new(SpawnMailbox::new());
+        let second = Arc::new(SpawnMailbox::new());
+        let liveness = Arc::new(());
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let in_notify = Arc::clone(&wakes);
+        let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            in_notify.fetch_add(1, Ordering::SeqCst);
+        });
+        let _first_gateway = SpawnGateway::new(
+            Arc::clone(&first),
+            Arc::clone(&notify),
+            None,
+            Arc::downgrade(&liveness),
+        );
+        let _second_gateway = SpawnGateway::new(
+            Arc::clone(&second),
+            notify,
+            None,
+            Arc::downgrade(&liveness),
+        );
+        let thread_pending = pending.clone();
+        let thread_counts = counts.clone();
+        let thread_first = Arc::clone(&first);
+        let thread_second = Arc::clone(&second);
+        thread::spawn(move || {
+            // Initialize this TLS before the ambient owner, so its destructor
+            // must also work after the ambient owner's TLS has been destroyed.
+            LOCAL_SPAWN_LANE.with(|_| {});
+            for index in 0..4 {
+                let request = local_request(&thread_pending[index], &thread_counts[index], index == 0);
+                match index {
+                    0 | 1 => {
+                        let _owner = ScopedLocalSpawnLaneOwner::new(Arc::clone(&thread_first));
+                        enqueue_local_spawn(request);
+                    }
+                    2 => {
+                        let _owner = ScopedLocalSpawnLaneOwner::new(Arc::clone(&thread_second));
+                        enqueue_local_spawn(request);
+                    }
+                    _ => enqueue_local_spawn(request),
+                }
+            }
+            // Leaving a drive's owner scope preserves queued work for the next
+            // turn on this same thread, even when a later destructor will panic.
+            for (pending, counts) in thread_pending.iter().zip(&thread_counts) {
+                assert_eq!(pending.count(), 1);
+                assert_eq!(counts.cancelled.load(Ordering::SeqCst), 0);
+                assert_eq!(counts.factory_drops.load(Ordering::SeqCst), 0);
+            }
+        })
+        .join()
+        .expect("owner TLS cleanup contains every independent panic");
+        for (pending, counts) in pending.iter().zip(&counts) {
+            assert_retired(pending, counts, true);
+        }
+        assert_eq!(wakes.load(Ordering::SeqCst), 3);
+        let mut commands = Vec::new();
+        assert_eq!(first.dequeue_region_commands_into(8, &mut commands), 2);
+        assert_eq!(second.dequeue_region_commands_into(8, &mut commands), 1);
+        assert!(commands.iter().all(|command| matches!(
+            command,
+            RegionCommand::Advance { region_id } if *region_id == test_region()
+        )));
+    }
+
+    #[test]
+    fn owner_exit_factory_can_reenter_runtime_local_cleanup() {
+        struct Reenter {
+            mailbox: Arc<SpawnMailbox>,
+            returned: Arc<AtomicBool>,
+        }
+
+        impl Drop for Reenter {
+            fn drop(&mut self) {
+                cancel_local_spawns_for_mailbox(&self.mailbox);
+                self.returned.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let mailbox = Arc::new(SpawnMailbox::new());
+        let pending = Arc::new(PendingSpawnCounter::new());
+        let returned = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::new(AtomicUsize::new(0));
+        let thread_pending = Arc::clone(&pending);
+        let thread_returned = Arc::clone(&returned);
+        let thread_cancelled = Arc::clone(&cancelled);
+        thread::spawn(move || {
+            let capture = std::rc::Rc::new(Reenter {
+                mailbox: Arc::clone(&mailbox),
+                returned: thread_returned,
+            });
+            enqueue_local_spawn_for_mailbox(
+                LocalSpawnRequest {
+                    task_id: mailbox.allocate_task_id(),
+                    region: test_region(),
+                    budget: Budget::INFINITE,
+                    factory: Box::new(move |_cx| {
+                        drop(capture);
+                        Box::pin(async { Outcome::Ok(()) })
+                    }),
+                    on_unadmitted_cancel: Some(Box::new(move |_| {
+                        thread_cancelled.fetch_add(1, Ordering::SeqCst);
+                    })),
+                    on_admission_error: None,
+                    pending_reservation: Some(thread_pending.reserve()),
+                    admitted_slot: None,
+                },
+                &mailbox,
+            );
+        })
+        .join()
+        .expect("runtime teardown can reenter a retiring TLS lane");
+        assert!(returned.load(Ordering::SeqCst));
+        assert_eq!(cancelled.load(Ordering::SeqCst), 1);
+        assert_eq!(pending.count(), 0);
+    }
+
+    #[test]
+    fn denial_contains_unused_callbacks_in_both_spawn_lanes() {
+        for local in [false, true] {
+            // Cancel, ordinary admission failure, and failure strengthened by
+            // a cancellation cached before canonical admission.
+            for mode in 0..3 {
+                let pending = Arc::new(PendingSpawnCounter::new());
+                let counts = Arc::new(Counts::default());
+                let cancel_selected = mode != 1;
+                let factory_capture = Capture::new(&counts, &pending, true, true);
+                let cancel_capture = Capture::new(&counts, &pending, false, !cancel_selected);
+                let error_capture = Capture::new(&counts, &pending, false, cancel_selected);
+                let cancel_counts = Arc::clone(&counts);
+                let error_counts = Arc::clone(&counts);
+                let on_cancel = move |reason: CancelReason| {
+                    drop(cancel_capture);
+                    cancel_counts.cancelled.fetch_add(1, Ordering::SeqCst);
+                    if !reason.is_shutdown() {
+                        cancel_counts.wrong_reason.store(true, Ordering::SeqCst);
+                    }
+                    std::panic::panic_any(PayloadBomb(cancel_counts));
+                };
+                let on_error = move |_error: SpawnError| {
+                    drop(error_capture);
+                    error_counts.failed.fetch_add(1, Ordering::SeqCst);
+                    std::panic::panic_any(PayloadBomb(error_counts));
+                };
+                let slot = Arc::new(AdmittedTaskSlot::new());
+                if mode == 2 {
+                    *slot.pending_cancel_reason().write() = Some(CancelReason::shutdown());
+                }
+
+                let resolved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if local {
+                        let request = LocalSpawnRequest {
+                            task_id: SpawnIdAllocator::new().allocate(),
+                            region: test_region(),
+                            budget: Budget::INFINITE,
+                            factory: Box::new(move |_cx| {
+                                drop(factory_capture);
+                                Box::pin(async { Outcome::Ok(()) })
+                            }),
+                            on_unadmitted_cancel: Some(Box::new(on_cancel)),
+                            on_admission_error: Some(Box::new(on_error)),
+                            pending_reservation: Some(pending.reserve()),
+                            admitted_slot: Some(slot),
+                        };
+                        if mode == 0 {
+                            request.resolve_cancelled(CancelReason::shutdown());
+                        } else {
+                            request.resolve_failed(SpawnError::RuntimeUnavailable);
+                        }
+                    } else {
+                        let request = SpawnRequestParts {
+                            task_id: SpawnIdAllocator::new().allocate(),
+                            region: test_region(),
+                            budget: Budget::INFINITE,
+                            name: None,
+                            payload: SpawnPayload::Factory(Box::new(move |_cx| {
+                                drop(factory_capture);
+                                Box::pin(async { Outcome::Ok(()) })
+                            })),
+                            on_unadmitted_cancel: Some(Box::new(on_cancel)),
+                            on_admission_error: Some(Box::new(on_error)),
+                            pending_reservation: Some(pending.reserve()),
+                            admitted_slot: Some(slot),
+                        };
+                        if mode == 0 {
+                            request.resolve_cancelled(CancelReason::shutdown());
+                        } else {
+                            request.resolve_failed(SpawnError::RuntimeUnavailable);
+                        }
+                    }
+                }));
+                assert!(resolved.is_ok(), "local={local}, mode={mode}");
+                assert_retired(&pending, &counts, cancel_selected);
+            }
+        }
+    }
+
+    #[test]
+    fn retirement_publication_is_weak_deduplicated_and_outside_locks() {
+        let mailbox = Arc::new(SpawnMailbox::new());
+        let liveness = Arc::new(());
+        let pending = Arc::new(PendingSpawnCounter::new());
+        let counts = Arc::new(Counts::default());
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let unlocked = Arc::new(AtomicUsize::new(0));
+        let credit_released = Arc::new(AtomicUsize::new(0));
+        let weak_mailbox = Arc::downgrade(&mailbox);
+        let in_notify_wakes = Arc::clone(&wakes);
+        let in_notify_unlocked = Arc::clone(&unlocked);
+        let in_notify_credit = Arc::clone(&credit_released);
+        let in_notify_pending = Arc::clone(&pending);
+        let in_notify_counts = Arc::clone(&counts);
+        let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            in_notify_wakes.fetch_add(1, Ordering::SeqCst);
+            if weak_mailbox
+                .upgrade()
+                .is_some_and(|mailbox| {
+                    let unlocked = mailbox.local_spawn_retirement_publishers.try_lock().is_some();
+                    unlocked
+                })
+            {
+                in_notify_unlocked.fetch_add(1, Ordering::SeqCst);
+            }
+            if in_notify_pending.count() == 0 {
+                in_notify_credit.fetch_add(1, Ordering::SeqCst);
+            }
+            std::panic::panic_any(PayloadBomb(Arc::clone(&in_notify_counts)));
+        });
+        let _first = SpawnGateway::new(
+            Arc::clone(&mailbox),
+            Arc::clone(&notify),
+            None,
+            Arc::downgrade(&liveness),
+        );
+        let _duplicate = SpawnGateway::new(
+            Arc::clone(&mailbox),
+            notify,
+            None,
+            Arc::downgrade(&liveness),
+        );
+        let healthy_wakes = Arc::new(AtomicUsize::new(0));
+        let healthy = Arc::clone(&healthy_wakes);
+        let _healthy = SpawnGateway::new(
+            Arc::clone(&mailbox),
+            Arc::new(move || {
+                healthy.fetch_add(1, Ordering::SeqCst);
+            }),
+            None,
+            Arc::downgrade(&liveness),
+        );
+        // A newer short-lived gateway must not replace the older live routes.
+        drop(SpawnGateway::new(
+            Arc::clone(&mailbox),
+            Arc::new(|| panic!("expired notifier must not run")),
+            None,
+            Arc::downgrade(&liveness),
+        ));
+        enqueue_local_spawn_for_mailbox(local_request(&pending, &counts, false), &mailbox);
+        cancel_local_spawns_for_mailbox(&mailbox);
+        assert_retired(&pending, &counts, true);
+        assert_eq!(wakes.load(Ordering::SeqCst), 1, "the duplicate is coalesced");
+        assert_eq!(healthy_wakes.load(Ordering::SeqCst), 1);
+        assert_eq!(unlocked.load(Ordering::SeqCst), 1);
+        assert_eq!(credit_released.load(Ordering::SeqCst), 1);
+        let mut commands = Vec::new();
+        assert_eq!(mailbox.dequeue_region_commands_into(8, &mut commands), 1);
+        assert!(matches!(
+            commands.as_slice(),
+            [RegionCommand::Advance { region_id }] if *region_id == test_region()
+        ));
+        assert_eq!(Arc::strong_count(&liveness), 1, "publication guards are gone");
+        drop(liveness);
+        mailbox.publish_local_spawn_retirement(test_region());
+        assert!(mailbox.is_empty(), "dead runtime receives no new command");
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        assert_eq!(healthy_wakes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn retirement_notifier_can_release_its_last_owner_and_panic_on_drop() {
+        struct NotifyCapture {
+            drops: Arc<AtomicUsize>,
+            counts: Arc<Counts>,
+        }
+
+        impl NotifyCapture {
+            fn keep_alive(&self) {}
+        }
+
+        impl Drop for NotifyCapture {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::SeqCst);
+                std::panic::panic_any(PayloadBomb(Arc::clone(&self.counts)));
+            }
+        }
+
+        let mailbox = Arc::new(SpawnMailbox::new());
+        let liveness = Arc::new(());
+        let holder = Arc::new(Mutex::new(None::<SpawnGateway>));
+        let counts = Arc::new(Counts::default());
+        let drops = Arc::new(AtomicUsize::new(0));
+        let capture = NotifyCapture {
+            drops: Arc::clone(&drops),
+            counts: Arc::clone(&counts),
+        };
+        let in_notify = Arc::clone(&holder);
+        let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            capture.keep_alive();
+            let gateway = in_notify.lock().expect("gateway holder").take();
+            drop(gateway);
+        });
+        *holder.lock().expect("gateway holder") = Some(SpawnGateway::new(
+            Arc::clone(&mailbox),
+            notify,
+            None,
+            Arc::downgrade(&liveness),
+        ));
+        mailbox.publish_local_spawn_retirement(test_region());
+        assert!(holder.lock().expect("gateway holder").is_none());
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(counts.panic_payload_drops.load(Ordering::SeqCst), 0);
+        assert_eq!(Arc::strong_count(&liveness), 1);
+        let mut commands = Vec::new();
+        assert_eq!(mailbox.dequeue_region_commands_into(8, &mut commands), 1);
+    }
+}

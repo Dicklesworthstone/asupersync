@@ -260,6 +260,250 @@ fn concurrent_shutdown_waits_for_the_host_turn_before_retiring_task_storage() {
     assert!(occupied.is_finished());
 }
 
+fn queue_local_task_for_the_next_host_turn(
+    runtime: &Runtime,
+    retained_runtime: Option<asupersync::runtime::RuntimeHandle>,
+    drops: Arc<AtomicUsize>,
+    polled: Arc<AtomicBool>,
+) -> asupersync::runtime::LocalJoinHandle<()> {
+    let child_drops = Arc::clone(&drops);
+    let child_polled = Arc::clone(&polled);
+    let parent = runtime.handle().spawn(async move {
+        let local = Rc::new(());
+        let capture = CountDrop(child_drops);
+        Runtime::current_handle()
+            .expect("host task has an ambient runtime handle")
+            .try_spawn_local(async move {
+                let _local = local;
+                let _capture = capture;
+                let _retained_runtime = retained_runtime;
+                child_polled.store(true, Ordering::SeqCst);
+                std::future::pending::<()>().await;
+            })
+            .expect("worker poll may queue a local task")
+    });
+    for _ in 0..MAX_TURNS {
+        if parent.is_finished() {
+            break;
+        }
+        assert!(runtime.pump(1).expect("queue local admission").steps <= 1);
+    }
+    assert!(parent.is_finished(), "the parent must complete its one poll");
+    let child = completed(parent);
+    assert!(!child.is_finished());
+    assert!(
+        !polled.load(Ordering::SeqCst),
+        "the last parent poll retains its local admission for the next turn"
+    );
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    child
+}
+
+#[test]
+fn runtime_drop_cancels_local_admissions_before_the_owner_thread_exits() {
+    let runtime = caller_runtime();
+    let drops = Arc::new(AtomicUsize::new(0));
+    let polled = Arc::new(AtomicBool::new(false));
+    let child = queue_local_task_for_the_next_host_turn(
+        &runtime,
+        None,
+        Arc::clone(&drops),
+        Arc::clone(&polled),
+    );
+
+    drop(runtime);
+
+    assert!(
+        child.is_finished(),
+        "runtime drop must resolve its queued local join"
+    );
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert!(!polled.load(Ordering::SeqCst));
+    assert!(matches!(
+        completed(child),
+        Err(asupersync::runtime::JoinError::Cancelled(reason)) if reason.is_shutdown()
+    ));
+}
+
+#[test]
+fn explicit_shutdown_releases_runtime_captures_in_queued_local_admissions() {
+    let runtime = caller_runtime();
+    let drops = Arc::new(AtomicUsize::new(0));
+    let polled = Arc::new(AtomicBool::new(false));
+    let child = queue_local_task_for_the_next_host_turn(
+        &runtime,
+        Some(runtime.handle()),
+        Arc::clone(&drops),
+        Arc::clone(&polled),
+    );
+
+    assert!(
+        runtime.shutdown_timeout(WATCHDOG),
+        "owner-thread cancellation must break a queued factory's runtime cycle"
+    );
+    assert!(child.is_finished());
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert!(!polled.load(Ordering::SeqCst));
+    assert!(matches!(
+        completed(child),
+        Err(asupersync::runtime::JoinError::Cancelled(reason)) if reason.is_shutdown()
+    ));
+}
+
+#[test]
+fn native_teardown_preserves_another_runtimes_local_admissions() {
+    let first = caller_runtime();
+    let second = caller_runtime();
+    let first_drops = Arc::new(AtomicUsize::new(0));
+    let first_polled = Arc::new(AtomicBool::new(false));
+    let second_drops = Arc::new(AtomicUsize::new(0));
+    let second_polled = Arc::new(AtomicBool::new(false));
+    let first_child = queue_local_task_for_the_next_host_turn(
+        &first,
+        None,
+        Arc::clone(&first_drops),
+        Arc::clone(&first_polled),
+    );
+    let second_child = queue_local_task_for_the_next_host_turn(
+        &second,
+        None,
+        Arc::clone(&second_drops),
+        Arc::clone(&second_polled),
+    );
+
+    drop(first);
+
+    assert!(first_child.is_finished());
+    assert_eq!(first_drops.load(Ordering::SeqCst), 1);
+    assert!(!first_polled.load(Ordering::SeqCst));
+    assert!(!second_child.is_finished());
+    assert_eq!(second_drops.load(Ordering::SeqCst), 0);
+    assert!(!second_polled.load(Ordering::SeqCst));
+    pump_until(&second, || second_polled.load(Ordering::SeqCst));
+    assert!(!second_child.is_finished());
+    assert!(second.shutdown_timeout(WATCHDOG));
+    assert_eq!(second_drops.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        completed(first_child),
+        Err(asupersync::runtime::JoinError::Cancelled(reason)) if reason.is_shutdown()
+    ));
+    assert!(matches!(
+        completed(second_child),
+        Err(asupersync::runtime::JoinError::Cancelled(reason)) if reason.is_shutdown()
+    ));
+}
+
+#[test]
+fn a_stopped_owner_turn_retires_queued_and_parked_local_runtime_captures() {
+    for admit_before_shutdown in [false, true] {
+        let runtime = caller_runtime();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let polled = Arc::new(AtomicBool::new(false));
+        let child = queue_local_task_for_the_next_host_turn(
+            &runtime,
+            Some(runtime.handle()),
+            Arc::clone(&drops),
+            Arc::clone(&polled),
+        );
+        if admit_before_shutdown {
+            pump_until(&runtime, || polled.load(Ordering::SeqCst));
+        }
+
+        let shutting_down = runtime.clone();
+        std::thread::spawn(move || shutting_down.shutdown_background())
+            .join()
+            .expect("foreign shutdown closes admission");
+        assert_eq!(
+            drops.load(Ordering::SeqCst), 0,
+            "a foreign reaper cannot destroy owner-thread local captures"
+        );
+
+        assert!(matches!(runtime.pump(0), Err(RuntimePumpError::Shutdown)));
+        assert!(matches!(runtime.pump(0), Err(RuntimePumpError::Shutdown)));
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(polled.load(Ordering::SeqCst), admit_before_shutdown);
+        assert!(child.is_finished());
+        assert!(runtime.shutdown_timeout(WATCHDOG));
+        assert!(matches!(
+            completed(child),
+            Err(asupersync::runtime::JoinError::Cancelled(reason)) if reason.is_shutdown()
+        ));
+    }
+}
+
+#[test]
+fn shutdown_during_the_final_host_poll_retires_local_admissions_before_return() {
+    let runtime = caller_runtime();
+    let drops = Arc::new(AtomicUsize::new(0));
+    let polled = Arc::new(AtomicBool::new(false));
+    let queued = Arc::new(AtomicBool::new(false));
+    let child_drops = Arc::clone(&drops);
+    let child_polled = Arc::clone(&polled);
+    let task_queued = Arc::clone(&queued);
+    let retained_runtime = runtime.handle();
+    let (queued_tx, queued_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let parent = runtime.handle().spawn(async move {
+        let local = Rc::new(());
+        let capture = CountDrop(child_drops);
+        let child = Runtime::current_handle()
+            .expect("host task has an ambient runtime handle")
+            .try_spawn_local(async move {
+                let _local = local;
+                let _capture = capture;
+                let _retained_runtime = retained_runtime;
+                child_polled.store(true, Ordering::SeqCst);
+                std::future::pending::<()>().await;
+            })
+            .expect("queue local work during the last permitted poll");
+        task_queued.store(true, Ordering::SeqCst);
+        queued_tx
+            .send(())
+            .expect("announce the queued local admission");
+        release_rx
+            .recv_timeout(WATCHDOG)
+            .expect("release the last host poll");
+        child
+    });
+    let shutting_down = runtime.clone();
+    let shutdown = std::thread::spawn(move || {
+        queued_rx
+            .recv_timeout(WATCHDOG)
+            .expect("the host queued local work inside its poll");
+        shutting_down.shutdown_background();
+        let _ = release_tx.send(());
+    });
+
+    let mut final_turn = None;
+    for _ in 0..MAX_TURNS {
+        let result = runtime.pump(1);
+        if queued.load(Ordering::SeqCst) || result.is_err() {
+            final_turn = Some(result);
+            break;
+        }
+    }
+    // Release/join the shutdown actor and finish teardown before asserting,
+    // including when the old pump returns a stale budget-exhausted report.
+    let shutdown_result = shutdown.join();
+    let retired_before_return = drops.load(Ordering::SeqCst);
+    let parent_finished = parent.is_finished();
+    let teardown_completed = runtime.shutdown_timeout(WATCHDOG);
+
+    assert!(shutdown_result.is_ok());
+    assert!(matches!(final_turn, Some(Err(RuntimePumpError::Shutdown))));
+    assert_eq!(retired_before_return, 1);
+    assert!(parent_finished);
+    assert!(teardown_completed);
+    assert!(!polled.load(Ordering::SeqCst));
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    let child = completed(parent);
+    assert!(child.is_finished());
+    assert!(matches!(
+        completed(child),
+        Err(asupersync::runtime::JoinError::Cancelled(reason)) if reason.is_shutdown()
+    ));
+}
+
 #[test]
 fn reentrant_pumping_returns_busy_and_preserves_the_outer_turn() {
     let runtime = Arc::new(caller_runtime());

@@ -8246,6 +8246,7 @@ impl ThreeLaneWorker {
         )> = Vec::with_capacity(commands.len());
         let mut finalizer_publications = Vec::new();
         let mut live_task_publications = Vec::new();
+        let mut released_spawn_regions = Vec::new();
         let mut watch_wakers = Vec::new();
         let mut watch_retries = Vec::new();
         let mut observers = crate::runtime::state::LifecycleObserverBatch::default();
@@ -8277,6 +8278,9 @@ impl ThreeLaneWorker {
                     }
                     crate::runtime::spawn_mailbox::RegionCommand::LiveTasks(query) => {
                         live_task_publications.push(query.apply(&state));
+                    }
+                    crate::runtime::spawn_mailbox::RegionCommand::Advance { region_id } => {
+                        released_spawn_regions.push(region_id);
                     }
                     crate::runtime::spawn_mailbox::RegionCommand::Cancel { region_id, reason } => {
                         state.close_region_command_deferred(
@@ -8324,6 +8328,12 @@ impl ThreeLaneWorker {
         if let Err(payload) = applied {
             std::panic::resume_unwind(payload);
         }
+        // Owner-thread retirement releases pending-spawn credits without
+        // touching RuntimeState. Recheck those regions through the same
+        // post-lock lifecycle path used for denied admissions, including
+        // finalizer publication and close observers. Do not request a new
+        // cancellation or alter an already published cancellation reason.
+        self.advance_released_spawn_regions(&released_spawn_regions);
         // Publication wakes producer futures; it runs only after the runtime
         // lock is released so a woken opener never contends mid-transition.
         for (slot, outcome) in publications {

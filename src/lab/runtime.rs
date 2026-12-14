@@ -4508,6 +4508,9 @@ impl LabRuntime {
                 crate::runtime::spawn_mailbox::RegionCommand::LiveTasks(query) => {
                     live_task_publications.push(query.apply(&self.state));
                 }
+                crate::runtime::spawn_mailbox::RegionCommand::Advance { region_id } => {
+                    self.state.advance_region_state(region_id);
+                }
                 crate::runtime::spawn_mailbox::RegionCommand::Cancel { region_id, reason } => {
                     self.state.close_region_command(region_id, &reason);
                 }
