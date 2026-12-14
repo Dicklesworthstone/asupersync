@@ -16,9 +16,11 @@
 //! 3. If the budget is exhausted or the next-wake hint is zero, schedule another
 //!    host turn immediately. Otherwise wait for either a notification or the
 //!    reported deadline, whichever comes first.
-//! 4. Before tearing down the host, inspect `shutdown_drained` and detach its
-//!    notifier. A completed join is polled only to retrieve its value here; it
-//!    never drives the runtime through `block_on`.
+//! 4. Request root drain, then keep pumping bounded turns until the progress
+//!    snapshot certifies quiescence, including asynchronous finalizers and
+//!    cleanup retirement. Detach the notifier only after that drain finishes.
+//!    A completed join is polled only to retrieve its value here; neither
+//!    `block_on` nor a blocking root-drain call supplies hidden progress.
 //!
 //! A GUI or game loop can post its own event from the callback and use its own
 //! timer in place of this channel wait. Keep task polls and callbacks nonblocking:
@@ -39,7 +41,7 @@ mod native {
     use asupersync::Cx;
     use asupersync::channel::oneshot;
     use asupersync::runtime::{
-        BlockingAdmissionPolicy, NativeLocalHost, RootDrainOutcome, RuntimeBuilder,
+        BlockingAdmissionPolicy, NativeLocalHost, RuntimeBuilder,
     };
     use asupersync::time::sleep;
     use std::cell::Cell;
@@ -48,6 +50,7 @@ mod native {
     use std::io;
     use std::rc::Rc;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
     use std::task::{Context, Poll, Waker};
     use std::time::{Duration, Instant};
@@ -61,6 +64,22 @@ mod native {
             .blocking_admission_policy(BlockingAdmissionPolicy::Forbidden)
             .build()?;
         let host = runtime.native_host()?;
+        let cleanup_finished = Arc::new(AtomicBool::new(false));
+        let cleanup_observed = Arc::clone(&cleanup_finished);
+        runtime
+            .configure_prepared_cleanup(1)
+            .map_err(|error| io::Error::other(format!("cleanup preparation failed: {error:?}")))?;
+        runtime
+            .prepare_async_cleanup(async move {
+                let cx = Cx::current().expect("cleanup has a runtime context");
+                // Cleanup can suspend too. The host must keep servicing its
+                // own event loop while the finalizer waits for this timer.
+                sleep(cx.now(), Duration::from_millis(15)).await;
+                cleanup_observed.store(true, Ordering::Release);
+            })
+            .map_err(|(error, _future)| {
+                io::Error::other(format!("cleanup registration failed: {error:?}"))
+            })?;
         let (wake_sender, wake_receiver) = mpsc::sync_channel(1);
         runtime.set_wake_notifier(Arc::new(move || {
             // Full means a turn is already requested. Disconnected means the
@@ -91,34 +110,49 @@ mod native {
                 let _ = sender.send_blocking("message from the external producer");
             })?;
 
-        let driven = drive_until(&host, &wake_receiver, || task.is_finished());
+        let driven = drive_until(&host, &wake_receiver, HOST_TIMEOUT, || task.is_finished());
 
         // Perform cleanup even when the host loop reports a deadline or driver
-        // error, and join the application-owned thread before propagating it.
-        let drained = runtime.shutdown_drained(DRAIN_TIMEOUT);
+        // error. Cancellation is requested once; each subsequent cleanup turn
+        // returns control to the host under the same scheduler-step budget.
+        let drained = (|| -> Result<usize, Box<dyn Error>> {
+            host.request_root_drain()?;
+            drive_until(&host, &wake_receiver, DRAIN_TIMEOUT, || {
+                host.root_drain_progress().is_quiescent()
+            })
+        })();
+        let progress = host.root_drain_progress();
         let detached = runtime.clear_wake_notifier();
         let producer_joined = producer
             .join()
             .map_err(|_| io::Error::other("the external producer panicked"));
         producer_joined?;
         detached?;
-        if drained.outcome != RootDrainOutcome::Quiescent {
+        let drain_turns = drained?;
+        if !progress.is_quiescent() {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!(
-                    "root drain timed out: {} live tasks, {} pending obligations, {} live regions",
-                    drained.live_tasks, drained.pending_obligations, drained.live_regions
+                    "root drain remains incomplete: {} live tasks, {} pending obligations, \
+                     {} live regions; cancellation={}, prepared_cleanup={}, heap_retirement={}",
+                    progress.live_tasks,
+                    progress.pending_obligations,
+                    progress.live_regions,
+                    progress.has_outstanding_cancel_dispatches,
+                    progress.has_prepared_cleanup_retirements,
+                    progress.has_heap_retirements,
                 ),
             )
             .into());
         }
 
         let turns = driven?;
+        assert!(cleanup_finished.load(Ordering::Acquire));
         let (message, elapsed) = completed(task)?
             .map_err(|error| io::Error::other(format!("local host task failed: {error:?}")))?;
         println!(
             "Received {:?} after {elapsed:?} in {turns} bounded host turns; \
-             {} local state updates; root drain is quiescent.",
+             {} local state updates; root drained in {drain_turns} bounded cleanup turns.",
             message?,
             updates.get()
         );
@@ -129,9 +163,10 @@ mod native {
     fn drive_until(
         host: &NativeLocalHost<'_>,
         wakes: &Receiver<()>,
+        timeout: Duration,
         finished: impl Fn() -> bool,
     ) -> Result<usize, Box<dyn Error>> {
-        let deadline = Instant::now() + HOST_TIMEOUT;
+        let deadline = Instant::now() + timeout;
         let mut turns = 0;
         loop {
             if Instant::now() >= deadline {
@@ -191,7 +226,7 @@ mod native {
     fn host_timeout() -> io::Error {
         io::Error::new(
             io::ErrorKind::TimedOut,
-            "the host loop exceeded five seconds",
+            "the host loop exceeded its allotted time",
         )
     }
 

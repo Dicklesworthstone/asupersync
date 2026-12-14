@@ -1516,3 +1516,347 @@ mod native_local_hosts {
         assert!(runtime.shutdown_timeout(WATCHDOG));
     }
 }
+
+
+mod root_drain_turns {
+    use super::*;
+    use asupersync::runtime::{NativeLocalHost, SpawnError};
+    use std::task::Wake;
+
+    fn turn_until(host: &NativeLocalHost<'_>, mut done: impl FnMut() -> bool) {
+        for _ in 0..MAX_TURNS {
+            if done() {
+                return;
+            }
+            let report = host.pump(1).expect("bounded root-drain turn");
+            assert!(report.steps <= 1);
+        }
+        assert!(done(), "root cleanup did not advance within bounded turns");
+    }
+
+    #[test]
+    fn a_root_drain_request_signals_the_host_without_closing_inline() {
+        let runtime = caller_runtime();
+        let host = runtime.native_host().expect("bind the host before close");
+        let notifications = Arc::new(AtomicUsize::new(0));
+        let callback_notifications = Arc::clone(&notifications);
+        runtime
+            .set_wake_notifier(Arc::new(move || {
+                callback_notifications.fetch_add(1, Ordering::SeqCst);
+            }))
+            .expect("install a root-drain wake latch");
+        let initial = runtime.root_drain_progress();
+        assert_eq!(initial.live_tasks, 0);
+        assert_eq!(initial.pending_spawns, 0);
+        assert!(!initial.root_closed);
+        assert!(!initial.is_quiescent(), "an empty open root is still live");
+
+        let before = notifications.load(Ordering::SeqCst);
+        runtime.request_root_drain().expect("queue root cancellation");
+        assert!(notifications.load(Ordering::SeqCst) > before);
+        host.request_root_drain().expect("repeat the queued request");
+        for _ in 0..4 {
+            assert_eq!(runtime.root_drain_progress(), initial);
+            assert_eq!(host.root_drain_progress(), initial);
+        }
+        let zero = host.pump(0).expect("zero-budget close probe");
+        assert_eq!(zero.steps, 0);
+        assert_eq!(runtime.root_drain_progress(), initial);
+
+        turn_until(&host, || host.root_drain_progress().is_quiescent());
+        let closed = runtime.root_drain_progress();
+        assert!(closed.root_closed);
+        assert_eq!(closed.live_regions, 0);
+        assert_eq!(closed.live_tasks, 0);
+        host.request_root_drain().expect("repeat after root close");
+        host.pump(1).expect("consume the harmless repeated close");
+        assert_eq!(runtime.root_drain_progress(), closed);
+    }
+
+    #[test]
+    fn host_turns_drain_local_cancellation_and_parked_prepared_finalizers() {
+        let runtime = caller_runtime();
+        let host = runtime.native_host().expect("bind the cleanup owner");
+        runtime
+            .configure_prepared_cleanup(2)
+            .expect("reserve two root finalizers");
+        let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let drops = Arc::new(AtomicUsize::new(0));
+
+        let first_events = Arc::clone(&events);
+        let first_capture = CountDrop(Arc::clone(&drops));
+        assert!(
+            runtime
+                .prepare_async_cleanup(async move {
+                    let _capture = first_capture;
+                    first_events.lock().expect("record first finalizer").push("first");
+                })
+                .is_ok(),
+            "prepare the older finalizer"
+        );
+
+        let last_started = Arc::new(AtomicBool::new(false));
+        let last_ready = Arc::new(AtomicBool::new(false));
+        let last_waker = Arc::new(Mutex::new(None::<Waker>));
+        let last_events = Arc::clone(&events);
+        let finalizer_started = Arc::clone(&last_started);
+        let finalizer_ready = Arc::clone(&last_ready);
+        let finalizer_waker = Arc::clone(&last_waker);
+        let last_capture = CountDrop(Arc::clone(&drops));
+        assert!(
+            runtime
+                .prepare_async_cleanup(async move {
+                    let _capture = last_capture;
+                    last_events.lock().expect("record finalizer start").push("last-start");
+                    finalizer_started.store(true, Ordering::SeqCst);
+                    poll_fn(move |cx| {
+                        if finalizer_ready.load(Ordering::SeqCst) {
+                            Poll::Ready(())
+                        } else {
+                            *finalizer_waker.lock().expect("retain finalizer wake") =
+                                Some(cx.waker().clone());
+                            Poll::Pending
+                        }
+                    })
+                    .await;
+                    last_events.lock().expect("record finalizer finish").push("last-done");
+                })
+                .is_ok(),
+            "prepare the newer finalizer"
+        );
+
+        let started = Rc::new(Cell::new(false));
+        let task_started = Rc::clone(&started);
+        let task_events = Arc::clone(&events);
+        let task_capture = CountDrop(Arc::clone(&drops));
+        let task = host.spawn_local(async move {
+            let _capture = task_capture;
+            let cx = Cx::current().expect("local task cancellation context");
+            task_started.set(true);
+            cx.cancelled().await;
+            assert!(cx.checkpoint().is_err(), "acknowledge local cancellation");
+            task_events.lock().expect("record cancellation").push("task-cancel");
+            yield_now().await;
+            task_events.lock().expect("record task cleanup").push("task-cleaned");
+        });
+        turn_until(&host, || started.get());
+        assert!(!task.is_finished());
+        host.request_root_drain().expect("start cooperative root close");
+        assert!(events.lock().expect("observe before driving").is_empty());
+
+        turn_until(&host, || last_started.load(Ordering::SeqCst));
+        assert!(task.is_finished());
+        completed(task).expect("the local task completed its cleanup");
+        assert_eq!(
+            events.lock().expect("observe LIFO start").as_slice(),
+            ["task-cancel", "task-cleaned", "last-start"]
+        );
+        let parked = host.root_drain_progress();
+        assert!(!parked.is_quiescent());
+        assert!(!parked.root_closed);
+        assert!(parked.live_tasks > 0);
+        assert!(parked.queued_finalizers > 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+        // The event loop regains control while a real finalizer is Pending.
+        // Progress reads and zero-budget turns cannot consume that cleanup.
+        for _ in 0..4 {
+            assert_eq!(runtime.root_drain_progress(), parked);
+            assert_eq!(host.pump(0).expect("do not drive parked cleanup").steps, 0);
+            assert_eq!(host.root_drain_progress(), parked);
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+        }
+        last_ready.store(true, Ordering::SeqCst);
+        last_waker
+            .lock()
+            .expect("take finalizer wake")
+            .take()
+            .expect("the finalizer registered a real wake")
+            .wake();
+        turn_until(&host, || host.root_drain_progress().is_quiescent());
+
+        assert_eq!(
+            events.lock().expect("observe completed LIFO cleanup").as_slice(),
+            ["task-cancel", "task-cleaned", "last-start", "last-done", "first"]
+        );
+        assert_eq!(drops.load(Ordering::SeqCst), 3);
+        let complete = runtime.root_drain_progress();
+        assert!(complete.root_closed);
+        assert_eq!(complete.live_tasks, 0);
+        assert_eq!(complete.pending_obligations, 0);
+        assert_eq!(complete.live_regions, 0);
+        assert_eq!(complete.queued_finalizers, 0);
+        assert_eq!(complete.pending_spawns, 0);
+        assert!(!complete.has_pending_obligation_posts);
+        assert!(!complete.has_outstanding_cancel_dispatches);
+        assert!(!complete.has_prepared_cleanup_retirements);
+        assert!(!complete.has_heap_retirements);
+
+        // Duplicate shutdown requests must not restart either finalizer.
+        runtime.request_root_drain().expect("repeat completed shutdown");
+        host.pump(1).expect("consume the repeated root command");
+        assert!(host.root_drain_progress().is_quiescent());
+        assert_eq!(drops.load(Ordering::SeqCst), 3);
+        assert_eq!(events.lock().expect("observe stable cleanup").len(), 5);
+    }
+
+    #[test]
+    fn root_progress_counts_late_local_publications_until_admission_denial_retires() {
+        let runtime = caller_runtime();
+        let host = runtime.native_host().expect("bind the admission owner");
+        host.request_root_drain().expect("close the empty root");
+        turn_until(&host, || host.root_drain_progress().is_quiescent());
+
+        let polled = Rc::new(Cell::new(false));
+        let task_polled = Rc::clone(&polled);
+        let drops = Arc::new(AtomicUsize::new(0));
+        let capture = CountDrop(Arc::clone(&drops));
+        let late = host
+            .try_spawn_local(async move {
+                let _capture = capture;
+                task_polled.set(true);
+            })
+            .expect("publication precedes the worker's authoritative admission");
+        let pending = host.root_drain_progress();
+        assert!(pending.root_closed);
+        assert_eq!(pending.live_tasks, 0);
+        assert_eq!(pending.pending_spawns, 1);
+        assert!(!pending.is_quiescent());
+        assert!(!late.is_finished());
+
+        for _ in 0..4 {
+            assert_eq!(runtime.root_drain_progress(), pending);
+        }
+        host.pump(0).expect("leave denied admission to a nonzero turn");
+        assert_eq!(host.root_drain_progress(), pending);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        assert!(!polled.get());
+
+        turn_until(&host, || host.root_drain_progress().is_quiescent());
+        assert!(late.is_finished());
+        assert!(matches!(
+            completed(late),
+            Err(asupersync::runtime::JoinError::Cancelled(_))
+        ));
+        assert!(!polled.get());
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(runtime.root_drain_progress().pending_spawns, 0);
+    }
+
+    #[test]
+    fn draining_one_host_preserves_another_runtimes_queued_local_work() {
+        let first = caller_runtime();
+        let second = caller_runtime();
+        let first_host = first.native_host().expect("bind the first root");
+        let second_host = second.native_host().expect("bind the second root");
+        let polled = Rc::new(Cell::new(false));
+        let task_polled = Rc::clone(&polled);
+        let drops = Arc::new(AtomicUsize::new(0));
+        let capture = CountDrop(Arc::clone(&drops));
+        let survivor = second_host.spawn_local(async move {
+            let _capture = capture;
+            task_polled.set(true);
+            83_usize
+        });
+
+        first.request_root_drain().expect("request only the first root");
+        turn_until(&first_host, || first.root_drain_progress().is_quiescent());
+        assert!(!survivor.is_finished());
+        assert!(!polled.get());
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        let second_pending = second.root_drain_progress();
+        assert!(!second_pending.root_closed);
+        assert_eq!(second_pending.pending_spawns, 1);
+        assert!(!second_pending.is_quiescent());
+
+        turn_until(&second_host, || survivor.is_finished());
+        assert_eq!(completed(survivor).expect("join the unaffected task"), 83);
+        assert!(polled.get());
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert!(!second.root_drain_progress().is_quiescent());
+        second_host.request_root_drain().expect("close the surviving root");
+        turn_until(&second_host, || second_host.root_drain_progress().is_quiescent());
+        assert!(first.root_drain_progress().is_quiescent());
+    }
+
+    #[test]
+    fn a_foreign_root_request_waits_for_owner_turns_to_dispatch_cancellation() {
+        struct CancellationWake {
+            callbacks: Arc<AtomicUsize>,
+            task: Waker,
+        }
+
+        impl Wake for CancellationWake {
+            fn wake(self: Arc<Self>) {
+                self.wake_by_ref();
+            }
+
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.callbacks.fetch_add(1, Ordering::SeqCst);
+                self.task.wake_by_ref();
+            }
+        }
+
+        let runtime = caller_runtime();
+        let host = runtime.native_host().expect("bind the local owner");
+        let started = Rc::new(Cell::new(false));
+        let task_started = Rc::clone(&started);
+        let callbacks = Arc::new(AtomicUsize::new(0));
+        let task_callbacks = Arc::clone(&callbacks);
+        let cleaned = Arc::new(AtomicBool::new(false));
+        let task_cleaned = Arc::clone(&cleaned);
+        let task = host.spawn_local(async move {
+            let cx = Cx::current().expect("registered cancellation context");
+            task_started.set(true);
+            let mut cancellation = std::pin::pin!(cx.cancelled());
+            // Observe the public cancellation future through a forwarding
+            // waker, so inline dispatch is visible without private Cx hooks.
+            poll_fn(|task_cx| {
+                let observer = Waker::from(Arc::new(CancellationWake {
+                    callbacks: Arc::clone(&task_callbacks),
+                    task: task_cx.waker().clone(),
+                }));
+                let mut observed_cx = Context::from_waker(&observer);
+                cancellation.as_mut().poll(&mut observed_cx)
+            })
+            .await;
+            assert!(cx.checkpoint().is_err(), "acknowledge root cancellation");
+            assert!(cx.cancel_reason().is_some_and(|reason| reason.is_shutdown()));
+            task_cleaned.store(true, Ordering::SeqCst);
+            101_usize
+        });
+        turn_until(&host, || started.get());
+        let before = host.root_drain_progress();
+        let requester = runtime.clone();
+        let observed = std::thread::spawn(move || {
+            requester.request_root_drain().expect("publish from another thread");
+            requester.request_root_drain().expect("repeat the foreign publication");
+            requester.root_drain_progress()
+        })
+        .join()
+        .expect("foreign request returns without borrowing the owner's worker");
+
+        assert_eq!(observed, before);
+        assert_eq!(callbacks.load(Ordering::SeqCst), 0);
+        assert!(!cleaned.load(Ordering::SeqCst));
+        assert!(!task.is_finished());
+        host.pump(0).expect("zero turns do not dispatch cancellation");
+        assert_eq!(callbacks.load(Ordering::SeqCst), 0);
+        assert_eq!(host.root_drain_progress(), before);
+
+        turn_until(&host, || host.root_drain_progress().is_quiescent());
+        assert!(callbacks.load(Ordering::SeqCst) > 0);
+        assert!(cleaned.load(Ordering::SeqCst));
+        assert_eq!(completed(task).expect("join the cooperatively cleaned task"), 101);
+
+        runtime.clone().shutdown_background();
+        assert!(matches!(
+            runtime.request_root_drain(),
+            Err(SpawnError::RuntimeUnavailable)
+        ));
+        assert!(matches!(
+            host.request_root_drain(),
+            Err(SpawnError::RuntimeUnavailable)
+        ));
+    }
+}

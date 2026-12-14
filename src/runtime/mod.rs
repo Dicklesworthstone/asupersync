@@ -230,7 +230,7 @@ pub use builder::{
     BrowserServiceWorkerBrokerSupportReason, BrowserSharedWorkerCoordinatorSupportDiagnostics,
     BrowserSharedWorkerCoordinatorSupportReason, BrowserWorkerFallbackTarget, BrowserWorkerPump,
     CheckedJoinHandle, DeadlineMonitoringBuilder, JoinHandle, LocalJoinHandle, PumpDrainOutcome,
-    RootDrainOutcome, RootDrainReport, Runtime, RuntimeBuilder, RuntimeHandle,
+    RootDrainOutcome, RootDrainProgress, RootDrainReport, Runtime, RuntimeBuilder, RuntimeHandle,
 };
 #[cfg(not(feature = "full-runtime"))]
 pub use builder::{
@@ -238,7 +238,7 @@ pub use builder::{
     BrowserServiceWorkerBrokerSupportReason, BrowserSharedWorkerCoordinatorSupportDiagnostics,
     BrowserSharedWorkerCoordinatorSupportReason, BrowserWorkerFallbackTarget, BrowserWorkerPump,
     CheckedJoinHandle, DeadlineMonitoringBuilder, JoinHandle, LocalJoinHandle, PumpDrainOutcome,
-    RootDrainOutcome, RootDrainReport, Runtime, RuntimeBuilder, RuntimeHandle,
+    RootDrainOutcome, RootDrainProgress, RootDrainReport, Runtime, RuntimeBuilder, RuntimeHandle,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use builder::{NativeLocalHost, RuntimePumpError, RuntimePumpReport};

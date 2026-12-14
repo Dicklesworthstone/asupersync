@@ -4552,6 +4552,63 @@ pub struct RootDrainReport {
     pub has_pending_obligation_posts: bool,
 }
 
+/// A snapshot of progress through the runtime's root close protocol.
+///
+/// Obtain this through [`Runtime::root_drain_progress`] after queuing
+/// [`Runtime::request_root_drain`]. Reading progress never polls a task,
+/// dispatches a cancellation callback, or retires a captured value. Continue
+/// driving the runtime until [`Self::is_quiescent`] returns `true`.
+///
+/// Zero resource counts alone do not establish quiescence: callbacks or
+/// destructors may still own cancellation or cleanup completion credits.
+/// Unlike [`RootDrainReport`], this observation does not imply that a deadline
+/// has expired. The host owns its waiting policy and deadline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RootDrainProgress {
+    /// The root region has completed its close protocol and left the table.
+    pub root_closed: bool,
+    /// Non-terminal tasks, including running asynchronous finalizers.
+    pub live_tasks: usize,
+    /// Obligations still awaiting commit or abort.
+    pub pending_obligations: usize,
+    /// Regions that have not completed their close protocol.
+    pub live_regions: usize,
+    /// Finalizers not yet dispatched; running finalizers count in `live_tasks`.
+    pub queued_finalizers: usize,
+    /// Reserved task admissions that have not been applied.
+    pub pending_spawns: usize,
+    /// Accepted obligation publications still awaiting application.
+    pub has_pending_obligation_posts: bool,
+    /// Cancellation batches whose publications or callbacks have not retired.
+    pub has_outstanding_cancel_dispatches: bool,
+    /// Prepared cleanup storage still queued for or undergoing retirement.
+    pub has_prepared_cleanup_retirements: bool,
+    /// Region heap retirement or acknowledgement work remains outstanding.
+    pub has_heap_retirements: bool,
+}
+
+impl RootDrainProgress {
+    /// Whether the full root-drain completion predicate held in this snapshot.
+    ///
+    /// An empty but still-open runtime returns `false`. Cancellation effects,
+    /// prepared cleanup, and heap retirements must finish even after all task
+    /// and region counts reach zero.
+    #[must_use]
+    pub const fn is_quiescent(&self) -> bool {
+        self.root_closed
+            && self.live_tasks == 0
+            && self.pending_obligations == 0
+            && self.live_regions == 0
+            && self.queued_finalizers == 0
+            && self.pending_spawns == 0
+            && !self.has_pending_obligation_posts
+            && !self.has_outstanding_cancel_dispatches
+            && !self.has_prepared_cleanup_retirements
+            && !self.has_heap_retirements
+    }
+}
+
 /// Observation from one bounded turn of a native caller-driven runtime.
 ///
 /// Idle is a scheduling observation, not a quiescence certificate. Parked
@@ -4571,7 +4628,10 @@ pub struct RuntimePumpReport {
     /// the earliest timer or scheduler deadline. Registered I/O also caps the
     /// delay at the runtime's native readiness polling interval (250 ms),
     /// because no worker polls the OS reactor between caller-driven turns.
-    /// `None` means no such deadline or I/O registration was observed.
+    /// Outstanding cancellation or prepared-cleanup effects also cap the delay
+    /// at 250 ms: releasing their completion credits may not publish a wake.
+    /// Queued cleanup work requests an immediate turn. `None` means no such
+    /// deadline, I/O registration, or outstanding effect was observed.
     ///
     /// This is a snapshot. A host must latch notifications installed through
     /// [`Runtime::set_wake_notifier`] and check that latch before sleeping.
@@ -4606,8 +4666,9 @@ pub enum RuntimePumpError {
 /// The view is neither `Send` nor `Sync`. Its thread binding is permanent for
 /// this runtime: dropping a view does not cancel work or release the binding.
 /// The same thread can obtain another view, but transferring local execution
-/// to a different thread requires a new runtime. Use
-/// [`Runtime::shutdown_drained`] on the owner thread for structured cleanup.
+/// to a different thread requires a new runtime. For structured cleanup,
+/// call [`Self::request_root_drain`] and keep pumping on the owner thread
+/// until [`Self::root_drain_progress`] reports quiescence.
 ///
 /// The view cannot be transferred to another thread:
 ///
@@ -4647,6 +4708,28 @@ impl NativeLocalHost<'_> {
     /// or [`RuntimePumpError::Shutdown`] after runtime shutdown.
     pub fn pump(&self, max_steps: usize) -> Result<RuntimePumpReport, RuntimePumpError> {
         self.runtime.pump(max_steps)
+    }
+
+    /// Queues root shutdown cancellation for a subsequent host turn.
+    ///
+    /// This does not drive the worker or wait for cleanup. Keep calling
+    /// [`Self::pump`] and inspecting [`Self::root_drain_progress`] until the
+    /// full close protocol completes. See [`Runtime::request_root_drain`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpawnError::RuntimeUnavailable`] after runtime admission closes.
+    pub fn request_root_drain(&self) -> Result<(), SpawnError> {
+        self.runtime.request_root_drain()
+    }
+
+    /// Observes root-drain progress without performing cleanup work.
+    ///
+    /// [`RootDrainProgress::is_quiescent`] includes outstanding cancellation
+    /// and retirement credits as well as tasks, obligations, and finalizers.
+    #[must_use]
+    pub fn root_drain_progress(&self) -> RootDrainProgress {
+        self.runtime.root_drain_progress()
     }
 
     /// Queues a local future in the runtime's root region.
@@ -5109,8 +5192,10 @@ impl Runtime {
     /// I/O requires that timed turn even when no callback fires. Virtual time
     /// advances only when the host advances its supplied clock.
     ///
-    /// This does not close the root region. Use [`Self::shutdown_drained`] for
-    /// the structured close protocol and inspect its outcome before teardown.
+    /// This does not request root close. Use [`Self::request_root_drain`],
+    /// continue pumping, and inspect [`Self::root_drain_progress`] for a host
+    /// that must retain control between cleanup turns. Blocking callers may
+    /// instead use [`Self::shutdown_drained`] and inspect its terminal report.
     ///
     /// # Errors
     ///
@@ -5792,6 +5877,51 @@ impl Runtime {
             })
     }
 
+    /// Queues shutdown cancellation for the root without waiting for a drain.
+    ///
+    /// The request is applied through the runtime's region-command lane on a
+    /// subsequent worker turn. This call does not itself poll tasks, dispatch
+    /// cancellation callbacks, or run finalizers. A configured wake notifier
+    /// may run to schedule the next host turn.
+    ///
+    /// Once the worker applies the request, root close rejects new admissions
+    /// and cancels remaining work through the normal request/drain/finalize
+    /// protocol. Concurrent publications retain their existing admission and
+    /// cancellation ordering. Repeated requests are safe; they do not restart
+    /// cleanup or release ownership of unfinished work.
+    ///
+    /// A native event loop can request once, keep running bounded
+    /// `Runtime::pump` turns, and inspect [`Self::root_drain_progress`].
+    /// An idle turn is not a completion certificate. The host chooses its own
+    /// deadline and may retain an unfinished drain for later turns. This does
+    /// not stop scheduler or blocking-pool threads; teardown remains separate.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpawnError::RuntimeUnavailable`] if shutdown has already
+    /// stopped the scheduler or closed publication admission.
+    pub fn request_root_drain(&self) -> Result<(), SpawnError> {
+        if self.inner.scheduler.is_shutdown() {
+            return Err(SpawnError::RuntimeUnavailable);
+        }
+        // Share the publication fence with spawning: teardown may not stop
+        // the consumer between accepting this command and waking its worker.
+        let publication = self.inner.spawn_liveness_guard()?;
+        self.inner.local_lane_mailbox.enqueue_region_command(
+            crate::runtime::spawn_mailbox::RegionCommand::Cancel {
+                region_id: self.inner.root_region,
+                reason: crate::types::CancelReason::new(crate::types::CancelKind::Shutdown),
+            },
+        );
+        if let Some(pump) = self.inner.browser_pump.get() {
+            pump.schedule_pump();
+        } else {
+            self.inner.scheduler.notify_spawn_enqueued();
+        }
+        drop(publication);
+        Ok(())
+    }
+
     /// Requests cancellation of every task owned by the root region and waits
     /// up to `bound` for the region to reach quiescence.
     ///
@@ -6015,7 +6145,19 @@ impl Runtime {
         }
     }
 
-    fn root_drain_snapshot(&self, elapsed: Duration) -> RootDrainReport {
+    /// Observes the root close protocol without driving or retiring work.
+    ///
+    /// This takes the existing state and task-table locks for a consistent
+    /// snapshot, but does not wait for tasks to finish, poll futures, dispatch
+    /// cancellation callbacks, or run captured destructors. Call
+    /// [`Self::request_root_drain`] to begin close and continue driving the
+    /// runtime while [`RootDrainProgress::is_quiescent`] is false.
+    ///
+    /// Counts can reach zero before cancellation and retirement effects have
+    /// completed. Those outstanding credits remain visible in the report and
+    /// prevent it from certifying quiescence.
+    #[must_use]
+    pub fn root_drain_progress(&self) -> RootDrainProgress {
         // Keep B held through the external task-table read (B -> A) so a
         // finalizer's publication/completion cannot disappear between counts.
         let guard = self
@@ -6033,9 +6175,8 @@ impl Runtime {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .live_task_count()
             });
-        let mut report = RootDrainReport {
-            outcome: RootDrainOutcome::TimedOut,
-            elapsed,
+        let mut progress = RootDrainProgress {
+            root_closed: guard.region(self.inner.root_region).is_none(),
             live_tasks: guard.live_task_count().saturating_add(external_live),
             pending_obligations: guard.pending_obligation_count(),
             live_regions: guard.live_region_count(),
@@ -6046,32 +6187,40 @@ impl Runtime {
                 .as_ref()
                 .map_or(0, |pending| pending.count() as usize),
             has_pending_obligation_posts: guard.has_pending_obligation_posts(),
+            has_outstanding_cancel_dispatches: guard.has_outstanding_cancel_dispatches(),
+            has_prepared_cleanup_retirements: guard.has_prepared_cleanup_retirements(),
+            has_heap_retirements: guard.has_heap_retirements(),
         };
         for (_, region) in guard.regions_iter() {
-            report.queued_finalizers = report
+            progress.queued_finalizers = progress
                 .queued_finalizers
                 .saturating_add(region.finalizer_count());
             if region.id != self.inner.root_region {
-                report.pending_spawns = report
+                progress.pending_spawns = progress
                     .pending_spawns
                     .saturating_add(region.pending_spawn_count() as usize);
             }
-            report.has_pending_obligation_posts |= region.pending_obligation_post_count() != 0;
+            progress.has_pending_obligation_posts |= region.pending_obligation_post_count() != 0;
         }
-        if guard.region(self.inner.root_region).is_none()
-            && report.live_tasks == 0
-            && report.pending_obligations == 0
-            && report.live_regions == 0
-            && report.queued_finalizers == 0
-            && report.pending_spawns == 0
-            && !report.has_pending_obligation_posts
-            && !guard.has_outstanding_cancel_dispatches()
-            && !guard.has_prepared_cleanup_retirements()
-            && !guard.has_heap_retirements()
-        {
-            report.outcome = RootDrainOutcome::Quiescent;
+        progress
+    }
+
+    fn root_drain_snapshot(&self, elapsed: Duration) -> RootDrainReport {
+        let progress = self.root_drain_progress();
+        RootDrainReport {
+            outcome: if progress.is_quiescent() {
+                RootDrainOutcome::Quiescent
+            } else {
+                RootDrainOutcome::TimedOut
+            },
+            elapsed,
+            live_tasks: progress.live_tasks,
+            pending_obligations: progress.pending_obligations,
+            live_regions: progress.live_regions,
+            queued_finalizers: progress.queued_finalizers,
+            pending_spawns: progress.pending_spawns,
+            has_pending_obligation_posts: progress.has_pending_obligation_posts,
         }
-        report
     }
 
     /// Snapshot of the runtime's bounded trace buffer.

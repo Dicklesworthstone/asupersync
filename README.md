@@ -115,8 +115,17 @@ This explicitly binds local execution to the current thread for the runtime's
 lifetime. The view cannot be sent or shared across threads. Dropping a view
 preserves pending work and the binding; the owner can obtain another view.
 Pumping through a raw runtime clone on another thread returns `Busy`.
-Other threads can still submit `Send` work and request shutdown. Call
-`shutdown_drained` on the owner thread before tearing down the event loop.
+Other threads can still submit `Send` work and request shutdown.
+
+For structured shutdown without a blocking drain call, issue
+`host.request_root_drain()?` once, keep running bounded `host.pump(max_steps)`
+turns, and inspect `host.root_drain_progress().is_quiescent()`. The request takes
+effect on a subsequent worker turn. Progress is observational: querying it never
+polls a task or runs a destructor. It certifies completion only after the root,
+tasks, obligations, finalizers, pending admissions, and outstanding cancellation
+and cleanup effects have all retired. The host owns its deadline and may resume
+an unfinished drain later. `Runtime` exposes the same request and progress APIs
+for other integrations; `shutdown_drained` remains available for blocking callers.
 
 Install `Runtime::set_wake_notifier` to latch a host event when another thread
 publishes work, publishes an earlier timer deadline, or registers I/O on the
@@ -125,14 +134,17 @@ notify the host. The callback must stay short and nonblocking. After a turn,
 retry an exhausted budget immediately; otherwise
 wait for that event or the report's `next_wake_after`, whichever comes first.
 Pending native I/O caps that delay at 250 ms because no scheduler worker polls
-the reactor between turns. Clear an old wake **before** pumping so a concurrent
-new wake remains latched.
+the reactor between turns. Outstanding cancellation or prepared-cleanup effects
+also cap the delay at 250 ms because their completion can release a credit
+without publishing another wake. Queued cleanup requests an immediate turn.
+Clear an old wake **before** pumping so a concurrent new wake remains latched.
 
 The runnable [native host-loop example](./examples/native_host_loop.rs) combines
 a bounded wake channel, an `Rc<Cell<_>>` local task, timers, an external producer,
-and root-drain cleanup
-without using `block_on`. It also forbids blocking-pool admission, so the only
-extra thread is the producer explicitly created by the example.
+and asynchronous root cleanup. Both normal execution and shutdown progress
+through bounded host turns, without `block_on` or a blocking root-drain call.
+It also forbids blocking-pool admission, so the only extra thread is the producer
+explicitly created by the example.
 
 ---
 
