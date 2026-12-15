@@ -201,6 +201,51 @@ impl Drop for PhaseBudgetGuard {
     }
 }
 
+/// Runs initialization under its phase budget without abandoning the hook.
+///
+/// The task-wide deadline was armed before this phase could tighten the
+/// budget. Own a separate sleep so a parked hook is woken at the effective
+/// initialization deadline. Its lifetime ends before the phase budget is
+/// restored, and the original task timer remains independently owned.
+async fn run_initialization<S: GenServer>(cx: &Cx, server: &mut S) {
+    let _budget = PhaseBudgetGuard::enter(cx, server.on_start_budget(), true);
+    let mut deadline = cx
+        .budget()
+        .deadline
+        .filter(|deadline| *deadline < Time::MAX)
+        .map(|deadline| (deadline, Box::pin(cx.sleep_until_on_clock(deadline))));
+    let mut initializing = server.on_start(cx);
+    std::future::poll_fn(|task| {
+        if cx.is_cancel_requested() {
+            // A prior request owns its attribution. Cleanup may continue
+            // across Pending; no expired phase timer should keep waking it.
+            deadline = None;
+        } else {
+            let expired = deadline.as_mut().and_then(|(at, timer)| {
+                timer.as_mut().poll_deadline(task).is_ready().then_some(*at)
+            });
+            if let Some(at) = expired {
+                deadline = None;
+                cx.expire_budget_deadline(at);
+            }
+        }
+        // Expiry requests cancellation but does not acknowledge it on behalf
+        // of the hook, bypass its mask, or drop pending asynchronous cleanup.
+        let result = initializing.as_mut().poll(task);
+        if result.is_ready()
+            && let Some((at, timer)) = deadline.take()
+        {
+            // A hook can spend time and finish within a single poll. Check
+            // before restoring the outer budget so that completing after the
+            // phase deadline cannot make an expired initialization ready.
+            drop(timer);
+            cx.expire_budget_deadline(at);
+        }
+        result
+    })
+    .await;
+}
+
 /// Async-friendly cancellation mask guard.
 ///
 /// `Cx::masked(..)` is synchronous-only; GenServer lifecycle hooks are async.
@@ -625,8 +670,15 @@ pub trait GenServer: Send + 'static {
     /// unlimited original poll quota stays unlimited. Native workers and the
     /// lab charge finite quotas on subsequent task polls while init is pending;
     /// the first poll enters the phase after its task dispatch was admitted.
+    /// The effective deadline owns a timer on this context's clock, so a hook
+    /// parked in a cancellation-aware wait is woken even when its original task
+    /// budget was unlimited or had a later deadline. Finishing initialization
+    /// retires that phase timer before the original budget is restored.
+    ///
     /// Exhaustion requests cooperative cancellation, so the hook must observe
     /// a checkpoint or cancellation-aware operation to finish its cleanup.
+    /// Cancellation masking still applies, and a hook that ignores cancellation
+    /// is not forcibly dropped or declared ready.
     fn on_start_budget(&self) -> Budget {
         Budget::INFINITE
     }
@@ -2576,8 +2628,7 @@ async fn run_gen_server_loop<S: GenServer>(
         false
     } else {
         cx.trace("gen_server::init");
-        let _budget = PhaseBudgetGuard::enter(&cx, server.on_start_budget(), true);
-        server.on_start(&cx).await;
+        run_initialization(&cx, &mut server).await;
         true
     };
     // Once this phase ends, later handler or cleanup panics are not startup

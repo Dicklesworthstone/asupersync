@@ -7177,3 +7177,446 @@ mod observed_join {
         }
     }
 }
+
+
+// Startup phase deadlines must wake a hook even when no mailbox traffic arrives.
+mod init_deadline_tests {
+    use super::*;
+    use crate::sync::atomic::AtomicBool;
+    use crate::time::{TimerDriverHandle, VirtualClock};
+    use crate::types::{CancelReason, TaskId, Time};
+    use std::time::Duration;
+
+    #[derive(Debug, Default)]
+    struct Probe {
+        deadline: Option<Time>,
+        timeout: Option<Duration>,
+        finish_at: Option<(Arc<VirtualClock>, Time)>,
+        start: Option<oneshot::Receiver<()>>,
+        stop: Option<oneshot::Receiver<()>>,
+        parked: Arc<AtomicBool>,
+        entered_stop: Arc<AtomicBool>,
+        ignore_cancel: bool,
+        initialized: bool,
+        stopped: bool,
+        init_cancel: Option<CancelReason>,
+    }
+
+    impl GenServer for Probe {
+        type Call = ();
+        type Reply = ();
+        type Cast = ();
+        type Info = SystemMsg;
+
+        fn on_start_budget(&self) -> Budget {
+            let deadline = self.deadline.or_else(|| {
+                self.timeout.map(|timeout| {
+                    Cx::current()
+                        .expect("relative startup deadline requires a native task")
+                        .now()
+                        + timeout
+                })
+            });
+            Budget { deadline, ..Budget::INFINITE }
+        }
+
+        fn on_start(&mut self, cx: &Cx) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            let cx = cx.clone();
+            Box::pin(async move {
+                if let Some(mut start) = self.start.take() {
+                    let result = if self.ignore_cancel {
+                        start.recv_uninterruptible().await
+                    } else {
+                        let parked = Arc::clone(&self.parked);
+                        let mut wait = Box::pin(start.recv(&cx));
+                        std::future::poll_fn(|task| {
+                            let result = wait.as_mut().poll(task);
+                            if result.is_pending() {
+                                parked.store(true, Ordering::Release);
+                            }
+                            result
+                        })
+                        .await
+                    };
+                    if let Err(error) = result {
+                        assert!(matches!(error, oneshot::RecvError::Cancelled));
+                        self.init_cancel = cx.cancel_reason();
+                        return;
+                    }
+                }
+                if let Some((clock, at)) = &self.finish_at {
+                    clock.advance_to(*at);
+                }
+                self.initialized = true;
+            })
+        }
+
+        fn handle_call(
+            &mut self,
+            _cx: &Cx,
+            _request: (),
+            reply: Reply<()>,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            let _ = reply.send(());
+            Box::pin(async {})
+        }
+
+        fn on_stop(&mut self, cx: &Cx) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            let cx = cx.clone();
+            Box::pin(async move {
+                self.entered_stop.store(true, Ordering::Release);
+                assert!(cx.checkpoint().is_ok(), "cleanup must run under its mask");
+                if let Some(mut stop) = self.stop.take() {
+                    stop.recv(&cx).await.unwrap();
+                }
+                self.stopped = true;
+            })
+        }
+    }
+
+    fn context(timer: &TimerDriverHandle, budget: Budget) -> Cx {
+        Cx::new_with_drivers(
+            RegionId::new_for_test(7, 0),
+            TaskId::new_for_test(7, 0),
+            budget,
+            None,
+            None,
+            None,
+            Some(timer.clone()),
+            None,
+        )
+    }
+
+    fn deadline_reason(cx: &Cx, deadline: Time) -> CancelReason {
+        CancelReason::with_origin(CancelKind::Deadline, cx.region_id(), deadline)
+            .with_task(cx.task_id())
+    }
+
+    #[derive(Default)]
+    struct CountWake(AtomicUsize);
+
+    impl std::task::Wake for CountWake {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn virtual_startup_deadline_wakes_the_hook_and_waits_for_cleanup() {
+        let clock = Arc::new(VirtualClock::new());
+        let timer = TimerDriverHandle::with_virtual_clock(Arc::clone(&clock));
+        let cx = context(&timer, Budget::INFINITE);
+        let deadline = Time::from_millis(10);
+        let (_start_tx, start) = oneshot::channel();
+        let (stop_tx, stop) = oneshot::channel();
+        let server = Probe {
+            deadline: Some(deadline),
+            start: Some(start),
+            stop: Some(stop),
+            ..Probe::default()
+        };
+        let parked = Arc::clone(&server.parked);
+        let entered_stop = Arc::clone(&server.entered_stop);
+        let state = Arc::new(GenServerStateCell::new(ActorState::Created));
+        let (sender, mailbox) = mpsc::channel::<Envelope<Probe>>(2);
+        let mut cell = GenServerCell {
+            mailbox,
+            state: Arc::clone(&state),
+            _keep_alive: sender,
+            system: Arc::new(SystemLane::new()),
+        };
+        let wakes = Arc::new(CountWake::default());
+        let waker = Waker::from(Arc::clone(&wakes));
+        let mut task = Context::from_waker(&waker);
+        let mut running = Box::pin(run_gen_server_loop(server, cx.clone(), &mut cell));
+
+        assert!(running.as_mut().poll(&mut task).is_pending());
+        assert!(parked.load(Ordering::Acquire));
+        assert_eq!(state.readiness(), GenServerReadiness::Starting);
+        assert_eq!(timer.pending_count(), 1);
+        clock.advance_to(Time::from_millis(5));
+        assert_eq!(timer.process_timers(), 0);
+        assert!(running.as_mut().poll(&mut task).is_pending());
+        assert!(!cx.is_cancel_requested());
+
+        let before_expiry = wakes.0.load(Ordering::SeqCst);
+        clock.advance_to(Time::from_millis(25));
+        assert_eq!(timer.process_timers(), 1);
+        assert!(wakes.0.load(Ordering::SeqCst) > before_expiry);
+        assert!(running.as_mut().poll(&mut task).is_pending());
+        assert_eq!(cx.cancel_reason(), Some(deadline_reason(&cx, deadline)));
+        assert!(entered_stop.load(Ordering::Acquire));
+        assert_eq!(state.readiness(), GenServerReadiness::Stopped);
+        assert!(!state.initialization.lock().ready, "expired startup was never ready");
+        assert_eq!(timer.pending_count(), 0);
+
+        stop_tx.send_blocking(()).unwrap();
+        let Poll::Ready(server) = running.as_mut().poll(&mut task) else {
+            panic!("the server must retain and finish its pending cleanup");
+        };
+        drop(running);
+        assert!(!server.initialized);
+        assert_eq!(server.init_cancel, Some(deadline_reason(&cx, deadline)));
+        assert!(server.stopped);
+        assert!(cx.inner.read().cancel_waker_registrations.is_empty());
+    }
+
+    #[test]
+    fn a_hook_that_finishes_at_its_deadline_never_publishes_readiness() {
+        for finished_at in [Time::from_millis(10), Time::from_millis(25)] {
+            let clock = Arc::new(VirtualClock::new());
+            let timer = TimerDriverHandle::with_virtual_clock(Arc::clone(&clock));
+            let cx = context(&timer, Budget::INFINITE);
+            let deadline = Time::from_millis(10);
+            let (stop_tx, stop) = oneshot::channel();
+            let server = Probe {
+                deadline: Some(deadline),
+                finish_at: Some((clock, finished_at)),
+                stop: Some(stop),
+                ..Probe::default()
+            };
+            let entered_stop = Arc::clone(&server.entered_stop);
+            let state = Arc::new(GenServerStateCell::new(ActorState::Created));
+            let (sender, mailbox) = mpsc::channel::<Envelope<Probe>>(2);
+            let mut cell = GenServerCell {
+                mailbox,
+                state: Arc::clone(&state),
+                _keep_alive: sender,
+                system: Arc::new(SystemLane::new()),
+            };
+            let mut task = Context::from_waker(Waker::noop());
+            let mut running = Box::pin(run_gen_server_loop(server, cx.clone(), &mut cell));
+
+            assert!(running.as_mut().poll(&mut task).is_pending());
+            assert_eq!(cx.cancel_reason(), Some(deadline_reason(&cx, deadline)));
+            assert!(entered_stop.load(Ordering::Acquire));
+            assert_eq!(state.readiness(), GenServerReadiness::Stopped);
+            assert!(!state.initialization.lock().ready);
+            assert_eq!(timer.pending_count(), 0);
+            stop_tx.send_blocking(()).unwrap();
+            let Poll::Ready(server) = running.as_mut().poll(&mut task) else {
+                panic!("completed initialization must still retain asynchronous cleanup");
+            };
+            assert!(server.initialized, "the completed hook is not discarded");
+            assert!(server.stopped);
+        }
+    }
+
+    #[test]
+    fn completed_or_dropped_init_restores_the_later_outer_deadline() {
+        for complete in [false, true] {
+            let clock = Arc::new(VirtualClock::new());
+            let timer = TimerDriverHandle::with_virtual_clock(Arc::clone(&clock));
+            let outer = Time::from_millis(50);
+            let budget = Budget::INFINITE.with_deadline(outer);
+            let cx = context(&timer, budget);
+            cx.arm_budget_deadline();
+            assert_eq!(timer.pending_count(), 1);
+            let (start_tx, start) = oneshot::channel();
+            let mut server = Probe {
+                deadline: Some(Time::from_millis(10)),
+                start: Some(start),
+                ..Probe::default()
+            };
+            let mut task = Context::from_waker(Waker::noop());
+            let mut initializing = Box::pin(run_initialization(&cx, &mut server));
+            assert!(initializing.as_mut().poll(&mut task).is_pending());
+            assert_eq!(cx.budget().deadline, Some(Time::from_millis(10)));
+            assert_eq!(timer.pending_count(), 2);
+
+            if complete {
+                start_tx.send_blocking(()).unwrap();
+                assert!(initializing.as_mut().poll(&mut task).is_ready());
+            }
+            drop(initializing);
+            assert_eq!(server.initialized, complete);
+            assert_eq!(cx.budget(), budget);
+            assert_eq!(cx.inner.read().budget_baseline, budget);
+            assert!(cx.inner.read().cancel_waker_registrations.is_empty());
+            assert_eq!(timer.pending_count(), 1, "only the outer timer survives");
+
+            clock.advance_to(Time::from_millis(25));
+            assert_eq!(timer.process_timers(), 0);
+            assert!(!cx.is_cancel_requested(), "the retired phase cannot cancel the task");
+            clock.advance_to(outer);
+            assert_eq!(timer.process_timers(), 1);
+            assert_eq!(cx.cancel_reason(), Some(deadline_reason(&cx, outer)));
+        }
+    }
+
+    #[test]
+    fn an_earlier_outer_deadline_still_wins_during_initialization() {
+        let clock = Arc::new(VirtualClock::new());
+        let timer = TimerDriverHandle::with_virtual_clock(Arc::clone(&clock));
+        let outer = Time::from_millis(5);
+        let cx = context(&timer, Budget::INFINITE.with_deadline(outer));
+        cx.arm_budget_deadline();
+        let (_start_tx, start) = oneshot::channel();
+        let mut server = Probe {
+            deadline: Some(Time::from_millis(20)),
+            start: Some(start),
+            ..Probe::default()
+        };
+        let mut task = Context::from_waker(Waker::noop());
+        let mut initializing = Box::pin(run_initialization(&cx, &mut server));
+        assert!(initializing.as_mut().poll(&mut task).is_pending());
+        assert_eq!(cx.budget().deadline, Some(outer));
+        clock.advance_to(outer);
+        assert!(timer.process_timers() > 0);
+        assert!(initializing.as_mut().poll(&mut task).is_ready());
+        drop(initializing);
+        assert_eq!(server.init_cancel, Some(deadline_reason(&cx, outer)));
+        assert!(!server.initialized);
+        assert_eq!(timer.pending_count(), 0);
+    }
+
+    #[test]
+    fn an_already_due_phase_is_published_before_the_first_hook_poll() {
+        let clock = Arc::new(VirtualClock::starting_at(Time::from_millis(20)));
+        let timer = TimerDriverHandle::with_virtual_clock(clock);
+        let cx = context(&timer, Budget::INFINITE);
+        let deadline = Time::from_millis(10);
+        let (_start_tx, start) = oneshot::channel();
+        let mut server = Probe {
+            deadline: Some(deadline),
+            start: Some(start),
+            ..Probe::default()
+        };
+        let mut task = Context::from_waker(Waker::noop());
+        let mut initializing = Box::pin(run_initialization(&cx, &mut server));
+        assert!(initializing.as_mut().poll(&mut task).is_ready());
+        drop(initializing);
+        assert_eq!(server.init_cancel, Some(deadline_reason(&cx, deadline)));
+        assert!(!server.initialized);
+        assert!(!server.parked.load(Ordering::Acquire));
+        assert_eq!(timer.pending_count(), 0);
+    }
+
+    #[test]
+    fn masked_expiry_stays_cooperative_without_repolling_an_expired_timer() {
+        let clock = Arc::new(VirtualClock::new());
+        let timer = TimerDriverHandle::with_virtual_clock(Arc::clone(&clock));
+        let cx = context(&timer, Budget::INFINITE);
+        let deadline = Time::from_millis(10);
+        let (_start_tx, start) = oneshot::channel();
+        let mut server = Probe {
+            deadline: Some(deadline),
+            start: Some(start),
+            ..Probe::default()
+        };
+        let wakes = Arc::new(CountWake::default());
+        let waker = Waker::from(Arc::clone(&wakes));
+        let mut task = Context::from_waker(&waker);
+        let mut initializing = Box::pin(run_initialization(&cx, &mut server));
+        assert!(initializing.as_mut().poll(&mut task).is_pending());
+
+        cx.masked(|| {
+            clock.advance_to(deadline);
+            assert_eq!(timer.process_timers(), 1);
+            assert!(initializing.as_mut().poll(&mut task).is_pending());
+            assert_eq!(cx.cancel_reason(), Some(deadline_reason(&cx, deadline)));
+            assert!(!cx.inner.read().cancel_acknowledged);
+            assert_eq!(timer.pending_count(), 0);
+            let after_expiry = wakes.0.load(Ordering::SeqCst);
+            for _ in 0..3 {
+                assert!(initializing.as_mut().poll(&mut task).is_pending());
+            }
+            assert_eq!(wakes.0.load(Ordering::SeqCst), after_expiry);
+        });
+
+        assert!(initializing.as_mut().poll(&mut task).is_ready());
+        drop(initializing);
+        assert!(!server.initialized);
+        assert_eq!(server.init_cancel, Some(deadline_reason(&cx, deadline)));
+        assert!(cx.inner.read().cancel_acknowledged);
+        assert!(cx.inner.read().cancel_waker_registrations.is_empty());
+    }
+
+    #[test]
+    fn prior_cancellation_keeps_its_reason_and_does_not_force_hook_completion() {
+        let clock = Arc::new(VirtualClock::new());
+        let timer = TimerDriverHandle::with_virtual_clock(Arc::clone(&clock));
+        let cx = context(&timer, Budget::INFINITE);
+        let (start_tx, start) = oneshot::channel();
+        let mut server = Probe {
+            deadline: Some(Time::from_millis(10)),
+            start: Some(start),
+            ignore_cancel: true,
+            ..Probe::default()
+        };
+        let mut task = Context::from_waker(Waker::noop());
+        let mut initializing = Box::pin(run_initialization(&cx, &mut server));
+        assert!(initializing.as_mut().poll(&mut task).is_pending());
+        clock.advance_to(Time::from_millis(3));
+        cx.cancel_with(CancelKind::User, Some("cancel before the phase expires"));
+        let reason = cx.cancel_reason().unwrap();
+        clock.advance_to(Time::from_millis(20));
+        assert_eq!(timer.process_timers(), 1);
+        assert!(initializing.as_mut().poll(&mut task).is_pending());
+        assert_eq!(cx.cancel_reason(), Some(reason.clone()));
+        assert!(!cx.inner.read().cancel_acknowledged);
+        assert_eq!(timer.pending_count(), 0);
+
+        start_tx.send_blocking(()).unwrap();
+        assert!(initializing.as_mut().poll(&mut task).is_ready());
+        drop(initializing);
+        assert!(server.initialized);
+        assert_eq!(cx.cancel_reason(), Some(reason));
+        assert!(!cx.inner.read().cancel_acknowledged);
+        assert_eq!(cx.budget(), Budget::INFINITE);
+    }
+
+    async fn yield_until(mut predicate: impl FnMut() -> bool) -> bool {
+        let limit = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < limit {
+            if predicate() {
+                return true;
+            }
+            crate::runtime::yield_now().await;
+        }
+        predicate()
+    }
+
+    #[test]
+    fn native_startup_deadline_wakes_a_parked_hook_and_returns_cleaned_up_state() {
+        let runtimes = [
+            crate::runtime::RuntimeBuilder::current_thread().build().unwrap(),
+            crate::runtime::RuntimeBuilder::new().worker_threads(2).build().unwrap(),
+        ];
+        for runtime in runtimes {
+            runtime.block_on(async {
+                let root = Cx::current().unwrap();
+                let child = root
+                    .open_child_region(crate::cx::ChildRegionSpec::inherit())
+                    .await
+                    .unwrap();
+                let (_start_tx, start) = oneshot::channel();
+                let server = Probe {
+                    timeout: Some(Duration::from_secs(1)),
+                    start: Some(start),
+                    ..Probe::default()
+                };
+                let parked = Arc::clone(&server.parked);
+                let mut handle = child.cx().spawn_gen_server(server, 2).unwrap();
+                let reference = handle.server_ref();
+                assert!(
+                    yield_until(|| handle.is_finished()).await,
+                    "the startup deadline must wake the otherwise idle server"
+                );
+                assert!(parked.load(Ordering::Acquire), "on_start really parked");
+                assert_eq!(reference.readiness(), GenServerReadiness::Stopped);
+                assert!(!reference.state.initialization.lock().ready);
+                assert!(matches!(
+                    reference.wait_ready(&root).await,
+                    Err(GenServerReadyError::Stopped)
+                ));
+                let server = handle.join(&root).await.unwrap();
+                assert!(!server.initialized);
+                assert_eq!(server.init_cancel.as_ref().unwrap().kind, CancelKind::Deadline);
+                assert!(server.entered_stop.load(Ordering::Acquire));
+                assert!(server.stopped);
+                child.close().await.unwrap();
+            });
+        }
+    }
+}

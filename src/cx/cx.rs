@@ -374,7 +374,7 @@ impl std::task::Wake for BudgetDeadlineWake {
             return;
         };
         loop {
-            let mut guard = inner.write();
+            let guard = inner.write();
             if guard.cancel_waker_registry_closed || guard.is_cancel_requested() {
                 return;
             }
@@ -418,64 +418,77 @@ impl std::task::Wake for BudgetDeadlineWake {
                 }
                 return;
             }
-            // The budget may have been replaced since the timer was armed;
-            // only a deadline at or before this one has passed.
-            if guard
-                .budget
-                .deadline
-                .is_none_or(|deadline| deadline > self.deadline)
-            {
-                return;
-            }
-            let reason =
-                CancelReason::with_origin(CancelKind::Deadline, guard.region, self.deadline)
-                    .with_task(guard.task);
-            // A worker's primary-context marker authorizes this timer's
-            // first request. Horizon rearming, stale deadlines and requests
-            // before that marker remain outside the captured publication.
-            // Both observer locks are try-locks: tracing cannot add a wait
-            // while this callback owns the context lock.
-            #[cfg(feature = "full-runtime")]
-            let capture = guard.native_cancel_capture.clone().and_then(|trace| {
-                trace
-                    .try_begin_cancellation_publication(guard.task)
-                    .map(|start| (trace, start))
-            });
-            #[cfg(feature = "full-runtime")]
-            let first_request = capture.is_some() && guard.cancel_reason.is_none();
-            guard.set_cancel_requested(true);
-            if let Some(existing) = guard.cancel_reason.as_mut() {
-                existing.strengthen(&reason);
-            } else {
-                guard.cancel_reason = Some(reason);
-            }
-            #[cfg(feature = "full-runtime")]
-            let request = first_request.then(|| {
-                guard
-                    .cancel_reason
-                    .as_ref()
-                    .expect("deadline cancellation published its reason")
-                    .clone()
-            });
-            #[cfg(feature = "full-runtime")]
-            let target = (guard.task, guard.region);
-            let wakers = guard.cancel_waker_snapshot();
-            guard.cancel_wakers_pending = false;
-            drop(guard);
-            #[cfg(feature = "full-runtime")]
-            if let Some((trace, start)) = capture {
-                trace.try_finish_handle_cancellation_publication(
-                    start,
-                    target.0,
-                    target.1,
-                    request,
-                    !first_request,
-                );
-            }
-            crate::types::task_context::CancelWakeEffects::new(wakers).dispatch();
+            publish_budget_deadline(guard, self.deadline);
             return;
         }
     }
+}
+
+/// Publishes an expired budget deadline without replacing an earlier request.
+///
+/// Admission timers and phase-owned timers share this boundary. The caller
+/// has established that `deadline` has passed on the context's clock. Holding
+/// the same write guard through the request check and publication prevents a
+/// concurrent user cancellation from being strengthened by a stale timeout.
+fn publish_budget_deadline(
+    mut guard: crate::sync::pl::RwLockWriteGuard<'_, CxInner>,
+    deadline: Time,
+) {
+    if guard.cancel_waker_registry_closed || guard.is_cancel_requested() {
+        return;
+    }
+    // The budget may have been replaced since the timer was armed;
+    // only a deadline at or before this one has passed.
+    if guard
+        .budget
+        .deadline
+        .is_none_or(|current| current > deadline)
+    {
+        return;
+    }
+    let reason =
+        CancelReason::with_origin(CancelKind::Deadline, guard.region, deadline).with_task(guard.task);
+    // A worker's primary-context marker authorizes this timer's first request.
+    // Both observer locks are try-locks: tracing cannot add a wait while this
+    // callback owns the context lock.
+    #[cfg(feature = "full-runtime")]
+    let capture = guard.native_cancel_capture.clone().and_then(|trace| {
+        trace
+            .try_begin_cancellation_publication(guard.task)
+            .map(|start| (trace, start))
+    });
+    #[cfg(feature = "full-runtime")]
+    let first_request = capture.is_some() && guard.cancel_reason.is_none();
+    guard.set_cancel_requested(true);
+    if let Some(existing) = guard.cancel_reason.as_mut() {
+        existing.strengthen(&reason);
+    } else {
+        guard.cancel_reason = Some(reason);
+    }
+    #[cfg(feature = "full-runtime")]
+    let request = first_request.then(|| {
+        guard
+            .cancel_reason
+            .as_ref()
+            .expect("deadline cancellation published its reason")
+            .clone()
+    });
+    #[cfg(feature = "full-runtime")]
+    let target = (guard.task, guard.region);
+    let wakers = guard.cancel_waker_snapshot();
+    guard.cancel_wakers_pending = false;
+    drop(guard);
+    #[cfg(feature = "full-runtime")]
+    if let Some((trace, start)) = capture {
+        trace.try_finish_handle_cancellation_publication(
+            start,
+            target.0,
+            target.1,
+            request,
+            !first_request,
+        );
+    }
+    crate::types::task_context::CancelWakeEffects::new(wakers).dispatch();
 }
 
 /// The capability context for a task.
@@ -4268,6 +4281,19 @@ impl<Caps> Cx<Caps> {
         self.budget()
             .deadline
             .map(|deadline| self.sleep_until_on_clock(deadline))
+    }
+
+    /// Publishes a deadline reached by an operation's owned budget timer.
+    ///
+    /// This shares admission-timer publication semantics: an existing request
+    /// keeps its cause, changed budgets reject stale expiry, and observers wake
+    /// only after the context lock is released. It neither acknowledges
+    /// cancellation nor takes ownership of the task-wide deadline timer.
+    #[cfg(feature = "full-runtime")]
+    pub(crate) fn expire_budget_deadline(&self, deadline: Time) {
+        if self.current_checkpoint_time() >= deadline {
+            publish_budget_deadline(self.inner.write(), deadline);
+        }
     }
 
     /// Arms a timer at this context's budget deadline that cancels it with
