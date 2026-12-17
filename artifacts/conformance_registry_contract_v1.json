@@ -266,6 +266,29 @@
   },
   "reference_surfaces": [
     {
+      "surface_id": "h2-connect-method",
+      "binary": "h2_connect_method_conformance",
+      "source_path": "conformance/src/bin/h2_connect_method_conformance.rs",
+      "reference_family": "HTTP/2 CONNECT method",
+      "reference_status": "live_reference_wired",
+      "fail_closed_without_live_reference": false,
+      "runtime_allowed_verdicts": [
+        "pass",
+        "fail"
+      ],
+      "proof_command": "rch exec -- env CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_h2_connect_registry CARGO_PROFILE_TEST_DEBUG=0 RUSTFLAGS='-C debuginfo=0' cargo test --manifest-path conformance/Cargo.toml --bin h2_connect_method_conformance -- --nocapture",
+      "proof_lane": "binary-unit-live-reference",
+      "required_source_markers": [
+        "Live loopback HTTP/2 CONNECT differential suite",
+        "live HTTP/2 CONNECT reference matched",
+        "Executed Pairs:"
+      ],
+      "forbidden_source_tokens": [
+        "The live asupersync and h2 backends are not wired yet",
+        "Live CONNECT backends are unavailable; skipped coverage fails closed"
+      ]
+    },
+    {
       "surface_id": "otel-baggage-propagation",
       "binary": "otel_baggage_propagation_conformance",
       "source_path": "conformance/src/bin/otel_baggage_propagation_conformance.rs",

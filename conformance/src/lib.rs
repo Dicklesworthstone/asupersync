@@ -92,9 +92,10 @@ pub use h1_response_building_conformance::{
     ResponseBuildingTestVerdict,
 };
 pub use h2_connect_method_conformance::{
-    ConnectMethodComplianceReport, ConnectMethodComplianceSummary, ConnectMethodConformanceCase,
-    ConnectMethodConformanceTester, ConnectMethodTestResult, ConnectMethodTestVerdict,
-    ConnectRequest,
+    ConnectBackendConfig, ConnectBackendId, ConnectMethodComplianceReport,
+    ConnectMethodComplianceSummary, ConnectMethodConformanceCase, ConnectMethodConformanceTester,
+    ConnectMethodTestResult, ConnectMethodTestVerdict, ConnectRequest, ConnectScenarioKind,
+    ConnectSessionObservation, ConnectTermination, PeerResponseOverride, PeerResponseOverrideKind,
 };
 pub use h2_continuation_conformance::{
     ContinuationComplianceReport, ContinuationComplianceSummary, ContinuationConformanceCase,
