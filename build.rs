@@ -5,6 +5,8 @@ use std::process::{Command, Stdio};
 
 const EXPLICIT_REVISION_ENV: &str = "ASUPERSYNC_GIT_COMMIT";
 const COMPILED_REVISION_ENV: &str = "ASUPERSYNC_BUILD_GIT_COMMIT";
+const COMPILED_TARGET_ENV: &str = "ASUPERSYNC_BUILD_TARGET";
+const COMPILED_FEATURES_ENV: &str = "ASUPERSYNC_BUILD_FEATURES";
 const TRY_TRAIT_CFG: &str = "asupersync_try_trait";
 
 /// The shape of the `Try`/`Residual`/`FromResidual` impls that
@@ -51,6 +53,24 @@ fn main() {
     if let Some(revision) = selected_revision() {
         println!("cargo:rustc-env={COMPILED_REVISION_ENV}={revision}");
     }
+    if let Ok(target) = env::var("TARGET") {
+        let trimmed = target.trim();
+        if !trimmed.is_empty() {
+            println!("cargo:rustc-env={COMPILED_TARGET_ENV}={trimmed}");
+        }
+    }
+    let mut enabled_features: Vec<String> = env::vars()
+        .filter_map(|(key, _)| {
+            key.strip_prefix("CARGO_FEATURE_")
+                .map(|raw| raw.to_ascii_lowercase().replace('_', "-"))
+        })
+        .collect();
+    enabled_features.sort();
+    enabled_features.dedup();
+    println!(
+        "cargo:rustc-env={COMPILED_FEATURES_ENV}={}",
+        enabled_features.join(",")
+    );
 
     // `tls-core` compiles the TLS code without linking a crypto provider. That
     // code is gated on `feature = "tls"`, and the `tls` feature also selects
