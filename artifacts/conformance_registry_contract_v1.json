@@ -229,14 +229,14 @@
       },
       {
         "case_id": "unwired-reference-pass-rejected",
-        "surface_id": "otel-logs-exporter",
+        "surface_id": "otel-trace-id-randomness",
         "candidate_verdict": "pass",
         "expected_error": "UnwiredReferencePass"
       },
       {
         "case_id": "unregistered-verdict-rejected",
-        "surface_id": "otel-logs-exporter",
-        "candidate_verdict": "unavailable",
+        "surface_id": "otel-trace-id-randomness",
+        "candidate_verdict": "xfail",
         "expected_error": "DisallowedVerdict"
       }
     ],
@@ -294,18 +294,18 @@
       "binary": "otel_logs_exporter_conformance",
       "source_path": "conformance/src/bin/otel_logs_exporter_conformance.rs",
       "reference_family": "OpenTelemetry logs exporter",
-      "reference_status": "live_reference_not_wired",
-      "fail_closed_without_live_reference": true,
+      "reference_status": "live_reference_wired",
+      "fail_closed_without_live_reference": false,
       "runtime_allowed_verdicts": [
-        "xfail",
+        "pass",
         "fail"
       ],
       "proof_command": "rch exec -- env CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_otel_logs_registry CARGO_PROFILE_TEST_DEBUG=0 RUSTFLAGS='-C debuginfo=0' cargo test --manifest-path conformance/Cargo.toml --bin otel_logs_exporter_conformance -- --nocapture",
-      "proof_lane": "binary-unit-fail-closed",
+      "proof_lane": "binary-unit-live-reference",
       "required_source_markers": [
-        "fail-closed conformance guard",
-        "XFAIL",
-        "opentelemetry-sdk logs exporter reference"
+        "SdkLoggerProvider",
+        "InMemoryLogExporter",
+        "live LogRecord exporter reference matched"
       ],
       "forbidden_source_tokens": [
         "generate_reference_otlp_request",
@@ -318,18 +318,18 @@
       "binary": "otel_span_status_conformance",
       "source_path": "conformance/src/bin/otel_span_status_conformance.rs",
       "reference_family": "OpenTelemetry span status",
-      "reference_status": "live_reference_not_wired",
-      "fail_closed_without_live_reference": true,
+      "reference_status": "live_reference_wired",
+      "fail_closed_without_live_reference": false,
       "runtime_allowed_verdicts": [
-        "xfail",
+        "pass",
         "fail"
       ],
       "proof_command": "rch exec -- env CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_otel_span_status_registry CARGO_PROFILE_TEST_DEBUG=0 RUSTFLAGS='-C debuginfo=0' cargo test --manifest-path conformance/Cargo.toml --bin otel_span_status_conformance -- --nocapture",
-      "proof_lane": "binary-unit-fail-closed",
+      "proof_lane": "binary-unit-live-reference",
       "required_source_markers": [
-        "fail-closed handling",
-        "XFAIL",
-        "Live opentelemetry-sdk reference: unavailable"
+        "SdkTracerProvider",
+        "InMemorySpanExporter",
+        "live span status reference matched"
       ],
       "forbidden_source_tokens": [
         "generate_reference_otlp_traces_request",

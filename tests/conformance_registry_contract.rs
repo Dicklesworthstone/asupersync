@@ -419,19 +419,40 @@ fn reference_registry_api_rejects_unregistered_and_unwired_pass_claims() {
         .surface("otel-logs-exporter")
         .expect("logs exporter reference surface row");
     assert_eq!(logs_exporter.binary, "otel_logs_exporter_conformance");
-    assert!(!logs_exporter.has_live_reference());
+    assert!(logs_exporter.has_live_reference());
+    registry
+        .admit_runtime_verdict("otel-logs-exporter", RuntimeConformanceVerdict::Pass)
+        .expect("wired logs exporter reference admits pass");
+
+    let span_status = registry
+        .surface("otel-span-status")
+        .expect("span status reference surface row");
+    assert_eq!(span_status.binary, "otel_span_status_conformance");
+    assert!(span_status.has_live_reference());
+    registry
+        .admit_runtime_verdict("otel-span-status", RuntimeConformanceVerdict::Pass)
+        .expect("wired span status reference admits pass");
+
+    let trace_id_rng = registry
+        .surface("otel-trace-id-randomness")
+        .expect("trace ID randomness reference surface row");
+    assert_eq!(trace_id_rng.binary, "otel_trace_id_randomness_conformance");
+    assert!(!trace_id_rng.has_live_reference());
 
     let pass_error = registry
-        .admit_runtime_verdict("otel-logs-exporter", RuntimeConformanceVerdict::Pass)
-        .expect_err("unwired reference must reject pass");
+        .admit_runtime_verdict("otel-trace-id-randomness", RuntimeConformanceVerdict::Pass)
+        .expect_err("unwired RNG reference must reject pass");
     assert!(matches!(
         pass_error,
         ReferenceRegistryError::UnwiredReferencePass { surface_id, .. }
-            if surface_id == "otel-logs-exporter"
+            if surface_id == "otel-trace-id-randomness"
     ));
     registry
-        .admit_runtime_verdict("otel-logs-exporter", RuntimeConformanceVerdict::Xfail)
-        .expect("xfail is the admitted fail-closed verdict");
+        .admit_runtime_verdict(
+            "otel-trace-id-randomness",
+            RuntimeConformanceVerdict::Unavailable,
+        )
+        .expect("unavailable is the admitted fail-closed verdict");
 
     let missing_error = registry
         .admit_runtime_verdict("missing-surface", RuntimeConformanceVerdict::Pass)

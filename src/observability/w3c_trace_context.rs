@@ -153,15 +153,52 @@ impl fmt::Display for TraceContextError {
 impl std::error::Error for TraceContextError {}
 
 impl TraceId {
-    /// Creates a new random trace ID.
+    /// Invalid all-zero 16-byte trace ID (W3C Trace Context §3.2.2.3.2).
+    pub const INVALID: Self = Self([0u8; 16]);
+
+    /// Creates a trace ID from its 16-byte big-endian representation.
     #[must_use]
-    pub fn new_random() -> Self {
-        let mut bytes = [0u8; 16];
-        getrandom::fill(&mut bytes).expect("failed to generate random trace ID");
+    pub const fn from_bytes(bytes: [u8; 16]) -> Self {
         Self(bytes)
     }
 
-    /// Returns trace ID as hex string.
+    /// Returns the 16-byte big-endian representation of this trace ID.
+    #[must_use]
+    pub const fn to_bytes(self) -> [u8; 16] {
+        self.0
+    }
+
+    /// Creates a trace ID from a big-endian `u128`.
+    #[must_use]
+    pub const fn from_u128(value: u128) -> Self {
+        Self(value.to_be_bytes())
+    }
+
+    /// Returns the trace ID as a big-endian `u128`.
+    #[must_use]
+    pub const fn to_u128(self) -> u128 {
+        u128::from_be_bytes(self.0)
+    }
+
+    /// Returns `true` if at least one byte is non-zero.
+    #[must_use]
+    pub const fn is_valid(self) -> bool {
+        u128::from_be_bytes(self.0) != 0
+    }
+
+    /// Creates a new non-zero random trace ID.
+    #[must_use]
+    pub fn new_random() -> Self {
+        let mut bytes = [0u8; 16];
+        loop {
+            getrandom::fill(&mut bytes).expect("failed to generate random trace ID");
+            if bytes != [0u8; 16] {
+                return Self(bytes);
+            }
+        }
+    }
+
+    /// Returns trace ID as lowercase 32-character hex string.
     #[must_use]
     pub fn to_hex(&self) -> String {
         hex::encode(self.0)
@@ -475,15 +512,52 @@ impl FromStr for TraceId {
 }
 
 impl SpanId {
-    /// Creates a new random span ID.
+    /// Invalid all-zero 8-byte span ID (W3C Trace Context §3.2.2.3.3).
+    pub const INVALID: Self = Self([0u8; 8]);
+
+    /// Creates a span ID from its 8-byte big-endian representation.
     #[must_use]
-    pub fn new_random() -> Self {
-        let mut bytes = [0u8; 8];
-        getrandom::fill(&mut bytes).expect("failed to generate random span ID");
+    pub const fn from_bytes(bytes: [u8; 8]) -> Self {
         Self(bytes)
     }
 
-    /// Returns span ID as hex string.
+    /// Returns the 8-byte big-endian representation of this span ID.
+    #[must_use]
+    pub const fn to_bytes(self) -> [u8; 8] {
+        self.0
+    }
+
+    /// Creates a span ID from a big-endian `u64`.
+    #[must_use]
+    pub const fn from_u64(value: u64) -> Self {
+        Self(value.to_be_bytes())
+    }
+
+    /// Returns the span ID as a big-endian `u64`.
+    #[must_use]
+    pub const fn to_u64(self) -> u64 {
+        u64::from_be_bytes(self.0)
+    }
+
+    /// Returns `true` if at least one byte is non-zero.
+    #[must_use]
+    pub const fn is_valid(self) -> bool {
+        u64::from_be_bytes(self.0) != 0
+    }
+
+    /// Creates a new non-zero random span ID.
+    #[must_use]
+    pub fn new_random() -> Self {
+        let mut bytes = [0u8; 8];
+        loop {
+            getrandom::fill(&mut bytes).expect("failed to generate random span ID");
+            if bytes != [0u8; 8] {
+                return Self(bytes);
+            }
+        }
+    }
+
+    /// Returns span ID as lowercase 16-character hex string.
     #[must_use]
     pub fn to_hex(&self) -> String {
         hex::encode(self.0)

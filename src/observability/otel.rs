@@ -55,10 +55,10 @@ use crate::observability::entry::LogEntry;
 use crate::observability::level::LogLevel;
 use crate::observability::metrics::{MetricsProvider, OutcomeKind};
 use crate::sync::atomic::{AtomicU64, Ordering};
+use crate::sync::pl::{Mutex, RwLock};
 use crate::types::{CancelKind, RegionId, TaskId};
 use opentelemetry::KeyValue;
 use opentelemetry::metrics::{Counter, Histogram, Meter, ObservableGauge};
-use crate::sync::pl::{Mutex, RwLock};
 use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
@@ -3981,6 +3981,15 @@ impl<'a> OtlpLogRecordInput<'a> {
     #[must_use]
     pub const fn with_observed_time_unix_nano(mut self, observed_time_unix_nano: u64) -> Self {
         self.observed_time_unix_nano = observed_time_unix_nano;
+        self
+    }
+
+    /// Override OTLP severity number and text (supports all OTLP buckets `0..=24`,
+    /// including `Fatal` = 21).
+    #[must_use]
+    pub const fn with_severity(mut self, severity_number: i32, severity_text: &'a str) -> Self {
+        self.severity_number = severity_number;
+        self.severity_text = severity_text;
         self
     }
 
@@ -11347,17 +11356,20 @@ pub mod span_semantics {
             self.events.push(event);
         }
 
-        /// Set span status.
+        /// Set span status per OpenTelemetry Trace API specification.
         ///
-        /// Per OTLP specification, span status updates follow last-write-wins semantics.
-        /// Any status can overwrite any other status - the most recent set_status() call
-        /// determines the final span status, regardless of the previous value.
-        ///
-        /// br-asupersync-8ru8uc — Fixed OTLP spec violation where Error status could not
-        /// be overwritten by Ok status. Now implements proper last-write-wins.
+        /// Mutations after `end()` are ignored. Attempting to set `Status::Unset`
+        /// is ignored. Once status is `Status::Ok`, it is final and further
+        /// updates are ignored. `Status::Error` may update its description or be
+        /// overridden by `Status::Ok`.
         pub fn set_status(&mut self, status: Status) {
-            // OTLP spec: last-write-wins for all status transitions
-            self.status = status;
+            if self.end_time.is_some() {
+                return;
+            }
+            match (&self.status, status) {
+                (_, Status::Unset) | (Status::Ok, _) => {}
+                (_, next) => self.status = next,
+            }
         }
 
         /// End the span.
@@ -11984,7 +11996,8 @@ pub mod span_semantics {
             result.record_pass("span_status_set");
         }
 
-        // Test 5.3: Status precedence (Error takes precedence over Ok)
+        // Test 5.3: Status precedence per OpenTelemetry Trace API spec
+        // (Ok is final over Error/Unset; Error can be overridden by Ok; Unset is ignored)
         {
             let mut span = TestSpan::new("test_span", SpanKind::Internal);
             span.set_status(Status::Ok);
@@ -11992,10 +12005,31 @@ pub mod span_semantics {
                 description: "Error occurred".into(),
             });
 
-            if !matches!(span.status, Status::Error { .. }) {
+            if !matches!(span.status, Status::Ok) {
                 result.record_failure(
                     "span_status_precedence",
-                    "Error status should take precedence",
+                    "Ok status must remain final against subsequent Error",
+                );
+                return;
+            }
+
+            let mut recovered = TestSpan::new("recovered_span", SpanKind::Internal);
+            recovered.set_status(Status::Error {
+                description: "transient".into(),
+            });
+            recovered.set_status(Status::Unset);
+            if !matches!(recovered.status, Status::Error { .. }) {
+                result.record_failure(
+                    "span_status_precedence",
+                    "Unset status update must be ignored",
+                );
+                return;
+            }
+            recovered.set_status(Status::Ok);
+            if !matches!(recovered.status, Status::Ok) {
+                result.record_failure(
+                    "span_status_precedence",
+                    "Ok status must override prior Error status",
                 );
                 return;
             }
