@@ -3,12 +3,15 @@
 //! Implements ATP-over-WebTransport for browser compatibility while preserving
 //! ATP's verification, stream semantics, and proof generation capabilities.
 
-use super::{AdapterNegotiation, AdapterType, FeatureSupport, PerformanceCaveat, SessionStats};
+use super::{
+    AdapterClock, AdapterNegotiation, AdapterType, FeatureSupport, PerformanceCaveat,
+    SessionIdAllocator, SessionStats, saturating_elapsed_since, update_average_duration,
+};
 use crate::atp::object::ObjectId;
 use crate::error::{Error, ErrorKind, Result};
 use crate::types::TraceId;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 use std::time::{Duration, SystemTime};
 
 /// WebTransport-specific configuration parameters.
@@ -118,6 +121,12 @@ pub struct WebTransportAdapter {
     config: WebTransportConfig,
     /// Active sessions
     sessions: HashMap<String, WebTransportSession>,
+    /// Owned monotonic session ID allocator independent of wall-clock time.
+    id_allocator: SessionIdAllocator,
+    /// Injectable observation clock for timestamps and durations.
+    clock: AdapterClock,
+    /// Completed session count for average duration tracking.
+    closed_sessions: u64,
     /// Adapter statistics
     stats: WebTransportStats,
 }
@@ -127,6 +136,8 @@ pub struct WebTransportAdapter {
 pub struct WebTransportSession {
     /// Session identifier
     pub session_id: String,
+    /// Connected remote WebTransport endpoint URL
+    pub remote_url: String,
     /// WebTransport connection state
     pub connection_state: ConnectionState,
     /// Active streams
@@ -227,10 +238,23 @@ pub struct WebTransportStats {
 impl WebTransportAdapter {
     /// Create new WebTransport adapter with configuration.
     pub fn new(config: WebTransportConfig) -> Self {
+        Self::with_clock(config, SystemTime::now)
+    }
+
+    /// Create a WebTransport adapter with an injected observation clock.
+    pub fn with_clock<F>(config: WebTransportConfig, clock: F) -> Self
+    where
+        F: Fn() -> SystemTime + Send + Sync + 'static,
+    {
+        let clock = AdapterClock::custom(clock);
+        let now = clock.now();
         Self {
             config,
             sessions: HashMap::new(),
-            stats: WebTransportStats::new(),
+            id_allocator: SessionIdAllocator::new(),
+            clock,
+            closed_sessions: 0,
+            stats: WebTransportStats::new_at(now),
         }
     }
 
@@ -276,7 +300,7 @@ impl WebTransportAdapter {
             downgrade_reasons: Vec::new(),
             performance_caveats,
             adapter_metadata: self.build_metadata(trace_id),
-            negotiated_at: SystemTime::now(),
+            negotiated_at: self.clock.now(),
         })
     }
 
@@ -285,34 +309,42 @@ impl WebTransportAdapter {
         validate_webtransport_url(url)?;
         validate_webtransport_security_policy(&self.config.security_policy)?;
 
-        let session_id = format!(
-            "wt-{}-{}",
-            object_id,
-            SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_millis()
-        );
+        let sequence = self.id_allocator.peek().ok_or_else(|| {
+            Error::new(ErrorKind::Internal)
+                .with_message("ATP WebTransport session ID allocator exhausted")
+        })?;
+        let session_id = format!("wt-{object_id}-{sequence:016x}");
 
-        let session = WebTransportSession {
-            session_id: session_id.clone(),
-            connection_state: ConnectionState::Connected,
-            active_streams: HashMap::new(),
-            outbound_datagrams: Vec::new(),
-            session_stats: SessionStats::new(),
-            created_at: SystemTime::now(),
-        };
+        match self.sessions.entry(session_id.clone()) {
+            Entry::Occupied(_) => Err(Error::new(ErrorKind::Internal).with_message(format!(
+                "ATP WebTransport session ID collision for {session_id}"
+            ))),
+            Entry::Vacant(vacant) => {
+                let created_at = self.clock.now();
+                let session = WebTransportSession {
+                    session_id: session_id.clone(),
+                    remote_url: url.to_string(),
+                    connection_state: ConnectionState::Connected,
+                    active_streams: HashMap::new(),
+                    outbound_datagrams: Vec::new(),
+                    session_stats: SessionStats::new(),
+                    created_at,
+                };
 
-        self.sessions.insert(session_id.clone(), session);
-        self.stats.total_sessions += 1;
-        self.stats.active_sessions += 1;
-        self.stats.last_updated = SystemTime::now();
+                vacant.insert(session);
+                self.id_allocator.commit(sequence);
+                self.stats.total_sessions += 1;
+                self.stats.active_sessions = self.sessions.len() as u64;
+                self.stats.last_updated = created_at;
 
-        Ok(session_id)
+                Ok(session_id)
+            }
+        }
     }
 
     /// Create bidirectional stream for ATP communication.
     pub async fn create_stream(&mut self, session_id: &str, priority: u8) -> Result<u64> {
+        let now = self.clock.now();
         let session = self
             .sessions
             .get_mut(session_id)
@@ -334,22 +366,35 @@ impl WebTransportAdapter {
         }
 
         // Generate new stream ID (even numbers for bidirectional streams)
-        let stream_id = (session.active_streams.len() as u64) * 2;
+        let stream_id = (session.active_streams.len() as u64)
+            .checked_mul(2)
+            .ok_or_else(|| {
+                Error::new(ErrorKind::Internal)
+                    .with_message("WebTransport stream ID space exhausted")
+            })?;
 
-        let stream_info = StreamInfo {
-            stream_id,
-            stream_type: StreamType::Bidirectional,
-            state: StreamState::Open,
-            bytes_sent: 0,
-            bytes_received: 0,
-            outbound_frames: Vec::new(),
-            priority,
-            created_at: SystemTime::now(),
-        };
+        match session.active_streams.entry(stream_id) {
+            Entry::Occupied(_) => {
+                return Err(Error::new(ErrorKind::Internal)
+                    .with_message(format!("WebTransport stream ID collision for {stream_id}")));
+            }
+            Entry::Vacant(vacant) => {
+                let stream_info = StreamInfo {
+                    stream_id,
+                    stream_type: StreamType::Bidirectional,
+                    state: StreamState::Open,
+                    bytes_sent: 0,
+                    bytes_received: 0,
+                    outbound_frames: Vec::new(),
+                    priority,
+                    created_at: now,
+                };
+                vacant.insert(stream_info);
+            }
+        }
 
-        session.active_streams.insert(stream_id, stream_info);
         self.stats.total_streams += 1;
-        self.stats.last_updated = SystemTime::now();
+        self.stats.last_updated = now;
 
         Ok(stream_id)
     }
@@ -365,6 +410,10 @@ impl WebTransportAdapter {
             .sessions
             .get_mut(session_id)
             .ok_or_else(|| Error::new(ErrorKind::ConnectionLost))?;
+
+        if session.connection_state != ConnectionState::Connected {
+            return Err(Error::new(ErrorKind::ConnectionLost));
+        }
 
         let stream = session
             .active_streams
@@ -388,6 +437,7 @@ impl WebTransportAdapter {
 
     /// Send datagram over WebTransport.
     pub async fn send_datagram(&mut self, session_id: &str, data: &[u8]) -> Result<()> {
+        let now = self.clock.now();
         let session = self
             .sessions
             .get_mut(session_id)
@@ -417,9 +467,19 @@ impl WebTransportAdapter {
         session.outbound_datagrams.push(data.to_vec());
         session.session_stats.bytes_sent += data.len() as u64;
         self.stats.total_datagrams_sent += 1;
-        self.stats.last_updated = SystemTime::now();
+        self.stats.last_updated = now;
 
         Ok(())
+    }
+
+    /// Inspect a live WebTransport session by its handle.
+    pub fn session(&self, session_id: &str) -> Option<&WebTransportSession> {
+        self.sessions.get(session_id)
+    }
+
+    /// Number of currently live WebTransport sessions.
+    pub fn active_session_count(&self) -> usize {
+        self.sessions.len()
     }
 
     /// Get adapter statistics.
@@ -427,39 +487,37 @@ impl WebTransportAdapter {
         &self.stats
     }
 
-    /// Close WebTransport session.
+    /// Close a live WebTransport session by its exact handle.
+    ///
+    /// Returns [`ErrorKind::ConnectionLost`] if the handle is unknown or was
+    /// already closed, preventing stale handles from closing a replacement
+    /// session.
     pub async fn close_session(&mut self, session_id: &str) -> Result<()> {
-        if let Some(mut session) = self.sessions.remove(session_id) {
-            session.connection_state = ConnectionState::Closing;
+        let mut session = self.sessions.remove(session_id).ok_or_else(|| {
+            Error::new(ErrorKind::ConnectionLost)
+                .with_message(format!("ATP WebTransport session not found: {session_id}"))
+        })?;
+        session.connection_state = ConnectionState::Closing;
 
-            // Close all active streams
-            for stream in session.active_streams.values_mut() {
-                stream.state = StreamState::Closed;
-            }
-
-            // Update statistics
-            if self.stats.active_sessions > 0 {
-                self.stats.active_sessions -= 1;
-            }
-
-            let session_duration = SystemTime::now()
-                .duration_since(session.created_at)
-                .unwrap_or(Duration::from_secs(0));
-
-            // Update average session duration
-            self.stats.avg_session_duration = if self.stats.total_sessions > 1 {
-                Duration::from_millis(
-                    (self.stats.avg_session_duration.as_millis() as u64
-                        * (self.stats.total_sessions - 1)
-                        + session_duration.as_millis() as u64)
-                        / self.stats.total_sessions,
-                )
-            } else {
-                session_duration
-            };
-
-            self.stats.last_updated = SystemTime::now();
+        // Close all active streams
+        for stream in session.active_streams.values_mut() {
+            stream.state = StreamState::Closed;
         }
+        session.connection_state = ConnectionState::Closed;
+
+        self.stats.active_sessions = self.sessions.len() as u64;
+        self.closed_sessions = self.closed_sessions.saturating_add(1);
+
+        let now = self.clock.now();
+        let session_duration = saturating_elapsed_since(now, session.created_at);
+
+        // Update average session duration
+        self.stats.avg_session_duration = update_average_duration(
+            self.stats.avg_session_duration,
+            session_duration,
+            self.closed_sessions,
+        );
+        self.stats.last_updated = now;
 
         Ok(())
     }
@@ -572,7 +630,7 @@ impl Default for WebTransportConfig {
 }
 
 impl WebTransportStats {
-    fn new() -> Self {
+    fn new_at(now: SystemTime) -> Self {
         Self {
             total_sessions: 0,
             active_sessions: 0,
@@ -582,7 +640,7 @@ impl WebTransportStats {
             connection_failures: 0,
             stream_errors: 0,
             avg_session_duration: Duration::from_secs(0),
-            last_updated: SystemTime::now(),
+            last_updated: now,
         }
     }
 }

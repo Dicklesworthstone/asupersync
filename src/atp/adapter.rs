@@ -13,9 +13,78 @@ use crate::atp::object::ObjectId;
 use crate::error::{Error, ErrorKind, Result};
 use crate::types::TraceId;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 use std::fmt;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
+
+/// Injectable wall-clock source for deterministic ATP adapter observations.
+#[derive(Clone)]
+pub(crate) struct AdapterClock(Arc<dyn Fn() -> SystemTime + Send + Sync>);
+
+impl AdapterClock {
+    pub(crate) fn custom<F>(clock: F) -> Self
+    where
+        F: Fn() -> SystemTime + Send + Sync + 'static,
+    {
+        Self(Arc::new(clock))
+    }
+
+    pub(crate) fn now(&self) -> SystemTime {
+        (self.0)()
+    }
+}
+
+impl fmt::Debug for AdapterClock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("AdapterClock(..)")
+    }
+}
+
+/// Owned monotonic ID allocator independent of absolute wall-clock time.
+#[derive(Debug, Clone)]
+pub(crate) struct SessionIdAllocator {
+    next: Option<u64>,
+}
+
+impl SessionIdAllocator {
+    pub(crate) const fn new() -> Self {
+        Self { next: Some(1) }
+    }
+
+    pub(crate) const fn peek(&self) -> Option<u64> {
+        self.next
+    }
+
+    pub(crate) fn commit(&mut self, allocated: u64) {
+        debug_assert_eq!(self.next, Some(allocated));
+        self.next = allocated.checked_add(1);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_next(&mut self, next: Option<u64>) {
+        self.next = next;
+    }
+}
+
+pub(crate) fn saturating_elapsed_since(now: SystemTime, earlier: SystemTime) -> Duration {
+    now.duration_since(earlier).unwrap_or(Duration::ZERO)
+}
+
+pub(crate) fn update_average_duration(
+    current_avg: Duration,
+    new_value: Duration,
+    count: u64,
+) -> Duration {
+    if count <= 1 {
+        return new_value;
+    }
+
+    let avg_nanos = ((current_avg.as_nanos() * u128::from(count - 1)) + new_value.as_nanos())
+        .checked_div(u128::from(count))
+        .unwrap_or_default();
+    Duration::from_nanos(u64::try_from(avg_nanos).unwrap_or(u64::MAX))
+}
 
 /// ATP adapter types for alternative transport protocols.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -312,8 +381,12 @@ pub struct AdapterManager {
     parity_matrix: HashMap<AdapterType, AdapterParity>,
     /// Active adapter sessions
     active_sessions: HashMap<String, AdapterSession>,
-    /// Monotonic per-manager session sequence for collision-free session IDs.
-    next_session_sequence: u64,
+    /// Owned monotonic session ID allocator independent of wall-clock time.
+    id_allocator: SessionIdAllocator,
+    /// Injectable observation clock for timestamps and durations.
+    clock: AdapterClock,
+    /// Completed session counts per adapter for average duration tracking.
+    closed_sessions_by_adapter: HashMap<AdapterType, u64>,
     /// Adapter metrics
     metrics: AdapterMetrics,
 }
@@ -370,12 +443,22 @@ pub struct AdapterMetrics {
 impl AdapterManager {
     /// Create a new adapter manager with configuration.
     pub fn new(config: AdapterConfig) -> Self {
+        Self::with_clock(config, SystemTime::now)
+    }
+
+    /// Create a new adapter manager with an injected observation clock.
+    pub fn with_clock<F>(config: AdapterConfig, clock: F) -> Self
+    where
+        F: Fn() -> SystemTime + Send + Sync + 'static,
+    {
         let parity_matrix = Self::build_parity_matrix();
         Self {
             config,
             parity_matrix,
             active_sessions: HashMap::new(),
-            next_session_sequence: 1,
+            id_allocator: SessionIdAllocator::new(),
+            clock: AdapterClock::custom(clock),
+            closed_sessions_by_adapter: HashMap::new(),
             metrics: AdapterMetrics::new(),
         }
     }
@@ -421,25 +504,95 @@ impl AdapterManager {
         let adapter_type = negotiation.selected_adapter;
         self.ensure_adapter_capacity(adapter_type)?;
 
-        let session_id = self.allocate_session_id(adapter_type, &object_id)?;
-        if self.active_sessions.contains_key(&session_id) {
-            return Err(Error::new(ErrorKind::Internal)
-                .with_message(format!("ATP adapter session ID collision for {session_id}")));
-        }
+        let (sequence, session_id) = self.peek_session_id(adapter_type, &object_id)?;
         let started_at = negotiation.negotiated_at;
 
-        let session = AdapterSession {
-            session_id: session_id.clone(),
-            negotiation,
-            started_at,
-            last_activity: started_at,
-            stats: SessionStats::new(),
+        match self.active_sessions.entry(session_id.clone()) {
+            Entry::Occupied(_) => Err(Error::new(ErrorKind::Internal)
+                .with_message(format!("ATP adapter session ID collision for {session_id}"))),
+            Entry::Vacant(vacant) => {
+                let session = AdapterSession {
+                    session_id: session_id.clone(),
+                    negotiation,
+                    started_at,
+                    last_activity: started_at,
+                    stats: SessionStats::new(),
+                };
+
+                vacant.insert(session);
+                self.id_allocator.commit(sequence);
+                self.record_session_started(adapter_type, started_at);
+
+                Ok(session_id)
+            }
+        }
+    }
+
+    /// Inspect a live adapter session by its handle.
+    pub fn session(&self, session_id: &str) -> Option<&AdapterSession> {
+        self.active_sessions.get(session_id)
+    }
+
+    /// Number of currently active adapter sessions.
+    pub fn active_session_count(&self) -> usize {
+        self.active_sessions.len()
+    }
+
+    /// Record transfer activity on a live session handle.
+    ///
+    /// Fails with [`ErrorKind::ConnectionLost`] if the handle is unknown or has
+    /// already been closed.
+    pub fn record_session_activity(
+        &mut self,
+        session_id: &str,
+        bytes_sent: u64,
+        bytes_received: u64,
+    ) -> Result<()> {
+        let session = self.active_sessions.get_mut(session_id).ok_or_else(|| {
+            Error::new(ErrorKind::ConnectionLost)
+                .with_message(format!("ATP adapter session not found: {session_id}"))
+        })?;
+        session.stats.bytes_sent = session.stats.bytes_sent.saturating_add(bytes_sent);
+        session.stats.bytes_received = session.stats.bytes_received.saturating_add(bytes_received);
+        session.last_activity = self.clock.now();
+        Ok(())
+    }
+
+    /// Close a live adapter session by its exact handle.
+    ///
+    /// Returns [`ErrorKind::ConnectionLost`] if the handle is unknown or was
+    /// already closed, preventing stale handles from closing a replacement
+    /// session.
+    pub fn close_session(&mut self, session_id: &str) -> Result<AdapterSession> {
+        let session = self.active_sessions.remove(session_id).ok_or_else(|| {
+            Error::new(ErrorKind::ConnectionLost)
+                .with_message(format!("ATP adapter session not found: {session_id}"))
+        })?;
+
+        let now = self.clock.now();
+        let adapter_type = session.negotiation.selected_adapter;
+        let duration = saturating_elapsed_since(now, session.started_at);
+        let closed_count = {
+            let entry = self
+                .closed_sessions_by_adapter
+                .entry(adapter_type)
+                .or_insert(0);
+            *entry = entry.saturating_add(1);
+            *entry
         };
+        let current_avg = self
+            .metrics
+            .avg_session_duration
+            .get(&adapter_type)
+            .copied()
+            .unwrap_or(Duration::ZERO);
+        let updated_avg = update_average_duration(current_avg, duration, closed_count);
+        self.metrics
+            .avg_session_duration
+            .insert(adapter_type, updated_avg);
+        self.metrics.last_updated = now;
 
-        self.active_sessions.insert(session_id.clone(), session);
-        self.record_session_started(adapter_type, started_at);
-
-        Ok(session_id)
+        Ok(session)
     }
 
     /// Get adapter feature parity for specific adapter type.
@@ -562,22 +715,20 @@ impl AdapterManager {
         Ok(())
     }
 
-    fn allocate_session_id(
-        &mut self,
+    fn peek_session_id(
+        &self,
         adapter_type: AdapterType,
         object_id: &ObjectId,
-    ) -> Result<String> {
-        let sequence = self.next_session_sequence;
-        self.next_session_sequence =
-            self.next_session_sequence.checked_add(1).ok_or_else(|| {
-                Error::new(ErrorKind::Internal)
-                    .with_message("ATP adapter session sequence exhausted")
-            })?;
+    ) -> Result<(u64, String)> {
+        let sequence = self.id_allocator.peek().ok_or_else(|| {
+            Error::new(ErrorKind::Internal).with_message("ATP adapter session sequence exhausted")
+        })?;
 
         let object_hex = object_id.as_hex();
         let object_prefix = object_hex.get(..16).unwrap_or(object_hex.as_str());
-        Ok(format!(
-            "adapter-{adapter_type}-{sequence:016x}-{object_prefix}"
+        Ok((
+            sequence,
+            format!("adapter-{adapter_type}-{sequence:016x}-{object_prefix}"),
         ))
     }
 
@@ -630,7 +781,7 @@ impl AdapterManager {
             downgrade_reasons,
             performance_caveats,
             adapter_metadata: self.build_adapter_metadata(adapter_type, trace_id),
-            negotiated_at: SystemTime::now(),
+            negotiated_at: self.clock.now(),
         };
 
         Ok(negotiation)

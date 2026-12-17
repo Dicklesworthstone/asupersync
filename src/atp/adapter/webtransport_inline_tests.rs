@@ -175,3 +175,195 @@ fn test_invalid_webtransport_url_is_rejected() {
         ));
     });
 }
+
+fn controlled_clock(
+    initial: SystemTime,
+) -> (
+    std::sync::Arc<std::sync::Mutex<SystemTime>>,
+    impl Fn() -> SystemTime + Send + Sync + 'static,
+) {
+    let clock = std::sync::Arc::new(std::sync::Mutex::new(initial));
+    let reader = std::sync::Arc::clone(&clock);
+    (clock, move || *reader.lock().expect("clock lock"))
+}
+
+#[test]
+fn webtransport_same_instant_same_object_two_endpoints_isolated_and_live_counts_exact() {
+    block_on(async {
+        let fixed_instant = SystemTime::UNIX_EPOCH + Duration::from_millis(1_700_000_000_000);
+        let (_clock, clock_fn) = controlled_clock(fixed_instant);
+        let mut adapter = WebTransportAdapter::with_clock(WebTransportConfig::default(), clock_fn);
+        let object_id = ObjectId::Content(crate::atp::object::ContentId::new([11; 32]));
+
+        let sess_a = adapter
+            .start_session(object_id.clone(), "https://edge-a.example.com/atp")
+            .await
+            .unwrap();
+        let sess_b = adapter
+            .start_session(object_id, "https://edge-b.example.com/atp")
+            .await
+            .unwrap();
+
+        assert_ne!(sess_a, sess_b);
+        assert_eq!(adapter.active_session_count(), 2);
+        assert_eq!(adapter.stats().active_sessions, 2);
+        assert_eq!(adapter.stats().total_sessions, 2);
+
+        let stream_a = adapter.create_stream(&sess_a, 100).await.unwrap();
+        let stream_b = adapter.create_stream(&sess_b, 200).await.unwrap();
+        adapter
+            .send_frame(&sess_a, stream_a, b"wt-frame-a")
+            .await
+            .unwrap();
+        adapter
+            .send_frame(&sess_b, stream_b, b"wt-frame-b")
+            .await
+            .unwrap();
+        adapter.send_datagram(&sess_a, b"wt-dgram-a").await.unwrap();
+        adapter.send_datagram(&sess_b, b"wt-dgram-b").await.unwrap();
+
+        adapter.close_session(&sess_a).await.unwrap();
+        assert_eq!(adapter.active_session_count(), 1);
+        assert_eq!(adapter.stats().active_sessions, 1);
+        assert!(adapter.session(&sess_a).is_none());
+
+        let live_b = adapter.session(&sess_b).expect("sess_b must remain live");
+        assert_eq!(live_b.remote_url, "https://edge-b.example.com/atp");
+        assert_eq!(
+            live_b
+                .active_streams
+                .get(&stream_b)
+                .unwrap()
+                .outbound_frames,
+            vec![b"wt-frame-b".to_vec()]
+        );
+        assert_eq!(live_b.outbound_datagrams, vec![b"wt-dgram-b".to_vec()]);
+
+        adapter.close_session(&sess_b).await.unwrap();
+        assert_eq!(adapter.active_session_count(), 0);
+        assert_eq!(adapter.stats().active_sessions, 0);
+    });
+}
+
+#[test]
+fn webtransport_pre_epoch_backward_clock_stale_handle_collision_and_exhaustion() {
+    block_on(async {
+        let pre_epoch_1 = SystemTime::UNIX_EPOCH - Duration::from_secs(90);
+        let pre_epoch_back = SystemTime::UNIX_EPOCH - Duration::from_secs(180);
+        let (clock, clock_fn) = controlled_clock(pre_epoch_1);
+        let mut adapter = WebTransportAdapter::with_clock(WebTransportConfig::default(), clock_fn);
+        let object_id = ObjectId::Content(crate::atp::object::ContentId::new([13; 32]));
+
+        let first = adapter
+            .start_session(object_id.clone(), "https://alpha.example.com/atp")
+            .await
+            .unwrap();
+        assert_eq!(adapter.session(&first).unwrap().created_at, pre_epoch_1);
+        let first_stream = adapter.create_stream(&first, 64).await.unwrap();
+
+        // Jump clock backward (still pre-epoch) and close first; duration saturates to zero.
+        *clock.lock().unwrap() = pre_epoch_back;
+        adapter.close_session(&first).await.unwrap();
+        assert_eq!(adapter.stats().avg_session_duration, Duration::ZERO);
+
+        // Open replacement session for the exact same object & endpoint.
+        let replacement = adapter
+            .start_session(object_id.clone(), "https://alpha.example.com/atp")
+            .await
+            .unwrap();
+        assert_ne!(first, replacement);
+        let rep_stream = adapter.create_stream(&replacement, 64).await.unwrap();
+        adapter
+            .send_frame(&replacement, rep_stream, b"live-frame")
+            .await
+            .unwrap();
+        adapter
+            .send_datagram(&replacement, b"live-dgram")
+            .await
+            .unwrap();
+
+        // Stale old handle must be safely refused on every delivery/close operation.
+        assert_eq!(
+            adapter.create_stream(&first, 64).await.unwrap_err().kind(),
+            ErrorKind::ConnectionLost
+        );
+        assert_eq!(
+            adapter
+                .send_frame(&first, first_stream, b"stale")
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::ConnectionLost
+        );
+        assert_eq!(
+            adapter
+                .send_datagram(&first, b"stale")
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::ConnectionLost
+        );
+        assert_eq!(
+            adapter.close_session(&first).await.unwrap_err().kind(),
+            ErrorKind::ConnectionLost
+        );
+        assert_eq!(adapter.active_session_count(), 1);
+        assert_eq!(adapter.stats().active_sessions, 1);
+        assert_eq!(
+            adapter.session(&replacement).unwrap().outbound_datagrams,
+            vec![b"live-dgram".to_vec()]
+        );
+
+        // Collision refusal preserves existing entry and counters.
+        let colliding_id = format!("wt-{object_id}-{:016x}", 10_u64);
+        let existing_sess = adapter.session(&replacement).unwrap().clone();
+        adapter.sessions.insert(
+            colliding_id.clone(),
+            WebTransportSession {
+                session_id: colliding_id.clone(),
+                outbound_datagrams: vec![b"sentinel-wt".to_vec()],
+                ..existing_sess
+            },
+        );
+        adapter.stats.active_sessions = adapter.sessions.len() as u64;
+        adapter.id_allocator.set_next(Some(10));
+        let stats_before = adapter.stats().clone();
+        let collision_err = adapter
+            .start_session(object_id.clone(), "https://gamma.example.com/atp")
+            .await
+            .expect_err("occupied slot must refuse without overwriting");
+        assert_eq!(collision_err.kind(), ErrorKind::Internal);
+        assert_eq!(adapter.stats().total_sessions, stats_before.total_sessions);
+        assert_eq!(
+            adapter.stats().active_sessions,
+            stats_before.active_sessions
+        );
+        assert_eq!(
+            adapter.session(&colliding_id).unwrap().outbound_datagrams,
+            vec![b"sentinel-wt".to_vec()]
+        );
+
+        // Allocator exhaustion: u64::MAX succeeds, subsequent start_session fails cleanly.
+        adapter.id_allocator.set_next(Some(u64::MAX));
+        let final_id = adapter
+            .start_session(object_id.clone(), "https://max.example.com/atp")
+            .await
+            .unwrap();
+        assert!(final_id.ends_with("ffffffffffffffff"));
+        let stats_at_max = adapter.stats().clone();
+        let live_at_max = adapter.active_session_count();
+
+        let exhausted_err = adapter
+            .start_session(object_id, "https://overflow.example.com/atp")
+            .await
+            .expect_err("exhausted allocator must fail cleanly");
+        assert_eq!(exhausted_err.kind(), ErrorKind::Internal);
+        assert_eq!(adapter.active_session_count(), live_at_max);
+        assert_eq!(
+            adapter.stats().active_sessions,
+            stats_at_max.active_sessions
+        );
+        assert_eq!(adapter.stats().total_sessions, stats_at_max.total_sessions);
+        assert!(adapter.session(&final_id).is_some());
+    });
+}

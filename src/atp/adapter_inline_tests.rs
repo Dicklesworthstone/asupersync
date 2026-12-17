@@ -257,3 +257,168 @@ fn test_feature_support_display() {
     assert_eq!(format!("{}", FeatureSupport::Downgraded), "downgraded");
     assert_eq!(format!("{}", FeatureSupport::Unsupported), "unsupported");
 }
+
+fn controlled_clock(
+    initial: SystemTime,
+) -> (
+    Arc<std::sync::Mutex<SystemTime>>,
+    impl Fn() -> SystemTime + Send + Sync + 'static,
+) {
+    let clock = Arc::new(std::sync::Mutex::new(initial));
+    let reader = Arc::clone(&clock);
+    (clock, move || *reader.lock().expect("clock lock"))
+}
+
+#[test]
+fn manager_same_instant_two_endpoints_pre_epoch_backward_clock_stale_and_exhaustion() {
+    block_on(async {
+        let fixed_instant = SystemTime::UNIX_EPOCH + Duration::from_millis(1_700_000_000_000);
+        let (clock, clock_fn) = controlled_clock(fixed_instant);
+        let mut manager = AdapterManager::with_clock(AdapterConfig::default(), clock_fn);
+        let object_id = test_object_id("manager-same-instant-regression");
+
+        let mut neg_a = manager
+            .negotiate_adapter(&[], TraceId::from_parts(1, 1))
+            .await
+            .unwrap();
+        neg_a.adapter_metadata.path_info.remote_endpoint = "edge-a.example.com:443".to_string();
+        let mut neg_b = manager
+            .negotiate_adapter(&[], TraceId::from_parts(1, 2))
+            .await
+            .unwrap();
+        neg_b.adapter_metadata.path_info.remote_endpoint = "edge-b.example.com:443".to_string();
+
+        let sess_a = manager
+            .start_session(neg_a.clone(), object_id.clone())
+            .await
+            .unwrap();
+        let sess_b = manager
+            .start_session(neg_b, object_id.clone())
+            .await
+            .unwrap();
+        assert_ne!(sess_a, sess_b);
+        assert_eq!(manager.active_session_count(), 2);
+
+        manager.record_session_activity(&sess_a, 111, 222).unwrap();
+        manager.record_session_activity(&sess_b, 333, 444).unwrap();
+
+        // Close session A; session B retains its endpoint and stats.
+        let closed_a = manager.close_session(&sess_a).unwrap();
+        assert_eq!(closed_a.stats.bytes_sent, 111);
+        assert_eq!(manager.active_session_count(), 1);
+        let live_b = manager.session(&sess_b).expect("sess_b must remain live");
+        assert_eq!(
+            live_b
+                .negotiation
+                .adapter_metadata
+                .path_info
+                .remote_endpoint,
+            "edge-b.example.com:443"
+        );
+        assert_eq!(live_b.stats.bytes_sent, 333);
+        assert_eq!(live_b.stats.bytes_received, 444);
+
+        // Pre-epoch + backward clock jump for replacement session.
+        let pre_epoch_1 = SystemTime::UNIX_EPOCH - Duration::from_secs(60);
+        let pre_epoch_back = SystemTime::UNIX_EPOCH - Duration::from_secs(120);
+        *clock.lock().unwrap() = pre_epoch_1;
+        let neg_rep = manager
+            .negotiate_adapter(&[], TraceId::from_parts(2, 1))
+            .await
+            .unwrap();
+        assert_eq!(neg_rep.negotiated_at, pre_epoch_1);
+        let replacement = manager
+            .start_session(neg_rep, object_id.clone())
+            .await
+            .unwrap();
+        assert_ne!(sess_a, replacement);
+        manager
+            .record_session_activity(&replacement, 555, 666)
+            .unwrap();
+
+        // Stale old handle cannot modify or close the replacement session.
+        assert_eq!(
+            manager
+                .record_session_activity(&sess_a, 1, 1)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::ConnectionLost
+        );
+        assert_eq!(
+            manager.close_session(&sess_a).unwrap_err().kind(),
+            ErrorKind::ConnectionLost
+        );
+        assert_eq!(manager.active_session_count(), 2);
+        assert_eq!(manager.session(&replacement).unwrap().stats.bytes_sent, 555);
+
+        // Close replacement after backward clock jump (must not panic).
+        *clock.lock().unwrap() = pre_epoch_back;
+        manager.close_session(&replacement).unwrap();
+        assert_eq!(manager.active_session_count(), 1);
+
+        // Collision refusal preserves existing entry and metrics.
+        let object_hex = object_id.as_hex();
+        let prefix = object_hex.get(..16).unwrap_or(object_hex.as_str());
+        let colliding_id = format!(
+            "adapter-{}-{:016x}-{prefix}",
+            neg_a.selected_adapter, 10_u64
+        );
+        let mut sentinel_session = manager.session(&sess_b).unwrap().clone();
+        sentinel_session.session_id = colliding_id.clone();
+        sentinel_session.stats.bytes_sent = 9999;
+        manager
+            .active_sessions
+            .insert(colliding_id.clone(), sentinel_session);
+        manager.id_allocator.set_next(Some(10));
+        let started_before = *manager
+            .metrics()
+            .sessions_by_adapter
+            .get(&neg_a.selected_adapter)
+            .unwrap();
+        let collision_err = manager
+            .start_session(neg_a.clone(), object_id.clone())
+            .await
+            .expect_err("occupied session slot must refuse cleanly");
+        assert_eq!(collision_err.kind(), ErrorKind::Internal);
+        assert_eq!(
+            manager
+                .metrics()
+                .sessions_by_adapter
+                .get(&neg_a.selected_adapter),
+            Some(&started_before)
+        );
+        assert_eq!(
+            manager.session(&colliding_id).unwrap().stats.bytes_sent,
+            9999
+        );
+
+        // Allocator exhaustion: u64::MAX succeeds, subsequent start_session fails cleanly.
+        manager.id_allocator.set_next(Some(u64::MAX));
+        let final_id = manager
+            .start_session(neg_a.clone(), object_id.clone())
+            .await
+            .unwrap();
+        assert!(final_id.contains("ffffffffffffffff"));
+        let started_at_max = *manager
+            .metrics()
+            .sessions_by_adapter
+            .get(&neg_a.selected_adapter)
+            .unwrap();
+        let live_at_max = manager.active_session_count();
+
+        let exhausted_err = manager
+            .start_session(neg_a, object_id)
+            .await
+            .expect_err("exhausted session allocator must fail cleanly");
+        assert_eq!(exhausted_err.kind(), ErrorKind::Internal);
+        assert_eq!(manager.active_session_count(), live_at_max);
+        assert_eq!(
+            manager
+                .metrics()
+                .sessions_by_adapter
+                .get(&AdapterType::NativeQuic),
+            Some(&started_at_max)
+        );
+        assert!(manager.session(&final_id).is_some());
+    });
+}

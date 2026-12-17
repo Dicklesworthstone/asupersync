@@ -6,11 +6,12 @@
 
 #![allow(dead_code)]
 
+use super::{AdapterClock, SessionIdAllocator, saturating_elapsed_since, update_average_duration};
 use crate::Cx;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque, hash_map::Entry};
 use std::net::SocketAddr;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 /// Configuration for MASQUE/CONNECT-UDP adapter.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,6 +64,8 @@ pub enum MasqueAuth {
 pub struct MasqueAdapter {
     config: MasqueConfig,
     tunnels: HashMap<String, MasqueTunnel>,
+    id_allocator: SessionIdAllocator,
+    clock: AdapterClock,
     stats: MasqueStats,
 }
 
@@ -75,11 +78,43 @@ pub struct MasqueTunnel {
     connect_request: ConnectUdpRequest,
     outbound_frames: VecDeque<Vec<u8>>,
     inbound_datagrams: VecDeque<Vec<u8>>,
-    established_at: Instant,
-    last_activity: Instant,
+    established_at: SystemTime,
+    last_activity: SystemTime,
     bytes_sent: u64,
     bytes_received: u64,
     overhead_ratio: f64,
+}
+
+impl MasqueTunnel {
+    /// Tunnel identifier.
+    pub fn tunnel_id(&self) -> &str {
+        &self.tunnel_id
+    }
+
+    /// Tunneled target socket address.
+    pub const fn target_addr(&self) -> SocketAddr {
+        self.target_addr
+    }
+
+    /// Observed wall-clock timestamp when this tunnel was established.
+    pub const fn established_at(&self) -> SystemTime {
+        self.established_at
+    }
+
+    /// Observed wall-clock timestamp of the most recent tunnel activity.
+    pub const fn last_activity(&self) -> SystemTime {
+        self.last_activity
+    }
+
+    /// Queued outbound CONNECT-UDP frames.
+    pub fn outbound_frames(&self) -> &VecDeque<Vec<u8>> {
+        &self.outbound_frames
+    }
+
+    /// Queued inbound UDP datagrams awaiting receive.
+    pub fn inbound_datagrams(&self) -> &VecDeque<Vec<u8>> {
+        &self.inbound_datagrams
+    }
 }
 
 /// Performance and usage statistics for MASQUE adapter.
@@ -209,9 +244,19 @@ pub enum MasqueError {
 impl MasqueAdapter {
     /// Create new MASQUE adapter with configuration.
     pub fn new(config: MasqueConfig) -> Self {
+        Self::with_clock(config, SystemTime::now)
+    }
+
+    /// Create a MASQUE adapter with an injected observation clock.
+    pub fn with_clock<F>(config: MasqueConfig, clock: F) -> Self
+    where
+        F: Fn() -> SystemTime + Send + Sync + 'static,
+    {
         Self {
             config,
             tunnels: HashMap::new(),
+            id_allocator: SessionIdAllocator::new(),
+            clock: AdapterClock::custom(clock),
             stats: MasqueStats::default(),
         }
     }
@@ -222,16 +267,6 @@ impl MasqueAdapter {
         cx: &Cx,
         target_addr: SocketAddr,
     ) -> Result<String, MasqueError> {
-        let tunnel_id = format!(
-            "masque-{}-{}",
-            target_addr,
-            SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
-        let start_time = Instant::now();
-
         let connect_request = match ConnectUdpRequest::build(&self.config, target_addr) {
             Ok(request) => request,
             Err(err) => {
@@ -240,46 +275,66 @@ impl MasqueAdapter {
             }
         };
 
-        cx.trace("masque_tunnel_establish");
+        let sequence =
+            self.id_allocator
+                .peek()
+                .ok_or_else(|| MasqueError::TunnelEstablishmentFailed {
+                    target: target_addr,
+                    reason: "MASQUE tunnel ID allocator exhausted".to_string(),
+                })?;
+        let tunnel_id = format!("masque-{target_addr}-{sequence:016x}");
 
-        let proxy_stream_id = connect_request.context_id();
+        match self.tunnels.entry(tunnel_id.clone()) {
+            Entry::Occupied(_) => Err(MasqueError::TunnelEstablishmentFailed {
+                target: target_addr,
+                reason: format!("MASQUE tunnel ID collision for {tunnel_id}"),
+            }),
+            Entry::Vacant(vacant) => {
+                let start_time = self.clock.now();
+                cx.trace("masque_tunnel_establish");
 
-        let tunnel = MasqueTunnel {
-            tunnel_id: tunnel_id.clone(),
-            target_addr,
-            proxy_stream_id,
-            connect_request,
-            outbound_frames: VecDeque::new(),
-            inbound_datagrams: VecDeque::new(),
-            established_at: Instant::now(),
-            last_activity: Instant::now(),
-            bytes_sent: 0,
-            bytes_received: 0,
-            overhead_ratio: 0.15, // Typical MASQUE overhead
-        };
+                let proxy_stream_id = connect_request.context_id();
+                let established_at = self.clock.now();
+                let setup_latency = saturating_elapsed_since(established_at, start_time);
 
-        let setup_latency = start_time.elapsed();
+                let tunnel = MasqueTunnel {
+                    tunnel_id: tunnel_id.clone(),
+                    target_addr,
+                    proxy_stream_id,
+                    connect_request,
+                    outbound_frames: VecDeque::new(),
+                    inbound_datagrams: VecDeque::new(),
+                    established_at,
+                    last_activity: established_at,
+                    bytes_sent: 0,
+                    bytes_received: 0,
+                    overhead_ratio: 0.15, // Typical MASQUE overhead
+                };
 
-        // Check for overhead warnings before moving tunnel
-        let overhead_ratio = tunnel.overhead_ratio;
-        if overhead_ratio > self.config.overhead_warning_threshold {
-            cx.trace("masque_overhead_warning");
+                // Check for overhead warnings before moving tunnel
+                let overhead_ratio = tunnel.overhead_ratio;
+                if overhead_ratio > self.config.overhead_warning_threshold {
+                    cx.trace("masque_overhead_warning");
+                }
+
+                vacant.insert(tunnel);
+                self.id_allocator.commit(sequence);
+
+                // Update statistics only after collision-checked insertion succeeds.
+                self.stats.active_tunnels = self.tunnels.len();
+                self.stats.total_tunnels_created += 1;
+                self.stats.avg_setup_latency = update_average_duration(
+                    self.stats.avg_setup_latency,
+                    setup_latency,
+                    self.stats.total_tunnels_created,
+                );
+                self.stats.establishment_success_rate = self.stats.total_tunnels_created as f64
+                    / (self.stats.total_tunnels_created + self.stats.proxy_connection_failures)
+                        as f64;
+
+                Ok(tunnel_id)
+            }
         }
-
-        self.tunnels.insert(tunnel_id.clone(), tunnel);
-
-        // Update statistics
-        self.stats.active_tunnels = self.tunnels.len();
-        self.stats.total_tunnels_created += 1;
-        self.stats.avg_setup_latency = average_duration(
-            self.stats.avg_setup_latency,
-            setup_latency,
-            self.stats.total_tunnels_created,
-        );
-        self.stats.establishment_success_rate = self.stats.total_tunnels_created as f64
-            / (self.stats.total_tunnels_created + self.stats.proxy_connection_failures) as f64;
-
-        Ok(tunnel_id)
     }
 
     /// Send UDP datagram through established tunnel.
@@ -296,6 +351,7 @@ impl MasqueAdapter {
             });
         }
 
+        let now = self.clock.now();
         let tunnel =
             self.tunnels
                 .get_mut(tunnel_id)
@@ -308,13 +364,15 @@ impl MasqueAdapter {
 
         tunnel.bytes_sent += payload.len() as u64;
         tunnel.outbound_frames.push_back(frame);
-        tunnel.last_activity = Instant::now();
+        tunnel.last_activity = now;
 
         // Update global stats
         self.stats.total_payload_bytes += payload.len() as u64;
         self.stats.total_overhead_bytes += overhead_bytes;
-        self.stats.current_overhead_ratio =
-            self.stats.total_overhead_bytes as f64 / self.stats.total_payload_bytes as f64;
+        if self.stats.total_payload_bytes > 0 {
+            self.stats.current_overhead_ratio =
+                self.stats.total_overhead_bytes as f64 / self.stats.total_payload_bytes as f64;
+        }
 
         cx.trace("masque_datagram_sent");
 
@@ -327,6 +385,7 @@ impl MasqueAdapter {
         cx: &Cx,
         tunnel_id: &str,
     ) -> Result<Vec<u8>, MasqueError> {
+        let now = self.clock.now();
         let tunnel =
             self.tunnels
                 .get_mut(tunnel_id)
@@ -342,7 +401,7 @@ impl MasqueAdapter {
         let overhead_bytes = (payload.len() as f64 * tunnel.overhead_ratio) as u64;
 
         tunnel.bytes_received += payload.len() as u64;
-        tunnel.last_activity = Instant::now();
+        tunnel.last_activity = now;
 
         // Update global stats
         self.stats.total_payload_bytes += payload.len() as u64;
@@ -366,6 +425,7 @@ impl MasqueAdapter {
             });
         }
 
+        let now = self.clock.now();
         let tunnel =
             self.tunnels
                 .get_mut(tunnel_id)
@@ -373,6 +433,7 @@ impl MasqueAdapter {
                     tunnel_id: tunnel_id.to_string(),
                 })?;
         tunnel.inbound_datagrams.push_back(payload);
+        tunnel.last_activity = now;
         Ok(())
     }
 
@@ -385,7 +446,7 @@ impl MasqueAdapter {
                 tunnel_id: tunnel_id.to_string(),
             })?;
 
-        let _session_duration = tunnel.established_at.elapsed();
+        let _session_duration = saturating_elapsed_since(self.clock.now(), tunnel.established_at);
 
         cx.trace("masque_tunnel_closed");
 
@@ -394,6 +455,16 @@ impl MasqueAdapter {
         self.stats.total_tunnels_closed += 1;
 
         Ok(())
+    }
+
+    /// Inspect a live tunnel by its handle.
+    pub fn tunnel(&self, tunnel_id: &str) -> Option<&MasqueTunnel> {
+        self.tunnels.get(tunnel_id)
+    }
+
+    /// Number of currently live tunnels.
+    pub fn active_tunnel_count(&self) -> usize {
+        self.tunnels.len()
     }
 
     /// Get current adapter statistics.
@@ -429,12 +500,12 @@ impl MasqueAdapter {
 
     /// Clean up idle tunnels based on keepalive timeout.
     pub async fn cleanup_idle_tunnels(&mut self, cx: &Cx) {
-        let now = Instant::now();
+        let now = self.clock.now();
         let idle_timeout = self.config.keepalive_interval * 2; // 2x keepalive as timeout
 
         let mut to_remove = Vec::new();
         for (tunnel_id, tunnel) in &self.tunnels {
-            if now.duration_since(tunnel.last_activity) > idle_timeout {
+            if saturating_elapsed_since(now, tunnel.last_activity) > idle_timeout {
                 to_remove.push(tunnel_id.clone());
             }
         }
@@ -472,17 +543,6 @@ fn encode_connect_udp_datagram(context_id: u64, payload: &[u8]) -> Result<Vec<u8
     frame.extend_from_slice(&payload_len.to_be_bytes());
     frame.extend_from_slice(payload);
     Ok(frame)
-}
-
-fn average_duration(current_avg: Duration, new_value: Duration, count: u64) -> Duration {
-    if count <= 1 {
-        return new_value;
-    }
-
-    let avg_nanos = ((current_avg.as_nanos() * u128::from(count - 1)) + new_value.as_nanos())
-        .checked_div(u128::from(count))
-        .unwrap_or_default();
-    Duration::from_nanos(u64::try_from(avg_nanos).unwrap_or(u64::MAX))
 }
 
 /// Health status information for MASQUE proxy.

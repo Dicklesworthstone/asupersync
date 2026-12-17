@@ -3,12 +3,15 @@
 //! Provides ATP-over-TCP/TLS for maximum connectivity compatibility at the cost
 //! of performance. Includes head-of-line blocking warnings and diagnostic caveats.
 
-use super::super::{AdapterNegotiation, AdapterType, FeatureSupport, PerformanceCaveat};
+use super::{
+    AdapterClock, AdapterNegotiation, AdapterType, FeatureSupport, PerformanceCaveat,
+    SessionIdAllocator, saturating_elapsed_since, update_average_duration,
+};
 use crate::atp::object::ObjectId;
 use crate::error::{Error, ErrorKind, Result};
 use crate::types::TraceId;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque, hash_map::Entry};
 use std::time::{Duration, SystemTime};
 
 /// TCP/TLS fallback adapter configuration.
@@ -150,6 +153,10 @@ pub struct TcpTlsAdapter {
     config: TcpTlsConfig,
     /// Active connections
     connections: HashMap<String, TcpTlsConnection>,
+    /// Owned monotonic connection ID allocator independent of wall-clock time.
+    id_allocator: SessionIdAllocator,
+    /// Injectable observation clock for timestamps and durations.
+    clock: AdapterClock,
     /// Structured performance warnings emitted by the adapter.
     warnings: Vec<PerformanceWarning>,
     /// Adapter statistics
@@ -305,11 +312,23 @@ pub enum WarningValue {
 impl TcpTlsAdapter {
     /// Create new TCP/TLS adapter with configuration.
     pub fn new(config: TcpTlsConfig) -> Self {
+        Self::with_clock(config, SystemTime::now)
+    }
+
+    /// Create a TCP/TLS adapter with an injected observation clock.
+    pub fn with_clock<F>(config: TcpTlsConfig, clock: F) -> Self
+    where
+        F: Fn() -> SystemTime + Send + Sync + 'static,
+    {
+        let clock = AdapterClock::custom(clock);
+        let now = clock.now();
         Self {
             config,
             connections: HashMap::new(),
+            id_allocator: SessionIdAllocator::new(),
+            clock,
             warnings: Vec::new(),
-            stats: TcpTlsStats::new(),
+            stats: TcpTlsStats::new_at(now),
         }
     }
 
@@ -334,7 +353,7 @@ impl TcpTlsAdapter {
             downgrade_reasons: Vec::new(),
             performance_caveats,
             adapter_metadata: self.build_metadata(trace_id),
-            negotiated_at: SystemTime::now(),
+            negotiated_at: self.clock.now(),
         })
     }
 
@@ -343,16 +362,19 @@ impl TcpTlsAdapter {
         validate_tcptls_endpoint(endpoint)?;
         validate_tcptls_security_config(&self.config)?;
 
-        let connection_id = format!(
-            "tcptls-{}-{}",
-            object_id,
-            SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_millis()
-        );
+        let sequence = self.id_allocator.peek().ok_or_else(|| {
+            Error::new(ErrorKind::Internal)
+                .with_message("ATP TCP/TLS connection ID allocator exhausted")
+        })?;
+        let connection_id = format!("tcptls-{object_id}-{sequence:016x}");
 
-        let start_time = SystemTime::now();
+        if self.connections.contains_key(&connection_id) {
+            return Err(Error::new(ErrorKind::Internal).with_message(format!(
+                "ATP TCP/TLS connection ID collision for {connection_id}"
+            )));
+        }
+
+        let start_time = self.clock.now();
 
         let mut connection = TcpTlsConnection {
             connection_id: connection_id.clone(),
@@ -382,8 +404,31 @@ impl TcpTlsAdapter {
         connection.tls_info.cipher_suite = "TLS_AES_128_GCM_SHA256".to_string();
         connection.tls_info.alpn_protocol = Some("atp/1".to_string());
 
-        // Check performance thresholds and issue warnings
         let total_connect_time = tcp_delay + handshake_delay;
+
+        match self.connections.entry(connection_id.clone()) {
+            Entry::Occupied(_) => {
+                return Err(Error::new(ErrorKind::Internal).with_message(format!(
+                    "ATP TCP/TLS connection ID collision for {connection_id}"
+                )));
+            }
+            Entry::Vacant(vacant) => {
+                vacant.insert(connection);
+            }
+        }
+        self.id_allocator.commit(sequence);
+
+        // Update statistics only after collision-checked insertion succeeds.
+        self.stats.total_connections += 1;
+        self.stats.active_connections = self.connections.len() as u64;
+        self.stats.avg_connect_time = update_average_duration(
+            self.stats.avg_connect_time,
+            total_connect_time,
+            self.stats.total_connections,
+        );
+        self.stats.last_updated = self.clock.now();
+
+        // Check performance thresholds and issue warnings
         if total_connect_time
             > self
                 .config
@@ -394,28 +439,17 @@ impl TcpTlsAdapter {
             self.issue_performance_warning(
                 &connection_id,
                 WarningType::SlowConnection,
-                &connection,
+                total_connect_time,
             )
             .await;
         }
-
-        // Update statistics
-        self.stats.total_connections += 1;
-        self.stats.active_connections += 1;
-        self.stats.avg_connect_time = self.update_average_duration(
-            self.stats.avg_connect_time,
-            total_connect_time,
-            self.stats.total_connections,
-        );
-        self.stats.last_updated = SystemTime::now();
-
-        self.connections.insert(connection_id.clone(), connection);
 
         Ok(connection_id)
     }
 
     /// Send ATP frame over TCP/TLS connection.
     pub async fn send_frame(&mut self, connection_id: &str, data: &[u8]) -> Result<()> {
+        let start_time = self.clock.now();
         let connection = self
             .connections
             .get_mut(connection_id)
@@ -424,8 +458,6 @@ impl TcpTlsAdapter {
         if connection.state != ConnectionState::Ready {
             return Err(Error::new(ErrorKind::ConnectionLost));
         }
-
-        let start_time = SystemTime::now();
 
         let base_delay = estimate_frame_transmission_time(data.len());
         let hol_penalty = if data.len() > 64 * 1024 {
@@ -438,14 +470,13 @@ impl TcpTlsAdapter {
         let frame_time = base_delay + hol_penalty;
 
         // Update statistics
+        let activity_time = self.clock.now();
         connection.stats.bytes_sent += data.len() as u64;
         connection.outbound_frames.push_back(data.to_vec());
-        connection.last_activity = SystemTime::now();
+        connection.last_activity = activity_time;
 
         // Check for HOL blocking warning
-        let elapsed = SystemTime::now()
-            .duration_since(start_time)
-            .unwrap_or_default();
+        let elapsed = saturating_elapsed_since(self.clock.now(), start_time);
         let frame_time = frame_time.max(elapsed);
         if frame_time
             > self
@@ -463,6 +494,7 @@ impl TcpTlsAdapter {
 
     /// Receive ATP frame from TCP/TLS connection.
     pub async fn receive_frame(&mut self, connection_id: &str) -> Result<Vec<u8>> {
+        let now = self.clock.now();
         let connection = self
             .connections
             .get_mut(connection_id)
@@ -477,13 +509,14 @@ impl TcpTlsAdapter {
             .pop_front()
             .ok_or_else(|| Error::new(ErrorKind::ChannelEmpty))?;
         connection.stats.bytes_received += frame_data.len() as u64;
-        connection.last_activity = SystemTime::now();
+        connection.last_activity = now;
 
         Ok(frame_data)
     }
 
     /// Queue a frame received by the TCP/TLS transport for ATP consumers.
     pub fn queue_inbound_frame(&mut self, connection_id: &str, frame: Vec<u8>) -> Result<()> {
+        let now = self.clock.now();
         let connection = self
             .connections
             .get_mut(connection_id)
@@ -494,24 +527,37 @@ impl TcpTlsAdapter {
         }
 
         connection.inbound_frames.push_back(frame);
-        connection.last_activity = SystemTime::now();
+        connection.last_activity = now;
         Ok(())
     }
 
-    /// Close TCP/TLS connection.
+    /// Close a live TCP/TLS connection by its exact handle.
+    ///
+    /// Returns [`ErrorKind::ConnectionLost`] if the handle is unknown or was
+    /// already closed, preventing stale handles from closing a replacement
+    /// connection.
     pub async fn close_connection(&mut self, connection_id: &str) -> Result<()> {
-        if let Some(mut connection) = self.connections.remove(connection_id) {
-            connection.state = ConnectionState::Closing;
-            connection.state = ConnectionState::Closed;
+        let mut connection = self.connections.remove(connection_id).ok_or_else(|| {
+            Error::new(ErrorKind::ConnectionLost)
+                .with_message(format!("ATP TCP/TLS connection not found: {connection_id}"))
+        })?;
+        connection.state = ConnectionState::Closing;
+        connection.state = ConnectionState::Closed;
 
-            // Update statistics
-            if self.stats.active_connections > 0 {
-                self.stats.active_connections -= 1;
-            }
-            self.stats.last_updated = SystemTime::now();
-        }
+        self.stats.active_connections = self.connections.len() as u64;
+        self.stats.last_updated = self.clock.now();
 
         Ok(())
+    }
+
+    /// Inspect a live TCP/TLS connection by its handle.
+    pub fn connection(&self, connection_id: &str) -> Option<&TcpTlsConnection> {
+        self.connections.get(connection_id)
+    }
+
+    /// Number of currently live TCP/TLS connections.
+    pub fn active_connection_count(&self) -> usize {
+        self.connections.len()
     }
 
     /// Get adapter statistics.
@@ -569,7 +615,7 @@ impl TcpTlsAdapter {
         &mut self,
         connection_id: &str,
         warning_type: WarningType,
-        connection: &TcpTlsConnection,
+        total_connect_time: Duration,
     ) {
         if !self.config.fallback_config.enable_warnings {
             return;
@@ -577,13 +623,8 @@ impl TcpTlsAdapter {
 
         let warning = PerformanceWarning {
             warning_type,
-            message: format!(
-                "TCP/TLS adapter performance warning for connection {}",
-                connection_id
-            ),
-            measured_value: WarningValue::Duration(
-                connection.stats.connect_time + connection.stats.handshake_time,
-            ),
+            message: format!("TCP/TLS adapter performance warning for connection {connection_id}"),
+            measured_value: WarningValue::Duration(total_connect_time),
             threshold: WarningValue::Duration(
                 self.config
                     .fallback_config
@@ -593,7 +634,7 @@ impl TcpTlsAdapter {
             mitigation: Some(
                 "Consider using native QUIC or WebTransport for better performance".to_string(),
             ),
-            timestamp: SystemTime::now(),
+            timestamp: self.clock.now(),
         };
 
         self.warnings.push(warning);
@@ -608,10 +649,7 @@ impl TcpTlsAdapter {
 
         let warning = PerformanceWarning {
             warning_type: WarningType::HeadOfLineBlocking,
-            message: format!(
-                "Head-of-line blocking detected on connection {}",
-                connection_id
-            ),
+            message: format!("Head-of-line blocking detected on connection {connection_id}"),
             measured_value: WarningValue::Duration(frame_time),
             threshold: WarningValue::Duration(
                 self.config
@@ -623,28 +661,11 @@ impl TcpTlsAdapter {
                 "TCP fallback is subject to HOL blocking. Use native QUIC for multiplexed streams"
                     .to_string(),
             ),
-            timestamp: SystemTime::now(),
+            timestamp: self.clock.now(),
         };
 
         self.warnings.push(warning);
         self.stats.hol_blocking_warnings += 1;
-    }
-
-    /// Update average duration statistics.
-    fn update_average_duration(
-        &self,
-        current_avg: Duration,
-        new_value: Duration,
-        count: u64,
-    ) -> Duration {
-        if count <= 1 {
-            new_value
-        } else {
-            Duration::from_millis(
-                (current_avg.as_millis() as u64 * (count - 1) + new_value.as_millis() as u64)
-                    / count,
-            )
-        }
     }
 }
 
@@ -754,7 +775,7 @@ impl ConnectionStats {
 }
 
 impl TcpTlsStats {
-    fn new() -> Self {
+    fn new_at(now: SystemTime) -> Self {
         Self {
             total_connections: 0,
             active_connections: 0,
@@ -764,7 +785,7 @@ impl TcpTlsStats {
             hol_blocking_warnings: 0,
             avg_connect_time: Duration::from_millis(0),
             avg_handshake_time: Duration::from_millis(0),
-            last_updated: SystemTime::now(),
+            last_updated: now,
         }
     }
 }
