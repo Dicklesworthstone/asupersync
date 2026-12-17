@@ -3728,13 +3728,33 @@ impl RateLimiterRegistry {
     /// Create a new registry with a default policy.
     ///
     /// The default algorithm applies when a name is first created without an
-    /// explicit policy. Looking up an existing name retains its original policy.
+    /// explicit policy. For [`RateLimitAlgorithm::SlidingWindowLog`], the
+    /// effective default `period` is normalized to `window_size`. Looking up
+    /// an existing name retains its original policy.
     #[must_use]
-    pub fn new(default_policy: RateLimitPolicy) -> Self {
+    pub fn new(mut default_policy: RateLimitPolicy) -> Self {
+        if let RateLimitAlgorithm::SlidingWindowLog { window_size } = default_policy.algorithm {
+            default_policy.period = window_size;
+        }
         Self {
             limiters: RwLock::new(HashMap::with_capacity(8)),
             default_policy,
         }
+    }
+
+    /// Inspect the registry's effective default policy.
+    ///
+    /// For [`RateLimitAlgorithm::SlidingWindowLog`], `period` reflects the
+    /// configured `window_size`.
+    #[must_use]
+    pub fn default_policy(&self) -> &RateLimitPolicy {
+        &self.default_policy
+    }
+
+    /// Look up an existing named limiter without creating one.
+    #[must_use]
+    pub fn get(&self, name: &str) -> Option<Arc<RateLimiter>> {
+        self.limiters.read().get(name).map(Arc::clone)
     }
 
     fn named_policy(name: &str, mut policy: RateLimitPolicy) -> RateLimitPolicy {
@@ -3749,7 +3769,9 @@ impl RateLimiterRegistry {
     ///
     /// This is a lookup when the name exists, even if an explicit policy was
     /// used to register it. Inspect [`RateLimiter::policy`] or
-    /// [`Self::all_policies`] for the effective configuration.
+    /// [`Self::all_policies`] for the effective configuration, or use
+    /// [`Self::try_get_or_create`] when an incompatible existing registration
+    /// must be rejected.
     pub fn get_or_create(&self, name: &str) -> Arc<RateLimiter> {
         {
             let limiters = self.limiters.read();
@@ -3768,6 +3790,25 @@ impl RateLimiterRegistry {
                 )))
             })
             .clone()
+    }
+
+    /// Get or create a named budget using the default policy only if any
+    /// existing registration has an identical effective policy.
+    ///
+    /// Lookup, comparison, and insertion share one lock. A conflicting request
+    /// never creates a second limiter or changes the existing quota, metrics,
+    /// queue, or permit ownership.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RateLimitPolicyConflict`] with both effective policies if the
+    /// name is already registered with parameters incompatible with the
+    /// registry's default policy.
+    pub fn try_get_or_create(
+        &self,
+        name: &str,
+    ) -> Result<Arc<RateLimiter>, RateLimitPolicyConflict> {
+        self.try_get_or_create_with(name, self.default_policy.clone())
     }
 
     /// Get an existing named budget or create one with an explicit policy.
@@ -3868,6 +3909,7 @@ impl fmt::Debug for RateLimiterRegistry {
         let limiters = self.limiters.read();
         f.debug_struct("RateLimiterRegistry")
             .field("count", &limiters.len())
+            .field("default_policy", &self.default_policy)
             .finish_non_exhaustive()
     }
 }
