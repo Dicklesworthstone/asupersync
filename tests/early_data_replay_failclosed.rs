@@ -1,25 +1,23 @@
-//! br-asupersync-snv902: TLS 1.3 0-RTT early-data replay protection is
-//! enforced **fail-closed at acceptor build time**.
+//! br-asupersync-snv902 & FrankenOS §32.4 (#111): TLS 1.3 0-RTT early-data
+//! replay protection fail-closed construction contract.
 //!
-//! Per-request enforcement (`EarlyDataReplayProtection::
-//! validate_request_for_early_data`) is not yet wired into the server request
-//! pipeline (h1/h2/h3) and `TlsStream` exposes no early-data signal, so
-//! enabling 0-RTT for a strategy that needs per-request screening would be a
-//! phantom control — captured 0-RTT requests would be replayed and processed
-//! with no replay check. Until enforcement is wired, `build()` REFUSES to
-//! enable 0-RTT for `SafeMethodsOnly` / `IdempotencyKeys` / `NonceValidation`
-//! (and, per the pre-existing `ycuuwy` gate, for `None`). The only way to put
-//! 0-RTT on the wire is the explicit `UnprotectedForTesting` acknowledgment.
+//! Per-request enforcement is wired into the HTTP/1 server boundary via
+//! `TlsStream` byte-range provenance and `EarlyDataEnforcer`. Construction
+//! still fails closed whenever:
+//! - `EarlyDataReplayProtection::None` is combined with a non-zero cap (`ycuuwy`),
+//! - `IdempotencyKeys` or `NonceValidation` omits an `EarlyDataReplayStore` (`snv902`), or
+//! - the protocol range or crypto provider cannot support TLS 1.3 0-RTT.
 //!
-//! Public-API integration test: compiles the library with `cfg(test)` OFF, so
-//! it verifies the deployed posture through the same surface operators use and
-//! is immune to unrelated in-crate `#[cfg(test)]` churn.
+//! Safe default remains 0-RTT disabled (`max_early_data_size == 0`).
 
 #![cfg(feature = "tls")]
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use asupersync::tls::{
-    CertificateChain, EarlyDataReplayProtection, PrivateKey, TlsAcceptor, TlsAcceptorBuilder,
-    TlsError,
+    CertificateChain, EarlyDataReplayProtection, InMemoryIdempotencyStore, InMemoryNonceStore,
+    PrivateKey, TlsAcceptor, TlsAcceptorBuilder, TlsError,
 };
 
 // Self-signed localhost test cert/key (valid 2026-01-01 to 2036-01-01), shared
@@ -97,42 +95,90 @@ fn assert_refused_by(result: Result<TlsAcceptor, TlsError>, gate: &str, why: &st
 }
 
 #[test]
-fn zero_rtt_with_safe_methods_strategy_fails_closed() {
-    let result = builder()
+fn zero_rtt_with_safe_methods_strategy_builds_with_enforced_pipeline() {
+    let acceptor = builder()
         .with_early_data_replay_protection(EarlyDataReplayProtection::SafeMethodsOnly)
         .enable_early_data_with_protection(16384)
-        .build();
-    assert_refused_by(
-        result,
-        "asupersync-snv902",
-        "0-RTT with SafeMethodsOnly must fail closed until per-request enforcement is wired",
-    );
+        .build()
+        .expect("SafeMethodsOnly is self-contained and enforced at the HTTP/1 request boundary");
+    assert!(acceptor.early_data_enabled());
+    assert_eq!(acceptor.config().max_early_data_size, 16384);
 }
 
 #[test]
-fn zero_rtt_with_idempotency_keys_strategy_fails_closed() {
-    let result = builder()
+fn zero_rtt_with_idempotency_keys_requires_replay_store() {
+    let refused = builder()
         .with_early_data_replay_protection(EarlyDataReplayProtection::IdempotencyKeys)
         .enable_early_data_with_protection(8192)
         .build();
     assert_refused_by(
-        result,
+        refused,
         "asupersync-snv902",
-        "0-RTT with IdempotencyKeys must fail closed",
+        "0-RTT with IdempotencyKeys without a replay store must fail closed",
     );
+
+    let store = Arc::new(InMemoryIdempotencyStore::new(64, Duration::from_secs(60)));
+    let acceptor = builder()
+        .with_early_data_replay_protection(EarlyDataReplayProtection::IdempotencyKeys)
+        .with_early_data_replay_store(store)
+        .enable_early_data_with_protection(8192)
+        .build()
+        .expect("IdempotencyKeys with replay store must build");
+    assert!(acceptor.early_data_enabled());
 }
 
 #[test]
-fn zero_rtt_with_nonce_validation_strategy_fails_closed() {
-    let result = builder()
+fn zero_rtt_with_nonce_validation_requires_replay_store() {
+    let refused = builder()
         .with_early_data_replay_protection(EarlyDataReplayProtection::NonceValidation)
         .enable_early_data_with_protection(32768)
         .build();
     assert_refused_by(
-        result,
+        refused,
         "asupersync-snv902",
-        "0-RTT with NonceValidation must fail closed",
+        "0-RTT with NonceValidation without a replay store must fail closed",
     );
+
+    let store = Arc::new(InMemoryNonceStore::new(64, Duration::from_secs(60)));
+    let acceptor = builder()
+        .with_early_data_replay_protection(EarlyDataReplayProtection::NonceValidation)
+        .with_early_data_replay_store(store)
+        .enable_early_data_with_protection(32768)
+        .build()
+        .expect("NonceValidation with replay store must build");
+    assert!(acceptor.early_data_enabled());
+}
+
+#[test]
+fn zero_rtt_refuses_unsupported_protocol_ceiling_and_provider() {
+    let tls12_only = builder()
+        .max_protocol_version(rustls::ProtocolVersion::TLSv1_2)
+        .with_early_data_replay_protection(EarlyDataReplayProtection::SafeMethodsOnly)
+        .enable_early_data_with_protection(16384)
+        .build();
+    assert_refused_by(
+        tls12_only,
+        "TLS 1.3",
+        "TLS 1.2 ceiling cannot support TLS 1.3 0-RTT",
+    );
+
+    #[cfg(feature = "tls-ring")]
+    {
+        let mut provider = rustls::crypto::ring::default_provider();
+        provider
+            .cipher_suites
+            .retain(|suite| !matches!(suite, rustls::SupportedCipherSuite::Tls13(_)));
+        let no_tls13 = builder()
+            .crypto_provider(Arc::new(provider))
+            .with_early_data_replay_protection(EarlyDataReplayProtection::SafeMethodsOnly)
+            .enable_early_data_with_protection(16384)
+            .build();
+        assert_refused_by(
+            no_tls13,
+            "TLS 1.3 cipher suites",
+            "crypto provider without TLS 1.3 suites cannot support 0-RTT",
+        );
+    }
 }
 
 #[test]
@@ -150,9 +196,7 @@ fn zero_rtt_with_none_strategy_fails_closed() {
 }
 
 #[test]
-fn zero_rtt_unprotected_for_testing_is_the_only_build_path() {
-    // The explicit no-protection acknowledgment is the only way to actually
-    // put 0-RTT on the wire; it builds successfully (and logs a loud warning).
+fn zero_rtt_unprotected_for_testing_builds_with_warning() {
     let result = builder()
         .with_early_data_replay_protection(EarlyDataReplayProtection::UnprotectedForTesting)
         .enable_early_data_with_protection(16384)
@@ -166,9 +210,9 @@ fn zero_rtt_unprotected_for_testing_is_the_only_build_path() {
 #[test]
 fn default_acceptor_builds_with_zero_rtt_disabled() {
     // 0-RTT is off by default; no replay strategy is required and build succeeds.
-    let result = builder().build();
-    assert!(
-        result.is_ok(),
-        "default acceptor (0-RTT disabled) must build: {result:?}"
-    );
+    let acceptor = builder()
+        .build()
+        .expect("default acceptor (0-RTT disabled) must build");
+    assert!(!acceptor.early_data_enabled());
+    assert_eq!(acceptor.config().max_early_data_size, 0);
 }

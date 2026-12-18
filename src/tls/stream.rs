@@ -7,6 +7,8 @@
 mod channel_binding;
 
 #[cfg(feature = "tls")]
+use super::early_data::{EarlyDataProvenance, EarlyDataTrackerHandle};
+#[cfg(feature = "tls")]
 use super::error::TlsError;
 #[cfg(feature = "tls")]
 use crate::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -128,6 +130,17 @@ pub struct TlsStream<IO> {
     /// A fatal transport write error must not let callers retry accepted
     /// plaintext or receive a spurious successful flush/shutdown.
     write_error: Option<(io::ErrorKind, String)>,
+    /// Whether this server stream is allowed to capture TLS 1.3 0-RTT early data
+    /// from rustls and expose exact byte-range provenance to an enforcing caller.
+    early_data_enabled: bool,
+    /// Decrypted TLS 1.3 0-RTT early-data bytes drained from `ServerConnection::early_data()`
+    /// upon handshake completion, served strictly ahead of 1-RTT bytes so a single
+    /// `poll_read` never mixes 0-RTT and 1-RTT plaintext.
+    early_data_buf: Vec<u8>,
+    /// Read cursor inside `early_data_buf`.
+    early_data_offset: usize,
+    /// Trustworthy atomic provenance shared with the HTTP request boundary.
+    early_data_tracker: EarlyDataTrackerHandle,
 }
 
 /// Fallback `TlsStream` when TLS is disabled.
@@ -282,11 +295,25 @@ impl<IO> TlsStream<IO> {
             transport_needs_flush: false,
             read_error: None,
             write_error: None,
+            early_data_enabled: false,
+            early_data_buf: Vec::new(),
+            early_data_offset: 0,
+            early_data_tracker: EarlyDataTrackerHandle::new(),
         }
     }
 
-    /// Create a new server TLS stream.
+    /// Create a new server TLS stream (0-RTT disabled; `conn.reject_early_data()` already called).
     pub(crate) fn new_server(io: IO, conn: ServerConnection) -> Self {
+        Self::new_server_inner(io, conn, false)
+    }
+
+    /// Create a new server TLS stream that captures TLS 1.3 0-RTT early data with
+    /// exact byte-boundary provenance for an enforcing request pipeline.
+    pub(crate) fn new_server_with_early_data(io: IO, conn: ServerConnection) -> Self {
+        Self::new_server_inner(io, conn, true)
+    }
+
+    fn new_server_inner(io: IO, conn: ServerConnection, early_data_enabled: bool) -> Self {
         Self {
             io,
             conn: TlsConnection::Server(conn),
@@ -298,6 +325,71 @@ impl<IO> TlsStream<IO> {
             transport_needs_flush: false,
             read_error: None,
             write_error: None,
+            early_data_enabled,
+            early_data_buf: Vec::new(),
+            early_data_offset: 0,
+            early_data_tracker: EarlyDataTrackerHandle::new(),
+        }
+    }
+
+    /// Whether TLS 1.3 0-RTT early data was accepted during the handshake and
+    /// produced at least one early-data plaintext byte.
+    #[must_use]
+    pub fn received_early_data(&self) -> bool {
+        self.early_data_tracker.received_early_data()
+    }
+
+    /// Whether rustls accepted TLS 1.3 0-RTT early data on this connection.
+    #[must_use]
+    pub fn early_data_accepted(&self) -> bool {
+        self.early_data_tracker.early_data_accepted()
+    }
+
+    /// Exact number of TLS 1.3 0-RTT early-data plaintext bytes accepted prior
+    /// to `EndOfEarlyData` / handshake completion.
+    #[must_use]
+    pub fn early_data_bytes_total(&self) -> u64 {
+        self.early_data_tracker.early_data_bytes_total()
+    }
+
+    /// Cumulative plaintext bytes yielded via `AsyncRead::poll_read` so far.
+    #[must_use]
+    pub fn plaintext_bytes_read(&self) -> u64 {
+        self.early_data_tracker.plaintext_bytes_read()
+    }
+
+    /// Cloneable handle to this stream's trustworthy early-data byte-range tracker.
+    #[must_use]
+    pub fn early_data_tracker(&self) -> EarlyDataTrackerHandle {
+        self.early_data_tracker.clone()
+    }
+
+    /// Classify the exact half-open plaintext byte interval `[start, end)` on this stream.
+    #[must_use]
+    pub fn provenance_for_byte_range(&self, start: u64, end: u64) -> EarlyDataProvenance {
+        self.early_data_tracker.classify_byte_range(start, end)
+    }
+
+    /// Capture accepted 0-RTT early-data bytes from rustls at handshake completion.
+    fn capture_early_data_on_handshake_complete(&mut self) {
+        if !self.early_data_enabled {
+            return;
+        }
+        if let TlsConnection::Server(server) = &mut self.conn
+            && let Some(mut early_reader) = server.early_data()
+        {
+            let mut captured = Vec::new();
+            match io::Read::read_to_end(&mut early_reader, &mut captured) {
+                Ok(_) => {
+                    let total = captured.len() as u64;
+                    self.early_data_buf = captured;
+                    self.early_data_offset = 0;
+                    self.early_data_tracker.record_early_data_accepted(total);
+                }
+                Err(_) => {
+                    self.early_data_tracker.mark_ambiguous();
+                }
+            }
         }
     }
 
@@ -576,6 +668,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> TlsStream<IO> {
                 if write_would_block {
                     return Poll::Pending;
                 }
+                self.capture_early_data_on_handshake_complete();
                 self.handshake_completed = true;
                 self.state = TlsState::Ready;
                 #[cfg(feature = "tracing-integration")]
@@ -880,6 +973,24 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncRead for TlsStream<IO> {
             }
         }
 
+        // Deliver captured 0-RTT early data strictly ahead of post-handshake 1-RTT
+        // bytes without mixing the two in the same poll_read call.
+        if self.early_data_offset < self.early_data_buf.len() {
+            let remaining = &self.early_data_buf[self.early_data_offset..];
+            let n = remaining.len().min(buf.remaining());
+            buf.put_slice(&remaining[..n]);
+            self.early_data_offset += n;
+            self.early_data_tracker.record_plaintext_read(n as u64);
+            if self.early_data_offset == self.early_data_buf.len() {
+                self.early_data_buf.clear();
+                self.early_data_buf.shrink_to_fit();
+                self.early_data_offset = 0;
+            }
+            #[cfg(feature = "tracing-integration")]
+            trace!(bytes = n, "TLS 0-RTT early-data read");
+            return Poll::Ready(Ok(()));
+        }
+
         let mut steps = 0;
         loop {
             steps += 1;
@@ -893,6 +1004,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncRead for TlsStream<IO> {
                 Ok(n) => {
                     buf.advance(n);
                     if n > 0 {
+                        self.early_data_tracker.record_plaintext_read(n as u64);
                         #[cfg(feature = "tracing-integration")]
                         trace!(bytes = n, "TLS read");
                         return Poll::Ready(Ok(()));

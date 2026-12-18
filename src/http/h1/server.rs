@@ -25,6 +25,7 @@ use crate::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use crate::server::shutdown::{ShutdownPhase, ShutdownSignal};
 use crate::stream::Stream;
 use crate::time::{timeout, wall_now};
+use crate::tls::EarlyDataRequestGate;
 use crate::tracing_compat::{error, warn};
 use crate::types::{Budget, CancelKind};
 use crate::web::WebBodyDiagnostic;
@@ -716,6 +717,32 @@ fn single_host_header_value(headers: &[(String, String)]) -> Result<Option<&str>
     Ok(host_value)
 }
 
+/// Build the fail-closed HTTP/1 refusal response for a rejected 0-RTT early-data request.
+fn early_data_rejection_response(
+    version: Version,
+    method: &Method,
+    rejection: &crate::tls::EarlyDataRejection,
+) -> Response {
+    let mut response = Response {
+        status: rejection.status,
+        reason: rejection.reason_phrase.to_string(),
+        version,
+        headers: vec![
+            (
+                "content-type".to_string(),
+                "text/plain; charset=utf-8".to_string(),
+            ),
+            ("connection".to_string(), "close".to_string()),
+        ],
+        body: rejection.message.as_bytes().to_vec(),
+        trailers: Vec::new(),
+    };
+    if *method == Method::Head {
+        suppress_response_body_for_head(&mut response);
+    }
+    response
+}
+
 /// br-asupersync-scxixg: validate the request's `Host` header against
 /// the host policy. Returns `Ok(())` if validation passes; `Err(HostRejection)`
 /// on failure with RFC 9112 §3.2 (400 Bad Request for missing/multiple/invalid)
@@ -1181,6 +1208,7 @@ pub struct Http1Server<F> {
     shutdown_signal: Option<ShutdownSignal>,
     in_flight_requests: Option<Arc<AtomicUsize>>,
     body_budget: Option<Arc<BodyBudget>>,
+    early_data_gate: Option<EarlyDataRequestGate>,
 }
 
 impl<F, Fut> Http1Server<F>
@@ -1215,6 +1243,7 @@ where
             shutdown_signal: None,
             in_flight_requests: None,
             body_budget: None,
+            early_data_gate: None,
         }
     }
 
@@ -1226,6 +1255,7 @@ where
             shutdown_signal: None,
             in_flight_requests: None,
             body_budget: None,
+            early_data_gate: None,
         }
     }
 
@@ -1254,6 +1284,14 @@ where
 
     pub(super) fn with_body_budget(mut self, budget: Arc<BodyBudget>) -> Self {
         self.body_budget = Some(budget);
+        self
+    }
+
+    /// Attach a per-connection TLS 1.3 0-RTT early-data request gate invoked
+    /// before any application handler dispatch.
+    #[must_use]
+    pub fn with_early_data_gate(mut self, gate: Option<EarlyDataRequestGate>) -> Self {
+        self.early_data_gate = gate;
         self
     }
 
@@ -1505,6 +1543,11 @@ where
 
             state.phase = ConnectionPhase::Reading;
 
+            let req_start_offset = self
+                .early_data_gate
+                .as_ref()
+                .map(|gate| gate.current_consumed_offset(framed.read_buffer().len()));
+
             let Some(read_outcome) = self
                 .read_next(&mut framed, &state, connection_owner.as_ref())
                 .await
@@ -1604,6 +1647,23 @@ where
                 state.requests_served += 1;
                 state.phase = ConnectionPhase::Closing;
                 break;
+            }
+
+            if let Some(gate) = &self.early_data_gate {
+                let req_end_offset = gate.current_consumed_offset(framed.read_buffer().len());
+                let provenance = gate.classify_request(req_start_offset.flatten(), req_end_offset);
+                if let Err(rejection) =
+                    gate.screen_request(req.method.as_str(), &req.headers, provenance)
+                {
+                    state.phase = ConnectionPhase::Writing;
+                    let reject_resp =
+                        early_data_rejection_response(req.version, &req.method, &rejection);
+                    framed.send(reject_resp)?;
+                    response_write.flush_framed(&mut framed).await?;
+                    state.requests_served += 1;
+                    state.phase = ConnectionPhase::Closing;
+                    break;
+                }
             }
 
             let expectation_action = classify_expectation(&req);
@@ -1946,6 +2006,7 @@ pub struct Http1StreamingServer<F> {
     config: Http1StreamingConfig,
     shutdown_signal: Option<ShutdownSignal>,
     in_flight_requests: Option<Arc<AtomicUsize>>,
+    early_data_gate: Option<EarlyDataRequestGate>,
 }
 
 /// Head-only admission is complete before either executor creates a body.
@@ -2068,6 +2129,7 @@ impl<F> Http1StreamingServer<F> {
             config: config.into(),
             shutdown_signal: None,
             in_flight_requests: None,
+            early_data_gate: None,
         }
     }
 
@@ -2086,6 +2148,7 @@ impl<F> Http1StreamingServer<F> {
             config: config.into(),
             shutdown_signal: None,
             in_flight_requests: None,
+            early_data_gate: None,
         }
     }
 
@@ -2100,6 +2163,14 @@ impl<F> Http1StreamingServer<F> {
     #[must_use]
     pub fn with_in_flight_requests(mut self, counter: Arc<AtomicUsize>) -> Self {
         self.in_flight_requests = Some(counter);
+        self
+    }
+
+    /// Attaches a per-connection TLS 1.3 0-RTT early-data request gate invoked
+    /// before any application handler dispatch.
+    #[must_use]
+    pub fn with_early_data_gate(mut self, gate: Option<EarlyDataRequestGate>) -> Self {
+        self.early_data_gate = gate;
         self
     }
 }
@@ -2121,6 +2192,7 @@ where
             config: config.into(),
             shutdown_signal: None,
             in_flight_requests: None,
+            early_data_gate: None,
         }
     }
 
@@ -2182,6 +2254,10 @@ where
             }
 
             state.phase = ConnectionPhase::Reading;
+            let head_start_offset = self
+                .early_data_gate
+                .as_ref()
+                .map(|gate| gate.current_consumed_offset(read_buffer.len()));
             let head_and_body = match read_streaming_request_head(
                 cx,
                 &mut io,
@@ -2238,6 +2314,28 @@ where
                 state.requests_served += 1;
                 state.phase = ConnectionPhase::Closing;
                 break;
+            }
+
+            if let Some(gate) = &self.early_data_gate {
+                let head_end_offset = gate.current_consumed_offset(read_buffer.len());
+                let provenance = gate.classify_streaming_head(
+                    head_start_offset.flatten(),
+                    head_end_offset,
+                    !body_kind.is_empty(),
+                );
+                if let Err(rejection) =
+                    gate.screen_request(head.method.as_str(), &head.headers, provenance)
+                {
+                    let response =
+                        early_data_rejection_response(head.version, &head.method, &rejection);
+                    state.phase = ConnectionPhase::Writing;
+                    response_write
+                        .write_streaming_response(cx, &mut io, response)
+                        .await?;
+                    state.requests_served += 1;
+                    state.phase = ConnectionPhase::Closing;
+                    break;
+                }
             }
 
             let expectation = classify_expectation_from_parts(head.version, &head.headers);
@@ -2519,6 +2617,7 @@ impl<F> Http1StreamingServer<F> {
             self.config,
             self.shutdown_signal,
             self.in_flight_requests,
+            self.early_data_gate,
             ProducedResponsePolicy::Sse,
         )
         .await
@@ -2559,6 +2658,7 @@ impl<F> Http1StreamingServer<F> {
             self.config,
             self.shutdown_signal,
             self.in_flight_requests,
+            self.early_data_gate,
             ProducedResponsePolicy::Generic,
         )
         .await
@@ -2619,6 +2719,7 @@ impl<F> Http1StreamingServer<F> {
             self.config,
             self.shutdown_signal,
             self.in_flight_requests,
+            self.early_data_gate,
             ProducedResponsePolicy::Generic,
             true,
             move |handler, io, buffer, execution| {
@@ -2677,6 +2778,7 @@ impl<F> Http1StreamingServer<F> {
             self.config,
             self.shutdown_signal,
             self.in_flight_requests,
+            self.early_data_gate,
             ProducedResponsePolicy::Sse,
             true,
             move |handler, io, buffer, execution| {
@@ -2791,6 +2893,7 @@ async fn serve_produced_connection<F, Fut, T>(
     config: Http1StreamingConfig,
     shutdown_signal: Option<ShutdownSignal>,
     in_flight_requests: Option<Arc<AtomicUsize>>,
+    early_data_gate: Option<EarlyDataRequestGate>,
     policy: ProducedResponsePolicy,
 ) -> Result<ConnectionState, HttpError>
 where
@@ -2806,6 +2909,7 @@ where
         config,
         shutdown_signal,
         in_flight_requests,
+        early_data_gate,
         policy,
         false,
         execute_legacy_produced::<F, Fut, T>,
@@ -2822,6 +2926,7 @@ async fn serve_produced_connection_using<F, Fut, T, Execute, Execution>(
     config: Http1StreamingConfig,
     shutdown_signal: Option<ShutdownSignal>,
     in_flight_requests: Option<Arc<AtomicUsize>>,
+    early_data_gate: Option<EarlyDataRequestGate>,
     policy: ProducedResponsePolicy,
     owned: bool,
     execute: Execute,
@@ -2851,6 +2956,9 @@ where
     }
 
     state.phase = ConnectionPhase::Reading;
+    let head_start_offset = early_data_gate
+        .as_ref()
+        .map(|gate| gate.current_consumed_offset(read_buffer.len()));
     let head_and_body = match read_streaming_request_head(
         cx,
         &mut io,
@@ -2913,6 +3021,27 @@ where
         state.phase = ConnectionPhase::Closing;
         let _ = response_write.close_transport(&mut io).await;
         return Ok(state);
+    }
+
+    if let Some(gate) = &early_data_gate {
+        let head_end_offset = gate.current_consumed_offset(read_buffer.len());
+        let provenance = gate.classify_streaming_head(
+            head_start_offset.flatten(),
+            head_end_offset,
+            !body_kind.is_empty(),
+        );
+        if let Err(rejection) = gate.screen_request(head.method.as_str(), &head.headers, provenance)
+        {
+            let response = early_data_rejection_response(head.version, &head.method, &rejection);
+            state.phase = ConnectionPhase::Writing;
+            response_write
+                .write_streaming_response(cx, &mut io, response)
+                .await?;
+            state.requests_served = 1;
+            state.phase = ConnectionPhase::Closing;
+            let _ = response_write.close_transport(&mut io).await;
+            return Ok(state);
+        }
     }
 
     let expectation = classify_expectation_from_parts(head.version, &head.headers);

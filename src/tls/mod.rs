@@ -74,6 +74,7 @@ mod channel_binding;
 mod connector;
 #[cfg(feature = "tls")]
 pub(crate) mod der_min;
+mod early_data;
 mod error;
 #[cfg(feature = "tls")]
 mod handshake;
@@ -97,6 +98,13 @@ pub use acceptor::EarlyDataReplayProtection;
 pub use acceptor::TlsCertificates;
 pub use acceptor::{ClientAuth, TlsAcceptor, TlsAcceptorBuilder};
 pub use connector::{TlsConnector, TlsConnectorBuilder};
+pub use early_data::{
+    DEFAULT_AUDIT_LOG_CAPACITY, DEFAULT_EARLY_DATA_NONCE_HEADER, DEFAULT_IDEMPOTENCY_KEY_HEADER,
+    EarlyDataAuditEvent, EarlyDataAuditLog, EarlyDataAuditSnapshot, EarlyDataDecisionKind,
+    EarlyDataEnforcer, EarlyDataProvenance, EarlyDataRejection, EarlyDataReplayCheck,
+    EarlyDataReplayStore, EarlyDataRequestGate, EarlyDataStoreError, EarlyDataTrackerHandle,
+    InMemoryIdempotencyStore, InMemoryNonceStore, MAX_AUDIT_LOG_CAPACITY,
+};
 pub use error::TlsError;
 pub use stream::TlsStream;
 pub use types::{

@@ -774,7 +774,7 @@ where
                     .spawn(move |connection_cx| async move {
                         let _guard = guard;
                         let peer_addr = stream.peer_addr();
-                        let Some(stream) = accept_http1_tls(
+                        let Some((stream, early_data_gate)) = accept_http1_tls(
                             stream,
                             acceptor,
                             config.idle_timeout,
@@ -790,7 +790,8 @@ where
                             config,
                         )
                         .with_shutdown_signal(shutdown)
-                        .with_in_flight_requests(in_flight);
+                        .with_in_flight_requests(in_flight)
+                        .with_early_data_gate(early_data_gate);
                         if let Err(error) = server
                             .serve_owned_with_peer_addr(&connection_cx, stream, peer_addr)
                             .await
@@ -879,7 +880,7 @@ where
                     .spawn(move |connection_cx| async move {
                         let _guard = guard;
                         let peer_addr = stream.peer_addr();
-                        let Some(stream) = accept_http1_tls(
+                        let Some((stream, early_data_gate)) = accept_http1_tls(
                             stream,
                             acceptor,
                             config.idle_timeout,
@@ -895,7 +896,8 @@ where
                             config,
                         )
                         .with_shutdown_signal(shutdown)
-                        .with_in_flight_requests(in_flight);
+                        .with_in_flight_requests(in_flight)
+                        .with_early_data_gate(early_data_gate);
                         if let Err(error) = server
                             .serve_sse_owned_with_peer_addr(&connection_cx, stream, peer_addr)
                             .await
@@ -1381,7 +1383,7 @@ where
                     .spawn(move |connection_cx| async move {
                         let _guard = guard;
                         let peer_addr = stream.peer_addr();
-                        let Some(stream) = accept_http1_tls(
+                        let Some((stream, early_data_gate)) = accept_http1_tls(
                             stream,
                             acceptor,
                             config.idle_timeout,
@@ -1397,7 +1399,8 @@ where
                             config,
                         )
                         .with_shutdown_signal(shutdown)
-                        .with_in_flight_requests(in_flight);
+                        .with_in_flight_requests(in_flight)
+                        .with_early_data_gate(early_data_gate);
                         if let Err(error) = server
                             .serve_produced_owned_with_peer_addr(&connection_cx, stream, peer_addr)
                             .await
@@ -2243,7 +2246,7 @@ where
     let handle = runtime.try_spawn(async move {
         let _guard = guard;
         let peer_addr = stream.peer_addr();
-        let Some(tls_stream) = accept_http1_tls(
+        let Some((tls_stream, early_data_gate)) = accept_http1_tls(
             stream,
             acceptor,
             config.idle_timeout,
@@ -2258,7 +2261,8 @@ where
         let server = Http1Server::with_config_upgradeable(move |req| handler(req), config)
             .with_shutdown_signal(shutdown_signal.clone())
             .with_in_flight_requests(in_flight_requests)
-            .with_body_budget(body_budget);
+            .with_body_budget(body_budget)
+            .with_early_data_gate(early_data_gate);
         // `wss://`: upgrade actions made with `Http1Upgrade::new_any` run over
         // the TLS stream; TCP-typed ones are refused before the `101`.
         serve_with_transport_upgrades(server, tls_stream, peer_addr, &shutdown_signal).await;
@@ -2267,6 +2271,11 @@ where
 }
 
 /// One handshake policy for both legacy and region-owned HTTPS listeners.
+///
+/// When `acceptor.early_data_enabled()` is true, accepts TLS 1.3 0-RTT via
+/// [`TlsAcceptor::accept_with_early_data`] and returns the paired
+/// [`crate::tls::EarlyDataRequestGate`] so the HTTP/1 server screens every
+/// request against trustworthy transport provenance before application dispatch.
 #[cfg(feature = "tls")]
 async fn accept_http1_tls(
     stream: H1Stream,
@@ -2274,7 +2283,10 @@ async fn accept_http1_tls(
     idle_timeout: Option<Duration>,
     shutdown_signal: &ShutdownSignal,
     owner: Option<Cx>,
-) -> Option<crate::tls::TlsStream<H1Stream>> {
+) -> Option<(
+    crate::tls::TlsStream<H1Stream>,
+    Option<crate::tls::EarlyDataRequestGate>,
+)> {
     let peer_addr = stream.peer_addr();
     // asupersync-hylbr1: the acceptor enforces its own timeout, if any.
     // Otherwise a silent TLS peer has the same bound as the first HTTP head.
@@ -2282,7 +2294,14 @@ async fn accept_http1_tls(
         Some(_) => None,
         None => idle_timeout,
     };
-    let handshake = acceptor.accept(stream);
+    let handshake_acceptor = acceptor.clone();
+    let handshake = async move {
+        if handshake_acceptor.early_data_enabled() {
+            handshake_acceptor.accept_with_early_data(stream).await
+        } else {
+            handshake_acceptor.accept(stream).await
+        }
+    };
     let mut handshake = core::pin::pin!(async move {
         match handshake_bound {
             Some(bound) => {
@@ -2325,7 +2344,8 @@ async fn accept_http1_tls(
         let _ = tls_stream.shutdown().await;
         return None;
     }
-    Some(tls_stream)
+    let gate = acceptor.early_data_request_gate(&tls_stream);
+    Some((tls_stream, gate))
 }
 
 #[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
@@ -2349,7 +2369,7 @@ async fn serve_owned_tls_connection<F, Fut, R>(
 
     let _guard = guard;
     let peer_addr = stream.peer_addr();
-    let Some(tls_stream) = accept_http1_tls(
+    let Some((tls_stream, early_data_gate)) = accept_http1_tls(
         stream,
         acceptor,
         config.idle_timeout,
@@ -2370,7 +2390,8 @@ async fn serve_owned_tls_connection<F, Fut, R>(
     let server = Http1Server::with_config_upgradeable(move |request| handler(request), config)
         .with_shutdown_signal(shutdown_signal.clone())
         .with_in_flight_requests(in_flight_requests)
-        .with_body_budget(body_budget);
+        .with_body_budget(body_budget)
+        .with_early_data_gate(early_data_gate);
     match server
         .serve_connection_using(
             tls_stream,

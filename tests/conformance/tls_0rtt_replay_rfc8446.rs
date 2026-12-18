@@ -566,18 +566,6 @@ fn psk_parameters_unobservable() -> String {
     )
 }
 
-fn early_data_delivery_unobservable() -> String {
-    format!(
-        "{NO_OBSERVABLE}: no early data reaches a server application. TlsAcceptor::accept \
-         rejects 0-RTT at the TLS layer on every connection (src/tls/acceptor.rs:504, \
-         br-asupersync-0n1dvh): TlsStream reads only the 1-RTT plaintext \
-         (src/tls/stream.rs:514), and EarlyDataReplayProtection::validate_request_for_early_data \
-         (src/tls/acceptor.rs:448) has no caller outside src/tls/acceptor.rs, so no server \
-         pipeline could screen requests that arrived as 0-RTT; build() refuses the strategies \
-         that would need it (src/tls/acceptor.rs:1343-1398)"
-    )
-}
-
 fn ticket_age_unobservable() -> String {
     format!(
         "{NO_OBSERVABLE}: the server's ticket-age window no longer decides anything visible. \
@@ -616,11 +604,14 @@ fn server_early_data_cap_unobservable() -> String {
 mod production {
     use super::Decision;
     use super::wire::{self, Hello};
+    use asupersync::http::h1::server::{HostPolicy, Http1Config, Http1Server};
+    use asupersync::http::h1::types::Response;
     use asupersync::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
     use asupersync::net::tcp::VirtualTcpStream;
     use asupersync::tls::{
-        Certificate, CertificateChain, EarlyDataReplayProtection, PrivateKey, TlsAcceptor,
-        TlsAcceptorBuilder, TlsConnector, TlsConnectorBuilder, TlsError, TlsStream,
+        Certificate, CertificateChain, EarlyDataDecisionKind, EarlyDataProvenance,
+        EarlyDataReplayProtection, InMemoryIdempotencyStore, InMemoryNonceStore, PrivateKey,
+        TlsAcceptor, TlsAcceptorBuilder, TlsConnector, TlsConnectorBuilder, TlsError, TlsStream,
     };
     use futures_lite::future::{block_on, zip};
     use rustls::client::{
@@ -630,12 +621,14 @@ mod production {
     use rustls::pki_types::ServerName;
     use rustls::server::{ProducesTickets, StoresServerSessions};
     use rustls::{NamedGroup, ProtocolVersion};
-    use std::io;
+    use std::io::{self, Read as _, Write as _};
     use std::net::SocketAddr;
     use std::panic::AssertUnwindSafe;
     use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
     use std::task::{Context, Poll};
+    use std::time::Duration;
 
     // Test CA, and a localhost server certificate it signed, valid until
     // 2036-05-26; the same material as tests/tls_conformance.rs.
@@ -755,20 +748,14 @@ Xg9lOuhkQdFEb9ak2cOw
         )
     }
 
-    /// TlsAcceptorBuilder::build refusal text for 0-RTT with a strategy whose
-    /// screening is not wired (src/tls/acceptor.rs:1047-1058).
-    fn unenforced_strategy_message(cap: u32, strategy: &str) -> String {
+    /// TlsAcceptorBuilder::build refusal text for 0-RTT stateful strategies
+    /// configured without an `EarlyDataReplayStore` (src/tls/acceptor.rs).
+    fn missing_replay_store_message(cap: u32, strategy: &str, requirement: &str) -> String {
         format!(
             "TLS 1.3 0-RTT enabled (max_bytes={cap}) with replay strategy \
-             {strategy}, but per-request replay enforcement is NOT wired into \
-             the server request pipeline: validate_request_for_early_data() \
-             has no production caller and TlsStream exposes no early-data \
-             signal, so early data would be accepted on the wire and \
-             processed WITHOUT any replay screening \u{2014} a false sense of \
-             protection. Until per-request enforcement is wired, either do \
-             not enable 0-RTT, or, for tests that explicitly accept NO replay \
-             protection, select EarlyDataReplayProtection::UnprotectedForTesting \
-             (asupersync-snv902)."
+             {strategy}, but no EarlyDataReplayStore was configured via \
+             with_early_data_replay_store(): cannot enforce {requirement} \
+             without replay state (asupersync-snv902)."
         )
     }
 
@@ -2082,21 +2069,18 @@ Xg9lOuhkQdFEb9ak2cOw
 
     /// TLS0RTT-SRV-02.
     pub(super) fn acceptor_refuses_unenforced_strategies(_lab: &Lab) -> Result<String, String> {
-        for (policy, cap, name) in [
-            (
-                EarlyDataReplayProtection::SafeMethodsOnly,
-                16_384,
-                "SafeMethodsOnly",
-            ),
+        for (policy, cap, name, requirement) in [
             (
                 EarlyDataReplayProtection::IdempotencyKeys,
                 8_192,
                 "IdempotencyKeys",
+                "duplicate-key rejection",
             ),
             (
                 EarlyDataReplayProtection::NonceValidation,
                 32_768,
                 "NonceValidation",
+                "anti-replay nonce validation",
             ),
         ] {
             let refused = server_builder()?
@@ -2105,17 +2089,280 @@ Xg9lOuhkQdFEb9ak2cOw
                 .build();
             expect_configuration_error(
                 refused,
-                &unenforced_strategy_message(cap, name),
-                &format!("0-RTT (cap {cap}) with {name}"),
+                &missing_replay_store_message(cap, name, requirement),
+                &format!("0-RTT (cap {cap}) with {name} without replay store"),
             )?;
         }
+
+        let tls12_refused = server_builder()?
+            .max_protocol_version(ProtocolVersion::TLSv1_2)
+            .with_early_data_replay_protection(EarlyDataReplayProtection::SafeMethodsOnly)
+            .enable_early_data_with_protection(16_384)
+            .build();
+        expect_configuration_error(
+            tls12_refused,
+            "TLS 1.3 0-RTT early data requires TLS 1.3, which is excluded by max_protocol_version",
+            "0-RTT with TLS 1.2 max protocol version",
+        )?;
+
+        let safe_methods = server_builder()?
+            .with_early_data_replay_protection(EarlyDataReplayProtection::SafeMethodsOnly)
+            .enable_early_data_with_protection(16_384)
+            .build()
+            .map_err(|e| format!("SafeMethodsOnly control failed: {e}"))?;
+        let idempotency = server_builder()?
+            .with_early_data_replay_protection(EarlyDataReplayProtection::IdempotencyKeys)
+            .with_early_data_replay_store(Arc::new(InMemoryIdempotencyStore::new(
+                64,
+                Duration::from_secs(60),
+            )))
+            .enable_early_data_with_protection(8_192)
+            .build()
+            .map_err(|e| format!("IdempotencyKeys + store control failed: {e}"))?;
+        let nonce = server_builder()?
+            .with_early_data_replay_protection(EarlyDataReplayProtection::NonceValidation)
+            .with_early_data_replay_store(Arc::new(InMemoryNonceStore::new(
+                64,
+                Duration::from_secs(60),
+            )))
+            .enable_early_data_with_protection(32_768)
+            .build()
+            .map_err(|e| format!("NonceValidation + store control failed: {e}"))?;
         let control = zero_rtt_acceptor().map_err(|e| format!("control: {e}"))?;
         Ok(format!(
-            "build() refused 0-RTT with SafeMethodsOnly (cap 16384), IdempotencyKeys (cap 8192) and \
-             NonceValidation (cap 32768) with the exact TlsError::Configuration text \
-             (asupersync-snv902); control: UnprotectedForTesting built with max_early_data_size {}",
+            "build() refused 0-RTT without replay store for IdempotencyKeys (cap 8192) and \
+             NonceValidation (cap 32768) with asupersync-snv902 and refused TLS 1.2 ceiling; \
+             controls built: SafeMethodsOnly={}, IdempotencyKeys+store={}, \
+             NonceValidation+store={}, UnprotectedForTesting={}",
+            safe_methods.config().max_early_data_size,
+            idempotency.config().max_early_data_size,
+            nonce.config().max_early_data_size,
             control.config().max_early_data_size
         ))
+    }
+
+    async fn drive_0rtt_http_client(
+        config: Arc<rustls::ClientConfig>,
+        mut io: VirtualTcpStream,
+        early_payload: Option<&[u8]>,
+        post_handshake_payload: Option<&[u8]>,
+    ) -> Result<(bool, String), String> {
+        let server_name = ServerName::try_from(SERVER_NAME.to_string())
+            .map_err(|e| format!("invalid server name: {e}"))?;
+        let mut conn = rustls::ClientConnection::new(config, server_name)
+            .map_err(|e| format!("client connection init failed: {e}"))?;
+
+        if let Some(early) = early_payload {
+            let mut writer = conn
+                .early_data()
+                .ok_or_else(|| "resumed client connection had no early_data writer".to_string())?;
+            writer
+                .write_all(early)
+                .map_err(|e| format!("writing 0-RTT early data failed: {e}"))?;
+        }
+
+        let mut post_written = post_handshake_payload.is_none();
+        let mut response = Vec::new();
+        let mut read_buf = [0u8; 4096];
+
+        loop {
+            while conn.wants_write() {
+                let mut out = Vec::new();
+                conn.write_tls(&mut out)
+                    .map_err(|e| format!("client write_tls failed: {e}"))?;
+                if out.is_empty() {
+                    break;
+                }
+                io.write_all(&out)
+                    .await
+                    .map_err(|e| format!("client transport write failed: {e}"))?;
+                io.flush()
+                    .await
+                    .map_err(|e| format!("client transport flush failed: {e}"))?;
+            }
+
+            if !conn.is_handshaking() && !post_written {
+                if let Some(payload) = post_handshake_payload {
+                    conn.writer()
+                        .write_all(payload)
+                        .map_err(|e| format!("client 1-RTT write failed: {e}"))?;
+                }
+                post_written = true;
+                while conn.wants_write() {
+                    let mut out = Vec::new();
+                    conn.write_tls(&mut out)
+                        .map_err(|e| format!("client post-handshake write_tls failed: {e}"))?;
+                    if out.is_empty() {
+                        break;
+                    }
+                    io.write_all(&out).await.map_err(|e| {
+                        format!("client post-handshake transport write failed: {e}")
+                    })?;
+                    io.flush()
+                        .await
+                        .map_err(|e| format!("client post-handshake flush failed: {e}"))?;
+                }
+            }
+
+            let n = io
+                .read(&mut read_buf)
+                .await
+                .map_err(|e| format!("client transport read failed: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            let mut slice = &read_buf[..n];
+            while !slice.is_empty() {
+                let consumed = conn
+                    .read_tls(&mut slice)
+                    .map_err(|e| format!("client read_tls failed: {e}"))?;
+                if consumed == 0 {
+                    break;
+                }
+                conn.process_new_packets()
+                    .map_err(|e| format!("client process_new_packets failed: {e}"))?;
+            }
+            loop {
+                let mut plain = [0u8; 2048];
+                match conn.reader().read(&mut plain) {
+                    Ok(0) => break,
+                    Ok(read_n) => response.extend_from_slice(&plain[..read_n]),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+                    Err(e) => return Err(format!("client plaintext read failed: {e}")),
+                }
+            }
+        }
+
+        let response_text = String::from_utf8_lossy(&response).into_owned();
+        Ok((conn.is_early_data_accepted(), response_text))
+    }
+
+    /// TLS0RTT-SRV-05: real HTTP/1.1 server boundary receives accepted early
+    /// data marked as `EarlyData` and enforces the configured replay strategy
+    /// before dispatching the application handler.
+    pub(super) fn server_accepts_and_screens_early_data(_lab: &Lab) -> Result<String, String> {
+        let acceptor = server_builder()?
+            .with_early_data_replay_protection(EarlyDataReplayProtection::SafeMethodsOnly)
+            .enable_early_data_with_protection(EARLY_DATA_CAP)
+            .build()
+            .map_err(|e| format!("SafeMethodsOnly acceptor build failed: {e}"))?;
+        let ledger = Arc::new(TicketLedger::new(0));
+        let connector = recording_connector(&ledger, true)?;
+        let client_config = Arc::clone(connector.config());
+        let http_config =
+            Http1Config::default().host_policy(HostPolicy::AllowList(vec![SERVER_NAME.to_owned()]));
+        let handler_hits = Arc::new(AtomicUsize::new(0));
+
+        let run_exchange =
+            |early: Option<&[u8]>, post: Option<&[u8]>| -> Result<(bool, String), String> {
+                let (client_io, server_io) = virtual_pair();
+                let acceptor = acceptor.clone();
+                let http_config = http_config.clone();
+                let hits = Arc::clone(&handler_hits);
+                let client_config = Arc::clone(&client_config);
+                let server_fut = async move {
+                    let tls = acceptor
+                        .accept_with_early_data(server_io)
+                        .await
+                        .map_err(|e| format!("server accept_with_early_data failed: {e}"))?;
+                    let gate = acceptor.early_data_request_gate(&tls);
+                    let server = Http1Server::with_config(
+                        move |_req| {
+                            let hits = Arc::clone(&hits);
+                            async move {
+                                hits.fetch_add(1, Ordering::SeqCst);
+                                Response::new(200, "OK", b"handled".to_vec())
+                            }
+                        },
+                        http_config,
+                    )
+                    .with_early_data_gate(gate);
+                    server
+                        .serve(tls)
+                        .await
+                        .map_err(|e| format!("Http1Server serve failed: {e}"))?;
+                    Ok::<(), String>(())
+                };
+                let client_fut = drive_0rtt_http_client(client_config, client_io, early, post);
+                let (client_res, server_res) = block_on(zip(client_fut, server_fut));
+                server_res?;
+                client_res
+            };
+
+        // 1. Warm up over 1-RTT to obtain single-use 0-RTT tickets.
+        let (warmup_early, warmup_resp) = run_exchange(
+            None,
+            Some(b"GET /warmup HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+        )?;
+        if warmup_early || !warmup_resp.starts_with("HTTP/1.1 200 OK") {
+            return Err(format!(
+                "warmup failed: early_accepted={warmup_early}, resp={warmup_resp:?}"
+            ));
+        }
+        if handler_hits.load(Ordering::SeqCst) != 1 {
+            return Err("warmup did not invoke handler once".to_string());
+        }
+
+        // 2. Permitted safe 0-RTT GET is accepted and dispatched.
+        let (get_early, get_resp) = run_exchange(
+            Some(b"GET /early-ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+            None,
+        )?;
+        if !get_early || !get_resp.starts_with("HTTP/1.1 200 OK") {
+            return Err(format!(
+                "0-RTT GET failed: early_accepted={get_early}, resp={get_resp:?}"
+            ));
+        }
+        if handler_hits.load(Ordering::SeqCst) != 2 {
+            return Err("0-RTT GET did not reach handler".to_string());
+        }
+
+        // 3. Prohibited unsafe 0-RTT POST is accepted at TLS but refused with
+        // 425 Too Early before handler dispatch.
+        let (post_early, post_resp) = run_exchange(
+            Some(
+                b"POST /early-mutate HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody",
+            ),
+            None,
+        )?;
+        if !post_early || !post_resp.starts_with("HTTP/1.1 425 Too Early") {
+            return Err(format!(
+                "0-RTT POST was not refused with 425 Too Early: early_accepted={post_early}, resp={post_resp:?}"
+            ));
+        }
+        if handler_hits.load(Ordering::SeqCst) != 2 {
+            return Err(format!(
+                "prohibited 0-RTT POST triggered application dispatch (hits={})",
+                handler_hits.load(Ordering::SeqCst)
+            ));
+        }
+
+        let snapshot = acceptor.early_data_audit_log().snapshot();
+        let saw_admitted_early_get = snapshot.events.iter().any(|ev| {
+            ev.method == "GET"
+                && ev.provenance == EarlyDataProvenance::EarlyData
+                && ev.decision == EarlyDataDecisionKind::AdmittedEarlyData
+        });
+        let saw_refused_early_post = snapshot.events.iter().any(|ev| {
+            ev.method == "POST"
+                && ev.provenance == EarlyDataProvenance::EarlyData
+                && ev.decision == EarlyDataDecisionKind::RefusedUnsafeMethod
+                && ev.http_status == Some(425)
+        });
+        if !saw_admitted_early_get || !saw_refused_early_post {
+            return Err(format!(
+                "audit log missing expected 0-RTT provenance records: {:?}",
+                snapshot.events
+            ));
+        }
+
+        Ok(
+            "real Http1Server + TlsAcceptor::accept_with_early_data received 0-RTT early data \
+             with EarlyDataProvenance::EarlyData, admitted safe 0-RTT GET (200 OK), and refused \
+             unsafe 0-RTT POST (425 Too Early) before application dispatch"
+                .to_string(),
+        )
     }
 
     /// TLS0RTT-SRV-03 (br-asupersync-0n1dvh). Before the fix the server
@@ -2431,6 +2678,7 @@ mod production {
         acceptor_requires_replay_strategy,
         acceptor_refuses_unenforced_strategies,
         fresh_ticket_zero_rtt_rejected,
+        server_accepts_and_screens_early_data,
         ticket_advertises_configured_cap,
         disabled_acceptor_issues_no_early_data,
         builder_cap_wiring,
@@ -2636,7 +2884,7 @@ fn requirements() -> Vec<Requirement> {
         Requirement {
             id: "TLS0RTT-SRV-02",
             rfc_section: "RFC 8446 §8, Appendix E.5",
-            description: "TlsAcceptorBuilder::build refuses 0-RTT for SafeMethodsOnly, IdempotencyKeys and NonceValidation, whose per-request screening is not wired",
+            description: "TlsAcceptorBuilder::build refuses 0-RTT for IdempotencyKeys and NonceValidation without an EarlyDataReplayStore, and refuses 0-RTT when TLS 1.3 is excluded",
             category: ServerReplayRejection,
             level: Must,
             polarity: Refuses,
@@ -2667,7 +2915,7 @@ fn requirements() -> Vec<Requirement> {
             category: ServerReplayRejection,
             level: Must,
             polarity: Conforms,
-            check: Unobservable(early_data_delivery_unobservable),
+            check: Production(production::server_accepts_and_screens_early_data),
         },
         Requirement {
             id: "TLS0RTT-EDL-01",
@@ -2826,12 +3074,11 @@ mod tests {
 
     /// The requirements no production observable can decide. Moving one out
     /// of this set needs a production observable for it.
-    const UNOBSERVABLE: [&str; 7] = [
+    const UNOBSERVABLE: [&str; 6] = [
         "TLS0RTT-AGE-01",
         "TLS0RTT-AGE-02",
         "TLS0RTT-FRESH-02",
         "TLS0RTT-SRV-04",
-        "TLS0RTT-SRV-05",
         "TLS0RTT-EDL-04",
         "TLS0RTT-EDL-05",
     ];

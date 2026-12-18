@@ -1620,64 +1620,122 @@ fn test_early_data_requires_replay_protection() {
 
 #[cfg(feature = "tls")]
 #[test]
-fn test_early_data_with_safe_methods_rejected_until_enforcement_wired() {
+fn test_early_data_with_safe_methods_builds_with_enforced_pipeline() {
     let chain = CertificateChain::from_pem(TEST_CERT_PEM).unwrap();
     let key = PrivateKey::from_pem(TEST_KEY_PEM).unwrap();
 
-    let result = TlsAcceptorBuilder::new(chain, key)
+    let acceptor = TlsAcceptorBuilder::new(chain, key)
         .with_early_data_replay_protection(EarlyDataReplayProtection::SafeMethodsOnly)
         .enable_early_data_with_protection(16384)
-        .build();
+        .build()
+        .expect("SafeMethodsOnly is self-contained and enforced before HTTP dispatch");
 
-    // br-asupersync-snv902: SafeMethodsOnly only protects when
-    // validate_request_for_early_data() runs per request, which is not
-    // wired into the server pipeline. Building 0-RTT here would be a
-    // phantom control, so build() must fail closed.
-    assert!(
-        result.is_err(),
-        "0-RTT with SafeMethodsOnly must fail closed until per-request \
-             enforcement is wired (asupersync-snv902): {result:?}"
-    );
+    assert_eq!(acceptor.config.max_early_data_size, 16384);
+    assert!(acceptor.early_data_enabled());
+    assert!(matches!(
+        acceptor.early_data_replay_protection(),
+        EarlyDataReplayProtection::SafeMethodsOnly
+    ));
 }
 
 #[cfg(feature = "tls")]
 #[test]
-fn test_early_data_with_idempotency_rejected_until_enforcement_wired() {
+fn test_early_data_with_idempotency_requires_replay_store() {
     let chain = CertificateChain::from_pem(TEST_CERT_PEM).unwrap();
     let key = PrivateKey::from_pem(TEST_KEY_PEM).unwrap();
 
-    let result = TlsAcceptorBuilder::new(chain, key)
+    // Missing replay store must still fail closed at build time.
+    let result = TlsAcceptorBuilder::new(chain.clone(), key.clone())
         .with_early_data_replay_protection(EarlyDataReplayProtection::IdempotencyKeys)
         .enable_early_data_with_protection(8192)
         .build();
 
-    // br-asupersync-snv902: idempotency-key enforcement is per-request and
-    // unwired; 0-RTT must fail closed at build.
     assert!(
-        result.is_err(),
-        "0-RTT with IdempotencyKeys must fail closed until per-request \
-             enforcement is wired (asupersync-snv902): {result:?}"
+        matches!(result, Err(TlsError::Configuration(ref msg)) if msg.contains("asupersync-snv902")),
+        "0-RTT with IdempotencyKeys without a replay store must fail closed: {result:?}"
     );
+
+    // With an explicit replay store, build succeeds and enables 0-RTT enforcement.
+    let store = Arc::new(super::super::InMemoryIdempotencyStore::new(
+        64,
+        std::time::Duration::from_secs(60),
+    ));
+    let acceptor = TlsAcceptorBuilder::new(chain, key)
+        .with_early_data_replay_protection(EarlyDataReplayProtection::IdempotencyKeys)
+        .with_early_data_replay_store(store)
+        .enable_early_data_with_protection(8192)
+        .build()
+        .expect("IdempotencyKeys with replay store must build");
+    assert_eq!(acceptor.config.max_early_data_size, 8192);
+    assert!(acceptor.early_data_enabled());
 }
 
 #[cfg(feature = "tls")]
 #[test]
-fn test_early_data_with_nonce_rejected_until_enforcement_wired() {
+fn test_early_data_with_nonce_requires_replay_store() {
     let chain = CertificateChain::from_pem(TEST_CERT_PEM).unwrap();
     let key = PrivateKey::from_pem(TEST_KEY_PEM).unwrap();
 
-    let result = TlsAcceptorBuilder::new(chain, key)
+    // Missing replay store must still fail closed at build time.
+    let result = TlsAcceptorBuilder::new(chain.clone(), key.clone())
         .with_early_data_replay_protection(EarlyDataReplayProtection::NonceValidation)
         .enable_early_data_with_protection(32768)
         .build();
 
-    // br-asupersync-snv902: nonce validation is per-request and unwired;
-    // 0-RTT must fail closed at build.
     assert!(
-        result.is_err(),
-        "0-RTT with NonceValidation must fail closed until per-request \
-             enforcement is wired (asupersync-snv902): {result:?}"
+        matches!(result, Err(TlsError::Configuration(ref msg)) if msg.contains("asupersync-snv902")),
+        "0-RTT with NonceValidation without a replay store must fail closed: {result:?}"
     );
+
+    // With an explicit nonce store, build succeeds and enables 0-RTT enforcement.
+    let store = Arc::new(super::super::InMemoryNonceStore::new(
+        64,
+        std::time::Duration::from_secs(60),
+    ));
+    let acceptor = TlsAcceptorBuilder::new(chain, key)
+        .with_early_data_replay_protection(EarlyDataReplayProtection::NonceValidation)
+        .with_early_data_replay_store(store)
+        .enable_early_data_with_protection(32768)
+        .build()
+        .expect("NonceValidation with replay store must build");
+    assert_eq!(acceptor.config.max_early_data_size, 32768);
+    assert!(acceptor.early_data_enabled());
+}
+
+#[cfg(feature = "tls")]
+#[test]
+fn test_early_data_refuses_tls12_only_and_non_tls13_providers() {
+    let chain = CertificateChain::from_pem(TEST_CERT_PEM).unwrap();
+    let key = PrivateKey::from_pem(TEST_KEY_PEM).unwrap();
+
+    // TLS 1.2-only protocol ceiling cannot support TLS 1.3 0-RTT.
+    let tls12_only = TlsAcceptorBuilder::new(chain.clone(), key.clone())
+        .max_protocol_version(rustls::ProtocolVersion::TLSv1_2)
+        .with_early_data_replay_protection(EarlyDataReplayProtection::SafeMethodsOnly)
+        .enable_early_data_with_protection(16384)
+        .build();
+    assert!(
+        matches!(tls12_only, Err(TlsError::Configuration(ref msg)) if msg.contains("TLS 1.3")),
+        "TLS 1.2-only acceptor must refuse 0-RTT: {tls12_only:?}"
+    );
+
+    // Custom crypto provider stripped of all TLS 1.3 cipher suites must refuse 0-RTT.
+    #[cfg(feature = "tls-ring")]
+    {
+        let mut tls12_provider = rustls::crypto::ring::default_provider();
+        tls12_provider
+            .cipher_suites
+            .retain(|suite| !matches!(suite, rustls::SupportedCipherSuite::Tls13(_)));
+        let no_tls13_provider = TlsAcceptorBuilder::new(chain, key)
+            .crypto_provider(Arc::new(tls12_provider))
+            .with_early_data_replay_protection(EarlyDataReplayProtection::SafeMethodsOnly)
+            .enable_early_data_with_protection(16384)
+            .build();
+        assert!(
+            matches!(no_tls13_provider, Err(TlsError::Configuration(ref msg)) if msg.contains("TLS 1.3 cipher suites")),
+            "provider without TLS 1.3 cipher suites must refuse 0-RTT: {no_tls13_provider:?}"
+        );
+    }
 }
 
 #[cfg(feature = "tls")]

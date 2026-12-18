@@ -3,6 +3,12 @@
 //! This module provides `TlsAcceptor` and `TlsAcceptorBuilder` for accepting
 //! TLS connections on the server side.
 
+#[cfg(feature = "tls")]
+use super::early_data::EarlyDataRequestGate;
+use super::early_data::{
+    DEFAULT_EARLY_DATA_NONCE_HEADER, DEFAULT_IDEMPOTENCY_KEY_HEADER, EarlyDataAuditLog,
+    EarlyDataEnforcer, EarlyDataReplayStore,
+};
 use super::error::TlsError;
 use super::stream::TlsStream;
 use super::types::{CertificateChain, PrivateKey, RootCertStore};
@@ -18,7 +24,6 @@ use std::collections::BTreeMap;
 #[cfg(feature = "tls")]
 use std::future::poll_fn;
 use std::path::Path;
-#[cfg(feature = "tls")]
 use std::sync::Arc;
 
 /// The error `accept` returns when `require_sni` refuses a client that sent
@@ -339,10 +344,21 @@ pub struct TlsAcceptor {
     /// this fix exists to close).
     #[cfg(feature = "tls")]
     sni_alpn_allow_list: Option<Arc<BTreeMap<String, Vec<Vec<u8>>>>>,
-    /// br-asupersync-ycuuwy — replay protection strategy for TLS 1.3
-    /// 0-RTT early data. `accept` rejects early data whatever it is
-    /// (br-asupersync-0n1dvh); it records the configured policy.
+    /// Replay protection strategy for TLS 1.3 0-RTT early data.
+    ///
+    /// Raw [`TlsAcceptor::accept`] always rejects early data so callers without
+    /// per-request screening never receive unscreened 0-RTT bytes. Enforcing
+    /// HTTP servers use [`TlsAcceptor::accept_with_early_data`] paired with
+    /// [`TlsAcceptor::early_data_request_gate`].
     early_data_replay_protection: EarlyDataReplayProtection,
+    /// Optional anti-replay store backing `IdempotencyKeys` and `NonceValidation`.
+    early_data_replay_store: Option<Arc<dyn EarlyDataReplayStore>>,
+    /// Bounded ring-buffer audit log recording early-data screening decisions.
+    early_data_audit_log: Arc<EarlyDataAuditLog>,
+    /// Lowercase HTTP header inspected for `IdempotencyKeys`.
+    early_data_idempotency_header: String,
+    /// Lowercase HTTP header inspected for `NonceValidation`.
+    early_data_nonce_header: String,
     #[cfg(not(feature = "tls"))]
     _marker: std::marker::PhantomData<()>,
 }
@@ -358,6 +374,10 @@ impl TlsAcceptor {
             require_sni: false,
             sni_alpn_allow_list: None,
             early_data_replay_protection: EarlyDataReplayProtection::None,
+            early_data_replay_store: None,
+            early_data_audit_log: Arc::new(EarlyDataAuditLog::default()),
+            early_data_idempotency_header: DEFAULT_IDEMPOTENCY_KEY_HEADER.to_string(),
+            early_data_nonce_header: DEFAULT_EARLY_DATA_NONCE_HEADER.to_string(),
         }
     }
 
@@ -392,23 +412,74 @@ impl TlsAcceptor {
         self.handshake_timeout
     }
 
-    /// Get the 0-RTT replay protection strategy.
-    ///
-    /// br-asupersync-ycuuwy: the configured policy. No request arrives as
-    /// 0-RTT through this acceptor today: `accept` rejects early data on
-    /// every connection (br-asupersync-0n1dvh). Callers that apply the
-    /// policy themselves, on another early-data path, can read it here.
+    /// Get the 0-RTT replay protection strategy configured on this acceptor.
     #[must_use]
     pub fn early_data_replay_protection(&self) -> &EarlyDataReplayProtection {
         &self.early_data_replay_protection
+    }
+
+    /// Whether TLS 1.3 0-RTT early data is enabled with an active replay protection strategy.
+    ///
+    /// Always `false` for the default acceptor and whenever `max_early_data_size == 0`
+    /// or the strategy is [`EarlyDataReplayProtection::None`].
+    #[must_use]
+    pub fn early_data_enabled(&self) -> bool {
+        #[cfg(feature = "tls")]
+        {
+            self.config.max_early_data_size > 0
+                && !matches!(
+                    self.early_data_replay_protection,
+                    EarlyDataReplayProtection::None
+                )
+        }
+        #[cfg(not(feature = "tls"))]
+        {
+            false
+        }
+    }
+
+    /// Access the bounded early-data audit log attached to this acceptor.
+    #[must_use]
+    pub fn early_data_audit_log(&self) -> &Arc<EarlyDataAuditLog> {
+        &self.early_data_audit_log
+    }
+
+    /// Build a per-request [`EarlyDataEnforcer`] matching this acceptor's policy,
+    /// replay store, headers, and bounded audit log.
+    #[must_use]
+    pub fn early_data_enforcer(&self) -> EarlyDataEnforcer {
+        EarlyDataEnforcer::new(
+            self.early_data_replay_protection.clone(),
+            self.early_data_replay_store.clone(),
+            Arc::clone(&self.early_data_audit_log),
+        )
+        .with_idempotency_header(self.early_data_idempotency_header.clone())
+        .with_nonce_header(self.early_data_nonce_header.clone())
+    }
+
+    /// Pair this acceptor's [`EarlyDataEnforcer`] with a live [`TlsStream`]'s
+    /// trustworthy transport provenance tracker when 0-RTT is enabled.
+    ///
+    /// Returns `None` when 0-RTT early data is disabled on this acceptor.
+    #[cfg(feature = "tls")]
+    #[must_use]
+    pub fn early_data_request_gate<IO>(
+        &self,
+        stream: &TlsStream<IO>,
+    ) -> Option<EarlyDataRequestGate> {
+        self.early_data_enabled().then(|| {
+            EarlyDataRequestGate::new(self.early_data_enforcer(), stream.early_data_tracker())
+        })
     }
 }
 
 impl EarlyDataReplayProtection {
     /// Check if an HTTP method is safe for 0-RTT with this protection strategy.
     ///
-    /// br-asupersync-ycuuwy: Helper method for applications to validate
-    /// HTTP methods against the configured replay protection strategy.
+    /// Invoked per request by [`EarlyDataEnforcer::screen_request`] before any
+    /// application handler dispatch on enforcing HTTP servers (`Http1Listener` /
+    /// `Http1Server` / `Http1StreamingServer`), and also available for direct
+    /// policy checks.
     ///
     /// # Arguments
     ///
@@ -419,32 +490,6 @@ impl EarlyDataReplayProtection {
     /// # Returns
     ///
     /// `Ok(())` if the request should be allowed, `Err(reason)` if rejected.
-    ///
-    /// # Status (br-asupersync-snv902)
-    ///
-    /// This helper is **not yet wired into the server request pipeline**, and
-    /// `TlsStream` exposes no early-data signal (there is no
-    /// `received_early_data()` accessor). Because the per-request gate is
-    /// therefore unreachable, [`TlsAcceptorBuilder::build`] **refuses** to
-    /// enable 0-RTT for `SafeMethodsOnly` / `IdempotencyKeys` /
-    /// `NonceValidation` (fail closed) until enforcement is wired, and `accept`
-    /// rejects early data on every connection (0n1dvh). The helper remains available
-    /// for callers that surface an early-data flag themselves and want to apply
-    /// the policy manually.
-    ///
-    /// # Example (manual application)
-    ///
-    /// ```ignore
-    /// // Once you can detect early-data requests, screen them with the
-    /// // acceptor's configured strategy and map a rejection to 425 Too Early:
-    /// if let Err(reason) = acceptor.early_data_replay_protection()
-    ///     .validate_request_for_early_data("POST", true, false)
-    /// {
-    ///     return Response::builder()
-    ///         .status(425) // Too Early
-    ///         .body(format!("0-RTT rejected: {}", reason))?;
-    /// }
-    /// ```
     pub fn validate_request_for_early_data(
         &self,
         method: &str,
@@ -486,6 +531,13 @@ impl EarlyDataReplayProtection {
 impl TlsAcceptor {
     /// Accept an incoming TLS connection over the provided I/O stream.
     ///
+    /// Raw `accept` always rejects TLS 1.3 0-RTT early data at the TLS layer
+    /// (`conn.reject_early_data()`) so callers without per-request replay
+    /// enforcement never receive unscreened early data; clients transparently
+    /// resend over 1-RTT. Enforcing HTTP servers use
+    /// [`Self::accept_with_early_data`] paired with
+    /// [`Self::early_data_request_gate`].
+    ///
     /// # Cancel-Safety
     /// Handshake is NOT cancel-safe. If cancelled mid-handshake, drop the stream.
     #[cfg(feature = "tls")]
@@ -493,16 +545,45 @@ impl TlsAcceptor {
     where
         IO: AsyncRead + AsyncWrite + Unpin,
     {
+        self.accept_inner(io, false).await
+    }
+
+    /// Accept an incoming TLS connection while preserving TLS 1.3 0-RTT early
+    /// data and its exact cryptographic byte boundary on the returned
+    /// [`TlsStream`] when [`Self::early_data_enabled`] is `true`.
+    ///
+    /// Callers MUST attach [`Self::early_data_request_gate`] to their request
+    /// boundary before dispatching any application handler. When 0-RTT is
+    /// disabled on this acceptor, this behaves identically to [`Self::accept`]
+    /// and rejects early data at the TLS layer.
+    ///
+    /// # Cancel-Safety
+    /// Handshake is NOT cancel-safe. If cancelled mid-handshake, drop the stream.
+    #[cfg(feature = "tls")]
+    pub async fn accept_with_early_data<IO>(&self, io: IO) -> Result<TlsStream<IO>, TlsError>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin,
+    {
+        self.accept_inner(io, self.early_data_enabled()).await
+    }
+
+    #[cfg(feature = "tls")]
+    async fn accept_inner<IO>(
+        &self,
+        io: IO,
+        allow_early_data: bool,
+    ) -> Result<TlsStream<IO>, TlsError>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin,
+    {
         let mut conn = ServerConnection::new(Arc::clone(&self.config))
             .map_err(|e| TlsError::Configuration(e.to_string()))?;
-        // br-asupersync-0n1dvh (owner decision 2026-10-13): reject 0-RTT here,
-        // at the TLS layer, on every connection. TlsStream reads only 1-RTT
-        // data, so accepted early data would be lost, and no replay strategy
-        // is enforced per request (snv902), so delivering it would expose
-        // replays. Rejected, the client is told in the handshake and resends
-        // over 1-RTT: nothing is lost or replayed.
-        conn.reject_early_data();
-        let mut stream = TlsStream::new_server(io, conn);
+        let mut stream = if allow_early_data {
+            TlsStream::new_server_with_early_data(io, conn)
+        } else {
+            conn.reject_early_data();
+            TlsStream::new_server(io, conn)
+        };
         let handshake = if let Some(timeout) = self.handshake_timeout {
             match crate::time::timeout(
                 super::timeout_now(),
@@ -604,6 +685,16 @@ impl TlsAcceptor {
     /// Accept a connection (disabled-mode fallback when TLS is disabled).
     #[cfg(not(feature = "tls"))]
     pub async fn accept<IO>(&self, _io: IO) -> Result<TlsStream<IO>, TlsError>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin,
+    {
+        let _ = (self.alpn_required, self.require_sni);
+        Err(TlsError::Configuration("tls feature not enabled".into()))
+    }
+
+    /// Accept a connection with early-data provenance (disabled-mode fallback).
+    #[cfg(not(feature = "tls"))]
+    pub async fn accept_with_early_data<IO>(&self, _io: IO) -> Result<TlsStream<IO>, TlsError>
     where
         IO: AsyncRead + AsyncWrite + Unpin,
     {
@@ -758,6 +849,14 @@ pub struct TlsAcceptorBuilder {
     /// acknowledged. Production deployments MUST specify a replay
     /// protection strategy when enabling 0-RTT.
     early_data_replay_protection: EarlyDataReplayProtection,
+    /// Backing anti-replay store required for `IdempotencyKeys` and `NonceValidation`.
+    early_data_replay_store: Option<Arc<dyn EarlyDataReplayStore>>,
+    /// Optional bounded audit log for early-data enforcement decisions.
+    early_data_audit_log: Option<Arc<EarlyDataAuditLog>>,
+    /// Lowercase HTTP header inspected for `IdempotencyKeys`.
+    early_data_idempotency_header: String,
+    /// Lowercase HTTP header inspected for `NonceValidation`.
+    early_data_nonce_header: String,
     /// The rustls crypto provider set with [`Self::crypto_provider`].
     /// `None` resolves as the `tls` module documentation describes.
     #[cfg(feature = "tls")]
@@ -901,6 +1000,10 @@ impl TlsAcceptorBuilder {
             // Operators must explicitly specify protection strategy
             // when enabling 0-RTT.
             early_data_replay_protection: EarlyDataReplayProtection::None,
+            early_data_replay_store: None,
+            early_data_audit_log: None,
+            early_data_idempotency_header: DEFAULT_IDEMPOTENCY_KEY_HEADER.to_string(),
+            early_data_nonce_header: DEFAULT_EARLY_DATA_NONCE_HEADER.to_string(),
             #[cfg(feature = "tls")]
             crypto_provider: None,
             #[cfg(feature = "tls")]
@@ -1069,6 +1172,39 @@ impl TlsAcceptorBuilder {
         protection: EarlyDataReplayProtection,
     ) -> Self {
         self.early_data_replay_protection = protection;
+        self
+    }
+
+    /// Attach an anti-replay store required by
+    /// [`EarlyDataReplayProtection::IdempotencyKeys`] and
+    /// [`EarlyDataReplayProtection::NonceValidation`].
+    #[must_use]
+    pub fn with_early_data_replay_store(mut self, store: Arc<dyn EarlyDataReplayStore>) -> Self {
+        self.early_data_replay_store = Some(store);
+        self
+    }
+
+    /// Attach a custom bounded [`EarlyDataAuditLog`] to record early-data
+    /// admission and refusal metadata.
+    #[must_use]
+    pub fn with_early_data_audit_log(mut self, audit_log: Arc<EarlyDataAuditLog>) -> Self {
+        self.early_data_audit_log = Some(audit_log);
+        self
+    }
+
+    /// Override the HTTP header inspected under
+    /// [`EarlyDataReplayProtection::IdempotencyKeys`] (default `idempotency-key`).
+    #[must_use]
+    pub fn with_early_data_idempotency_header(mut self, header: impl Into<String>) -> Self {
+        self.early_data_idempotency_header = header.into().to_ascii_lowercase();
+        self
+    }
+
+    /// Override the HTTP header inspected under
+    /// [`EarlyDataReplayProtection::NonceValidation`] (default `x-early-data-nonce`).
+    #[must_use]
+    pub fn with_early_data_nonce_header(mut self, header: impl Into<String>) -> Self {
+        self.early_data_nonce_header = header.into().to_ascii_lowercase();
         self
     }
 
@@ -1336,10 +1472,8 @@ impl TlsAcceptorBuilder {
             Self::validate_certificate_chain(&self.cert_chain)?;
         }
 
-        // SECURITY: br-asupersync-ycuuwy — validate 0-RTT replay protection
-        // configuration. When 0-RTT is enabled, require explicit replay
-        // protection strategy to prevent silent deployment of vulnerable
-        // configurations.
+        // SECURITY: br-asupersync-ycuuwy & br-asupersync-snv902 — validate
+        // 0-RTT replay protection configuration fail-closed at build time.
         if self.early_data_max_bytes > 0 {
             match &self.early_data_replay_protection {
                 EarlyDataReplayProtection::None => {
@@ -1356,43 +1490,36 @@ impl TlsAcceptorBuilder {
                     #[cfg(feature = "tracing-integration")]
                     tracing::error!(
                         max_early_data_bytes = self.early_data_max_bytes,
-                        "SECURITY WARNING: TLS 1.3 0-RTT advertised without replay protection. \
-                         Tickets offer early data, but accept() rejects it on every connection \
-                         (asupersync-0n1dvh), so clients resend over 1-RTT. Never rely on this \
-                         configuration in production. Use only for testing (asupersync-ycuuwy)"
+                        "SECURITY WARNING: TLS 1.3 0-RTT enabled without replay protection. \
+                         Never rely on UnprotectedForTesting in production; use only for testing \
+                         (asupersync-ycuuwy)"
                     );
                 }
-                EarlyDataReplayProtection::SafeMethodsOnly
-                | EarlyDataReplayProtection::IdempotencyKeys
-                | EarlyDataReplayProtection::NonceValidation => {
-                    // SECURITY: br-asupersync-snv902 — these strategies are
-                    // only effective when EarlyDataReplayProtection::
-                    // validate_request_for_early_data() runs PER REQUEST, but
-                    // that gate is NOT wired into the server request pipeline
-                    // (h1/h2/h3) and TlsStream exposes no early-data signal
-                    // (received_early_data() does not exist). Since 0n1dvh,
-                    // accept() rejects early data on every connection, so none
-                    // is processed; building anyway would still name a policy
-                    // that nothing enforces, a phantom control. The message
-                    // below predates 0n1dvh and is pinned. Fail CLOSED: refuse to
-                    // build a 0-RTT-enabled acceptor for a strategy whose
-                    // per-request enforcement is unreachable, rather than ship
-                    // un-enforced 0-RTT. (The build-time gate is the only place
-                    // this can be caught fail-closed until enforcement is wired;
-                    // tracked as the real-fix follow-up on the bead.)
-                    return Err(TlsError::Configuration(format!(
-                        "TLS 1.3 0-RTT enabled (max_bytes={}) with replay strategy \
-                         {:?}, but per-request replay enforcement is NOT wired into \
-                         the server request pipeline: validate_request_for_early_data() \
-                         has no production caller and TlsStream exposes no early-data \
-                         signal, so early data would be accepted on the wire and \
-                         processed WITHOUT any replay screening — a false sense of \
-                         protection. Until per-request enforcement is wired, either do \
-                         not enable 0-RTT, or, for tests that explicitly accept NO replay \
-                         protection, select EarlyDataReplayProtection::UnprotectedForTesting \
-                         (asupersync-snv902).",
-                        self.early_data_max_bytes, self.early_data_replay_protection
-                    )));
+                EarlyDataReplayProtection::SafeMethodsOnly => {
+                    // Self-contained per-request safe-method enforcement (GET/HEAD/OPTIONS)
+                    // is enforced before dispatch via EarlyDataEnforcer + TlsStream provenance.
+                }
+                EarlyDataReplayProtection::IdempotencyKeys => {
+                    if self.early_data_replay_store.is_none() {
+                        return Err(TlsError::Configuration(format!(
+                            "TLS 1.3 0-RTT enabled (max_bytes={}) with replay strategy \
+                             IdempotencyKeys, but no EarlyDataReplayStore was configured via \
+                             with_early_data_replay_store(): cannot enforce duplicate-key \
+                             rejection without replay state (asupersync-snv902).",
+                            self.early_data_max_bytes
+                        )));
+                    }
+                }
+                EarlyDataReplayProtection::NonceValidation => {
+                    if self.early_data_replay_store.is_none() {
+                        return Err(TlsError::Configuration(format!(
+                            "TLS 1.3 0-RTT enabled (max_bytes={}) with replay strategy \
+                             NonceValidation, but no EarlyDataReplayStore was configured via \
+                             with_early_data_replay_store(): cannot enforce anti-replay nonce \
+                             validation without replay state (asupersync-snv902).",
+                            self.early_data_max_bytes
+                        )));
+                    }
                 }
             }
         }
@@ -1495,6 +1622,26 @@ impl TlsAcceptorBuilder {
         let provider = super::resolve_crypto_provider(
             self.crypto_provider.as_ref().or(table_provider.as_ref()),
         )?;
+        if self.early_data_max_bytes > 0 {
+            let has_tls13_suite = provider
+                .cipher_suites
+                .iter()
+                .any(|suite| matches!(suite, rustls::SupportedCipherSuite::Tls13(_)));
+            if !has_tls13_suite {
+                return Err(TlsError::Configuration(
+                    "TLS 1.3 0-RTT early data requires a crypto provider with TLS 1.3 cipher suites"
+                        .into(),
+                ));
+            }
+            if let Some(max_proto) = self.max_protocol
+                && u16::from(max_proto) < u16::from(rustls::ProtocolVersion::TLSv1_3)
+            {
+                return Err(TlsError::Configuration(
+                    "TLS 1.3 0-RTT early data requires TLS 1.3, which is excluded by max_protocol_version"
+                        .into(),
+                ));
+            }
+        }
         let builder = ServerConfig::builder_with_provider(Arc::clone(&provider));
         let builder = if self.min_protocol.is_some() || self.max_protocol.is_some() {
             // Convert protocol versions to the wire ordinals so the
@@ -1627,6 +1774,12 @@ impl TlsAcceptorBuilder {
             require_sni: self.require_sni,
             sni_alpn_allow_list: self.sni_alpn_allow_list.map(Arc::new),
             early_data_replay_protection: self.early_data_replay_protection,
+            early_data_replay_store: self.early_data_replay_store,
+            early_data_audit_log: self
+                .early_data_audit_log
+                .unwrap_or_else(|| Arc::new(EarlyDataAuditLog::default())),
+            early_data_idempotency_header: self.early_data_idempotency_header,
+            early_data_nonce_header: self.early_data_nonce_header,
         })
     }
 
