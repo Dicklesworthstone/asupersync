@@ -1908,3 +1908,246 @@ The key design invariant:
 
 This single rule, enforced by the obligation system and verified by the lab runtime,
 is what makes Asupersync's cancel-correctness guarantees real.
+
+---
+
+## 12. Kernel Profile Annex
+
+### 12.1 Scope
+
+This annex names the rules that a capability kernel adds when it hosts regions under this
+semantics. FrankenOS (upstream request UCR-21, bead `asupersync-fos-ucr-21-vjz`) cites these
+names from its reference model and its bounded formal models.
+
+The annex is normative for the kernel profile only. It changes none of the 47 canonical rules
+and defines no behavior of the asupersync runtime: §1.4 `combine` remains the runtime rule.
+Where the profile departs from §1.4, the rule says so. Annex identifiers use the `kp.` prefix
+and their own numbering, K1 to K11. They are not members of the canonical rule index.
+
+The executable statement of this annex is `tests/fixtures/kernel_profile/ucr21_cases.txt`.
+`tests/kernel_profile_annex.rs` replays it, checks that every rule below is exercised by at
+least one case and that every seeded defect in §12.6 is caught.
+
+### 12.2 Domains
+
+```
+Dim        ::= cost | cpu                    -- consumables (the fixture carries two)
+KBudget    ::= { amount: Dim -> ℕ,           -- carved and conserved
+                 grace: ℕ,                   -- cpu set aside for user cleanup
+                 priority_ceiling: ℕ,        -- attribute: orders work, never carved
+                 deadline: Time ∪ {∞} }      -- attribute: absolute, never carved
+Account(r) ::= { grant: KBudget,
+                 free, escrow, spent: Dim -> ℕ,
+                 grace_left: ℕ ∪ {⊥},
+                 phase: Open | Closing | Draining | Finalizing | Closed,
+                 cleanup: Untimed | Pending | Finished | Expired }
+live(r)      ≡ phase(r) ≠ Closed
+children(r)  = { c | parent(c) = r ∧ live(c) }
+```
+
+A consumable is spent once and never comes back. Every rule quantifies over `Dim`, so a
+kernel that carries more consumables (I/O, network or audit bytes) adds dimensions, not rules.
+Memory guarantees and limits are outside this annex.
+
+### 12.3 Budget rules
+
+#### KP-CARVE — `kp.budget.carve` (K1)
+
+```
+Preconditions:
+  phase(p) = Open
+  ∀d ∈ Dim: spec.amount[d] ≤ free(p)[d]
+  spec.grace ≤ spec.amount[cpu]
+  meet_attributes(p, spec).deadline > now
+
+Σ —[carve(p, spec)]→ Σ' where:
+  ∀d: free'(p)[d] = free(p)[d] − spec.amount[d]
+  c fresh, parent(c) = p, phase(c) = Open, cleanup(c) = Untimed
+  grant(c) = meet_attributes(p, spec)
+  free(c)[cpu] = spec.amount[cpu] − spec.grace, free(c)[cost] = spec.amount[cost]
+  grace_left(c) = spec.grace if spec.grace was requested, else ⊥
+```
+
+All dimensions are debited in one step. The child holds exactly what was carved for it.
+
+#### KP-CARVE-REFUSED — `kp.budget.carve_refused` (K2)
+
+```
+If any precondition of K1 fails:
+  carve(p, spec) returns CLOSING            if phase(p) ≠ Open
+                         DEADLINE_ELAPSED   if meet_attributes(p, spec).deadline ≤ now
+                         BUDGET_EXHAUSTED   otherwise
+  and Σ' = Σ
+```
+
+A refused carve debits nothing, in any dimension, including dimensions that would have fit.
+
+#### KP-MEET-ATTRIBUTES — `kp.budget.meet_attributes` (K3)
+
+```
+meet_attributes(p, spec) = spec with
+  priority_ceiling = min(spec.priority_ceiling, grant(p).priority_ceiling)
+  deadline         = min(spec.deadline,         grant(p).deadline)
+```
+
+A request for a higher ceiling or a later deadline than the parent holds yields the parent's
+value. **Divergence from §1.4:** `combine` takes `max` of priorities, so a child can outrank its
+parent. The kernel profile takes `min` at carve time. The kernel may raise priority only while a
+synchronous call donates the caller's budget, and that is outside this annex.
+
+#### KP-SPEND — `kp.budget.spend` (K4)
+
+```
+Preconditions:
+  phase(r) = Open
+  n ≤ free(r)[d]
+
+Σ —[spend(r, d, n)]→ Σ' where:
+  free'(r)[d] = free(r)[d] − n,  spent'(r)[d] = spent(r)[d] + n
+
+Otherwise: spend returns BUDGET_EXHAUSTED (or CLOSING when phase(r) ≠ Open) and Σ' = Σ.
+```
+
+#### KP-RETURN — `kp.budget.return` (K5)
+
+```
+Preconditions:
+  phase(c) = Finalizing, parent(c) = p
+  children(c) = ∅, ∀d: escrow(c)[d] = 0
+
+Σ —[close(c)]→ Σ' where:
+  ∀d: free'(p)[d]  = free(p)[d]  + free(c)[d] + (grace_left(c) if d = cpu, else 0)
+      spent'(p)[d] = spent(p)[d] + spent(c)[d]
+      free'(c)[d] = 0, grace_left'(c) = ⊥
+  phase'(c) = Closed
+```
+
+The child's cumulative spend is added to the parent once. Only the unspent balance returns.
+A closed account keeps `spent(c)` as a record; K6 ranges over live regions, so it is counted
+only in the parent.
+
+#### KP-CONSERVATION — `kp.budget.conservation` (K6)
+
+```
+∀r live, ∀d ∈ Dim:
+  grant(r).amount[d] = free(r)[d] + escrow(r)[d] + spent(r)[d]
+                     + (grace_left(r) if d = cpu ∧ grace_left(r) ≠ ⊥, else 0)
+                     + Σ_{c ∈ children(r)} grant(c).amount[d]
+```
+
+This holds after every transition, including refused ones.
+
+#### KP-ATTRIBUTES-MONOTONE — `kp.budget.attributes_monotone` (K7)
+
+```
+∀c live with parent p:
+  grant(c).priority_ceiling ≤ grant(p).priority_ceiling
+  grant(c).deadline         ≤ grant(p).deadline
+```
+
+### 12.4 Close rules
+
+Cancellation, drain and finalization follow §3.2 and §3.3. A kernel cannot rely on a member to
+finish its cleanup, so the profile fixes what happens when the cleanup allowance runs out.
+
+#### KP-DRAIN-EXPIRY — `kp.close.drain_expiry` (K8)
+
+```
+Preconditions:
+  phase(r) = Draining, cleanup(r) = Pending, grace_left(r) = n ≥ k
+
+Σ —[spend_cleanup(r, k)]→ Σ' where:
+  grace_left'(r) = n − k,  spent'(r)[cpu] = spent(r)[cpu] + k
+  cleanup'(r) = Expired if n − k = 0, else Pending
+```
+
+A request above `grace_left(r)` returns BUDGET_EXHAUSTED and changes nothing. Expiry is
+sticky: no later event, including a departure, returns `cleanup(r)` to `Pending` or `Finished`.
+`spend_cleanup` on an expired region returns WRONG_PHASE and changes nothing.
+
+#### KP-FORCED-FINALIZATION-REQUIRED — `kp.close.forced_finalization_required` (K9)
+
+```
+Preconditions:
+  phase(r) = Draining, cleanup(r) = Expired
+
+finalize(r) returns FORCED_FINALIZATION_REQUIRED and Σ' = Σ
+```
+
+While `cleanup(r) = Pending` the member may still finish, so `finalize(r)` returns BUSY and
+changes nothing. This is the G0 rule. A G0 subject never terminates a member or settles an
+obligation on its behalf; it refuses and leaves the region in `Draining`.
+
+**Forced retirement**, in which the kernel terminates the member and settles for it from a
+kernel-only reserve, is a later-gate obligation (FrankenOS NUC.20, G1) and has no rule in this
+annex. A G0 subject that finalizes an expired region violates K9.
+
+#### KP-LEAK-ABORT — `kp.close.leak_abort` (K10)
+
+```
+Preconditions:
+  phase(r) = Draining, cleanup(r) = Pending
+  the member of r exits while holding Reserved obligations O_r
+
+Σ —[exit_member(r)]→ Σ' where:
+  ∀o ∈ O_r: state'(o) = Leaked,
+            escrow'(r)[d] = escrow(r)[d] − amount(o),
+            free'(r)[d]   = free(r)[d]   + amount(o)
+  cleanup'(r) = Finished
+  exit_member reports |O_r|
+```
+
+This refines `rule.obligation.leak` (#16): the capacity returns, but the leak is recorded and
+reported, never silent.
+
+#### KP-RETIRE-AUTHORITY — `kp.close.retire_authority` (K11)
+
+```
+Σ —[close(c)]→ Σ' (with K5) where:
+  every handle entry owned by c is removed
+  every object whose home is c is revoked
+```
+
+A transfer moves an entry, so the handle it was moved from returns STALE. A handle that was
+transferred out of `c` before close stays installed in its new owner, and any use of it
+returns REVOKED. This extends `rule.region.close_complete` (#26) to the authority a region
+issued.
+
+### 12.5 Worked examples [Explanatory]
+
+**Carve, refuse, spend, return.** A parent holds 12 cost units. Carving 5 leaves the parent 7
+free (K1). A second carve of 8 exceeds 7 and is refused; the parent still has 7 (K2). The child
+spends 2 and holds 3 free (K4). At close the child's 3 unspent units return and its 2 spent units
+are added once (K5). The parent ends with 10 free and 2 spent: 12 = 10 + 2 (K6).
+
+**Over-carve in one dimension.** A parent holds 7 cost and 2 cpu. A carve of 1 cost and 3 cpu
+fits in cost but not in cpu, so it is refused and the cost stays 7 (K2).
+
+**Priority increase attempt.** A parent with ceiling 4 and deadline 90 receives a carve
+requesting ceiling 9 and deadline 70. The child gets ceiling 4 and deadline 70 (K3). Under
+§1.4 `combine` the same pair would yield priority 9.
+
+**Expired drain.** A child carved with 3 cpu of which 2 is grace is cancelled and drains with a
+pending cleanup. Spending the 2 grace units expires the drain (K8). Finalizing is then refused
+with FORCED_FINALIZATION_REQUIRED, and the child stays in `Draining` with its grant still
+outstanding in the parent (K9).
+
+### 12.6 Fixture and seeded defects [Implementation]
+
+`tests/fixtures/kernel_profile/ucr21_cases.txt` holds one case per scenario. Each case names the
+rules it exercises and lists operations with their hand-computed results and balances.
+`tests/kernel_profile_annex.rs` interprets the fixture under K1–K11 and checks K6 and K7 after
+every step. It also runs six seeded defects, and each must be caught by at least one case:
+
+| Defect | Rule it violates |
+|---|---|
+| ceiling composed by `max`, as §1.4 does | K3 |
+| cost debited before the cpu check | K2 |
+| full grant returned at close | K5 |
+| expired region finalized in G0 | K9 |
+| exit leaves the leaked escrow in place | K10 |
+| close leaves homed objects usable | K11 |
+
+The same test pins the runtime facts the annex depends on: `Budget::combine` composes priority
+by `max` and deadline by `min`, `Budget::consume_cost` refuses without changing the quota, and
+`CapabilityBudget::meet` keeps the tightest envelope per dimension.

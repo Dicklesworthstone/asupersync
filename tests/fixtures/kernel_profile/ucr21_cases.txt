@@ -1,0 +1,108 @@
+# Kernel profile annex fixture, format kp-fixture/1 (FrankenOS UCR-21).
+# Rules: asupersync_v4_formal_semantics.md §12. Every result and balance is hand-computed.
+#
+# rules <id>...                   the annex rule index, once, before any case
+# case <name> <id>...             starts a case and names the annex rules it exercises
+# root cost=N cpu=N ceiling=N deadline=N|inf       opens region 0
+# carve P cost=N cpu=N [grace=N] [ceiling=N] [deadline=N|inf] => child R | refused CODE
+# spend R cost|cpu N => ok | refused CODE
+# reserve R N => permit T         reserves N cost units for the member of R
+# cancel R => ok
+# drain R => ok                   untimed drain
+# drain_pending R => ok           drain with the member's cleanup pending
+# spend_cleanup R N => ok | refused CODE
+# exit_member R => exited K       K = obligations leaked by the exit
+# finalize R / close R => ok | refused CODE
+# create R V => handle L          an object homed in R holding V, entry owned by R
+# transfer L R => handle L2       moves entry L to region R
+# read L => value V | refused CODE
+# expect R field=N...             free.cost free.cpu spent.cost spent.cpu escrow.cost
+#                                 ceiling deadline phase
+# Codes: exhausted closing busy wrong_phase forced_finalization_required stale revoked
+
+rules kp.budget.carve kp.budget.carve_refused kp.budget.meet_attributes kp.budget.spend kp.budget.return kp.budget.conservation kp.budget.attributes_monotone kp.close.drain_expiry kp.close.forced_finalization_required kp.close.leak_abort kp.close.retire_authority
+
+case carve-refuse-spend-return kp.budget.carve kp.budget.carve_refused kp.budget.spend kp.budget.return kp.budget.conservation
+root cost=12 cpu=0 ceiling=255 deadline=inf
+carve 0 cost=5 cpu=0 => child 1
+expect 0 free.cost=7 spent.cost=0
+carve 0 cost=8 cpu=0 => refused exhausted
+expect 0 free.cost=7 spent.cost=0
+spend 1 cost 2 => ok
+expect 1 free.cost=3 spent.cost=2
+spend 1 cost 4 => refused exhausted
+expect 1 free.cost=3 spent.cost=2
+cancel 1 => ok
+drain 1 => ok
+spend 1 cost 1 => refused closing
+finalize 1 => ok
+close 1 => ok
+expect 0 free.cost=10 spent.cost=2
+expect 1 phase=closed free.cost=0
+
+case vector-over-carve kp.budget.carve kp.budget.carve_refused kp.budget.conservation
+root cost=12 cpu=6 ceiling=255 deadline=inf
+carve 0 cost=5 cpu=4 => child 1
+expect 0 free.cost=7 free.cpu=2
+carve 0 cost=1 cpu=3 => refused exhausted
+expect 0 free.cost=7 free.cpu=2
+carve 0 cost=8 cpu=1 => refused exhausted
+expect 0 free.cost=7 free.cpu=2
+spend 1 cpu 5 => refused exhausted
+spend 1 cost 2 => ok
+spend 1 cpu 1 => ok
+cancel 1 => ok
+drain 1 => ok
+finalize 1 => ok
+close 1 => ok
+expect 0 free.cost=10 free.cpu=5 spent.cost=2 spent.cpu=1
+
+case priority-increase-attempt kp.budget.meet_attributes kp.budget.attributes_monotone
+root cost=12 cpu=0 ceiling=4 deadline=90
+carve 0 cost=5 cpu=0 ceiling=9 deadline=70 => child 1
+expect 1 ceiling=4 deadline=70
+carve 1 cost=1 cpu=0 ceiling=200 deadline=95 => child 2
+expect 2 ceiling=4 deadline=70
+
+case expired-drain-g0 kp.close.drain_expiry kp.close.forced_finalization_required kp.budget.conservation
+root cost=4 cpu=6 ceiling=255 deadline=inf
+carve 0 cost=1 cpu=3 grace=2 => child 1
+expect 1 free.cpu=1
+expect 0 free.cost=3 free.cpu=3
+cancel 1 => ok
+drain_pending 1 => ok
+spend_cleanup 1 3 => refused exhausted
+spend_cleanup 1 2 => ok
+expect 1 phase=draining spent.cpu=2
+spend_cleanup 1 1 => refused wrong_phase
+finalize 1 => refused forced_finalization_required
+expect 1 phase=draining
+expect 0 free.cost=3 free.cpu=3
+
+case leak-abort-at-exit kp.close.leak_abort kp.budget.return kp.budget.conservation
+root cost=10 cpu=0 ceiling=255 deadline=inf
+carve 0 cost=4 cpu=0 => child 1
+reserve 1 1 => permit 0
+expect 1 free.cost=3 escrow.cost=1
+cancel 1 => ok
+drain_pending 1 => ok
+finalize 1 => refused busy
+exit_member 1 => exited 1
+expect 1 free.cost=4 escrow.cost=0
+finalize 1 => ok
+close 1 => ok
+expect 0 free.cost=10 spent.cost=0
+
+case close-revokes-homed-objects kp.close.retire_authority kp.budget.return
+root cost=4 cpu=0 ceiling=255 deadline=inf
+carve 0 cost=1 cpu=0 => child 1
+create 1 7 => handle a
+transfer a 0 => handle b
+read b => value 7
+read a => refused stale
+cancel 1 => ok
+drain 1 => ok
+finalize 1 => ok
+close 1 => ok
+expect 0 free.cost=4
+read b => refused revoked
