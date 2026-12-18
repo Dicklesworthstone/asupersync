@@ -7,6 +7,7 @@ Cargo.lock
 !fuzz/Cargo.lock
 !tests/fixtures/downstream-consumer-proof/Cargo.lock
 !tests/fixtures/process-gate-consumer/Cargo.lock
+!tests/fixtures/ucr19-runtime-raptorq-consumer/Cargo.lock
 
 # IDE
 .idea/
@@ -113,6 +114,7 @@ SESSION_REPORT.md
 SESSION_*.md
 /session_report.md
 verify_*.sh
+!scripts/verify_ucr19_source_selection.sh
 newfile.txt
 repro_*.rs
 !tests/repro_*.rs
@@ -153,6 +155,7 @@ artifacts/*
 !artifacts/memory_residency_policy_contract_v1.json
 !artifacts/memory_residency_accounting_snapshot_v1.json
 !artifacts/memory_residency_replay_e2e_contract_v1.json
+!artifacts/ucr19_runtime_raptorq_selection_v1.json
 
 # Generated smoke-run output roots. These are retained local evidence, not
 # source artifacts; the committed inventory above records ownership/checksums.

@@ -1,0 +1,109 @@
+{
+  "schema_version": "ucr19-runtime-raptorq-selection/v1",
+  "contract_id": "UCR-19",
+  "upstream_bead": "asupersync-fos-ucr-19-6z0",
+  "downstream_tracking_bead": "frankenos/fos-8wup8",
+  "gate_contract": {
+    "g0_inventory_role": "Records outstanding downstream runtime and RaptorQ codec migration gaps across the FrankenOS suite (including frankensearch and frankenredis) without mutating upstream contracts.",
+    "g3_admission_role": "Independently inspects resolved Cargo dependency graphs and lockfiles per image and rejects any image containing more than one canonical asupersync runtime package or any external/secondary RaptorQ codec package."
+  },
+  "selected_runtime": {
+    "package_name": "asupersync",
+    "version": "0.7.0",
+    "canonical_registry_source": "registry+https://github.com/rust-lang/crates.io-index",
+    "published_crate_sha256": "dd9be531765145b804069bc42322f736ef5b03e73717f0ff139110126eca7bf2",
+    "published_git_tag": "v0.7.0",
+    "published_git_revision": "d6364ac476b51b5dea9abeb10d7897d96ac8fba3",
+    "canonical_repository": "https://github.com/Dicklesworthstone/asupersync",
+    "edition": "2024",
+    "default_native_features": [
+      "proc-macros",
+      "nightly-outcome-try",
+      "runtime-core",
+      "native-runtime",
+      "process",
+      "service-protocols"
+    ],
+    "default_feature_closure_note": "service-protocols enables full-runtime (full-crypto, full-serialization, full-platform, full-governance, full-concurrency); slim-runtime-profile is an explicit opt-in that omits service-protocols and process while retaining core RaptorQ codec modules.",
+    "forbidden_production_features": [
+      "test-internals",
+      "legacy-internal-test-harnesses"
+    ]
+  },
+  "selected_raptorq_codec": {
+    "provider_package_name": "asupersync",
+    "provider_version": "0.7.0",
+    "provider_source": "built-in module inside selected asupersync runtime package (no external raptorq crate dependency)",
+    "standard": "RFC 6330",
+    "core_modules": [
+      "asupersync::raptorq::rfc6330",
+      "asupersync::raptorq::systematic",
+      "asupersync::raptorq::decoder",
+      "asupersync::raptorq::gf256",
+      "asupersync::raptorq::linalg"
+    ],
+    "full_runtime_modules": [
+      "asupersync::raptorq::builder",
+      "asupersync::raptorq::pipeline",
+      "asupersync::raptorq::proof",
+      "asupersync::raptorq::decision_contract",
+      "asupersync::raptorq::offline_tuner",
+      "asupersync::raptorq::regression"
+    ],
+    "primary_public_types": [
+      "asupersync::raptorq::systematic::SystematicEncoder",
+      "asupersync::raptorq::systematic::SystematicParams",
+      "asupersync::raptorq::decoder::InactivationDecoder",
+      "asupersync::raptorq::decoder::ReceivedSymbol",
+      "asupersync::raptorq::proof::DecodeProof",
+      "asupersync::raptorq::RaptorQSender",
+      "asupersync::raptorq::RaptorQReceiver"
+    ],
+    "disallowed_external_packages": [
+      "raptorq"
+    ]
+  },
+  "canonical_identity_rules": {
+    "package_identity_tuple": [
+      "package.name",
+      "package.version",
+      "package.source",
+      "lockfile.checksum"
+    ],
+    "alias_handling": "Cargo dependency table aliases (e.g. `alt_rt = { package = \"asupersync\", ... }` or `raptorq_v1 = { package = \"raptorq\", ... }`) change only the local crate identifier; admission MUST inspect resolved Cargo metadata `packages[].name`, `packages[].version`, `packages[].source`, `resolve.nodes[].deps[].name`, `resolve.nodes[].features`, and Cargo.lock `[[package]].checksum`.",
+    "single_runtime_invariant": "At most one canonical `asupersync` package node may appear in any resolved image graph; distinct versions, distinct sources/revisions, or renamed duplicates MUST fail closed.",
+    "single_codec_invariant": "Zero external `raptorq` packages (under any Cargo rename or transitive edge) may appear in any resolved image graph; all RaptorQ encoding/decoding MUST resolve to the single selected `asupersync` package's `asupersync::raptorq` module."
+  },
+  "consumer_migration_targets": [
+    {
+      "consumer": "frankensearch",
+      "current_gap_summary": "Pins legacy asupersync 0.6.2 and retains an external raptorq crate reference/dev dependency alongside production asupersync::raptorq usage.",
+      "migration_actions": [
+        "Upgrade workspace asupersync dependency from 0.6.2 to canonical 0.7.0 (crates.io checksum dd9be531765145b804069bc42322f736ef5b03e73717f0ff139110126eca7bf2 or image-pinned 0.7.0 git revision).",
+        "Remove external `raptorq` dependencies and `[profile.*.package.raptorq]` overrides from image-resolved Cargo graphs; keep any historical differential reference checks strictly outside image admission graphs.",
+        "Keep `test-internals` out of production/default feature unification."
+      ]
+    },
+    {
+      "consumer": "frankenredis",
+      "current_gap_summary": "Depends directly on external `raptorq` (2.0.0) and renamed duplicate `raptorq_v1 = { package = \"raptorq\", version = \"=1.8.1\" }`.",
+      "migration_actions": [
+        "Remove both `raptorq` and `raptorq_v1` Cargo dependencies.",
+        "Migrate `raptorq::Encoder` / `raptorq::Decoder` / `raptorq::ObjectTransmissionInformation` / `raptorq::EncodingPacket` call sites to `asupersync::raptorq::systematic::SystematicEncoder`, `asupersync::raptorq::decoder::{InactivationDecoder, ReceivedSymbol}`, `asupersync::raptorq::rfc6330`, and (for streaming/proofed transport) `asupersync::raptorq::{RaptorQSender, RaptorQReceiver, DecodeProof}`.",
+        "Verify single-runtime and zero-external-codec closure with G3 metadata admission before image publication."
+      ]
+    }
+  ],
+  "reproducible_fixture": {
+    "manifest_path": "tests/fixtures/ucr19-runtime-raptorq-consumer/Cargo.toml",
+    "lockfile_path": "tests/fixtures/ucr19-runtime-raptorq-consumer/Cargo.lock",
+    "source_path": "tests/fixtures/ucr19-runtime-raptorq-consumer/src/main.rs",
+    "verification_test": "tests/ucr19_runtime_raptorq_source_selection.rs",
+    "verification_script": "scripts/verify_ucr19_source_selection.sh",
+    "replay_commands": [
+      "cargo test -p asupersync --locked --test ucr19_runtime_raptorq_source_selection -- --nocapture",
+      "cargo run --locked --manifest-path tests/fixtures/ucr19-runtime-raptorq-consumer/Cargo.toml",
+      "bash scripts/verify_ucr19_source_selection.sh"
+    ]
+  }
+}

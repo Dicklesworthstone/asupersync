@@ -1,0 +1,12 @@
+[package]
+name = "asupersync-ucr19-runtime-raptorq-consumer"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Standalone downstream workspace so root dev-dependencies and test-internals
+# are never unified into the consumer's resolved graph.
+[workspace]
+
+[dependencies]
+asupersync = { path = "../../.." }
