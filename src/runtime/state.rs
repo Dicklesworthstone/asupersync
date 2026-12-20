@@ -6621,7 +6621,13 @@ impl RuntimeState {
         // does, so cancellation and observability behave identically.
         let runtime_mask =
             slot.map_or_else(crate::cx::cap::CapMask::all, AdmittedTaskSlot::runtime_mask);
-        let retirement_barrier = slot.and_then(AdmittedTaskSlot::retirement_barrier);
+        // Every admitted mailbox task carrying an AdmittedTaskSlot receives a
+        // canonical pending RetirementBarrier before the record is published or
+        // polled: reuse the producer's pre-installed barrier when present, or
+        // mint and publish one into the slot's OnceLock now so pending handles
+        // dynamically observe scheduler retirement even if created before
+        // admission (br-asupersync-yhueis / #110).
+        let retirement_barrier = slot.map(AdmittedTaskSlot::ensure_retirement_barrier);
         // The handles the task inherits from its spawner. This context is the
         // task record's, which `Cx::current()` returns inside the task, so it
         // must carry them, not only the spawn closure's context

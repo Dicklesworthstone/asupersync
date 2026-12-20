@@ -334,9 +334,14 @@ pub struct AdmittedTaskSlot {
     /// admission, its `CxInner`, so the scheduler (which opens it after the
     /// record terminal commit) and the handle (which gates terminal-result
     /// visibility on it) observe the same signal (br-asupersync-yhueis).
-    /// `None` until a record-backed spawn producer installs one; a handle
-    /// reading `None` falls back to an open barrier and delivers immediately.
-    retirement_barrier: Option<Arc<crate::runtime::task_handle::RetirementBarrier>>,
+    ///
+    /// Initialized up front by `Cx::spawn*` via [`Self::with_retirement_barrier`]
+    /// or lazily at admission by [`Self::ensure_retirement_barrier`] before the
+    /// task record is published. Pending handles resolve this slot dynamically
+    /// so they always follow the canonical barrier published on admission,
+    /// while unadmitted / denied / standalone slots that never acquire a task
+    /// record fall back to an open barrier and deliver immediately.
+    retirement_barrier: OnceLock<Arc<crate::runtime::task_handle::RetirementBarrier>>,
     /// Strongest cancellation requested while canonical identity publication
     /// is still pending. The cache is initialized per slot, so unrelated
     /// spawn producers never serialize through process-global state.
@@ -388,7 +393,7 @@ impl AdmittedTaskSlot {
             cancel_gateway: None,
             runtime_mask: crate::cx::cap::CapMask::all(),
             caller_owned_poll_quota: false,
-            retirement_barrier: None,
+            retirement_barrier: OnceLock::new(),
             pending_cancel_reason: OnceLock::new(),
             branch_region: None,
             spawn_fallback: None,
@@ -407,7 +412,7 @@ impl AdmittedTaskSlot {
             cancel_gateway: Some(Arc::downgrade(&cancel_gateway)),
             runtime_mask: crate::cx::cap::CapMask::all(),
             caller_owned_poll_quota: false,
-            retirement_barrier: None,
+            retirement_barrier: OnceLock::new(),
             pending_cancel_reason: OnceLock::new(),
             branch_region: None,
             spawn_fallback: None,
@@ -489,19 +494,42 @@ impl AdmittedTaskSlot {
     /// the join handle (which gates terminal-result visibility) and the task's
     /// `CxInner` (which the scheduler opens after the record terminal commit).
     pub(crate) fn with_retirement_barrier(
-        mut self,
+        self,
         barrier: Arc<crate::runtime::task_handle::RetirementBarrier>,
     ) -> Self {
-        self.retirement_barrier = Some(barrier);
+        let _ = self.retirement_barrier.set(barrier);
         self
     }
 
-    /// Returns this task's retirement barrier if a record-backed spawn producer
-    /// installed one; `None` for slots that carry no gated record.
+    /// Publishes and returns this admitted task's canonical retirement barrier,
+    /// creating a fresh pending barrier if the producer did not install one
+    /// before admission. Called by `admit_spawn_record_in` after the task
+    /// record is minted and before the record is published or polled.
+    pub(crate) fn ensure_retirement_barrier(
+        &self,
+    ) -> Arc<crate::runtime::task_handle::RetirementBarrier> {
+        Arc::clone(
+            self.retirement_barrier
+                .get_or_init(crate::runtime::task_handle::RetirementBarrier::pending),
+        )
+    }
+
+    /// Returns this task's canonical retirement barrier if one was installed
+    /// before or during admission; `None` for slots that have not acquired a
+    /// record.
     pub(crate) fn retirement_barrier(
         &self,
     ) -> Option<Arc<crate::runtime::task_handle::RetirementBarrier>> {
-        self.retirement_barrier.clone()
+        self.retirement_barrier.get().cloned()
+    }
+
+    /// Borrows this task's canonical retirement barrier without cloning its
+    /// `Arc` on the join hot path.
+    #[inline]
+    pub(crate) fn retirement_barrier_ref(
+        &self,
+    ) -> Option<&Arc<crate::runtime::task_handle::RetirementBarrier>> {
+        self.retirement_barrier.get()
     }
 
     /// Returns the canonical identity once admission has published it.
@@ -1025,6 +1053,12 @@ impl LocalSpawnRequest {
             let reason = strengthen_with_requested_reason(reason, requested.as_ref());
             contain_denied_cleanup(move || slot(reason));
         }
+        if let Some(barrier) = admitted_slot
+            .as_deref()
+            .and_then(AdmittedTaskSlot::retirement_barrier)
+        {
+            contain_denied_cleanup(move || barrier.open_and_wake());
+        }
         contain_denied_cleanup(move || drop(admitted_slot));
         drop(pending_reservation);
     }
@@ -1061,6 +1095,12 @@ impl LocalSpawnRequest {
                 contain_denied_cleanup(move || slot(reason));
             }
             (_, None, None) => {}
+        }
+        if let Some(barrier) = admitted_slot
+            .as_deref()
+            .and_then(AdmittedTaskSlot::retirement_barrier)
+        {
+            contain_denied_cleanup(move || barrier.open_and_wake());
         }
         contain_denied_cleanup(move || drop(admitted_slot));
         drop(pending_reservation);
@@ -1245,7 +1285,10 @@ pub(crate) fn take_unowned_local_spawn_lane() -> std::collections::VecDeque<Loca
         let mut unowned = std::collections::VecDeque::new();
         let count = lane.entries.len();
         for _ in 0..count {
-            let entry = lane.entries.pop_front().expect("original lane entry exists");
+            let entry = lane
+                .entries
+                .pop_front()
+                .expect("original lane entry exists");
             if entry.owner.is_none() {
                 unowned.push_back(entry);
             } else {
@@ -1520,6 +1563,12 @@ impl SpawnRequestParts {
             let reason = strengthen_with_requested_reason(reason, requested.as_ref());
             contain_denied_cleanup(move || slot(reason));
         }
+        if let Some(barrier) = admitted_slot
+            .as_deref()
+            .and_then(AdmittedTaskSlot::retirement_barrier)
+        {
+            contain_denied_cleanup(move || barrier.open_and_wake());
+        }
         contain_denied_cleanup(move || drop(admitted_slot));
         drop(pending_reservation);
     }
@@ -1555,6 +1604,12 @@ impl SpawnRequestParts {
                 slot(CancelReason::user("spawn admission failed"));
             }),
             (_, None, None) => {}
+        }
+        if let Some(barrier) = admitted_slot
+            .as_deref()
+            .and_then(AdmittedTaskSlot::retirement_barrier)
+        {
+            contain_denied_cleanup(move || barrier.open_and_wake());
         }
         contain_denied_cleanup(move || drop(admitted_slot));
         drop(pending_reservation);

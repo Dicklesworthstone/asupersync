@@ -4523,8 +4523,14 @@ mod local_spawn_owner_exit_tests {
         assert_eq!(counts.factory_runs.load(Ordering::SeqCst), 0);
         assert_eq!(counts.factory_drops.load(Ordering::SeqCst), 1);
         assert_eq!(counts.callback_capture_drops.load(Ordering::SeqCst), 2);
-        assert_eq!(counts.cancelled.load(Ordering::SeqCst), if cancelled { 1 } else { 0 });
-        assert_eq!(counts.failed.load(Ordering::SeqCst), if cancelled { 0 } else { 1 });
+        assert_eq!(
+            counts.cancelled.load(Ordering::SeqCst),
+            if cancelled { 1 } else { 0 }
+        );
+        assert_eq!(
+            counts.failed.load(Ordering::SeqCst),
+            if cancelled { 0 } else { 1 }
+        );
         assert_eq!(counts.panic_payload_drops.load(Ordering::SeqCst), 0);
         assert!(!counts.released_early.load(Ordering::SeqCst));
         assert!(!counts.wrong_thread.load(Ordering::SeqCst));
@@ -4551,12 +4557,8 @@ mod local_spawn_owner_exit_tests {
             None,
             Arc::downgrade(&liveness),
         );
-        let _second_gateway = SpawnGateway::new(
-            Arc::clone(&second),
-            notify,
-            None,
-            Arc::downgrade(&liveness),
-        );
+        let _second_gateway =
+            SpawnGateway::new(Arc::clone(&second), notify, None, Arc::downgrade(&liveness));
         let thread_pending = pending.clone();
         let thread_counts = counts.clone();
         let thread_first = Arc::clone(&first);
@@ -4566,7 +4568,8 @@ mod local_spawn_owner_exit_tests {
             // must also work after the ambient owner's TLS has been destroyed.
             LOCAL_SPAWN_LANE.with(|_| {});
             for index in 0..4 {
-                let request = local_request(&thread_pending[index], &thread_counts[index], index == 0);
+                let request =
+                    local_request(&thread_pending[index], &thread_counts[index], index == 0);
                 match index {
                     0 | 1 => {
                         let _owner = ScopedLocalSpawnLaneOwner::new(Arc::clone(&thread_first));
@@ -4751,13 +4754,13 @@ mod local_spawn_owner_exit_tests {
         let in_notify_counts = Arc::clone(&counts);
         let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             in_notify_wakes.fetch_add(1, Ordering::SeqCst);
-            if weak_mailbox
-                .upgrade()
-                .is_some_and(|mailbox| {
-                    let unlocked = mailbox.local_spawn_retirement_publishers.try_lock().is_some();
-                    unlocked
-                })
-            {
+            if weak_mailbox.upgrade().is_some_and(|mailbox| {
+                let unlocked = mailbox
+                    .local_spawn_retirement_publishers
+                    .try_lock()
+                    .is_some();
+                unlocked
+            }) {
                 in_notify_unlocked.fetch_add(1, Ordering::SeqCst);
             }
             if in_notify_pending.count() == 0 {
@@ -4797,7 +4800,11 @@ mod local_spawn_owner_exit_tests {
         enqueue_local_spawn_for_mailbox(local_request(&pending, &counts, false), &mailbox);
         cancel_local_spawns_for_mailbox(&mailbox);
         assert_retired(&pending, &counts, true);
-        assert_eq!(wakes.load(Ordering::SeqCst), 1, "the duplicate is coalesced");
+        assert_eq!(
+            wakes.load(Ordering::SeqCst),
+            1,
+            "the duplicate is coalesced"
+        );
         assert_eq!(healthy_wakes.load(Ordering::SeqCst), 1);
         assert_eq!(unlocked.load(Ordering::SeqCst), 1);
         assert_eq!(credit_released.load(Ordering::SeqCst), 1);
@@ -4807,7 +4814,11 @@ mod local_spawn_owner_exit_tests {
             commands.as_slice(),
             [RegionCommand::Advance { region_id }] if *region_id == test_region()
         ));
-        assert_eq!(Arc::strong_count(&liveness), 1, "publication guards are gone");
+        assert_eq!(
+            Arc::strong_count(&liveness),
+            1,
+            "publication guards are gone"
+        );
         drop(liveness);
         mailbox.publish_local_spawn_retirement(test_region());
         assert!(mailbox.is_empty(), "dead runtime receives no new command");

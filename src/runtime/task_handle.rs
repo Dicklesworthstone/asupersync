@@ -956,10 +956,13 @@ impl<T> TaskHandle<T> {
         admitted: std::sync::Arc<crate::runtime::spawn_mailbox::AdmittedTaskSlot>,
     ) -> Self {
         let requested_cancel_reason = admitted.pending_handle_cancel_reason();
-        // The barrier for a record-backed spawn is created by admission and
-        // shared through the admitted slot, so the scheduler and this handle
-        // observe the same gate. Before the slot publishes one (or for paths
-        // not yet wired), an open barrier preserves immediate delivery.
+        // Record-backed mailbox handles dynamically resolve the canonical
+        // retirement barrier from `self.admitted` (populated either up front
+        // via `with_retirement_barrier` or at admission via
+        // `AdmittedTaskSlot::ensure_retirement_barrier`), so a handle created
+        // before admission never gets stuck on an open barrier once a record is
+        // minted. Standalone / admission-denied slots that never acquire a
+        // record fall back to `self.barrier` (open) and deliver immediately.
         let barrier = admitted
             .retirement_barrier()
             .unwrap_or_else(RetirementBarrier::open_now);
@@ -972,6 +975,17 @@ impl<T> TaskHandle<T> {
             terminal_consumed: false,
             barrier,
         }
+    }
+
+    /// Resolves the canonical retirement barrier for this handle: the barrier
+    /// published on the admission slot once present, falling back to the
+    /// construction-time barrier for standalone/unadmitted handles.
+    #[inline]
+    fn active_barrier(&self) -> &Arc<RetirementBarrier> {
+        self.admitted
+            .as_ref()
+            .and_then(|slot| slot.retirement_barrier_ref())
+            .unwrap_or(&self.barrier)
     }
 
     /// Resolves the live `CxInner` weak handle: the admission-filled one
@@ -1018,7 +1032,8 @@ impl<T> TaskHandle<T> {
         // on it before retirement. Peeks only; never consumes or mutates the
         // receiver.
         self.terminal_consumed
-            || (self.barrier.is_open() && (self.receiver.is_ready() || self.receiver.is_closed()))
+            || (self.active_barrier().is_open()
+                && (self.receiver.is_ready() || self.receiver.is_closed()))
     }
 
     /// Returns true once the task has published its terminal result (or closed
@@ -1101,9 +1116,9 @@ impl<T> TaskHandle<T> {
         let cx_inner = self
             .live_inner()
             .map_or_else(Weak::new, |arc| std::sync::Arc::downgrade(&arc));
+        let barrier = std::sync::Arc::clone(self.active_barrier());
         let receiver = &mut self.receiver;
         let terminal_state = &mut self.terminal_consumed;
-        let barrier = std::sync::Arc::clone(&self.barrier);
         JoinFuture {
             inner: receiver.recv_uninterruptible(),
             fallback_task_id: self.task_id,
@@ -1181,9 +1196,9 @@ impl<T> TaskHandle<T> {
         let cx_inner = self
             .live_inner()
             .map_or_else(Weak::new, |arc| std::sync::Arc::downgrade(&arc));
+        let barrier = std::sync::Arc::clone(self.active_barrier());
         let receiver = &mut self.receiver;
         let terminal_state = &mut self.terminal_consumed;
-        let barrier = std::sync::Arc::clone(&self.barrier);
         JoinFuture {
             inner: receiver.recv_uninterruptible(),
             fallback_task_id: self.task_id,
@@ -1217,10 +1232,11 @@ impl<T> TaskHandle<T> {
         // (`Ok(None)`) without consuming the receiver, so an early terminal is
         // never surfaced before the record commits. The unconsumed value stays
         // in the channel until a later call observes the opened barrier.
-        if !self.barrier.is_open() {
+        let barrier = self.active_barrier();
+        if !barrier.is_open() {
             return Ok(None);
         }
-        self.barrier.observe_current();
+        barrier.observe_current();
         match self.receiver.try_recv() {
             Ok(result) => {
                 self.terminal_consumed = true;
@@ -1229,7 +1245,8 @@ impl<T> TaskHandle<T> {
             Err(oneshot::TryRecvError::Empty) => Ok(None),
             Err(oneshot::TryRecvError::Closed) => {
                 self.terminal_consumed = true;
-                Err(self.barrier.closed_error(self.closed_reason()))
+                let reason = self.closed_reason();
+                Err(self.active_barrier().closed_error(reason))
             }
         }
     }
@@ -1285,10 +1302,11 @@ impl<T> TaskHandle<T> {
         // commits (br-asupersync-yhueis). The value stays in the channel; only
         // once the barrier opens do we consume it. Standalone and denial
         // handles start open, so this gate is a no-op for them.
-        if !self.barrier.is_open() && !self.barrier.register_and_is_open(ctx.waker()) {
+        let barrier = self.active_barrier();
+        if !barrier.is_open() && !barrier.register_and_is_open(ctx.waker()) {
             return std::task::Poll::Pending;
         }
-        self.barrier.observe_current();
+        barrier.observe_current();
         match self.receiver.poll_recv_uninterruptible(ctx) {
             std::task::Poll::Ready(Ok(result)) => {
                 self.terminal_consumed = true;
@@ -1299,7 +1317,8 @@ impl<T> TaskHandle<T> {
             }
             std::task::Poll::Ready(Err(oneshot::RecvError::Closed)) => {
                 self.terminal_consumed = true;
-                std::task::Poll::Ready(Err(self.barrier.closed_error(self.closed_reason())))
+                let reason = self.closed_reason();
+                std::task::Poll::Ready(Err(self.active_barrier().closed_error(reason)))
             }
             std::task::Poll::Ready(Err(oneshot::RecvError::Cancelled)) => {
                 unreachable!("an uninterruptible receive cannot return Cancelled");
@@ -1369,13 +1388,17 @@ impl<T> TaskHandle<T> {
             .and_then(|inner| inner.read().cancel_reason.clone())
             .or_else(|| self.requested_cancel_reason.read().clone())
             .unwrap_or_else(|| CancelReason::user("join channel closed"));
-        self.barrier.strengthen_shutdown_reason(reason)
+        self.active_barrier().strengthen_shutdown_reason(reason)
     }
 }
 
 impl<T> Drop for TaskHandle<T> {
     fn drop(&mut self) {
-        self.barrier.clear_waker();
+        let active = self.active_barrier();
+        active.clear_waker();
+        if !Arc::ptr_eq(active, &self.barrier) {
+            self.barrier.clear_waker();
+        }
     }
 }
 
@@ -1407,6 +1430,13 @@ pub struct JoinFuture<'a, T, Caps = crate::cx::cap::All> {
 }
 
 impl<T, Caps> JoinFuture<'_, T, Caps> {
+    #[inline]
+    fn active_barrier(&self) -> &Arc<RetirementBarrier> {
+        self.admitted
+            .and_then(|slot| slot.retirement_barrier_ref())
+            .unwrap_or(&self.barrier)
+    }
+
     fn live_inner(&self) -> Option<Arc<RwLock<CxInner>>> {
         if let Some(admitted) = self.admitted.and_then(|slot| slot.get()) {
             return admitted.cx_inner.upgrade();
@@ -1421,7 +1451,7 @@ impl<T, Caps> JoinFuture<'_, T, Caps> {
             .and_then(|inner| inner.read().cancel_reason.clone())
             .or_else(|| self.requested_cancel_reason.read().clone())
             .unwrap_or_else(|| CancelReason::user("join channel closed"));
-        self.barrier.strengthen_shutdown_reason(reason)
+        self.active_barrier().strengthen_shutdown_reason(reason)
     }
 
     fn abort_with_reason(&self, reason: CancelReason) {
@@ -1459,13 +1489,17 @@ impl<T, Caps> std::future::Future for JoinFuture<'_, T, Caps> {
         // the receiver, so an early terminal is never surfaced before the
         // record commits (br-asupersync-yhueis). The value stays in the
         // channel, so the unpolled-ready drop fast path still observes it.
-        if !this.barrier.is_open() {
+        let barrier = this
+            .admitted
+            .and_then(|slot| slot.retirement_barrier_ref())
+            .unwrap_or(&this.barrier);
+        if !barrier.is_open() {
             this.registered = true;
-            if !this.barrier.register_and_is_open(cx.waker()) {
+            if !barrier.register_and_is_open(cx.waker()) {
                 return std::task::Poll::Pending;
             }
         }
-        this.barrier.observe_join(this.observer);
+        barrier.observe_join(this.observer);
         // JoinError needs to be mapped if recv fails with RecvError
         match std::pin::Pin::new(&mut this.inner).poll(cx) {
             std::task::Poll::Ready(Ok(res)) => {
@@ -1477,7 +1511,8 @@ impl<T, Caps> std::future::Future for JoinFuture<'_, T, Caps> {
             }
             std::task::Poll::Ready(Err(crate::channel::oneshot::RecvError::Closed)) => {
                 *this.terminal_state = true;
-                std::task::Poll::Ready(Err(this.barrier.closed_error(this.closed_reason())))
+                let reason = this.closed_reason();
+                std::task::Poll::Ready(Err(this.active_barrier().closed_error(reason)))
             }
             std::task::Poll::Ready(Err(crate::channel::oneshot::RecvError::Cancelled)) => {
                 unreachable!("RecvUninterruptibleFuture cannot return Cancelled");
@@ -1513,7 +1548,11 @@ impl<T, Caps> Drop for JoinFuture<'_, T, Caps> {
         }
         // After the abort, so a foreign waker destructor cannot skip it.
         if self.registered {
-            self.barrier.clear_waker();
+            let active = self.active_barrier();
+            active.clear_waker();
+            if !Arc::ptr_eq(active, &self.barrier) {
+                self.barrier.clear_waker();
+            }
         }
     }
 }

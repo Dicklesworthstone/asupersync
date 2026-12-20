@@ -2134,3 +2134,737 @@ fn handle_abort_and_join_drop_inside_a_trace_builder_preserve_cancellation() {
         }
     }
 }
+
+// ============================================================================
+// #110 (br-asupersync-yhueis): Pending handle retirement-barrier ordering
+// across mailbox admission (Send + local), denial, panic, pre-publication
+// cancellation, arena slot reuse, and negative-control schedule minimization.
+// ============================================================================
+
+#[test]
+fn pending_handle_created_before_barrier_publication_gates_until_scheduler_retirement_in_lab_and_mailbox()
+ {
+    use crate::lab::{LabConfig, LabRuntime};
+    use crate::runtime::spawn_mailbox::{
+        AdmittedTaskSlot, LocalSpawnRequest, SpawnMailbox, SpawnRequest,
+    };
+    use crate::runtime::state::{
+        AdmissionRegionTarget, AdmissionTaskTarget, LocalSpawnAdmission, SpawnAdmission,
+    };
+
+    init_test(
+        "pending_handle_created_before_barrier_publication_gates_until_scheduler_retirement_in_lab_and_mailbox",
+    );
+
+    // Exercise BOTH Send mailbox admission (LabRuntime) and !Send local mailbox
+    // admission when AdmittedTaskSlot starts WITHOUT a pre-installed barrier.
+    for local in [false, true] {
+        let mut lab = LabRuntime::new(LabConfig::new(110 + u64::from(local)));
+        let root = lab.state.create_root_region(Budget::INFINITE);
+        let provisional = SpawnMailbox::new().allocate_task_id();
+        // Deliberately NO `.with_retirement_barrier(...)` before TaskHandle::new_pending!
+        let slot = Arc::new(AdmittedTaskSlot::new());
+        let (tx, mut handle) = pending_task_handle_channel::<u64>(provisional, Arc::clone(&slot));
+        let (tx_join_fut, mut handle_for_join_fut) =
+            pending_task_handle_channel::<u64>(provisional, Arc::clone(&slot));
+
+        // Construct a JoinFuture BEFORE admission has published any barrier on `slot`.
+        let observer_cx = test_cx();
+        let mut pre_admission_join = Box::pin(handle_for_join_fut.join(&observer_cx));
+        let shared_tx = Arc::new(parking_lot::Mutex::new(Some((tx, tx_join_fut))));
+        let factory_tx = Arc::clone(&shared_tx);
+
+        let (task_id, mut local_stored) = if local {
+            let _worker = crate::runtime::scheduler::three_lane::ScopedWorkerId::new(0);
+            let request = LocalSpawnRequest {
+                task_id: provisional,
+                region: root,
+                budget: Budget::INFINITE,
+                factory: Box::new(move |_cx| {
+                    Box::pin(async move {
+                        if let Some((tx1, tx2)) = factory_tx.lock().take() {
+                            publish_terminal_result(tx1, Ok(42));
+                            publish_terminal_result(tx2, Ok(42));
+                        }
+                        crate::types::Outcome::Ok(())
+                    })
+                }),
+                on_unadmitted_cancel: None,
+                on_admission_error: None,
+                pending_reservation: None,
+                admitted_slot: Some(Arc::clone(&slot)),
+            };
+            match lab.state.admit_local_spawn_request_in(
+                request,
+                &mut AdmissionTaskTarget::Embedded,
+                &AdmissionRegionTarget::Embedded,
+            ) {
+                LocalSpawnAdmission::Admitted {
+                    task_id,
+                    stored,
+                    cancel_publication,
+                    spawn_effects,
+                    ..
+                } => {
+                    let (wakes, effects) =
+                        cancel_publication.publish_with_spawn_effects(spawn_effects, |_| {});
+                    if let Some(effects) = effects {
+                        effects.dispatch();
+                    }
+                    wakes.dispatch();
+                    (task_id, Some(stored))
+                }
+                LocalSpawnAdmission::Denied { .. } => panic!("local admission unexpectedly denied"),
+            }
+        } else {
+            let request = SpawnRequest::new_with_factory(
+                provisional,
+                root,
+                Budget::INFINITE,
+                Box::new(move |_cx| {
+                    Box::pin(async move {
+                        if let Some((tx1, tx2)) = factory_tx.lock().take() {
+                            publish_terminal_result(tx1, Ok(42));
+                            publish_terminal_result(tx2, Ok(42));
+                        }
+                        crate::types::Outcome::Ok(())
+                    })
+                }),
+            )
+            .with_admitted_slot(Arc::clone(&slot));
+            match lab.state.admit_spawn_request(request.into_parts()) {
+                SpawnAdmission::Admitted {
+                    task_id,
+                    cancel_publication,
+                    spawn_effects,
+                    ..
+                } => {
+                    let (wakes, effects) =
+                        cancel_publication.publish_with_spawn_effects(spawn_effects, |_| {});
+                    if let Some(effects) = effects {
+                        effects.dispatch();
+                    }
+                    wakes.dispatch();
+                    (task_id, None)
+                }
+                SpawnAdmission::Denied { .. } => panic!("send admission unexpectedly denied"),
+            }
+        };
+
+        // Admission MUST have published a canonical closed RetirementBarrier into both
+        // the slot and CxInner before the task is ever polled.
+        let slot_barrier = slot
+            .retirement_barrier()
+            .expect("admission must publish canonical retirement barrier onto slot");
+        let cx_barrier = lab
+            .state
+            .task(task_id)
+            .and_then(|record| record.cx_inner.as_ref())
+            .and_then(|inner| inner.read().retirement_barrier.clone())
+            .expect("admission must install canonical retirement barrier onto CxInner");
+        assert!(
+            Arc::ptr_eq(&slot_barrier, &cx_barrier),
+            "slot and CxInner must share the exact canonical RetirementBarrier"
+        );
+        assert!(!slot_barrier.is_open(), "barrier must start closed");
+
+        // Step 1: Execute the stored future so it delivers its terminal result,
+        // then PAUSE before scheduler retirement (`task_completed` + `open_and_wake`).
+        let mut noop_cx = Context::from_waker(Waker::noop());
+        if let Some(mut stored) = local_stored.take() {
+            assert!(stored.poll(&mut noop_cx).is_ready());
+        } else {
+            let stored = lab
+                .state
+                .get_stored_future(task_id)
+                .expect("admitted send task must have stored future");
+            assert!(stored.poll(&mut noop_cx).is_ready());
+        }
+
+        // Pause point: result IS published in the channel, record IS NOT retired yet.
+        assert!(
+            lab.state.task(task_id).is_some(),
+            "task record must still exist before scheduler retirement"
+        );
+        assert!(
+            handle.terminal_published(),
+            "terminal result must already sit in the oneshot channel"
+        );
+        assert!(
+            !handle.is_finished(),
+            "pending handle MUST NOT report finished before scheduler retirement (local={local})"
+        );
+        assert_eq!(
+            handle.try_join(),
+            Ok(None),
+            "try_join MUST NOT consume result before scheduler retirement (local={local})"
+        );
+
+        let poll_wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let poll_waker = counting_waker(Arc::clone(&poll_wakes));
+        let mut poll_cx = Context::from_waker(&poll_waker);
+        assert!(
+            handle.poll_join(&mut poll_cx).is_pending(),
+            "poll_join MUST stay Pending before scheduler retirement (local={local})"
+        );
+
+        let join_wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let join_waker = counting_waker(Arc::clone(&join_wakes));
+        let mut join_poll_cx = Context::from_waker(&join_waker);
+        assert!(
+            pre_admission_join
+                .as_mut()
+                .poll(&mut join_poll_cx)
+                .is_pending(),
+            "JoinFuture constructed BEFORE admission MUST dynamically observe the canonical barrier (local={local})"
+        );
+        // Re-park `handle` last so its waker receives the single retirement wake cleanly.
+        // Drop `pre_admission_join` cleanly (result is already published so no drop-abort).
+        drop(pre_admission_join);
+        assert!(handle.poll_join(&mut poll_cx).is_pending());
+        assert_eq!(
+            poll_wakes.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "no wake before scheduler retirement"
+        );
+
+        // Step 2: Complete scheduler retirement (same sequence as LabRuntime::step / ThreeLaneWorker).
+        let _ = lab.state.task_completed(task_id);
+        assert!(
+            lab.state.task(task_id).is_none(),
+            "task record must be retired before barrier opens"
+        );
+        slot_barrier.open_and_wake();
+
+        assert_eq!(
+            poll_wakes.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "retirement must deliver exactly one wake (no double wake, local={local})"
+        );
+        assert!(handle.is_finished());
+        assert_eq!(handle.poll_join(&mut poll_cx), Poll::Ready(Ok(42)));
+        assert_eq!(
+            handle_for_join_fut.try_join(),
+            Ok(Some(42)),
+            "second handle sharing the same canonical barrier also unblocks cleanly"
+        );
+    }
+
+    crate::test_complete!(
+        "pending_handle_created_before_barrier_publication_gates_until_scheduler_retirement_in_lab_and_mailbox"
+    );
+}
+
+#[test]
+fn pending_handle_denial_and_unadmitted_cancel_never_strand_even_if_callback_omits_barrier_open() {
+    use crate::runtime::spawn_mailbox::{
+        AdmittedTaskSlot, LocalSpawnRequest, SpawnMailbox, SpawnRequest,
+    };
+    use crate::runtime::state::SpawnError;
+
+    init_test(
+        "pending_handle_denial_and_unadmitted_cancel_never_strand_even_if_callback_omits_barrier_open",
+    );
+
+    let mailbox = SpawnMailbox::new();
+
+    for (local, is_cancel) in [(false, true), (false, false), (true, true), (true, false)] {
+        let provisional = mailbox.allocate_task_id();
+        let barrier = RetirementBarrier::pending();
+        let slot = Arc::new(AdmittedTaskSlot::new().with_retirement_barrier(Arc::clone(&barrier)));
+        let (tx, mut handle) = pending_task_handle_channel::<u64>(provisional, Arc::clone(&slot));
+
+        // Park a consumer BEFORE denial/cancellation resolves.
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let waker = counting_waker(Arc::clone(&wakes));
+        let mut poll_cx = Context::from_waker(&waker);
+        assert!(handle.poll_join(&mut poll_cx).is_pending());
+
+        // Intentionally omit `barrier.open_and_wake()` in the callback (and simulate
+        // callback panic on the denial path) to verify `resolve_cancelled`/`resolve_failed`
+        // open the barrier as a fail-safe backstop so joins can never strand.
+        let shared_tx = Arc::new(parking_lot::Mutex::new(Some(tx)));
+        let tx_cancel = Arc::clone(&shared_tx);
+        let tx_error = Arc::clone(&shared_tx);
+
+        if local {
+            let req = LocalSpawnRequest {
+                task_id: provisional,
+                region: crate::types::RegionId::new_for_test(1, 0),
+                budget: Budget::INFINITE,
+                factory: Box::new(|_| panic!("denied local factory must never run")),
+                on_unadmitted_cancel: Some(Box::new(move |reason| {
+                    if let Some(tx) = tx_cancel.lock().take() {
+                        publish_terminal_result(tx, Err(JoinError::Cancelled(reason)));
+                    }
+                    // Deliberately omits barrier.open_and_wake()!
+                })),
+                on_admission_error: Some(Box::new(move |err| {
+                    if let Some(tx) = tx_error.lock().take() {
+                        let mut reason = CancelReason::user("admission denied");
+                        reason.message = Some(err.to_string());
+                        publish_terminal_result(tx, Err(JoinError::Cancelled(reason)));
+                    }
+                    // Deliberately omits barrier.open_and_wake()!
+                })),
+                pending_reservation: None,
+                admitted_slot: Some(Arc::clone(&slot)),
+            };
+            if is_cancel {
+                req.resolve_cancelled(CancelReason::user("pre-admission cancel"));
+            } else {
+                req.resolve_failed(SpawnError::RuntimeUnavailable);
+            }
+        } else {
+            let req = SpawnRequest::new_with_factory(
+                provisional,
+                crate::types::RegionId::new_for_test(1, 0),
+                Budget::INFINITE,
+                Box::new(|_| panic!("denied send factory must never run")),
+            )
+            .with_admitted_slot(Arc::clone(&slot))
+            .with_unadmitted_cancel(Box::new(move |reason| {
+                if let Some(tx) = tx_cancel.lock().take() {
+                    publish_terminal_result(tx, Err(JoinError::Cancelled(reason)));
+                }
+            }))
+            .with_admission_error_slot(Box::new(move |err| {
+                if let Some(tx) = tx_error.lock().take() {
+                    let mut reason = CancelReason::user("admission denied");
+                    reason.message = Some(err.to_string());
+                    publish_terminal_result(tx, Err(JoinError::Cancelled(reason)));
+                }
+            }));
+            if is_cancel {
+                req.resolve_cancelled(CancelReason::user("pre-admission cancel"));
+            } else {
+                req.into_parts()
+                    .resolve_failed(SpawnError::RuntimeUnavailable);
+            }
+        }
+
+        assert!(
+            barrier.is_open(),
+            "backstop must open pre-installed barrier on denial/cancel (local={local}, is_cancel={is_cancel})"
+        );
+        assert_eq!(
+            wakes.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "denial/cancel must deliver exactly one wake (no double wake, no strand)"
+        );
+        assert!(matches!(
+            handle.poll_join(&mut poll_cx),
+            Poll::Ready(Err(JoinError::Cancelled(_)))
+        ));
+    }
+
+    crate::test_complete!(
+        "pending_handle_denial_and_unadmitted_cancel_never_strand_even_if_callback_omits_barrier_open"
+    );
+}
+
+#[test]
+fn pending_handle_slot_reuse_panic_and_pre_pub_cancel_preserve_generation_and_single_wake() {
+    use crate::lab::{LabConfig, LabRuntime};
+    use crate::runtime::spawn_mailbox::{AdmittedTaskSlot, SpawnMailbox, SpawnRequest};
+    use crate::runtime::state::SpawnAdmission;
+
+    init_test(
+        "pending_handle_slot_reuse_panic_and_pre_pub_cancel_preserve_generation_and_single_wake",
+    );
+
+    let mut lab = LabRuntime::new(LabConfig::new(220));
+    let root = lab.state.create_root_region(Budget::INFINITE);
+    let mailbox = SpawnMailbox::new();
+
+    // Helper: admit a pending mailbox task with an unbarriered AdmittedTaskSlot::new(),
+    // optionally pre-aborting BEFORE admission publication.
+    let admit_raw_mailbox = |lab: &mut LabRuntime,
+                             result_to_send: Result<u64, JoinError>,
+                             pre_abort: bool|
+     -> (TaskId, TaskHandle<u64>, Arc<RetirementBarrier>) {
+        let provisional = mailbox.allocate_task_id();
+        let slot = Arc::new(AdmittedTaskSlot::new());
+        let (tx, handle) = pending_task_handle_channel::<u64>(provisional, Arc::clone(&slot));
+        if pre_abort {
+            handle.abort_with_reason(CancelReason::user("pre-pub-abort"));
+        }
+        let shared_tx = Arc::new(parking_lot::Mutex::new(Some((tx, result_to_send))));
+        let factory_tx = Arc::clone(&shared_tx);
+        let req = SpawnRequest::new_with_factory(
+            provisional,
+            root,
+            Budget::INFINITE,
+            Box::new(move |cx| {
+                Box::pin(async move {
+                    if let Some((tx, res)) = factory_tx.lock().take() {
+                        if cx.is_cancel_requested() {
+                            let reason = cx
+                                .cancel_reason()
+                                .unwrap_or_else(|| CancelReason::user("cancelled"));
+                            publish_terminal_result(tx, Err(JoinError::Cancelled(reason)));
+                            return crate::types::Outcome::Cancelled(CancelReason::user(
+                                "cancelled",
+                            ));
+                        }
+                        let is_panic = matches!(&res, Err(JoinError::Panicked(_)));
+                        publish_terminal_result(tx, res);
+                        if is_panic {
+                            return crate::types::Outcome::Panicked(
+                                crate::types::PanicPayload::new("simulated panic"),
+                            );
+                        }
+                    }
+                    crate::types::Outcome::Ok(())
+                })
+            }),
+        )
+        .with_admitted_slot(Arc::clone(&slot));
+
+        let SpawnAdmission::Admitted {
+            task_id,
+            cancel_publication,
+            spawn_effects,
+            ..
+        } = lab.state.admit_spawn_request(req.into_parts())
+        else {
+            panic!("expected admission");
+        };
+        let (wakes, effects) = cancel_publication.publish_with_spawn_effects(spawn_effects, |_| {});
+        if let Some(effects) = effects {
+            effects.dispatch();
+        }
+        wakes.dispatch();
+        let barrier = slot
+            .retirement_barrier()
+            .expect("admission must publish canonical barrier");
+        (task_id, handle, barrier)
+    };
+
+    let mut noop_cx = Context::from_waker(Waker::noop());
+
+    // Generation 0: normal completion Ok(100)
+    let (id_g0, mut handle_g0, barrier_g0) = admit_raw_mailbox(&mut lab, Ok(100), false);
+    assert!(
+        lab.state
+            .get_stored_future(id_g0)
+            .unwrap()
+            .poll(&mut noop_cx)
+            .is_ready()
+    );
+    let wakes_g0 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let waker_g0 = counting_waker(Arc::clone(&wakes_g0));
+    let mut cx_g0 = Context::from_waker(&waker_g0);
+    assert!(handle_g0.poll_join(&mut cx_g0).is_pending());
+    let _ = lab.state.task_completed(id_g0);
+    barrier_g0.open_and_wake();
+    assert_eq!(wakes_g0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(handle_g0.poll_join(&mut cx_g0), Poll::Ready(Ok(100)));
+
+    // Generation 1: reuses the freed arena slot index with incremented generation, PANICS!
+    let (id_g1, mut handle_g1, barrier_g1) = admit_raw_mailbox(
+        &mut lab,
+        Err(JoinError::Panicked(crate::types::PanicPayload::new(
+            "gen1 boom",
+        ))),
+        false,
+    );
+    assert_eq!(
+        id_g1.arena_index().index(),
+        id_g0.arena_index().index(),
+        "arena must reuse G0's freed slot index for G1"
+    );
+    assert!(
+        id_g1.arena_index().generation() > id_g0.arena_index().generation(),
+        "generation must strictly advance on slot reuse"
+    );
+    assert!(
+        lab.state
+            .get_stored_future(id_g1)
+            .unwrap()
+            .poll(&mut noop_cx)
+            .is_ready()
+    );
+    // Pause G1 after panic publication and before scheduler retirement:
+    // G0 handle must report PolledAfterCompletion (never G1), G1 must stay gated!
+    assert_eq!(
+        handle_g0.try_join(),
+        Err(JoinError::PolledAfterCompletion),
+        "old generation handle must never observe reused slot's result"
+    );
+    let wakes_g1 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let waker_g1 = counting_waker(Arc::clone(&wakes_g1));
+    let mut cx_g1 = Context::from_waker(&waker_g1);
+    assert!(!handle_g1.is_finished());
+    assert!(handle_g1.poll_join(&mut cx_g1).is_pending());
+    let _ = lab.state.task_completed(id_g1);
+    barrier_g1.open_and_wake();
+    assert_eq!(wakes_g1.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(
+        wakes_g0.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "G1 retirement must not spuriously wake G0"
+    );
+    assert!(matches!(
+        handle_g1.poll_join(&mut cx_g1),
+        Poll::Ready(Err(JoinError::Panicked(_)))
+    ));
+
+    // Generation 2: reuses the same arena slot again, cancelled BEFORE publication!
+    let (id_g2, mut handle_g2, barrier_g2) = admit_raw_mailbox(&mut lab, Ok(300), true);
+    assert_eq!(id_g2.arena_index().index(), id_g0.arena_index().index());
+    assert!(id_g2.arena_index().generation() > id_g1.arena_index().generation());
+    assert!(
+        lab.state
+            .get_stored_future(id_g2)
+            .unwrap()
+            .poll(&mut noop_cx)
+            .is_ready()
+    );
+    let wakes_g2 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let waker_g2 = counting_waker(Arc::clone(&wakes_g2));
+    let mut cx_g2 = Context::from_waker(&waker_g2);
+    assert!(!handle_g2.is_finished());
+    assert!(handle_g2.poll_join(&mut cx_g2).is_pending());
+    let _ = lab.state.task_completed(id_g2);
+    barrier_g2.open_and_wake();
+    assert_eq!(wakes_g2.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(matches!(
+        handle_g2.poll_join(&mut cx_g2),
+        Poll::Ready(Err(JoinError::Cancelled(_)))
+    ));
+
+    crate::test_complete!(
+        "pending_handle_slot_reuse_panic_and_pre_pub_cancel_preserve_generation_and_single_wake"
+    );
+}
+
+#[test]
+fn pending_handle_retirement_oracle_detects_bypass_and_minimizes_schedule() {
+    use crate::lab::{LabConfig, LabRuntime};
+    use crate::runtime::spawn_mailbox::{AdmittedTaskSlot, SpawnMailbox, SpawnRequest};
+    use crate::runtime::state::SpawnAdmission;
+
+    init_test("pending_handle_retirement_oracle_detects_bypass_and_minimizes_schedule");
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ScheduleOp {
+        Admit(usize),
+        DeliverResult(usize),
+        PollJoin(usize),
+        BypassBarrierBeforeRetirement(usize),
+        RetireRecord(usize),
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct PrematureJoinViolation {
+        logical_task: usize,
+        task_id: TaskId,
+        join_step: usize,
+        retired_step: Option<usize>,
+    }
+
+    /// Executes a deterministic schedule of mailbox-admitted tasks inside `LabRuntime`
+    /// and checks the retirement-ordering invariant: no admitted task's `TaskHandle`
+    /// may observe a terminal join result before its `TaskRecord` is retired.
+    fn replay_and_check(ops: &[ScheduleOp]) -> Result<(), PrematureJoinViolation> {
+        let mut lab = LabRuntime::new(LabConfig::new(330));
+        let root = lab.state.create_root_region(Budget::INFINITE);
+        let mailbox = SpawnMailbox::new();
+        let mut noop_cx = Context::from_waker(Waker::noop());
+
+        struct SlotState {
+            task_id: TaskId,
+            handle: TaskHandle<u64>,
+            barrier: Arc<RetirementBarrier>,
+            retired_step: Option<usize>,
+        }
+
+        let mut tasks: std::collections::BTreeMap<usize, SlotState> =
+            std::collections::BTreeMap::new();
+
+        for (step, &op) in ops.iter().enumerate() {
+            match op {
+                ScheduleOp::Admit(logical) => {
+                    let provisional = mailbox.allocate_task_id();
+                    let slot = Arc::new(AdmittedTaskSlot::new());
+                    let (tx, handle) =
+                        pending_task_handle_channel::<u64>(provisional, Arc::clone(&slot));
+                    let shared_tx = Arc::new(parking_lot::Mutex::new(Some(tx)));
+                    let factory_tx = Arc::clone(&shared_tx);
+                    let req = SpawnRequest::new_with_factory(
+                        provisional,
+                        root,
+                        Budget::INFINITE,
+                        Box::new(move |_cx| {
+                            Box::pin(async move {
+                                if let Some(tx) = factory_tx.lock().take() {
+                                    publish_terminal_result(tx, Ok(logical as u64));
+                                }
+                                crate::types::Outcome::Ok(())
+                            })
+                        }),
+                    )
+                    .with_admitted_slot(Arc::clone(&slot));
+                    let SpawnAdmission::Admitted {
+                        task_id,
+                        cancel_publication,
+                        spawn_effects,
+                        ..
+                    } = lab.state.admit_spawn_request(req.into_parts())
+                    else {
+                        panic!("expected admission");
+                    };
+                    let (wakes, effects) =
+                        cancel_publication.publish_with_spawn_effects(spawn_effects, |_| {});
+                    if let Some(effects) = effects {
+                        effects.dispatch();
+                    }
+                    wakes.dispatch();
+                    let barrier = slot
+                        .retirement_barrier()
+                        .expect("admission publishes canonical barrier");
+                    tasks.insert(
+                        logical,
+                        SlotState {
+                            task_id,
+                            handle,
+                            barrier,
+                            retired_step: None,
+                        },
+                    );
+                }
+                ScheduleOp::DeliverResult(logical) => {
+                    if let Some(st) = tasks.get(&logical)
+                        && let Some(stored) = lab.state.get_stored_future(st.task_id)
+                    {
+                        let _ = stored.poll(&mut noop_cx);
+                    }
+                }
+                ScheduleOp::BypassBarrierBeforeRetirement(logical) => {
+                    // Explicit negative-control fault injection: open the barrier
+                    // while the TaskRecord is still live and unretired.
+                    if let Some(st) = tasks.get(&logical) {
+                        st.barrier.open_and_wake();
+                    }
+                }
+                ScheduleOp::PollJoin(logical) => {
+                    if let Some(st) = tasks.get_mut(&logical)
+                        && let Poll::Ready(Ok(_)) = st.handle.poll_join(&mut noop_cx)
+                        && st.retired_step.is_none()
+                    {
+                        return Err(PrematureJoinViolation {
+                            logical_task: logical,
+                            task_id: st.task_id,
+                            join_step: step,
+                            retired_step: st.retired_step,
+                        });
+                    }
+                }
+                ScheduleOp::RetireRecord(logical) => {
+                    if let Some(st) = tasks.get_mut(&logical)
+                        && st.retired_step.is_none()
+                    {
+                        let _ = lab.state.task_completed(st.task_id);
+                        st.retired_step = Some(step);
+                        st.barrier.open_and_wake();
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Deterministic delta-minimizer over schedule ops: repeatedly drops any op
+    /// whose removal still reproduces the oracle violation until 1-minimal.
+    fn minimize_schedule(failing: &[ScheduleOp]) -> Vec<ScheduleOp> {
+        let mut current = failing.to_vec();
+        assert!(
+            replay_and_check(&current).is_err(),
+            "input schedule must fail oracle"
+        );
+        let mut changed = true;
+        while changed {
+            changed = false;
+            let mut i = 0;
+            while i < current.len() {
+                let mut candidate = current.clone();
+                candidate.remove(i);
+                if replay_and_check(&candidate).is_err() {
+                    current = candidate;
+                    changed = true;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        current
+    }
+
+    // 1. Positive control (canonical barrier ordering, zero bypass): MUST PASS!
+    let clean_schedule = vec![
+        ScheduleOp::Admit(0),
+        ScheduleOp::Admit(1),
+        ScheduleOp::DeliverResult(0),
+        ScheduleOp::PollJoin(0),
+        ScheduleOp::DeliverResult(1),
+        ScheduleOp::PollJoin(1),
+        ScheduleOp::RetireRecord(0),
+        ScheduleOp::PollJoin(0),
+        ScheduleOp::RetireRecord(1),
+        ScheduleOp::PollJoin(1),
+    ];
+    assert_eq!(
+        replay_and_check(&clean_schedule),
+        Ok(()),
+        "canonical retirement ordering must pass oracle with zero mismatches"
+    );
+
+    // 2. Negative control: inject retirement bypass on task 2 amid 3 distractor tasks!
+    let failing_schedule = vec![
+        ScheduleOp::Admit(0),
+        ScheduleOp::Admit(1),
+        ScheduleOp::Admit(2),
+        ScheduleOp::DeliverResult(0),
+        ScheduleOp::RetireRecord(0),
+        ScheduleOp::PollJoin(0),
+        ScheduleOp::DeliverResult(1),
+        ScheduleOp::DeliverResult(2),
+        ScheduleOp::BypassBarrierBeforeRetirement(2),
+        ScheduleOp::PollJoin(1),
+        ScheduleOp::PollJoin(2),
+        ScheduleOp::RetireRecord(1),
+        ScheduleOp::RetireRecord(2),
+    ];
+    let err = replay_and_check(&failing_schedule)
+        .expect_err("oracle MUST detect retirement bypass for admitted task 2");
+    assert_eq!(err.logical_task, 2);
+    assert_eq!(err.retired_step, None);
+
+    // 3. Minimize the failing schedule and verify the minimal counterexample!
+    let minimized = minimize_schedule(&failing_schedule);
+    assert!(
+        minimized.len() < failing_schedule.len(),
+        "minimizer must shrink schedule ({} -> {})",
+        failing_schedule.len(),
+        minimized.len()
+    );
+    assert_eq!(
+        minimized,
+        vec![
+            ScheduleOp::Admit(2),
+            ScheduleOp::DeliverResult(2),
+            ScheduleOp::BypassBarrierBeforeRetirement(2),
+            ScheduleOp::PollJoin(2),
+        ],
+        "minimized schedule must isolate the exact 4-step premature-join counterexample"
+    );
+    assert_eq!(
+        replay_and_check(&minimized)
+            .expect_err("minimized schedule must still fail oracle")
+            .logical_task,
+        2
+    );
+
+    crate::test_complete!("pending_handle_retirement_oracle_detects_bypass_and_minimizes_schedule");
+}

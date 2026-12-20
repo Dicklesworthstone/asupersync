@@ -1097,9 +1097,16 @@ pub struct CxInner {
     /// Retirement barrier the scheduler opens after this task's record reaches
     /// a terminal state in the post-lock completion dispatch, releasing any
     /// consumer that received the task's terminal result early
-    /// (br-asupersync-yhueis). `None` for tasks whose join handles already
-    /// carry an open barrier (standalone handles, admission denial), or paths
-    /// not yet wired — those deliver immediately as before.
+    /// (br-asupersync-yhueis / #110).
+    ///
+    /// Always `Some(...)` for every mailbox-admitted task carrying an
+    /// `AdmittedTaskSlot` (installed up front by `Cx::spawn*` or lazily by
+    /// `admit_spawn_record_in` before the record is published). `None` only
+    /// for tasks that do not ride the scheduler-backed mailbox retirement
+    /// path: standalone `TaskHandle::new`, admission denial (never minted a
+    /// record), and legacy state-threaded direct-poll APIs
+    /// (`RuntimeState::create_task`, `Scope::spawn_registered`) whose callers
+    /// poll `StoredTask` directly without a scheduler lane.
     pub(crate) retirement_barrier:
         Option<std::sync::Arc<crate::runtime::task_handle::RetirementBarrier>>,
     /// For a task admitted into a sealed (race-branch) region, the region

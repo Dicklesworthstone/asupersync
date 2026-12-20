@@ -130,7 +130,7 @@ impl EarlyDataTrackerHandle {
     }
 
     /// Record that TLS 1.3 0-RTT early data was accepted with an exact total byte count.
-    #[cfg(any(feature = "tls", test))]
+    #[cfg(feature = "tls")]
     pub(crate) fn record_early_data_accepted(&self, total_early_bytes: u64) {
         self.inner
             .early_data_bytes_total
@@ -141,7 +141,7 @@ impl EarlyDataTrackerHandle {
     }
 
     /// Advance the cumulative plaintext byte cursor yielded by `AsyncRead::poll_read`.
-    #[cfg(any(feature = "tls", test))]
+    #[cfg(feature = "tls")]
     pub(crate) fn record_plaintext_read(&self, bytes: u64) {
         if bytes == 0 {
             return;
