@@ -1150,3 +1150,328 @@ mod managed_signal_model {
         }
     }
 }
+
+#[cfg(unix)]
+mod unix_dispatcher_ebadf_tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::io::Write;
+    use std::os::unix::io::RawFd;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    static REAL_SIGNAL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct ScriptedReader {
+        steps: VecDeque<io::Result<usize>>,
+        calls: usize,
+    }
+
+    impl ScriptedReader {
+        fn new(steps: impl IntoIterator<Item = io::Result<usize>>) -> Self {
+            Self {
+                steps: steps.into_iter().collect(),
+                calls: 0,
+            }
+        }
+    }
+
+    impl Read for ScriptedReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.calls += 1;
+            match self.steps.pop_front().expect("scripted read step") {
+                Ok(n) => {
+                    let count = n.min(buf.len());
+                    for byte in &mut buf[..count] {
+                        *byte = 1;
+                    }
+                    Ok(count)
+                }
+                Err(err) => Err(err),
+            }
+        }
+    }
+
+    struct EbadfAfterFirstRead {
+        inner: UnixStream,
+        reads: usize,
+    }
+
+    impl AsRawFd for EbadfAfterFirstRead {
+        fn as_raw_fd(&self) -> RawFd {
+            self.inner.as_raw_fd()
+        }
+    }
+
+    impl Read for EbadfAfterFirstRead {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.reads += 1;
+            if self.reads == 1 {
+                self.inner.read(buf)
+            } else {
+                Err(io::Error::from_raw_os_error(libc::EBADF))
+            }
+        }
+    }
+
+    fn standalone_slots() -> HashMap<SignalKind, Arc<SignalSlot>> {
+        let mut slots = HashMap::with_capacity(10);
+        for kind in all_signal_kinds() {
+            slots.insert(kind, Arc::new(SignalSlot::new()));
+        }
+        slots
+    }
+
+    #[test]
+    fn wait_for_signal_pipe_bytes_retries_eintr_and_handles_eof_wouldblock_ebadf() {
+        init_test("wait_for_signal_pipe_bytes_retries_eintr_and_handles_eof_wouldblock_ebadf");
+
+        // Retries EINTR until a wakeup byte arrives.
+        let mut eintr_then_byte = ScriptedReader::new([
+            Err(io::Error::from_raw_os_error(libc::EINTR)),
+            Err(io::Error::from_raw_os_error(libc::EINTR)),
+            Ok(1),
+        ]);
+        let ready = wait_for_signal_pipe_bytes(&mut eintr_then_byte).expect("byte after EINTR");
+        assert!(ready);
+        assert_eq!(eintr_then_byte.calls, 3);
+
+        // EOF maps cleanly to Ok(false) without panicking.
+        let mut eintr_then_eof =
+            ScriptedReader::new([Err(io::Error::from_raw_os_error(libc::EINTR)), Ok(0)]);
+        let eof_ready = wait_for_signal_pipe_bytes(&mut eintr_then_eof).expect("eof returns false");
+        assert!(!eof_ready);
+        assert_eq!(eintr_then_eof.calls, 2);
+
+        // Non-blocking WouldBlock maps cleanly to Ok(false).
+        let mut would_block =
+            ScriptedReader::new([Err(io::Error::new(io::ErrorKind::WouldBlock, "pipe empty"))]);
+        let wb_ready = wait_for_signal_pipe_bytes(&mut would_block).expect("wouldblock false");
+        assert!(!wb_ready);
+
+        // Real OS UnixStream::pair(): write byte -> Ok(true), drop peer -> Ok(false).
+        let (mut real_read, mut real_write) = UnixStream::pair().expect("UnixStream::pair");
+        real_write.write_all(&[b'x']).expect("write wakeup byte");
+        assert!(wait_for_signal_pipe_bytes(&mut real_read).expect("real byte"));
+        drop(real_write);
+        assert!(!wait_for_signal_pipe_bytes(&mut real_read).expect("real EOF"));
+
+        // EBADF propagates as Err without panicking.
+        let mut ebadf = ScriptedReader::new([
+            Err(io::Error::from_raw_os_error(libc::EINTR)),
+            Err(io::Error::from_raw_os_error(libc::EBADF)),
+        ]);
+        let err = wait_for_signal_pipe_bytes(&mut ebadf).expect_err("EBADF must return Err");
+        assert_eq!(err.raw_os_error(), Some(libc::EBADF));
+        assert_eq!(ebadf.calls, 2);
+
+        crate::test_complete!(
+            "wait_for_signal_pipe_bytes_retries_eintr_and_handles_eof_wouldblock_ebadf"
+        );
+    }
+
+    #[test]
+    fn unix_signal_delivery_loop_handles_ebadf_without_panicking_or_spinning() {
+        init_test("unix_signal_delivery_loop_handles_ebadf_without_panicking_or_spinning");
+
+        let (read, write) = UnixStream::pair().expect("UnixStream::pair");
+        let raw_signals: [i32; 0] = [];
+        let mut delivery = SignalDelivery::with_pipe(read, write, SignalOnly, raw_signals)
+            .expect("SignalDelivery::with_pipe");
+        let handle = delivery.handle();
+        let slots = standalone_slots();
+        let diagnostics = UnixDispatchDiagnostics::default();
+
+        let mut polls = 0usize;
+        let exit = run_signal_delivery_loop(
+            &mut delivery,
+            |_stream| {
+                polls += 1;
+                Err(io::Error::from_raw_os_error(libc::EBADF))
+            },
+            &slots,
+            &diagnostics,
+        );
+
+        assert_eq!(exit, SignalDeliveryExit::FatalError(Some(libc::EBADF)));
+        assert_eq!(polls, 1, "loop must exit on first EBADF without spinning");
+        assert!(handle.is_closed(), "handle must be marked closed on EBADF");
+        assert_eq!(diagnostics.pipe_failures.load(Ordering::Acquire), 1);
+        assert_eq!(
+            diagnostics.last_os_error.load(Ordering::Acquire),
+            libc::EBADF
+        );
+        let reason = diagnostics.closed_reason();
+        assert!(
+            reason.contains(&libc::EBADF.to_string()),
+            "closed reason should include EBADF errno: {reason}"
+        );
+
+        crate::test_complete!(
+            "unix_signal_delivery_loop_handles_ebadf_without_panicking_or_spinning"
+        );
+    }
+
+    #[test]
+    fn unix_signal_delivery_loop_handles_unexpected_eof_without_spinning() {
+        init_test("unix_signal_delivery_loop_handles_unexpected_eof_without_spinning");
+
+        let (read, write) = UnixStream::pair().expect("UnixStream::pair");
+        let raw_signals: [i32; 0] = [];
+        let mut delivery = SignalDelivery::with_pipe(read, write, SignalOnly, raw_signals)
+            .expect("SignalDelivery::with_pipe");
+        let handle = delivery.handle();
+        let slots = standalone_slots();
+        let diagnostics = UnixDispatchDiagnostics::default();
+
+        let mut polls = 0usize;
+        let exit = run_signal_delivery_loop(
+            &mut delivery,
+            |_stream| {
+                polls += 1;
+                Ok(false)
+            },
+            &slots,
+            &diagnostics,
+        );
+
+        assert_eq!(exit, SignalDeliveryExit::PeerEof);
+        assert_eq!(polls, 1, "unexpected EOF must exit without spinning");
+        assert!(
+            handle.is_closed(),
+            "handle must be closed on unexpected EOF"
+        );
+        assert_eq!(diagnostics.pipe_failures.load(Ordering::Acquire), 1);
+        assert_eq!(diagnostics.last_os_error.load(Ordering::Acquire), 0);
+        assert!(diagnostics.closed_reason().contains("EOF"));
+
+        crate::test_complete!("unix_signal_delivery_loop_handles_unexpected_eof_without_spinning");
+    }
+
+    #[test]
+    fn unix_signal_delivery_loop_delivers_prior_signal_then_exits_cleanly_on_ebadf() {
+        init_test("unix_signal_delivery_loop_delivers_prior_signal_then_exits_cleanly_on_ebadf");
+        let _guard = REAL_SIGNAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let _unblock = SignalMask::from_kinds([SignalKind::User2])
+            .unblock_current_thread()
+            .expect("unblock SIGUSR2");
+
+        let (read, write) = UnixStream::pair().expect("UnixStream::pair");
+        let reader = EbadfAfterFirstRead {
+            inner: read,
+            reads: 0,
+        };
+        let mut delivery = SignalDelivery::with_pipe(reader, write, SignalOnly, [libc::SIGUSR2])
+            .expect("SignalDelivery::with_pipe");
+        let handle = delivery.handle();
+        let slots = standalone_slots();
+        let diagnostics = Arc::new(UnixDispatchDiagnostics::default());
+        let dispatcher = SignalDispatcher {
+            slots: slots.clone(),
+            handle: handle.clone(),
+            diagnostics: Arc::clone(&diagnostics),
+        };
+        assert!(dispatcher.is_running());
+
+        // Deliver a real SIGUSR2 before the reader hits EBADF on its second poll.
+        signal_hook::low_level::raise(libc::SIGUSR2).expect("raise SIGUSR2");
+
+        let exit = run_signal_delivery_loop(
+            &mut delivery,
+            wait_for_signal_pipe_bytes,
+            &slots,
+            &diagnostics,
+        );
+
+        assert_eq!(exit, SignalDeliveryExit::FatalError(Some(libc::EBADF)));
+        assert_eq!(
+            delivery.get_read().reads,
+            2,
+            "one read for the real signal wakeup, one read observing EBADF"
+        );
+        assert_eq!(
+            slots[&SignalKind::User2].deliveries.load(Ordering::Acquire),
+            1,
+            "signal delivered before EBADF must be recorded"
+        );
+        assert!(handle.is_closed());
+        assert!(!dispatcher.is_running());
+
+        // Once closed by EBADF, subsequent registration refuses cleanly instead
+        // of installing an OS handler onto a stopped dispatcher.
+        let reg_err = dispatcher
+            .register(SignalKind::User1)
+            .expect_err("registration on closed dispatcher must fail");
+        let reg_msg = reg_err.to_string();
+        assert!(
+            reg_msg.contains("signal dispatcher is closed")
+                && reg_msg.contains(&libc::EBADF.to_string()),
+            "expected closed-dispatcher diagnostic mentioning EBADF, got: {reg_msg}"
+        );
+
+        crate::test_complete!(
+            "unix_signal_delivery_loop_delivers_prior_signal_then_exits_cleanly_on_ebadf"
+        );
+    }
+
+    #[test]
+    fn unix_signal_delivery_loop_delivers_real_signal_on_thread_and_exits_on_close() {
+        init_test("unix_signal_delivery_loop_delivers_real_signal_on_thread_and_exits_on_close");
+        let _guard = REAL_SIGNAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let _unblock = SignalMask::from_kinds([SignalKind::User2])
+            .unblock_current_thread()
+            .expect("unblock SIGUSR2");
+
+        let (read, write) = UnixStream::pair().expect("UnixStream::pair");
+        let mut delivery = SignalDelivery::with_pipe(read, write, SignalOnly, [libc::SIGUSR2])
+            .expect("SignalDelivery::with_pipe");
+        let handle = delivery.handle();
+        let slots = standalone_slots();
+        let diagnostics = Arc::new(UnixDispatchDiagnostics::default());
+        let usr2_slot = Arc::clone(&slots[&SignalKind::User2]);
+
+        let thread_slots = slots.clone();
+        let thread_diagnostics = Arc::clone(&diagnostics);
+        let worker = thread::Builder::new()
+            .name("test-signal-dispatch-close".to_string())
+            .spawn(move || {
+                run_signal_delivery_loop(
+                    &mut delivery,
+                    wait_for_signal_pipe_bytes,
+                    &thread_slots,
+                    &thread_diagnostics,
+                )
+            })
+            .expect("spawn signal delivery test thread");
+
+        signal_hook::low_level::raise(libc::SIGUSR2).expect("raise SIGUSR2");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while usr2_slot.deliveries.load(Ordering::Acquire) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for real SIGUSR2 delivery on UnixStream self-pipe"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        handle.close();
+        let exit = worker
+            .join()
+            .expect("signal delivery thread must not panic");
+        assert_eq!(exit, SignalDeliveryExit::Closed);
+        assert_eq!(diagnostics.pipe_failures.load(Ordering::Acquire), 0);
+        assert_eq!(diagnostics.last_os_error.load(Ordering::Acquire), 0);
+        assert!(usr2_slot.deliveries.load(Ordering::Acquire) >= 1);
+
+        crate::test_complete!(
+            "unix_signal_delivery_loop_delivers_real_signal_on_thread_and_exits_on_close"
+        );
+    }
+}
