@@ -70,6 +70,8 @@ pub mod dynamic_service;
 pub mod dynamic_supervisor;
 pub mod fiber;
 pub(crate) mod io_gate;
+#[cfg(feature = "full-governance")]
+pub mod kernel_bridge;
 #[cfg(feature = "full-runtime")]
 pub mod macaroon;
 mod owned_join;

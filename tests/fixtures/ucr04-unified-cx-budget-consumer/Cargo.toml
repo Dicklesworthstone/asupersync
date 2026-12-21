@@ -1,0 +1,13 @@
+[package]
+name = "asupersync-ucr04-unified-cx-budget-consumer"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Standalone downstream workspace proving a consumer compiles across both
+# `asupersync` and `franken_kernel` public interfaces without parallel grants.
+[workspace]
+
+[dependencies]
+asupersync = { path = "../../.." }
+franken-kernel = { path = "../../../franken_kernel" }

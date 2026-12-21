@@ -462,6 +462,61 @@ impl Budget {
     pub const UNLIMITED: Self = Self {
         remaining_ms: u64::MAX,
     };
+
+    /// Returns `true` if this budget represents [`Budget::UNLIMITED`].
+    #[must_use]
+    pub const fn is_unlimited(self) -> bool {
+        self.remaining_ms == u64::MAX
+    }
+
+    /// Strict budget tightening that rejects any authority amplification.
+    ///
+    /// Unlike [`Self::min`], which silently clamps a larger request down to the
+    /// parent's limit, `try_tighten` rejects any `requested` budget that exceeds
+    /// `self` (including [`Self::UNLIMITED`] requested against a finite parent).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BudgetError::AuthorityAmplification`] when `requested` has
+    /// strictly more remaining milliseconds than `self`.
+    pub const fn try_tighten(self, requested: Self) -> Result<Self, BudgetError> {
+        if requested.remaining_ms > self.remaining_ms {
+            return Err(BudgetError::AuthorityAmplification {
+                dimension: BudgetDimension::TimeMs,
+                parent_limit: if self.is_unlimited() {
+                    None
+                } else {
+                    Some(self.remaining_ms)
+                },
+                requested_limit: if requested.is_unlimited() {
+                    None
+                } else {
+                    Some(requested.remaining_ms)
+                },
+            });
+        }
+        Ok(requested)
+    }
+
+    /// Consume `ms` milliseconds from the budget, returning a typed error on
+    /// insufficient balance instead of `None`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BudgetError::InsufficientBalance`] if `ms > self.remaining_ms`.
+    pub const fn try_consume(self, ms: u64) -> Result<Self, BudgetError> {
+        if self.remaining_ms >= ms {
+            Ok(Self {
+                remaining_ms: self.remaining_ms - ms,
+            })
+        } else {
+            Err(BudgetError::InsufficientBalance {
+                dimension: BudgetDimension::TimeMs,
+                requested: ms,
+                available: self.remaining_ms,
+            })
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -591,6 +646,525 @@ impl<C: CapabilitySet> Cx<'_, C> {
             None => false,
         }
     }
+
+    /// Create a child context, rejecting any attempt to amplify budget or
+    /// capability authority rather than silently clamping.
+    ///
+    /// Note that `franken_kernel::Cx` is a value-type projection; callers that
+    /// require single-owner runtime balance accounting across parent and child
+    /// scopes should use a [`KernelContext`] implementation backed by the
+    /// runtime's authoritative ledger so parallel spendable grants cannot exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BudgetError::AuthorityAmplification`] if `budget` exceeds
+    /// `self.budget`, or [`BudgetError::CapabilityAmplification`] if
+    /// `capabilities` names any capability not present in `self.capabilities()`.
+    pub fn try_child(&self, capabilities: C, budget: Budget) -> Result<Cx<'_, C>, BudgetError> {
+        let tightened = self.budget.try_tighten(budget)?;
+        let parent_caps = self.capabilities.capability_names();
+        let mut missing = Vec::new();
+        for cap in capabilities.capability_names() {
+            if !parent_caps.contains(&cap) {
+                missing.push(String::from(cap));
+            }
+        }
+        if !missing.is_empty() {
+            return Err(BudgetError::CapabilityAmplification {
+                missing_in_parent: missing,
+            });
+        }
+        Ok(Cx {
+            trace_id: self.trace_id,
+            budget: tightened,
+            capabilities,
+            depth: self.depth.saturating_add(1),
+            _scope: PhantomData,
+        })
+    }
+
+    /// Construct a read-only snapshot `Cx` at an explicit nesting `depth` for
+    /// runtime-backed [`KernelContext`] bridges.
+    #[must_use]
+    pub const fn snapshot_at_depth(
+        trace_id: TraceId,
+        budget: Budget,
+        capabilities: C,
+        depth: u32,
+    ) -> Self {
+        Self {
+            trace_id,
+            budget,
+            capabilities,
+            depth,
+            _scope: PhantomData,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unified Kernel Context Vocabulary (UCR-04)
+// ---------------------------------------------------------------------------
+
+/// Canonical `#![no_std]` region identifier shared between `franken_kernel`
+/// and runtime implementations (`(index, generation)` layout).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct KernelRegionId {
+    index: u32,
+    generation: u32,
+}
+
+impl KernelRegionId {
+    /// Construct a region identifier from its `(index, generation)` components.
+    #[must_use]
+    pub const fn from_parts(index: u32, generation: u32) -> Self {
+        Self { index, generation }
+    }
+
+    /// Arena slot index component.
+    #[must_use]
+    pub const fn index(self) -> u32 {
+        self.index
+    }
+
+    /// Arena slot generation component.
+    #[must_use]
+    pub const fn generation(self) -> u32 {
+        self.generation
+    }
+
+    /// Compact 64-bit encoding `(generation << 32) | index`.
+    #[must_use]
+    pub const fn as_u64(self) -> u64 {
+        ((self.generation as u64) << 32) | (self.index as u64)
+    }
+}
+
+impl fmt::Display for KernelRegionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "R{}:{}", self.index, self.generation)
+    }
+}
+
+/// Canonical `#![no_std]` task identifier shared between `franken_kernel`
+/// and runtime implementations (`(index, generation)` layout).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct KernelTaskId {
+    index: u32,
+    generation: u32,
+}
+
+impl KernelTaskId {
+    /// Construct a task identifier from its `(index, generation)` components.
+    #[must_use]
+    pub const fn from_parts(index: u32, generation: u32) -> Self {
+        Self { index, generation }
+    }
+
+    /// Arena slot index component.
+    #[must_use]
+    pub const fn index(self) -> u32 {
+        self.index
+    }
+
+    /// Arena slot generation component.
+    #[must_use]
+    pub const fn generation(self) -> u32 {
+        self.generation
+    }
+
+    /// Compact 64-bit encoding `(generation << 32) | index`.
+    #[must_use]
+    pub const fn as_u64(self) -> u64 {
+        ((self.generation as u64) << 32) | (self.index as u64)
+    }
+}
+
+impl fmt::Display for KernelTaskId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "T{}:{}", self.index, self.generation)
+    }
+}
+
+/// Cancellation provenance preserved across nested regions and runtime/kernel
+/// boundaries.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CancelLineage {
+    /// Region where cancellation originated.
+    pub origin_region: KernelRegionId,
+    /// Region observing this cancellation.
+    pub current_region: KernelRegionId,
+    /// Nesting depth of the observing context.
+    pub depth: u32,
+    /// Canonical cancellation reason label (e.g. `"user"`, `"timeout"`).
+    pub reason_code: String,
+}
+
+/// Resource dimension referenced in budget errors and conversions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BudgetDimension {
+    /// Millisecond time balance (`franken_kernel::Budget` and runtime deadline).
+    TimeMs,
+    /// Abstract cost quota.
+    CostQuota,
+    /// Poll quota.
+    PollQuota,
+    /// Scheduling priority.
+    Priority,
+}
+
+impl fmt::Display for BudgetDimension {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TimeMs => f.write_str("time_ms"),
+            Self::CostQuota => f.write_str("cost_quota"),
+            Self::PollQuota => f.write_str("poll_quota"),
+            Self::Priority => f.write_str("priority"),
+        }
+    }
+}
+
+/// Typed failure returned when a budget conversion, child carve, charge, or
+/// finalization violates authority monotonicity, representability, or lifecycle
+/// invariants.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BudgetError {
+    /// Requested charge or child carve exceeds the currently spendable balance.
+    InsufficientBalance {
+        /// Dimension that had insufficient remaining balance.
+        dimension: BudgetDimension,
+        /// Amount requested.
+        requested: u64,
+        /// Amount currently spendable.
+        available: u64,
+    },
+    /// Conversion, child grant, or reconciliation would increase authority
+    /// beyond the owning context's limit.
+    AuthorityAmplification {
+        /// Dimension whose limit would have widened.
+        dimension: BudgetDimension,
+        /// Parent or authoritative limit (`None` denotes unbounded).
+        parent_limit: Option<u64>,
+        /// Requested limit (`None` denotes unbounded).
+        requested_limit: Option<u64>,
+    },
+    /// Converting a millisecond budget into a nanosecond runtime deadline
+    /// overflowed `u64`.
+    DeadlineOverflow {
+        /// Reference timestamp in nanoseconds.
+        now_ns: u64,
+        /// Millisecond budget that overflowed.
+        remaining_ms: u64,
+    },
+    /// Exact conversion refused a sub-millisecond remainder that cannot be
+    /// represented losslessly in `franken_kernel::Budget`.
+    SubMillisecondPrecisionLoss {
+        /// Remaining nanoseconds whose `remaining_ns % 1_000_000 != 0`.
+        remaining_ns: u64,
+    },
+    /// A finite millisecond balance collided with `Budget::UNLIMITED` (`u64::MAX`).
+    UnlimitedSentinelCollision,
+    /// A non-time runtime dimension (polls or cost) is already exhausted and
+    /// cannot be projected as an active kernel budget.
+    RuntimeDimensionExhausted {
+        /// Runtime dimension already at zero.
+        dimension: BudgetDimension,
+    },
+    /// Child context requested capabilities absent from its parent.
+    CapabilityAmplification {
+        /// Capability names missing from the parent context.
+        missing_in_parent: Vec<String>,
+    },
+    /// Operation refused because the context has been cancelled.
+    ContextCancelled {
+        /// Preserved cancellation lineage.
+        lineage: CancelLineage,
+    },
+    /// Operation refused because the context has already been finalized.
+    ContextFinalized,
+    /// Finalization refused because active child contexts have not finalized yet.
+    ActiveChildrenUnfinalized {
+        /// Number of active unfinalized children.
+        active_children: usize,
+    },
+    /// Binding an external runtime child context failed because its region or
+    /// lineage conflicts with the parent context.
+    RegionLineageMismatch {
+        /// Region of the parent context.
+        parent_region: KernelRegionId,
+        /// Conflicting child region.
+        child_region: KernelRegionId,
+    },
+}
+
+impl fmt::Display for BudgetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InsufficientBalance {
+                dimension,
+                requested,
+                available,
+            } => write!(
+                f,
+                "insufficient {dimension} balance: requested {requested}, available {available}"
+            ),
+            Self::AuthorityAmplification {
+                dimension,
+                parent_limit,
+                requested_limit,
+            } => write!(
+                f,
+                "authority amplification rejected on {dimension}: parent={parent_limit:?}, requested={requested_limit:?}"
+            ),
+            Self::DeadlineOverflow {
+                now_ns,
+                remaining_ms,
+            } => write!(
+                f,
+                "deadline nanosecond overflow: now_ns={now_ns}, remaining_ms={remaining_ms}"
+            ),
+            Self::SubMillisecondPrecisionLoss { remaining_ns } => write!(
+                f,
+                "sub-millisecond precision loss for remaining_ns={remaining_ns}"
+            ),
+            Self::UnlimitedSentinelCollision => {
+                f.write_str("finite millisecond balance collides with Budget::UNLIMITED sentinel")
+            }
+            Self::RuntimeDimensionExhausted { dimension } => {
+                write!(f, "runtime budget dimension {dimension} is exhausted")
+            }
+            Self::CapabilityAmplification { missing_in_parent } => write!(
+                f,
+                "capability amplification rejected: missing in parent: {missing_in_parent:?}"
+            ),
+            Self::ContextCancelled { lineage } => write!(
+                f,
+                "context cancelled (origin={}, current={}, reason={})",
+                lineage.origin_region, lineage.current_region, lineage.reason_code
+            ),
+            Self::ContextFinalized => f.write_str("context is already finalized"),
+            Self::ActiveChildrenUnfinalized { active_children } => write!(
+                f,
+                "cannot finalize context while {active_children} child context(s) remain active"
+            ),
+            Self::RegionLineageMismatch {
+                parent_region,
+                child_region,
+            } => write!(
+                f,
+                "region lineage mismatch: parent={parent_region}, child={child_region}"
+            ),
+        }
+    }
+}
+
+impl core::error::Error for BudgetError {}
+
+/// Identifies the single authoritative owner of a context's budget balance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BudgetOwner {
+    /// Root balance owned directly by the runtime context ledger.
+    RuntimeAuthoritative,
+    /// Carved child balance escrowed from a parent ledger node until finalization.
+    ChildEscrow,
+}
+
+/// Point-in-time accounting snapshot of a single-owner unified context node.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BalanceSnapshot {
+    /// Ownership role of this balance node.
+    pub owner: BudgetOwner,
+    /// Region identity of this context.
+    pub region: KernelRegionId,
+    /// Parent region identity (`None` for root).
+    pub parent_region: Option<KernelRegionId>,
+    /// Task identity of this context.
+    pub task: KernelTaskId,
+    /// Inherited trace identifier.
+    pub trace_id: TraceId,
+    /// Nesting depth (`0` for root).
+    pub depth: u32,
+    /// Initial millisecond grant carved into this node.
+    pub initial_ms: u64,
+    /// Currently spendable milliseconds on this node.
+    pub spendable_ms: u64,
+    /// Milliseconds spent directly by this node.
+    pub spent_self_ms: u64,
+    /// Milliseconds spent by already-finalized child subtrees.
+    pub spent_by_finalized_children_ms: u64,
+    /// Milliseconds currently escrowed to active unfinalized children.
+    pub reserved_by_active_children_ms: u64,
+    /// Initial cost quota (`None` if unbounded).
+    pub cost_initial: Option<u64>,
+    /// Currently spendable cost quota (`None` if unbounded).
+    pub cost_spendable: Option<u64>,
+    /// Cost units spent directly by this node.
+    pub cost_spent_self: u64,
+    /// Cost units spent by finalized children.
+    pub cost_spent_by_finalized_children: u64,
+    /// Cost units currently escrowed to active children.
+    pub cost_reserved_by_active_children: u64,
+    /// Initial poll quota.
+    pub poll_initial: u32,
+    /// Currently spendable poll quota.
+    pub poll_spendable: u32,
+    /// Polls spent directly by this node.
+    pub poll_spent_self: u32,
+    /// Polls spent by finalized children.
+    pub poll_spent_by_finalized_children: u32,
+    /// Polls currently escrowed to active children.
+    pub poll_reserved_by_active_children: u32,
+    /// Whether this context is cancelled.
+    pub cancelled: bool,
+    /// Whether this context has been finalized.
+    pub finalized: bool,
+}
+
+impl BalanceSnapshot {
+    /// Checks exact budget conservation across all tracked dimensions.
+    ///
+    /// For any active (non-finalized) node, `initial == spendable + spent_self +
+    /// spent_by_finalized_children + reserved_by_active_children` holds with zero
+    /// drift and zero duplicated charges. Once finalized, `spendable == 0` and
+    /// `reserved == 0` while `spent_self + spent_by_finalized_children <= initial`.
+    #[must_use]
+    pub fn conservation_holds(&self) -> bool {
+        let ms_ok = if self.finalized {
+            self.spendable_ms == 0
+                && self.reserved_by_active_children_ms == 0
+                && self
+                    .spent_self_ms
+                    .saturating_add(self.spent_by_finalized_children_ms)
+                    <= self.initial_ms
+        } else {
+            let accounted = self
+                .spendable_ms
+                .checked_add(self.spent_self_ms)
+                .and_then(|v| v.checked_add(self.spent_by_finalized_children_ms))
+                .and_then(|v| v.checked_add(self.reserved_by_active_children_ms));
+            matches!(accounted, Some(total) if total == self.initial_ms)
+        };
+
+        let cost_ok = match (self.cost_initial, self.cost_spendable) {
+            (Some(initial), Some(spendable)) => {
+                if self.finalized {
+                    spendable == 0
+                        && self.cost_reserved_by_active_children == 0
+                        && self
+                            .cost_spent_self
+                            .saturating_add(self.cost_spent_by_finalized_children)
+                            <= initial
+                } else {
+                    let accounted = spendable
+                        .checked_add(self.cost_spent_self)
+                        .and_then(|v| v.checked_add(self.cost_spent_by_finalized_children))
+                        .and_then(|v| v.checked_add(self.cost_reserved_by_active_children));
+                    matches!(accounted, Some(total) if total == initial)
+                }
+            }
+            (None, None) => true,
+            _ => false,
+        };
+
+        let poll_ok = if self.finalized {
+            self.poll_spendable == 0
+                && self.poll_reserved_by_active_children == 0
+                && self
+                    .poll_spent_self
+                    .saturating_add(self.poll_spent_by_finalized_children)
+                    <= self.poll_initial
+        } else {
+            let accounted = self
+                .poll_spendable
+                .checked_add(self.poll_spent_self)
+                .and_then(|v| v.checked_add(self.poll_spent_by_finalized_children))
+                .and_then(|v| v.checked_add(self.poll_reserved_by_active_children));
+            matches!(accounted, Some(total) if total == self.poll_initial)
+        };
+
+        ms_ok && cost_ok && poll_ok
+    }
+}
+
+/// Settlement receipt produced once when a context finalizes and returns its
+/// unspent escrow to its parent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FinalizationReceipt {
+    /// Region finalized.
+    pub region: KernelRegionId,
+    /// Parent region that received any returned escrow (`None` for root).
+    pub parent_region: Option<KernelRegionId>,
+    /// Milliseconds originally carved for this context.
+    pub carved_ms: u64,
+    /// Total milliseconds spent by this context and its finalized descendants.
+    pub spent_ms: u64,
+    /// Unspent milliseconds returned to the parent (`carved_ms - spent_ms`).
+    pub returned_ms: u64,
+    /// Initial cost quota carved (`None` if unbounded).
+    pub carved_cost: Option<u64>,
+    /// Total cost spent by this context and its finalized descendants.
+    pub spent_cost: u64,
+    /// Unspent cost returned to parent (`None` if unbounded).
+    pub returned_cost: Option<u64>,
+    /// Initial poll quota carved.
+    pub carved_polls: u32,
+    /// Total polls spent by this context and its finalized descendants.
+    pub spent_polls: u32,
+    /// Unspent polls returned to parent (`carved_polls - spent_polls`).
+    pub returned_polls: u32,
+    /// Whether the context was cancelled before finalization.
+    pub was_cancelled: bool,
+}
+
+/// Shared `#![no_std]` capability-context interface for FrankenSuite consumers
+/// backed by a single authoritative balance owner (zero parallel grants).
+pub trait KernelContext: Send + Sync {
+    /// Inherited distributed trace identifier.
+    fn trace_id(&self) -> TraceId;
+    /// Region identity of this context.
+    fn region_id(&self) -> KernelRegionId;
+    /// Parent region identity (`None` for root contexts).
+    fn parent_region_id(&self) -> Option<KernelRegionId>;
+    /// Task identity of this context.
+    fn task_id(&self) -> KernelTaskId;
+    /// Nesting depth (`0` for root contexts).
+    fn depth(&self) -> u32;
+    /// Live remaining millisecond budget from the single authoritative owner.
+    fn budget(&self) -> Budget;
+    /// Full point-in-time balance accounting snapshot.
+    fn balance_snapshot(&self) -> BalanceSnapshot;
+    /// Whether cancellation has been requested for this context or an ancestor.
+    fn is_cancelled(&self) -> bool;
+    /// Preserved cancellation lineage when cancelled.
+    fn cancel_lineage(&self) -> Option<CancelLineage>;
+    /// Whether this context has already finalized.
+    fn is_finalized(&self) -> bool;
+    /// Human-readable names of capabilities granted to this context.
+    fn capability_names(&self) -> Vec<String>;
+    /// Charge `ms` milliseconds against the single authoritative balance.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BudgetError::InsufficientBalance`],
+    /// [`BudgetError::ContextCancelled`], or [`BudgetError::ContextFinalized`]
+    /// without mutating balances.
+    fn charge_ms(&self, ms: u64) -> Result<Budget, BudgetError>;
+    /// Charge `units` of cost quota against the single authoritative balance.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BudgetError::InsufficientBalance`],
+    /// [`BudgetError::ContextCancelled`], or [`BudgetError::ContextFinalized`]
+    /// without mutating balances.
+    fn charge_cost(&self, units: u64) -> Result<Option<u64>, BudgetError>;
+    /// Charge `polls` poll units against the single authoritative balance.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BudgetError::InsufficientBalance`],
+    /// [`BudgetError::ContextCancelled`], or [`BudgetError::ContextFinalized`]
+    /// without mutating balances.
+    fn charge_polls(&self, polls: u32) -> Result<u32, BudgetError>;
 }
 
 impl<C: CapabilitySet> fmt::Debug for Cx<'_, C> {
@@ -1797,5 +2371,70 @@ mod proptest_tests {
             let child = cx.child(NoCaps, Budget::new(budget_ms));
             prop_assert_eq!(child.depth(), cx.depth() + 1);
         }
+    }
+
+    #[test]
+    fn budget_try_tighten_rejects_authority_amplification() {
+        let parent = Budget::new(500);
+        assert_eq!(parent.try_tighten(Budget::new(300)), Ok(Budget::new(300)));
+        assert_eq!(parent.try_tighten(Budget::new(500)), Ok(Budget::new(500)));
+        assert_eq!(
+            parent.try_tighten(Budget::new(501)),
+            Err(BudgetError::AuthorityAmplification {
+                dimension: BudgetDimension::TimeMs,
+                parent_limit: Some(500),
+                requested_limit: Some(501),
+            })
+        );
+        assert_eq!(
+            parent.try_tighten(Budget::UNLIMITED),
+            Err(BudgetError::AuthorityAmplification {
+                dimension: BudgetDimension::TimeMs,
+                parent_limit: Some(500),
+                requested_limit: None,
+            })
+        );
+        assert_eq!(
+            Budget::UNLIMITED.try_tighten(Budget::new(500)),
+            Ok(Budget::new(500))
+        );
+    }
+
+    #[test]
+    fn cx_try_child_rejects_budget_and_capability_amplification() {
+        #[derive(Clone, Debug)]
+        struct NamedCaps(alloc::vec::Vec<&'static str>);
+        impl CapabilitySet for NamedCaps {
+            fn capability_names(&self) -> Vec<&str> {
+                self.0.clone()
+            }
+            fn count(&self) -> usize {
+                self.0.len()
+            }
+        }
+
+        let trace = TraceId::from_parts(1_700_000_000_000, 7);
+        let parent = Cx::new(trace, Budget::new(400), NamedCaps(alloc::vec!["clock"]));
+
+        // Over-budget child is rejected.
+        assert!(matches!(
+            parent.try_child(NamedCaps(alloc::vec!["clock"]), Budget::new(500)),
+            Err(BudgetError::AuthorityAmplification { .. })
+        ));
+
+        // Widening capability set is rejected.
+        assert!(matches!(
+            parent.try_child(NamedCaps(alloc::vec!["clock", "net"]), Budget::new(200)),
+            Err(BudgetError::CapabilityAmplification { missing_in_parent })
+                if missing_in_parent == alloc::vec![String::from("net")]
+        ));
+
+        // Subset capability and tighter budget succeed.
+        let child = parent
+            .try_child(NamedCaps(alloc::vec!["clock"]), Budget::new(250))
+            .expect("valid child");
+        assert_eq!(child.budget(), Budget::new(250));
+        assert_eq!(child.depth(), 1);
+        assert_eq!(child.trace_id(), trace);
     }
 }

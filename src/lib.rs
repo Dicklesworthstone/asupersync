@@ -479,6 +479,12 @@ pub use config::{
     TimeoutConfig, TransportConfig,
 };
 pub use cx::{Cx, Scope};
+#[cfg(feature = "full-governance")]
+pub use cx::kernel_bridge::{
+    ChildGrantSpec, UnifiedCapView, UnifiedCx, asupersync_budget_to_kernel_conservative,
+    asupersync_budget_to_kernel_exact, kernel_budget_to_asupersync, region_id_to_kernel,
+    task_id_to_kernel, tighten_asupersync_budget_from_kernel,
+};
 #[cfg(feature = "full-runtime")]
 pub use decoding::{
     DecodingConfig, DecodingError, DecodingPipeline, DecodingProgress, RejectReason,
