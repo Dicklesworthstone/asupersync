@@ -46,7 +46,7 @@ enough free disk to accept it.
   that check and are recorded as gaps, not defects (R77, R79, R82).
 - Execution lanes are pinned to `4a623b46d`, the tip when they were launched, with `RCH_REQUIRE_REMOTE=1 rch exec
   --base <sha> --clean-overlay --no-overlay`. `b81bb35e5` (UCR-34) and `bcce83219` (UCR-23) landed during the
-  assessment. Both were read in source. The dependency graph was checked at `b81bb35e5` and package size at both.
+  assessment. Both were read in source. `c14c94a46` (#112) and `ac42dec2d` (#107) landed at the end; only the statements they touch were rechecked. The dependency graph was checked at `b81bb35e5` and package size at both.
 - A defect labelled "read in source" was not reproduced by a test. Its bead starts with a failing test.
 - Not run in this assessment: wasm32, stable, non-Linux targets, satellite crates, real databases and brokers, any
   ATP benchmark. Lean was not rebuilt; its source hash equals the one in the September 2 build receipt.
@@ -133,8 +133,10 @@ enough free disk to accept it.
    - A buffered HTTP/1 response that takes more than 60 s to send is cut, even when the client reads steadily (R76).
    - The five new unwired pieces have memory-safety, starvation, budget, nonce-reuse and lost-transfer defects (R72, R73, R74, R91, R98).
    - The first example scenario reports `passed: true` with zero steps: it declares no task to run (`nq2dgn`).
-   - PBFT with four replicas stops when one backup is silent (R78).
-   - Thirteen `asupersync atp` commands still refuse with ASUP-E701.
+   - One malformed message ends a PBFT replica's loop (R78). At `4a623b46d` four replicas also stopped when one backup was silent; `c14c94a46`,
+     which landed during this assessment, repairs that and adds view changes.
+   - Nine `asupersync atp` commands refuse with ASUP-E701: `get`, `send --explain`, `sync`, `mirror`, `share`, `pair`, `seed`, `watch`, `bench`. It was
+     thirteen at `4a623b46d`; `ac42dec2d` (#107) wired `inbox`, `resume`, `cancel` and `transfer-status` during this assessment.
 3. **What blocks progress.** Nobody runs validation (S11). Workers lack disk (S12). `main` cannot be released (S15).
    Beads no longer describe the work (S13, tracker metrics below).
 4. **Would finishing every open bead close the gap? No.** The new defects, the package cap, the owner decision on 0.8.0,
@@ -245,7 +247,7 @@ begins with a test that fails on the current code. API changes stay additive unl
   - Direction: restart the timer whenever the transport accepts bytes. Add a separate optional total bound and a minimum-rate bound, so that a client that drains one byte a minute is still ended.
   - Proof: native loopback tests on a throttled reader. Steady progress past the timeout completes with the right digest; a stalled reader is cut at the timeout; a trickling reader is cut by the rate bound. Check the HTTP/2 and H1 streaming paths for the same unit of progress.
 - **R77 — Redis Cluster has never been run (P2).** `src/messaging/redis/cluster.rs` and its 13 tests landed without a receipt. Refresh is documented as explicit and does try the other known nodes when the seed is dead. What is missing: automatic refresh after a primary fails without sending `MOVED`; a real cluster run. Proof: first run of the 13 tests; a three-primary container test that kills a primary and shows recovery, with either an automatic refresh or the documented call.
-- **R78 — PBFT stalls with one silent backup (P2 bug; #112).** The quorum is `2f+1` (`src/distributed/consensus/pbft.rs:101`). A backup counts received prepares plus its own (`:591`) but not the primary's pre-prepare. With four replicas and one silent, each live backup reaches 2 of 3 and never commits. Any message error also ends the pump through `?` (`:861`, `:1108`), so one malformed message stops a replica. View change is a stub. Proof: for f = 1, 2, 3, every choice of at most f silent replicas commits; a malformed message is rejected and the next one is processed; primary failure completes a view change, or the public docs say it cannot. Owner: `bi2462.124`.
+- **R78 — PBFT liveness (P2 bug; #112). Partly repaired by `c14c94a46`: the primary now votes and view changes exist. Left: a rejected message still ends the run loop, and the exhaustive test.** At `4a623b46d`: The quorum is `2f+1` (`src/distributed/consensus/pbft.rs:101`). A backup counts received prepares plus its own (`:591`) but not the primary's pre-prepare. With four replicas and one silent, each live backup reaches 2 of 3 and never commits. Any message error also ends the pump through `?` (`:861`, `:1108`), so one malformed message stops a replica. View change is a stub. Proof: for f = 1, 2, 3, every choice of at most f silent replicas commits; a malformed message is rejected and the next one is processed; primary failure completes a view change, or the public docs say it cannot. Owner: `bi2462.124`.
 - **R79 — SWIM rejoin and outbound cancellation (amend `bi2462.11`, `bi2462.12`).** Death is final by design (`src/distributed/membership/swim.rs:50-70`). After a healed partition both sides hold each other dead, and nothing says how to return. Define a rejoin with a new identity or generation, test a partition that heals, and make `node/outbound.rs:568` use `run_remote_with_swim` so that losing a member cancels work in flight.
 - **R80 — Gates that pass with zero tests (P1).** Fix the three sites in S14. Make the watchdog and every release script require a positive passed count for each named target. Register the 36 gated files with `required-features`. Proof: planted cases for a filter that matches nothing, a target that does not exist, and a green lane hiding one empty target; each must fail the gate. Reopen the acceptance of `bi2462.87` by reference.
 - **R81 — Lab test creates two root regions (P2 bug).** `src/lab/runtime_inline_tests.rs:6960-6961` calls `create_root_region` twice, which `src/runtime/state.rs:5682` forbids. `6f78facc8` repaired the same mistake in the DPOR tests and missed this one. Use a child region, then search every test for the pattern. Merged into R92.
@@ -432,6 +434,7 @@ for a second reason shows up the same day.
   - Round 12: the serial rerun showed that R101 is not a load flake, so it became P1. The lib suite compiled for the first time in this
     assessment and hung: R102 and R103 added. A last pass over ids, files, sections and edges found nothing further. `br dep cycles`
     reports no cycles.
+  - After round 12: `c14c94a46` (#112) landed between two commits of this plan. R78 was checked against it and narrowed to what is left.
 
 ### Created task index (December 21)
 
@@ -447,7 +450,7 @@ for a second reason shows up the same day.
 | R75 | `asupersync-bi2462.180` | bug | P2 | If the Unix signal dispatcher dies, handlers stay installed and waiters never wake: the process ignores Ctrl+C and SIGTERM |
 | R76 | `asupersync-bi2462.181` | bug | P1 | HTTP/1 server cuts a buffered response after 60 s even while the client is still reading |
 | R77 | `asupersync-bi2462.182` | task | P2 | Redis Cluster client: first run of its 13 tests, then a real cluster with a primary failover |
-| R78 | `asupersync-bi2462.183` | bug | P2 | PBFT with n=3f+1 stalls when one backup is silent, and one bad message stops a replica (GitHub #112) |
+| R78 | `asupersync-bi2462.183` | bug | P2 | PBFT: one malformed or stale message ends a replica (run loops leave through ?); prove liveness for every set of at most f silent replicas (view change landed in c14c94a46) |
 | R80 | `asupersync-bi2462.184` | bug | P1 | Release and watchdog gates can pass with zero tests run: fix three sites, require positive counts per named target, register 36 gated test files |
 | R82 | `asupersync-bi2462.185` | task | P3 | Extend the timed-lane fairness bound to every scheduler mode: outside MeetDeadlines, due timers have no bound against ready work |
 | R83a | `asupersync-bi2462.170` | bug | P0 | main cannot be published: the crate is over the crates.io 10 MiB cap (by 149,256 bytes at bcce83219); get under it and add a size ratchet |
