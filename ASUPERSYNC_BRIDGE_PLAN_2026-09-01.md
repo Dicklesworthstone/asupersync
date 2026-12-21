@@ -3,8 +3,8 @@
 ## December 21 assessment: the code moved a long way; proof, release and tracking did not follow
 
 **Verdict: most September defects are fixed in source and four releases shipped, but the project can no longer
-say what state `main` is in. The release-blocking cancellation contract is red. The default `cargo check --all-targets` gate is red,
-the `mysql` feature does not compile, and `main` is too large to publish.**
+say what state `main` is in. The release-blocking cancellation contract is red. The full lib suite hangs. The default
+`cargo check --all-targets` gate is red, the `mysql` feature does not compile, and `main` is too large to publish.**
 
 What went right since September 24 (3,664 commits):
 - v0.6.0, v0.6.1, v0.6.2 and v0.7.0 reached crates.io. v0.7.0 (2026-11-21) matches its tagged source and has five signed
@@ -18,9 +18,12 @@ What went wrong:
 - **The cancellation contract that blocks every release is red: 48 passed, 4 failed.** Three failures come from `af999c34f`
   (2026-12-06): `Cx::spawn_blocking` no longer keeps a running closure inside its region, so region close stops waiting for it.
   v0.7.0 documents the opposite. The commit was landed uncompiled and did not ask for this lane to be run.
+- **The full lib suite cannot finish.** It hangs after 16,053 of 29,793 tests in the split WebSocket write path. The same code ships in
+  v0.7.0 (R102). 40 tests had failed by then, 12 of them on structured concurrency. 33 of the 40 came with commits that say they were
+  not compiled, and 34 were added after the last watchdog receipt. No bead named 36 of them (R103).
 - **The `mysql` feature has not compiled since 2026-11-26.** No build of it since then is on record. Eight later MySQL
   commits are stacked on the break; every one says it was not compiled.
-- **The first gate in AGENTS.md has been red since 2026-11-24.** At least two test targets do not compile. The
+- **The first gate in AGENTS.md has been red since 2026-11-24.** Two test targets do not compile. The
   pre-push hook runs that gate, so it refuses pushes from the agents who enabled it. The default library does compile.
 - **`main` cannot be published.** `cargo package` at `bcce83219` produces 10,635,016 bytes. The crates.io cap is
   10,485,760. v0.7.0 was 9,931,632.
@@ -54,15 +57,15 @@ enough free disk to accept it.
 |---|---|
 | `cargo tree -e normal -p asupersync -i tokio` (default, and `--features metrics`) at `b81bb35e5` | "nothing to print" for both: no Tokio in the production graph |
 | `cargo package --no-verify` at `b81bb35e5`, then `bcce83219` | 10,622,304 bytes compressed, then **10,635,016: 149,256 over the cap** (1,427 files, 48.4 MiB raw) |
-| `cargo check --all-targets --keep-going` (default) | **Red.** `http2_client_native` and `web_static_files_streaming` do not compile (R99). Seen on two workers. The first run was stopped by its 90-minute limit and the second had not finished when this was written, so more targets may fail |
+| `cargo check --all-targets --keep-going` (default) | **Red, exit 101.** A complete `--keep-going` run fails on exactly two targets, `http2_client_native` and `web_static_files_streaming` (R99). Worker vmi1152480, 3,827 s |
 | `cargo check --all-targets --all-features --keep-going` | **Red, exit 101.** The library fails with 3 errors, all in `src/database/mysql.rs:6705-6725` (R96). No other feature's library code reports an error. Targets that need the library were not reached. Worker vmi1153651 |
 | `cargo clippy --all-targets -- -D warnings` (default) | **Red, exit 101.** 11 errors, all in the library (R92). Tests, benches and examples were not reached. Worker vmi1156319, 1,004 s |
 | `cargo fmt --check` | **Red, exit 1.** 2,291 hunks in 350 files. Admitted on the fourth attempt, vmi1227854 |
 | Native parked-task cancellation contract + 16 default-feature native targets | **Red at compile, exit 101.** `web_static_files_streaming` does not compile, so none of the 17 ran (R99) |
 | The contract alone, with the exact AGENTS.md flags | **Red, exit 101. 48 passed, 4 failed, 0 ignored**, vmi1149989 (R100). Two failures are behavioural, two are source-text pins |
 | The other 15 native targets | **Green.** 15 targets, 115 passed, 0 failed, 0 ignored, ovh-a. The completion-reactor suite ran against its in-memory model; its real-kernel test needs `io-uring` and was not compiled |
-| Feature-gated ATP, HTTP/2, database and remote targets | **Red.** Without `mysql` and without `http2_client_native`, which cannot compile, 13 targets ran on hz3: 201 passed, 7 failed, 0 ignored. 11 targets are green. `atpd_live_cli` failed 6 of 54 (`kh02d2.1.4`), `http2_listener_connect` 1 of 7 (R101). A serial rerun of those two was refused by RCH (`queue_timeout`). The first submission, with `mysql`, did not compile (R96) |
-| Full lib suite (`--features test-internals`) | **No result.** The first run was stopped by RCH after 64 minutes for exceeding its disk budget (`RCH-E330`). The second was still compiling when this was written, with warnings and no errors |
+| Feature-gated ATP, HTTP/2, database and remote targets | **Red.** Without `mysql` and without `http2_client_native`, which cannot compile, 13 targets ran on hz3: 201 passed, 7 failed, 0 ignored; 11 targets are green. Serial rerun of the two red ones on ovh-a: `atpd_live_cli` 54 of 54 (its failures were load, `kh02d2.1.4`), `http2_listener_connect` still 6 of 7 (R101). The first submission, with `mysql`, did not compile (R96) |
+| Full lib suite (`--features test-internals`) | **Red, and it does not finish.** Without incremental artifacts it compiled, printed 16,013 ok and 40 failed of 29,793, and hung in two split-WebSocket tests (R102, R103). 13,740 tests have no result. An earlier run was stopped by RCH after 64 minutes for its disk budget (`RCH-E330`). Worker vmi1149989 |
 | `cargo run --example onramp_level0` | **Green.** Built on hz3 in 8 m 06 s and printed `hello from asupersync`; exit 0. This also shows that the default library compiles |
 | `cargo run --features cli --bin asupersync -- lab run examples/scenarios/smoke_happy_path.yaml` | **Exit 0 on hz4, but it proves little.** 24 of 24 oracles pass with `steps: 0`, `event_hash: 0` and 12 oracles unfed. The scenario declares no participant, so no task ran (`nq2dgn`) |
 | Independent re-run posted on GitHub #90 at `47596174f`, December 3 (not run here) | Lib and tests compile (it probably skipped `http2_client_native`, which was already broken; see R99); wasm32 browser-core checks; HTTP/1 produced responses 9/9; named supervision 3/3; ATP QUIC loopback 13 passed, 2 ignored. Still failing: gRPC balancer endpoint-deadline test, four contract suites, three ambient-audit tests, clippy with `kafka`, fmt (268 files) |
@@ -94,7 +97,7 @@ enough free disk to accept it.
   - `scripts/main_watchdog.py` (~825-834) rejects a lane with zero passing tests overall, but accepts one target with zero
     among others that pass.
   - 36 whole-file feature-gated tests have no `required-features`. Up to 21 of them (227 tests) report success with zero run under default features. `bi2462.87`, which was to prevent this, is closed.
-- **S15. `main` is not releasable.** The release-blocking contract is red, the tarball is over the cap, one feature does not compile and neither do two default test targets. 34 public modules disappear with
+- **S15. `main` is not releasable.** The release-blocking contract is red, the lib suite hangs, the tarball is over the cap, one feature does not compile and neither do two default test targets. 34 public modules disappear with
   `default-features = false`, which is a SemVer break that AGENTS.md requires the owner to approve in writing. No
   approval, migration plan or downstream compile record exists. `[Unreleased]` in CHANGELOG.md does not mention it.
 - **S16. The documented build path regressed without a gate noticing.** Commit `39a5dd72a` removed the crypto provider
@@ -121,8 +124,9 @@ enough free disk to accept it.
    - A blocking closure can outlive the region that owns it, against README and the v0.7.0 docs. The release-blocking contract fails (R100).
    - A build with `mysql`, or with all features, fails with three errors (R96).
    - `cargo check --all-targets` and `cargo test` fail with default features (R99).
-   - Two of 13 feature-gated targets failed on a busy worker: `atpd_live_cli` (6 of 54 tests, the known timeouts of `kh02d2.1.4`) and
-     `http2_listener_connect` (1 of 7, on its first recorded run, R101). Whether load alone explains them is not known.
+   - The full lib suite cannot finish. After 16,053 of 29,793 tests it hangs in two split-WebSocket heartbeat tests. The write path has a loop
+     that ends only if `Waker::will_wake` is true, which the standard library does not promise. v0.7.0 has the same code (R102).
+   - The refused-tunnel test of the new HTTP/2 CONNECT listener stalls, on a busy worker and again alone (R101).
    - `atp` built as documented has no crypto provider, so every QUIC route fails (R68).
    - `atpd` listens on `0.0.0.0:8472` in plaintext by default, and reports relay and mailbox services that do not exist (R69, R70).
    - After one signal-pipe read error the process ignores Ctrl+C and SIGTERM (R75).
@@ -284,12 +288,19 @@ begins with a test that fails on the current code. API changes stay additive unl
   - The fourth is a source-text pin. `327eb11b7` moved the body of `cancel_with` into a helper; the behaviour reads as intact. It had made the lane red since November 24 and hid the later failures.
   - Decision: (a) recommended, restore the v0.7.0 behaviour and give early release its own name; or (b) approve the break in writing for 0.8.0, with CHANGELOG, README, migration note and contract changed together.
   - Proof: the lane green with 0 ignored and at least 52 tests; a region that closes while a closure runs, asserted on both runtimes; the fastmcp_rust probe.
-- **R101 — A CONNECT tunnel test hit its watchdog on its first recorded run (P2 bug).** `http2_listener_connect` came with `3f9ed12e5` (2026-12-08, landed uncompiled). One of seven tests ran past its 30 s limit on a busy worker.
-  - It covers the four refusals: too much DATA or trailers, in each direction. Either a refused tunnel does not retire, or eight listener lifecycles do not fit one limit. The message names neither case nor elapsed time.
-  - Proof: per-case tests with timings, three serial runs on a free worker. If a case stalls, the bead becomes P1 and blocks R83c.
+- **R101 — A refused CONNECT tunnel test stalls (P1 bug).** `http2_listener_connect` came with `3f9ed12e5` (2026-12-08, landed uncompiled). One of seven tests hits its 30 s watchdog, on a busy worker and again in a serial run where the other six took under 2 s together.
+  - It covers the four refusals: too much DATA or trailers, in each direction. Either a refused tunnel does not retire, or the test, which has never passed, waits for the wrong thing. The message names neither the case nor the elapsed time.
+  - Proof: per-case tests that name the stalled owner, then three green serial runs. Blocks R83c.
+- **R102 — Split WebSocket writes can spin forever (P0 bug, published in v0.7.0).** `poll_write_with_heartbeat` (`ddda2bf82`, 2026-11-03, landed uncompiled) leaves its loop only when the stored waker's `will_wake` is true. The standard library documents that answer as best effort.
+  - Executed: the lib suite hangs in two virtual-clock tests that poll with `Waker::noop()`. A copy of the loop on the pinned toolchain never exits in an unoptimised build with separate codegen units. `Arc<impl Wake>` wakers, which the asupersync schedulers use, compared equal in every build tried, so ordinary native use is probably safe.
+  - Cost: 13,740 lib tests after that point did not run. Work: clone at most once per call and never use `will_wake` as an exit condition; a census over the 78 files that call it.
+  - Proof: a test with a waker whose clones never compare equal, red then green; the full lib suite reaches its summary. Blocks R83c.
+- **R103 — 36 failing lib tests that no bead names (P1 bug).** From the same run: structured concurrency 12, ATP RaptorQ 7, gRPC 5, lab 4, WebSocket client 3, actors 2, JetStream 2, HTTP/1 1. The other four of the 40 are in R92.
+  - The messages were lost with the hang and the worker was under memory pressure, so none is claimed as a product defect yet. The bead lists each test with the commit that added it.
+  - Work: rerun the 36 by name, alone, three times; sort into defect, load or wrong expectation; one child bead per defect, structured concurrency first. No `#[ignore]`, no relaxed assertion. Blocks R83c.
 
 Existing beads amended rather than duplicated: `bi2462.147`, `.86`, `.88`, `.11`, `.12`, `.63`, `.73`, `.82.4`, `.110`,
-`.124`, `39ewgd`, `kpmoy5.4.4`, `fos-ucr-01`..`05`, `fos-ucr-23-gcl`, `fos-ucr-34-w6g`, `8xb1id`, `gwl7yn`, `yqlhh7`, `nq2dgn`, `f954oj`, `kh02d2.1.4`, and the ATP beads that GitHub #105-#109 map to.
+`.124`, `39ewgd`, `kpmoy5.4.4`, `fos-ucr-01`..`05`, `fos-ucr-23-gcl`, `fos-ucr-34-w6g`, `8xb1id`, `gwl7yn`, `yqlhh7`, `nq2dgn`, `f954oj`, `kh02d2.1.4`, `4en1sw`, and the ATP beads that GitHub #105-#109 map to.
 
 ### Ambition pass 1: replace backlog-walking and size-trimming with arithmetic
 
@@ -348,11 +359,11 @@ This extends R86 from correcting 40 lines once to keeping them correct.
 **Exit criteria for this refresh**, recorded by the watchdog:
 - A receipt under 24 hours old on seven consecutive days.
 - `cargo package` at or below 9.5 MiB on every receipt, or the raised limit recorded.
-- R96, R99 and R100 closed, and R68, R69, R72, R76, R80, R91 and R98 closed with old-red and new-green receipts at the level the table requires.
+- R96, R99, R100, R101, R102 and R103 closed, and R68, R69, R72, R76, R80, R91 and R98 closed with old-red and new-green receipts at the level the table requires.
 - Every open GitHub issue has a bead. No bead is in progress without an owner active in the last 14 days.
 - Unfinished P0/P1 at or below 60, reached by re-ranking against this plan rather than by closing.
 
-**Parallel tracks.** T1 validation: R100, R99 and R96 → R84 → R85 and R92, with R80 beside it. T2 release: R83a and R83b, then R95, then R83c. T3 user-facing
+**Parallel tracks.** T1 validation: R100, R102, R99 and R96 → R84 → R85, R92 and R103, with R80 beside it. T2 release: R83a and R83b, then R95, then R83c. T3 user-facing
 defects: R68, R69, R70, R75, R76; no order between them. T4 islands: R93 first, then R72, R73, R74, R91, R98 in any order. T5 truth: R87 → `bi2462.88`; R86.
 
 **A break may not be built upon.** The `mysql` failure cost one line to make and 25 days to see, and nine commits now have to be
@@ -399,12 +410,12 @@ for a second reason shows up the same day.
 - **Phase 1:** AGENTS.md, README.md and this plan read in full. Six read-only auditors; the root re-read the source of every defect before
   filing it. Lanes, package measurement, dependency graph and two real programs run as in the evidence table. GitHub #72 and #90-#119 read.
 - **Phase 2:** this section, written in place. No new plan document.
-- **Phase 3a:** 36 beads through `br` with the frozen template, label `reality-check-20261221`. Evidence comments on 36 existing beads.
+- **Phase 3a:** 38 beads through `br` with the frozen template, label `reality-check-20261221`. Evidence comments on 37 existing beads.
   `39ewgd` now depends on R68, and `fos-ucr-23-gcl` on R98. No bead was closed.
 - **Phase 4:** three passes. Pass 1 replaced backlog-walking with one receipt at HEAD and measured the package options, which changed
   the recommendation from trimming to a limit request plus the ATP split. Pass 2 added evidence levels, executed documentation and the
   rule that a break may not be built upon. Pass 3 states the budget, buffer, fairness, quorum, nonce and transfer-identity laws.
-- **Phase 5:** eleven rounds.
+- **Phase 5:** twelve rounds.
   - Round 1, before creation: corrections from checking v0.7.0 (which defects are already published); the island census reused; R95 added.
   - Round 2: R68 reconciled with the UCR-05 contract; five priorities lowered; two wrong blockers removed; R96 and R97 added after the
     all-features build failed; one of this pass's own comments corrected on `bi2462.88`.
@@ -418,7 +429,9 @@ for a second reason shows up the same day.
   - Round 9: lane results recorded on R85 and R92.
   - Round 10: the cancellation contract finished red. R100 added; R83c now waits for it; R84, R97 and `f954oj` updated.
   - Round 11: the first feature-gated run finished. R101 added; R99 now names a second broken target; `kh02d2.1.4` got its third run.
-    A last pass over ids, files, sections and edges found nothing further. `br dep cycles` reports no cycles.
+  - Round 12: the serial rerun showed that R101 is not a load flake, so it became P1. The lib suite compiled for the first time in this
+    assessment and hung: R102 and R103 added. A last pass over ids, files, sections and edges found nothing further. `br dep cycles`
+    reports no cycles.
 
 ### Created task index (December 21)
 
@@ -459,7 +472,9 @@ for a second reason shows up the same day.
 | R98 | `asupersync-bi2462.199` | bug | P1 | Embedded ATP endpoint (UCR-23): transfers from two peers collide, one lost datagram holds capacity until shutdown, completion can be forged |
 | R99 | `asupersync-bi2462.200` | bug | P0 | main fails cargo check --all-targets with default features: tests/http2_client_native (d2eef5b6a) and tests/web_static_files_streaming.rs (280d09a95) do not compile |
 | R100 | `asupersync-bi2462.201` | bug | P0 | Release-blocking cancellation contract is red (48 passed, 4 failed): spawn_blocking no longer keeps a running closure inside its region (af999c34f) |
-| R101 | `asupersync-bi2462.202` | bug | P2 | http2_listener_connect: 1 of 7 CONNECT tunnel tests hit its 30 s watchdog on the first recorded run (3f9ed12e5, landed uncompiled); hang or test budget not yet known |
+| R101 | `asupersync-bi2462.202` | bug | P1 | http2_listener_connect: the refused-CONNECT-tunnel test stalls on both recorded runs, also serially (6 of 7 pass; 3f9ed12e5, landed uncompiled) |
+| R102 | `asupersync-bi2462.203` | bug | P0 | Split WebSocket writes can spin forever: poll_write_with_heartbeat exits only if Waker::will_wake is true (ddda2bf82, in v0.7.0); the full lib suite hangs on it |
+| R103 | `asupersync-bi2462.204` | bug | P1 | 36 lib tests fail at 4a623b46d and no bead names them: structured concurrency 12, ATP 7, gRPC 5, lab 4, WebSocket client 3, others 5; most came with uncompiled commits |
 
 Without a new bead: R79 (comments on `bi2462.11` and `.12`), R81 (inside R92), R86 (comment on `kpmoy5.4.4`).
 
