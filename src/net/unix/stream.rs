@@ -97,7 +97,10 @@ async fn wait_for_connect(socket: &Socket) -> io::Result<Option<IoRegistration>>
 
                 Poll::Pending
             }
-            Err(err) => Poll::Ready(Err(err)),
+            Err(err) => Poll::Ready(Err(crate::net::tcp::stream::resolve_connect_peer_error(
+                err,
+                || socket.take_error(),
+            ))),
         }
     })
     .await?;
@@ -159,7 +162,10 @@ async fn wait_for_connect_fallback(socket: &Socket) -> io::Result<()> {
                 crate::net::tcp::stream::fallback_rewake(cx);
                 Poll::Pending
             }
-            Err(err) => Poll::Ready(Err(err)),
+            Err(err) => Poll::Ready(Err(crate::net::tcp::stream::resolve_connect_peer_error(
+                err,
+                || socket.take_error(),
+            ))),
         }
     })
     .await
@@ -259,7 +265,12 @@ impl UnixStream {
         let registration = match socket.connect(&sock_addr) {
             Ok(()) => None,
             Err(err) if connect_in_progress(&err) => wait_for_connect(&socket).await?,
-            Err(err) => return Err(err),
+            Err(err) => {
+                return Err(crate::net::tcp::stream::resolve_connect_peer_error(
+                    err,
+                    || socket.take_error(),
+                ));
+            }
         };
 
         let inner: net::UnixStream = socket.into();
@@ -308,7 +319,12 @@ impl UnixStream {
         let registration = match socket.connect(&sock_addr) {
             Ok(()) => None,
             Err(err) if connect_in_progress(&err) => wait_for_connect(&socket).await?,
-            Err(err) => return Err(err),
+            Err(err) => {
+                return Err(crate::net::tcp::stream::resolve_connect_peer_error(
+                    err,
+                    || socket.take_error(),
+                ));
+            }
         };
 
         let inner: net::UnixStream = socket.into();

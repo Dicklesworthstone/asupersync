@@ -675,7 +675,54 @@ fn tcp_connect_refused() {
     };
 
     let result = future::block_on(TcpStream::connect(addr));
-    assert!(result.is_err());
+    let err = result.expect_err("connect to closed loopback port must fail");
+    assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
+}
+
+#[test]
+fn resolve_connect_peer_error_prefers_pending_so_error_over_einval() {
+    let einval = io::Error::from_raw_os_error(libc::EINVAL);
+    let resolved = resolve_connect_peer_error(einval, || {
+        Ok(Some(io::Error::from_raw_os_error(libc::ECONNREFUSED)))
+    });
+    assert_eq!(resolved.kind(), io::ErrorKind::ConnectionRefused);
+    assert_eq!(resolved.raw_os_error(), Some(libc::ECONNREFUSED));
+
+    let fallback_none =
+        resolve_connect_peer_error(io::Error::from_raw_os_error(libc::EINVAL), || Ok(None));
+    assert_eq!(fallback_none.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(fallback_none.raw_os_error(), Some(libc::EINVAL));
+
+    let fallback_err =
+        resolve_connect_peer_error(io::Error::from_raw_os_error(libc::EINVAL), || {
+            Err(io::Error::from_raw_os_error(libc::EBADF))
+        });
+    assert_eq!(fallback_err.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(fallback_err.raw_os_error(), Some(libc::EINVAL));
+}
+
+#[test]
+fn tcp_connect_closed_loopback_consistently_reports_connection_refused() {
+    let addr = {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.local_addr().expect("local addr")
+    };
+
+    let runtime = crate::runtime::RuntimeBuilder::current_thread()
+        .build()
+        .expect("build current-thread runtime");
+    runtime.block_on(async move {
+        for attempt in 0..200 {
+            let err = TcpStream::connect(addr)
+                .await
+                .expect_err("closed loopback port must refuse connection");
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::ConnectionRefused,
+                "attempt {attempt} returned unexpected error: {err:?}"
+            );
+        }
+    });
 }
 
 #[test]

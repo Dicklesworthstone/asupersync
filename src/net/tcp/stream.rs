@@ -428,7 +428,7 @@ impl TcpStream {
                 }
             }
             Err(err) if connect_in_progress(&err) => wait_for_connect(&socket).await?,
-            Err(err) => return Err(err),
+            Err(err) => return Err(resolve_connect_peer_error(err, || socket.take_error())),
         };
 
         // On non-Windows targets, retain the defensive peer check for an
@@ -442,7 +442,7 @@ impl TcpStream {
                 Err(err) if err.kind() == io::ErrorKind::NotConnected => {
                     wait_for_connect(&socket).await?
                 }
-                Err(err) => return Err(err),
+                Err(err) => return Err(resolve_connect_peer_error(err, || socket.take_error())),
             }
         } else {
             registration
@@ -482,8 +482,7 @@ impl TcpStream {
         timeout_duration: Duration,
     ) -> io::Result<Self> {
         crate::cx::io_gate::require_ambient_io("net::TcpStream::connect")?;
-        Self::connect_resolved_timeout_with_time_getter(addrs, timeout_duration, timeout_now)
-            .await
+        Self::connect_resolved_timeout_with_time_getter(addrs, timeout_duration, timeout_now).await
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1264,6 +1263,23 @@ async fn wait_for_connect(socket: &Socket) -> io::Result<Option<IoRegistration>>
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn resolve_connect_peer_error(
+    peer_err: io::Error,
+    take_error: impl FnOnce() -> io::Result<Option<io::Error>>,
+) -> io::Error {
+    // On macOS/BSD, an in-flight connect refusal arriving between `take_error()`
+    // and `peer_addr()` (or right as non-blocking `connect()` fails) tears down
+    // the socket so `getpeername()`/`connect()` fails with `EINVAL` while
+    // `SO_ERROR` holds the actual connect error (e.g., `ECONNREFUSED`). Prefer
+    // the pending `SO_ERROR` when present; otherwise preserve the original
+    // error (#119).
+    match take_error() {
+        Ok(Some(pending)) => pending,
+        Ok(None) | Err(_) => peer_err,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn poll_connect_complete(socket: &Socket) -> io::Result<bool> {
     if let Some(err) = socket.take_error()? {
         return Err(err);
@@ -1272,7 +1288,7 @@ fn poll_connect_complete(socket: &Socket) -> io::Result<bool> {
     match socket.peer_addr() {
         Ok(_) => Ok(true),
         Err(err) if err.kind() == io::ErrorKind::NotConnected => Ok(false),
-        Err(err) => Err(err),
+        Err(err) => Err(resolve_connect_peer_error(err, || socket.take_error())),
     }
 }
 
