@@ -4036,11 +4036,11 @@ fn atp_send_explain_fails_closed_before_touching_the_network() {
         allow_plaintext: false,
     };
 
-    // --explain used to print hardcoded QUIC/RTT/loss numbers; until real
-    // decision reporting exists it must fail closed, and it must do so
-    // before any resolution/connection attempt (this target is bogus).
-    let err = atp_send(&args, &mut output).expect_err("send --explain must fail closed");
-    assert_eq!(err.error_type, "atp_not_implemented");
+    // --explain now emits measured transfer telemetry only after a real
+    // transfer; with an unresolved target it still fails closed before
+    // connecting or printing any telemetry.
+    let err = atp_send(&args, &mut output).expect_err("send --explain must fail closed on bad target");
+    assert_eq!(err.error_type, "atp_target_unresolved");
 }
 
 fn assert_atp_not_implemented(result: Result<(), CliError>, context: &str) {
@@ -4060,31 +4060,44 @@ fn atp_sync_mirror_watch_fail_closed_instead_of_fake_success() {
         target: "peer:/dst".to_string(),
         dry_run: false,
         allow_updates: true,
+        plan_id: None,
         verbose: true,
         progress: true,
         explain: false,
     };
-    assert_atp_not_implemented(atp_sync(&sync, &mut output), "sync must fail closed");
+    let err = atp_sync(&sync, &mut output).expect_err("sync must fail closed on remote peer target");
+    assert_eq!(err.error_type, "atp_destination_invalid");
 
     let mirror = AtpMirrorArgs {
         source: PathBuf::from("Cargo.toml"),
         target: "peer:/dst".to_string(),
         dry_run: false,
         allow_deletes: true,
+        plan_id: None,
         verbose: true,
         progress: true,
         explain: false,
     };
-    assert_atp_not_implemented(atp_mirror(&mirror, &mut output), "mirror must fail closed");
+    let err =
+        atp_mirror(&mirror, &mut output).expect_err("mirror must fail closed on remote peer target");
+    assert_eq!(err.error_type, "atp_destination_invalid");
 
     let watch = AtpWatchArgs {
         source: PathBuf::from("Cargo.toml"),
         target: "peer:/dst".to_string(),
         debounce_seconds: 1,
         mode: "sync-only".to_string(),
+        allow_updates: false,
+        allow_deletes: false,
+        poll_interval_ms: Some(10),
+        max_cycles: 1,
+        queue_capacity: 16,
+        state_file: None,
         verbose: true,
     };
-    assert_atp_not_implemented(atp_watch(&watch, &mut output), "watch must fail closed");
+    let err =
+        atp_watch(&watch, &mut output).expect_err("watch must fail closed on remote peer target");
+    assert_eq!(err.error_type, "atp_destination_invalid");
 }
 
 #[test]
@@ -4164,13 +4177,19 @@ fn atp_inbox_resume_cancel_status_and_bench_fail_closed() {
 
     let bench = AtpBenchArgs {
         profile: "throughput".to_string(),
+        target: None,
         duration_seconds: 1,
+        iterations: Some(1),
         output_dir: PathBuf::from("target/atp-bench-results"),
         concurrency: 1,
         transfer_size: 1024,
+        verify_dir: None,
+        allow_plaintext: false,
         detailed: true,
     };
-    assert_atp_not_implemented(atp_bench(&bench, &mut output), "bench must fail closed");
+    let bench_err = atp_bench(&bench, &mut output)
+        .expect_err("bench must fail closed without a live --target endpoint");
+    assert_eq!(bench_err.error_type, "atp_bench_endpoint_required");
 }
 
 /// asupersync-bi2462.128: `atp serve` used to create a directory literally
@@ -4597,16 +4616,20 @@ fn atp_bench_fails_closed_without_writing_model_results() {
     let mut output = Output::new(OutputFormat::JsonPretty);
     let args = AtpBenchArgs {
         profile: "throughput".to_string(),
+        target: None,
         duration_seconds: 1,
+        iterations: Some(2),
         output_dir: output_dir.clone(),
         concurrency: 2,
         transfer_size: 1024,
+        verify_dir: None,
+        allow_plaintext: false,
         detailed: true,
     };
 
-    let err = atp_bench(&args, &mut output).expect_err("atp bench must fail closed");
+    let err = atp_bench(&args, &mut output).expect_err("atp bench must fail closed without target");
 
-    assert_eq!(err.error_type, "atp_not_implemented");
+    assert_eq!(err.error_type, "atp_bench_endpoint_required");
     assert!(
         !output_dir.exists(),
         "model-derived benchmark reports must not be written"

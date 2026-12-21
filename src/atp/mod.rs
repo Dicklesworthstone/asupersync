@@ -32,6 +32,8 @@ pub mod journal;
 pub mod lab;
 pub mod logging;
 pub mod mailbox;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod directory_reconcile;
 pub mod manifest;
 pub mod manifest_chunk_commitment;
 pub mod object;

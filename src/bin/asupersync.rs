@@ -388,7 +388,7 @@ enum AtpCommand {
     Replay(AtpReplayArgs),
     /// Display ATP proof bundle information
     Proof(AtpProofArgs),
-    /// Refuse synthetic ATP benchmarks until transport-measured runs exist
+    /// Run live transport-measured ATP benchmarks against a live endpoint
     Bench(AtpBenchArgs),
     /// Inspect and analyze ATP trace files
     Trace(AtpTraceArgs),
@@ -508,7 +508,7 @@ struct AtpSyncArgs {
     #[arg(value_name = "SOURCE")]
     source: PathBuf,
 
-    /// Target peer and path destination
+    /// Target peer and path destination (local directory path or file:// path)
     #[arg(value_name = "TARGET")]
     target: String,
 
@@ -520,6 +520,10 @@ struct AtpSyncArgs {
     #[arg(long = "allow-updates", action = ArgAction::SetTrue)]
     allow_updates: bool,
 
+    /// Bind execution to a previously previewed plan ID (refuses stale snapshots)
+    #[arg(long = "plan-id")]
+    plan_id: Option<String>,
+
     /// Show detailed preflight report
     #[arg(long = "verbose", short = 'v', action = ArgAction::SetTrue)]
     verbose: bool,
@@ -528,7 +532,7 @@ struct AtpSyncArgs {
     #[arg(long = "progress", action = ArgAction::SetTrue)]
     progress: bool,
 
-    /// Explain path, scheduler, and repair decisions
+    /// Explain path, scheduler, and reconciliation planning decisions
     #[arg(long = "explain", action = ArgAction::SetTrue)]
     explain: bool,
 }
@@ -539,7 +543,7 @@ struct AtpMirrorArgs {
     #[arg(value_name = "SOURCE")]
     source: PathBuf,
 
-    /// Target peer and path destination
+    /// Target peer and path destination (local directory path or file:// path)
     #[arg(value_name = "TARGET")]
     target: String,
 
@@ -551,6 +555,10 @@ struct AtpMirrorArgs {
     #[arg(long = "allow-deletes", action = ArgAction::SetTrue)]
     allow_deletes: bool,
 
+    /// Bind execution to a previously previewed plan ID (refuses stale snapshots)
+    #[arg(long = "plan-id")]
+    plan_id: Option<String>,
+
     /// Show detailed preflight report
     #[arg(long = "verbose", short = 'v', action = ArgAction::SetTrue)]
     verbose: bool,
@@ -559,7 +567,7 @@ struct AtpMirrorArgs {
     #[arg(long = "progress", action = ArgAction::SetTrue)]
     progress: bool,
 
-    /// Explain path, scheduler, and repair decisions
+    /// Explain path, scheduler, and reconciliation planning decisions
     #[arg(long = "explain", action = ArgAction::SetTrue)]
     explain: bool,
 }
@@ -694,7 +702,7 @@ struct AtpWatchArgs {
     #[arg(value_name = "SOURCE")]
     source: PathBuf,
 
-    /// Target peer and path destination
+    /// Target peer and path destination (local directory path or file:// path)
     #[arg(value_name = "TARGET")]
     target: String,
 
@@ -705,6 +713,30 @@ struct AtpWatchArgs {
     /// Sync mode: sync-only, mirror-with-deletes
     #[arg(long = "mode", default_value = "sync-only")]
     mode: String,
+
+    /// Authorize updating existing destination files during watch cycles
+    #[arg(long = "allow-updates", action = ArgAction::SetTrue)]
+    allow_updates: bool,
+
+    /// Authorize mirror deletions during watch cycles (only valid with --mode mirror-with-deletes)
+    #[arg(long = "allow-deletes", action = ArgAction::SetTrue)]
+    allow_deletes: bool,
+
+    /// Override poll interval in milliseconds (defaults to debounce * 1000)
+    #[arg(long = "poll-interval-ms")]
+    poll_interval_ms: Option<u64>,
+
+    /// Maximum bounded watch reconciliation cycles to execute before returning
+    #[arg(long = "max-cycles", default_value_t = 1)]
+    max_cycles: u32,
+
+    /// Bounded event queue capacity (overflows trigger a bounded full-tree rescan)
+    #[arg(long = "queue-capacity", default_value_t = 256)]
+    queue_capacity: usize,
+
+    /// Optional durable checkpoint file persisted across watch interruptions and restarts
+    #[arg(long = "state-file")]
+    state_file: Option<PathBuf>,
 
     /// Show detailed sync reports
     #[arg(long = "verbose", short = 'v', action = ArgAction::SetTrue)]
@@ -893,23 +925,39 @@ struct AtpBenchArgs {
     #[arg(value_name = "PROFILE", default_value = "throughput")]
     profile: String,
 
-    /// Requested benchmark duration in seconds
+    /// Live ATP receiver endpoint (host:port, e.g. 127.0.0.1:8080); required for measured benchmarks
+    #[arg(long = "target")]
+    target: Option<String>,
+
+    /// Benchmark duration cap in seconds
     #[arg(long = "duration", short = 'd', default_value_t = 30)]
     duration_seconds: u64,
 
-    /// Future output directory for benchmark reports
+    /// Optional explicit total transfer count bound
+    #[arg(long = "iterations")]
+    iterations: Option<u32>,
+
+    /// Output directory for measured benchmark reports (written only after live transfers succeed)
     #[arg(long = "output-dir", default_value = "target/atp-bench-results")]
     output_dir: PathBuf,
 
-    /// Requested number of concurrent transfers for stress testing
+    /// Number of concurrent transfers
     #[arg(long = "concurrency", short = 'c', default_value_t = 4)]
     concurrency: u16,
 
-    /// Requested transfer size for throughput/latency tests (bytes)
+    /// Transfer payload size in bytes
     #[arg(long = "transfer-size", default_value_t = 1_048_576)]
     transfer_size: u64,
 
-    /// Request detailed metrics in the future JSON report
+    /// Optional receiver inbox directory to independently SHA-256 verify published files
+    #[arg(long = "verify-dir")]
+    verify_dir: Option<PathBuf>,
+
+    /// Permit plaintext ATP-over-TCP benchmark transfers to a non-loopback target
+    #[arg(long = "allow-plaintext", action = ArgAction::SetTrue)]
+    allow_plaintext: bool,
+
+    /// Include per-transfer timing and hash details in the measured JSON report
     #[arg(long = "detailed", action = ArgAction::SetTrue)]
     detailed: bool,
 }
@@ -1267,6 +1315,8 @@ struct AtpSendPlanOutput {
     profile: String,
     estimated_bytes: u64,
     estimated_objects: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    explanation: Option<Vec<String>>,
 }
 
 impl AtpSendPlanOutput {
@@ -1278,7 +1328,23 @@ impl AtpSendPlanOutput {
             profile: profile.to_string(),
             estimated_bytes: summary.total_bytes,
             estimated_objects: summary.object_count,
+            explanation: None,
         })
+    }
+
+    fn with_plan_explanation(mut self, streams: u16, allow_plaintext: bool) -> Self {
+        self.explanation = Some(vec![
+            "measured=false (dry-run preflight plan only; no network bytes sent)".to_string(),
+            format!(
+                "transport=atp-tcp-v1 profile={} requested_streams={} allow_plaintext={}",
+                self.profile, streams, allow_plaintext
+            ),
+            format!(
+                "source_scan: bytes={} objects={} target={}",
+                self.estimated_bytes, self.estimated_objects, self.target
+            ),
+        ]);
+        self
     }
 }
 
@@ -1288,11 +1354,33 @@ impl Outputtable for AtpSendPlanOutput {
     }
 
     fn human_format(&self) -> String {
-        format!(
+        let mut out = format!(
             "Send Plan:\n  Source: {}\n  Target: {}\n  Profile: {}\n  Estimated bytes: {}\n  Estimated objects: {}",
             self.source, self.target, self.profile, self.estimated_bytes, self.estimated_objects
-        )
+        );
+        if let Some(ref explain) = self.explanation {
+            out.push_str("\n  Explanation:\n");
+            for line in explain {
+                out.push_str(&format!("    - {line}\n"));
+            }
+        }
+        out
     }
+}
+
+#[derive(Debug, serde::Serialize)]
+struct AtpSendMeasuredExplain {
+    measured: bool,
+    transport: String,
+    peer: String,
+    profile: String,
+    elapsed_ms: u64,
+    measured_throughput_mbps: f64,
+    symbols_sent: u64,
+    feedback_rounds: u32,
+    sha_verified: bool,
+    merkle_verified: bool,
+    decisions: Vec<String>,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -1307,6 +1395,8 @@ struct AtpSendResultOutput {
     merkle_root: String,
     sha_ok: bool,
     merkle_ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    explanation: Option<AtpSendMeasuredExplain>,
 }
 
 impl AtpSendResultOutput {
@@ -1330,7 +1420,57 @@ impl AtpSendResultOutput {
             merkle_root: report.merkle_root_hex.clone(),
             sha_ok: report.receipt.sha_ok,
             merkle_ok: report.receipt.merkle_ok,
+            explanation: None,
         }
+    }
+
+    fn with_measured_explanation(
+        mut self,
+        profile: &str,
+        report: &asupersync::net::atp::transport_tcp::SendReport,
+        elapsed: std::time::Duration,
+    ) -> Self {
+        let elapsed_secs = elapsed.as_secs_f64();
+        let throughput = if elapsed_secs > 0.0 {
+            (report.bytes_sent as f64 * 8.0) / (elapsed_secs * 1_000_000.0)
+        } else {
+            0.0
+        };
+        let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+        self.explanation = Some(AtpSendMeasuredExplain {
+            measured: true,
+            transport: "atp-tcp-v1".to_string(),
+            peer: report.peer.to_string(),
+            profile: profile.to_string(),
+            elapsed_ms,
+            measured_throughput_mbps: throughput,
+            symbols_sent: report.symbols_sent,
+            feedback_rounds: report.feedback_rounds,
+            sha_verified: report.receipt.sha_ok,
+            merkle_verified: report.receipt.merkle_ok,
+            decisions: vec![
+                format!(
+                    "transport=atp-tcp-v1 peer={} (loopback/explicit plaintext gate passed)",
+                    report.peer
+                ),
+                format!(
+                    "measured transfer: {} bytes across {} file(s) in {} ms ({:.2} Mbps)",
+                    report.bytes_sent, report.files, elapsed_ms, throughput
+                ),
+                format!(
+                    "integrity receipt: committed={} sha_ok={} merkle_ok={} merkle_root={}",
+                    report.receipt.committed,
+                    report.receipt.sha_ok,
+                    report.receipt.merkle_ok,
+                    report.merkle_root_hex
+                ),
+                format!(
+                    "repair_channel: plain TCP emits symbols_sent={} feedback_rounds={} (no simulated QUIC/RaptorQ telemetry)",
+                    report.symbols_sent, report.feedback_rounds
+                ),
+            ],
+        });
+        self
     }
 }
 
@@ -1340,7 +1480,7 @@ impl Outputtable for AtpSendResultOutput {
     }
 
     fn human_format(&self) -> String {
-        format!(
+        let mut out = format!(
             "Transfer result:\n  Source: {}\n  Target: {}\n  Transfer ID: {}\n  Status: {}\n  \
              Bytes: {}\n  Files: {}\n  Merkle root: {}\n  SHA verified: {}\n  Merkle verified: {}",
             self.source,
@@ -1352,7 +1492,14 @@ impl Outputtable for AtpSendResultOutput {
             self.merkle_root,
             self.sha_ok,
             self.merkle_ok
-        )
+        );
+        if let Some(ref exp) = self.explanation {
+            out.push_str(&format!(
+                "\n  Measured Explanation:\n    Transport: {}\n    Peer: {}\n    Elapsed: {} ms\n    Throughput: {:.2} Mbps",
+                exp.transport, exp.peer, exp.elapsed_ms, exp.measured_throughput_mbps
+            ));
+        }
+        out
     }
 }
 
@@ -1431,6 +1578,246 @@ fn run_real_atp_send(
 }
 
 #[derive(Debug, serde::Serialize)]
+struct AtpDirectoryPlanCliOutput {
+    #[serde(flatten)]
+    plan: asupersync::atp::directory_reconcile::BoundDirectoryPlan,
+}
+
+impl Outputtable for AtpDirectoryPlanCliOutput {
+    fn json(&self) -> Result<serde_json::Value, serde_json::Error> {
+        serde_json::to_value(self)
+    }
+
+    fn human_format(&self) -> String {
+        let mut out = format!(
+            "{} Plan ({}):\n  Plan ID: {}\n  Source: {} ({})\n  Target: {} ({})\n  Create: {}  Update: {}  Rename: {}  Delete: {}  Preserve: {}  Conflict: {}  Skip: {}\n  Planned transfer bytes: {}",
+            match self.plan.mode {
+                asupersync::atp::directory_reconcile::ReconcileMode::Sync => "Sync",
+                asupersync::atp::directory_reconcile::ReconcileMode::Mirror => "Mirror",
+            },
+            if self.plan.dry_run { "dry-run" } else { "explain" },
+            self.plan.plan_id,
+            self.plan.source_root.display(),
+            self.plan.source_snapshot_hash,
+            self.plan.destination_root.display(),
+            self.plan.destination_snapshot_hash,
+            self.plan.counts.create,
+            self.plan.counts.update,
+            self.plan.counts.rename,
+            self.plan.counts.delete,
+            self.plan.counts.preserve,
+            self.plan.counts.conflict,
+            self.plan.counts.skip,
+            self.plan.planned_transfer_bytes,
+        );
+        for line in &self.plan.explanation {
+            out.push_str(&format!("\n  - {line}"));
+        }
+        out
+    }
+}
+
+#[derive(Debug, serde::Serialize)]
+struct AtpDirectoryExecutionCliOutput {
+    #[serde(flatten)]
+    report: asupersync::atp::directory_reconcile::DirectoryExecutionReport,
+}
+
+impl Outputtable for AtpDirectoryExecutionCliOutput {
+    fn json(&self) -> Result<serde_json::Value, serde_json::Error> {
+        serde_json::to_value(self)
+    }
+
+    fn human_format(&self) -> String {
+        format!(
+            "{} Result ({}):\n  Plan ID: {}\n  Source: {}\n  Target: {}\n  Created: {}  Updated: {}  Renamed: {}  Deleted: {}  Preserved: {}  Conflicts: {}\n  Bytes transferred: {}  Elapsed: {} ms  Converged: {}",
+            match self.report.mode {
+                asupersync::atp::directory_reconcile::ReconcileMode::Sync => "Sync",
+                asupersync::atp::directory_reconcile::ReconcileMode::Mirror => "Mirror",
+            },
+            self.report.status,
+            self.report.plan_id,
+            self.report.source_root.display(),
+            self.report.destination_root.display(),
+            self.report.files_created,
+            self.report.files_updated,
+            self.report.files_renamed,
+            self.report.entries_deleted,
+            self.report.entries_preserved,
+            self.report.conflicts.len(),
+            self.report.bytes_transferred,
+            self.report.elapsed_ms,
+            self.report.converged,
+        )
+    }
+}
+
+#[derive(Debug, serde::Serialize)]
+struct AtpWatchRunOutput {
+    schema_version: String,
+    source: String,
+    target: String,
+    mode: String,
+    debounce_seconds: u32,
+    poll_interval_ms: u64,
+    queue_capacity: usize,
+    cycles_executed: usize,
+    total_rescans: u64,
+    total_queue_overflows: u64,
+    converged: bool,
+    cycles: Vec<asupersync::atp::directory_reconcile::WatchCycleReport>,
+}
+
+impl Outputtable for AtpWatchRunOutput {
+    fn json(&self) -> Result<serde_json::Value, serde_json::Error> {
+        serde_json::to_value(self)
+    }
+
+    fn human_format(&self) -> String {
+        format!(
+            "ATP Watch ({}):\n  Source: {}\n  Target: {}\n  Cycles: {}  Rescans: {}  Queue overflows: {}  Converged: {}",
+            self.mode,
+            self.source,
+            self.target,
+            self.cycles_executed,
+            self.total_rescans,
+            self.total_queue_overflows,
+            self.converged,
+        )
+    }
+}
+
+#[derive(Debug, serde::Serialize)]
+struct AtpLiveBenchSample {
+    index: u32,
+    transfer_id: Option<String>,
+    bytes_expected: u64,
+    bytes_sent: u64,
+    expected_sha256: String,
+    merkle_root: Option<String>,
+    sha_ok: bool,
+    merkle_ok: bool,
+    destination_hash_verified: bool,
+    elapsed_ms: f64,
+    succeeded: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct AtpLiveBenchReport {
+    schema_version: String,
+    measured: bool,
+    profile: String,
+    endpoint: String,
+    concurrency: u16,
+    transfer_size: u64,
+    requested_duration_seconds: u64,
+    elapsed_ms: u64,
+    total_transfers: u64,
+    succeeded_transfers: u64,
+    failed_transfers: u64,
+    total_bytes_verified: u64,
+    throughput_mbps: f64,
+    avg_latency_ms: f64,
+    p95_latency_ms: f64,
+    p99_latency_ms: f64,
+    error_rate: f64,
+    destination_hashes_verified: u64,
+    report_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    samples: Option<Vec<AtpLiveBenchSample>>,
+}
+
+impl Outputtable for AtpLiveBenchReport {
+    fn json(&self) -> Result<serde_json::Value, serde_json::Error> {
+        serde_json::to_value(self)
+    }
+
+    fn human_format(&self) -> String {
+        format!(
+            "ATP Live Benchmark ({})\n  Endpoint: {}\n  Elapsed: {} ms\n  Transfers: {} succeeded, {} failed (total {})\n  Verified bytes: {}\n  Measured throughput: {:.2} Mbps\n  Latency: avg {:.2} ms, p95 {:.2} ms, p99 {:.2} ms\n  Destination hashes verified: {}",
+            self.profile,
+            self.endpoint,
+            self.elapsed_ms,
+            self.succeeded_transfers,
+            self.failed_transfers,
+            self.total_transfers,
+            self.total_bytes_verified,
+            self.throughput_mbps,
+            self.avg_latency_ms,
+            self.p95_latency_ms,
+            self.p99_latency_ms,
+            self.destination_hashes_verified,
+        )
+    }
+}
+
+fn map_reconcile_error(err: asupersync::atp::directory_reconcile::ReconcileError) -> CliError {
+    use asupersync::atp::directory_reconcile::ReconcileError;
+    let code = err.error_code();
+    let detail = err.to_string();
+    let mut cli = CliError::new(code, "ATP directory reconciliation failed")
+        .detail(detail)
+        .exit_code(ExitCode::USER_ERROR);
+    match err {
+        ReconcileError::StalePlan {
+            expected_plan_id,
+            observed_plan_id,
+            expected_source_snapshot,
+            observed_source_snapshot,
+            expected_destination_snapshot,
+            observed_destination_snapshot,
+            conflicting_paths,
+            ..
+        } => {
+            cli = cli
+                .context("expected_plan_id", serde_json::json!(expected_plan_id))
+                .context("observed_plan_id", serde_json::json!(observed_plan_id))
+                .context(
+                    "expected_source_snapshot",
+                    serde_json::json!(expected_source_snapshot),
+                )
+                .context(
+                    "observed_source_snapshot",
+                    serde_json::json!(observed_source_snapshot),
+                )
+                .context(
+                    "expected_destination_snapshot",
+                    serde_json::json!(expected_destination_snapshot),
+                )
+                .context(
+                    "observed_destination_snapshot",
+                    serde_json::json!(observed_destination_snapshot),
+                )
+                .context("conflicting_paths", serde_json::json!(conflicting_paths));
+        }
+        ReconcileError::DestructiveAuthorizationRequired {
+            mode,
+            unauthorized_paths,
+            ..
+        } => {
+            cli = cli
+                .context("mode", serde_json::json!(mode))
+                .context("unauthorized_paths", serde_json::json!(unauthorized_paths));
+        }
+        ReconcileError::LimitExceeded { limit, path, .. } => {
+            cli = cli
+                .context("limit", serde_json::json!(limit))
+                .context("path", serde_json::json!(path));
+        }
+        ReconcileError::Io { .. } => {
+            cli = cli.exit_code(ExitCode::RUNTIME_ERROR);
+        }
+        ReconcileError::InvalidArgument { .. }
+        | ReconcileError::SourceNotDirectory { .. }
+        | ReconcileError::DestinationInvalid { .. } => {}
+    }
+    cli
+}
+
+#[derive(Debug, serde::Serialize)]
+#[allow(dead_code)]
 struct AtpSyncPlanOutput {
     source: String,
     target: String,
@@ -1438,6 +1825,7 @@ struct AtpSyncPlanOutput {
     changes: Vec<String>,
 }
 
+#[allow(dead_code)]
 impl AtpSyncPlanOutput {
     fn new(source: &Path, target: &str, allow_updates: bool) -> Result<Self, CliError> {
         let summary = summarize_source_path(source)?;
@@ -1470,6 +1858,7 @@ impl Outputtable for AtpSyncPlanOutput {
 }
 
 #[derive(Debug, serde::Serialize)]
+#[allow(dead_code)]
 struct AtpMirrorPlanOutput {
     source: String,
     target: String,
@@ -1477,6 +1866,7 @@ struct AtpMirrorPlanOutput {
     operations: Vec<String>,
 }
 
+#[allow(dead_code)]
 impl AtpMirrorPlanOutput {
     fn new(source: &Path, target: &str, allow_deletes: bool) -> Result<Self, CliError> {
         let summary = summarize_source_path(source)?;
@@ -5634,25 +6024,25 @@ fn atp_send(args: &AtpSendArgs, output: &mut Output) -> Result<(), CliError> {
     // Validate the source exists and is a file/dir before touching the network.
     let _ = summarize_source_path(&args.source)?;
     if args.dry_run {
-        let payload = AtpSendPlanOutput::new(&args.source, &args.target, &args.profile)?;
+        let mut payload = AtpSendPlanOutput::new(&args.source, &args.target, &args.profile)?;
+        if args.explain {
+            payload = payload.with_plan_explanation(args.streams, args.allow_plaintext);
+        }
         output
             .write(&payload)
             .map_err(output_write_error("ATP send plan"))?;
     } else {
-        // `--explain` used to print an AtpExplainReport of hardcoded QUIC/RTT/
-        // loss numbers that were never measured. Emitting fabricated telemetry
-        // next to a real transfer is misleading; fail closed before touching
-        // the network until real decision reporting is wired.
-        if args.explain {
-            return atp_not_implemented("send --explain");
-        }
-
-        // Real ATP-over-TCP transfer (br-asupersync-qk02uw). This moves actual
-        // verified bytes to the peer and fails closed on an unreachable target
-        // or a receiver integrity rejection — no simulated progress.
+        // Real ATP-over-TCP transfer. Moves verified bytes to the peer and fails
+        // closed on unresolved/non-loopback/unreachable targets before touching
+        // the network or reporting any telemetry.
+        let started = std::time::Instant::now();
         let report = run_real_atp_send(&args.source, &args.target, args.allow_plaintext)?;
+        let elapsed = started.elapsed();
 
-        let payload = AtpSendResultOutput::from_report(&args.source, &args.target, &report);
+        let mut payload = AtpSendResultOutput::from_report(&args.source, &args.target, &report);
+        if args.explain {
+            payload = payload.with_measured_explanation(&args.profile, &report, elapsed);
+        }
         output
             .write(&payload)
             .map_err(output_write_error("ATP send result"))?;
@@ -5661,32 +6051,77 @@ fn atp_send(args: &AtpSendArgs, output: &mut Output) -> Result<(), CliError> {
 }
 
 fn atp_sync(args: &AtpSyncArgs, output: &mut Output) -> Result<(), CliError> {
-    let _ = summarize_source_path(&args.source)?;
+    use asupersync::atp::directory_reconcile::{
+        ExecutePlanOptions, ReconcileOptions, build_bound_plan, execute_directory_reconcile,
+        resolve_local_directory_target,
+    };
+
+    let target_dir = resolve_local_directory_target(&args.target).map_err(map_reconcile_error)?;
+    let options = ReconcileOptions::sync(args.allow_updates, args.dry_run);
     if args.dry_run {
-        // The dry-run plan is an honest preview and stays available.
-        let payload = AtpSyncPlanOutput::new(&args.source, &args.target, args.allow_updates)?;
+        let plan = build_bound_plan(&args.source, &target_dir, options)
+            .map_err(map_reconcile_error)?;
+        let payload = AtpDirectoryPlanCliOutput { plan };
         output
             .write(&payload)
             .map_err(output_write_error("ATP sync plan"))?;
-        Ok(())
     } else {
-        // Directory diff/reconcile is not implemented; do not fake a sync.
-        atp_not_implemented("sync")
+        let mut report = execute_directory_reconcile(
+            &args.source,
+            &target_dir,
+            options,
+            ExecutePlanOptions {
+                expected_plan_id: args.plan_id.as_deref(),
+                mid_transfer_hook: None,
+            },
+        )
+        .map_err(map_reconcile_error)?;
+        if !args.explain {
+            report.explanation.clear();
+        }
+        let payload = AtpDirectoryExecutionCliOutput { report };
+        output
+            .write(&payload)
+            .map_err(output_write_error("ATP sync result"))?;
     }
+    Ok(())
 }
 
 fn atp_mirror(args: &AtpMirrorArgs, output: &mut Output) -> Result<(), CliError> {
+    use asupersync::atp::directory_reconcile::{
+        ExecutePlanOptions, ReconcileOptions, build_bound_plan, execute_directory_reconcile,
+        resolve_local_directory_target,
+    };
+
+    let target_dir = resolve_local_directory_target(&args.target).map_err(map_reconcile_error)?;
+    let options = ReconcileOptions::mirror(args.allow_deletes, args.dry_run);
     if args.dry_run {
-        // The dry-run plan is an honest preview and stays available.
-        let payload = AtpMirrorPlanOutput::new(&args.source, &args.target, args.allow_deletes)?;
+        let plan = build_bound_plan(&args.source, &target_dir, options)
+            .map_err(map_reconcile_error)?;
+        let payload = AtpDirectoryPlanCliOutput { plan };
         output
             .write(&payload)
             .map_err(output_write_error("ATP mirror plan"))?;
-        Ok(())
     } else {
-        // Mirror-with-deletes reconcile is not implemented; do not fake it.
-        atp_not_implemented("mirror")
+        let mut report = execute_directory_reconcile(
+            &args.source,
+            &target_dir,
+            options,
+            ExecutePlanOptions {
+                expected_plan_id: args.plan_id.as_deref(),
+                mid_transfer_hook: None,
+            },
+        )
+        .map_err(map_reconcile_error)?;
+        if !args.explain {
+            report.explanation.clear();
+        }
+        let payload = AtpDirectoryExecutionCliOutput { report };
+        output
+            .write(&payload)
+            .map_err(output_write_error("ATP mirror result"))?;
     }
+    Ok(())
 }
 
 fn atp_share(args: &AtpShareArgs, output: &mut Output) -> Result<(), CliError> {
@@ -5828,9 +6263,73 @@ fn atp_seed(args: &AtpSeedArgs, output: &mut Output) -> Result<(), CliError> {
     atp_not_implemented("seed")
 }
 
-fn atp_watch(_args: &AtpWatchArgs, _output: &mut Output) -> Result<(), CliError> {
-    // Filesystem-watch-and-sync is not implemented; do not pretend to watch.
-    atp_not_implemented("watch")
+fn atp_watch(args: &AtpWatchArgs, output: &mut Output) -> Result<(), CliError> {
+    use asupersync::atp::directory_reconcile::{
+        BoundedDirectoryWatch, DIRECTORY_RECONCILE_SCHEMA_VERSION, ReconcileOptions,
+        resolve_local_directory_target,
+    };
+
+    let target_dir = resolve_local_directory_target(&args.target).map_err(map_reconcile_error)?;
+    let options = match args.mode.as_str() {
+        "sync-only" => {
+            if args.allow_deletes {
+                return Err(CliError::new(
+                    "invalid_argument",
+                    "--allow-deletes is only permitted with --mode mirror-with-deletes",
+                )
+                .exit_code(ExitCode::USER_ERROR));
+            }
+            ReconcileOptions::sync(args.allow_updates, false)
+        }
+        "mirror-with-deletes" => ReconcileOptions::mirror(args.allow_deletes, false),
+        other => {
+            return Err(CliError::new(
+                "invalid_argument",
+                format!("Unsupported ATP watch mode '{other}'"),
+            )
+            .detail("Use --mode sync-only or --mode mirror-with-deletes")
+            .exit_code(ExitCode::USER_ERROR));
+        }
+    };
+
+    let mut watch = BoundedDirectoryWatch::open(
+        args.source.clone(),
+        target_dir.clone(),
+        options,
+        args.queue_capacity,
+        args.state_file.clone(),
+    )
+    .map_err(map_reconcile_error)?;
+
+    let poll_interval_ms = args
+        .poll_interval_ms
+        .unwrap_or_else(|| u64::from(args.debounce_seconds).saturating_mul(1_000));
+    let cycles = watch
+        .run_bounded_poll_loop(
+            args.max_cycles.max(1),
+            std::time::Duration::from_millis(poll_interval_ms),
+        )
+        .map_err(map_reconcile_error)?;
+    let converged = cycles.last().is_some_and(|c| c.converged);
+    let checkpoint = watch.checkpoint();
+    let payload = AtpWatchRunOutput {
+        schema_version: DIRECTORY_RECONCILE_SCHEMA_VERSION.to_string(),
+        source: args.source.display().to_string(),
+        target: target_dir.display().to_string(),
+        mode: args.mode.clone(),
+        debounce_seconds: args.debounce_seconds,
+        poll_interval_ms,
+        queue_capacity: args.queue_capacity,
+        cycles_executed: cycles.len(),
+        total_rescans: checkpoint.rescans_total,
+        total_queue_overflows: checkpoint.queue_overflows_total,
+        converged,
+        cycles,
+    };
+    output
+        .write(&payload)
+        .map_err(output_write_error("ATP watch report"))?;
+    Ok(())
 }
 
 /// Resolves a leading `~` or `~/` in a directory argument against `home`
@@ -6480,12 +6979,384 @@ fn atp_transfer_status(
 }
 
 fn atp_bench(args: &AtpBenchArgs, output: &mut Output) -> Result<(), CliError> {
-    let _ = (args, output);
-    // Keep the model-only builder compiled for existing fixture tests, but do
-    // not expose it as command output.
+    use sha2::{Digest, Sha256};
+    use std::net::ToSocketAddrs;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    // Keep the model-only fixture builder compiled solely for legacy unit tests;
+    // it is NEVER invoked or returned by live `atp bench`.
     let _retained_model_fixture_builder: fn(&str, u64, u16, u64, bool) -> AtpBenchResults =
         AtpBenchResults::for_profile;
-    atp_not_implemented("bench")
+
+    let Some(ref target) = args.target else {
+        return Err(CliError::new(
+            "atp_bench_endpoint_required",
+            "ATP benchmark requires a live --target host:port endpoint; refusing to emit model estimates",
+        )
+        .detail("Pass --target 127.0.0.1:<port> pointing at a live `asupersync atp serve` endpoint")
+        .context("measured", serde_json::json!(false))
+        .exit_code(ExitCode::USER_ERROR));
+    };
+
+    if args.transfer_size == 0 || args.transfer_size > 64 * 1024 * 1024 {
+        return Err(CliError::new(
+            "invalid_argument",
+            "ATP benchmark --transfer-size must be within 1..=67108864 bytes",
+        )
+        .exit_code(ExitCode::USER_ERROR));
+    }
+    if args.concurrency == 0 {
+        return Err(CliError::new(
+            "invalid_argument",
+            "ATP benchmark --concurrency must be >= 1",
+        )
+        .exit_code(ExitCode::USER_ERROR));
+    }
+
+    let addr = target
+        .to_socket_addrs()
+        .map_err(|err| {
+            CliError::new(
+                "atp_bench_endpoint_unreachable",
+                "ATP benchmark target did not resolve",
+            )
+            .detail(format!("target '{target}': {err}"))
+            .context("measured", serde_json::json!(false))
+            .exit_code(ExitCode::USER_ERROR)
+        })?
+        .next()
+        .ok_or_else(|| {
+            CliError::new(
+                "atp_bench_endpoint_unreachable",
+                "ATP benchmark target resolved to zero addresses",
+            )
+            .detail(format!("target '{target}'"))
+            .context("measured", serde_json::json!(false))
+            .exit_code(ExitCode::USER_ERROR)
+        })?;
+
+    if !addr.ip().is_loopback() && !args.allow_plaintext {
+        return Err(CliError::new(
+            "atp_plaintext_refused",
+            "ATP benchmark refuses plaintext, unauthenticated transfers to a non-loopback target",
+        )
+        .detail(format!(
+            "{addr}: use a loopback endpoint or pass --allow-plaintext to accept the risk"
+        ))
+        .exit_code(ExitCode::USER_ERROR));
+    }
+
+    let total_planned = args
+        .iterations
+        .unwrap_or_else(|| u32::from(args.concurrency).saturating_mul(2).max(1));
+    if total_planned == 0 {
+        return Err(CliError::new(
+            "invalid_argument",
+            "ATP benchmark --iterations must be >= 1",
+        )
+        .exit_code(ExitCode::USER_ERROR));
+    }
+
+    let scratch = tempfile::tempdir().map_err(|err| {
+        CliError::new("io_error", "Failed to create temporary benchmark payload workspace")
+            .detail(err.to_string())
+            .exit_code(ExitCode::RUNTIME_ERROR)
+    })?;
+
+    let payload_len = usize::try_from(args.transfer_size).map_err(|_| {
+        CliError::new("invalid_argument", "transfer-size overflows usize")
+            .exit_code(ExitCode::USER_ERROR)
+    })?;
+
+    let next_index = Arc::new(AtomicU32::new(0));
+    let deadline = if args.duration_seconds > 0 {
+        Some(std::time::Instant::now() + std::time::Duration::from_secs(args.duration_seconds))
+    } else {
+        None
+    };
+    let workers = usize::from(args.concurrency).min(usize::try_from(total_planned).unwrap_or(1));
+    let bench_start = std::time::Instant::now();
+    let scratch_root = scratch.path().to_path_buf();
+    let verify_dir = args.verify_dir.clone();
+
+    let mut handles = Vec::with_capacity(workers);
+    for worker_id in 0..workers {
+        let next_index = Arc::clone(&next_index);
+        let scratch_root = scratch_root.clone();
+        let verify_dir = verify_dir.clone();
+        let handle = std::thread::spawn(move || -> Vec<AtpLiveBenchSample> {
+            let mut local_samples = Vec::new();
+            let runtime = match asupersync::runtime::RuntimeBuilder::multi_thread().build() {
+                Ok(rt) => rt,
+                Err(err) => {
+                    local_samples.push(AtpLiveBenchSample {
+                        index: u32::try_from(worker_id).unwrap_or(0),
+                        transfer_id: None,
+                        bytes_expected: payload_len as u64,
+                        bytes_sent: 0,
+                        expected_sha256: String::new(),
+                        merkle_root: None,
+                        sha_ok: false,
+                        merkle_ok: false,
+                        destination_hash_verified: false,
+                        elapsed_ms: 0.0,
+                        succeeded: false,
+                        error: Some(format!("runtime init failed: {err}")),
+                    });
+                    return local_samples;
+                }
+            };
+
+            loop {
+                if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                    break;
+                }
+                let idx = next_index.fetch_add(1, Ordering::Relaxed);
+                if idx >= total_planned {
+                    break;
+                }
+
+                let seed = u8::try_from((idx.wrapping_mul(37) ^ 0x5A) & 0xFF).unwrap_or(0);
+                let payload: Vec<u8> = (0..payload_len)
+                    .map(|i| seed.wrapping_add(((i * 29) ^ (i >> 4)) as u8))
+                    .collect();
+                let expected_sha256 = hex::encode(Sha256::digest(&payload));
+                let file_name = format!("atp-bench-{}-{idx:06}.bin", std::process::id());
+                let payload_path = scratch_root.join(&file_name);
+                if let Err(err) = std::fs::write(&payload_path, &payload) {
+                    local_samples.push(AtpLiveBenchSample {
+                        index: idx,
+                        transfer_id: None,
+                        bytes_expected: payload_len as u64,
+                        bytes_sent: 0,
+                        expected_sha256,
+                        merkle_root: None,
+                        sha_ok: false,
+                        merkle_ok: false,
+                        destination_hash_verified: false,
+                        elapsed_ms: 0.0,
+                        succeeded: false,
+                        error: Some(format!("write payload: {err}")),
+                    });
+                    continue;
+                }
+
+                let cfg = asupersync::net::atp::transport_tcp::TransferConfig::default();
+                let send_path_owned = payload_path.clone();
+                let t0 = std::time::Instant::now();
+                let send_res = runtime.block_on(runtime.handle().spawn(async move {
+                    let cx = Cx::current().expect("ATP bench task context");
+                    asupersync::net::atp::transport_tcp::send_path(
+                        &cx,
+                        addr,
+                        &send_path_owned,
+                        cfg,
+                        "asupersync-bench",
+                    )
+                    .await
+                }));
+                let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+                match send_res {
+                    Ok(report) => {
+                        let receipt_ok =
+                            report.receipt.committed && report.receipt.sha_ok && report.receipt.merkle_ok;
+                        let dest_verified = if let Some(ref vdir) = verify_dir {
+                            verify_bench_destination_file(vdir, &file_name, &expected_sha256)
+                        } else {
+                            false
+                        };
+                        let ok = receipt_ok && (verify_dir.is_none() || dest_verified);
+                        let err_msg = if !receipt_ok {
+                            Some(format!(
+                                "receipt rejected: committed={} sha_ok={} merkle_ok={}",
+                                report.receipt.committed,
+                                report.receipt.sha_ok,
+                                report.receipt.merkle_ok
+                            ))
+                        } else if verify_dir.is_some() && !dest_verified {
+                            Some(format!(
+                                "destination hash verification failed for {file_name} under {}",
+                                verify_dir.as_ref().map_or_else(String::new, |p| p.display().to_string())
+                            ))
+                        } else {
+                            None
+                        };
+                        local_samples.push(AtpLiveBenchSample {
+                            index: idx,
+                            transfer_id: Some(report.transfer_id),
+                            bytes_expected: payload_len as u64,
+                            bytes_sent: report.bytes_sent,
+                            expected_sha256,
+                            merkle_root: Some(report.merkle_root_hex),
+                            sha_ok: report.receipt.sha_ok,
+                            merkle_ok: report.receipt.merkle_ok,
+                            destination_hash_verified: dest_verified,
+                            elapsed_ms,
+                            succeeded: ok,
+                            error: err_msg,
+                        });
+                    }
+                    Err(err) => {
+                        local_samples.push(AtpLiveBenchSample {
+                            index: idx,
+                            transfer_id: None,
+                            bytes_expected: payload_len as u64,
+                            bytes_sent: 0,
+                            expected_sha256,
+                            merkle_root: None,
+                            sha_ok: false,
+                            merkle_ok: false,
+                            destination_hash_verified: false,
+                            elapsed_ms,
+                            succeeded: false,
+                            error: Some(err.to_string()),
+                        });
+                    }
+                }
+            }
+            local_samples
+        });
+        handles.push(handle);
+    }
+
+    let mut samples = Vec::new();
+    for handle in handles {
+        if let Ok(mut part) = handle.join() {
+            samples.append(&mut part);
+        }
+    }
+    samples.sort_by_key(|s| s.index);
+
+    let elapsed = bench_start.elapsed();
+    let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+    let total_transfers = samples.len() as u64;
+    let succeeded_transfers = samples.iter().filter(|s| s.succeeded).count() as u64;
+    let failed_transfers = total_transfers.saturating_sub(succeeded_transfers);
+    let total_bytes_verified: u64 = samples
+        .iter()
+        .filter(|s| s.succeeded)
+        .map(|s| s.bytes_sent)
+        .sum();
+    let destination_hashes_verified = samples
+        .iter()
+        .filter(|s| s.succeeded && (args.verify_dir.is_none() || s.destination_hash_verified))
+        .count() as u64;
+
+    if succeeded_transfers == 0 {
+        let first_err = samples
+            .iter()
+            .find_map(|s| s.error.clone())
+            .unwrap_or_else(|| "no transfers succeeded against target endpoint".to_string());
+        return Err(CliError::new(
+            "atp_bench_endpoint_unreachable",
+            "ATP live benchmark failed: zero verified transfers completed",
+        )
+        .detail(format!("endpoint={addr}, failed={failed_transfers}, error={first_err}"))
+        .context("measured", serde_json::json!(false))
+        .context("failed_transfers", serde_json::json!(failed_transfers))
+        .context("elapsed_ms", serde_json::json!(elapsed_ms))
+        .exit_code(ExitCode::RUNTIME_ERROR));
+    }
+
+    let mut latencies: Vec<f64> = samples
+        .iter()
+        .filter(|s| s.succeeded)
+        .map(|s| s.elapsed_ms)
+        .collect();
+    latencies.sort_by(|a, b| a.total_cmp(b));
+    let avg_latency_ms = if latencies.is_empty() {
+        0.0
+    } else {
+        latencies.iter().sum::<f64>() / latencies.len() as f64
+    };
+    let percentile = |pct: f64| -> f64 {
+        if latencies.is_empty() {
+            return 0.0;
+        }
+        let idx = ((latencies.len() as f64 - 1.0) * pct).round() as usize;
+        latencies[idx.min(latencies.len() - 1)]
+    };
+    let p95_latency_ms = percentile(0.95);
+    let p99_latency_ms = percentile(0.99);
+    let elapsed_secs = elapsed.as_secs_f64();
+    let throughput_mbps = if elapsed_secs > 0.0 {
+        (total_bytes_verified as f64 * 8.0) / (elapsed_secs * 1_000_000.0)
+    } else {
+        0.0
+    };
+    let error_rate = if total_transfers > 0 {
+        failed_transfers as f64 / total_transfers as f64
+    } else {
+        0.0
+    };
+
+    std::fs::create_dir_all(&args.output_dir).map_err(|err| {
+        CliError::new("io_error", "Failed to create benchmark report output directory")
+            .detail(format!("{}: {err}", args.output_dir.display()))
+            .exit_code(ExitCode::RUNTIME_ERROR)
+    })?;
+    let report_path = args.output_dir.join("bench-report.json");
+
+    let report = AtpLiveBenchReport {
+        schema_version: "atp-bench-live-v1".to_string(),
+        measured: true,
+        profile: args.profile.clone(),
+        endpoint: addr.to_string(),
+        concurrency: args.concurrency,
+        transfer_size: args.transfer_size,
+        requested_duration_seconds: args.duration_seconds,
+        elapsed_ms,
+        total_transfers,
+        succeeded_transfers,
+        failed_transfers,
+        total_bytes_verified,
+        throughput_mbps,
+        avg_latency_ms,
+        p95_latency_ms,
+        p99_latency_ms,
+        error_rate,
+        destination_hashes_verified,
+        report_path: Some(report_path.display().to_string()),
+        samples: if args.detailed { Some(samples) } else { None },
+    };
+
+    if let Ok(json_bytes) = serde_json::to_vec_pretty(&report) {
+        let _ = std::fs::write(&report_path, json_bytes);
+    }
+
+    output
+        .write(&report)
+        .map_err(output_write_error("ATP live benchmark results"))?;
+    Ok(())
+}
+
+fn verify_bench_destination_file(verify_dir: &Path, file_name: &str, expected_sha256: &str) -> bool {
+    fn search(dir: &Path, file_name: &str, expected_sha256: &str, depth: usize) -> bool {
+        use sha2::{Digest, Sha256};
+
+        if depth > 4 {
+            return false;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if search(&path, file_name, expected_sha256, depth + 1) {
+                    return true;
+                }
+            } else if path.file_name().is_some_and(|n| n == file_name)
+                && let Ok(bytes) = std::fs::read(&path)
+                && hex::encode(Sha256::digest(&bytes)) == expected_sha256
+            {
+                return true;
+            }
+        }
+        false
+    }
+    search(verify_dir, file_name, expected_sha256, 0)
 }
 
 fn parse_timeline_second_bound(value: f64, label: &str) -> Result<u64, CliError> {
