@@ -4847,20 +4847,33 @@ impl RuntimePumpReport {
 
 /// Why a native embedding operation could not drive or configure its runtime.
 #[cfg(not(target_arch = "wasm32"))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuntimePumpError {
     /// Only the [`RuntimeBuilder::caller_driven`] topology supports host turns.
-    #[error("native pumping requires RuntimeBuilder::caller_driven()")]
     UnsupportedTopology,
     /// Another turn, `block_on`, or root drain currently owns the worker.
     /// Also returned when a native local host belongs to another thread or
     /// its initial binding is attempted after the worker has already run.
-    #[error("the caller-driven runtime worker is already being driven")]
     Busy,
     /// Runtime teardown has stopped the scheduler or retired the worker.
-    #[error("the caller-driven runtime has shut down")]
     Shutdown,
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::fmt::Display for RuntimePumpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnsupportedTopology => {
+                f.write_str("native pumping requires RuntimeBuilder::caller_driven()")
+            }
+            Self::Busy => f.write_str("the caller-driven runtime worker is already being driven"),
+            Self::Shutdown => f.write_str("the caller-driven runtime has shut down"),
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::error::Error for RuntimePumpError {}
 
 /// A native event loop's thread-bound view of a caller-driven runtime.
 ///

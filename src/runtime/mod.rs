@@ -293,15 +293,23 @@ pub use pool_sizing::{
     PoolSizingTarget, PoolWorkloadEstimate, decide_pool_sizing, pool_sizing_candidate_metrics,
     recommend_pool_size, square_root_staffing_size,
 };
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub use reactor::IoUringCompletionReactor;
 #[cfg(feature = "full-runtime")]
 pub use reactor::{
-    BrowserReactor, BrowserReactorConfig, Event, Events, Interest, LabReactor, Reactor,
-    Registration, Source, Token,
+    BrowserReactor, BrowserReactorConfig, CompletionAccountingSnapshot, CompletionBuffer,
+    CompletionCancelOutcome, CompletionEvent, CompletionOp, CompletionOpId, CompletionOutcome,
+    CompletionPumpWaker, CompletionReactor, CompletionShutdownReport, CompletionSubmitError,
+    CompletionSubmitErrorKind, Event, Events, HostCompletionReactor, HostPendingOpKind,
+    HostPendingSubmission, Interest, LabReactor, Reactor, Registration, Source, Token,
 };
 #[cfg(not(feature = "full-runtime"))]
 pub use reactor::{
-    BrowserReactor, BrowserReactorConfig, Event, Events, Interest, Reactor, Registration, Source,
-    Token,
+    BrowserReactor, BrowserReactorConfig, CompletionAccountingSnapshot, CompletionBuffer,
+    CompletionCancelOutcome, CompletionEvent, CompletionOp, CompletionOpId, CompletionOutcome,
+    CompletionPumpWaker, CompletionReactor, CompletionShutdownReport, CompletionSubmitError,
+    CompletionSubmitErrorKind, Event, Events, HostCompletionReactor, HostPendingOpKind,
+    HostPendingSubmission, Interest, Reactor, Registration, Source, Token,
 };
 pub use region_heap::{HeapIndex, HeapRef, HeapStats, RegionHeap, global_alloc_count};
 pub use region_table::{RegionCreateError, RegionTable};

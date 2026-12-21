@@ -111,6 +111,7 @@
 //! - Resource leaks in the reactor's token slab
 
 pub mod browser;
+pub mod completion;
 pub mod interest;
 #[cfg(feature = "full-runtime")]
 pub mod lab;
@@ -139,6 +140,14 @@ pub mod kqueue;
 pub mod windows;
 
 pub use browser::{BrowserReactor, BrowserReactorConfig};
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub use completion::IoUringCompletionReactor;
+pub use completion::{
+    CompletionAccountingSnapshot, CompletionBuffer, CompletionCancelOutcome, CompletionEvent,
+    CompletionOp, CompletionOpId, CompletionOutcome, CompletionPumpWaker, CompletionReactor,
+    CompletionShutdownReport, CompletionSubmitError, CompletionSubmitErrorKind,
+    HostCompletionReactor, HostPendingOpKind, HostPendingSubmission,
+};
 pub use interest::Interest;
 #[cfg(feature = "full-runtime")]
 pub use lab::{FaultConfig, LabReactor};
