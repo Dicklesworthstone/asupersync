@@ -1,4 +1,472 @@
-# Asupersync Bridge Plan — reality check refreshed 2026-09-23
+# Asupersync Bridge Plan — reality check refreshed 2026-12-21
+
+## December 21 assessment: the code moved a long way; proof, release and tracking did not follow
+
+**Verdict: most September defects are fixed in source and four releases shipped, but the project can no longer
+say what state `main` is in. The release-blocking cancellation contract is red. The default `cargo check --all-targets` gate is red,
+the `mysql` feature does not compile, and `main` is too large to publish.**
+
+What went right since September 24 (3,664 commits):
+- v0.6.0, v0.6.1, v0.6.2 and v0.7.0 reached crates.io. v0.7.0 (2026-11-21) matches its tagged source and has five signed
+  archives. v0.6.0 has no GitHub release and v0.6.2 has one without binaries.
+- The kernel, HTTP/2, QUIC, gRPC, PostgreSQL, SQLite and supervisor defects listed in September are mostly repaired in source.
+- An independent Linux re-run of the release-blocker list (GitHub #90, at `47596174f`) found most of its failures fixed.
+
+What went wrong:
+- **Nobody is checking `main`.** The last main-watchdog receipt is dated 2026-10-17. 1,373 commits have landed since.
+  Rule 3 ("receipt within 2 hours") has had no operator for nine weeks. Default clippy is red with 11 library lints as a result.
+- **The cancellation contract that blocks every release is red: 48 passed, 4 failed.** Three failures come from `af999c34f`
+  (2026-12-06): `Cx::spawn_blocking` no longer keeps a running closure inside its region, so region close stops waiting for it.
+  v0.7.0 documents the opposite. The commit was landed uncompiled and did not ask for this lane to be run.
+- **The `mysql` feature has not compiled since 2026-11-26.** No build of it since then is on record. Eight later MySQL
+  commits are stacked on the break; every one says it was not compiled.
+- **The first gate in AGENTS.md has been red since 2026-11-24.** At least two test targets do not compile. The
+  pre-push hook runs that gate, so it refuses pushes from the agents who enabled it. The default library does compile.
+- **`main` cannot be published.** `cargo package` at `bcce83219` produces 10,635,016 bytes. The crates.io cap is
+  10,485,760. v0.7.0 was 9,931,632.
+- **The newest runtime work is unreachable and has serious defects.** The io_uring completion reactor, the
+  per-core executor, the kernel-budget bridge, the joint transport crypto and the embedded ATP endpoint have no caller in
+  the shipping runtime or CLI. Their GitHub issues are closed on receipts from their own fixtures.
+- **The tracker stopped being the plan.** Work moved to GitHub issues #90-#119. No live bead cited any of them before this refresh, and
+  844 of 986 live beads have not been touched since before November 1.
+- **The documented way to build `atp` now produces a binary that cannot use QUIC.**
+
+The limiting factor changed again. In September it was validation capacity. Landing has since dropped to about 8
+commits a day, which the fleet can afford; what is missing is anyone running the validation, and workers with
+enough free disk to accept it.
+
+### Assessment basis and limits
+
+- Read AGENTS.md (1,501 lines) and README.md in full, plus this plan's September sections.
+- Six read-only auditors covered ATP; runtime; network and data; distributed; lab, formal and tests; release, browser
+  and docs. The root re-read the source for every defect that gets a package below. Three auditor claims did not survive
+  that check and are recorded as gaps, not defects (R77, R79, R82).
+- Execution lanes are pinned to `4a623b46d`, the tip when they were launched, with `RCH_REQUIRE_REMOTE=1 rch exec
+  --base <sha> --clean-overlay --no-overlay`. `b81bb35e5` (UCR-34) and `bcce83219` (UCR-23) landed during the
+  assessment. Both were read in source. The dependency graph was checked at `b81bb35e5` and package size at both.
+- A defect labelled "read in source" was not reproduced by a test. Its bead starts with a failing test.
+- Not run in this assessment: wasm32, stable, non-Linux targets, satellite crates, real databases and brokers, any
+  ATP benchmark. Lean was not rebuilt; its source hash equals the one in the September 2 build receipt.
+
+### Fresh execution evidence
+
+| Lane | Result |
+|---|---|
+| `cargo tree -e normal -p asupersync -i tokio` (default, and `--features metrics`) at `b81bb35e5` | "nothing to print" for both: no Tokio in the production graph |
+| `cargo package --no-verify` at `b81bb35e5`, then `bcce83219` | 10,622,304 bytes compressed, then **10,635,016: 149,256 over the cap** (1,427 files, 48.4 MiB raw) |
+| `cargo check --all-targets --keep-going` (default) | **Red.** `http2_client_native` and `web_static_files_streaming` do not compile (R99). Seen on two workers. The first run was stopped by its 90-minute limit and the second had not finished when this was written, so more targets may fail |
+| `cargo check --all-targets --all-features --keep-going` | **Red, exit 101.** The library fails with 3 errors, all in `src/database/mysql.rs:6705-6725` (R96). No other feature's library code reports an error. Targets that need the library were not reached. Worker vmi1153651 |
+| `cargo clippy --all-targets -- -D warnings` (default) | **Red, exit 101.** 11 errors, all in the library (R92). Tests, benches and examples were not reached. Worker vmi1156319, 1,004 s |
+| `cargo fmt --check` | **Red, exit 1.** 2,291 hunks in 350 files. Admitted on the fourth attempt, vmi1227854 |
+| Native parked-task cancellation contract + 16 default-feature native targets | **Red at compile, exit 101.** `web_static_files_streaming` does not compile, so none of the 17 ran (R99) |
+| The contract alone, with the exact AGENTS.md flags | **Red, exit 101. 48 passed, 4 failed, 0 ignored**, vmi1149989 (R100). Two failures are behavioural, two are source-text pins |
+| The other 15 native targets | **Green.** 15 targets, 115 passed, 0 failed, 0 ignored, ovh-a. The completion-reactor suite ran against its in-memory model; its real-kernel test needs `io-uring` and was not compiled |
+| Feature-gated ATP, HTTP/2, database and remote targets | **Red.** Without `mysql` and without `http2_client_native`, which cannot compile, 13 targets ran on hz3: 201 passed, 7 failed, 0 ignored. 11 targets are green. `atpd_live_cli` failed 6 of 54 (`kh02d2.1.4`), `http2_listener_connect` 1 of 7 (R101). A serial rerun of those two was refused by RCH (`queue_timeout`). The first submission, with `mysql`, did not compile (R96) |
+| Full lib suite (`--features test-internals`) | **No result.** The first run was stopped by RCH after 64 minutes for exceeding its disk budget (`RCH-E330`). The second was still compiling when this was written, with warnings and no errors |
+| `cargo run --example onramp_level0` | **Green.** Built on hz3 in 8 m 06 s and printed `hello from asupersync`; exit 0. This also shows that the default library compiles |
+| `cargo run --features cli --bin asupersync -- lab run examples/scenarios/smoke_happy_path.yaml` | **Exit 0 on hz4, but it proves little.** 24 of 24 oracles pass with `steps: 0`, `event_hash: 0` and 12 oracles unfed. The scenario declares no participant, so no task ran (`nq2dgn`) |
+| Independent re-run posted on GitHub #90 at `47596174f`, December 3 (not run here) | Lib and tests compile (it probably skipped `http2_client_native`, which was already broken; see R99); wasm32 browser-core checks; HTTP/1 produced responses 9/9; named supervision 3/3; ATP QUIC loopback 13 passed, 2 ignored. Still failing: gRPC balancer endpoint-deadline test, four contract suites, three ambient-audit tests, clippy with `kafka`, fmt (268 files) |
+
+### Systemic findings added on December 21 (S11-S18; S1-S10 are history except where repeated here)
+
+- **S11. Validation stopped while landing continued.**
+  - Last watchdog receipt: 2026-10-17, batch `a7c6da386..b56d31daa`. GitHub Actions is disabled (last run 2026-09-07).
+  - 551 commits landed between v0.7.0 and `4a623b46d`. A search of their messages finds about 434 that say the code was not compiled or run.
+  - 54 live beads titled "NO GREEN RECEIPT after 6 h" and 10 live red or flaky beads record the backlog. Nobody is working them.
+  - The cost is now measured. `3ae78666a` changed a struct under a function written in October and broke the `mysql` build.
+    Eight commits followed on the same files in 12 days, each asking for a receipt that no one produced (R96, R97).
+  - `d2eef5b6a` and `280d09a95` did the same to default test targets on 2026-11-24 and 2026-12-07 (R99), and `af999c34f` changed a documented cancellation promise on
+    2026-12-06 (R100). The contract was last recorded green at `a167877bd` on November 24.
+  - This is an operating gap. The watchdog exists, works, and has closed 147 of its own beads.
+- **S12. Fleet disk headroom now blocks admission.**
+  - 16 workers are healthy. None would admit a 4-core asupersync build; 2-core lanes wait or are refused with
+    `RCH-I001 queue_timeout` and `RCH-E330` (disk admission). `bi2462.82.4` (artifact budget) has its measurements from
+    October 9 but no lane defaults were changed.
+- **S13. Issues are closed on fixture-only evidence.**
+  - #92-#96, #99 and #100 closed December 21. Each cites real receipts, for tests written with the code. None shows a
+    shipped entry point using the code, because none does. #99 is the clearest case: its tests are green and only ever send
+    from the hub to its peers. In the other direction the first two transfers collide (R98).
+  - The matching beads (`fos-ucr-01`..`05`, `-23`, `-34`) were still open and had no comments.
+- **S14. Release gates can pass without running a test.**
+  - `scripts/atp_enhanced_release_gates.sh:263-266` filters on `cli::atp_command_tree`, which contains no tests.
+  - `scripts/atp_release_gates.sh:217` turns `_` into `-` when it builds a test-name filter. No Rust test path contains a
+    hyphen, so those lanes select nothing and exit 0.
+  - `scripts/main_watchdog.py` (~825-834) rejects a lane with zero passing tests overall, but accepts one target with zero
+    among others that pass.
+  - 36 whole-file feature-gated tests have no `required-features`. Up to 21 of them (227 tests) report success with zero run under default features. `bi2462.87`, which was to prevent this, is closed.
+- **S15. `main` is not releasable.** The release-blocking contract is red, the tarball is over the cap, one feature does not compile and neither do two default test targets. 34 public modules disappear with
+  `default-features = false`, which is a SemVer break that AGENTS.md requires the owner to approve in writing. No
+  approval, migration plan or downstream compile record exists. `[Unreleased]` in CHANGELOG.md does not mention it.
+- **S16. The documented build path regressed without a gate noticing.** Commit `39a5dd72a` removed the crypto provider
+  from `atp-cli`. AGENTS.md:785, a workflow, the benchmark harness and `docs/atpd_live.md` still use `--features atp-cli`.
+- **S17. Stale hash pins hide real failures.** 871 of 1,547 whole-file hash pins no longer match (547 in September).
+  About 57 test files are red for that reason alone, so a new red in those files looks like the old one (`8xb1id`).
+- **S18. Unwired public code keeps growing.** September recorded this as "islands" (R48). December added five more, and
+  each carries a public API that a downstream crate can start depending on before anyone has run it in the runtime.
+
+### Phase 1 answers (December 21)
+
+1. **What works now.**
+   - Published v0.7.0: installs, matches its source commit, and has signed binaries.
+   - At `47596174f` (December 3), on an independent run: the default lib and the tests it reached compile; HTTP/1 produced responses, named
+     supervision, exact exploration, QUIC checkpoint resume and native SDK directory transfer pass their named tests.
+   - No Tokio in the default or metrics graph (verified at `b81bb35e5`).
+   - Fixed in source since September, each read by an auditor: `#[main]` drain; `TaskHandle` outliving its runtime; opt-in
+     UCB1 with a live clock; HTTP/2 DoS bounds; QUIC Retry and queue caps on the managed endpoint; native gRPC streaming;
+     PostgreSQL CancelRequest; SQLite per-connection workers; per-signal registration; remote
+     lease renewal and silent-peer detection; supervisor dependency restarts; opt-in Poll/Wake emission for replay.
+   - `asupersync atp send/serve` and `atp send/pull/recv/serve/live/bond` move real files. Plain TCP refuses a
+     non-loopback peer unless `--allow-plaintext` is given.
+2. **What does not work.**
+   - A blocking closure can outlive the region that owns it, against README and the v0.7.0 docs. The release-blocking contract fails (R100).
+   - A build with `mysql`, or with all features, fails with three errors (R96).
+   - `cargo check --all-targets` and `cargo test` fail with default features (R99).
+   - Two of 13 feature-gated targets failed on a busy worker: `atpd_live_cli` (6 of 54 tests, the known timeouts of `kh02d2.1.4`) and
+     `http2_listener_connect` (1 of 7, on its first recorded run, R101). Whether load alone explains them is not known.
+   - `atp` built as documented has no crypto provider, so every QUIC route fails (R68).
+   - `atpd` listens on `0.0.0.0:8472` in plaintext by default, and reports relay and mailbox services that do not exist (R69, R70).
+   - After one signal-pipe read error the process ignores Ctrl+C and SIGTERM (R75).
+   - A buffered HTTP/1 response that takes more than 60 s to send is cut, even when the client reads steadily (R76).
+   - The five new unwired pieces have memory-safety, starvation, budget, nonce-reuse and lost-transfer defects (R72, R73, R74, R91, R98).
+   - The first example scenario reports `passed: true` with zero steps: it declares no task to run (`nq2dgn`).
+   - PBFT with four replicas stops when one backup is silent (R78).
+   - Thirteen `asupersync atp` commands still refuse with ASUP-E701.
+3. **What blocks progress.** Nobody runs validation (S11). Workers lack disk (S12). `main` cannot be released (S15).
+   Beads no longer describe the work (S13, tracker metrics below).
+4. **Would finishing every open bead close the gap? No.** The new defects, the package cap, the owner decision on 0.8.0,
+   the zero-test gates and GitHub #90, #102, #104 and #116 have no bead. The backlog is also not executable as it stands:
+   597 unfinished P0/P1 beads cannot all be first.
+5. **Vision goals with no covering bead before this refresh.**
+   - a `main` that can be published;
+   - a daemon that is safe on a network by default;
+   - a documented build that yields a working `atp`;
+   - process termination that survives a signal-dispatcher failure;
+   - one budget model shared by the runtime and `franken_kernel`;
+   - soundness of the kernel-owned buffers in the completion reactor;
+   - QUIC and HTTP/3 interoperability against an independent implementation;
+   - a runtime profile without unconditional OS-thread dependencies.
+
+Tracker metrics against the September exit targets: unfinished P0/P1 597 (target 60; was 446). In-progress beads
+untouched for 30 days: 205 of 206 (target 10; was 110). Blocked beads with no blocking edge: 29 of 31 (target 0; was 30).
+Beads closed per month: September 380, October 291, November 2, December 5.
+
+### Vision crosswalk: changes since September 23
+
+Rows not listed keep their September status. "Source" means read, not executed.
+
+| # | Goal | December 21 reality | Owner (existing / new) |
+|---|---|---|---|
+| 1 | Cancellation preserves typed results and cleanup | REGRESSED: the release-blocking contract runs and is red, 48 of 52. Parked mutex, channel, semaphore and WebSocket cancellation still pass in it. Per-core tasks that stay `Pending` after a cancel starve their core (source). | R100; R73 |
+| 2 | Root closure drains children | REGRESSED for ordinary `spawn_blocking`: region close no longer waits for a running closure (R100). Otherwise improved: `#[main]` drains. A drain that times out says nothing unless `drain_report` is set. | R100; R88 |
+| 4 | Cleanup bounds and budgets | PARTIAL: the new kernel bridge treats a deadline as a spendable quota (source). | `bi2462.30/.31`; R74 |
+| 7 | Scheduler scaling with fairness | PARTIAL: UCB1 is opt-in. The timed-lane bound is documented, and holds, only under deadline pressure. The per-core executor is separate from the scheduler. | R73, R82 |
+| 8 | Production failures replay in the lab | PARTIAL, improved: opt-in Poll/Wake emission; exhausted replay fails closed. The per-core executor emits nothing. | `bi2462.8/.9`; R73 |
+| 9 | DPOR | PARTIAL: exact-prefix exploration exists and passes its named tests; race clocks remain partial. | `bi2462.44/.45/.97` |
+| 11 | HTTP, WS, gRPC, H3 against independent peers | PARTIAL, improved. H2 bounds and native gRPC streaming exist. Slow HTTP/1 downloads are cut. No independent QUIC/H3 peer has been used (#104). The gRPC balancer test is still red. | R76, R87, R92 |
+| 12 | Files, databases, telemetry, signals | REGRESSED for MySQL: the feature does not compile (R96). Otherwise improved. PostgreSQL cancel lacks a real-server run (`bi2462.110`). Redis Cluster is new and unrun. Signal-dispatcher death is unsafe. | R96; R75, R77 |
+| 13 | Remote handles follow region ownership | PARTIAL: default `spawn_remote` is still not region-owned; README:1932-1938 says it is. | `bi2462.16`; R86 |
+| 15 | Membership | PARTIAL: authenticated SWIM driver exists, opt-in. A member declared dead never returns; that is documented, but no rejoin path is described or tested. | `bi2462.11`; R79 |
+| 16 | Supervisors | WORKING_SCOPED: named supervision 3/3 on the independent run. | none needed |
+| 17 | Secure ATP | PARTIAL: the joint AEAD layer exists but no transfer path uses it; RQ payloads are still sent in the clear. | `fos-ucr-34-w6g`; R91 |
+| 18 | ATP SDK and CLI | PARTIAL: resume, cancel and status exist for some routes. `src/net/atp/sdk/session.rs:181-212` still plays both peers in memory. The embedded endpoint for host services loses transfers. | `bi2462.51-.74`; R68, R70, R71, R98 |
+| 20 | Browser | Glue and wasm match. The committed wasm is from September 9. Nothing on npm. | `94g51y`, `yxwno1` |
+| 23 | Default, stable, feature and platform promises compile | REGRESSED: default `--all-targets`, `mysql` and all-features fail. The default library compiles and runs. #102 (host profile without OS dependencies) is new. | R96, R99; R87a |
+| 24 | Release consumers receive proved source | v0.7.0 good; **`main` unpublishable**. | R83 |
+| 25 | Docs describe reachable behavior | PARTIAL: about 40 README statements are wrong or describe `main` as if released. | R86 |
+| 31 | A validation path runs for every change | BROKEN: no run since October 17. | R84, R85 |
+| 32 | Every source file compiled or archived | 229 never-compiled top-level files (250,205 lines), unchanged. | `zhrx9m`, `bi2462.141` |
+| 33 | The tracker reflects the work | BROKEN, worse. | `bi2462.88`; R87 |
+| 34 | Validated work reaches origin once | Fixed for this machine: `main` equals origin. | none |
+| 35 | Raced work is cancellable by its owner | Fixed in source (`bi2462.165` closed with receipts). | none |
+| 36 | NEW: public runtime code is reachable from a shipped entry point or labelled experimental | BROKEN: five new islands. | R72-R74, R91, R93, R98 |
+| 37 | NEW: `main` can be published at any time | BROKEN. | R83 |
+
+### Bridge order (supersedes September 23 where they conflict)
+
+1. **Settle the cancellation contract (R100, needs the owner) and repair the two build breaks (R99, R96), then get one honest receipt for the tip (R84).** Batch at HEAD, bisect only what is red.
+   Do not walk 1,373 commits. Ask the owner about rule 3 (R97).
+2. **Make a release possible (R83a) and get the owner's 0.8.0 decision (R83b).** Every fix below reaches users only through a release.
+3. **Fix what can hurt a user of the released or documented surface:** R69, R68, R75, R76.
+4. **Contain the islands before anyone depends on them (R93),** then fix R72, R73, R74, R91 and R98 behind that label.
+5. **Make gates unable to lie (R80)** before citing them for 0.8.0.
+6. **Prove the candidate as an installed artifact (R95), and point the tracker at the work again (R87, `bi2462.88`).**
+7. Then resume the September order for the remaining vision rows.
+
+### New work packages (December 21)
+
+Keys continue from September 23. "Done" means landed code plus a terminal RCH receipt with positive selected and passed
+counts and zero ignored or filtered for the named tests, bound to a commit SHA. Every defect that was only read in source
+begins with a test that fails on the current code. API changes stay additive unless the owner approves a break.
+
+- **R68 — `atp` built as documented cannot use QUIC (P1 bug).**
+  - Failure: `cargo build --release --bin atp --features atp-cli` succeeds, and every QUIC route then fails for lack of a crypto provider.
+  - Mechanism: `39a5dd72a` changed `atp-cli` to `["full-runtime","dep:clap","tls-core","dep:rustls-native-certs"]` (`Cargo.toml:384`). `tls-core` links no provider. The error is at `src/bin/atp.rs:1788-1803`.
+  - Also affected: AGENTS.md:785; `.github/workflows/atp-proof-lanes.yml:135`; `scripts/atp_bench/matrix_bench.sh:396-399`; `docs/atpd_live.md:12`. `39ewgd` would ship this build as a download.
+  - Direction: two requirements meet. The UCR-05 contract (`fos-ucr-05-yco`) says to move `atp-cli` off `tls`; v0.7.0 shipped `atp-cli` with ring. Recommended: give `atp-cli` a provider again and move the ring-free closure to a new feature, agreed with the FrankenOS side. Alternatives: require a provider feature on the binary target so that the old command stops at build time, or adopt a provider without ring. A binary that builds cleanly and fails at run time is not acceptable.
+  - Proof: a test that builds the documented command line, then runs a real loopback QUIC transfer with it and compares SHA-256; a second build proving the ring-free closure still has no `ring` in `cargo tree`; every documented command is taken from one place and executed.
+- **R69 — `atpd` accepts plaintext from the network by default (P1 security).**
+  - `src/bin/atpd.rs:510` binds `0.0.0.0:8472` with `enable_quic: false`. The file has no loopback or plaintext guard. The same line is in published v0.7.0. `asupersync atp serve` and `atp serve` both have one (`--allow-plaintext`).
+  - Direction: apply the same rule and flag to `atpd`, in configuration as well as on the command line. Default to loopback, or require an authenticated transport for any other address. State the change in the CHANGELOG as a security fix.
+  - Proof: process tests. Default start is unreachable from a non-loopback address; an explicit non-loopback bind without authentication exits non-zero naming the flag; with the flag it starts and logs a warning; an old config file with `0.0.0.0` gets the same refusal.
+- **R70 — `atpd` reports relay and mailbox services it does not run (P2 bug).** `enable_relay` adds a role and a log line; `enable_mailbox` is only a flag. Refuse to start with either set, naming the missing service, until `bi2462.63` and #106 provide them. Status output lists only services with a live listener. Proof: process tests for both flags and for status.
+- **R71 — ATP flags that are accepted and ignored (P3 bug).** `asupersync atp send --streams`, `--progress`, and `--profile` outside the send plan; `atp serve --daemon` and `--profile`. No code reads `args.streams`, `args.progress` or `args.daemon`. Implement each flag or refuse it with a message. Proof: a test enumerates every clap argument of the two commands and requires either an observable effect or a refusal; a planted unread flag must fail it. Owner: `bi2462.73`.
+- **R72 — The io_uring completion reactor can free memory the kernel still uses (P1 bug, soundness).**
+  - Mechanism 1: `src/runtime/reactor/completion.rs` ~1347-1367 pushes an SQE and calls `ring.submit()`. If that fails, the slot is freed and the buffer returned to the caller while the SQE stays in the ring. The next successful submit hands the kernel a stale pointer.
+  - Mechanism 2: `Drop` (~1085-1101) cancels in-flight operations and waits at most 2 s. After the deadline the buffers are freed regardless.
+  - Mechanism 3: `reap(None)` (~1440) blocks in `submit_and_wait(1)` while holding the only mutex, so no other thread can submit or cancel.
+  - No kernel completion wakes a pump, so a caller must poll by hand.
+  - Direction: a buffer returns to the caller only when the kernel cannot reach it: a completion was reaped, or the SQE is provably still unconsumed and has been replaced. On a drop deadline, leak the buffer and count it; a leak is safe and a reuse is not. Wait for completions without holding the mutex.
+  - Proof: an injected submit failure followed by a successful submit, with a buffer-ownership oracle; drop with an operation that never completes, asserting the leak counter and no reuse; concurrent submit during a blocked reap; the existing suite on a kernel where `io_uring` is real (skipping counts as not run). Update `artifacts/unsafe_boundary_ledger_v1.json`.
+- **R73 — Per-core executor: starvation, panics in spawning factories, unbounded shutdown and a constant metric (P2 bug; not reachable today).**
+  - A cancelled task that returns `Pending` goes straight back to the cancel lane (`src/runtime/per_core.rs:1672-1676`), and that lane always wins (`:1627-1637`). One masked cleanup waiting for I/O spins its core and starves every ready task on it.
+  - The user's factory runs inside `tls.borrow_mut()` (`:1523-1540`), so a factory that spawns panics.
+  - Shutdown reports a timeout and then calls `handle.join()` with no bound (`:1984`).
+  - `global_runtime_mutex_acquisitions: 0` is a literal (`:827`, `:834`), not a measurement. #94 cites it.
+  - The executor emits no lifecycle or replay events.
+  - Direction: requeue a cancelled task only when it is woken; bound consecutive cancel dispatches; run factories outside the borrow; honour the shutdown bound and report the worker that missed it; count the metric or remove it.
+  - Proof: a masked cleanup parked on an external wake next to a ready task on the same core, asserting ready progress and a poll-count ceiling; a factory that spawns; a task that never yields during shutdown; a planted mutex acquisition that must move the metric.
+- **R74 — The kernel bridge treats a deadline as a quota (P2 bug; not reachable today).**
+  - `sync_runtime_budget` (`src/cx/kernel_bridge.rs:333-345`) sets the deadline to `anchor_now + spendable_ms`. Carving a child removes its grant from `spendable_ms`, so a parent with 1,000 ms that grants 600 ms to a child gets a 400 ms deadline and expires while waiting for that child.
+  - The child copies the parent's old anchor (`:740`). A 600 ms grant made 500 ms after the anchor leaves 100 ms.
+  - A child that is dropped without `finalize` is not counted (`:910-917` counts live `Weak` references), and its whole grant, including what it spent, is refunded (`:923-924`).
+  - `bind_child_cx` overwrites the child's own budget, which can widen it.
+  - Direction: see ambition pass 3. A deadline narrows by taking the earlier of two times. Only cost and poll quotas are divided.
+  - Proof: property tests over random carve, charge, drop and finalize sequences for two laws (quota is conserved; a child's deadline is never later than its parent's and carving never moves the parent's); the 1,000/600 example as a named test; a drop-without-finalize test; agreement with the `franken_kernel` types.
+- **R75 — A dead signal dispatcher leaves the process immune to termination (P2 bug; rare trigger, severe result).**
+  - `src/signal/signal.rs:305-354`: on a self-pipe error or EOF the loop records the exit and returns. Installed handlers stay installed, so default termination does not come back, and tasks waiting in `ctrl_c()` or `signal()` are never woken.
+  - Direction: on dispatcher exit, wake every waiter with an error and restore the default disposition for the signals this process took over. New registrations return the error at once.
+  - Proof: subprocess tests that force EOF and `EBADF`. A parked `ctrl_c()` returns an error; a following SIGTERM ends the process with the signal status; a later registration fails immediately.
+- **R76 — HTTP/1 cuts slow but active clients after 60 s (P1 bug).**
+  - `ResponseWritePolicy` (`src/http/h1/server.rs` ~4655-4745) puts one timeout around the flush of a whole buffered response. The default is one minute (`:204`). A 100 MB buffered body to a 10 Mbit/s client needs 80 s and is cut, although bytes flow the entire time.
+  - Direction: restart the timer whenever the transport accepts bytes. Add a separate optional total bound and a minimum-rate bound, so that a client that drains one byte a minute is still ended.
+  - Proof: native loopback tests on a throttled reader. Steady progress past the timeout completes with the right digest; a stalled reader is cut at the timeout; a trickling reader is cut by the rate bound. Check the HTTP/2 and H1 streaming paths for the same unit of progress.
+- **R77 — Redis Cluster has never been run (P2).** `src/messaging/redis/cluster.rs` and its 13 tests landed without a receipt. Refresh is documented as explicit and does try the other known nodes when the seed is dead. What is missing: automatic refresh after a primary fails without sending `MOVED`; a real cluster run. Proof: first run of the 13 tests; a three-primary container test that kills a primary and shows recovery, with either an automatic refresh or the documented call.
+- **R78 — PBFT stalls with one silent backup (P2 bug; #112).** The quorum is `2f+1` (`src/distributed/consensus/pbft.rs:101`). A backup counts received prepares plus its own (`:591`) but not the primary's pre-prepare. With four replicas and one silent, each live backup reaches 2 of 3 and never commits. Any message error also ends the pump through `?` (`:861`, `:1108`), so one malformed message stops a replica. View change is a stub. Proof: for f = 1, 2, 3, every choice of at most f silent replicas commits; a malformed message is rejected and the next one is processed; primary failure completes a view change, or the public docs say it cannot. Owner: `bi2462.124`.
+- **R79 — SWIM rejoin and outbound cancellation (amend `bi2462.11`, `bi2462.12`).** Death is final by design (`src/distributed/membership/swim.rs:50-70`). After a healed partition both sides hold each other dead, and nothing says how to return. Define a rejoin with a new identity or generation, test a partition that heals, and make `node/outbound.rs:568` use `run_remote_with_swim` so that losing a member cancels work in flight.
+- **R80 — Gates that pass with zero tests (P1).** Fix the three sites in S14. Make the watchdog and every release script require a positive passed count for each named target. Register the 36 gated files with `required-features`. Proof: planted cases for a filter that matches nothing, a target that does not exist, and a green lane hiding one empty target; each must fail the gate. Reopen the acceptance of `bi2462.87` by reference.
+- **R81 — Lab test creates two root regions (P2 bug).** `src/lab/runtime_inline_tests.rs:6960-6961` calls `create_root_region` twice, which `src/runtime/state.rs:5682` forbids. `6f78facc8` repaired the same mistake in the DPOR tests and missed this one. Use a child region, then search every test for the pattern. Merged into R92.
+- **R82 — Extend the timed-lane fairness bound to every mode (P3).** The scheduler's module header promises timed-lane fairness only under `MeetDeadlines`, and the code matches it (`src/runtime/scheduler/three_lane.rs:49-52`, `:8655-8740`). In the default mode due timers have no bound against ready work, and README:1314 is easy to read as if they had. Extend the bound to every mode or say plainly that it does not exist. Proof: always-due timed tasks next to one ready task on the native scheduler, plus a benchmark comparison.
+- **R83 — Make 0.8.0 possible.**
+  - **R83a (P0 bug):** bring the package under the cap with margin, and add a ratchet. The largest shares are `src/net` (1.8 MB compressed), `src/runtime` (1.1 MB) and `src/atp` (0.7 MB); test-named files are only 0.12 MB, so excluding more tests will not be enough. Options are in ambition pass 1.
+  - **R83b (P1, owner):** approve or reject the `full-runtime` module gating as a break. Needs the list of 34 modules, a migration note, a compatible alternative, and downstream compile results. The new public field `lifecycle_observation` in `RuntimeConfig` and `LabConfig` also breaks exhaustive literals and is not in the CHANGELOG.
+  - **R83c (P1):** the release bead for the candidate: CHANGELOG `[Unreleased]` completed, the advisory exceptions reviewed (`RUSTSEC-2025-0134` is stale; two unmaintained-crate findings fail `cargo audit`), the checklist in `docs/release_checklist.md` executed at one SHA.
+- **R84 — One receipt for the tip, then keep it current (P0; amend `bi2462.147`).** Run the watchdog's lanes at HEAD. Bisect only the reds. A green receipt at HEAD that covers the targets a commit touched answers that commit's "NO GREEN RECEIPT" bead; close those with the receipt and keep the rest. Then name an operator and a schedule. Acceptance: seven consecutive days on which the newest receipt is under 24 hours old.
+- **R85 — First-run ledger for suites added since v0.7.0 (P1; child of `bi2462.86`).** List every test target and lib module added since `d6364ac47` with its first terminal result. New reds get root causes, not blanket ignores.
+- **R86 — README and docs corrections (amend `kpmoy5.4.4`).** About 40 verified line items: features described as released that exist only on `main`; `spawn_remote` ownership; a CLI install line that builds no binary; UCB1 "default-on"; ten missing feature rows; CI described as blocking while Actions is disabled.
+- **R87 — Map GitHub issues to beads (P2).** One bead for each open issue without one (#90 → R92, #102 → R87a, #104 → R87b, #116 → R87c), a comment on the bead that already covers each of the others, and a check that fails when an open upstream issue has no bead. Close `fos-ucr` beads only against their stated contract, not because the issue closed.
+- **R88 — `#[main]` hides an incomplete drain (P2).** When the drain bound expires, tasks are abandoned and nothing is reported unless `drain_report = true`. Report the abandoned count through tracing by default, and set a non-zero exit only if the user asks. Proof: a subprocess test with a task that outlives the bound.
+- **R89 — Lifecycle rule ids are not traceable (P3).** `FML-*` ids in the trace and tests do not appear in the formal semantics document. Add the mapping and a test that every id resolves both ways.
+- **R90 — Tracked junk (P3, needs the owner's permission to delete).** `test_starts_with` and `test_then_some` (4.3 MB binaries), `patch.py`, and a 4.46 MB benchmark binary under `tests/artifacts/perf/round2_20260508_063812/`. An untracked `src/.DS_Store` also matches the package `include` rule; add an exclusion.
+- **R91 — Joint transport crypto: nonce reuse and no user (P1 security).**
+  - `JointTransportSession::establish` (`src/net/atp/crypto/transport_session.rs:682`) takes `session_id` from the caller and starts every counter at zero. The keys depend only on the root key, session id, transfer id, version and suite. Establishing twice with the same inputs, for example after a restart or on resume, repeats every (key, nonce) pair. For both supported ciphers that reveals plaintext relations and permits forgery. The field is documented as "unique" but nothing generates or checks it.
+  - No send or receive path uses the module, so #100's headline (protected ATP control and data) is not true for any `atp` command.
+  - Direction: both peers contribute fresh randomness to the key derivation, inside `establish`. Keep the caller's id only as a label. Then connect the RQ path (`fos-ucr-34-w6g`).
+  - Proof: two sessions with identical inputs produce different ciphertext for the same plaintext; restart and resume tests; a captured `atp` transfer that contains no plaintext; tampering refused on the real path.
+- **R92 — Heal what is still red (P1; #90).** Default clippy: 11 library lints in ten files, from commits dated 2026-11-30 to 2026-12-08. The gRPC balancer endpoint-deadline test (`src/grpc/client/balance_tests.rs:686`, connection reset); four contract suites and three ambient-audit tests; formatting (`gwl7yn`). First runs are owed for `013872b83` (SDK pre-poll cancel) and `6f78facc8` (DPOR single root). Includes R81. All-features clippy waits for R96.
+- **R93 — Contain unwired public runtime code (P1; child of the island census `bi2462.150`).** The five new modules are not in v0.7.0, so labelling or gating them now breaks nobody. For each island: record its entry point or mark it experimental in rustdoc and README, and say so in the CHANGELOG. Applies to the completion reactor, the per-core executor, the kernel bridge, the transport crypto, the embedded ATP endpoint, and the ATP adapter models (#116). A census lists public modules with no non-test user in the workspace; the number may only fall.
+
+- **R94 — Run the documented commands (P2).** One lane extracts every shell command marked runnable from README, AGENTS.md and `docs/`, runs it in a clean checkout and checks the stated result. An unmarked fence fails. See ambition pass 2.
+- **R95 — Installed-artifact journeys for the release candidate (P1 test).** Unpack the `.crate`, build new projects against it in three configurations, and run the server, signal, `atp` and `atpd` journeys with real processes. Run the same script against v0.7.0 to show that it can fail. It never reads the checkout, and "not run" is never a pass.
+- **R96 — `main` does not compile with `mysql` (P0 bug).** `src/database/mysql.rs:6705-6725` reads `database` and `connect_timeout` from `MySqlCancelTarget`, which `3ae78666a` (2026-11-26) put in place of `MySqlConnectOptions`. The options are one level deeper now. Repair it, then run everything stacked on top for the first time: TLS `sha256_password`, stream finish and abort, long-data upload, transaction streaming. Expect more errors behind the first three. A real MySQL 8 server is needed for the login, KILL and pool-reset claims.
+- **R97 — OWNER: should land-then-heal stop when receipts stop? (P1 decision).** (a) Recommended: an uncompiled commit may not touch a file or gated module whose previous commit has no green receipt. (b) No uncompiled landing when the newest receipt is older than 24 hours. (c) Keep the rule with a named operator.
+- **R98 — Embedded ATP endpoint loses and forges transfers (P1 bug; #99, `fos-ucr-23-gcl`).** Read in source at `bcce83219`, `src/net/atp/embedded.rs`.
+  - Every endpoint numbers transfers from 1 and the receiver keys them by that number alone. When two peers each send to one hub, the second transfer is dropped without a reject and its sender waits for ever.
+  - Nothing recovers a lost datagram. An incomplete inbound transfer cannot be cancelled or retired, so it holds its memory and the peer's grant until shutdown. A failed or partial send discards the unsent packets.
+  - `chunk_count` is not checked against `payload_len`, so a peer that can sign can exceed the caller's ceiling without limit.
+  - Only the manifest is signed. An Ack with any length and digest marks the transfer completed.
+  - Frames are plain UDP in a private format, not QUIC, although the contract asks for the pump to move to `ManagedQuicEndpoint`.
+  - Direction: carry the transfer on a QUIC connection of the managed endpoint, which removes four of these at once. Key by peer and id, add deadlines and inbound cancel, tie chunk count to length, compare each Ack with what was sent.
+  - Proof: two peers to one hub; equal ids in both directions; a relay that drops the Nth datagram for every N; a lying manifest; forged Ack, Chunk and Reject; reserved bytes return to zero over random sequences.
+- **R99 — The default `--all-targets` gate is red (P0 bug).** `tests/http2_client_native/proxy_connect.rs:177` unwraps a value that is not a `Result` (`d2eef5b6a`, 2026-11-24). `tests/web_static_files_streaming.rs:189` formats a SHA-256 digest with `{:x}`, which sha2 0.11 no longer supports (`280d09a95`, 2026-12-07). Both landed uncompiled. Neither target has run in this form, so first runs may expose defects in the HTTP/2 client or static files. Proof: the full default check exits 0 and both targets pass.
+- **R100 — The release-blocking cancellation contract is red (P0 bug, needs an owner decision).** `runtime_abort_vs_cancel_semantics_audit` at `4a623b46d`: 48 passed, 4 failed.
+  - Three failures come from `af999c34f` (`f954oj`). It ends the wrapper of `spawn_blocking` and `spawn_blocking_in` when cancellation is visible, so a closure that is already running outlives its region. Its own new suite passes, so two suites now demand opposite behaviour.
+  - v0.7.0 already shipped two additive answers to the downstream report behind it: `TaskHandle::join_cancellable` and `spawn_blocking_drained`.
+  - The fourth is a source-text pin. `327eb11b7` moved the body of `cancel_with` into a helper; the behaviour reads as intact. It had made the lane red since November 24 and hid the later failures.
+  - Decision: (a) recommended, restore the v0.7.0 behaviour and give early release its own name; or (b) approve the break in writing for 0.8.0, with CHANGELOG, README, migration note and contract changed together.
+  - Proof: the lane green with 0 ignored and at least 52 tests; a region that closes while a closure runs, asserted on both runtimes; the fastmcp_rust probe.
+- **R101 — A CONNECT tunnel test hit its watchdog on its first recorded run (P2 bug).** `http2_listener_connect` came with `3f9ed12e5` (2026-12-08, landed uncompiled). One of seven tests ran past its 30 s limit on a busy worker.
+  - It covers the four refusals: too much DATA or trailers, in each direction. Either a refused tunnel does not retire, or eight listener lifecycles do not fit one limit. The message names neither case nor elapsed time.
+  - Proof: per-case tests with timings, three serial runs on a free worker. If a case stalls, the bead becomes P1 and blocks R83c.
+
+Existing beads amended rather than duplicated: `bi2462.147`, `.86`, `.88`, `.11`, `.12`, `.63`, `.73`, `.82.4`, `.110`,
+`.124`, `39ewgd`, `kpmoy5.4.4`, `fos-ucr-01`..`05`, `fos-ucr-23-gcl`, `fos-ucr-34-w6g`, `8xb1id`, `gwl7yn`, `yqlhh7`, `nq2dgn`, `f954oj`, `kh02d2.1.4`, and the ATP beads that GitHub #105-#109 map to.
+
+### Ambition pass 1: replace backlog-walking and size-trimming with arithmetic
+
+**Validation.** Landing has slowed to 175 commits in 21 days, so λ is about 8 a day. A full gate set was measured at about
+90 lane-minutes in September. With two admissible lanes, ρ = 8 × 90 / (2 × 1440) = 0.25: checking every new commit is
+affordable. The backlog is not. Walking 1,373 commits at 90 minutes each is about 2,060 lane-hours, or 43 days on two lanes.
+- R84 therefore checks only HEAD. A commit's target is healthy now if it is green at HEAD, which is what a user would get.
+- Bisecting one red over 1,373 commits takes about 11 steps of one lane each. Bisect only when the failure does not
+  already name its cause. Repair forward first.
+- Expect reds. Of the six API-landed test targets first run in September, two exposed real defects. With a Jeffreys prior
+  that is a posterior mean of 36 %. 62 test targets were added and 174 changed since the last receipt, so plan for roughly 20
+  new red targets from the added ones alone, and staff the heal work before starting. R85 records the real rate and updates this estimate.
+- Run first the suites whose failure would hurt users most, not the newest: security, cancellation, data loss, then the rest.
+- **Admission is the real queue.** R84 must record, for each lane, minutes waiting against minutes running. If waiting dominates,
+  the disk budget (`bi2462.82.4`) is the critical path and gets raised to P1 with that number attached.
+
+**Package size.** From v0.7.0 to `b81bb35e5` the crate grew 690,672 compressed bytes in 30 days, about 23 KB a day. Savings measured at `b81bb35e5`:
+
+| Option | Compressed bytes saved | Days bought at the current rate | Breaks an API? |
+|---|---|---|---|
+| Move CLI and binaries to `asupersync-cli` | 367,229 | 10 after clearing the overage | `asupersync::cli` moves; `cargo install` name changes |
+| Ship a short crates.io README | 99,993 | not enough alone | no |
+| Drop test-named sources | 90,921 | not enough alone | no; needs `b1dgjj` first |
+| Move ATP (`src/atp`, `src/net/atp`) to `asupersync-atp` | 1,872,768 | about 75 | yes, `asupersync::atp` moves; 0.8.0 is the boundary |
+| Ask crates.io for a higher per-crate limit | none | depends on the limit granted | no; owner action |
+
+- The two options that break nothing save 190,914 bytes together. That clears the overage at `bcce83219` by 41,658 bytes, or about two days
+  of growth: enough for one release cut at once, not for a policy.
+- Recommendation: ask for the higher limit now, because it costs one message and unblocks a patch release. Make the ATP split part of the
+  0.8.0 decision (R83b), because only that option lasts. The runtime crate cannot re-export a crate that depends on it, so
+  the split needs a migration note and a deprecation release.
+- Whatever is chosen, add a ratchet: a test that packages the crate and fails above 9.5 MiB, naming the ten largest files.
+  The cap was crossed silently even though #90 had reported 474,789 bytes left on November 24.
+
+### Ambition pass 2: evidence levels, and documentation that is executed
+
+**Evidence levels.** S13 happened because "tests pass" meant five different things. Every closure names one level:
+
+| Level | Meaning | Enough to close |
+|---|---|---|
+| E0 | read in source | nothing |
+| E1 | compiled at a SHA | nothing |
+| E2 | its own fixture is green, positive counts | an internal building block labelled experimental |
+| E3 | reached from a shipped entry point (`Runtime`, a public listener, `atp`, `atpd`, `asupersync`) and green there | a feature or a fix |
+| E4 | green against an independent implementation or a downstream consumer | an interoperability or compatibility claim |
+
+- A closing comment carries four fields: level, entry point, SHA, receipt. The R87 check refuses a close that lacks them.
+- By this scale #92-#96, #99 and #100 are at E2. They stay closed on GitHub; their beads stay open until E3.
+- R91 at E3 means a captured `atp send` with no plaintext in it. R72 at E3 means `RuntimeBuilder` can select the reactor.
+
+**Executed documentation.** R68 and the CLI install line show that a documented command is an untested interface. One lane
+extracts every shell command marked as runnable from README, AGENTS.md and `docs/`, runs it in a clean checkout, and checks the
+result it promises. A command that cannot run in the lane is marked with a reason. A planted broken command must fail it.
+This extends R86 from correcting 40 lines once to keeping them correct.
+
+**Exit criteria for this refresh**, recorded by the watchdog:
+- A receipt under 24 hours old on seven consecutive days.
+- `cargo package` at or below 9.5 MiB on every receipt, or the raised limit recorded.
+- R96, R99 and R100 closed, and R68, R69, R72, R76, R80, R91 and R98 closed with old-red and new-green receipts at the level the table requires.
+- Every open GitHub issue has a bead. No bead is in progress without an owner active in the last 14 days.
+- Unfinished P0/P1 at or below 60, reached by re-ranking against this plan rather than by closing.
+
+**Parallel tracks.** T1 validation: R100, R99 and R96 → R84 → R85 and R92, with R80 beside it. T2 release: R83a and R83b, then R95, then R83c. T3 user-facing
+defects: R68, R69, R70, R75, R76; no order between them. T4 islands: R93 first, then R72, R73, R74, R91, R98 in any order. T5 truth: R87 → `bi2462.88`; R86.
+
+**A break may not be built upon.** The `mysql` failure cost one line to make and 25 days to see, and nine commits now have to be
+debugged together. The two default-target failures (R99) were one line each, unseen for 27 and 14 days. Two controls: the stacking limit in R97, which needs no compiler, and a weekly
+`cargo check --lib` for each public feature on its own, added to R84.
+
+### Ambition pass 3: state the laws the new code broke, and check the code against them
+
+**Budgets are two different algebras (R74).** A deadline is a point in time. Narrowing it is `min`, which is idempotent,
+commutative and associative: a meet-semilattice. Doing it twice changes nothing, and giving a deadline to a child takes nothing from the parent.
+Cost and poll quotas are quantities. They form a commutative monoid with a conservation law:
+`initial = spendable + spent + reserved` at every step, and finalizing or dropping a child moves its reservation to `spent` or back to
+`spendable`, never both. The bridge applied the second algebra to the first kind of value. The repair gives them different types: a
+deadline type with only `meet`, and a quota type with only `split` and `return`, so the mistake does not compile. The two laws are short enough to
+prove in the existing Lean development, and the property tests in R74 check the Rust against the same statements.
+
+**Kernel buffers have one owner at a time (R72).** Model each slot as `User → Queued → Kernel → Reaped → User`. A failed
+submit leaves the slot `Queued`; only a reaped completion or a replaced, still-unconsumed SQE returns it. Freeing is legal in `User` and
+`Reaped` only. The state space for three slots with injected submit failure, cancel, drop and completion overflow is small
+enough to explore completely, so check all interleavings instead of sampling them. The lab's modelled I/O tokens already support this.
+
+**Fairness is a bound, not a priority order (R73, R82).** The per-core executor lets one lane win forever, and the main scheduler has no timed-lane bound outside `MeetDeadlines`. State
+one theorem for both: a runnable ready task is dispatched after at most `Kc + Kt + 1` dispatches on its worker, where `Kc` and `Kt` are the
+cancel and timed limits. Charging every dispatch to its lane, in every mode, gives that bound for any arrival pattern. Test
+it with an adversary that refills both higher lanes before each dispatch. README's fairness paragraph quotes the same constants.
+
+**Quorums can be checked exhaustively (R78).** For f = 1, 2, 3 and n = 3f+1 there are 5, 29 and 176 sets of at most f silent
+replicas. Run all 210. Two quorums of `2f+1` share at least `f+1` replicas, which is the safety half; the silent-set runs are the liveness half, and that half is what failed.
+
+**Nonces are unique because of fresh input, not because of a promise (R91).** A counter is unique only within one key. If each side contributes 128
+random bits to the derivation, one honest side is enough, and the chance that any two of q sessions share a key is at most
+about q²/2^129, or 2^-65 after four billion sessions. The test is the negation: same root, same ids, two sessions, different keys.
+
+**A transfer has a name and an owner (R98).** The name is (peer, direction, number); anything shorter collides as soon as two senders start
+from 1. The reserved bytes always equal the sum over live transfers, and every live transfer has an edge to a terminal state that needs no
+message from the network: a deadline or a cancel. A model with two peers, two transfers and one lost, repeated or forged datagram is small enough to explore completely.
+
+**Old reds must not hide new ones (S17).** Until `8xb1id` is decided, the watchdog compares failure identity (test name and
+message with hashes removed) with the previous receipt and reports only the difference. A file that was red for a stale pin and is now red
+for a second reason shows up the same day.
+
+### Phase execution record (December 21)
+
+- **Phase 1:** AGENTS.md, README.md and this plan read in full. Six read-only auditors; the root re-read the source of every defect before
+  filing it. Lanes, package measurement, dependency graph and two real programs run as in the evidence table. GitHub #72 and #90-#119 read.
+- **Phase 2:** this section, written in place. No new plan document.
+- **Phase 3a:** 36 beads through `br` with the frozen template, label `reality-check-20261221`. Evidence comments on 36 existing beads.
+  `39ewgd` now depends on R68, and `fos-ucr-23-gcl` on R98. No bead was closed.
+- **Phase 4:** three passes. Pass 1 replaced backlog-walking with one receipt at HEAD and measured the package options, which changed
+  the recommendation from trimming to a limit request plus the ATP split. Pass 2 added evidence levels, executed documentation and the
+  rule that a break may not be built upon. Pass 3 states the budget, buffer, fairness, quorum, nonce and transfer-identity laws.
+- **Phase 5:** eleven rounds.
+  - Round 1, before creation: corrections from checking v0.7.0 (which defects are already published); the island census reused; R95 added.
+  - Round 2: R68 reconciled with the UCR-05 contract; five priorities lowered; two wrong blockers removed; R96 and R97 added after the
+    all-features build failed; one of this pass's own comments corrected on `bi2462.88`.
+  - Round 3: the mechanism of one zero-test gate corrected.
+  - Round 4: R82 turned out to match its documented contract; it became a P3 improvement.
+  - Round 5: every P1 defect site read again; one wording change.
+  - Round 6: R98 and R99 added, from a commit that landed during the assessment and from a lane that failed to compile. Three earlier
+    comments corrected or extended.
+  - Round 7: R84 and R97 updated with R99.
+  - Round 8: R87 and R83a corrected against the new tip.
+  - Round 9: lane results recorded on R85 and R92.
+  - Round 10: the cancellation contract finished red. R100 added; R83c now waits for it; R84, R97 and `f954oj` updated.
+  - Round 11: the first feature-gated run finished. R101 added; R99 now names a second broken target; `kh02d2.1.4` got its third run.
+    A last pass over ids, files, sections and edges found nothing further. `br dep cycles` reports no cycles.
+
+### Created task index (December 21)
+
+| Key | Bead | Type | Priority | Title |
+|---|---|---|---|---|
+| R68 | `asupersync-bi2462.173` | bug | P1 | atp built with the documented --features atp-cli has no TLS crypto provider, so every QUIC route fails |
+| R69 | `asupersync-bi2462.174` | bug | P1 | atpd listens on 0.0.0.0:8472 in plaintext by default, with none of the --allow-plaintext protection the other ATP listeners have |
+| R70 | `asupersync-bi2462.175` | bug | P2 | atpd accepts enable_relay and enable_mailbox and reports those services, but runs neither |
+| R71 | `asupersync-bi2462.176` | bug | P3 | asupersync atp send/serve accept flags that nothing reads (--streams, --progress, --daemon, --profile) |
+| R72 | `asupersync-bi2462.177` | bug | P1 | io_uring completion reactor can free or reuse buffers the kernel still owns; reap blocks every other caller |
+| R73 | `asupersync-bi2462.178` | bug | P2 | Per-core executor: a cancelled Pending task starves its core, factories that spawn panic, shutdown is unbounded, and the lock metric is a constant |
+| R74 | `asupersync-bi2462.179` | bug | P2 | Kernel budget bridge: a deadline is spent like a quota, a child inherits a stale anchor, and a dropped child refunds what it already spent |
+| R75 | `asupersync-bi2462.180` | bug | P2 | If the Unix signal dispatcher dies, handlers stay installed and waiters never wake: the process ignores Ctrl+C and SIGTERM |
+| R76 | `asupersync-bi2462.181` | bug | P1 | HTTP/1 server cuts a buffered response after 60 s even while the client is still reading |
+| R77 | `asupersync-bi2462.182` | task | P2 | Redis Cluster client: first run of its 13 tests, then a real cluster with a primary failover |
+| R78 | `asupersync-bi2462.183` | bug | P2 | PBFT with n=3f+1 stalls when one backup is silent, and one bad message stops a replica (GitHub #112) |
+| R80 | `asupersync-bi2462.184` | bug | P1 | Release and watchdog gates can pass with zero tests run: fix three sites, require positive counts per named target, register 36 gated test files |
+| R82 | `asupersync-bi2462.185` | task | P3 | Extend the timed-lane fairness bound to every scheduler mode: outside MeetDeadlines, due timers have no bound against ready work |
+| R83a | `asupersync-bi2462.170` | bug | P0 | main cannot be published: the crate is over the crates.io 10 MiB cap (by 149,256 bytes at bcce83219); get under it and add a size ratchet |
+| R83b | `asupersync-bi2462.171` | task | P1 | OWNER: approve or reject the 0.8.0 break (34 modules behind full-runtime, new public config field) and choose the package split |
+| R83c | `asupersync-bi2462.172` | task | P1 | Release bead for the next version: CHANGELOG, advisories, checklist at one SHA |
+| R84 | `asupersync-bi2462.147.212` | task | P0 | Main watchdog: one terminal receipt at HEAD, retire superseded NO GREEN RECEIPT beads, then keep it current |
+| R85 | `asupersync-bi2462.86.8` | task | P1 | First-run ledger: every test target and lib test module added since v0.7.0 gets a first terminal result |
+| R87 | `asupersync-bi2462.186` | task | P2 | Map open GitHub issues to beads, define evidence levels for closing, and make a missing link fail a check |
+| R87a | `asupersync-bi2462.187` | feature | P2 | Host-supplied runtime profile without unconditional OS-thread and Unix dependencies (GitHub #102) |
+| R87b | `asupersync-bi2462.188` | task | P2 | QUIC and HTTP/3 interoperability against an independent implementation (GitHub #104) |
+| R87c | `asupersync-bi2462.189` | task | P2 | Separate ATP adapter models from live transports: TCP/TLS, WebTransport and MASQUE adapters are public simulations (GitHub #116) |
+| R88 | `asupersync-bi2462.190` | bug | P2 | #[asupersync::main] abandons tasks silently when the root drain exceeds its bound |
+| R89 | `asupersync-bi2462.191` | task | P3 | Lifecycle rule ids (FML-*) used by the trace and tests do not resolve to the formal semantics document |
+| R90 | `asupersync-bi2462.192` | task | P3 | OWNER: permission to delete tracked junk (two 4.3 MB binaries, patch.py, a 4.46 MB bench binary) and stray worktrees |
+| R91 | `asupersync-bi2462.193` | bug | P1 | ATP joint transport crypto repeats nonces when a session is re-established with the same ids, and no ATP path uses it |
+| R92 | `asupersync-bi2462.194` | bug | P1 | Heal what is still red: default clippy (11 library lints), gRPC balancer deadline test, lab double root, four contract suites, ambient audit, kafka clippy (GitHub #90) |
+| R93 | `asupersync-bi2462.150.4` | task | P1 | Contain unwired public runtime code: label it experimental and stop the number of public modules without a user from growing |
+| R94 | `asupersync-bi2462.195` | task | P2 | Run the documented commands: one lane executes every runnable command in README, AGENTS.md and docs |
+| R95 | `asupersync-bi2462.196` | task | P1 | E2E: install the release candidate the way a user does and run the journeys this refresh repairs |
+| R96 | `asupersync-bi2462.197` | bug | P0 | main does not compile with the mysql feature since 3ae78666a (2026-11-26); eight later MySQL commits have never been built |
+| R97 | `asupersync-bi2462.198` | task | P1 | OWNER: should land-then-heal stop when receipts stop? Eight commits were stacked on a build that could not compile |
+| R98 | `asupersync-bi2462.199` | bug | P1 | Embedded ATP endpoint (UCR-23): transfers from two peers collide, one lost datagram holds capacity until shutdown, completion can be forged |
+| R99 | `asupersync-bi2462.200` | bug | P0 | main fails cargo check --all-targets with default features: tests/http2_client_native (d2eef5b6a) and tests/web_static_files_streaming.rs (280d09a95) do not compile |
+| R100 | `asupersync-bi2462.201` | bug | P0 | Release-blocking cancellation contract is red (48 passed, 4 failed): spawn_blocking no longer keeps a running closure inside its region (af999c34f) |
+| R101 | `asupersync-bi2462.202` | bug | P2 | http2_listener_connect: 1 of 7 CONNECT tunnel tests hit its 30 s watchdog on the first recorded run (3f9ed12e5, landed uncompiled); hang or test budget not yet known |
+
+Without a new bead: R79 (comments on `bi2462.11` and `.12`), R81 (inside R92), R86 (comment on `kpmoy5.4.4`).
+
+---
+
+*The September 23, September 22, September 15 and September 4 sections below are retained as history. Where they
+conflict with the December 21 section above, the December 21 section governs.*
 
 ## September 23 assessment: execution capacity and landing now limit delivery
 
