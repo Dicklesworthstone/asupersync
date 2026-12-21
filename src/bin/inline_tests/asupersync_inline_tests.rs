@@ -4091,48 +4091,75 @@ fn atp_sync_mirror_watch_fail_closed_instead_of_fake_success() {
 fn atp_inbox_resume_cancel_status_and_bench_fail_closed() {
     let mut output = Output::new(OutputFormat::JsonPretty);
 
+    let assert_unavailable = |result: Result<(), CliError>, label: &str| {
+        let err = result.expect_err(label);
+        assert_eq!(err.error_type, "atp_service_unavailable", "{label}: {err:?}");
+        assert_eq!(
+            err.context.get("visibility_state").and_then(|v| v.as_str()),
+            Some("unavailable"),
+            "{label}: {err:?}"
+        );
+        assert_eq!(
+            err.context.get("service_reachable").and_then(|v| v.as_bool()),
+            Some(false),
+            "{label}: {err:?}"
+        );
+    };
+
     let inbox_list = AtpInboxArgs {
+        control: AtpInboxControlArgs::default(),
         command: AtpInboxCommand::List,
     };
-    assert_atp_not_implemented(
+    assert_unavailable(
         atp_inbox(&inbox_list, &mut output),
-        "inbox list must fail closed",
+        "inbox list must fail closed when service unavailable",
     );
 
     let inbox_accept = AtpInboxArgs {
+        control: AtpInboxControlArgs::default(),
         command: AtpInboxCommand::Accept {
             transfer_id: "transfer-123".to_string(),
             destination: Some(PathBuf::from("target/inbox")),
         },
     };
-    assert_atp_not_implemented(
+    assert_unavailable(
         atp_inbox(&inbox_accept, &mut output),
-        "inbox accept must fail closed",
+        "inbox accept must fail closed when service unavailable",
     );
 
     let resume = AtpResumeArgs {
         transfer_id: "transfer-123".to_string(),
         force: true,
         verbose: true,
+        remote_data_addr: None,
+        control: AtpControlClientArgs::default(),
     };
-    assert_atp_not_implemented(atp_resume(&resume, &mut output), "resume must fail closed");
+    assert_unavailable(
+        atp_resume(&resume, &mut output),
+        "resume must fail closed when service unavailable",
+    );
 
     let cancel = AtpCancelArgs {
         transfer_id: "transfer-123".to_string(),
         reason: "test".to_string(),
         force: true,
+        control: AtpControlClientArgs::default(),
     };
-    assert_atp_not_implemented(atp_cancel(&cancel, &mut output), "cancel must fail closed");
+    assert_unavailable(
+        atp_cancel(&cancel, &mut output),
+        "cancel must fail closed when service unavailable",
+    );
 
     let status = AtpTransferStatusArgs {
         transfer_id: Some("transfer-123".to_string()),
         explain: true,
         watch: false,
         interval_seconds: 1,
+        control: AtpControlClientArgs::default(),
     };
-    assert_atp_not_implemented(
+    assert_unavailable(
         atp_transfer_status(&status, &mut output),
-        "transfer-status must fail closed",
+        "transfer-status must fail closed when service unavailable",
     );
 
     let bench = AtpBenchArgs {
@@ -4618,11 +4645,21 @@ fn atp_transfer_status_fails_closed_without_daemon_state() {
         explain: false,
         watch: false,
         interval_seconds: 2,
+        control: AtpControlClientArgs::default(),
     };
 
-    // There is no daemon connection to query, so printing an (always
-    // empty) transfer list would be fabricated status.
+    // With no reachable service configured, transfer-status must fail closed
+    // with an explicit unavailable-service error rather than printing an empty
+    // transfer list.
     let err =
         atp_transfer_status(&args, &mut output).expect_err("transfer status must fail closed");
-    assert_eq!(err.error_type, "atp_not_implemented");
+    assert_eq!(err.error_type, "atp_service_unavailable");
+    assert_eq!(
+        err.context.get("visibility_state").and_then(|v| v.as_str()),
+        Some("unavailable")
+    );
+    assert_eq!(
+        err.context.get("service_reachable").and_then(|v| v.as_bool()),
+        Some(false)
+    );
 }

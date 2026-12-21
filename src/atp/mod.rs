@@ -64,6 +64,8 @@ pub mod transfer;
 #[cfg(feature = "tokio-compat")]
 pub mod transfer_actor;
 pub mod transfer_brain;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod transfer_service;
 pub mod upgrade_integration;
 pub mod verifier;
 pub mod verify;

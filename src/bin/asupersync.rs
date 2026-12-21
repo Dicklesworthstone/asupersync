@@ -736,8 +736,69 @@ struct AtpServeArgs {
     allow_plaintext: bool,
 }
 
+#[derive(Args, Debug, Clone, Default)]
+struct AtpControlClientArgs {
+    /// Authenticated ATP transfer control service address (host:port; falls back to ASUPERSYNC_ATP_SERVICE)
+    #[arg(long = "service")]
+    service: Option<String>,
+
+    /// Authenticated caller principal identity (falls back to ASUPERSYNC_ATP_CALLER)
+    #[arg(long = "caller")]
+    caller: Option<String>,
+
+    /// Shared authentication token for the ATP transfer control service (falls back to ASUPERSYNC_ATP_AUTH_TOKEN)
+    #[arg(long = "auth-token")]
+    auth_token: Option<String>,
+
+    /// Explicit idempotency transaction ID for durable replay / lost-reply recovery (falls back to ASUPERSYNC_ATP_TX_ID)
+    #[arg(long = "transaction-id")]
+    transaction_id: Option<String>,
+
+    /// Control service RPC timeout in milliseconds
+    #[arg(long = "timeout-ms", default_value_t = 5_000)]
+    timeout_ms: u64,
+}
+
+#[derive(Args, Debug, Clone, Default)]
+struct AtpInboxControlArgs {
+    /// Authenticated ATP transfer control service address (host:port; falls back to ASUPERSYNC_ATP_SERVICE)
+    #[arg(long = "service", global = true)]
+    service: Option<String>,
+
+    /// Authenticated caller principal identity (falls back to ASUPERSYNC_ATP_CALLER)
+    #[arg(long = "caller", global = true)]
+    caller: Option<String>,
+
+    /// Shared authentication token for the ATP transfer control service (falls back to ASUPERSYNC_ATP_AUTH_TOKEN)
+    #[arg(long = "auth-token", global = true)]
+    auth_token: Option<String>,
+
+    /// Explicit idempotency transaction ID for durable replay / lost-reply recovery (falls back to ASUPERSYNC_ATP_TX_ID)
+    #[arg(long = "transaction-id", global = true)]
+    transaction_id: Option<String>,
+
+    /// Control service RPC timeout in milliseconds
+    #[arg(long = "timeout-ms", default_value_t = 5_000, global = true)]
+    timeout_ms: u64,
+}
+
+impl From<&AtpInboxControlArgs> for AtpControlClientArgs {
+    fn from(args: &AtpInboxControlArgs) -> Self {
+        Self {
+            service: args.service.clone(),
+            caller: args.caller.clone(),
+            auth_token: args.auth_token.clone(),
+            transaction_id: args.transaction_id.clone(),
+            timeout_ms: args.timeout_ms,
+        }
+    }
+}
+
 #[derive(Args, Debug)]
 struct AtpInboxArgs {
+    #[command(flatten)]
+    control: AtpInboxControlArgs,
+
     #[command(subcommand)]
     command: AtpInboxCommand,
 }
@@ -777,6 +838,13 @@ struct AtpResumeArgs {
     /// Show detailed resume report
     #[arg(long = "verbose", short = 'v', action = ArgAction::SetTrue)]
     verbose: bool,
+
+    /// Optional updated receiver data-plane address (host:port) after endpoint restart
+    #[arg(long = "remote-data-addr")]
+    remote_data_addr: Option<String>,
+
+    #[command(flatten)]
+    control: AtpControlClientArgs,
 }
 
 #[derive(Args, Debug)]
@@ -792,6 +860,9 @@ struct AtpCancelArgs {
     /// Force cancellation even if in critical phase
     #[arg(long = "force", action = ArgAction::SetTrue)]
     force: bool,
+
+    #[command(flatten)]
+    control: AtpControlClientArgs,
 }
 
 #[derive(Args, Debug)]
@@ -811,6 +882,9 @@ struct AtpTransferStatusArgs {
     /// Refresh interval in seconds for watch mode
     #[arg(long = "interval", default_value_t = 2)]
     interval_seconds: u64,
+
+    #[command(flatten)]
+    control: AtpControlClientArgs,
 }
 
 #[derive(Args, Debug)]
@@ -1868,191 +1942,166 @@ impl Outputtable for AtpServeOutput {
     }
 }
 
-// The four AtpInbox*Output structs below are retained as the output contract
-// for a daemon-backed staged inbox; `atp inbox` fails closed today
-// (br-asupersync-qk02uw).
-#[allow(dead_code)]
+// Live output wrappers for the authenticated ATP transfer & inbox service.
 #[derive(Debug, serde::Serialize)]
 struct AtpInboxListOutput {
-    transfers: Vec<String>,
-    count: usize,
-}
-
-#[allow(dead_code)]
-impl AtpInboxListOutput {
-    fn new(transfers: Vec<String>) -> Self {
-        let count = transfers.len();
-        Self { transfers, count }
-    }
+    #[serde(flatten)]
+    response: asupersync::atp::transfer_service::InboxListResponse,
 }
 
 impl Outputtable for AtpInboxListOutput {
     fn json(&self) -> Result<serde_json::Value, serde_json::Error> {
-        serde_json::to_value(self)
+        serde_json::to_value(&self.response)
     }
 
     fn human_format(&self) -> String {
-        if self.count == 0 {
-            "No pending transfers in inbox".to_string()
-        } else {
-            format!(
-                "Inbox ({} transfers):\n  {}",
-                self.count,
-                self.transfers.join("\n  ")
-            )
+        match self.response.visibility_state {
+            asupersync::atp::transfer_service::VisibilityState::Empty => {
+                "No pending transfers in inbox (state: empty)".to_string()
+            }
+            asupersync::atp::transfer_service::VisibilityState::Hidden => format!(
+                "Inbox entries are hidden from caller '{}' (state: hidden)",
+                self.response.caller
+            ),
+            asupersync::atp::transfer_service::VisibilityState::Unavailable => {
+                "ATP inbox service unavailable (state: unavailable)".to_string()
+            }
+            asupersync::atp::transfer_service::VisibilityState::Populated => {
+                let mut out = format!(
+                    "Inbox ({} transfers, caller: {}):\n",
+                    self.response.count, self.response.caller
+                );
+                for entry in &self.response.entries {
+                    out.push_str(&format!(
+                        "  {} [{}] {} ({} bytes, expires={})\n",
+                        entry.transfer_id,
+                        entry.state,
+                        entry.file_name,
+                        entry.bytes_total,
+                        entry.expires_at_epoch_secs
+                    ));
+                }
+                out
+            }
         }
     }
 }
 
-#[allow(dead_code)]
 #[derive(Debug, serde::Serialize)]
 struct AtpInboxAcceptOutput {
-    transfer_id: String,
-    destination: String,
-    status: String,
-}
-
-#[allow(dead_code)]
-impl AtpInboxAcceptOutput {
-    fn new(transfer_id: &str, destination: &str) -> Self {
-        Self {
-            transfer_id: transfer_id.to_string(),
-            destination: destination.to_string(),
-            status: "accepted".to_string(),
-        }
-    }
+    #[serde(flatten)]
+    response: asupersync::atp::transfer_service::InboxAcceptResponse,
 }
 
 impl Outputtable for AtpInboxAcceptOutput {
     fn json(&self) -> Result<serde_json::Value, serde_json::Error> {
-        serde_json::to_value(self)
+        serde_json::to_value(&self.response)
     }
 
     fn human_format(&self) -> String {
         format!(
-            "Transfer accepted:\n  ID: {}\n  Destination: {}\n  Status: {}",
-            self.transfer_id, self.destination, self.status
+            "Transfer accepted:\n  ID: {}\n  Transaction: {}\n  Destination: {}\n  Bytes: {}\n  Publications: {}\n  Status: {}",
+            self.response.transfer_id,
+            self.response.transaction_id,
+            self.response.destination,
+            self.response.bytes_total,
+            self.response.publication_count,
+            self.response.status
         )
     }
 }
 
-#[allow(dead_code)]
 #[derive(Debug, serde::Serialize)]
 struct AtpInboxRejectOutput {
-    transfer_id: String,
-    reason: String,
-    status: String,
-}
-
-#[allow(dead_code)]
-impl AtpInboxRejectOutput {
-    fn new(transfer_id: &str, reason: &str) -> Self {
-        Self {
-            transfer_id: transfer_id.to_string(),
-            reason: reason.to_string(),
-            status: "rejected".to_string(),
-        }
-    }
+    #[serde(flatten)]
+    response: asupersync::atp::transfer_service::InboxRejectResponse,
 }
 
 impl Outputtable for AtpInboxRejectOutput {
     fn json(&self) -> Result<serde_json::Value, serde_json::Error> {
-        serde_json::to_value(self)
+        serde_json::to_value(&self.response)
     }
 
     fn human_format(&self) -> String {
         format!(
-            "Transfer rejected:\n  ID: {}\n  Reason: {}\n  Status: {}",
-            self.transfer_id, self.reason, self.status
+            "Transfer rejected:\n  ID: {}\n  Transaction: {}\n  Reason: {}\n  Status: {}",
+            self.response.transfer_id,
+            self.response.transaction_id,
+            self.response.reason,
+            self.response.status
         )
     }
 }
 
-#[allow(dead_code)]
 #[derive(Debug, serde::Serialize)]
 struct AtpInboxClearOutput {
-    cleared_count: usize,
-}
-
-#[allow(dead_code)]
-impl AtpInboxClearOutput {
-    fn new(cleared_count: usize) -> Self {
-        Self { cleared_count }
-    }
+    #[serde(flatten)]
+    response: asupersync::atp::transfer_service::InboxClearResponse,
 }
 
 impl Outputtable for AtpInboxClearOutput {
     fn json(&self) -> Result<serde_json::Value, serde_json::Error> {
-        serde_json::to_value(self)
-    }
-
-    fn human_format(&self) -> String {
-        format!("Cleared {} transfers from inbox", self.cleared_count)
-    }
-}
-
-#[derive(Debug, serde::Serialize)]
-#[allow(dead_code)]
-struct AtpResumeOutput {
-    transfer_id: String,
-    force: bool,
-    status: String,
-}
-
-#[allow(dead_code)]
-impl AtpResumeOutput {
-    fn new(transfer_id: &str, force: bool) -> Self {
-        Self {
-            transfer_id: transfer_id.to_string(),
-            force,
-            status: "resumed".to_string(),
-        }
-    }
-}
-
-impl Outputtable for AtpResumeOutput {
-    fn json(&self) -> Result<serde_json::Value, serde_json::Error> {
-        serde_json::to_value(self)
+        serde_json::to_value(&self.response)
     }
 
     fn human_format(&self) -> String {
         format!(
-            "Transfer resumed:\n  ID: {}\n  Force: {}\n  Status: {}",
-            self.transfer_id, self.force, self.status
+            "Cleared {} transfers from inbox ({} remaining visible)",
+            self.response.cleared_count, self.response.remaining_visible_count
         )
     }
 }
 
 #[derive(Debug, serde::Serialize)]
-#[allow(dead_code)]
-struct AtpCancelOutput {
-    transfer_id: String,
-    reason: String,
-    force: bool,
-    status: String,
+struct AtpResumeOutput {
+    #[serde(flatten)]
+    response: asupersync::atp::transfer_service::TransferOperationResponse,
 }
 
-#[allow(dead_code)]
-impl AtpCancelOutput {
-    fn new(transfer_id: &str, reason: &str, force: bool) -> Self {
-        Self {
-            transfer_id: transfer_id.to_string(),
-            reason: reason.to_string(),
-            force,
-            status: "cancelled".to_string(),
-        }
-    }
-}
-
-impl Outputtable for AtpCancelOutput {
+impl Outputtable for AtpResumeOutput {
     fn json(&self) -> Result<serde_json::Value, serde_json::Error> {
-        serde_json::to_value(self)
+        serde_json::to_value(&self.response)
     }
 
     fn human_format(&self) -> String {
         format!(
-            "Transfer cancelled:\n  ID: {}\n  Reason: {}\n  Force: {}\n  Status: {}",
-            self.transfer_id, self.reason, self.force, self.status
+            "Transfer resumed:\n  ID: {}\n  Transaction: {}\n  Resumed from: {} bytes\n  Transferred this attempt: {} bytes\n  Total: {}/{} bytes\n  Publications: {}\n  Outcome: {}\n  Status: {}",
+            self.response.transfer_id,
+            self.response.transaction_id,
+            self.response.resumed_from_bytes,
+            self.response.bytes_transferred_this_attempt,
+            self.response.bytes_checkpointed,
+            self.response.total_bytes,
+            self.response.publication_count,
+            self.response.outcome,
+            self.response.status
+        )
+    }
+}
+
+#[derive(Debug, serde::Serialize)]
+struct AtpCancelOutput {
+    #[serde(flatten)]
+    response: asupersync::atp::transfer_service::CancelResponse,
+}
+
+impl Outputtable for AtpCancelOutput {
+    fn json(&self) -> Result<serde_json::Value, serde_json::Error> {
+        serde_json::to_value(&self.response)
+    }
+
+    fn human_format(&self) -> String {
+        format!(
+            "Transfer cancel processed:\n  ID: {}\n  Transaction: {}\n  Reason: {}\n  Final outcome: {}\n  Published: {} (publications: {})\n  Rolled back: {} (rollback proven: {})\n  Effect: {}",
+            self.response.transfer_id,
+            self.response.transaction_id,
+            self.response.reason,
+            self.response.final_outcome,
+            self.response.published,
+            self.response.publication_count,
+            self.response.rolled_back,
+            self.response.rollback_proven,
+            self.response.cancel_effect
         )
     }
 }
@@ -2342,50 +2391,54 @@ fn format_bytes(bytes: u64) -> String {
 }
 
 #[derive(Debug, serde::Serialize)]
-#[allow(dead_code)]
 struct AtpTransferStatusOutput {
-    active_transfers: Vec<AtpTransferInfo>,
-    total_active: usize,
-    daemon_status: String,
-}
-
-#[allow(dead_code)]
-impl AtpTransferStatusOutput {
-    fn new(transfers: Vec<AtpTransferInfo>) -> Self {
-        let count = transfers.len();
-        Self {
-            active_transfers: transfers,
-            total_active: count,
-            daemon_status: if count > 0 {
-                "active".to_string()
-            } else {
-                "idle".to_string()
-            },
-        }
-    }
+    #[serde(flatten)]
+    response: asupersync::atp::transfer_service::TransferStatusResponse,
 }
 
 impl Outputtable for AtpTransferStatusOutput {
     fn json(&self) -> Result<serde_json::Value, serde_json::Error> {
-        serde_json::to_value(self)
+        serde_json::to_value(&self.response)
     }
 
     fn human_format(&self) -> String {
-        if self.active_transfers.is_empty() {
-            return "No active ATP transfers".to_string();
+        match self.response.visibility_state {
+            asupersync::atp::transfer_service::VisibilityState::Empty => {
+                "No ATP transfers (state: empty)".to_string()
+            }
+            asupersync::atp::transfer_service::VisibilityState::Hidden => format!(
+                "Transfers exist but are hidden from caller '{}' (state: hidden)",
+                self.response.caller
+            ),
+            asupersync::atp::transfer_service::VisibilityState::Unavailable => {
+                "ATP transfer service unavailable (state: unavailable)".to_string()
+            }
+            asupersync::atp::transfer_service::VisibilityState::Populated => {
+                let mut output = format!(
+                    "ATP Transfer Service Status: {} ({} active, {} visible, caller: {})\n\n",
+                    self.response.daemon_status,
+                    self.response.active_count,
+                    self.response.total_visible,
+                    self.response.caller
+                );
+                for transfer in &self.response.transfers {
+                    output.push_str(&format!(
+                        "  {} [{}] {} ({}) {}/{} bytes ({}%) outcome={} publications={} rolled_back={}\n",
+                        transfer.transfer_id,
+                        transfer.direction,
+                        transfer.object_name,
+                        transfer.stage,
+                        transfer.bytes_checkpointed,
+                        transfer.total_bytes,
+                        transfer.progress_percent,
+                        transfer.outcome,
+                        transfer.publication_count,
+                        transfer.rolled_back
+                    ));
+                }
+                output
+            }
         }
-
-        let mut output = format!(
-            "ATP Daemon Status: {} ({} active transfers)\n\n",
-            self.daemon_status, self.total_active
-        );
-
-        for transfer in &self.active_transfers {
-            output.push_str(&transfer.human_summary());
-            output.push('\n');
-        }
-
-        output
     }
 }
 
@@ -6112,42 +6165,318 @@ fn atp_not_implemented(command: &str) -> Result<(), CliError> {
     .exit_code(ExitCode::USER_ERROR))
 }
 
+fn build_atp_transfer_client(
+    control: &AtpControlClientArgs,
+    operation: &str,
+) -> Result<(asupersync::atp::transfer_service::AtpTransferClient, String), CliError> {
+    let resolve_opt = |cli_val: &Option<String>, env_key: &str| -> Option<String> {
+        cli_val
+            .clone()
+            .or_else(|| std::env::var(env_key).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let endpoint = resolve_opt(&control.service, "ASUPERSYNC_ATP_SERVICE").ok_or_else(|| {
+        CliError::new(
+            "atp_service_unavailable",
+            "ATP transfer control service is unavailable or not configured",
+        )
+        .detail(format!(
+            "`atp {operation}` requires a live authenticated ATP transfer service. \
+             Pass --service <host:port> (or set ASUPERSYNC_ATP_SERVICE) together with \
+             --caller and --auth-token."
+        ))
+        .context("visibility_state", "unavailable")
+        .context("service_reachable", false)
+        .context("operation", operation)
+        .exit_code(ExitCode::RUNTIME_ERROR)
+    })?;
+
+    let caller = resolve_opt(&control.caller, "ASUPERSYNC_ATP_CALLER").ok_or_else(|| {
+        CliError::new(
+            "atp_unauthenticated",
+            "ATP caller identity is required for authenticated transfer operations",
+        )
+        .detail("Pass --caller <id> or set ASUPERSYNC_ATP_CALLER.")
+        .context("visibility_state", "hidden")
+        .context("service_reachable", true)
+        .context("operation", operation)
+        .exit_code(ExitCode::USER_ERROR)
+    })?;
+
+    let auth_token = control
+        .auth_token
+        .clone()
+        .or_else(|| std::env::var("ASUPERSYNC_ATP_AUTH_TOKEN").ok())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CliError::new(
+                "atp_unauthenticated",
+                "ATP authentication token is required for authenticated transfer operations",
+            )
+            .detail("Pass --auth-token <token> or set ASUPERSYNC_ATP_AUTH_TOKEN.")
+            .context("visibility_state", "hidden")
+            .context("service_reachable", true)
+            .context("operation", operation)
+            .exit_code(ExitCode::USER_ERROR)
+        })?;
+
+    let tx_id = resolve_opt(&control.transaction_id, "ASUPERSYNC_ATP_TX_ID").unwrap_or_else(|| {
+        asupersync::atp::transfer_service::AtpTransferClient::generate_transaction_id(operation)
+    });
+
+    let timeout = std::time::Duration::from_millis(control.timeout_ms.max(100));
+    let client = asupersync::atp::transfer_service::AtpTransferClient::new(
+        endpoint, caller, auth_token,
+    )
+    .with_timeout(timeout);
+    Ok((client, tx_id))
+}
+
+fn map_transfer_service_error(
+    err: asupersync::atp::transfer_service::TransferServiceError,
+    operation: &str,
+) -> CliError {
+    use asupersync::atp::transfer_service::TransferServiceError;
+
+    let error_type = err.cli_error_type();
+    let visibility_state = err.visibility_state();
+    let (title, exit_code, service_reachable) = match &err {
+        TransferServiceError::Unavailable { .. } => (
+            "ATP transfer service is unavailable",
+            ExitCode::RUNTIME_ERROR,
+            false,
+        ),
+        TransferServiceError::LostReply { .. } => (
+            "Lost reply from ATP transfer service",
+            ExitCode::RUNTIME_ERROR,
+            false,
+        ),
+        TransferServiceError::Unauthenticated { .. } => (
+            "ATP authentication failed",
+            ExitCode::USER_ERROR,
+            true,
+        ),
+        TransferServiceError::ForbiddenHidden { .. } => (
+            "ATP access denied for caller scope",
+            ExitCode::USER_ERROR,
+            true,
+        ),
+        TransferServiceError::NotFound { .. } => (
+            "ATP transfer or inbox entry not found",
+            ExitCode::USER_ERROR,
+            true,
+        ),
+        TransferServiceError::DuplicateConflict { .. } => (
+            "ATP duplicate or transaction conflict",
+            ExitCode::USER_ERROR,
+            true,
+        ),
+        TransferServiceError::InboxEntryExpired { .. } => (
+            "ATP inbox entry has expired",
+            ExitCode::USER_ERROR,
+            true,
+        ),
+        TransferServiceError::InvalidStateTransition { .. } => (
+            "ATP invalid state transition",
+            ExitCode::USER_ERROR,
+            true,
+        ),
+        TransferServiceError::IntegrityFailed { .. } => (
+            "ATP integrity verification failed",
+            ExitCode::RUNTIME_ERROR,
+            true,
+        ),
+        TransferServiceError::InvalidArgument { .. } => (
+            "Invalid ATP command argument",
+            ExitCode::USER_ERROR,
+            true,
+        ),
+        TransferServiceError::Internal { .. } => (
+            "ATP transfer service internal error",
+            ExitCode::RUNTIME_ERROR,
+            true,
+        ),
+    };
+
+    let mut cli_err = CliError::new(error_type, title)
+        .detail(err.to_string())
+        .context("operation", operation)
+        .context("service_reachable", service_reachable)
+        .exit_code(exit_code);
+    if let Some(vis) = visibility_state {
+        cli_err = cli_err.context("visibility_state", vis.as_str());
+    }
+    if let TransferServiceError::LostReply { transaction_id, .. } = &err {
+        cli_err = cli_err.context("transaction_id", transaction_id);
+    }
+    cli_err
+}
+
 fn atp_inbox(args: &AtpInboxArgs, output: &mut Output) -> Result<(), CliError> {
-    // The old implementation always printed an empty list, "accepted",
-    // "rejected", or "cleared 0" without consulting any inbox state — there is
-    // no daemon connection here. Transfers received by `atp serve` / atpd are
-    // committed directly under `<data-dir>/inbox` on disk; a staged
-    // accept/reject inbox does not exist yet. Fail closed rather than report
-    // fabricated inbox activity (br-asupersync-qk02uw).
-    let _ = output;
-    match &args.command {
-        AtpInboxCommand::List => atp_not_implemented("inbox list"),
-        AtpInboxCommand::Accept { .. } => atp_not_implemented("inbox accept"),
-        AtpInboxCommand::Reject { .. } => atp_not_implemented("inbox reject"),
-        AtpInboxCommand::Clear => atp_not_implemented("inbox clear"),
+    use asupersync::atp::transfer_service::{ControlRequest, ControlResponse};
+
+    let control = AtpControlClientArgs::from(&args.control);
+    let op_name = match &args.command {
+        AtpInboxCommand::List => "inbox_list",
+        AtpInboxCommand::Accept { .. } => "inbox_accept",
+        AtpInboxCommand::Reject { .. } => "inbox_reject",
+        AtpInboxCommand::Clear => "inbox_clear",
+    };
+    let (client, tx_id) = build_atp_transfer_client(&control, op_name)?;
+
+    let request = match &args.command {
+        AtpInboxCommand::List => ControlRequest::InboxList,
+        AtpInboxCommand::Accept {
+            transfer_id,
+            destination,
+        } => ControlRequest::InboxAccept {
+            transfer_id: transfer_id.clone(),
+            destination: destination.clone(),
+        },
+        AtpInboxCommand::Reject {
+            transfer_id,
+            reason,
+        } => ControlRequest::InboxReject {
+            transfer_id: transfer_id.clone(),
+            reason: reason.clone(),
+        },
+        AtpInboxCommand::Clear => ControlRequest::InboxClear,
+    };
+
+    let response = client
+        .call(&tx_id, &request)
+        .map_err(|err| map_transfer_service_error(err, op_name))?;
+
+    match response {
+        ControlResponse::InboxList(resp) => {
+            let payload = AtpInboxListOutput { response: resp };
+            output
+                .write(&payload)
+                .map_err(output_write_error("ATP inbox list"))
+        }
+        ControlResponse::InboxAccept(resp) => {
+            let payload = AtpInboxAcceptOutput { response: resp };
+            output
+                .write(&payload)
+                .map_err(output_write_error("ATP inbox accept"))
+        }
+        ControlResponse::InboxReject(resp) => {
+            let payload = AtpInboxRejectOutput { response: resp };
+            output
+                .write(&payload)
+                .map_err(output_write_error("ATP inbox reject"))
+        }
+        ControlResponse::InboxClear(resp) => {
+            let payload = AtpInboxClearOutput { response: resp };
+            output
+                .write(&payload)
+                .map_err(output_write_error("ATP inbox clear"))
+        }
+        other => Err(CliError::new(
+            "atp_service_protocol_error",
+            "Unexpected response from ATP transfer service",
+        )
+        .detail(format!("operation={op_name}, response={other:?}"))
+        .exit_code(ExitCode::RUNTIME_ERROR)),
     }
 }
 
-fn atp_resume(_args: &AtpResumeArgs, _output: &mut Output) -> Result<(), CliError> {
-    // Resuming a transfer requires durable transfer state from a running atpd;
-    // not wired in v1. Fail closed rather than fabricate a resume.
-    atp_not_implemented("resume")
+fn atp_resume(args: &AtpResumeArgs, output: &mut Output) -> Result<(), CliError> {
+    use asupersync::atp::transfer_service::{ControlRequest, ControlResponse};
+
+    let (client, tx_id) = build_atp_transfer_client(&args.control, "resume")?;
+    let request = ControlRequest::Resume {
+        transfer_id: args.transfer_id.clone(),
+        force: args.force,
+        verbose: args.verbose,
+        remote_data_addr: args.remote_data_addr.clone(),
+    };
+    let response = client
+        .call(&tx_id, &request)
+        .map_err(|err| map_transfer_service_error(err, "resume"))?;
+    match response {
+        ControlResponse::TransferOperation(resp) => {
+            let payload = AtpResumeOutput { response: resp };
+            output
+                .write(&payload)
+                .map_err(output_write_error("ATP resume result"))
+        }
+        other => Err(CliError::new(
+            "atp_service_protocol_error",
+            "Unexpected response from ATP transfer service",
+        )
+        .detail(format!("operation=resume, response={other:?}"))
+        .exit_code(ExitCode::RUNTIME_ERROR)),
+    }
 }
 
-fn atp_cancel(_args: &AtpCancelArgs, _output: &mut Output) -> Result<(), CliError> {
-    // Cancelling an in-flight transfer requires daemon-tracked transfer state;
-    // not wired in v1. Fail closed rather than fabricate a cancel.
-    atp_not_implemented("cancel")
+fn atp_cancel(args: &AtpCancelArgs, output: &mut Output) -> Result<(), CliError> {
+    use asupersync::atp::transfer_service::{ControlRequest, ControlResponse};
+
+    let (client, tx_id) = build_atp_transfer_client(&args.control, "cancel")?;
+    let request = ControlRequest::Cancel {
+        transfer_id: args.transfer_id.clone(),
+        reason: args.reason.clone(),
+        force: args.force,
+    };
+    let response = client
+        .call(&tx_id, &request)
+        .map_err(|err| map_transfer_service_error(err, "cancel"))?;
+    match response {
+        ControlResponse::Cancel(resp) => {
+            let payload = AtpCancelOutput { response: resp };
+            output
+                .write(&payload)
+                .map_err(output_write_error("ATP cancel result"))
+        }
+        other => Err(CliError::new(
+            "atp_service_protocol_error",
+            "Unexpected response from ATP transfer service",
+        )
+        .detail(format!("operation=cancel, response={other:?}"))
+        .exit_code(ExitCode::RUNTIME_ERROR)),
+    }
 }
 
 fn atp_transfer_status(
-    _args: &AtpTransferStatusArgs,
-    _output: &mut Output,
+    args: &AtpTransferStatusArgs,
+    output: &mut Output,
 ) -> Result<(), CliError> {
-    // Live transfer status requires querying a running atpd's state; without it
-    // there is nothing real to report, so fail closed instead of always
-    // printing an empty/synthetic transfer list.
-    atp_not_implemented("transfer-status")
+    use asupersync::atp::transfer_service::{ControlRequest, ControlResponse};
+
+    let (client, tx_id) = build_atp_transfer_client(&args.control, "transfer_status")?;
+    let request = ControlRequest::TransferStatus {
+        transfer_id: args.transfer_id.clone(),
+        explain: args.explain,
+    };
+
+    loop {
+        let response = client
+            .call(&tx_id, &request)
+            .map_err(|err| map_transfer_service_error(err, "transfer_status"))?;
+        match response {
+            ControlResponse::TransferStatus(resp) => {
+                let active_count = resp.active_count;
+                let payload = AtpTransferStatusOutput { response: resp };
+                output
+                    .write(&payload)
+                    .map_err(output_write_error("ATP transfer status"))?;
+                if !args.watch || active_count == 0 {
+                    return Ok(());
+                }
+                std::thread::sleep(std::time::Duration::from_secs(args.interval_seconds.max(1)));
+            }
+            other => {
+                return Err(CliError::new(
+                    "atp_service_protocol_error",
+                    "Unexpected response from ATP transfer service",
+                )
+                .detail(format!("operation=transfer_status, response={other:?}"))
+                .exit_code(ExitCode::RUNTIME_ERROR));
+            }
+        }
+    }
 }
 
 fn atp_bench(args: &AtpBenchArgs, output: &mut Output) -> Result<(), CliError> {
