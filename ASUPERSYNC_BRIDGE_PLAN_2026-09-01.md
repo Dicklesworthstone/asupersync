@@ -46,7 +46,7 @@ enough free disk to accept it.
   that check and are recorded as gaps, not defects (R77, R79, R82).
 - Execution lanes are pinned to `4a623b46d`, the tip when they were launched, with `RCH_REQUIRE_REMOTE=1 rch exec
   --base <sha> --clean-overlay --no-overlay`. `b81bb35e5` (UCR-34) and `bcce83219` (UCR-23) landed during the
-  assessment. Both were read in source. The dependency graph was checked at `b81bb35e5` and package size at both.
+  assessment. Both were read in source. `c14c94a46` (#112) and `ac42dec2d` (#107) landed at the end; only the statements they touch were rechecked. The dependency graph was checked at `b81bb35e5` and package size at both.
 - A defect labelled "read in source" was not reproduced by a test. Its bead starts with a failing test.
 - Not run in this assessment: wasm32, stable, non-Linux targets, satellite crates, real databases and brokers, any
   ATP benchmark. Lean was not rebuilt; its source hash equals the one in the September 2 build receipt.
@@ -135,7 +135,8 @@ enough free disk to accept it.
    - The first example scenario reports `passed: true` with zero steps: it declares no task to run (`nq2dgn`).
    - One malformed message ends a PBFT replica's loop (R78). At `4a623b46d` four replicas also stopped when one backup was silent; `c14c94a46`,
      which landed during this assessment, repairs that and adds view changes.
-   - Thirteen `asupersync atp` commands still refuse with ASUP-E701.
+   - Nine `asupersync atp` commands refuse with ASUP-E701: `get`, `send --explain`, `sync`, `mirror`, `share`, `pair`, `seed`, `watch`, `bench`. It was
+     thirteen at `4a623b46d`; `ac42dec2d` (#107) wired `inbox`, `resume`, `cancel` and `transfer-status` during this assessment.
 3. **What blocks progress.** Nobody runs validation (S11). Workers lack disk (S12). `main` cannot be released (S15).
    Beads no longer describe the work (S13, tracker metrics below).
 4. **Would finishing every open bead close the gap? No.** The new defects, the package cap, the owner decision on 0.8.0,
