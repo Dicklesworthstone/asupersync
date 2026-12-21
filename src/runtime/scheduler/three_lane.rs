@@ -1538,8 +1538,7 @@ pub(crate) struct WorkerCoordinator {
     io_reactor: Option<Weak<dyn Reactor>>,
     wake_notifier: WakeNotifier,
     /// Installed with the deferred-cancellation hook, before workers start.
-    heap_retirements:
-        OnceLock<Arc<crate::runtime::spawn_mailbox::RegionHeapRetirementMailbox>>,
+    heap_retirements: OnceLock<Arc<crate::runtime::spawn_mailbox::RegionHeapRetirementMailbox>>,
     /// Queue-only hint installed at the existing post-construction state seam.
     /// Workers do not acquire RuntimeState when no prepared retirement exists.
     prepared_cleanup_retirement_ready: OnceLock<Arc<AtomicBool>>,
@@ -2004,24 +2003,33 @@ pub(crate) fn scheduler_drives_current_task() -> bool {
 /// holds once cancellation is requested on the task's `Cx` but the task record
 /// has not caught up yet (`TaskHandle::abort`, `Cx::cancel_with`): that
 /// request already owns the reason (br-asupersync-0fvvq9).
+/// Observed poll-quota charge emitted by [`consume_budget_poll`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BudgetPollCharge {
+    pub(crate) remaining_polls: u32,
+    pub(crate) remaining_cost: Option<u64>,
+    pub(crate) exhausted: bool,
+}
+
 #[inline]
-pub(crate) fn consume_budget_poll(record: &mut crate::record::TaskRecord) {
+pub(crate) fn consume_budget_poll(
+    record: &mut crate::record::TaskRecord,
+) -> Option<BudgetPollCharge> {
     if record.polls_remaining == u32::MAX || record.state.is_cancelling() {
-        return;
+        return None;
     }
-    let Some(inner) = record.cx_inner.as_ref() else {
-        return;
-    };
+    let inner = record.cx_inner.as_ref()?;
     let mut guard = inner.write();
     if guard.cancel_requested || guard.cleanup_phase || guard.caller_owned_poll_quota {
-        return;
+        return None;
     }
     // An unlimited budget may have been restored since the cached snapshot.
     if guard.budget.poll_quota == u32::MAX {
         record.polls_remaining = u32::MAX;
-        return;
+        return None;
     }
-    if guard.budget.consume_poll().is_none() {
+    let exhausted = guard.budget.consume_poll().is_none();
+    if exhausted {
         guard.set_cancel_requested(true);
         let quota = crate::types::CancelReason::poll_quota();
         if let Some(existing) = &mut guard.cancel_reason {
@@ -2031,6 +2039,11 @@ pub(crate) fn consume_budget_poll(record: &mut crate::record::TaskRecord) {
         }
     }
     record.polls_remaining = guard.budget.poll_quota;
+    Some(BudgetPollCharge {
+        remaining_polls: guard.budget.poll_quota,
+        remaining_cost: guard.budget.cost_quota,
+        exhausted: exhausted || guard.budget.poll_quota == 0,
+    })
 }
 
 /// Scoped setter for the thread-local scheduler pointer.
@@ -2523,6 +2536,8 @@ pub struct ThreeLaneScheduler {
     /// is one-time and occurs before RuntimeBuilder exposes the runtime.
     #[cfg(feature = "full-runtime")]
     schedule_capture: Arc<OnceLock<Arc<ScheduleCaptureRecorder>>>,
+    /// Opt-in bounded formal lifecycle observer shared with workers.
+    lifecycle_observer: Arc<OnceLock<crate::trace::LifecycleObserverHandle>>,
     /// Global injection queue for cross-thread wakeups.
     global: Arc<GlobalInjector>,
     /// Per-worker local schedulers for routing pinned local tasks.
@@ -2728,6 +2743,13 @@ impl ThreeLaneScheduler {
         self.schedule_capture
             .get()
             .map(|capture| capture.snapshot())
+    }
+
+    pub(crate) fn attach_lifecycle_observer(
+        &self,
+        observer: crate::trace::LifecycleObserverHandle,
+    ) {
+        let _ = self.lifecycle_observer.set(observer);
     }
 
     /// Tells an enabled schedule capture that `task` owns a `block_on`
@@ -2994,6 +3016,7 @@ impl ThreeLaneScheduler {
         let scheduler_evidence = None;
         #[cfg(feature = "full-runtime")]
         let schedule_capture = Arc::new(OnceLock::new());
+        let lifecycle_observer = Arc::new(OnceLock::new());
         let shutdown = Arc::new(AtomicBool::new(false));
         let mut workers = SmallVec::<[ThreeLaneWorker; 16]>::with_capacity(worker_count);
         let mut preemption_fairness_snapshots = SmallVec::<
@@ -3091,6 +3114,7 @@ impl ThreeLaneScheduler {
                 id,
                 #[cfg(feature = "full-runtime")]
                 schedule_capture: Arc::clone(&schedule_capture),
+                lifecycle_observer: Arc::clone(&lifecycle_observer),
                 local_store_key,
                 local: Arc::clone(&local_schedulers[id]),
                 stealers,
@@ -3203,6 +3227,7 @@ impl ThreeLaneScheduler {
             global,
             #[cfg(feature = "full-runtime")]
             schedule_capture,
+            lifecycle_observer,
             local_schedulers,
             local_ready,
             fast_queue_lengths,
@@ -3813,7 +3838,10 @@ impl ThreeLaneScheduler {
                 .fast_queue_lengths
                 .iter()
                 .any(|length| length.load(Ordering::Acquire) != 0)
-            || self.local_ready.iter().any(|queue| !queue.lock().is_empty())
+            || self
+                .local_ready
+                .iter()
+                .any(|queue| !queue.lock().is_empty())
             || self
                 .coordinator
                 .lifo_slots
@@ -3833,10 +3861,9 @@ impl ThreeLaneScheduler {
                 // run_pump_step restores the ambient owner on return.
                 // Select this runtime's retained !Send admissions without
                 // draining them or counting another nested runtime's lane.
-                let _owner =
-                    crate::runtime::spawn_mailbox::ScopedLocalSpawnLaneOwner::new(Arc::clone(
-                        mailbox,
-                    ));
+                let _owner = crate::runtime::spawn_mailbox::ScopedLocalSpawnLaneOwner::new(
+                    Arc::clone(mailbox),
+                );
                 !crate::runtime::spawn_mailbox::local_spawn_lane_is_empty()
             })
         {
@@ -4527,6 +4554,8 @@ pub struct ThreeLaneWorker {
     /// Empty in the default configuration; no recorder or Waker adapter exists.
     #[cfg(feature = "full-runtime")]
     schedule_capture: Arc<OnceLock<Arc<ScheduleCaptureRecorder>>>,
+    /// Opt-in bounded formal lifecycle observer (unset when disabled).
+    lifecycle_observer: Arc<OnceLock<crate::trace::LifecycleObserverHandle>>,
     /// Process-unique key of this runtime's per-thread local-task stores
     /// (GH#58, asupersync-1fyc8f); see [`ThreeLaneScheduler::local_store_key`].
     local_store_key: usize,
@@ -5874,6 +5903,58 @@ impl ThreeLaneWorker {
         self.timer_driver
             .as_ref()
             .map_or_else(crate::time::wall_now, TimerDriverHandle::now)
+    }
+
+    fn record_lifecycle_budget_charge(
+        &self,
+        task: TaskId,
+        region: RegionId,
+        charge: BudgetPollCharge,
+    ) {
+        if let Some(observer) = self.lifecycle_observer.get() {
+            observer.record(
+                self.capture_now(),
+                crate::trace::LifecycleEventKind::BudgetCharged {
+                    task: crate::trace::SlotIdentity::from_task(task),
+                    region: crate::trace::SlotIdentity::from_region(region),
+                    kind: crate::trace::BudgetChargeKind::PollQuota,
+                    remaining_polls: charge.remaining_polls,
+                    remaining_cost: charge.remaining_cost,
+                    exhausted: charge.exhausted,
+                },
+            );
+        }
+    }
+
+    fn record_lifecycle_cancel_ack(
+        &self,
+        task: TaskId,
+        receipt: &crate::record::task::CheckpointCancelAck,
+        now: Time,
+    ) {
+        if let Some(observer) = self.lifecycle_observer.get() {
+            if receipt.newly_materialized() {
+                let cleanup_budget = receipt.effective_reason.cleanup_budget();
+                observer.record(
+                    now,
+                    crate::trace::LifecycleEventKind::TaskCancelRequested {
+                        task: crate::trace::SlotIdentity::from_task(task),
+                        region: crate::trace::SlotIdentity::from_region(receipt.region_id),
+                        reason_kind: receipt.effective_reason.kind.into(),
+                        cleanup_poll_quota: cleanup_budget.poll_quota,
+                        cleanup_cost_quota: cleanup_budget.cost_quota,
+                    },
+                );
+            }
+            observer.record(
+                now,
+                crate::trace::LifecycleEventKind::TaskCancelAcknowledged {
+                    task: crate::trace::SlotIdentity::from_task(task),
+                    region: crate::trace::SlotIdentity::from_region(receipt.region_id),
+                    reason_kind: receipt.effective_reason.kind.into(),
+                },
+            );
+        }
     }
 
     #[cfg(feature = "full-runtime")]
@@ -10053,6 +10134,7 @@ impl ThreeLaneWorker {
             trace!(task_id = ?task_id, worker_id = self.id, "executing task");
         });
 
+        let mut budget_charge_event = None;
         let (stored, wake_state, priority, task_cx, cx_inner, cached_waker, cached_cancel_waker) = {
             // Fast path: single lock for global tasks (remove stored future + read record).
             let merged = self.with_task_table(|tt| {
@@ -10060,7 +10142,11 @@ impl ThreeLaneWorker {
                 tt.update_task(task_id, |record| {
                     record.start_running();
                     record.wake_state.begin_poll();
-                    consume_budget_poll(record);
+                    if let Some(charge) = consume_budget_poll(record)
+                        && self.lifecycle_observer.get().is_some()
+                    {
+                        budget_charge_event = Some((record.owner, charge));
+                    }
                     let priority = record.sched_priority;
                     let wake_state = Arc::clone(&record.wake_state);
                     // Preserve full Cx so scheduler sets CURRENT_CX during poll.
@@ -10117,7 +10203,11 @@ impl ThreeLaneWorker {
                     tt.update_task(task_id, |record| {
                         record.start_running();
                         record.wake_state.begin_poll();
-                        consume_budget_poll(record);
+                        if let Some(charge) = consume_budget_poll(record)
+                            && self.lifecycle_observer.get().is_some()
+                        {
+                            budget_charge_event = Some((record.owner, charge));
+                        }
                         let priority = record.sched_priority;
                         let wake_state = Arc::clone(&record.wake_state);
                         // Preserve full Cx so scheduler sets CURRENT_CX during poll.
@@ -10165,6 +10255,10 @@ impl ThreeLaneWorker {
                 )
             }
         };
+
+        if let Some((owner, charge)) = budget_charge_event {
+            self.record_lifecycle_budget_charge(task_id, owner, charge);
+        }
 
         let is_local = stored.is_local();
         #[cfg(feature = "full-runtime")]
@@ -10405,9 +10499,11 @@ impl ThreeLaneWorker {
                 };
                 let (cancel_ack, mut cancel_wakes) = cancel_effects.into_parts();
                 if let Some(receipt) = cancel_ack.as_ref() {
+                    let ack_now = self.capture_now();
+                    self.record_lifecycle_cancel_ack(task_id, receipt, ack_now);
                     #[cfg(feature = "full-runtime")]
                     if self.schedule_capture.get().is_some() {
-                        self.capture_cancel_ack(task_id, receipt, self.capture_now());
+                        self.capture_cancel_ack(task_id, receipt, ack_now);
                     }
                     let state = self
                         .state
@@ -10799,9 +10895,15 @@ impl ThreeLaneWorker {
                 obligation_observers,
             };
 
-            #[cfg(feature = "full-runtime")]
-            if let (Some(receipt), Some(now)) = (cancel_ack.as_ref(), capture_time) {
-                self.capture_cancel_ack(task_id, receipt, now);
+            if let Some(receipt) = cancel_ack.as_ref() {
+                if self.lifecycle_observer.get().is_some() {
+                    let ack_now = capture_time.unwrap_or_else(|| self.capture_now());
+                    self.record_lifecycle_cancel_ack(task_id, receipt, ack_now);
+                }
+                #[cfg(feature = "full-runtime")]
+                if let Some(now) = capture_time {
+                    self.capture_cancel_ack(task_id, receipt, now);
+                }
             }
             #[cfg(not(feature = "full-runtime"))]
             let _ = capture_time;
@@ -10883,9 +10985,15 @@ impl ThreeLaneWorker {
             let (cancel_ack, checkpoint_wakes) =
                 Self::consume_cancel_ack_locked(&mut state, task_id).into_parts();
             cancel_wakes.merge(checkpoint_wakes);
-            #[cfg(feature = "full-runtime")]
-            if let (Some(receipt), Some(now)) = (cancel_ack.as_ref(), capture_time) {
-                self.capture_cancel_ack(task_id, receipt, now);
+            if let Some(receipt) = cancel_ack.as_ref() {
+                if self.lifecycle_observer.get().is_some() {
+                    let ack_now = capture_time.unwrap_or_else(|| self.capture_now());
+                    self.record_lifecycle_cancel_ack(task_id, receipt, ack_now);
+                }
+                #[cfg(feature = "full-runtime")]
+                if let Some(now) = capture_time {
+                    self.capture_cancel_ack(task_id, receipt, now);
+                }
             }
             #[cfg(not(feature = "full-runtime"))]
             let _ = capture_time;

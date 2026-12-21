@@ -175,9 +175,8 @@ impl<F: Future> Future for CatchUnwind<F> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         // SAFETY: `inner` is structurally pinned and never moved out.
         let mut inner = unsafe { self.map_unchecked_mut(|this| &mut this.inner) };
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            inner.as_mut().poll(cx)
-        }));
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| inner.as_mut().poll(cx)));
         match result {
             Ok(Poll::Pending) => Poll::Pending,
             Ok(Poll::Ready(v)) => Poll::Ready(Ok(v)),
@@ -221,8 +220,12 @@ impl<Fut> Drop for RegionRunner<'_, Fut> {
             let reason = CancelReason::fail_fast().with_region(self.child_region);
             let effects = state.cancel_request(self.child_region, &reason, None);
             state.defer_cancel_dispatch(effects);
-            if let Some(region) = state.region(self.child_region) {
-                region.begin_close(None);
+            let began_parent = state.region(self.child_region).and_then(|region| {
+                let parent = region.parent;
+                region.begin_close(None).then_some(parent)
+            });
+            if let Some(parent) = began_parent {
+                state.record_region_close_begin(self.child_region, parent);
             }
             state.advance_region_state(self.child_region);
         }
@@ -887,14 +890,19 @@ impl<'scope, P: Policy> Scope<'scope, P> {
                     })
                     .collect();
                 for task_id in orphan_task_ids {
+                    state.record_forced_task_retirement(task_id, child_region);
                     if let Some(region) = state.region(child_region) {
                         region.remove_task(task_id);
                     }
                     state.recycle_task(task_id);
                 }
 
-                if let Some(region) = state.region(child_region) {
-                    region.begin_close(None);
+                let began_parent = state.region(child_region).and_then(|region| {
+                    let parent = region.parent;
+                    region.begin_close(None).then_some(parent)
+                });
+                if let Some(parent) = began_parent {
+                    state.record_region_close_begin(child_region, parent);
                 }
                 state.advance_region_state(child_region);
                 let (_, cancel_wakes) = cancel_effects.into_parts();
@@ -920,27 +928,31 @@ impl<'scope, P: Policy> Scope<'scope, P> {
             }
         };
 
-        match &outcome {
-            Outcome::Ok(_) => {
-                if let Some(region) = state.region(child_region) {
-                    region.begin_close(None);
-                }
-            }
+        let began_parent = match &outcome {
+            Outcome::Ok(_) => state.region(child_region).and_then(|region| {
+                let parent = region.parent;
+                region.begin_close(None).then_some(parent)
+            }),
             Outcome::Cancelled(reason) => {
                 let effects = state.cancel_request(child_region, reason, None);
                 state.defer_cancel_dispatch(effects);
-                if let Some(region) = state.region(child_region) {
-                    region.begin_close(None);
-                }
+                state.region(child_region).and_then(|region| {
+                    let parent = region.parent;
+                    region.begin_close(None).then_some(parent)
+                })
             }
             Outcome::Err(_) | Outcome::Panicked(_) => {
                 let reason = CancelReason::fail_fast().with_region(child_region);
                 let effects = state.cancel_request(child_region, &reason, None);
                 state.defer_cancel_dispatch(effects);
-                if let Some(region) = state.region(child_region) {
-                    region.begin_close(None);
-                }
+                state.region(child_region).and_then(|region| {
+                    let parent = region.parent;
+                    region.begin_close(None).then_some(parent)
+                })
             }
+        };
+        if let Some(parent) = began_parent {
+            state.record_region_close_begin(child_region, parent);
         }
 
         let close_notify = state.region(child_region).map(|r| r.close_notify.clone());

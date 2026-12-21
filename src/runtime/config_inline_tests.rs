@@ -372,6 +372,7 @@ fn zero_minimums_config() -> RuntimeConfig {
         capacity_hints: Some(RuntimeCapacityHints::new(0, 0, 0)),
         arena_temperature_policy: ArenaTemperaturePolicy::Unified,
         trace_storage_profile: TraceStorageProfile::Default,
+        lifecycle_observation: None,
         browser_ready_handoff_limit: 0,
         browser_worker_offload: BrowserWorkerOffloadConfig {
             enabled: true,
@@ -675,6 +676,7 @@ fn test_normalize_preserves_custom_values() {
         capacity_hints: Some(RuntimeCapacityHints::new(4096, 1024, 2048)),
         arena_temperature_policy: ArenaTemperaturePolicy::TieredColdEvidenceLargePages,
         trace_storage_profile: TraceStorageProfile::LargeMemory256G,
+        lifecycle_observation: None,
         browser_ready_handoff_limit: 64,
         browser_worker_offload: BrowserWorkerOffloadConfig {
             enabled: true,

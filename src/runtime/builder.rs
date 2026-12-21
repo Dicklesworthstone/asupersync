@@ -2998,6 +2998,26 @@ impl RuntimeBuilder {
         self
     }
 
+    /// Enables opt-in bounded formal lifecycle observation on this runtime.
+    ///
+    /// Disabled by default (`None`), so disabling observation performs zero
+    /// recording and preserves public execution outcomes identically.
+    #[must_use]
+    pub fn lifecycle_observation(
+        mut self,
+        config: crate::trace::LifecycleObservationConfig,
+    ) -> Self {
+        self.config.lifecycle_observation = Some(config);
+        self
+    }
+
+    /// Explicitly disables bounded formal lifecycle observation.
+    #[must_use]
+    pub fn disable_lifecycle_observation(mut self) -> Self {
+        self.config.lifecycle_observation = None;
+        self
+    }
+
     /// Record the scheduling decisions of the Lyapunov governor into `sink`.
     ///
     /// Every worker emits one `scheduler` evidence entry each time it consults
@@ -6262,6 +6282,20 @@ impl Runtime {
         self.inner.scheduler.schedule_capture_snapshot()
     }
 
+    /// Snapshot opt-in bounded formal lifecycle observations for this runtime.
+    ///
+    /// Returns `None` when [`RuntimeBuilder::lifecycle_observation`] was not
+    /// enabled. When enabled, the returned snapshot preserves `(slot, generation)`
+    /// entity identity and explicit bounded truncation metadata.
+    #[must_use]
+    pub fn lifecycle_trace_snapshot(&self) -> Option<crate::trace::LifecycleTraceSnapshot> {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lifecycle_trace_snapshot()
+    }
+
     /// Build a [`TaskInspector`] bound to this runtime's live task state.
     ///
     /// Every inspector query locks the runtime state (and, on the sharded
@@ -6606,6 +6640,20 @@ impl RuntimeHandle {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .trace_handle();
         Some(handle.snapshot())
+    }
+
+    /// Snapshot opt-in bounded formal lifecycle observations via this handle.
+    ///
+    /// Returns `None` if observation was not enabled or if this weak handle's
+    /// runtime has already been dropped.
+    #[must_use]
+    pub fn lifecycle_trace_snapshot(&self) -> Option<crate::trace::LifecycleTraceSnapshot> {
+        let inner = self.try_inner().ok()?;
+        inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lifecycle_trace_snapshot()
     }
 
     /// Build a [`Diagnostics`] engine bound to the runtime behind this handle.
@@ -7411,6 +7459,29 @@ impl CallerTaskRetirement<'_> {
                     None => complete(&mut state.tasks),
                 };
                 self.record = record;
+                if let Some(receipt) = ack.as_ref() {
+                    if receipt.newly_materialized() {
+                        let cleanup_budget = receipt.effective_reason.cleanup_budget();
+                        state.record_lifecycle_event(
+                            completion_time,
+                            crate::trace::LifecycleEventKind::TaskCancelRequested {
+                                task: crate::trace::SlotIdentity::from_task(task_id),
+                                region: crate::trace::SlotIdentity::from_region(receipt.region_id),
+                                reason_kind: receipt.effective_reason.kind.into(),
+                                cleanup_poll_quota: cleanup_budget.poll_quota,
+                                cleanup_cost_quota: cleanup_budget.cost_quota,
+                            },
+                        );
+                    }
+                    state.record_lifecycle_event(
+                        completion_time,
+                        crate::trace::LifecycleEventKind::TaskCancelAcknowledged {
+                            task: crate::trace::SlotIdentity::from_task(task_id),
+                            region: crate::trace::SlotIdentity::from_region(receipt.region_id),
+                            reason_kind: receipt.effective_reason.kind.into(),
+                        },
+                    );
+                }
                 (ack, wakes)
             } else {
                 // A completion audit already committed the terminal record
@@ -7907,6 +7978,13 @@ impl RuntimeInner {
             #[cfg(not(target_arch = "wasm32"))]
             guard.set_timer_driver(TimerDriverHandle::with_wall_clock());
         }
+        if let Some(obs_cfg) = config.lifecycle_observation {
+            guard.enable_lifecycle_observation(
+                crate::trace::LifecycleRuntimeKind::Native,
+                None,
+                obs_cfg,
+            );
+        }
         let root = guard.create_root_region(Budget::INFINITE);
         if let Some(limits) = config.root_region_limits.clone() {
             let _ = guard.set_region_limits(root, limits);
@@ -8052,6 +8130,9 @@ impl RuntimeInner {
                 .map(crate::record::RegionRecord::pending_spawn_handle);
             let clock = guard.timer_driver_handle();
             scheduler.attach_spawn_mailbox(Arc::clone(&mailbox));
+            if let Some(observer) = guard.lifecycle_observer_handle() {
+                scheduler.attach_lifecycle_observer(observer);
+            }
             guard.set_spawn_gateway(Arc::new(crate::runtime::spawn_mailbox::SpawnGateway::new(
                 Arc::clone(&mailbox),
                 scheduler.spawn_enqueued_notifier(),

@@ -185,8 +185,7 @@ pub struct Worker {
     /// Pre-allocated scratch vec for foreign-worker wakers (reused across polls).
     scratch_foreign_wakers: Cell<Vec<Waker>>,
     /// Captured lazily so pre-extracted-handle construction stays lock-free.
-    heap_retirements:
-        OnceLock<Arc<crate::runtime::spawn_mailbox::RegionHeapRetirementMailbox>>,
+    heap_retirements: OnceLock<Arc<crate::runtime::spawn_mailbox::RegionHeapRetirementMailbox>>,
 }
 
 impl std::fmt::Debug for Worker {
@@ -431,7 +430,10 @@ impl Worker {
             // a post-unlock notifier may reenter this boundary safely.
             let _ = self.heap_retirements.set(mailbox);
         }
-        let mailbox = self.heap_retirements.get().expect("retirement mailbox cached");
+        let mailbox = self
+            .heap_retirements
+            .get()
+            .expect("retirement mailbox cached");
         let mut count = 0;
         for _ in 0..HEAP_RETIREMENT_BATCH {
             if mailbox.is_empty() {
@@ -616,10 +618,25 @@ impl Worker {
                 if let Some(record) = state.task_mut(task_id) {
                     record.start_running();
                     record.wake_state.begin_poll();
-                    super::three_lane::consume_budget_poll(record);
+                    let budget_charge = super::three_lane::consume_budget_poll(record);
+                    let owner = record.owner;
                     let task_cx = record.cx.clone();
                     let wake_state = Arc::clone(&record.wake_state);
                     let cached = record.cached_waker.take();
+                    if let Some(charge) = budget_charge {
+                        let now = state.current_runtime_time();
+                        state.record_lifecycle_event(
+                            now,
+                            crate::trace::LifecycleEventKind::BudgetCharged {
+                                task: crate::trace::SlotIdentity::from_task(task_id),
+                                region: crate::trace::SlotIdentity::from_region(owner),
+                                kind: crate::trace::BudgetChargeKind::PollQuota,
+                                remaining_polls: charge.remaining_polls,
+                                remaining_cost: charge.remaining_cost,
+                                exhausted: charge.exhausted,
+                            },
+                        );
+                    }
                     drop(state);
                     (
                         AnyStoredTask::Local(local_task),
@@ -635,10 +652,25 @@ impl Worker {
                 if let Some(record) = state.task_mut(task_id) {
                     record.start_running();
                     record.wake_state.begin_poll();
-                    super::three_lane::consume_budget_poll(record);
+                    let budget_charge = super::three_lane::consume_budget_poll(record);
+                    let owner = record.owner;
                     let task_cx = record.cx.clone();
                     let wake_state = Arc::clone(&record.wake_state);
                     let cached = record.cached_waker.take();
+                    if let Some(charge) = budget_charge {
+                        let now = state.current_runtime_time();
+                        state.record_lifecycle_event(
+                            now,
+                            crate::trace::LifecycleEventKind::BudgetCharged {
+                                task: crate::trace::SlotIdentity::from_task(task_id),
+                                region: crate::trace::SlotIdentity::from_region(owner),
+                                kind: crate::trace::BudgetChargeKind::PollQuota,
+                                remaining_polls: charge.remaining_polls,
+                                remaining_cost: charge.remaining_cost,
+                                exhausted: charge.exhausted,
+                            },
+                        );
+                    }
                     drop(state);
                     (AnyStoredTask::Global(stored), task_cx, wake_state, cached)
                 } else {

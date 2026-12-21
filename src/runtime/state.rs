@@ -1513,7 +1513,15 @@ struct ObligationSettleReads {
 /// dispatch — the twin of [`RegionLifecycleEffect`].
 pub(crate) enum ObligationLifecycleEffect {
     /// Actual ownership projection; no synthetic reserve/terminal event.
-    Handoff { message: String, now: Time },
+    Handoff {
+        obligation: ObligationId,
+        from_holder: TaskId,
+        from_region: RegionId,
+        to_holder: TaskId,
+        to_region: RegionId,
+        message: String,
+        now: Time,
+    },
     /// Validator registration + Reserve transition, span/log, trace event,
     /// metrics, and both epoch advances for a freshly minted obligation.
     Reserve {
@@ -2178,6 +2186,16 @@ pub(crate) enum RegionLifecycleEffect {
         parent: Option<RegionId>,
         now: Time,
     },
+    /// Explicit formal region state transition (`Closing -> Draining` or
+    /// `Closing | Draining -> Finalizing`) for the opt-in bounded lifecycle observer.
+    StateChanged {
+        region_id: RegionId,
+        parent: Option<RegionId>,
+        from: crate::record::region::RegionState,
+        to: crate::record::region::RegionState,
+        cause: crate::trace::RegionTransitionCause,
+        now: Time,
+    },
     /// `RegionCloseComplete` trace event + `region_closed` lifetime metric
     /// (+ `drain_completed` for a cancelled region) for a completed close;
     /// `created_at` and the cancel stamp were captured before the arena
@@ -2812,7 +2830,12 @@ mod prepared_cleanup_manual_tests {
                     Some(Duration::ZERO)
                 );
                 assert_eq!(
-                    fixture.runtime.lock().unwrap().prepared_cleanup_retirements.len(),
+                    fixture
+                        .runtime
+                        .lock()
+                        .unwrap()
+                        .prepared_cleanup_retirements
+                        .len(),
                     1
                 );
 
@@ -3305,6 +3328,8 @@ pub struct RuntimeState {
     pub root_region: Option<RegionId>,
     /// Trace buffer for events.
     pub trace: TraceBufferHandle,
+    /// Opt-in bounded formal lifecycle observer (disabled / `None` by default).
+    lifecycle_observer: Option<crate::trace::LifecycleObserverHandle>,
     /// Metrics provider for runtime instrumentation.
     pub metrics: Arc<dyn MetricsProvider>,
     /// Callback-free count of panics caught while dispatching the direct
@@ -3664,6 +3689,7 @@ impl RuntimeState {
             completion_time: None,
             root_region: None,
             trace: TraceBufferHandle::new(trace_capacity),
+            lifecycle_observer: None,
             metrics,
             task_completion_observer_panics: Arc::new(AtomicU64::new(0)),
             task_spawn_observer_panics: Arc::new(AtomicU64::new(0)),
@@ -3985,7 +4011,7 @@ impl RuntimeState {
     }
 
     #[inline]
-    fn current_runtime_time(&self) -> Time {
+    pub(crate) fn current_runtime_time(&self) -> Time {
         self.completion_time.unwrap_or_else(|| {
             self.timer_driver
                 .as_ref()
@@ -5020,14 +5046,44 @@ impl RuntimeState {
             return CancellationEffects::ready(None);
         };
         let (receipt, mut wakes) = effects.into_parts();
-        if let Some(receipt) = receipt.as_ref()
-            && let Some(validation_result) =
+        if let Some(receipt) = receipt.as_ref() {
+            if let Some(observer) = self.lifecycle_observer.as_ref() {
+                let now = self.current_runtime_time();
+                if receipt.newly_materialized() {
+                    observer.record(
+                        now,
+                        crate::trace::LifecycleEventKind::TaskCancelRequested {
+                            task: crate::trace::SlotIdentity::from_task(task_id),
+                            region: crate::trace::SlotIdentity::from_region(receipt.region_id),
+                            reason_kind: receipt.effective_reason.kind.into(),
+                            cleanup_poll_quota: receipt
+                                .effective_reason
+                                .cleanup_budget()
+                                .poll_quota,
+                            cleanup_cost_quota: receipt
+                                .effective_reason
+                                .cleanup_budget()
+                                .cost_quota,
+                        },
+                    );
+                }
+                observer.record(
+                    now,
+                    crate::trace::LifecycleEventKind::TaskCancelAcknowledged {
+                        task: crate::trace::SlotIdentity::from_task(task_id),
+                        region: crate::trace::SlotIdentity::from_region(receipt.region_id),
+                        reason_kind: receipt.effective_reason.kind.into(),
+                    },
+                );
+            }
+            if let Some(validation_result) =
                 self.checkpoint_cancel_materialization_violation(task_id, receipt)
-        {
-            wakes.push_cancel_protocol_violation(
-                "checkpoint cancellation materialization",
-                validation_result,
-            );
+            {
+                wakes.push_cancel_protocol_violation(
+                    "checkpoint cancellation materialization",
+                    validation_result,
+                );
+            }
         }
         CancellationEffects::new(receipt, wakes)
     }
@@ -5052,13 +5108,25 @@ impl RuntimeState {
         reason: &CancelReason,
         budget: Budget,
     ) -> CancellationEffects<bool> {
-        let Some(effects) = self.update_task(task_id, |record| {
-            record.request_cancel_with_budget_and_publication(reason.clone(), budget)
+        let Some((effects, owner)) = self.update_task(task_id, |record| {
+            let owner = record.owner;
+            let effects = record.request_cancel_with_budget_and_publication(reason.clone(), budget);
+            (effects, owner)
         }) else {
             return CancellationEffects::ready(false);
         };
         let ((newly_cancelled, changed, publication), mut wakes) = effects.into_parts();
         if newly_cancelled {
+            self.record_lifecycle_event(
+                self.current_runtime_time(),
+                crate::trace::LifecycleEventKind::TaskCancelRequested {
+                    task: crate::trace::SlotIdentity::from_task(task_id),
+                    region: crate::trace::SlotIdentity::from_region(owner),
+                    reason_kind: reason.kind.into(),
+                    cleanup_poll_quota: budget.poll_quota,
+                    cleanup_cost_quota: budget.cost_quota,
+                },
+            );
             if let Some(validation_result) =
                 self.live_task_protocol_violation(task_id, TaskEvent::RequestCancel)
             {
@@ -5084,13 +5152,26 @@ impl RuntimeState {
         task_id: TaskId,
         reason: &CancelReason,
     ) -> CancellationEffects<Option<HandleCancelRoute>> {
-        let Some(effects) =
-            self.update_task(task_id, |record| record.request_cancel_for_handle(reason))
-        else {
+        let Some((effects, owner)) = self.update_task(task_id, |record| {
+            let owner = record.owner;
+            let effects = record.request_cancel_for_handle(reason);
+            (effects, owner)
+        }) else {
             return CancellationEffects::ready(None);
         };
         let (update, mut wakes) = effects.into_parts();
         if update.newly_cancelled {
+            let cleanup_budget = reason.cleanup_budget();
+            self.record_lifecycle_event(
+                self.current_runtime_time(),
+                crate::trace::LifecycleEventKind::TaskCancelRequested {
+                    task: crate::trace::SlotIdentity::from_task(task_id),
+                    region: crate::trace::SlotIdentity::from_region(owner),
+                    reason_kind: reason.kind.into(),
+                    cleanup_poll_quota: cleanup_budget.poll_quota,
+                    cleanup_cost_quota: cleanup_budget.cost_quota,
+                },
+            );
             if let Some(validation_result) =
                 self.live_task_protocol_violation(task_id, TaskEvent::RequestCancel)
             {
@@ -5183,7 +5264,9 @@ impl RuntimeState {
         // claimed the signal. Installing a live target must re-notify any
         // cancellation batches that still await publication.
         if self.pending_cancel_dispatch_ready.load(Ordering::Acquire)
-            || self.prepared_cleanup_retirement_ready.load(Ordering::Acquire)
+            || self
+                .prepared_cleanup_retirement_ready
+                .load(Ordering::Acquire)
         {
             self.pending_cancel_dispatch_wake.request();
         }
@@ -5279,8 +5362,10 @@ impl RuntimeState {
         outcome: crate::record::task::TaskOutcome,
     ) -> bool {
         let completion_time = self.completion_time;
-        self.update_task(task_id, |record| record.complete_at(outcome, completion_time))
-            .unwrap_or(false)
+        self.update_task(task_id, |record| {
+            record.complete_at(outcome, completion_time)
+        })
+        .unwrap_or(false)
     }
 
     /// Returns a mutable reference to a task record by ID.
@@ -5995,26 +6080,24 @@ impl RuntimeState {
         // the timestamp sampled before entering the runtime-state lock.
         let now = self.current_runtime_time();
         let trace_now = self.completion_time;
-        let idx = tasks
-            .resolve(&mut self.tasks)
-            .insert_pooled_task_with_at(
-                |idx, record| {
-                    // br-asupersync-j1e7zy: mutate the recycled record in place
-                    // instead of replacing it and discarding pooled allocations.
-                    // Both a recycled record and the miss-path constructor
-                    // already leave every field at its default.
-                    record.id = TaskId::from_arena(idx);
-                    record.owner = region;
-                    record.created_at = now;
-                    record.deadline = budget.deadline;
-                    record.polls_remaining = budget.poll_quota;
-                    #[cfg(feature = "tracing-integration")]
-                    {
-                        record.created_instant = trace_now.unwrap_or_else(crate::time::wall_now);
-                    }
-                },
-                trace_now,
-            );
+        let idx = tasks.resolve(&mut self.tasks).insert_pooled_task_with_at(
+            |idx, record| {
+                // br-asupersync-j1e7zy: mutate the recycled record in place
+                // instead of replacing it and discarding pooled allocations.
+                // Both a recycled record and the miss-path constructor
+                // already leave every field at its default.
+                record.id = TaskId::from_arena(idx);
+                record.owner = region;
+                record.created_at = now;
+                record.deadline = budget.deadline;
+                record.polls_remaining = budget.poll_quota;
+                #[cfg(feature = "tracing-integration")]
+                {
+                    record.created_instant = trace_now.unwrap_or_else(crate::time::wall_now);
+                }
+            },
+            trace_now,
+        );
         let task_id = TaskId::from_arena(idx);
 
         // Register task with cancel protocol validator
@@ -6169,13 +6252,14 @@ impl RuntimeState {
             self.notify_runtime_epoch_advance(super::epoch_tracker::ModuleId::TaskTable);
             let logical_time =
                 self.logical_time_from_table(tasks.resolve_ref(&self.tasks), task_id);
-            self.prepare_task_spawn_effects_with_logical_time(
+            self.prepare_task_spawn_effects_with_logical_time_and_role(
                 task_id,
                 region,
                 budget,
                 TaskSpawnSource::Direct,
                 now,
                 logical_time,
+                cleanup_task,
             )
         } else {
             TaskSpawnEffects::unregistered()
@@ -6551,22 +6635,20 @@ impl RuntimeState {
 
         let now = self.current_runtime_time();
         let trace_now = self.completion_time;
-        let idx = tasks
-            .resolve(&mut self.tasks)
-            .insert_pooled_task_with_at(
-                |idx, record| {
-                    record.id = TaskId::from_arena(idx);
-                    record.owner = region;
-                    record.created_at = now;
-                    record.deadline = budget.deadline;
-                    record.polls_remaining = budget.poll_quota;
-                    #[cfg(feature = "tracing-integration")]
-                    {
-                        record.created_instant = trace_now.unwrap_or_else(crate::time::wall_now);
-                    }
-                },
-                trace_now,
-            );
+        let idx = tasks.resolve(&mut self.tasks).insert_pooled_task_with_at(
+            |idx, record| {
+                record.id = TaskId::from_arena(idx);
+                record.owner = region;
+                record.created_at = now;
+                record.deadline = budget.deadline;
+                record.polls_remaining = budget.poll_quota;
+                #[cfg(feature = "tracing-integration")]
+                {
+                    record.created_instant = trace_now.unwrap_or_else(crate::time::wall_now);
+                }
+            },
+            trace_now,
+        );
         let task_id = TaskId::from_arena(idx);
 
         if self.cancel_protocol_tracking {
@@ -7484,6 +7566,92 @@ impl RuntimeState {
         self.trace.record_event(build);
     }
 
+    /// Enables opt-in bounded formal lifecycle observation on this runtime state.
+    pub fn enable_lifecycle_observation(
+        &mut self,
+        runtime_kind: crate::trace::LifecycleRuntimeKind,
+        seed: Option<u64>,
+        config: crate::trace::LifecycleObservationConfig,
+    ) -> crate::trace::LifecycleObserverHandle {
+        let handle = crate::trace::LifecycleObserverHandle::new(runtime_kind, seed, config);
+        self.lifecycle_observer = Some(handle.clone());
+        handle
+    }
+
+    /// Disables opt-in bounded formal lifecycle observation on this runtime state.
+    pub fn disable_lifecycle_observation(&mut self) {
+        self.lifecycle_observer = None;
+    }
+
+    /// Returns a clone of the bounded lifecycle observer handle when enabled.
+    #[must_use]
+    pub(crate) fn lifecycle_observer_handle(
+        &self,
+    ) -> Option<crate::trace::LifecycleObserverHandle> {
+        self.lifecycle_observer.clone()
+    }
+
+    /// Snapshots the bounded formal lifecycle trace when observation is enabled.
+    #[must_use]
+    pub fn lifecycle_trace_snapshot(&self) -> Option<crate::trace::LifecycleTraceSnapshot> {
+        self.lifecycle_observer
+            .as_ref()
+            .map(crate::trace::LifecycleObserverHandle::snapshot)
+    }
+
+    #[inline]
+    pub(crate) fn record_lifecycle_event(
+        &self,
+        time: Time,
+        kind: crate::trace::LifecycleEventKind,
+    ) {
+        if let Some(observer) = self.lifecycle_observer.as_ref() {
+            observer.record(time, kind);
+        }
+    }
+
+    /// Records an explicit `Open -> Closing` region transition for callers
+    /// (such as `Scope::region`) that call `RegionRecord::begin_close` directly.
+    pub(crate) fn record_region_close_begin(&self, region_id: RegionId, parent: Option<RegionId>) {
+        let now = self.current_runtime_time();
+        self.record_trace_event(|seq| {
+            TraceEvent::new(
+                seq,
+                now,
+                TraceEventKind::RegionCloseBegin,
+                TraceData::Region {
+                    region: region_id,
+                    parent,
+                },
+            )
+        });
+        self.record_lifecycle_event(
+            now,
+            crate::trace::LifecycleEventKind::RegionStateChanged {
+                region: crate::trace::SlotIdentity::from_region(region_id),
+                parent: parent.map(crate::trace::SlotIdentity::from_region),
+                from: crate::trace::LifecycleRegionState::Open,
+                to: crate::trace::LifecycleRegionState::Closing,
+                cause: crate::trace::RegionTransitionCause::CloseBegin,
+            },
+        );
+    }
+
+    /// Records an unsupported forced task retirement (for example, unstarted
+    /// orphan task recycling on panic unwind without cooperative cleanup).
+    pub(crate) fn record_forced_task_retirement(&self, task_id: TaskId, region_id: RegionId) {
+        let now = self.current_runtime_time();
+        self.record_lifecycle_event(
+            now,
+            crate::trace::LifecycleEventKind::TaskCompleted {
+                task: crate::trace::SlotIdentity::from_task(task_id),
+                region: crate::trace::SlotIdentity::from_region(region_id),
+                severity: crate::trace::LifecycleSeverity::Cancelled,
+                retirement: crate::trace::TaskRetirementMode::ForcedRetirement,
+            },
+        );
+    }
+
     pub(crate) fn notify_runtime_epoch_advance(&mut self, module: super::epoch_tracker::ModuleId) {
         let cursor = match module {
             super::epoch_tracker::ModuleId::RegionTable => &mut self.region_table_epoch,
@@ -7588,6 +7756,36 @@ impl RuntimeState {
         spawned_at: Time,
         logical_time: Option<LogicalTime>,
     ) -> TaskSpawnEffects {
+        self.prepare_task_spawn_effects_with_logical_time_and_role(
+            task_id,
+            region,
+            budget,
+            source,
+            spawned_at,
+            logical_time,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_task_spawn_effects_with_logical_time_and_role(
+        &self,
+        task_id: TaskId,
+        region: RegionId,
+        budget: Budget,
+        source: TaskSpawnSource,
+        spawned_at: Time,
+        logical_time: Option<LogicalTime>,
+        is_finalizer: bool,
+    ) -> TaskSpawnEffects {
+        self.record_lifecycle_event(
+            spawned_at,
+            crate::trace::LifecycleEventKind::TaskSpawned {
+                task: crate::trace::SlotIdentity::from_task(task_id),
+                region: crate::trace::SlotIdentity::from_region(region),
+                is_finalizer,
+            },
+        );
         let mut effects = TaskSpawnEffects::new(
             Arc::clone(&self.metrics),
             self.trace_handle(),
@@ -7605,11 +7803,7 @@ impl RuntimeState {
 
     /// Reads a task's logical tick from an explicit table. Mirror of
     /// [`Self::logical_time_for_task`] for external-table admission.
-    fn logical_time_from_table(
-        &self,
-        tasks: &TaskTable,
-        task_id: TaskId,
-    ) -> Option<LogicalTime> {
+    fn logical_time_from_table(&self, tasks: &TaskTable, task_id: TaskId) -> Option<LogicalTime> {
         let record = tasks.task(task_id)?;
         let cx = record.cx.as_ref()?;
         Some(self.logical_tick(cx))
@@ -7630,6 +7824,15 @@ impl RuntimeState {
         self.record_task_completion_trace_event(task, severity, |seq| {
             TraceEvent::complete(seq, now, task.id, task.owner)
         });
+        self.record_lifecycle_event(
+            now,
+            crate::trace::LifecycleEventKind::TaskCompleted {
+                task: crate::trace::SlotIdentity::from_task(task.id),
+                region: crate::trace::SlotIdentity::from_region(task.owner),
+                severity: severity.into(),
+                retirement: crate::trace::TaskRetirementMode::Cooperative,
+            },
+        );
 
         let duration = Duration::from_nanos(now.duration_since(task.created_at()));
         let outcome_kind = match &task.state {
@@ -8175,7 +8378,15 @@ impl RuntimeState {
         let now = self.current_runtime_time();
         self.emit_obligation_lifecycle_effect(
             effects,
-            ObligationLifecycleEffect::Handoff { message, now },
+            ObligationLifecycleEffect::Handoff {
+                obligation,
+                from_holder: old_holder,
+                from_region: old_region,
+                to_holder: new_holder,
+                to_region: new_region,
+                message,
+                now,
+            },
         );
         // The source application barrier is retired only after the arena
         // and destination ticket agree on the new owner.
@@ -8448,9 +8659,27 @@ impl RuntimeState {
         observers: &mut Option<&mut Vec<LifecycleObserverEffect>>,
     ) {
         match effect {
-            ObligationLifecycleEffect::Handoff { message, now } => {
+            ObligationLifecycleEffect::Handoff {
+                obligation,
+                from_holder,
+                from_region,
+                to_holder,
+                to_region,
+                message,
+                now,
+            } => {
                 self.notify_runtime_epoch_advance(super::epoch_tracker::ModuleId::RegionTable);
                 self.record_trace_event(|seq| TraceEvent::user_trace(seq, now, message));
+                self.record_lifecycle_event(
+                    now,
+                    crate::trace::LifecycleEventKind::ObligationTransferred {
+                        obligation: crate::trace::SlotIdentity::from_obligation(obligation),
+                        from_holder: crate::trace::SlotIdentity::from_task(from_holder),
+                        from_region: crate::trace::SlotIdentity::from_region(from_region),
+                        to_holder: crate::trace::SlotIdentity::from_task(to_holder),
+                        to_region: crate::trace::SlotIdentity::from_region(to_region),
+                    },
+                );
                 self.notify_runtime_epoch_advance(super::epoch_tracker::ModuleId::ObligationTable);
             }
             ObligationLifecycleEffect::Reserve {
@@ -8560,6 +8789,15 @@ impl RuntimeState {
         self.record_task_trace_event_with_logical_time(holder_logical_time, |seq| {
             TraceEvent::obligation_reserve(seq, now, obligation, holder, region, kind)
         });
+        self.record_lifecycle_event(
+            now,
+            crate::trace::LifecycleEventKind::ObligationReserved {
+                obligation: crate::trace::SlotIdentity::from_obligation(obligation),
+                holder: crate::trace::SlotIdentity::from_task(holder),
+                region: crate::trace::SlotIdentity::from_region(region),
+                kind: kind.into(),
+            },
+        );
         self.emit_lifecycle_observation(
             observers,
             LifecycleObserverEffect::ObligationCreated(region),
@@ -8734,6 +8972,15 @@ impl RuntimeState {
                 info.duration,
             )
         });
+        self.record_lifecycle_event(
+            now,
+            crate::trace::LifecycleEventKind::ObligationCommitted {
+                obligation: crate::trace::SlotIdentity::from_obligation(info.id),
+                holder: crate::trace::SlotIdentity::from_task(info.holder),
+                region: crate::trace::SlotIdentity::from_region(info.region),
+                kind: info.kind.into(),
+            },
+        );
         self.emit_lifecycle_observation(
             observers,
             LifecycleObserverEffect::ObligationDischarged(info.region),
@@ -8919,6 +9166,16 @@ impl RuntimeState {
                 info.reason,
             )
         });
+        self.record_lifecycle_event(
+            now,
+            crate::trace::LifecycleEventKind::ObligationAborted {
+                obligation: crate::trace::SlotIdentity::from_obligation(info.id),
+                holder: crate::trace::SlotIdentity::from_task(info.holder),
+                region: crate::trace::SlotIdentity::from_region(info.region),
+                kind: info.kind.into(),
+                reason: info.reason.into(),
+            },
+        );
         self.emit_lifecycle_observation(
             observers,
             LifecycleObserverEffect::ObligationDischarged(info.region),
@@ -9342,6 +9599,15 @@ impl RuntimeState {
                 info.duration,
             )
         });
+        self.record_lifecycle_event(
+            now,
+            crate::trace::LifecycleEventKind::ObligationLeaked {
+                obligation: crate::trace::SlotIdentity::from_obligation(info.id),
+                holder: crate::trace::SlotIdentity::from_task(info.holder),
+                region: crate::trace::SlotIdentity::from_region(info.region),
+                kind: info.kind.into(),
+            },
+        );
         self.emit_lifecycle_observation(
             observers,
             LifecycleObserverEffect::ObligationLeaked(info.region),
@@ -9695,6 +9961,16 @@ impl RuntimeState {
                     request_sequence = Some(seq);
                     TraceEvent::cancel_request(seq, now, task_id, region, reason.clone())
                 });
+                self.record_lifecycle_event(
+                    now,
+                    crate::trace::LifecycleEventKind::TaskCancelRequested {
+                        task: crate::trace::SlotIdentity::from_task(task_id),
+                        region: crate::trace::SlotIdentity::from_region(region),
+                        reason_kind: reason.kind.into(),
+                        cleanup_poll_quota: budget.poll_quota,
+                        cleanup_cost_quota: budget.cost_quota,
+                    },
+                );
             }
             self.trace.finish_cancellation_publication(
                 capture_start,
@@ -9968,12 +10244,15 @@ impl RuntimeState {
             });
 
             let mut drain_stamp = None;
+            let mut region_cancel_observed = false;
+            let mut close_transition = None;
             if let Some(region) = regions
                 .resolve_mut(&mut self.regions)
                 .get_mut(rid.arena_index())
             {
                 if region.state() != crate::record::region::RegionState::Closed {
                     drain_stamp = Some(region.cancel_report_stamp());
+                    region_cancel_observed = true;
                 }
                 // Use the properly chained reason.
                 // Try to transition to Closing with the reason.
@@ -9988,21 +10267,42 @@ impl RuntimeState {
                 // cancellation observers still travel in `wakes` for dispatch.
                 if region.begin_close_without_subscriber(Some(region_reason.clone())) {
                     let new_state = region.state();
-                    let _ = (old_state, new_state); // br-yj9czm: counter recomputed authoritatively, no-op transition note
-                    self.record_trace_event(|seq| {
-                        TraceEvent::new(
-                            seq,
-                            now,
-                            TraceEventKind::RegionCloseBegin,
-                            TraceData::Region {
-                                region: rid,
-                                parent: node.parent,
-                            },
-                        )
-                    });
+                    close_transition = Some((region.parent, old_state, new_state));
                 } else if region.state() != crate::record::region::RegionState::Closed {
                     region.strengthen_cancel_reason(region_reason);
                 }
+            }
+            if region_cancel_observed {
+                self.record_lifecycle_event(
+                    now,
+                    crate::trace::LifecycleEventKind::RegionCancelRequested {
+                        region: crate::trace::SlotIdentity::from_region(rid),
+                        reason_kind: region_cancel_kind.into(),
+                    },
+                );
+            }
+            if let Some((region_parent, old_state, new_state)) = close_transition {
+                self.record_trace_event(|seq| {
+                    TraceEvent::new(
+                        seq,
+                        now,
+                        TraceEventKind::RegionCloseBegin,
+                        TraceData::Region {
+                            region: rid,
+                            parent: node.parent,
+                        },
+                    )
+                });
+                self.record_lifecycle_event(
+                    now,
+                    crate::trace::LifecycleEventKind::RegionStateChanged {
+                        region: crate::trace::SlotIdentity::from_region(rid),
+                        parent: region_parent.map(crate::trace::SlotIdentity::from_region),
+                        from: old_state.into(),
+                        to: new_state.into(),
+                        cause: crate::trace::RegionTransitionCause::CancelRequest,
+                    },
+                );
             }
             // The drain stamp reads the clock when the report is dispatched,
             // not here under the state lock (br-asupersync-x9mmxl).
@@ -10104,6 +10404,16 @@ impl RuntimeState {
                         request_sequence = Some(seq);
                         TraceEvent::cancel_request(seq, now, task_id, rid, task_reason.clone())
                     });
+                    self.record_lifecycle_event(
+                        now,
+                        crate::trace::LifecycleEventKind::TaskCancelRequested {
+                            task: crate::trace::SlotIdentity::from_task(task_id),
+                            region: crate::trace::SlotIdentity::from_region(rid),
+                            reason_kind: task_reason.kind.into(),
+                            cleanup_poll_quota: task_budget_res.poll_quota,
+                            cleanup_cost_quota: task_budget_res.cost_quota,
+                        },
+                    );
                 }
 
                 // An already-cancelled masked finalizer may have the same task
@@ -10827,6 +11137,7 @@ impl RuntimeState {
                     ))
                 }),
             };
+            let finalizer_succeeded = matches!(cleanup, Outcome::Ok(()));
             if let Some(region) = self.regions.get(owner.arena_index()) {
                 // Record the real scheduled finalizer terminal before retiring
                 // its identity/barrier. Ordinary child outcomes stay separate.
@@ -10872,10 +11183,12 @@ impl RuntimeState {
 
             // E2 S4c-2c-i (br-asupersync-m9wsza): Embedded until the
             // guard-held completion sibling threads this phase's targets.
-            self.record_finalizer_run_in(
+            self.record_finalizer_run_with_lifecycle(
                 &AdmissionRegionTarget::Embedded,
                 owner,
                 finalizer_id,
+                Some(task_id),
+                finalizer_succeeded,
                 effects,
             );
         }
@@ -11080,9 +11393,9 @@ impl RuntimeState {
             else {
                 continue;
             };
-            let future: BoxedAsyncFinalizer = match finalizer {
-                Finalizer::Sync(finalizer) => Box::pin(async move { finalizer() }),
-                Finalizer::Async(future) => future,
+            let (is_async, future): (bool, BoxedAsyncFinalizer) = match finalizer {
+                Finalizer::Sync(finalizer) => (false, Box::pin(async move { finalizer() })),
+                Finalizer::Async(future) => (true, future),
             };
             let shutdown_budget = regions
                 .resolve_ref(&self.regions)
@@ -11092,6 +11405,7 @@ impl RuntimeState {
             match self.spawn_finalizer_task_in(
                 region_id,
                 finalizer_id,
+                is_async,
                 future,
                 shutdown_budget,
                 tasks,
@@ -11164,6 +11478,15 @@ impl RuntimeState {
             region_id,
             RegionEvent::FinalizerStarted,
             "failed-start inline async finalizer",
+        );
+        self.record_lifecycle_event(
+            self.current_runtime_time(),
+            crate::trace::LifecycleEventKind::FinalizerStarted {
+                region: crate::trace::SlotIdentity::from_region(region_id),
+                finalizer_id,
+                task: None,
+                is_async: true,
+            },
         );
 
         let deadline = self
@@ -11372,8 +11695,10 @@ impl RuntimeState {
     /// and close eligibility remain governed by the separate manual receipts.
     pub(crate) fn pop_prepared_cleanup_retirement(&mut self) -> Option<PreparedCleanupRetirement> {
         let retirement = self.prepared_cleanup_retirements.pop();
-        self.prepared_cleanup_retirement_ready
-            .store(self.has_queued_prepared_cleanup_retirements(), Ordering::Release);
+        self.prepared_cleanup_retirement_ready.store(
+            self.has_queued_prepared_cleanup_retirements(),
+            Ordering::Release,
+        );
         retirement
     }
 
@@ -11473,6 +11798,7 @@ impl RuntimeState {
         &mut self,
         region_id: RegionId,
         finalizer_id: u64,
+        is_async: bool,
         future: BoxedAsyncFinalizer,
         shutdown_budget: crate::record::finalizer::ShutdownBudget,
         tasks: &mut AdmissionTaskTarget<'_>,
@@ -11565,13 +11891,14 @@ impl RuntimeState {
             let logical_time = self.logical_time_from_table(tasks.resolve_ref(&self.tasks), task);
             self.notify_runtime_epoch_advance(super::epoch_tracker::ModuleId::TaskTable);
             let mut infrastructure = prepared.infrastructure;
-            infrastructure.4 = self.prepare_task_spawn_effects_with_logical_time(
+            infrastructure.4 = self.prepare_task_spawn_effects_with_logical_time_and_role(
                 task,
                 region_id,
                 budget,
                 TaskSpawnSource::Direct,
                 now,
                 logical_time,
+                true,
             );
             infrastructure
         } else {
@@ -11701,6 +12028,15 @@ impl RuntimeState {
             RegionEvent::FinalizerStarted,
             "async finalizer start",
         );
+        self.record_lifecycle_event(
+            self.current_runtime_time(),
+            crate::trace::LifecycleEventKind::FinalizerStarted {
+                region: crate::trace::SlotIdentity::from_region(region_id),
+                finalizer_id,
+                task: Some(crate::trace::SlotIdentity::from_task(task_id)),
+                is_async,
+            },
+        );
         Ok((task_id, budget.priority, spawn_effects))
     }
 
@@ -11746,7 +12082,7 @@ impl RuntimeState {
             };
             region.add_finalizer(Finalizer::Sync(Box::new(f)));
         }
-        self.record_finalizer_registration(&regions, finalizer_id, region_id);
+        self.record_finalizer_registration(&regions, finalizer_id, region_id, false);
 
         // Track finalizer work in debt monitor
         let cancel_reason = CancelReason::user("sync_finalizer_registration");
@@ -11800,7 +12136,7 @@ impl RuntimeState {
             };
             region.add_finalizer(Finalizer::Async(Box::pin(future)));
         }
-        self.record_finalizer_registration(&regions, finalizer_id, region_id);
+        self.record_finalizer_registration(&regions, finalizer_id, region_id, true);
 
         // Track async finalizer work in debt monitor
         let cancel_reason = CancelReason::user("async_finalizer_registration");
@@ -11832,6 +12168,7 @@ impl RuntimeState {
         regions: &AdmissionRegionTarget<'_>,
         id: u64,
         region: RegionId,
+        is_async: bool,
     ) {
         let now = self.current_runtime_time();
         self.validate_live_region_protocol_transition_in(
@@ -11850,6 +12187,14 @@ impl RuntimeState {
                 region,
                 time: now,
             });
+        self.record_lifecycle_event(
+            now,
+            crate::trace::LifecycleEventKind::FinalizerRegistered {
+                region: crate::trace::SlotIdentity::from_region(region),
+                finalizer_id: id,
+                is_async,
+            },
+        );
         self.notify_runtime_epoch_advance(super::epoch_tracker::ModuleId::RegionTable);
     }
 
@@ -11859,14 +12204,23 @@ impl RuntimeState {
         region: RegionId,
         id: u64,
     ) {
-        self.record_finalizer_run_in(regions, region, id, &mut LifecycleEffectsSink::Inline);
+        self.record_finalizer_run_with_lifecycle(
+            regions,
+            region,
+            id,
+            None,
+            true,
+            &mut LifecycleEffectsSink::Inline,
+        );
     }
 
-    fn record_finalizer_run_in(
+    fn record_finalizer_run_with_lifecycle(
         &mut self,
         regions: &AdmissionRegionTarget<'_>,
         region: RegionId,
         id: u64,
+        task: Option<TaskId>,
+        succeeded: bool,
         effects: &mut LifecycleEffectsSink<'_>,
     ) {
         // Queue pop, async admission, and manual handoff are not completion:
@@ -11898,6 +12252,15 @@ impl RuntimeState {
         let now = self.current_runtime_time();
         self.finalizer_history
             .push(FinalizerHistoryEvent::Ran { id, time: now });
+        self.record_lifecycle_event(
+            now,
+            crate::trace::LifecycleEventKind::FinalizerCompleted {
+                region: crate::trace::SlotIdentity::from_region(region),
+                finalizer_id: id,
+                task: task.map(crate::trace::SlotIdentity::from_task),
+                succeeded,
+            },
+        );
     }
 
     /// Clears debt for finalizers destroyed after all runtime workers stop.
@@ -12177,6 +12540,15 @@ impl RuntimeState {
             RegionEvent::FinalizerStarted,
             "manual finalizer handoff",
         );
+        self.record_lifecycle_event(
+            self.current_runtime_time(),
+            crate::trace::LifecycleEventKind::FinalizerStarted {
+                region: crate::trace::SlotIdentity::from_region(region_id),
+                finalizer_id,
+                task: None,
+                is_async: matches!(finalizer, Finalizer::Async(_)),
+            },
+        );
         let previous = self
             .active_manual_finalizers
             .insert(region_id, finalizer_id);
@@ -12310,6 +12682,15 @@ impl RuntimeState {
                         region_id,
                         RegionEvent::FinalizerStarted,
                         "sync finalizer start",
+                    );
+                    self.record_lifecycle_event(
+                        self.current_runtime_time(),
+                        crate::trace::LifecycleEventKind::FinalizerStarted {
+                            region: crate::trace::SlotIdentity::from_region(region_id),
+                            finalizer_id,
+                            task: None,
+                            is_async: false,
+                        },
                     );
 
                     // VALIDATION GAP FIX: Re-validate state after popping but before execution
@@ -12684,6 +13065,16 @@ impl RuntimeState {
                 },
             )
         });
+        self.record_lifecycle_event(
+            now,
+            crate::trace::LifecycleEventKind::RegionStateChanged {
+                region: crate::trace::SlotIdentity::from_region(region_id),
+                parent: parent.map(crate::trace::SlotIdentity::from_region),
+                from: crate::trace::LifecycleRegionState::Finalizing,
+                to: crate::trace::LifecycleRegionState::Closed,
+                cause: crate::trace::RegionTransitionCause::CompleteClose,
+            },
+        );
         let lifetime = Duration::from_nanos(now.duration_since(created_at));
         self.emit_lifecycle_observation(
             observers,
@@ -12722,6 +13113,13 @@ impl RuntimeState {
     ) {
         self.track_new_region_in_cancel_protocol_validator(region_id, None, now);
         self.record_trace_event(|seq| TraceEvent::region_created(seq, now, region_id, None));
+        self.record_lifecycle_event(
+            now,
+            crate::trace::LifecycleEventKind::RegionCreated {
+                region: crate::trace::SlotIdentity::from_region(region_id),
+                parent: None,
+            },
+        );
         self.emit_lifecycle_observation(
             observers,
             LifecycleObserverEffect::RegionCreated(region_id, None),
@@ -12754,6 +13152,13 @@ impl RuntimeState {
         self.record_trace_event(|seq| {
             TraceEvent::region_created(seq, now, region_id, Some(parent))
         });
+        self.record_lifecycle_event(
+            now,
+            crate::trace::LifecycleEventKind::RegionCreated {
+                region: crate::trace::SlotIdentity::from_region(region_id),
+                parent: Some(crate::trace::SlotIdentity::from_region(parent)),
+            },
+        );
         self.emit_lifecycle_observation(
             observers,
             LifecycleObserverEffect::RegionCreated(region_id, Some(parent)),
@@ -12837,6 +13242,35 @@ impl RuntimeState {
                         },
                     )
                 });
+                self.record_lifecycle_event(
+                    now,
+                    crate::trace::LifecycleEventKind::RegionStateChanged {
+                        region: crate::trace::SlotIdentity::from_region(region_id),
+                        parent: parent.map(crate::trace::SlotIdentity::from_region),
+                        from: crate::trace::LifecycleRegionState::Open,
+                        to: crate::trace::LifecycleRegionState::Closing,
+                        cause: crate::trace::RegionTransitionCause::SealedAutoClose,
+                    },
+                );
+            }
+            RegionLifecycleEffect::StateChanged {
+                region_id,
+                parent,
+                from,
+                to,
+                cause,
+                now,
+            } => {
+                self.record_lifecycle_event(
+                    now,
+                    crate::trace::LifecycleEventKind::RegionStateChanged {
+                        region: crate::trace::SlotIdentity::from_region(region_id),
+                        parent: parent.map(crate::trace::SlotIdentity::from_region),
+                        from: from.into(),
+                        to: to.into(),
+                        cause,
+                    },
+                );
             }
             RegionLifecycleEffect::RegionClosed {
                 region_id,
@@ -13033,6 +13467,18 @@ impl RuntimeState {
 
                         if let Some((old_state, new_state)) = transition {
                             self.note_read_biased_region_snapshot_transition(old_state, new_state);
+                            let now = self.current_runtime_time();
+                            self.emit_region_lifecycle_effect(
+                                effects,
+                                RegionLifecycleEffect::StateChanged {
+                                    region_id,
+                                    parent,
+                                    from: old_state,
+                                    to: new_state,
+                                    cause: crate::trace::RegionTransitionCause::BeginFinalize,
+                                    now,
+                                },
+                            );
                             true
                         } else {
                             false
@@ -13059,6 +13505,20 @@ impl RuntimeState {
                         region.begin_drain();
                         let new_state = region.state();
                         self.note_read_biased_region_snapshot_transition(old_state, new_state);
+                        if old_state != new_state {
+                            let now = self.current_runtime_time();
+                            self.emit_region_lifecycle_effect(
+                                effects,
+                                RegionLifecycleEffect::StateChanged {
+                                    region_id,
+                                    parent,
+                                    from: old_state,
+                                    to: new_state,
+                                    cause: crate::trace::RegionTransitionCause::BeginDrain,
+                                    now,
+                                },
+                            );
+                        }
 
                         self.notify_runtime_epoch_advance(
                             super::epoch_tracker::ModuleId::RegionTable,

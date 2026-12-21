@@ -2020,6 +2020,11 @@ pub struct RuntimeConfig {
     pub arena_temperature_policy: ArenaTemperaturePolicy,
     /// Trace and diagnostic retention policy for the runtime.
     pub trace_storage_profile: TraceStorageProfile,
+    /// Optional bounded formal lifecycle observation configuration.
+    ///
+    /// Disabled (`None`) by default so normal execution pays zero observation
+    /// overhead and produces identical public outcomes.
+    pub lifecycle_observation: Option<crate::trace::LifecycleObservationConfig>,
     /// Browser pump fairness bound for consecutive ready dispatches.
     ///
     /// When non-zero, browser-style single-thread pumps can yield to the host
@@ -2284,6 +2289,7 @@ impl Default for RuntimeConfig {
             capacity_hints: None,
             arena_temperature_policy: ArenaTemperaturePolicy::Unified,
             trace_storage_profile: TraceStorageProfile::Default,
+            lifecycle_observation: None,
             browser_ready_handoff_limit: 0,
             browser_worker_offload: BrowserWorkerOffloadConfig::default(),
             cancel_lane_max_streak: 16,
@@ -4670,3191 +4676,3228 @@ fn validate_slug_like(value: &str, label: &str) -> Result<(), String> {
 mod planner_and_bundles {
     use super::*;
 
-/// Schema version for mean-field capacity planner reports.
-pub const MEAN_FIELD_CAPACITY_PLANNER_REPORT_SCHEMA_VERSION: &str =
-    "mean-field-capacity-planner-report-v1";
+    /// Schema version for mean-field capacity planner reports.
+    pub const MEAN_FIELD_CAPACITY_PLANNER_REPORT_SCHEMA_VERSION: &str =
+        "mean-field-capacity-planner-report-v1";
 
-const MEAN_FIELD_MIN_CONFIDENCE_PERCENT: u8 = HOST_PROFILE_MIN_EVIDENCE_CONFIDENCE_PERCENT;
-const MEAN_FIELD_MAX_EXTRAPOLATION_BPS: u32 = 20_000;
+    const MEAN_FIELD_MIN_CONFIDENCE_PERCENT: u8 = HOST_PROFILE_MIN_EVIDENCE_CONFIDENCE_PERCENT;
+    const MEAN_FIELD_MAX_EXTRAPOLATION_BPS: u32 = 20_000;
 
-/// Operator-facing verdict for a mean-field capacity plan.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MeanFieldCapacityPlannerVerdict {
-    /// Planner is disabled and retained the conservative baseline.
-    Disabled,
-    /// Planner produced a certificate-backed recommendation.
-    Recommended,
-    /// Inputs were valid, but conservative fallback was safer.
-    NoWin,
-    /// Inputs were invalid, unsupported, or outside the calibrated envelope.
-    FailClosed,
-}
-
-impl MeanFieldCapacityPlannerVerdict {
-    /// Stable operator-facing verdict string.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Disabled => "disabled",
-            Self::Recommended => "recommended",
-            Self::NoWin => "no_win",
-            Self::FailClosed => "fail_closed",
-        }
+    /// Operator-facing verdict for a mean-field capacity plan.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum MeanFieldCapacityPlannerVerdict {
+        /// Planner is disabled and retained the conservative baseline.
+        Disabled,
+        /// Planner produced a certificate-backed recommendation.
+        Recommended,
+        /// Inputs were valid, but conservative fallback was safer.
+        NoWin,
+        /// Inputs were invalid, unsupported, or outside the calibrated envelope.
+        FailClosed,
     }
-}
 
-impl fmt::Display for MeanFieldCapacityPlannerVerdict {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// Workload mix used by the mean-field planner.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MeanFieldWorkloadMix {
-    /// Coordination/control-plane share in basis points.
-    pub coordination_basis_points: u16,
-    /// I/O or network share in basis points.
-    pub io_basis_points: u16,
-    /// CPU-bound service share in basis points.
-    pub cpu_basis_points: u16,
-    /// Evidence-retention and diagnostics share in basis points.
-    pub evidence_basis_points: u16,
-    /// Background/other share in basis points.
-    pub background_basis_points: u16,
-}
-
-impl MeanFieldWorkloadMix {
-    /// Build an explicit workload mix. Values must sum to 10_000 basis points.
-    #[must_use]
-    pub const fn new(
-        coordination_basis_points: u16,
-        io_basis_points: u16,
-        cpu_basis_points: u16,
-        evidence_basis_points: u16,
-        background_basis_points: u16,
-    ) -> Self {
-        Self {
-            coordination_basis_points,
-            io_basis_points,
-            cpu_basis_points,
-            evidence_basis_points,
-            background_basis_points,
+    impl MeanFieldCapacityPlannerVerdict {
+        /// Stable operator-facing verdict string.
+        #[must_use]
+        pub const fn as_str(self) -> &'static str {
+            match self {
+                Self::Disabled => "disabled",
+                Self::Recommended => "recommended",
+                Self::NoWin => "no_win",
+                Self::FailClosed => "fail_closed",
+            }
         }
     }
 
-    /// Balanced default for mixed agent-swarm workloads.
-    #[must_use]
-    pub const fn balanced() -> Self {
-        Self::new(2_500, 2_500, 2_500, 1_500, 1_000)
-    }
-
-    /// Total share represented by the mix.
-    #[must_use]
-    pub const fn total_basis_points(self) -> u32 {
-        self.coordination_basis_points as u32
-            + self.io_basis_points as u32
-            + self.cpu_basis_points as u32
-            + self.evidence_basis_points as u32
-            + self.background_basis_points as u32
-    }
-
-    fn validate(self) -> Result<(), String> {
-        let total = self.total_basis_points();
-        if total != 10_000 {
-            return Err(format!(
-                "workload mix must sum to 10000 basis points, got {total}"
-            ));
+    impl fmt::Display for MeanFieldCapacityPlannerVerdict {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.as_str())
         }
-        Ok(())
     }
 
-    fn pressure_basis_points(self) -> u32 {
-        10_000
-            + u32::from(self.coordination_basis_points) / 5
-            + u32::from(self.io_basis_points) / 10
-            + u32::from(self.evidence_basis_points) / 8
-            + u32::from(self.background_basis_points) / 20
+    /// Workload mix used by the mean-field planner.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct MeanFieldWorkloadMix {
+        /// Coordination/control-plane share in basis points.
+        pub coordination_basis_points: u16,
+        /// I/O or network share in basis points.
+        pub io_basis_points: u16,
+        /// CPU-bound service share in basis points.
+        pub cpu_basis_points: u16,
+        /// Evidence-retention and diagnostics share in basis points.
+        pub evidence_basis_points: u16,
+        /// Background/other share in basis points.
+        pub background_basis_points: u16,
     }
 
-    fn dominant_class(self) -> &'static str {
-        let rows = [
-            ("coordination", self.coordination_basis_points),
-            ("io", self.io_basis_points),
-            ("cpu", self.cpu_basis_points),
-            ("evidence", self.evidence_basis_points),
-            ("background", self.background_basis_points),
-        ];
-        rows.into_iter()
-            .max_by_key(|(_, value)| *value)
-            .map_or("unknown", |(name, _)| name)
+    impl MeanFieldWorkloadMix {
+        /// Build an explicit workload mix. Values must sum to 10_000 basis points.
+        #[must_use]
+        pub const fn new(
+            coordination_basis_points: u16,
+            io_basis_points: u16,
+            cpu_basis_points: u16,
+            evidence_basis_points: u16,
+            background_basis_points: u16,
+        ) -> Self {
+            Self {
+                coordination_basis_points,
+                io_basis_points,
+                cpu_basis_points,
+                evidence_basis_points,
+                background_basis_points,
+            }
+        }
+
+        /// Balanced default for mixed agent-swarm workloads.
+        #[must_use]
+        pub const fn balanced() -> Self {
+            Self::new(2_500, 2_500, 2_500, 1_500, 1_000)
+        }
+
+        /// Total share represented by the mix.
+        #[must_use]
+        pub const fn total_basis_points(self) -> u32 {
+            self.coordination_basis_points as u32
+                + self.io_basis_points as u32
+                + self.cpu_basis_points as u32
+                + self.evidence_basis_points as u32
+                + self.background_basis_points as u32
+        }
+
+        fn validate(self) -> Result<(), String> {
+            let total = self.total_basis_points();
+            if total != 10_000 {
+                return Err(format!(
+                    "workload mix must sum to 10000 basis points, got {total}"
+                ));
+            }
+            Ok(())
+        }
+
+        fn pressure_basis_points(self) -> u32 {
+            10_000
+                + u32::from(self.coordination_basis_points) / 5
+                + u32::from(self.io_basis_points) / 10
+                + u32::from(self.evidence_basis_points) / 8
+                + u32::from(self.background_basis_points) / 20
+        }
+
+        fn dominant_class(self) -> &'static str {
+            let rows = [
+                ("coordination", self.coordination_basis_points),
+                ("io", self.io_basis_points),
+                ("cpu", self.cpu_basis_points),
+                ("evidence", self.evidence_basis_points),
+                ("background", self.background_basis_points),
+            ];
+            rows.into_iter()
+                .max_by_key(|(_, value)| *value)
+                .map_or("unknown", |(name, _)| name)
+        }
+
+        fn conflicts_with_objective(
+            self,
+            objective: HostProfilePlannerObjective,
+        ) -> Option<String> {
+            match objective {
+                HostProfilePlannerObjective::EvidenceRetentionFirst
+                    if self.coordination_basis_points >= 4_000 =>
+                {
+                    Some(
+                        "conflicting_goals:evidence_retention_first_under_coordination_pressure"
+                            .to_string(),
+                    )
+                }
+                HostProfilePlannerObjective::LocalityFirst
+                    if self.evidence_basis_points >= 5_000 =>
+                {
+                    Some(
+                        "conflicting_goals:locality_first_under_evidence_retention_load"
+                            .to_string(),
+                    )
+                }
+                HostProfilePlannerObjective::TailProtectionFirst
+                    if self.cpu_basis_points >= 7_000 =>
+                {
+                    Some("conflicting_goals:tail_protection_first_under_cpu_saturation".to_string())
+                }
+                _ => None,
+            }
+        }
     }
 
-    fn conflicts_with_objective(self, objective: HostProfilePlannerObjective) -> Option<String> {
-        match objective {
-            HostProfilePlannerObjective::EvidenceRetentionFirst
-                if self.coordination_basis_points >= 4_000 =>
+    /// Stable reference to a proof artifact consumed by the mean-field planner.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct MeanFieldCapacityCertificateRef {
+        /// Certificate or artifact identifier.
+        pub artifact_id: String,
+        /// Certificate digest or digest-like reference.
+        pub digest: String,
+        /// Human-readable role for the proof.
+        pub role: String,
+    }
+
+    /// One controller setting emitted by the mean-field planner report.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct MeanFieldControllerSetting {
+        /// Controller or runtime surface.
+        pub controller: String,
+        /// Deterministic setting value.
+        pub setting: String,
+        /// Evidence source behind this row.
+        pub source: String,
+    }
+
+    /// Request for a dry-run mean-field capacity plan.
+    #[derive(Clone)]
+    pub struct MeanFieldCapacityPlannerRequest {
+        /// Whether the planner is enabled.
+        pub enabled: bool,
+        /// Objective used to interpret controller tradeoffs.
+        pub objective: HostProfilePlannerObjective,
+        /// Target host resources.
+        pub host_resources: HostProfileHostResources,
+        /// Requested host fingerprint.
+        pub host_fingerprint: CapacityEnvelopeHostFingerprint,
+        /// Workload mix for the target swarm.
+        pub workload_mix: MeanFieldWorkloadMix,
+        /// Capacity certificate that bounds all recommendations.
+        pub capacity_certificate: CapacityEnvelopeCertificate,
+        /// Confidence in the child evidence set, in percent.
+        pub evidence_confidence_percent: u8,
+        /// Stable capacity certificate id or path.
+        pub capacity_certificate_id: String,
+        /// Digest for the capacity certificate projection.
+        pub capacity_certificate_hash: String,
+        /// Replay command for the evidence packet.
+        pub replay_command: String,
+    }
+
+    impl MeanFieldCapacityPlannerRequest {
+        /// Compute a dry-run capacity plan without mutating runtime state.
+        #[must_use]
+        pub fn plan(&self) -> MeanFieldCapacityPlan {
+            if !self.enabled {
+                return self.disabled_plan();
+            }
+
+            let mut fail_reasons = Vec::new();
+            let mut no_win_reasons = Vec::new();
+            if let Err(reason) = self.workload_mix.validate() {
+                fail_reasons.push(reason);
+            }
+            if self.capacity_certificate_id.trim().is_empty() {
+                fail_reasons.push("capacity_certificate_id must not be empty".to_string());
+            }
+            if let Err(reason) =
+                validate_hashish(&self.capacity_certificate_hash, "capacity_certificate_hash")
             {
-                Some(
-                    "conflicting_goals:evidence_retention_first_under_coordination_pressure"
-                        .to_string(),
-                )
+                fail_reasons.push(reason);
             }
-            HostProfilePlannerObjective::LocalityFirst if self.evidence_basis_points >= 5_000 => {
-                Some("conflicting_goals:locality_first_under_evidence_retention_load".to_string())
+            if self.replay_command.trim().is_empty() {
+                fail_reasons.push("replay_command must not be empty".to_string());
             }
-            HostProfilePlannerObjective::TailProtectionFirst if self.cpu_basis_points >= 7_000 => {
-                Some("conflicting_goals:tail_protection_first_under_cpu_saturation".to_string())
+            if let Err(reason) = self
+                .host_fingerprint
+                .validate_for_resources(&self.host_resources, "request host fingerprint")
+            {
+                fail_reasons.push(reason);
             }
-            _ => None,
-        }
-    }
-}
-
-/// Stable reference to a proof artifact consumed by the mean-field planner.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MeanFieldCapacityCertificateRef {
-    /// Certificate or artifact identifier.
-    pub artifact_id: String,
-    /// Certificate digest or digest-like reference.
-    pub digest: String,
-    /// Human-readable role for the proof.
-    pub role: String,
-}
-
-/// One controller setting emitted by the mean-field planner report.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MeanFieldControllerSetting {
-    /// Controller or runtime surface.
-    pub controller: String,
-    /// Deterministic setting value.
-    pub setting: String,
-    /// Evidence source behind this row.
-    pub source: String,
-}
-
-/// Request for a dry-run mean-field capacity plan.
-#[derive(Clone)]
-pub struct MeanFieldCapacityPlannerRequest {
-    /// Whether the planner is enabled.
-    pub enabled: bool,
-    /// Objective used to interpret controller tradeoffs.
-    pub objective: HostProfilePlannerObjective,
-    /// Target host resources.
-    pub host_resources: HostProfileHostResources,
-    /// Requested host fingerprint.
-    pub host_fingerprint: CapacityEnvelopeHostFingerprint,
-    /// Workload mix for the target swarm.
-    pub workload_mix: MeanFieldWorkloadMix,
-    /// Capacity certificate that bounds all recommendations.
-    pub capacity_certificate: CapacityEnvelopeCertificate,
-    /// Confidence in the child evidence set, in percent.
-    pub evidence_confidence_percent: u8,
-    /// Stable capacity certificate id or path.
-    pub capacity_certificate_id: String,
-    /// Digest for the capacity certificate projection.
-    pub capacity_certificate_hash: String,
-    /// Replay command for the evidence packet.
-    pub replay_command: String,
-}
-
-impl MeanFieldCapacityPlannerRequest {
-    /// Compute a dry-run capacity plan without mutating runtime state.
-    #[must_use]
-    pub fn plan(&self) -> MeanFieldCapacityPlan {
-        if !self.enabled {
-            return self.disabled_plan();
-        }
-
-        let mut fail_reasons = Vec::new();
-        let mut no_win_reasons = Vec::new();
-        if let Err(reason) = self.workload_mix.validate() {
-            fail_reasons.push(reason);
-        }
-        if self.capacity_certificate_id.trim().is_empty() {
-            fail_reasons.push("capacity_certificate_id must not be empty".to_string());
-        }
-        if let Err(reason) =
-            validate_hashish(&self.capacity_certificate_hash, "capacity_certificate_hash")
-        {
-            fail_reasons.push(reason);
-        }
-        if self.replay_command.trim().is_empty() {
-            fail_reasons.push("replay_command must not be empty".to_string());
-        }
-        if let Err(reason) = self
-            .host_fingerprint
-            .validate_for_resources(&self.host_resources, "request host fingerprint")
-        {
-            fail_reasons.push(reason);
-        }
-        if self.capacity_certificate.host_fingerprint.hostname != self.host_fingerprint.hostname
-            || self.capacity_certificate.host_fingerprint.arch != self.host_fingerprint.arch
-            || self.capacity_certificate.host_fingerprint.cpu_cores
-                != self.host_fingerprint.cpu_cores
-            || self.capacity_certificate.host_fingerprint.memory_gib
-                != self.host_fingerprint.memory_gib
-        {
-            fail_reasons
-                .push("capacity certificate host fingerprint did not match request".to_string());
-        }
-        if self.host_resources.cpu_cores
-            < self
-                .capacity_certificate
-                .selected_profile
-                .required_cpu_cores()
-        {
-            fail_reasons.push(format!(
-                "unsupported topology: {} requires {} CPU cores, host has {}",
-                self.capacity_certificate.selected_profile,
-                self.capacity_certificate
+            if self.capacity_certificate.host_fingerprint.hostname != self.host_fingerprint.hostname
+                || self.capacity_certificate.host_fingerprint.arch != self.host_fingerprint.arch
+                || self.capacity_certificate.host_fingerprint.cpu_cores
+                    != self.host_fingerprint.cpu_cores
+                || self.capacity_certificate.host_fingerprint.memory_gib
+                    != self.host_fingerprint.memory_gib
+            {
+                fail_reasons.push(
+                    "capacity certificate host fingerprint did not match request".to_string(),
+                );
+            }
+            if self.host_resources.cpu_cores
+                < self
+                    .capacity_certificate
                     .selected_profile
-                    .required_cpu_cores(),
-                self.host_resources.cpu_cores
-            ));
-        }
-        if self.host_resources.memory_gib
-            < self
-                .capacity_certificate
-                .selected_profile
-                .required_memory_gib()
-        {
-            fail_reasons.push(format!(
-                "unsupported memory envelope: {} requires {} GiB, host has {} GiB",
-                self.capacity_certificate.selected_profile,
-                self.capacity_certificate
-                    .selected_profile
-                    .required_memory_gib(),
-                self.host_resources.memory_gib
-            ));
-        }
-        if self.capacity_certificate.used_safe_fallback() {
-            no_win_reasons
-                .push("capacity certificate already selected conservative fallback".to_string());
-            no_win_reasons.extend(self.capacity_certificate.refusal_reasons.clone());
-        }
-        if self.capacity_certificate.evidence_snapshot.sample_count
-            < self.capacity_certificate.effective_budget.min_sample_count
-        {
-            fail_reasons.push(format!(
-                "capacity certificate sample_count {} below minimum {}",
-                self.capacity_certificate.evidence_snapshot.sample_count,
-                self.capacity_certificate.effective_budget.min_sample_count
-            ));
-        }
-        if self.evidence_confidence_percent < MEAN_FIELD_MIN_CONFIDENCE_PERCENT {
-            no_win_reasons.push(format!(
-                "evidence_confidence_percent {} below required {}",
-                self.evidence_confidence_percent, MEAN_FIELD_MIN_CONFIDENCE_PERCENT
-            ));
-        }
-        if let Some(reason) = self.workload_mix.conflicts_with_objective(self.objective) {
-            no_win_reasons.push(reason);
-        }
-
-        let safe_envelope = match self.capacity_certificate.safe_envelope {
-            Some(range) => range,
-            None => {
-                no_win_reasons
-                    .push("capacity certificate did not expose a safe envelope".to_string());
-                self.capacity_certificate.refused_envelope
+                    .required_cpu_cores()
+            {
+                fail_reasons.push(format!(
+                    "unsupported topology: {} requires {} CPU cores, host has {}",
+                    self.capacity_certificate.selected_profile,
+                    self.capacity_certificate
+                        .selected_profile
+                        .required_cpu_cores(),
+                    self.host_resources.cpu_cores
+                ));
             }
-        };
-        let measured_agents = self
-            .capacity_certificate
-            .evidence_snapshot
-            .measured_agent_count
-            .max(1);
-        let extrapolation_bps = saturating_mul_div(
-            safe_envelope.agent_max as u128,
-            10_000,
-            measured_agents as u128,
-        ) as u32;
-        if extrapolation_bps > MEAN_FIELD_MAX_EXTRAPOLATION_BPS {
-            fail_reasons.push(format!(
+            if self.host_resources.memory_gib
+                < self
+                    .capacity_certificate
+                    .selected_profile
+                    .required_memory_gib()
+            {
+                fail_reasons.push(format!(
+                    "unsupported memory envelope: {} requires {} GiB, host has {} GiB",
+                    self.capacity_certificate.selected_profile,
+                    self.capacity_certificate
+                        .selected_profile
+                        .required_memory_gib(),
+                    self.host_resources.memory_gib
+                ));
+            }
+            if self.capacity_certificate.used_safe_fallback() {
+                no_win_reasons.push(
+                    "capacity certificate already selected conservative fallback".to_string(),
+                );
+                no_win_reasons.extend(self.capacity_certificate.refusal_reasons.clone());
+            }
+            if self.capacity_certificate.evidence_snapshot.sample_count
+                < self.capacity_certificate.effective_budget.min_sample_count
+            {
+                fail_reasons.push(format!(
+                    "capacity certificate sample_count {} below minimum {}",
+                    self.capacity_certificate.evidence_snapshot.sample_count,
+                    self.capacity_certificate.effective_budget.min_sample_count
+                ));
+            }
+            if self.evidence_confidence_percent < MEAN_FIELD_MIN_CONFIDENCE_PERCENT {
+                no_win_reasons.push(format!(
+                    "evidence_confidence_percent {} below required {}",
+                    self.evidence_confidence_percent, MEAN_FIELD_MIN_CONFIDENCE_PERCENT
+                ));
+            }
+            if let Some(reason) = self.workload_mix.conflicts_with_objective(self.objective) {
+                no_win_reasons.push(reason);
+            }
+
+            let safe_envelope = match self.capacity_certificate.safe_envelope {
+                Some(range) => range,
+                None => {
+                    no_win_reasons
+                        .push("capacity certificate did not expose a safe envelope".to_string());
+                    self.capacity_certificate.refused_envelope
+                }
+            };
+            let measured_agents = self
+                .capacity_certificate
+                .evidence_snapshot
+                .measured_agent_count
+                .max(1);
+            let extrapolation_bps = saturating_mul_div(
+                safe_envelope.agent_max as u128,
+                10_000,
+                measured_agents as u128,
+            ) as u32;
+            if extrapolation_bps > MEAN_FIELD_MAX_EXTRAPOLATION_BPS {
+                fail_reasons.push(format!(
                 "safe agent ceiling extrapolated {}bps beyond measured evidence; max supported {}bps",
                 extrapolation_bps, MEAN_FIELD_MAX_EXTRAPOLATION_BPS
             ));
-        }
+            }
 
-        if !fail_reasons.is_empty() {
-            return self.fallback_plan(MeanFieldCapacityPlannerVerdict::FailClosed, fail_reasons);
-        }
-        if !no_win_reasons.is_empty() {
-            return self.fallback_plan(MeanFieldCapacityPlannerVerdict::NoWin, no_win_reasons);
-        }
+            if !fail_reasons.is_empty() {
+                return self
+                    .fallback_plan(MeanFieldCapacityPlannerVerdict::FailClosed, fail_reasons);
+            }
+            if !no_win_reasons.is_empty() {
+                return self.fallback_plan(MeanFieldCapacityPlannerVerdict::NoWin, no_win_reasons);
+            }
 
-        let pressure_basis_points = self.workload_mix.pressure_basis_points();
-        let recommended_agent_ceiling = saturating_mul_div(
-            safe_envelope.agent_max as u128,
-            10_000,
-            pressure_basis_points as u128,
-        ) as usize;
-        let recommended_agent_ceiling = recommended_agent_ceiling
-            .max(safe_envelope.agent_min.max(1))
-            .min(safe_envelope.agent_max.max(1));
-        let recommended_worker_threads = safe_envelope
-            .worker_max
-            .min(self.host_resources.cpu_cores)
-            .max(1);
-        let recommended_global_queue_limit = safe_envelope
-            .max_queue_depth
-            .max(recommended_agent_ceiling.saturating_mul(2))
-            .min(self.capacity_certificate.effective_budget.max_queue_depth);
-        let recommended_capacity_hints = RuntimeCapacityHints::from_expected_concurrent_tasks(
-            recommended_agent_ceiling
-                .saturating_mul(32)
-                .min(recommended_global_queue_limit.max(1)),
-        );
-        let recommended_trace_storage_profile = if self.workload_mix.evidence_basis_points >= 2_500
-            && self.host_resources.memory_gib >= 256
-        {
-            TraceStorageProfile::LargeMemory256G
-        } else {
-            self.capacity_certificate.final_bundle.trace_storage_profile
-        };
-        let recommended_arena_temperature_policy =
-            if self.workload_mix.evidence_basis_points >= 2_500 {
-                ArenaTemperaturePolicy::TieredColdEvidence
+            let pressure_basis_points = self.workload_mix.pressure_basis_points();
+            let recommended_agent_ceiling = saturating_mul_div(
+                safe_envelope.agent_max as u128,
+                10_000,
+                pressure_basis_points as u128,
+            ) as usize;
+            let recommended_agent_ceiling = recommended_agent_ceiling
+                .max(safe_envelope.agent_min.max(1))
+                .min(safe_envelope.agent_max.max(1));
+            let recommended_worker_threads = safe_envelope
+                .worker_max
+                .min(self.host_resources.cpu_cores)
+                .max(1);
+            let recommended_global_queue_limit = safe_envelope
+                .max_queue_depth
+                .max(recommended_agent_ceiling.saturating_mul(2))
+                .min(self.capacity_certificate.effective_budget.max_queue_depth);
+            let recommended_capacity_hints = RuntimeCapacityHints::from_expected_concurrent_tasks(
+                recommended_agent_ceiling
+                    .saturating_mul(32)
+                    .min(recommended_global_queue_limit.max(1)),
+            );
+            let recommended_trace_storage_profile = if self.workload_mix.evidence_basis_points
+                >= 2_500
+                && self.host_resources.memory_gib >= 256
+            {
+                TraceStorageProfile::LargeMemory256G
             } else {
-                self.capacity_certificate
-                    .final_bundle
-                    .arena_temperature_policy
+                self.capacity_certificate.final_bundle.trace_storage_profile
             };
-        let recommended_blocking_affinity_profile = self
-            .capacity_certificate
-            .final_bundle
-            .blocking
-            .affinity_profile;
-        let mut final_bundle = self.capacity_certificate.final_bundle.clone();
-        final_bundle.worker_threads = recommended_worker_threads;
-        final_bundle.global_queue_limit = recommended_global_queue_limit;
-        final_bundle.capacity_hints = Some(recommended_capacity_hints);
-        final_bundle.trace_storage_profile = recommended_trace_storage_profile;
-        final_bundle.arena_temperature_policy = recommended_arena_temperature_policy;
-        final_bundle.normalize();
+            let recommended_arena_temperature_policy =
+                if self.workload_mix.evidence_basis_points >= 2_500 {
+                    ArenaTemperaturePolicy::TieredColdEvidence
+                } else {
+                    self.capacity_certificate
+                        .final_bundle
+                        .arena_temperature_policy
+                };
+            let recommended_blocking_affinity_profile = self
+                .capacity_certificate
+                .final_bundle
+                .blocking
+                .affinity_profile;
+            let mut final_bundle = self.capacity_certificate.final_bundle.clone();
+            final_bundle.worker_threads = recommended_worker_threads;
+            final_bundle.global_queue_limit = recommended_global_queue_limit;
+            final_bundle.capacity_hints = Some(recommended_capacity_hints);
+            final_bundle.trace_storage_profile = recommended_trace_storage_profile;
+            final_bundle.arena_temperature_policy = recommended_arena_temperature_policy;
+            final_bundle.normalize();
 
-        MeanFieldCapacityPlan {
-            schema_version: MEAN_FIELD_CAPACITY_PLANNER_REPORT_SCHEMA_VERSION.to_string(),
-            verdict: MeanFieldCapacityPlannerVerdict::Recommended,
-            objective: self.objective,
-            selected_profile: self.capacity_certificate.selected_profile,
-            fallback_profile: self.capacity_certificate.fallback_profile,
-            host_fingerprint_class: host_fingerprint_class(&self.host_resources),
-            cpu_bucket: cpu_bucket(self.host_resources.cpu_cores).to_string(),
-            memory_bucket: memory_bucket(self.host_resources.memory_gib).to_string(),
-            workload_mix: self.workload_mix,
-            dominant_workload_class: self.workload_mix.dominant_class().to_string(),
-            recommended_agent_ceiling,
-            recommended_worker_threads,
-            recommended_global_queue_limit,
-            recommended_capacity_hints,
-            recommended_trace_storage_profile,
-            recommended_arena_temperature_policy,
-            recommended_blocking_affinity_profile,
-            recommended_bundle_digest: runtime_config_digest(&final_bundle),
-            confidence_percent: self.evidence_confidence_percent,
-            certificate_refs: self.certificate_refs(),
-            controller_settings: self.controller_settings(
+            MeanFieldCapacityPlan {
+                schema_version: MEAN_FIELD_CAPACITY_PLANNER_REPORT_SCHEMA_VERSION.to_string(),
+                verdict: MeanFieldCapacityPlannerVerdict::Recommended,
+                objective: self.objective,
+                selected_profile: self.capacity_certificate.selected_profile,
+                fallback_profile: self.capacity_certificate.fallback_profile,
+                host_fingerprint_class: host_fingerprint_class(&self.host_resources),
+                cpu_bucket: cpu_bucket(self.host_resources.cpu_cores).to_string(),
+                memory_bucket: memory_bucket(self.host_resources.memory_gib).to_string(),
+                workload_mix: self.workload_mix,
+                dominant_workload_class: self.workload_mix.dominant_class().to_string(),
+                recommended_agent_ceiling,
                 recommended_worker_threads,
                 recommended_global_queue_limit,
                 recommended_capacity_hints,
                 recommended_trace_storage_profile,
                 recommended_arena_temperature_policy,
-            ),
-            refusal_reasons: Vec::new(),
-            no_win: false,
-            replay_command: self.replay_command.trim().to_string(),
-        }
-    }
-
-    fn disabled_plan(&self) -> MeanFieldCapacityPlan {
-        let baseline = RuntimeConfig::default();
-        MeanFieldCapacityPlan {
-            schema_version: MEAN_FIELD_CAPACITY_PLANNER_REPORT_SCHEMA_VERSION.to_string(),
-            verdict: MeanFieldCapacityPlannerVerdict::Disabled,
-            objective: self.objective,
-            selected_profile: HostProfileId::ConservativeBaseline,
-            fallback_profile: HostProfileId::ConservativeBaseline,
-            host_fingerprint_class: host_fingerprint_class(&self.host_resources),
-            cpu_bucket: cpu_bucket(self.host_resources.cpu_cores).to_string(),
-            memory_bucket: memory_bucket(self.host_resources.memory_gib).to_string(),
-            workload_mix: self.workload_mix,
-            dominant_workload_class: self.workload_mix.dominant_class().to_string(),
-            recommended_agent_ceiling: 0,
-            recommended_worker_threads: baseline.worker_threads,
-            recommended_global_queue_limit: baseline.global_queue_limit,
-            recommended_capacity_hints: baseline.resolved_capacity_hints(),
-            recommended_trace_storage_profile: baseline.trace_storage_profile,
-            recommended_arena_temperature_policy: baseline.arena_temperature_policy,
-            recommended_blocking_affinity_profile: baseline.blocking.affinity_profile,
-            recommended_bundle_digest: runtime_config_digest(&baseline),
-            confidence_percent: 0,
-            certificate_refs: Vec::new(),
-            controller_settings: Vec::new(),
-            refusal_reasons: vec![
-                "mean-field capacity planner disabled; conservative baseline retained".to_string(),
-            ],
-            no_win: false,
-            replay_command: self.replay_command.trim().to_string(),
-        }
-    }
-
-    fn fallback_plan(
-        &self,
-        verdict: MeanFieldCapacityPlannerVerdict,
-        refusal_reasons: Vec<String>,
-    ) -> MeanFieldCapacityPlan {
-        let baseline = RuntimeConfig::default();
-        MeanFieldCapacityPlan {
-            schema_version: MEAN_FIELD_CAPACITY_PLANNER_REPORT_SCHEMA_VERSION.to_string(),
-            verdict,
-            objective: self.objective,
-            selected_profile: HostProfileId::ConservativeBaseline,
-            fallback_profile: HostProfileId::ConservativeBaseline,
-            host_fingerprint_class: host_fingerprint_class(&self.host_resources),
-            cpu_bucket: cpu_bucket(self.host_resources.cpu_cores).to_string(),
-            memory_bucket: memory_bucket(self.host_resources.memory_gib).to_string(),
-            workload_mix: self.workload_mix,
-            dominant_workload_class: self.workload_mix.dominant_class().to_string(),
-            recommended_agent_ceiling: 0,
-            recommended_worker_threads: baseline.worker_threads,
-            recommended_global_queue_limit: baseline.global_queue_limit,
-            recommended_capacity_hints: baseline.resolved_capacity_hints(),
-            recommended_trace_storage_profile: baseline.trace_storage_profile,
-            recommended_arena_temperature_policy: baseline.arena_temperature_policy,
-            recommended_blocking_affinity_profile: baseline.blocking.affinity_profile,
-            recommended_bundle_digest: runtime_config_digest(&baseline),
-            confidence_percent: self.evidence_confidence_percent,
-            certificate_refs: self.certificate_refs(),
-            controller_settings: Vec::new(),
-            refusal_reasons,
-            no_win: verdict == MeanFieldCapacityPlannerVerdict::NoWin,
-            replay_command: self.replay_command.trim().to_string(),
-        }
-    }
-
-    fn certificate_refs(&self) -> Vec<MeanFieldCapacityCertificateRef> {
-        let mut refs = vec![MeanFieldCapacityCertificateRef {
-            artifact_id: self.capacity_certificate_id.trim().to_string(),
-            digest: self.capacity_certificate_hash.trim().to_string(),
-            role: "capacity_envelope_certificate".to_string(),
-        }];
-        refs.extend(
-            self.capacity_certificate
-                .evidence_artifact_ids
-                .iter()
-                .map(|id| MeanFieldCapacityCertificateRef {
-                    artifact_id: id.clone(),
-                    digest: stable_sha256_hex(&[("artifact_id", id.clone())]),
-                    role: "child_controller_evidence".to_string(),
-                }),
-        );
-        refs
-    }
-
-    fn controller_settings(
-        &self,
-        worker_threads: usize,
-        global_queue_limit: usize,
-        capacity_hints: RuntimeCapacityHints,
-        trace_storage_profile: TraceStorageProfile,
-        arena_temperature_policy: ArenaTemperaturePolicy,
-    ) -> Vec<MeanFieldControllerSetting> {
-        vec![
-            MeanFieldControllerSetting {
-                controller: "worker_topology".to_string(),
-                setting: format!("worker_threads={worker_threads}"),
-                source: "mean_field_safe_envelope".to_string(),
-            },
-            MeanFieldControllerSetting {
-                controller: "queue_admission".to_string(),
-                setting: format!("global_queue_limit={global_queue_limit}"),
-                source: "capacity_certificate_queue_budget".to_string(),
-            },
-            MeanFieldControllerSetting {
-                controller: "arena_capacity".to_string(),
-                setting: format!(
-                    "task={} region={} obligation={}",
-                    capacity_hints.task_capacity,
-                    capacity_hints.region_capacity,
-                    capacity_hints.obligation_capacity
+                recommended_blocking_affinity_profile,
+                recommended_bundle_digest: runtime_config_digest(&final_bundle),
+                confidence_percent: self.evidence_confidence_percent,
+                certificate_refs: self.certificate_refs(),
+                controller_settings: self.controller_settings(
+                    recommended_worker_threads,
+                    recommended_global_queue_limit,
+                    recommended_capacity_hints,
+                    recommended_trace_storage_profile,
+                    recommended_arena_temperature_policy,
                 ),
-                source: "mean_field_agent_ceiling".to_string(),
-            },
-            MeanFieldControllerSetting {
-                controller: "trace_retention".to_string(),
-                setting: trace_storage_profile.to_string(),
-                source: "workload_mix_evidence_share".to_string(),
-            },
-            MeanFieldControllerSetting {
-                controller: "arena_temperature".to_string(),
-                setting: arena_temperature_policy.to_string(),
-                source: "workload_mix_evidence_share".to_string(),
-            },
-        ]
-    }
-}
-
-/// Dry-run report produced by the mean-field planner.
-#[derive(Clone)]
-pub struct MeanFieldCapacityPlan {
-    /// Report schema version.
-    pub schema_version: String,
-    /// Planner verdict.
-    pub verdict: MeanFieldCapacityPlannerVerdict,
-    /// Objective that drove tradeoff handling.
-    pub objective: HostProfilePlannerObjective,
-    /// Recommended or fallback profile.
-    pub selected_profile: HostProfileId,
-    /// Conservative fallback profile.
-    pub fallback_profile: HostProfileId,
-    /// Host class label used by smoke reports.
-    pub host_fingerprint_class: String,
-    /// CPU bucket used by operator logs.
-    pub cpu_bucket: String,
-    /// Memory bucket used by operator logs.
-    pub memory_bucket: String,
-    /// Workload mix supplied to the planner.
-    pub workload_mix: MeanFieldWorkloadMix,
-    /// Dominant workload class.
-    pub dominant_workload_class: String,
-    /// Recommended safe agent ceiling.
-    pub recommended_agent_ceiling: usize,
-    /// Recommended worker count.
-    pub recommended_worker_threads: usize,
-    /// Recommended global queue limit.
-    pub recommended_global_queue_limit: usize,
-    /// Recommended arena capacity hints.
-    pub recommended_capacity_hints: RuntimeCapacityHints,
-    /// Recommended trace storage profile.
-    pub recommended_trace_storage_profile: TraceStorageProfile,
-    /// Recommended arena temperature policy.
-    pub recommended_arena_temperature_policy: ArenaTemperaturePolicy,
-    /// Recommended blocking affinity profile.
-    pub recommended_blocking_affinity_profile: BlockingPoolAffinityProfile,
-    /// Digest of the dry-run bundle projection.
-    pub recommended_bundle_digest: String,
-    /// Evidence confidence score used by the planner.
-    pub confidence_percent: u8,
-    /// Certificate references inspected by the planner.
-    pub certificate_refs: Vec<MeanFieldCapacityCertificateRef>,
-    /// Controller setting rows.
-    pub controller_settings: Vec<MeanFieldControllerSetting>,
-    /// Refusal or fallback reasons.
-    pub refusal_reasons: Vec<String>,
-    /// Whether the valid input produced a no-win fallback.
-    pub no_win: bool,
-    /// Replay command for the evidence packet.
-    pub replay_command: String,
-}
-
-impl MeanFieldCapacityPlan {
-    /// Whether this report contains a usable recommendation.
-    #[must_use]
-    pub const fn recommended(&self) -> bool {
-        matches!(self.verdict, MeanFieldCapacityPlannerVerdict::Recommended)
-    }
-}
-
-fn host_fingerprint_class(resources: &HostProfileHostResources) -> String {
-    format!(
-        "{}_{}",
-        cpu_bucket(resources.cpu_cores),
-        memory_bucket(resources.memory_gib)
-    )
-}
-
-const fn cpu_bucket(cpu_cores: usize) -> &'static str {
-    if cpu_cores >= 64 {
-        "cpu_64_plus"
-    } else if cpu_cores >= 32 {
-        "cpu_32_63"
-    } else {
-        "cpu_lt_32"
-    }
-}
-
-const fn memory_bucket(memory_gib: usize) -> &'static str {
-    if memory_gib >= 256 {
-        "mem_256_plus"
-    } else if memory_gib >= 128 {
-        "mem_128_255"
-    } else {
-        "mem_lt_128"
-    }
-}
-
-/// Integrity mode for operator-facing profile bundles.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SignedProfileBundleIntegrityMode {
-    /// Digest-only integrity for explicit review-only bundle posture.
-    DigestOnlySha256,
-    /// Ed25519 signatures using the existing NKey signing primitive.
-    NkeyEd25519,
-}
-
-impl SignedProfileBundleIntegrityMode {
-    /// Stable operator-facing integrity mode identifier.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::DigestOnlySha256 => "digest_only_sha256",
-            Self::NkeyEd25519 => "nkey_ed25519",
-        }
-    }
-}
-
-impl fmt::Display for SignedProfileBundleIntegrityMode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// Execution posture requested by the bundle runner.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SignedProfileBundleExecutionMode {
-    /// Emit the bundle and receipt only; do not model an apply step.
-    DryRun,
-    /// Verify the emitted bundle for tamper or structural drift.
-    Verify,
-    /// Compare the emitted bundle against the conservative baseline before promotion.
-    ShadowRun,
-}
-
-impl SignedProfileBundleExecutionMode {
-    /// Stable operator-facing execution mode identifier.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::DryRun => "dry_run",
-            Self::Verify => "verify",
-            Self::ShadowRun => "shadow_run",
-        }
-    }
-}
-
-impl fmt::Display for SignedProfileBundleExecutionMode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// One controller-version claim embedded in the bundle manifest.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SignedProfileBundleControllerVersion {
-    /// Controller surface name.
-    pub controller: String,
-    /// Version string emitted by the controller proof surface.
-    pub contract_version: String,
-}
-
-impl SignedProfileBundleControllerVersion {
-    fn validate(&self, label: &str) -> Result<(), String> {
-        validate_slug_like(&self.controller, &format!("{label} controller"))?;
-        if self.contract_version.trim().is_empty() {
-            return Err(format!("{label} contract_version must not be empty"));
-        }
-        Ok(())
-    }
-}
-
-/// Deterministic digest of one child proof surface.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SignedProfileBundleChildEvidenceHash {
-    /// Controller surface name.
-    pub controller: String,
-    /// Referenced artifact path.
-    pub artifact_id: String,
-    /// Stable digest of the child proof reference.
-    pub digest_sha256: String,
-}
-
-impl SignedProfileBundleChildEvidenceHash {
-    fn validate(&self) -> Result<(), String> {
-        validate_slug_like(&self.controller, "child evidence controller")?;
-        validate_artifact_json_path(&self.artifact_id, "child evidence artifact_id")?;
-        if !is_hex_digest(&self.digest_sha256) {
-            return Err(
-                "child evidence digest_sha256 must be a 64-character hexadecimal digest"
-                    .to_string(),
-            );
-        }
-        Ok(())
-    }
-}
-
-/// Capacity certificate reference embedded in the signed bundle.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SignedProfileBundleCapacityCertificateReference {
-    /// Referenced artifact path.
-    pub artifact_id: String,
-    /// Contract version for the certificate runner.
-    pub contract_version: String,
-    /// Scenario identifier inside the certificate contract.
-    pub scenario_id: String,
-}
-
-impl SignedProfileBundleCapacityCertificateReference {
-    fn validate(&self) -> Result<(), String> {
-        validate_artifact_json_path(&self.artifact_id, "capacity certificate artifact_id")?;
-        if self.contract_version.trim().is_empty() {
-            return Err("capacity certificate contract_version must not be empty".to_string());
-        }
-        if self.scenario_id.trim().is_empty() {
-            return Err("capacity certificate scenario_id must not be empty".to_string());
-        }
-        Ok(())
-    }
-}
-
-const SIGNED_PROFILE_BUNDLE_SIGNATURE_DOMAIN: &str = "asupersync.signed-profile-bundle.v1";
-const SIGNED_PROFILE_BUNDLE_SIGNATURE_ALGORITHM: &str = "nkey_ed25519";
-
-/// Trusted signing key metadata for signed profile bundles.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SignedProfileBundleTrustedSigningKey {
-    /// Stable operator-facing key identifier.
-    pub key_id: String,
-    /// NKey public key used for Ed25519 verification.
-    pub public_key: String,
-    /// Whether this key is revoked and must fail closed.
-    pub revoked: bool,
-}
-
-/// Request-time signing policy used to emit a signed bundle.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SignedProfileBundleSignaturePolicy {
-    /// Required signing domain.
-    pub signing_domain: String,
-    /// Stable operator-facing key identifier.
-    pub key_id: String,
-    /// NKey public key expected to verify the signature.
-    pub public_key: String,
-    /// Signature algorithm identifier.
-    pub algorithm: String,
-    /// Optional NKey seed used by tests/offline tooling to emit the signature.
-    pub signing_seed: Option<String>,
-    /// Inclusive issuance timestamp in Unix seconds.
-    pub issued_at_unix_seconds: i64,
-    /// Exclusive expiry timestamp in Unix seconds.
-    pub expires_at_unix_seconds: i64,
-    /// Verification time in Unix seconds.
-    pub verification_time_unix_seconds: i64,
-    /// Monotone bundle epoch.
-    pub bundle_epoch: u64,
-    /// Lowest acceptable bundle epoch.
-    pub minimum_bundle_epoch: u64,
-    /// Whether signed mode is required and digest-only must be rejected.
-    pub signed_mode_required: bool,
-    /// Explicit trust store for verification.
-    pub trusted_keys: Vec<SignedProfileBundleTrustedSigningKey>,
-}
-
-/// Signature metadata embedded in a signed profile bundle manifest.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SignedProfileBundleSignature {
-    /// Required signing domain.
-    pub signing_domain: String,
-    /// Stable operator-facing key identifier.
-    pub key_id: String,
-    /// NKey public key used for Ed25519 verification.
-    pub public_key: String,
-    /// Signature algorithm identifier.
-    pub algorithm: String,
-    /// Inclusive issuance timestamp in Unix seconds.
-    pub issued_at_unix_seconds: i64,
-    /// Exclusive expiry timestamp in Unix seconds.
-    pub expires_at_unix_seconds: i64,
-    /// Monotone bundle epoch.
-    pub bundle_epoch: u64,
-    /// Digest lock for the referenced capacity certificate.
-    pub capacity_certificate_digest_sha256: String,
-    /// Root digest for all child proof hashes.
-    pub child_proof_graph_root_sha256: String,
-    /// Digest lock for rollback receipt chain inputs.
-    pub rollback_chain_digest_sha256: String,
-    /// Base64 no-pad encoded Ed25519 signature.
-    pub signature_base64: String,
-}
-
-impl SignedProfileBundleSignature {
-    fn digest_material(&self) -> String {
-        vec![
-            self.signing_domain.clone(),
-            self.key_id.clone(),
-            self.public_key.clone(),
-            self.algorithm.clone(),
-            self.issued_at_unix_seconds.to_string(),
-            self.expires_at_unix_seconds.to_string(),
-            self.bundle_epoch.to_string(),
-            self.capacity_certificate_digest_sha256.clone(),
-            self.child_proof_graph_root_sha256.clone(),
-            self.rollback_chain_digest_sha256.clone(),
-        ]
-        .join("|")
-    }
-}
-
-/// Canonical request for a profile-bundle manifest and rollback receipt.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SignedProfileBundleManifestRequest {
-    /// Automatic recommendation objective.
-    pub objective: HostProfilePlannerObjective,
-    /// Optional explicit profile request.
-    pub requested_profile: Option<HostProfileId>,
-    /// Host resources for the target deployment.
-    pub host_resources: HostProfileHostResources,
-    /// Controller proof surfaces available to the planner.
-    pub controller_evidence: HostProfileEvidenceSet,
-    /// Manual overrides that must win over the profile bundle.
-    pub manual_overrides: HostProfileManualOverrides,
-    /// Requested host fingerprint for the target host.
-    pub host_fingerprint: CapacityEnvelopeHostFingerprint,
-    /// Measured evidence snapshot for the host.
-    pub evidence_snapshot: CapacityEnvelopeEvidenceSnapshot,
-    /// Capacity budget used by the downstream certificate planner.
-    pub capacity_budget: CapacityEnvelopeBudget,
-    /// Candidate worker counts for the capacity sweep.
-    pub candidate_worker_counts: Vec<usize>,
-    /// Candidate agent counts for the capacity sweep.
-    pub candidate_agent_counts: Vec<usize>,
-    /// Stable bundle identifier.
-    pub bundle_id: String,
-    /// Integrity mode exposed to operators.
-    pub integrity_mode: SignedProfileBundleIntegrityMode,
-    /// Optional signed-mode policy.
-    pub signature_policy: Option<SignedProfileBundleSignaturePolicy>,
-    /// Classes of proof commands that justified the bundle.
-    pub proof_command_classes: Vec<String>,
-    /// Claimed controller versions for the manifest.
-    pub controller_versions: Vec<SignedProfileBundleControllerVersion>,
-    /// Supported-version allowlist used for verification.
-    pub supported_controller_versions: Vec<SignedProfileBundleControllerVersion>,
-    /// Referenced capacity certificate surface.
-    pub capacity_certificate_reference: SignedProfileBundleCapacityCertificateReference,
-    /// Previous runtime-config digest used for rollback.
-    pub previous_config_digest: String,
-    /// Rollback command template for the operator.
-    pub rollback_command_template: String,
-    /// Optional operator note, scrubbed before reporting.
-    pub operator_note: Option<String>,
-    /// Optional validation command summary, scrubbed before reporting.
-    pub validation_command: Option<String>,
-    /// Whether the operator must explicitly confirm application.
-    pub require_operator_confirmation: bool,
-    /// Requested execution posture.
-    pub execute_mode: SignedProfileBundleExecutionMode,
-    /// Optional field mutation used to prove tamper detection.
-    pub tamper_field: Option<String>,
-}
-
-impl SignedProfileBundleManifestRequest {
-    /// Build the canonical manifest, structural verification result, and rollback receipt.
-    #[must_use]
-    pub fn plan(&self) -> SignedProfileBundleBundle {
-        let host_profile_plan = HostProfilePlannerRequest {
-            objective: self.objective,
-            requested_profile: self.requested_profile,
-            host_resources: self.host_resources,
-            controller_evidence: self.controller_evidence.clone(),
-            manual_overrides: self.manual_overrides.clone(),
-            operator_note: self.operator_note.clone(),
-        }
-        .plan();
-
-        let capacity_certificate = CapacityEnvelopePlannerRequest {
-            objective: self.objective,
-            requested_profile: self.requested_profile,
-            host_resources: self.host_resources,
-            controller_evidence: self.controller_evidence.clone(),
-            manual_overrides: self.manual_overrides.clone(),
-            host_fingerprint: self.host_fingerprint.clone(),
-            evidence_snapshot: self.evidence_snapshot.clone(),
-            candidate_worker_counts: self.candidate_worker_counts.clone(),
-            candidate_agent_counts: self.candidate_agent_counts.clone(),
-            budget: self.capacity_budget,
-            budget_overrides: CapacityEnvelopeBudgetOverrides::default(),
-            environment_note: None,
-            validation_command: None,
-        }
-        .plan();
-
-        let bundle_plan =
-            if capacity_certificate.selected_profile == host_profile_plan.selected_profile {
-                host_profile_plan
-            } else {
-                HostProfilePlannerRequest {
-                    objective: self.objective,
-                    requested_profile: Some(capacity_certificate.selected_profile),
-                    host_resources: self.host_resources,
-                    controller_evidence: self.controller_evidence.clone(),
-                    manual_overrides: self.manual_overrides.clone(),
-                    operator_note: self.operator_note.clone(),
-                }
-                .plan()
-            };
-
-        let child_evidence_hashes =
-            build_signed_profile_bundle_child_evidence_hashes(&self.controller_evidence);
-        let feature_gates = build_signed_profile_bundle_feature_gates(&bundle_plan.final_bundle);
-        let integrity_limitations = match self.integrity_mode {
-            SignedProfileBundleIntegrityMode::DigestOnlySha256 => vec![
-                "digest-only mode; review-only integrity without asymmetric authentication"
-                    .to_string(),
-            ],
-            SignedProfileBundleIntegrityMode::NkeyEd25519 => Vec::new(),
-        };
-        let signature = self.signature_policy.as_ref().map(|policy| {
-            let capacity_certificate_digest_sha256 =
-                signed_profile_bundle_capacity_certificate_digest(
-                    &self.capacity_certificate_reference,
-                );
-            let child_proof_graph_root_sha256 =
-                signed_profile_bundle_child_proof_graph_root(&child_evidence_hashes);
-            let rollback_chain_digest_sha256 = signed_profile_bundle_rollback_chain_digest(
-                &self.previous_config_digest,
-                &self.rollback_command_template,
-                capacity_certificate.fallback_profile,
-                &capacity_certificate_digest_sha256,
-                &child_proof_graph_root_sha256,
-            );
-            SignedProfileBundleSignature {
-                signing_domain: policy.signing_domain.clone(),
-                key_id: policy.key_id.clone(),
-                public_key: policy.public_key.clone(),
-                algorithm: policy.algorithm.clone(),
-                issued_at_unix_seconds: policy.issued_at_unix_seconds,
-                expires_at_unix_seconds: policy.expires_at_unix_seconds,
-                bundle_epoch: policy.bundle_epoch,
-                capacity_certificate_digest_sha256,
-                child_proof_graph_root_sha256,
-                rollback_chain_digest_sha256,
-                signature_base64: String::new(),
+                refusal_reasons: Vec::new(),
+                no_win: false,
+                replay_command: self.replay_command.trim().to_string(),
             }
-        });
+        }
 
-        let mut manifest = SignedProfileBundleManifest {
-            bundle_id: self.bundle_id.clone(),
-            objective: self.objective,
-            requested_profile: self.requested_profile,
-            selected_profile: capacity_certificate.selected_profile,
-            fallback_profile: capacity_certificate.fallback_profile,
-            used_safe_fallback: capacity_certificate.used_safe_fallback(),
-            planning_refusal_reasons: capacity_certificate.refusal_reasons.clone(),
-            requested_host_resources: self.host_resources,
-            host_fingerprint: self.host_fingerprint.clone(),
-            integrity_mode: self.integrity_mode,
-            integrity_limitations,
-            signed_mode_required: self
-                .signature_policy
-                .as_ref()
-                .is_some_and(|policy| policy.signed_mode_required),
-            verification_time_unix_seconds: self
-                .signature_policy
-                .as_ref()
-                .map(|policy| policy.verification_time_unix_seconds),
-            minimum_bundle_epoch: self
-                .signature_policy
-                .as_ref()
-                .map(|policy| policy.minimum_bundle_epoch),
-            trusted_signing_keys: self
-                .signature_policy
-                .as_ref()
-                .map_or_else(Vec::new, |policy| policy.trusted_keys.clone()),
-            signature,
-            proof_command_classes: self.proof_command_classes.clone(),
-            feature_gates,
-            manual_override_fields: bundle_plan.manual_overrides_applied.clone(),
-            require_operator_confirmation: self.require_operator_confirmation,
-            profile_bundle_digest: runtime_config_digest(&bundle_plan.profile_bundle),
-            final_bundle_digest: runtime_config_digest(&bundle_plan.final_bundle),
-            config_diff_digest: host_profile_config_diff_digest(&bundle_plan.config_diff),
-            previous_config_digest: self.previous_config_digest.clone(),
-            rollback_command_template: self.rollback_command_template.clone(),
-            sanitized_operator_note: self.operator_note.as_deref().map(redact_sensitive_note),
-            sanitized_validation_command: self
-                .validation_command
-                .as_deref()
-                .map(redact_sensitive_note),
-            manifest_digest_sha256: String::new(),
-            capacity_certificate_reference: self.capacity_certificate_reference.clone(),
-            controller_versions: self.controller_versions.clone(),
-            supported_controller_versions: self.supported_controller_versions.clone(),
-            child_evidence_hashes,
-        };
-        manifest.manifest_digest_sha256 = manifest.compute_manifest_digest();
-        if let (Some(policy), Some(signature)) =
-            (self.signature_policy.as_ref(), manifest.signature.as_mut())
-        {
-            if let Some(seed) = policy.signing_seed.as_deref() {
-                if let Ok(key_pair) = KeyPair::from_seed(seed) {
-                    let payload = signed_profile_bundle_signature_payload(
-                        &manifest.manifest_digest_sha256,
-                        signature,
+        fn disabled_plan(&self) -> MeanFieldCapacityPlan {
+            let baseline = RuntimeConfig::default();
+            MeanFieldCapacityPlan {
+                schema_version: MEAN_FIELD_CAPACITY_PLANNER_REPORT_SCHEMA_VERSION.to_string(),
+                verdict: MeanFieldCapacityPlannerVerdict::Disabled,
+                objective: self.objective,
+                selected_profile: HostProfileId::ConservativeBaseline,
+                fallback_profile: HostProfileId::ConservativeBaseline,
+                host_fingerprint_class: host_fingerprint_class(&self.host_resources),
+                cpu_bucket: cpu_bucket(self.host_resources.cpu_cores).to_string(),
+                memory_bucket: memory_bucket(self.host_resources.memory_gib).to_string(),
+                workload_mix: self.workload_mix,
+                dominant_workload_class: self.workload_mix.dominant_class().to_string(),
+                recommended_agent_ceiling: 0,
+                recommended_worker_threads: baseline.worker_threads,
+                recommended_global_queue_limit: baseline.global_queue_limit,
+                recommended_capacity_hints: baseline.resolved_capacity_hints(),
+                recommended_trace_storage_profile: baseline.trace_storage_profile,
+                recommended_arena_temperature_policy: baseline.arena_temperature_policy,
+                recommended_blocking_affinity_profile: baseline.blocking.affinity_profile,
+                recommended_bundle_digest: runtime_config_digest(&baseline),
+                confidence_percent: 0,
+                certificate_refs: Vec::new(),
+                controller_settings: Vec::new(),
+                refusal_reasons: vec![
+                    "mean-field capacity planner disabled; conservative baseline retained"
+                        .to_string(),
+                ],
+                no_win: false,
+                replay_command: self.replay_command.trim().to_string(),
+            }
+        }
+
+        fn fallback_plan(
+            &self,
+            verdict: MeanFieldCapacityPlannerVerdict,
+            refusal_reasons: Vec<String>,
+        ) -> MeanFieldCapacityPlan {
+            let baseline = RuntimeConfig::default();
+            MeanFieldCapacityPlan {
+                schema_version: MEAN_FIELD_CAPACITY_PLANNER_REPORT_SCHEMA_VERSION.to_string(),
+                verdict,
+                objective: self.objective,
+                selected_profile: HostProfileId::ConservativeBaseline,
+                fallback_profile: HostProfileId::ConservativeBaseline,
+                host_fingerprint_class: host_fingerprint_class(&self.host_resources),
+                cpu_bucket: cpu_bucket(self.host_resources.cpu_cores).to_string(),
+                memory_bucket: memory_bucket(self.host_resources.memory_gib).to_string(),
+                workload_mix: self.workload_mix,
+                dominant_workload_class: self.workload_mix.dominant_class().to_string(),
+                recommended_agent_ceiling: 0,
+                recommended_worker_threads: baseline.worker_threads,
+                recommended_global_queue_limit: baseline.global_queue_limit,
+                recommended_capacity_hints: baseline.resolved_capacity_hints(),
+                recommended_trace_storage_profile: baseline.trace_storage_profile,
+                recommended_arena_temperature_policy: baseline.arena_temperature_policy,
+                recommended_blocking_affinity_profile: baseline.blocking.affinity_profile,
+                recommended_bundle_digest: runtime_config_digest(&baseline),
+                confidence_percent: self.evidence_confidence_percent,
+                certificate_refs: self.certificate_refs(),
+                controller_settings: Vec::new(),
+                refusal_reasons,
+                no_win: verdict == MeanFieldCapacityPlannerVerdict::NoWin,
+                replay_command: self.replay_command.trim().to_string(),
+            }
+        }
+
+        fn certificate_refs(&self) -> Vec<MeanFieldCapacityCertificateRef> {
+            let mut refs = vec![MeanFieldCapacityCertificateRef {
+                artifact_id: self.capacity_certificate_id.trim().to_string(),
+                digest: self.capacity_certificate_hash.trim().to_string(),
+                role: "capacity_envelope_certificate".to_string(),
+            }];
+            refs.extend(
+                self.capacity_certificate
+                    .evidence_artifact_ids
+                    .iter()
+                    .map(|id| MeanFieldCapacityCertificateRef {
+                        artifact_id: id.clone(),
+                        digest: stable_sha256_hex(&[("artifact_id", id.clone())]),
+                        role: "child_controller_evidence".to_string(),
+                    }),
+            );
+            refs
+        }
+
+        fn controller_settings(
+            &self,
+            worker_threads: usize,
+            global_queue_limit: usize,
+            capacity_hints: RuntimeCapacityHints,
+            trace_storage_profile: TraceStorageProfile,
+            arena_temperature_policy: ArenaTemperaturePolicy,
+        ) -> Vec<MeanFieldControllerSetting> {
+            vec![
+                MeanFieldControllerSetting {
+                    controller: "worker_topology".to_string(),
+                    setting: format!("worker_threads={worker_threads}"),
+                    source: "mean_field_safe_envelope".to_string(),
+                },
+                MeanFieldControllerSetting {
+                    controller: "queue_admission".to_string(),
+                    setting: format!("global_queue_limit={global_queue_limit}"),
+                    source: "capacity_certificate_queue_budget".to_string(),
+                },
+                MeanFieldControllerSetting {
+                    controller: "arena_capacity".to_string(),
+                    setting: format!(
+                        "task={} region={} obligation={}",
+                        capacity_hints.task_capacity,
+                        capacity_hints.region_capacity,
+                        capacity_hints.obligation_capacity
+                    ),
+                    source: "mean_field_agent_ceiling".to_string(),
+                },
+                MeanFieldControllerSetting {
+                    controller: "trace_retention".to_string(),
+                    setting: trace_storage_profile.to_string(),
+                    source: "workload_mix_evidence_share".to_string(),
+                },
+                MeanFieldControllerSetting {
+                    controller: "arena_temperature".to_string(),
+                    setting: arena_temperature_policy.to_string(),
+                    source: "workload_mix_evidence_share".to_string(),
+                },
+            ]
+        }
+    }
+
+    /// Dry-run report produced by the mean-field planner.
+    #[derive(Clone)]
+    pub struct MeanFieldCapacityPlan {
+        /// Report schema version.
+        pub schema_version: String,
+        /// Planner verdict.
+        pub verdict: MeanFieldCapacityPlannerVerdict,
+        /// Objective that drove tradeoff handling.
+        pub objective: HostProfilePlannerObjective,
+        /// Recommended or fallback profile.
+        pub selected_profile: HostProfileId,
+        /// Conservative fallback profile.
+        pub fallback_profile: HostProfileId,
+        /// Host class label used by smoke reports.
+        pub host_fingerprint_class: String,
+        /// CPU bucket used by operator logs.
+        pub cpu_bucket: String,
+        /// Memory bucket used by operator logs.
+        pub memory_bucket: String,
+        /// Workload mix supplied to the planner.
+        pub workload_mix: MeanFieldWorkloadMix,
+        /// Dominant workload class.
+        pub dominant_workload_class: String,
+        /// Recommended safe agent ceiling.
+        pub recommended_agent_ceiling: usize,
+        /// Recommended worker count.
+        pub recommended_worker_threads: usize,
+        /// Recommended global queue limit.
+        pub recommended_global_queue_limit: usize,
+        /// Recommended arena capacity hints.
+        pub recommended_capacity_hints: RuntimeCapacityHints,
+        /// Recommended trace storage profile.
+        pub recommended_trace_storage_profile: TraceStorageProfile,
+        /// Recommended arena temperature policy.
+        pub recommended_arena_temperature_policy: ArenaTemperaturePolicy,
+        /// Recommended blocking affinity profile.
+        pub recommended_blocking_affinity_profile: BlockingPoolAffinityProfile,
+        /// Digest of the dry-run bundle projection.
+        pub recommended_bundle_digest: String,
+        /// Evidence confidence score used by the planner.
+        pub confidence_percent: u8,
+        /// Certificate references inspected by the planner.
+        pub certificate_refs: Vec<MeanFieldCapacityCertificateRef>,
+        /// Controller setting rows.
+        pub controller_settings: Vec<MeanFieldControllerSetting>,
+        /// Refusal or fallback reasons.
+        pub refusal_reasons: Vec<String>,
+        /// Whether the valid input produced a no-win fallback.
+        pub no_win: bool,
+        /// Replay command for the evidence packet.
+        pub replay_command: String,
+    }
+
+    impl MeanFieldCapacityPlan {
+        /// Whether this report contains a usable recommendation.
+        #[must_use]
+        pub const fn recommended(&self) -> bool {
+            matches!(self.verdict, MeanFieldCapacityPlannerVerdict::Recommended)
+        }
+    }
+
+    fn host_fingerprint_class(resources: &HostProfileHostResources) -> String {
+        format!(
+            "{}_{}",
+            cpu_bucket(resources.cpu_cores),
+            memory_bucket(resources.memory_gib)
+        )
+    }
+
+    const fn cpu_bucket(cpu_cores: usize) -> &'static str {
+        if cpu_cores >= 64 {
+            "cpu_64_plus"
+        } else if cpu_cores >= 32 {
+            "cpu_32_63"
+        } else {
+            "cpu_lt_32"
+        }
+    }
+
+    const fn memory_bucket(memory_gib: usize) -> &'static str {
+        if memory_gib >= 256 {
+            "mem_256_plus"
+        } else if memory_gib >= 128 {
+            "mem_128_255"
+        } else {
+            "mem_lt_128"
+        }
+    }
+
+    /// Integrity mode for operator-facing profile bundles.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum SignedProfileBundleIntegrityMode {
+        /// Digest-only integrity for explicit review-only bundle posture.
+        DigestOnlySha256,
+        /// Ed25519 signatures using the existing NKey signing primitive.
+        NkeyEd25519,
+    }
+
+    impl SignedProfileBundleIntegrityMode {
+        /// Stable operator-facing integrity mode identifier.
+        #[must_use]
+        pub const fn as_str(self) -> &'static str {
+            match self {
+                Self::DigestOnlySha256 => "digest_only_sha256",
+                Self::NkeyEd25519 => "nkey_ed25519",
+            }
+        }
+    }
+
+    impl fmt::Display for SignedProfileBundleIntegrityMode {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.as_str())
+        }
+    }
+
+    /// Execution posture requested by the bundle runner.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum SignedProfileBundleExecutionMode {
+        /// Emit the bundle and receipt only; do not model an apply step.
+        DryRun,
+        /// Verify the emitted bundle for tamper or structural drift.
+        Verify,
+        /// Compare the emitted bundle against the conservative baseline before promotion.
+        ShadowRun,
+    }
+
+    impl SignedProfileBundleExecutionMode {
+        /// Stable operator-facing execution mode identifier.
+        #[must_use]
+        pub const fn as_str(self) -> &'static str {
+            match self {
+                Self::DryRun => "dry_run",
+                Self::Verify => "verify",
+                Self::ShadowRun => "shadow_run",
+            }
+        }
+    }
+
+    impl fmt::Display for SignedProfileBundleExecutionMode {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.as_str())
+        }
+    }
+
+    /// One controller-version claim embedded in the bundle manifest.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct SignedProfileBundleControllerVersion {
+        /// Controller surface name.
+        pub controller: String,
+        /// Version string emitted by the controller proof surface.
+        pub contract_version: String,
+    }
+
+    impl SignedProfileBundleControllerVersion {
+        fn validate(&self, label: &str) -> Result<(), String> {
+            validate_slug_like(&self.controller, &format!("{label} controller"))?;
+            if self.contract_version.trim().is_empty() {
+                return Err(format!("{label} contract_version must not be empty"));
+            }
+            Ok(())
+        }
+    }
+
+    /// Deterministic digest of one child proof surface.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct SignedProfileBundleChildEvidenceHash {
+        /// Controller surface name.
+        pub controller: String,
+        /// Referenced artifact path.
+        pub artifact_id: String,
+        /// Stable digest of the child proof reference.
+        pub digest_sha256: String,
+    }
+
+    impl SignedProfileBundleChildEvidenceHash {
+        fn validate(&self) -> Result<(), String> {
+            validate_slug_like(&self.controller, "child evidence controller")?;
+            validate_artifact_json_path(&self.artifact_id, "child evidence artifact_id")?;
+            if !is_hex_digest(&self.digest_sha256) {
+                return Err(
+                    "child evidence digest_sha256 must be a 64-character hexadecimal digest"
+                        .to_string(),
+                );
+            }
+            Ok(())
+        }
+    }
+
+    /// Capacity certificate reference embedded in the signed bundle.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct SignedProfileBundleCapacityCertificateReference {
+        /// Referenced artifact path.
+        pub artifact_id: String,
+        /// Contract version for the certificate runner.
+        pub contract_version: String,
+        /// Scenario identifier inside the certificate contract.
+        pub scenario_id: String,
+    }
+
+    impl SignedProfileBundleCapacityCertificateReference {
+        fn validate(&self) -> Result<(), String> {
+            validate_artifact_json_path(&self.artifact_id, "capacity certificate artifact_id")?;
+            if self.contract_version.trim().is_empty() {
+                return Err("capacity certificate contract_version must not be empty".to_string());
+            }
+            if self.scenario_id.trim().is_empty() {
+                return Err("capacity certificate scenario_id must not be empty".to_string());
+            }
+            Ok(())
+        }
+    }
+
+    const SIGNED_PROFILE_BUNDLE_SIGNATURE_DOMAIN: &str = "asupersync.signed-profile-bundle.v1";
+    const SIGNED_PROFILE_BUNDLE_SIGNATURE_ALGORITHM: &str = "nkey_ed25519";
+
+    /// Trusted signing key metadata for signed profile bundles.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct SignedProfileBundleTrustedSigningKey {
+        /// Stable operator-facing key identifier.
+        pub key_id: String,
+        /// NKey public key used for Ed25519 verification.
+        pub public_key: String,
+        /// Whether this key is revoked and must fail closed.
+        pub revoked: bool,
+    }
+
+    /// Request-time signing policy used to emit a signed bundle.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct SignedProfileBundleSignaturePolicy {
+        /// Required signing domain.
+        pub signing_domain: String,
+        /// Stable operator-facing key identifier.
+        pub key_id: String,
+        /// NKey public key expected to verify the signature.
+        pub public_key: String,
+        /// Signature algorithm identifier.
+        pub algorithm: String,
+        /// Optional NKey seed used by tests/offline tooling to emit the signature.
+        pub signing_seed: Option<String>,
+        /// Inclusive issuance timestamp in Unix seconds.
+        pub issued_at_unix_seconds: i64,
+        /// Exclusive expiry timestamp in Unix seconds.
+        pub expires_at_unix_seconds: i64,
+        /// Verification time in Unix seconds.
+        pub verification_time_unix_seconds: i64,
+        /// Monotone bundle epoch.
+        pub bundle_epoch: u64,
+        /// Lowest acceptable bundle epoch.
+        pub minimum_bundle_epoch: u64,
+        /// Whether signed mode is required and digest-only must be rejected.
+        pub signed_mode_required: bool,
+        /// Explicit trust store for verification.
+        pub trusted_keys: Vec<SignedProfileBundleTrustedSigningKey>,
+    }
+
+    /// Signature metadata embedded in a signed profile bundle manifest.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct SignedProfileBundleSignature {
+        /// Required signing domain.
+        pub signing_domain: String,
+        /// Stable operator-facing key identifier.
+        pub key_id: String,
+        /// NKey public key used for Ed25519 verification.
+        pub public_key: String,
+        /// Signature algorithm identifier.
+        pub algorithm: String,
+        /// Inclusive issuance timestamp in Unix seconds.
+        pub issued_at_unix_seconds: i64,
+        /// Exclusive expiry timestamp in Unix seconds.
+        pub expires_at_unix_seconds: i64,
+        /// Monotone bundle epoch.
+        pub bundle_epoch: u64,
+        /// Digest lock for the referenced capacity certificate.
+        pub capacity_certificate_digest_sha256: String,
+        /// Root digest for all child proof hashes.
+        pub child_proof_graph_root_sha256: String,
+        /// Digest lock for rollback receipt chain inputs.
+        pub rollback_chain_digest_sha256: String,
+        /// Base64 no-pad encoded Ed25519 signature.
+        pub signature_base64: String,
+    }
+
+    impl SignedProfileBundleSignature {
+        fn digest_material(&self) -> String {
+            vec![
+                self.signing_domain.clone(),
+                self.key_id.clone(),
+                self.public_key.clone(),
+                self.algorithm.clone(),
+                self.issued_at_unix_seconds.to_string(),
+                self.expires_at_unix_seconds.to_string(),
+                self.bundle_epoch.to_string(),
+                self.capacity_certificate_digest_sha256.clone(),
+                self.child_proof_graph_root_sha256.clone(),
+                self.rollback_chain_digest_sha256.clone(),
+            ]
+            .join("|")
+        }
+    }
+
+    /// Canonical request for a profile-bundle manifest and rollback receipt.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct SignedProfileBundleManifestRequest {
+        /// Automatic recommendation objective.
+        pub objective: HostProfilePlannerObjective,
+        /// Optional explicit profile request.
+        pub requested_profile: Option<HostProfileId>,
+        /// Host resources for the target deployment.
+        pub host_resources: HostProfileHostResources,
+        /// Controller proof surfaces available to the planner.
+        pub controller_evidence: HostProfileEvidenceSet,
+        /// Manual overrides that must win over the profile bundle.
+        pub manual_overrides: HostProfileManualOverrides,
+        /// Requested host fingerprint for the target host.
+        pub host_fingerprint: CapacityEnvelopeHostFingerprint,
+        /// Measured evidence snapshot for the host.
+        pub evidence_snapshot: CapacityEnvelopeEvidenceSnapshot,
+        /// Capacity budget used by the downstream certificate planner.
+        pub capacity_budget: CapacityEnvelopeBudget,
+        /// Candidate worker counts for the capacity sweep.
+        pub candidate_worker_counts: Vec<usize>,
+        /// Candidate agent counts for the capacity sweep.
+        pub candidate_agent_counts: Vec<usize>,
+        /// Stable bundle identifier.
+        pub bundle_id: String,
+        /// Integrity mode exposed to operators.
+        pub integrity_mode: SignedProfileBundleIntegrityMode,
+        /// Optional signed-mode policy.
+        pub signature_policy: Option<SignedProfileBundleSignaturePolicy>,
+        /// Classes of proof commands that justified the bundle.
+        pub proof_command_classes: Vec<String>,
+        /// Claimed controller versions for the manifest.
+        pub controller_versions: Vec<SignedProfileBundleControllerVersion>,
+        /// Supported-version allowlist used for verification.
+        pub supported_controller_versions: Vec<SignedProfileBundleControllerVersion>,
+        /// Referenced capacity certificate surface.
+        pub capacity_certificate_reference: SignedProfileBundleCapacityCertificateReference,
+        /// Previous runtime-config digest used for rollback.
+        pub previous_config_digest: String,
+        /// Rollback command template for the operator.
+        pub rollback_command_template: String,
+        /// Optional operator note, scrubbed before reporting.
+        pub operator_note: Option<String>,
+        /// Optional validation command summary, scrubbed before reporting.
+        pub validation_command: Option<String>,
+        /// Whether the operator must explicitly confirm application.
+        pub require_operator_confirmation: bool,
+        /// Requested execution posture.
+        pub execute_mode: SignedProfileBundleExecutionMode,
+        /// Optional field mutation used to prove tamper detection.
+        pub tamper_field: Option<String>,
+    }
+
+    impl SignedProfileBundleManifestRequest {
+        /// Build the canonical manifest, structural verification result, and rollback receipt.
+        #[must_use]
+        pub fn plan(&self) -> SignedProfileBundleBundle {
+            let host_profile_plan = HostProfilePlannerRequest {
+                objective: self.objective,
+                requested_profile: self.requested_profile,
+                host_resources: self.host_resources,
+                controller_evidence: self.controller_evidence.clone(),
+                manual_overrides: self.manual_overrides.clone(),
+                operator_note: self.operator_note.clone(),
+            }
+            .plan();
+
+            let capacity_certificate = CapacityEnvelopePlannerRequest {
+                objective: self.objective,
+                requested_profile: self.requested_profile,
+                host_resources: self.host_resources,
+                controller_evidence: self.controller_evidence.clone(),
+                manual_overrides: self.manual_overrides.clone(),
+                host_fingerprint: self.host_fingerprint.clone(),
+                evidence_snapshot: self.evidence_snapshot.clone(),
+                candidate_worker_counts: self.candidate_worker_counts.clone(),
+                candidate_agent_counts: self.candidate_agent_counts.clone(),
+                budget: self.capacity_budget,
+                budget_overrides: CapacityEnvelopeBudgetOverrides::default(),
+                environment_note: None,
+                validation_command: None,
+            }
+            .plan();
+
+            let bundle_plan =
+                if capacity_certificate.selected_profile == host_profile_plan.selected_profile {
+                    host_profile_plan
+                } else {
+                    HostProfilePlannerRequest {
+                        objective: self.objective,
+                        requested_profile: Some(capacity_certificate.selected_profile),
+                        host_resources: self.host_resources,
+                        controller_evidence: self.controller_evidence.clone(),
+                        manual_overrides: self.manual_overrides.clone(),
+                        operator_note: self.operator_note.clone(),
+                    }
+                    .plan()
+                };
+
+            let child_evidence_hashes =
+                build_signed_profile_bundle_child_evidence_hashes(&self.controller_evidence);
+            let feature_gates =
+                build_signed_profile_bundle_feature_gates(&bundle_plan.final_bundle);
+            let integrity_limitations = match self.integrity_mode {
+                SignedProfileBundleIntegrityMode::DigestOnlySha256 => vec![
+                    "digest-only mode; review-only integrity without asymmetric authentication"
+                        .to_string(),
+                ],
+                SignedProfileBundleIntegrityMode::NkeyEd25519 => Vec::new(),
+            };
+            let signature = self.signature_policy.as_ref().map(|policy| {
+                let capacity_certificate_digest_sha256 =
+                    signed_profile_bundle_capacity_certificate_digest(
+                        &self.capacity_certificate_reference,
                     );
-                    if let Ok(signature_bytes) = key_pair.sign(&payload) {
-                        signature.signature_base64 = STANDARD_NO_PAD.encode(signature_bytes);
+                let child_proof_graph_root_sha256 =
+                    signed_profile_bundle_child_proof_graph_root(&child_evidence_hashes);
+                let rollback_chain_digest_sha256 = signed_profile_bundle_rollback_chain_digest(
+                    &self.previous_config_digest,
+                    &self.rollback_command_template,
+                    capacity_certificate.fallback_profile,
+                    &capacity_certificate_digest_sha256,
+                    &child_proof_graph_root_sha256,
+                );
+                SignedProfileBundleSignature {
+                    signing_domain: policy.signing_domain.clone(),
+                    key_id: policy.key_id.clone(),
+                    public_key: policy.public_key.clone(),
+                    algorithm: policy.algorithm.clone(),
+                    issued_at_unix_seconds: policy.issued_at_unix_seconds,
+                    expires_at_unix_seconds: policy.expires_at_unix_seconds,
+                    bundle_epoch: policy.bundle_epoch,
+                    capacity_certificate_digest_sha256,
+                    child_proof_graph_root_sha256,
+                    rollback_chain_digest_sha256,
+                    signature_base64: String::new(),
+                }
+            });
+
+            let mut manifest = SignedProfileBundleManifest {
+                bundle_id: self.bundle_id.clone(),
+                objective: self.objective,
+                requested_profile: self.requested_profile,
+                selected_profile: capacity_certificate.selected_profile,
+                fallback_profile: capacity_certificate.fallback_profile,
+                used_safe_fallback: capacity_certificate.used_safe_fallback(),
+                planning_refusal_reasons: capacity_certificate.refusal_reasons.clone(),
+                requested_host_resources: self.host_resources,
+                host_fingerprint: self.host_fingerprint.clone(),
+                integrity_mode: self.integrity_mode,
+                integrity_limitations,
+                signed_mode_required: self
+                    .signature_policy
+                    .as_ref()
+                    .is_some_and(|policy| policy.signed_mode_required),
+                verification_time_unix_seconds: self
+                    .signature_policy
+                    .as_ref()
+                    .map(|policy| policy.verification_time_unix_seconds),
+                minimum_bundle_epoch: self
+                    .signature_policy
+                    .as_ref()
+                    .map(|policy| policy.minimum_bundle_epoch),
+                trusted_signing_keys: self
+                    .signature_policy
+                    .as_ref()
+                    .map_or_else(Vec::new, |policy| policy.trusted_keys.clone()),
+                signature,
+                proof_command_classes: self.proof_command_classes.clone(),
+                feature_gates,
+                manual_override_fields: bundle_plan.manual_overrides_applied.clone(),
+                require_operator_confirmation: self.require_operator_confirmation,
+                profile_bundle_digest: runtime_config_digest(&bundle_plan.profile_bundle),
+                final_bundle_digest: runtime_config_digest(&bundle_plan.final_bundle),
+                config_diff_digest: host_profile_config_diff_digest(&bundle_plan.config_diff),
+                previous_config_digest: self.previous_config_digest.clone(),
+                rollback_command_template: self.rollback_command_template.clone(),
+                sanitized_operator_note: self.operator_note.as_deref().map(redact_sensitive_note),
+                sanitized_validation_command: self
+                    .validation_command
+                    .as_deref()
+                    .map(redact_sensitive_note),
+                manifest_digest_sha256: String::new(),
+                capacity_certificate_reference: self.capacity_certificate_reference.clone(),
+                controller_versions: self.controller_versions.clone(),
+                supported_controller_versions: self.supported_controller_versions.clone(),
+                child_evidence_hashes,
+            };
+            manifest.manifest_digest_sha256 = manifest.compute_manifest_digest();
+            if let (Some(policy), Some(signature)) =
+                (self.signature_policy.as_ref(), manifest.signature.as_mut())
+            {
+                if let Some(seed) = policy.signing_seed.as_deref() {
+                    if let Ok(key_pair) = KeyPair::from_seed(seed) {
+                        let payload = signed_profile_bundle_signature_payload(
+                            &manifest.manifest_digest_sha256,
+                            signature,
+                        );
+                        if let Ok(signature_bytes) = key_pair.sign(&payload) {
+                            signature.signature_base64 = STANDARD_NO_PAD.encode(signature_bytes);
+                        }
                     }
                 }
             }
-        }
-        if let Some(field) = self.tamper_field.as_deref() {
-            tamper_signed_profile_bundle_manifest(&mut manifest, field);
-        }
-        let verification = manifest.verify(self.execute_mode, self.tamper_field.clone());
-        let shadow_run_evaluation =
-            if self.execute_mode == SignedProfileBundleExecutionMode::ShadowRun {
-                Some(build_signed_profile_bundle_shadow_run_evaluation(
-                    self,
-                    &capacity_certificate,
-                    &manifest,
-                    &verification,
-                ))
-            } else {
-                None
-            };
-        let rollback_receipt = SignedProfileBundleRollbackReceipt::from_manifest(&manifest);
-        SignedProfileBundleBundle {
-            manifest,
-            verification,
-            shadow_run_evaluation,
-            rollback_receipt,
+            if let Some(field) = self.tamper_field.as_deref() {
+                tamper_signed_profile_bundle_manifest(&mut manifest, field);
+            }
+            let verification = manifest.verify(self.execute_mode, self.tamper_field.clone());
+            let shadow_run_evaluation =
+                if self.execute_mode == SignedProfileBundleExecutionMode::ShadowRun {
+                    Some(build_signed_profile_bundle_shadow_run_evaluation(
+                        self,
+                        &capacity_certificate,
+                        &manifest,
+                        &verification,
+                    ))
+                } else {
+                    None
+                };
+            let rollback_receipt = SignedProfileBundleRollbackReceipt::from_manifest(&manifest);
+            SignedProfileBundleBundle {
+                manifest,
+                verification,
+                shadow_run_evaluation,
+                rollback_receipt,
+            }
         }
     }
-}
 
-/// Canonical bundle manifest consumed by operator tooling.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SignedProfileBundleManifest {
-    /// Stable bundle identifier.
-    pub bundle_id: String,
-    /// Automatic recommendation objective.
-    pub objective: HostProfilePlannerObjective,
-    /// Explicit requested profile, when supplied.
-    pub requested_profile: Option<HostProfileId>,
-    /// Selected profile after graceful fallback handling.
-    pub selected_profile: HostProfileId,
-    /// Conservative fallback profile.
-    pub fallback_profile: HostProfileId,
-    /// Whether the planner had to degrade to the fallback profile.
-    pub used_safe_fallback: bool,
-    /// Planning-time reasons for degrading conservatively.
-    pub planning_refusal_reasons: Vec<String>,
-    /// Requested host resources for the target deployment.
-    pub requested_host_resources: HostProfileHostResources,
-    /// Requested host fingerprint.
-    pub host_fingerprint: CapacityEnvelopeHostFingerprint,
-    /// Integrity mode exposed to the operator.
-    pub integrity_mode: SignedProfileBundleIntegrityMode,
-    /// Explicit integrity limitations for the selected mode.
-    pub integrity_limitations: Vec<String>,
-    /// Whether signed mode is mandatory and digest-only must fail closed.
-    pub signed_mode_required: bool,
-    /// Verification time used for deterministic signed-mode checks.
-    pub verification_time_unix_seconds: Option<i64>,
-    /// Lowest accepted bundle epoch for replay protection.
-    pub minimum_bundle_epoch: Option<u64>,
-    /// Trusted signing keys for signed-mode verification.
-    pub trusted_signing_keys: Vec<SignedProfileBundleTrustedSigningKey>,
-    /// Optional signed-mode metadata and signature.
-    pub signature: Option<SignedProfileBundleSignature>,
-    /// Proof command classes that justified the bundle.
-    pub proof_command_classes: Vec<String>,
-    /// Enabled runtime feature gates captured by the bundle.
-    pub feature_gates: Vec<String>,
-    /// Manual override metadata that changed the final bundle.
-    pub manual_override_fields: Vec<String>,
-    /// Whether operator confirmation is required before apply.
-    pub require_operator_confirmation: bool,
-    /// Digest of the bundle before manual overrides.
-    pub profile_bundle_digest: String,
-    /// Digest of the final bundle after manual overrides.
-    pub final_bundle_digest: String,
-    /// Digest of the dry-run config diff.
-    pub config_diff_digest: String,
-    /// Previous runtime-config digest used for rollback.
-    pub previous_config_digest: String,
-    /// Rollback command template for operators.
-    pub rollback_command_template: String,
-    /// Secret-scrubbed operator note.
-    pub sanitized_operator_note: Option<String>,
-    /// Secret-scrubbed validation command summary.
-    pub sanitized_validation_command: Option<String>,
-    /// Digest over the manifest contents.
-    pub manifest_digest_sha256: String,
-    /// Referenced capacity certificate surface.
-    pub capacity_certificate_reference: SignedProfileBundleCapacityCertificateReference,
-    /// Claimed controller versions for the bundle.
-    pub controller_versions: Vec<SignedProfileBundleControllerVersion>,
-    /// Supported-version allowlist for verification.
-    pub supported_controller_versions: Vec<SignedProfileBundleControllerVersion>,
-    /// Deterministic digests for each child proof reference.
-    pub child_evidence_hashes: Vec<SignedProfileBundleChildEvidenceHash>,
-}
-
-impl SignedProfileBundleManifest {
-    fn compute_manifest_digest(&self) -> String {
-        stable_sha256_hex(&[
-            ("bundle_id", self.bundle_id.clone()),
-            ("objective", self.objective.as_str().to_string()),
-            (
-                "requested_profile",
-                self.requested_profile.map_or_else(
-                    || "none".to_string(),
-                    |profile| profile.as_str().to_string(),
-                ),
-            ),
-            (
-                "selected_profile",
-                self.selected_profile.as_str().to_string(),
-            ),
-            (
-                "fallback_profile",
-                self.fallback_profile.as_str().to_string(),
-            ),
-            ("used_safe_fallback", format_bool(self.used_safe_fallback)),
-            (
-                "planning_refusal_reasons",
-                self.planning_refusal_reasons.join("|"),
-            ),
-            (
-                "requested_host_resources",
-                format!(
-                    "{}x{}",
-                    self.requested_host_resources.cpu_cores,
-                    self.requested_host_resources.memory_gib
-                ),
-            ),
-            (
-                "host_fingerprint",
-                format!(
-                    "{}|{}|{}|{}",
-                    self.host_fingerprint.hostname,
-                    self.host_fingerprint.arch,
-                    self.host_fingerprint.cpu_cores,
-                    self.host_fingerprint.memory_gib
-                ),
-            ),
-            ("integrity_mode", self.integrity_mode.as_str().to_string()),
-            (
-                "integrity_limitations",
-                self.integrity_limitations.join("|"),
-            ),
-            (
-                "signed_mode_required",
-                format_bool(self.signed_mode_required),
-            ),
-            (
-                "verification_time_unix_seconds",
-                self.verification_time_unix_seconds
-                    .map_or_else(|| "none".to_string(), |value| value.to_string()),
-            ),
-            (
-                "minimum_bundle_epoch",
-                self.minimum_bundle_epoch
-                    .map_or_else(|| "none".to_string(), |value| value.to_string()),
-            ),
-            (
-                "trusted_signing_keys",
-                self.trusted_signing_keys
-                    .iter()
-                    .map(|key| {
-                        format!(
-                            "{}|{}|{}",
-                            key.key_id,
-                            key.public_key,
-                            format_bool(key.revoked)
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join(";"),
-            ),
-            (
-                "signature_metadata",
-                self.signature
-                    .as_ref()
-                    .map_or_else(String::new, SignedProfileBundleSignature::digest_material),
-            ),
-            (
-                "proof_command_classes",
-                self.proof_command_classes.join("|"),
-            ),
-            ("feature_gates", self.feature_gates.join("|")),
-            (
-                "manual_override_fields",
-                self.manual_override_fields.join("|"),
-            ),
-            (
-                "require_operator_confirmation",
-                format_bool(self.require_operator_confirmation),
-            ),
-            ("profile_bundle_digest", self.profile_bundle_digest.clone()),
-            ("final_bundle_digest", self.final_bundle_digest.clone()),
-            ("config_diff_digest", self.config_diff_digest.clone()),
-            (
-                "previous_config_digest",
-                self.previous_config_digest.clone(),
-            ),
-            (
-                "rollback_command_template",
-                self.rollback_command_template.clone(),
-            ),
-            (
-                "sanitized_operator_note",
-                self.sanitized_operator_note.clone().unwrap_or_default(),
-            ),
-            (
-                "sanitized_validation_command",
-                self.sanitized_validation_command
-                    .clone()
-                    .unwrap_or_default(),
-            ),
-            (
-                "capacity_certificate_reference",
-                format!(
-                    "{}|{}|{}",
-                    self.capacity_certificate_reference.artifact_id,
-                    self.capacity_certificate_reference.contract_version,
-                    self.capacity_certificate_reference.scenario_id
-                ),
-            ),
-            (
-                "controller_versions",
-                self.controller_versions
-                    .iter()
-                    .map(|entry| format!("{}|{}", entry.controller, entry.contract_version))
-                    .collect::<Vec<_>>()
-                    .join(";"),
-            ),
-            (
-                "supported_controller_versions",
-                self.supported_controller_versions
-                    .iter()
-                    .map(|entry| format!("{}|{}", entry.controller, entry.contract_version))
-                    .collect::<Vec<_>>()
-                    .join(";"),
-            ),
-            (
-                "child_evidence_hashes",
-                self.child_evidence_hashes
-                    .iter()
-                    .map(|entry| {
-                        format!(
-                            "{}|{}|{}",
-                            entry.controller, entry.artifact_id, entry.digest_sha256
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join(";"),
-            ),
-        ])
+    /// Canonical bundle manifest consumed by operator tooling.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct SignedProfileBundleManifest {
+        /// Stable bundle identifier.
+        pub bundle_id: String,
+        /// Automatic recommendation objective.
+        pub objective: HostProfilePlannerObjective,
+        /// Explicit requested profile, when supplied.
+        pub requested_profile: Option<HostProfileId>,
+        /// Selected profile after graceful fallback handling.
+        pub selected_profile: HostProfileId,
+        /// Conservative fallback profile.
+        pub fallback_profile: HostProfileId,
+        /// Whether the planner had to degrade to the fallback profile.
+        pub used_safe_fallback: bool,
+        /// Planning-time reasons for degrading conservatively.
+        pub planning_refusal_reasons: Vec<String>,
+        /// Requested host resources for the target deployment.
+        pub requested_host_resources: HostProfileHostResources,
+        /// Requested host fingerprint.
+        pub host_fingerprint: CapacityEnvelopeHostFingerprint,
+        /// Integrity mode exposed to the operator.
+        pub integrity_mode: SignedProfileBundleIntegrityMode,
+        /// Explicit integrity limitations for the selected mode.
+        pub integrity_limitations: Vec<String>,
+        /// Whether signed mode is mandatory and digest-only must fail closed.
+        pub signed_mode_required: bool,
+        /// Verification time used for deterministic signed-mode checks.
+        pub verification_time_unix_seconds: Option<i64>,
+        /// Lowest accepted bundle epoch for replay protection.
+        pub minimum_bundle_epoch: Option<u64>,
+        /// Trusted signing keys for signed-mode verification.
+        pub trusted_signing_keys: Vec<SignedProfileBundleTrustedSigningKey>,
+        /// Optional signed-mode metadata and signature.
+        pub signature: Option<SignedProfileBundleSignature>,
+        /// Proof command classes that justified the bundle.
+        pub proof_command_classes: Vec<String>,
+        /// Enabled runtime feature gates captured by the bundle.
+        pub feature_gates: Vec<String>,
+        /// Manual override metadata that changed the final bundle.
+        pub manual_override_fields: Vec<String>,
+        /// Whether operator confirmation is required before apply.
+        pub require_operator_confirmation: bool,
+        /// Digest of the bundle before manual overrides.
+        pub profile_bundle_digest: String,
+        /// Digest of the final bundle after manual overrides.
+        pub final_bundle_digest: String,
+        /// Digest of the dry-run config diff.
+        pub config_diff_digest: String,
+        /// Previous runtime-config digest used for rollback.
+        pub previous_config_digest: String,
+        /// Rollback command template for operators.
+        pub rollback_command_template: String,
+        /// Secret-scrubbed operator note.
+        pub sanitized_operator_note: Option<String>,
+        /// Secret-scrubbed validation command summary.
+        pub sanitized_validation_command: Option<String>,
+        /// Digest over the manifest contents.
+        pub manifest_digest_sha256: String,
+        /// Referenced capacity certificate surface.
+        pub capacity_certificate_reference: SignedProfileBundleCapacityCertificateReference,
+        /// Claimed controller versions for the bundle.
+        pub controller_versions: Vec<SignedProfileBundleControllerVersion>,
+        /// Supported-version allowlist for verification.
+        pub supported_controller_versions: Vec<SignedProfileBundleControllerVersion>,
+        /// Deterministic digests for each child proof reference.
+        pub child_evidence_hashes: Vec<SignedProfileBundleChildEvidenceHash>,
     }
 
-    fn verify(
-        &self,
-        execute_mode: SignedProfileBundleExecutionMode,
-        tamper_field: Option<String>,
-    ) -> SignedProfileBundleVerificationResult {
-        let mut refusal_reasons = Vec::new();
-        if self.bundle_id.trim().is_empty() {
-            refusal_reasons.push("bundle_id must not be empty".to_string());
+    impl SignedProfileBundleManifest {
+        fn compute_manifest_digest(&self) -> String {
+            stable_sha256_hex(&[
+                ("bundle_id", self.bundle_id.clone()),
+                ("objective", self.objective.as_str().to_string()),
+                (
+                    "requested_profile",
+                    self.requested_profile.map_or_else(
+                        || "none".to_string(),
+                        |profile| profile.as_str().to_string(),
+                    ),
+                ),
+                (
+                    "selected_profile",
+                    self.selected_profile.as_str().to_string(),
+                ),
+                (
+                    "fallback_profile",
+                    self.fallback_profile.as_str().to_string(),
+                ),
+                ("used_safe_fallback", format_bool(self.used_safe_fallback)),
+                (
+                    "planning_refusal_reasons",
+                    self.planning_refusal_reasons.join("|"),
+                ),
+                (
+                    "requested_host_resources",
+                    format!(
+                        "{}x{}",
+                        self.requested_host_resources.cpu_cores,
+                        self.requested_host_resources.memory_gib
+                    ),
+                ),
+                (
+                    "host_fingerprint",
+                    format!(
+                        "{}|{}|{}|{}",
+                        self.host_fingerprint.hostname,
+                        self.host_fingerprint.arch,
+                        self.host_fingerprint.cpu_cores,
+                        self.host_fingerprint.memory_gib
+                    ),
+                ),
+                ("integrity_mode", self.integrity_mode.as_str().to_string()),
+                (
+                    "integrity_limitations",
+                    self.integrity_limitations.join("|"),
+                ),
+                (
+                    "signed_mode_required",
+                    format_bool(self.signed_mode_required),
+                ),
+                (
+                    "verification_time_unix_seconds",
+                    self.verification_time_unix_seconds
+                        .map_or_else(|| "none".to_string(), |value| value.to_string()),
+                ),
+                (
+                    "minimum_bundle_epoch",
+                    self.minimum_bundle_epoch
+                        .map_or_else(|| "none".to_string(), |value| value.to_string()),
+                ),
+                (
+                    "trusted_signing_keys",
+                    self.trusted_signing_keys
+                        .iter()
+                        .map(|key| {
+                            format!(
+                                "{}|{}|{}",
+                                key.key_id,
+                                key.public_key,
+                                format_bool(key.revoked)
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(";"),
+                ),
+                (
+                    "signature_metadata",
+                    self.signature
+                        .as_ref()
+                        .map_or_else(String::new, SignedProfileBundleSignature::digest_material),
+                ),
+                (
+                    "proof_command_classes",
+                    self.proof_command_classes.join("|"),
+                ),
+                ("feature_gates", self.feature_gates.join("|")),
+                (
+                    "manual_override_fields",
+                    self.manual_override_fields.join("|"),
+                ),
+                (
+                    "require_operator_confirmation",
+                    format_bool(self.require_operator_confirmation),
+                ),
+                ("profile_bundle_digest", self.profile_bundle_digest.clone()),
+                ("final_bundle_digest", self.final_bundle_digest.clone()),
+                ("config_diff_digest", self.config_diff_digest.clone()),
+                (
+                    "previous_config_digest",
+                    self.previous_config_digest.clone(),
+                ),
+                (
+                    "rollback_command_template",
+                    self.rollback_command_template.clone(),
+                ),
+                (
+                    "sanitized_operator_note",
+                    self.sanitized_operator_note.clone().unwrap_or_default(),
+                ),
+                (
+                    "sanitized_validation_command",
+                    self.sanitized_validation_command
+                        .clone()
+                        .unwrap_or_default(),
+                ),
+                (
+                    "capacity_certificate_reference",
+                    format!(
+                        "{}|{}|{}",
+                        self.capacity_certificate_reference.artifact_id,
+                        self.capacity_certificate_reference.contract_version,
+                        self.capacity_certificate_reference.scenario_id
+                    ),
+                ),
+                (
+                    "controller_versions",
+                    self.controller_versions
+                        .iter()
+                        .map(|entry| format!("{}|{}", entry.controller, entry.contract_version))
+                        .collect::<Vec<_>>()
+                        .join(";"),
+                ),
+                (
+                    "supported_controller_versions",
+                    self.supported_controller_versions
+                        .iter()
+                        .map(|entry| format!("{}|{}", entry.controller, entry.contract_version))
+                        .collect::<Vec<_>>()
+                        .join(";"),
+                ),
+                (
+                    "child_evidence_hashes",
+                    self.child_evidence_hashes
+                        .iter()
+                        .map(|entry| {
+                            format!(
+                                "{}|{}|{}",
+                                entry.controller, entry.artifact_id, entry.digest_sha256
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(";"),
+                ),
+            ])
         }
-        if let Err(reason) = validate_slug_like(&self.bundle_id, "bundle_id") {
-            refusal_reasons.push(reason);
-        }
-        if let Err(reason) = self
-            .host_fingerprint
-            .validate_for_resources(&self.requested_host_resources, "bundle host fingerprint")
-        {
-            refusal_reasons.push(reason);
-        }
-        match self.integrity_mode {
-            SignedProfileBundleIntegrityMode::DigestOnlySha256 => {
-                if self.integrity_limitations.is_empty() {
-                    refusal_reasons.push(
+
+        fn verify(
+            &self,
+            execute_mode: SignedProfileBundleExecutionMode,
+            tamper_field: Option<String>,
+        ) -> SignedProfileBundleVerificationResult {
+            let mut refusal_reasons = Vec::new();
+            if self.bundle_id.trim().is_empty() {
+                refusal_reasons.push("bundle_id must not be empty".to_string());
+            }
+            if let Err(reason) = validate_slug_like(&self.bundle_id, "bundle_id") {
+                refusal_reasons.push(reason);
+            }
+            if let Err(reason) = self
+                .host_fingerprint
+                .validate_for_resources(&self.requested_host_resources, "bundle host fingerprint")
+            {
+                refusal_reasons.push(reason);
+            }
+            match self.integrity_mode {
+                SignedProfileBundleIntegrityMode::DigestOnlySha256 => {
+                    if self.integrity_limitations.is_empty() {
+                        refusal_reasons.push(
                         "integrity_limitations must describe the explicit limitation of digest-only mode"
                             .to_string(),
                     );
+                    }
+                    if self.signed_mode_required {
+                        refusal_reasons.push(
+                            "signed mode is required; digest-only bundle is a downgrade"
+                                .to_string(),
+                        );
+                    }
                 }
-                if self.signed_mode_required {
-                    refusal_reasons.push(
-                        "signed mode is required; digest-only bundle is a downgrade".to_string(),
-                    );
+                SignedProfileBundleIntegrityMode::NkeyEd25519 => {
+                    if self
+                        .integrity_limitations
+                        .iter()
+                        .any(|limitation| limitation.contains("digest-only"))
+                    {
+                        refusal_reasons.push(
+                            "signed mode must not hide behind digest-only limitation text"
+                                .to_string(),
+                        );
+                    }
                 }
             }
-            SignedProfileBundleIntegrityMode::NkeyEd25519 => {
-                if self
-                    .integrity_limitations
-                    .iter()
-                    .any(|limitation| limitation.contains("digest-only"))
-                {
-                    refusal_reasons.push(
-                        "signed mode must not hide behind digest-only limitation text".to_string(),
-                    );
-                }
-            }
-        }
-        if let Err(reason) =
-            validate_token_list(&self.proof_command_classes, "proof_command_classes", false)
-        {
-            refusal_reasons.push(reason);
-        }
-        if let Err(reason) = validate_token_list(&self.feature_gates, "feature_gates", true) {
-            refusal_reasons.push(reason);
-        }
-        if let Err(reason) =
-            validate_token_list(&self.manual_override_fields, "manual_override_fields", true)
-        {
-            refusal_reasons.push(reason);
-        }
-        if !is_hex_digest(&self.profile_bundle_digest) {
-            refusal_reasons.push(
-                "profile_bundle_digest must be a 64-character hexadecimal digest".to_string(),
-            );
-        }
-        if !is_hex_digest(&self.final_bundle_digest) {
-            refusal_reasons
-                .push("final_bundle_digest must be a 64-character hexadecimal digest".to_string());
-        }
-        if !is_hex_digest(&self.config_diff_digest) {
-            refusal_reasons
-                .push("config_diff_digest must be a 64-character hexadecimal digest".to_string());
-        }
-        if !is_hex_digest(&self.previous_config_digest) {
-            refusal_reasons.push(
-                "previous_config_digest must be a 64-character hexadecimal digest".to_string(),
-            );
-        }
-        if !is_hex_digest(&self.manifest_digest_sha256) {
-            refusal_reasons.push(
-                "manifest_digest_sha256 must be a 64-character hexadecimal digest".to_string(),
-            );
-        }
-        if self.rollback_command_template.trim().is_empty() {
-            refusal_reasons.push("rollback_command_template must not be empty".to_string());
-        }
-        if let Err(reason) = self.capacity_certificate_reference.validate() {
-            refusal_reasons.push(reason);
-        }
-        if self.controller_versions.is_empty() {
-            refusal_reasons.push("controller_versions must not be empty".to_string());
-        }
-        if self.supported_controller_versions.is_empty() {
-            refusal_reasons.push("supported_controller_versions must not be empty".to_string());
-        }
-        if self.child_evidence_hashes.is_empty() {
-            refusal_reasons.push("child_evidence_hashes must not be empty".to_string());
-        }
-        for (index, entry) in self.controller_versions.iter().enumerate() {
-            if let Err(reason) = entry.validate(&format!("controller_versions[{index}]")) {
-                refusal_reasons.push(reason);
-            }
-        }
-        for (index, entry) in self.supported_controller_versions.iter().enumerate() {
-            if let Err(reason) = entry.validate(&format!("supported_controller_versions[{index}]"))
+            if let Err(reason) =
+                validate_token_list(&self.proof_command_classes, "proof_command_classes", false)
             {
                 refusal_reasons.push(reason);
             }
-        }
-        for entry in &self.child_evidence_hashes {
-            if let Err(reason) = entry.validate() {
+            if let Err(reason) = validate_token_list(&self.feature_gates, "feature_gates", true) {
                 refusal_reasons.push(reason);
             }
-        }
-        if let Some(duplicate) =
-            duplicate_controller_version(&self.controller_versions, "controller_versions")
-        {
-            refusal_reasons.push(duplicate);
-        }
-        if let Some(duplicate) = duplicate_controller_version(
-            &self.supported_controller_versions,
-            "supported_controller_versions",
-        ) {
-            refusal_reasons.push(duplicate);
-        }
-        if let Some(duplicate) = duplicate_child_evidence_controller(&self.child_evidence_hashes) {
-            refusal_reasons.push(duplicate);
-        }
-        for entry in &self.controller_versions {
-            if !self.supported_controller_versions.iter().any(|supported| {
-                supported.controller == entry.controller
-                    && supported.contract_version == entry.contract_version
-            }) {
-                refusal_reasons.push(format!(
+            if let Err(reason) =
+                validate_token_list(&self.manual_override_fields, "manual_override_fields", true)
+            {
+                refusal_reasons.push(reason);
+            }
+            if !is_hex_digest(&self.profile_bundle_digest) {
+                refusal_reasons.push(
+                    "profile_bundle_digest must be a 64-character hexadecimal digest".to_string(),
+                );
+            }
+            if !is_hex_digest(&self.final_bundle_digest) {
+                refusal_reasons.push(
+                    "final_bundle_digest must be a 64-character hexadecimal digest".to_string(),
+                );
+            }
+            if !is_hex_digest(&self.config_diff_digest) {
+                refusal_reasons.push(
+                    "config_diff_digest must be a 64-character hexadecimal digest".to_string(),
+                );
+            }
+            if !is_hex_digest(&self.previous_config_digest) {
+                refusal_reasons.push(
+                    "previous_config_digest must be a 64-character hexadecimal digest".to_string(),
+                );
+            }
+            if !is_hex_digest(&self.manifest_digest_sha256) {
+                refusal_reasons.push(
+                    "manifest_digest_sha256 must be a 64-character hexadecimal digest".to_string(),
+                );
+            }
+            if self.rollback_command_template.trim().is_empty() {
+                refusal_reasons.push("rollback_command_template must not be empty".to_string());
+            }
+            if let Err(reason) = self.capacity_certificate_reference.validate() {
+                refusal_reasons.push(reason);
+            }
+            if self.controller_versions.is_empty() {
+                refusal_reasons.push("controller_versions must not be empty".to_string());
+            }
+            if self.supported_controller_versions.is_empty() {
+                refusal_reasons.push("supported_controller_versions must not be empty".to_string());
+            }
+            if self.child_evidence_hashes.is_empty() {
+                refusal_reasons.push("child_evidence_hashes must not be empty".to_string());
+            }
+            for (index, entry) in self.controller_versions.iter().enumerate() {
+                if let Err(reason) = entry.validate(&format!("controller_versions[{index}]")) {
+                    refusal_reasons.push(reason);
+                }
+            }
+            for (index, entry) in self.supported_controller_versions.iter().enumerate() {
+                if let Err(reason) =
+                    entry.validate(&format!("supported_controller_versions[{index}]"))
+                {
+                    refusal_reasons.push(reason);
+                }
+            }
+            for entry in &self.child_evidence_hashes {
+                if let Err(reason) = entry.validate() {
+                    refusal_reasons.push(reason);
+                }
+            }
+            if let Some(duplicate) =
+                duplicate_controller_version(&self.controller_versions, "controller_versions")
+            {
+                refusal_reasons.push(duplicate);
+            }
+            if let Some(duplicate) = duplicate_controller_version(
+                &self.supported_controller_versions,
+                "supported_controller_versions",
+            ) {
+                refusal_reasons.push(duplicate);
+            }
+            if let Some(duplicate) =
+                duplicate_child_evidence_controller(&self.child_evidence_hashes)
+            {
+                refusal_reasons.push(duplicate);
+            }
+            for entry in &self.controller_versions {
+                if !self.supported_controller_versions.iter().any(|supported| {
+                    supported.controller == entry.controller
+                        && supported.contract_version == entry.contract_version
+                }) {
+                    refusal_reasons.push(format!(
                     "controller {} version {} is not present in the supported-version allowlist",
                     entry.controller, entry.contract_version
                 ));
-            }
-            if !self
-                .child_evidence_hashes
-                .iter()
-                .any(|hash| hash.controller == entry.controller)
-            {
-                refusal_reasons.push(format!(
-                    "child evidence hash for controller {} is missing",
-                    entry.controller
-                ));
-            }
-        }
-        let observed_manifest_digest_sha256 = self.compute_manifest_digest();
-        if observed_manifest_digest_sha256 != self.manifest_digest_sha256 {
-            refusal_reasons.push(format!(
-                "manifest_digest_sha256 {} did not match recomputed digest {}",
-                self.manifest_digest_sha256, observed_manifest_digest_sha256
-            ));
-        }
-        if self.integrity_mode == SignedProfileBundleIntegrityMode::NkeyEd25519 {
-            refusal_reasons.extend(self.verify_nkey_signature());
-        }
-        SignedProfileBundleVerificationResult {
-            accepted: refusal_reasons.is_empty(),
-            refusal_reasons,
-            tamper_field,
-            execute_mode,
-            expected_manifest_digest_sha256: self.manifest_digest_sha256.clone(),
-            observed_manifest_digest_sha256,
-        }
-    }
-
-    fn verify_nkey_signature(&self) -> Vec<String> {
-        let mut refusal_reasons = Vec::new();
-        let Some(signature) = self.signature.as_ref() else {
-            return vec!["nkey_ed25519 integrity requires a signature block".to_string()];
-        };
-        if signature.signing_domain != SIGNED_PROFILE_BUNDLE_SIGNATURE_DOMAIN {
-            refusal_reasons.push(format!(
-                "signing domain {} did not match required {}",
-                signature.signing_domain, SIGNED_PROFILE_BUNDLE_SIGNATURE_DOMAIN
-            ));
-        }
-        if signature.algorithm != SIGNED_PROFILE_BUNDLE_SIGNATURE_ALGORITHM {
-            refusal_reasons.push(format!(
-                "signature algorithm {} is unsupported; expected {}",
-                signature.algorithm, SIGNED_PROFILE_BUNDLE_SIGNATURE_ALGORITHM
-            ));
-        }
-        if signature.key_id.trim().is_empty() {
-            refusal_reasons.push("signature key_id must not be empty".to_string());
-        }
-        if signature.public_key.trim().is_empty() {
-            refusal_reasons.push("signature public_key must not be empty".to_string());
-        }
-        match self.verification_time_unix_seconds {
-            Some(verification_time) => {
-                if signature.issued_at_unix_seconds > verification_time {
-                    refusal_reasons.push(format!(
-                        "signature issued_at {} is after verification time {}",
-                        signature.issued_at_unix_seconds, verification_time
-                    ));
                 }
-                if verification_time >= signature.expires_at_unix_seconds {
-                    refusal_reasons.push(format!(
-                        "signature expired at {} before verification time {}",
-                        signature.expires_at_unix_seconds, verification_time
-                    ));
-                }
-            }
-            None => refusal_reasons
-                .push("verification_time_unix_seconds is required for signed mode".to_string()),
-        }
-        if signature.issued_at_unix_seconds >= signature.expires_at_unix_seconds {
-            refusal_reasons.push("signature issued_at must be before expires_at".to_string());
-        }
-        match self.minimum_bundle_epoch {
-            Some(minimum_epoch) if signature.bundle_epoch < minimum_epoch => {
-                refusal_reasons.push(format!(
-                    "bundle epoch {} is below minimum accepted epoch {}",
-                    signature.bundle_epoch, minimum_epoch
-                ));
-            }
-            Some(_) => {}
-            None => {
-                refusal_reasons
-                    .push("minimum_bundle_epoch is required for signed mode".to_string());
-            }
-        }
-        if signature.signature_base64.trim().is_empty() {
-            refusal_reasons.push("signature_base64 must not be empty".to_string());
-        }
-        match self
-            .trusted_signing_keys
-            .iter()
-            .find(|key| key.key_id == signature.key_id)
-        {
-            Some(key) if key.public_key != signature.public_key => {
-                refusal_reasons.push(format!(
-                    "key_id {} was bound to public key {}, not {}",
-                    signature.key_id, key.public_key, signature.public_key
-                ));
-            }
-            Some(key) if key.revoked => {
-                refusal_reasons.push(format!("signing key {} is revoked", signature.key_id));
-            }
-            Some(_) => {}
-            None => refusal_reasons.push(format!(
-                "signing key {} is not present in the trusted key set",
-                signature.key_id
-            )),
-        }
-        let expected_capacity_digest =
-            signed_profile_bundle_capacity_certificate_digest(&self.capacity_certificate_reference);
-        if signature.capacity_certificate_digest_sha256 != expected_capacity_digest {
-            refusal_reasons.push(format!(
-                "capacity certificate digest lock {} did not match recomputed {}",
-                signature.capacity_certificate_digest_sha256, expected_capacity_digest
-            ));
-        }
-        let expected_child_root =
-            signed_profile_bundle_child_proof_graph_root(&self.child_evidence_hashes);
-        if signature.child_proof_graph_root_sha256 != expected_child_root {
-            refusal_reasons.push(format!(
-                "child proof graph root {} did not match recomputed {}",
-                signature.child_proof_graph_root_sha256, expected_child_root
-            ));
-        }
-        let expected_rollback_chain = signed_profile_bundle_rollback_chain_digest(
-            &self.previous_config_digest,
-            &self.rollback_command_template,
-            self.fallback_profile,
-            &expected_capacity_digest,
-            &expected_child_root,
-        );
-        if signature.rollback_chain_digest_sha256 != expected_rollback_chain {
-            refusal_reasons.push(format!(
-                "rollback chain digest {} did not match recomputed {}",
-                signature.rollback_chain_digest_sha256, expected_rollback_chain
-            ));
-        }
-        let signature_bytes = match STANDARD_NO_PAD.decode(&signature.signature_base64) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                refusal_reasons.push(format!("signature_base64 did not decode: {err}"));
-                Vec::new()
-            }
-        };
-        match KeyPair::from_public_key(&signature.public_key) {
-            Ok(key_pair) if !signature_bytes.is_empty() => {
-                let payload = signed_profile_bundle_signature_payload(
-                    &self.manifest_digest_sha256,
-                    signature,
-                );
-                if let Err(err) = key_pair.verify(&payload, &signature_bytes) {
-                    refusal_reasons.push(format!("signature verification failed: {err}"));
-                }
-            }
-            Ok(_) => {}
-            Err(err) => refusal_reasons.push(format!("signature public_key is invalid: {err}")),
-        }
-        refusal_reasons
-    }
-}
-
-/// Structural verification result for a bundle manifest.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SignedProfileBundleVerificationResult {
-    /// Whether the bundle passed structural verification.
-    pub accepted: bool,
-    /// Reasons the bundle was structurally rejected.
-    pub refusal_reasons: Vec<String>,
-    /// Optional tamper field mutated for the scenario.
-    pub tamper_field: Option<String>,
-    /// Requested execution posture.
-    pub execute_mode: SignedProfileBundleExecutionMode,
-    /// Digest embedded in the bundle manifest.
-    pub expected_manifest_digest_sha256: String,
-    /// Recomputed digest over the manifest contents.
-    pub observed_manifest_digest_sha256: String,
-}
-
-/// Promote-or-hold verdict from a deterministic shadow-run comparison.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SignedProfileBundleShadowRunDecision {
-    /// Candidate bundle beat the conservative baseline by a sufficient margin.
-    Promote,
-    /// Candidate bundle should remain in conservative hold mode.
-    Hold,
-}
-
-impl SignedProfileBundleShadowRunDecision {
-    /// Stable operator-facing shadow-run decision identifier.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Promote => "promote",
-            Self::Hold => "hold",
-        }
-    }
-}
-
-impl fmt::Display for SignedProfileBundleShadowRunDecision {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// Counterfactual comparison between the candidate bundle and conservative baseline.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SignedProfileBundleShadowRunEvaluation {
-    /// Decision emitted by the shadow-run gate.
-    pub decision: SignedProfileBundleShadowRunDecision,
-    /// Candidate profile evaluated by the shadow run.
-    pub candidate_profile: HostProfileId,
-    /// Conservative baseline profile.
-    pub baseline_profile: HostProfileId,
-    /// Candidate worker count at the best safe point.
-    pub candidate_worker_count: usize,
-    /// Candidate agent count at the best safe point.
-    pub candidate_agent_count: usize,
-    /// Baseline worker count at the best safe point.
-    pub baseline_worker_count: usize,
-    /// Baseline agent count at the best safe point.
-    pub baseline_agent_count: usize,
-    /// Weighted candidate loss score in basis points.
-    pub candidate_loss_basis_points: u64,
-    /// Weighted baseline loss score in basis points.
-    pub baseline_loss_basis_points: u64,
-    /// Baseline loss minus candidate loss. Positive means candidate improvement.
-    pub regret_margin_basis_points: i64,
-    /// Human-readable reasons the candidate was held.
-    pub hold_reasons: Vec<String>,
-    /// Human-readable dominant comparison reasons.
-    pub dominant_reasons: Vec<String>,
-}
-
-/// Rollback receipt for a bundle application or verification.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SignedProfileBundleRollbackReceipt {
-    /// Previous runtime-config digest.
-    pub previous_config_digest: String,
-    /// Applied bundle digest.
-    pub applied_bundle_digest: String,
-    /// Rollback command template.
-    pub rollback_command_template: String,
-    /// Conservative fallback profile.
-    pub fallback_profile: HostProfileId,
-    /// Host fingerprint for the target host.
-    pub host_fingerprint: CapacityEnvelopeHostFingerprint,
-    /// Artifact paths required to explain or replay the rollback decision.
-    pub artifact_paths: Vec<String>,
-    /// Digest over the rollback receipt contents.
-    pub receipt_digest_sha256: String,
-}
-
-impl SignedProfileBundleRollbackReceipt {
-    fn from_manifest(manifest: &SignedProfileBundleManifest) -> Self {
-        let artifact_paths = signed_profile_bundle_artifact_paths(manifest);
-        let receipt_digest_sha256 = stable_sha256_hex(&[
-            (
-                "previous_config_digest",
-                manifest.previous_config_digest.clone(),
-            ),
-            (
-                "applied_bundle_digest",
-                manifest.manifest_digest_sha256.clone(),
-            ),
-            (
-                "rollback_command_template",
-                manifest.rollback_command_template.clone(),
-            ),
-            (
-                "fallback_profile",
-                manifest.fallback_profile.as_str().to_string(),
-            ),
-            (
-                "host_fingerprint",
-                format!(
-                    "{}|{}|{}|{}",
-                    manifest.host_fingerprint.hostname,
-                    manifest.host_fingerprint.arch,
-                    manifest.host_fingerprint.cpu_cores,
-                    manifest.host_fingerprint.memory_gib
-                ),
-            ),
-            ("artifact_paths", artifact_paths.join("|")),
-        ]);
-        Self {
-            previous_config_digest: manifest.previous_config_digest.clone(),
-            applied_bundle_digest: manifest.manifest_digest_sha256.clone(),
-            rollback_command_template: manifest.rollback_command_template.clone(),
-            fallback_profile: manifest.fallback_profile,
-            host_fingerprint: manifest.host_fingerprint.clone(),
-            artifact_paths,
-            receipt_digest_sha256,
-        }
-    }
-}
-
-/// Full signed-bundle artifact pack returned by the request planner.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SignedProfileBundleBundle {
-    /// Canonical manifest.
-    pub manifest: SignedProfileBundleManifest,
-    /// Structural verification result.
-    pub verification: SignedProfileBundleVerificationResult,
-    /// Optional shadow-run comparison against the conservative baseline.
-    pub shadow_run_evaluation: Option<SignedProfileBundleShadowRunEvaluation>,
-    /// Rollback receipt for the bundle.
-    pub rollback_receipt: SignedProfileBundleRollbackReceipt,
-}
-
-/// Schema version for shadow promotion and rollback receipts.
-pub const SHADOW_PROMOTE_ROLLBACK_RECEIPT_SCHEMA_VERSION: &str =
-    "shadow-promote-rollback-receipt-v1";
-
-/// Final decision emitted by the shadow promotion gate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ShadowPromoteRollbackDecision {
-    /// Candidate beat the conservative baseline and can be promoted.
-    Promote,
-    /// Candidate is structurally valid but should remain in shadow hold.
-    Hold,
-    /// Candidate failed bundle verification and must be rolled back or rejected.
-    Rollback,
-    /// Evidence is insufficient or controllers conflict, so no safe winner exists.
-    NoWin,
-}
-
-impl ShadowPromoteRollbackDecision {
-    /// Stable report string.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Promote => "promote",
-            Self::Hold => "hold",
-            Self::Rollback => "rollback",
-            Self::NoWin => "no_win",
-        }
-    }
-}
-
-impl fmt::Display for ShadowPromoteRollbackDecision {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// Request for a deterministic shadow promotion and rollback receipt.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ShadowPromoteRollbackReceiptRequest {
-    /// Stable scenario or rollout identifier.
-    pub scenario_id: String,
-    /// Candidate signed-profile bundle, including its verifier, shadow evaluation, and rollback receipt.
-    pub candidate_bundle: SignedProfileBundleBundle,
-    /// Digest of the conservative baseline config under the same evidence snapshot.
-    pub baseline_bundle_digest_sha256: String,
-    /// Digest of the candidate config being considered for promotion.
-    pub candidate_bundle_digest_sha256: String,
-    /// Evidence hash consumed by the conservative baseline comparison.
-    pub baseline_evidence_hash_sha256: String,
-    /// Evidence hash consumed by the candidate comparison.
-    pub candidate_evidence_hash_sha256: String,
-    /// Capacity certificate artifact or identifier.
-    pub capacity_certificate_id: String,
-    /// Latency certificate artifact or identifier.
-    pub latency_certificate_id: String,
-    /// Candidate p99 latency minus conservative-baseline p99 latency.
-    pub p99_delta_ns: i64,
-    /// Candidate p999 latency minus conservative-baseline p999 latency.
-    pub p999_delta_ns: i64,
-    /// Evidence age for this shadow decision.
-    pub evidence_age_hours: u64,
-    /// Maximum accepted evidence age for promotion.
-    pub max_evidence_age_hours: u64,
-    /// Evidence sample count behind the paired comparison.
-    pub sample_count: usize,
-    /// Minimum sample count required before promotion.
-    pub min_sample_count: usize,
-    /// Combined-controller interference verdict, when available.
-    pub controller_interference_verdict: Option<ControllerInterferenceTwinVerdict>,
-    /// Dirty or unexplained artifacts observed during signoff.
-    pub dirty_artifacts: Vec<String>,
-    /// Path where operator tooling writes the receipt.
-    pub receipt_path: String,
-    /// Command that replays this exact decision.
-    pub replay_command: String,
-}
-
-impl ShadowPromoteRollbackReceiptRequest {
-    /// Evaluate the candidate bundle against the conservative baseline and emit a receipt.
-    #[must_use]
-    pub fn evaluate(&self) -> ShadowPromoteRollbackReceipt {
-        let mut refusal_reasons = self.structural_refusal_reasons();
-        let shadow_run_decision = self
-            .candidate_bundle
-            .shadow_run_evaluation
-            .as_ref()
-            .map(|shadow| shadow.decision);
-        let regret_margin_basis_points = self
-            .candidate_bundle
-            .shadow_run_evaluation
-            .as_ref()
-            .map_or(0, |shadow| shadow.regret_margin_basis_points);
-        let mut shadow_hold_reasons = self
-            .candidate_bundle
-            .shadow_run_evaluation
-            .as_ref()
-            .map_or_else(Vec::new, |shadow| shadow.hold_reasons.clone());
-        dedup_preserving_order(&mut shadow_hold_reasons);
-
-        if !self.candidate_bundle.verification.accepted {
-            refusal_reasons.extend(
-                self.candidate_bundle
-                    .verification
-                    .refusal_reasons
+                if !self
+                    .child_evidence_hashes
                     .iter()
-                    .map(|reason| format!("bundle verification rejected candidate: {reason}")),
-            );
-        }
-        if shadow_run_decision.is_none() {
-            refusal_reasons
-                .push("shadow_run_evaluation must be present before promotion".to_string());
-        }
-        if shadow_run_decision == Some(SignedProfileBundleShadowRunDecision::Hold) {
-            refusal_reasons.push("shadow-run gate held the candidate".to_string());
-        }
-        if self.p99_delta_ns > 0 {
-            refusal_reasons.push(format!(
-                "candidate p99 regressed by {}ns against the conservative baseline",
-                self.p99_delta_ns
-            ));
-        }
-        if self.p999_delta_ns > 0 {
-            refusal_reasons.push(format!(
-                "candidate p999 regressed by {}ns against the conservative baseline",
-                self.p999_delta_ns
-            ));
-        }
-        if self.evidence_age_hours > self.max_evidence_age_hours {
-            refusal_reasons.push(format!(
-                "evidence age {}h exceeded promotion budget {}h",
-                self.evidence_age_hours, self.max_evidence_age_hours
-            ));
-        }
-        if self.sample_count < self.min_sample_count {
-            refusal_reasons.push(format!(
-                "sample count {} was below promotion floor {}",
-                self.sample_count, self.min_sample_count
-            ));
-        }
-        if self.baseline_evidence_hash_sha256 != self.candidate_evidence_hash_sha256 {
-            refusal_reasons.push(
-                "candidate and baseline must use the same evidence snapshot hash".to_string(),
-            );
-        }
-        if self.controller_interference_verdict != Some(ControllerInterferenceTwinVerdict::Pass) {
-            let verdict = self
-                .controller_interference_verdict
-                .map_or("missing".to_string(), |verdict| {
-                    verdict.as_str().to_string()
-                });
-            refusal_reasons.push(format!(
-                "controller interference verdict {verdict} does not allow promotion"
-            ));
-        }
-        let dirty_artifacts = sorted_unique_strings(self.dirty_artifacts.clone());
-        if !dirty_artifacts.is_empty() {
-            refusal_reasons.push(format!(
-                "unexplained dirty artifacts blocked promotion: {}",
-                dirty_artifacts.join(",")
-            ));
-        }
-        dedup_preserving_order(&mut refusal_reasons);
-
-        let no_win_reason_present = refusal_reasons.iter().any(|reason| {
-            !(reason.contains("shadow-run gate held")
-                || reason.contains("candidate p99 regressed")
-                || reason.contains("candidate p999 regressed"))
-        });
-        let decision = if !self.candidate_bundle.verification.accepted {
-            ShadowPromoteRollbackDecision::Rollback
-        } else if no_win_reason_present {
-            ShadowPromoteRollbackDecision::NoWin
-        } else if shadow_run_decision == Some(SignedProfileBundleShadowRunDecision::Hold)
-            || self.p99_delta_ns > 0
-            || self.p999_delta_ns > 0
-        {
-            ShadowPromoteRollbackDecision::Hold
-        } else {
-            ShadowPromoteRollbackDecision::Promote
-        };
-        let accepted = decision == ShadowPromoteRollbackDecision::Promote;
-        let fallback_decision = match decision {
-            ShadowPromoteRollbackDecision::Promote => "promote_candidate_bundle",
-            ShadowPromoteRollbackDecision::Hold => "hold_conservative_baseline",
-            ShadowPromoteRollbackDecision::Rollback => "rollback_candidate_bundle",
-            ShadowPromoteRollbackDecision::NoWin => "no_win_preserve_conservative_baseline",
-        }
-        .to_string();
-
-        let mut receipt = ShadowPromoteRollbackReceipt {
-            schema_version: SHADOW_PROMOTE_ROLLBACK_RECEIPT_SCHEMA_VERSION.to_string(),
-            scenario_id: self.scenario_id.clone(),
-            decision,
-            accepted,
-            no_win: matches!(decision, ShadowPromoteRollbackDecision::NoWin),
-            fallback_decision,
-            baseline_bundle_digest_sha256: self.baseline_bundle_digest_sha256.clone(),
-            candidate_bundle_digest_sha256: self.candidate_bundle_digest_sha256.clone(),
-            candidate_manifest_digest_sha256: self
-                .candidate_bundle
-                .manifest
-                .manifest_digest_sha256
-                .clone(),
-            baseline_evidence_hash_sha256: self.baseline_evidence_hash_sha256.clone(),
-            candidate_evidence_hash_sha256: self.candidate_evidence_hash_sha256.clone(),
-            capacity_certificate_id: self.capacity_certificate_id.clone(),
-            latency_certificate_id: self.latency_certificate_id.clone(),
-            shadow_run_decision,
-            regret_margin_basis_points,
-            p99_delta_ns: self.p99_delta_ns,
-            p999_delta_ns: self.p999_delta_ns,
-            shadow_hold_reasons,
-            refusal_reasons,
-            rollback_receipt_digest_sha256: self
-                .candidate_bundle
-                .rollback_receipt
-                .receipt_digest_sha256
-                .clone(),
-            rollback_receipt_path: self.receipt_path.clone(),
-            dirty_artifacts,
-            replay_command: self.replay_command.clone(),
-            promotion_receipt_digest_sha256: String::new(),
-        };
-        receipt.promotion_receipt_digest_sha256 = receipt.compute_digest();
-        receipt
-    }
-
-    fn structural_refusal_reasons(&self) -> Vec<String> {
-        let mut refusal_reasons = Vec::new();
-        if let Err(reason) = validate_slug_like(&self.scenario_id, "scenario_id") {
-            refusal_reasons.push(reason);
-        }
-        for (label, digest) in [
-            (
-                "baseline_bundle_digest_sha256",
-                &self.baseline_bundle_digest_sha256,
-            ),
-            (
-                "candidate_bundle_digest_sha256",
-                &self.candidate_bundle_digest_sha256,
-            ),
-            (
-                "baseline_evidence_hash_sha256",
-                &self.baseline_evidence_hash_sha256,
-            ),
-            (
-                "candidate_evidence_hash_sha256",
-                &self.candidate_evidence_hash_sha256,
-            ),
-        ] {
-            if !is_hex_digest(digest) {
-                refusal_reasons.push(format!("{label} must be a 64-character hexadecimal digest"));
+                    .any(|hash| hash.controller == entry.controller)
+                {
+                    refusal_reasons.push(format!(
+                        "child evidence hash for controller {} is missing",
+                        entry.controller
+                    ));
+                }
+            }
+            let observed_manifest_digest_sha256 = self.compute_manifest_digest();
+            if observed_manifest_digest_sha256 != self.manifest_digest_sha256 {
+                refusal_reasons.push(format!(
+                    "manifest_digest_sha256 {} did not match recomputed digest {}",
+                    self.manifest_digest_sha256, observed_manifest_digest_sha256
+                ));
+            }
+            if self.integrity_mode == SignedProfileBundleIntegrityMode::NkeyEd25519 {
+                refusal_reasons.extend(self.verify_nkey_signature());
+            }
+            SignedProfileBundleVerificationResult {
+                accepted: refusal_reasons.is_empty(),
+                refusal_reasons,
+                tamper_field,
+                execute_mode,
+                expected_manifest_digest_sha256: self.manifest_digest_sha256.clone(),
+                observed_manifest_digest_sha256,
             }
         }
-        if self.candidate_bundle_digest_sha256 != self.candidate_bundle.manifest.final_bundle_digest
-        {
-            refusal_reasons.push(
+
+        fn verify_nkey_signature(&self) -> Vec<String> {
+            let mut refusal_reasons = Vec::new();
+            let Some(signature) = self.signature.as_ref() else {
+                return vec!["nkey_ed25519 integrity requires a signature block".to_string()];
+            };
+            if signature.signing_domain != SIGNED_PROFILE_BUNDLE_SIGNATURE_DOMAIN {
+                refusal_reasons.push(format!(
+                    "signing domain {} did not match required {}",
+                    signature.signing_domain, SIGNED_PROFILE_BUNDLE_SIGNATURE_DOMAIN
+                ));
+            }
+            if signature.algorithm != SIGNED_PROFILE_BUNDLE_SIGNATURE_ALGORITHM {
+                refusal_reasons.push(format!(
+                    "signature algorithm {} is unsupported; expected {}",
+                    signature.algorithm, SIGNED_PROFILE_BUNDLE_SIGNATURE_ALGORITHM
+                ));
+            }
+            if signature.key_id.trim().is_empty() {
+                refusal_reasons.push("signature key_id must not be empty".to_string());
+            }
+            if signature.public_key.trim().is_empty() {
+                refusal_reasons.push("signature public_key must not be empty".to_string());
+            }
+            match self.verification_time_unix_seconds {
+                Some(verification_time) => {
+                    if signature.issued_at_unix_seconds > verification_time {
+                        refusal_reasons.push(format!(
+                            "signature issued_at {} is after verification time {}",
+                            signature.issued_at_unix_seconds, verification_time
+                        ));
+                    }
+                    if verification_time >= signature.expires_at_unix_seconds {
+                        refusal_reasons.push(format!(
+                            "signature expired at {} before verification time {}",
+                            signature.expires_at_unix_seconds, verification_time
+                        ));
+                    }
+                }
+                None => refusal_reasons
+                    .push("verification_time_unix_seconds is required for signed mode".to_string()),
+            }
+            if signature.issued_at_unix_seconds >= signature.expires_at_unix_seconds {
+                refusal_reasons.push("signature issued_at must be before expires_at".to_string());
+            }
+            match self.minimum_bundle_epoch {
+                Some(minimum_epoch) if signature.bundle_epoch < minimum_epoch => {
+                    refusal_reasons.push(format!(
+                        "bundle epoch {} is below minimum accepted epoch {}",
+                        signature.bundle_epoch, minimum_epoch
+                    ));
+                }
+                Some(_) => {}
+                None => {
+                    refusal_reasons
+                        .push("minimum_bundle_epoch is required for signed mode".to_string());
+                }
+            }
+            if signature.signature_base64.trim().is_empty() {
+                refusal_reasons.push("signature_base64 must not be empty".to_string());
+            }
+            match self
+                .trusted_signing_keys
+                .iter()
+                .find(|key| key.key_id == signature.key_id)
+            {
+                Some(key) if key.public_key != signature.public_key => {
+                    refusal_reasons.push(format!(
+                        "key_id {} was bound to public key {}, not {}",
+                        signature.key_id, key.public_key, signature.public_key
+                    ));
+                }
+                Some(key) if key.revoked => {
+                    refusal_reasons.push(format!("signing key {} is revoked", signature.key_id));
+                }
+                Some(_) => {}
+                None => refusal_reasons.push(format!(
+                    "signing key {} is not present in the trusted key set",
+                    signature.key_id
+                )),
+            }
+            let expected_capacity_digest = signed_profile_bundle_capacity_certificate_digest(
+                &self.capacity_certificate_reference,
+            );
+            if signature.capacity_certificate_digest_sha256 != expected_capacity_digest {
+                refusal_reasons.push(format!(
+                    "capacity certificate digest lock {} did not match recomputed {}",
+                    signature.capacity_certificate_digest_sha256, expected_capacity_digest
+                ));
+            }
+            let expected_child_root =
+                signed_profile_bundle_child_proof_graph_root(&self.child_evidence_hashes);
+            if signature.child_proof_graph_root_sha256 != expected_child_root {
+                refusal_reasons.push(format!(
+                    "child proof graph root {} did not match recomputed {}",
+                    signature.child_proof_graph_root_sha256, expected_child_root
+                ));
+            }
+            let expected_rollback_chain = signed_profile_bundle_rollback_chain_digest(
+                &self.previous_config_digest,
+                &self.rollback_command_template,
+                self.fallback_profile,
+                &expected_capacity_digest,
+                &expected_child_root,
+            );
+            if signature.rollback_chain_digest_sha256 != expected_rollback_chain {
+                refusal_reasons.push(format!(
+                    "rollback chain digest {} did not match recomputed {}",
+                    signature.rollback_chain_digest_sha256, expected_rollback_chain
+                ));
+            }
+            let signature_bytes = match STANDARD_NO_PAD.decode(&signature.signature_base64) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    refusal_reasons.push(format!("signature_base64 did not decode: {err}"));
+                    Vec::new()
+                }
+            };
+            match KeyPair::from_public_key(&signature.public_key) {
+                Ok(key_pair) if !signature_bytes.is_empty() => {
+                    let payload = signed_profile_bundle_signature_payload(
+                        &self.manifest_digest_sha256,
+                        signature,
+                    );
+                    if let Err(err) = key_pair.verify(&payload, &signature_bytes) {
+                        refusal_reasons.push(format!("signature verification failed: {err}"));
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => refusal_reasons.push(format!("signature public_key is invalid: {err}")),
+            }
+            refusal_reasons
+        }
+    }
+
+    /// Structural verification result for a bundle manifest.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct SignedProfileBundleVerificationResult {
+        /// Whether the bundle passed structural verification.
+        pub accepted: bool,
+        /// Reasons the bundle was structurally rejected.
+        pub refusal_reasons: Vec<String>,
+        /// Optional tamper field mutated for the scenario.
+        pub tamper_field: Option<String>,
+        /// Requested execution posture.
+        pub execute_mode: SignedProfileBundleExecutionMode,
+        /// Digest embedded in the bundle manifest.
+        pub expected_manifest_digest_sha256: String,
+        /// Recomputed digest over the manifest contents.
+        pub observed_manifest_digest_sha256: String,
+    }
+
+    /// Promote-or-hold verdict from a deterministic shadow-run comparison.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum SignedProfileBundleShadowRunDecision {
+        /// Candidate bundle beat the conservative baseline by a sufficient margin.
+        Promote,
+        /// Candidate bundle should remain in conservative hold mode.
+        Hold,
+    }
+
+    impl SignedProfileBundleShadowRunDecision {
+        /// Stable operator-facing shadow-run decision identifier.
+        #[must_use]
+        pub const fn as_str(self) -> &'static str {
+            match self {
+                Self::Promote => "promote",
+                Self::Hold => "hold",
+            }
+        }
+    }
+
+    impl fmt::Display for SignedProfileBundleShadowRunDecision {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.as_str())
+        }
+    }
+
+    /// Counterfactual comparison between the candidate bundle and conservative baseline.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct SignedProfileBundleShadowRunEvaluation {
+        /// Decision emitted by the shadow-run gate.
+        pub decision: SignedProfileBundleShadowRunDecision,
+        /// Candidate profile evaluated by the shadow run.
+        pub candidate_profile: HostProfileId,
+        /// Conservative baseline profile.
+        pub baseline_profile: HostProfileId,
+        /// Candidate worker count at the best safe point.
+        pub candidate_worker_count: usize,
+        /// Candidate agent count at the best safe point.
+        pub candidate_agent_count: usize,
+        /// Baseline worker count at the best safe point.
+        pub baseline_worker_count: usize,
+        /// Baseline agent count at the best safe point.
+        pub baseline_agent_count: usize,
+        /// Weighted candidate loss score in basis points.
+        pub candidate_loss_basis_points: u64,
+        /// Weighted baseline loss score in basis points.
+        pub baseline_loss_basis_points: u64,
+        /// Baseline loss minus candidate loss. Positive means candidate improvement.
+        pub regret_margin_basis_points: i64,
+        /// Human-readable reasons the candidate was held.
+        pub hold_reasons: Vec<String>,
+        /// Human-readable dominant comparison reasons.
+        pub dominant_reasons: Vec<String>,
+    }
+
+    /// Rollback receipt for a bundle application or verification.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct SignedProfileBundleRollbackReceipt {
+        /// Previous runtime-config digest.
+        pub previous_config_digest: String,
+        /// Applied bundle digest.
+        pub applied_bundle_digest: String,
+        /// Rollback command template.
+        pub rollback_command_template: String,
+        /// Conservative fallback profile.
+        pub fallback_profile: HostProfileId,
+        /// Host fingerprint for the target host.
+        pub host_fingerprint: CapacityEnvelopeHostFingerprint,
+        /// Artifact paths required to explain or replay the rollback decision.
+        pub artifact_paths: Vec<String>,
+        /// Digest over the rollback receipt contents.
+        pub receipt_digest_sha256: String,
+    }
+
+    impl SignedProfileBundleRollbackReceipt {
+        fn from_manifest(manifest: &SignedProfileBundleManifest) -> Self {
+            let artifact_paths = signed_profile_bundle_artifact_paths(manifest);
+            let receipt_digest_sha256 = stable_sha256_hex(&[
+                (
+                    "previous_config_digest",
+                    manifest.previous_config_digest.clone(),
+                ),
+                (
+                    "applied_bundle_digest",
+                    manifest.manifest_digest_sha256.clone(),
+                ),
+                (
+                    "rollback_command_template",
+                    manifest.rollback_command_template.clone(),
+                ),
+                (
+                    "fallback_profile",
+                    manifest.fallback_profile.as_str().to_string(),
+                ),
+                (
+                    "host_fingerprint",
+                    format!(
+                        "{}|{}|{}|{}",
+                        manifest.host_fingerprint.hostname,
+                        manifest.host_fingerprint.arch,
+                        manifest.host_fingerprint.cpu_cores,
+                        manifest.host_fingerprint.memory_gib
+                    ),
+                ),
+                ("artifact_paths", artifact_paths.join("|")),
+            ]);
+            Self {
+                previous_config_digest: manifest.previous_config_digest.clone(),
+                applied_bundle_digest: manifest.manifest_digest_sha256.clone(),
+                rollback_command_template: manifest.rollback_command_template.clone(),
+                fallback_profile: manifest.fallback_profile,
+                host_fingerprint: manifest.host_fingerprint.clone(),
+                artifact_paths,
+                receipt_digest_sha256,
+            }
+        }
+    }
+
+    /// Full signed-bundle artifact pack returned by the request planner.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct SignedProfileBundleBundle {
+        /// Canonical manifest.
+        pub manifest: SignedProfileBundleManifest,
+        /// Structural verification result.
+        pub verification: SignedProfileBundleVerificationResult,
+        /// Optional shadow-run comparison against the conservative baseline.
+        pub shadow_run_evaluation: Option<SignedProfileBundleShadowRunEvaluation>,
+        /// Rollback receipt for the bundle.
+        pub rollback_receipt: SignedProfileBundleRollbackReceipt,
+    }
+
+    /// Schema version for shadow promotion and rollback receipts.
+    pub const SHADOW_PROMOTE_ROLLBACK_RECEIPT_SCHEMA_VERSION: &str =
+        "shadow-promote-rollback-receipt-v1";
+
+    /// Final decision emitted by the shadow promotion gate.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ShadowPromoteRollbackDecision {
+        /// Candidate beat the conservative baseline and can be promoted.
+        Promote,
+        /// Candidate is structurally valid but should remain in shadow hold.
+        Hold,
+        /// Candidate failed bundle verification and must be rolled back or rejected.
+        Rollback,
+        /// Evidence is insufficient or controllers conflict, so no safe winner exists.
+        NoWin,
+    }
+
+    impl ShadowPromoteRollbackDecision {
+        /// Stable report string.
+        #[must_use]
+        pub const fn as_str(self) -> &'static str {
+            match self {
+                Self::Promote => "promote",
+                Self::Hold => "hold",
+                Self::Rollback => "rollback",
+                Self::NoWin => "no_win",
+            }
+        }
+    }
+
+    impl fmt::Display for ShadowPromoteRollbackDecision {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.as_str())
+        }
+    }
+
+    /// Request for a deterministic shadow promotion and rollback receipt.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ShadowPromoteRollbackReceiptRequest {
+        /// Stable scenario or rollout identifier.
+        pub scenario_id: String,
+        /// Candidate signed-profile bundle, including its verifier, shadow evaluation, and rollback receipt.
+        pub candidate_bundle: SignedProfileBundleBundle,
+        /// Digest of the conservative baseline config under the same evidence snapshot.
+        pub baseline_bundle_digest_sha256: String,
+        /// Digest of the candidate config being considered for promotion.
+        pub candidate_bundle_digest_sha256: String,
+        /// Evidence hash consumed by the conservative baseline comparison.
+        pub baseline_evidence_hash_sha256: String,
+        /// Evidence hash consumed by the candidate comparison.
+        pub candidate_evidence_hash_sha256: String,
+        /// Capacity certificate artifact or identifier.
+        pub capacity_certificate_id: String,
+        /// Latency certificate artifact or identifier.
+        pub latency_certificate_id: String,
+        /// Candidate p99 latency minus conservative-baseline p99 latency.
+        pub p99_delta_ns: i64,
+        /// Candidate p999 latency minus conservative-baseline p999 latency.
+        pub p999_delta_ns: i64,
+        /// Evidence age for this shadow decision.
+        pub evidence_age_hours: u64,
+        /// Maximum accepted evidence age for promotion.
+        pub max_evidence_age_hours: u64,
+        /// Evidence sample count behind the paired comparison.
+        pub sample_count: usize,
+        /// Minimum sample count required before promotion.
+        pub min_sample_count: usize,
+        /// Combined-controller interference verdict, when available.
+        pub controller_interference_verdict: Option<ControllerInterferenceTwinVerdict>,
+        /// Dirty or unexplained artifacts observed during signoff.
+        pub dirty_artifacts: Vec<String>,
+        /// Path where operator tooling writes the receipt.
+        pub receipt_path: String,
+        /// Command that replays this exact decision.
+        pub replay_command: String,
+    }
+
+    impl ShadowPromoteRollbackReceiptRequest {
+        /// Evaluate the candidate bundle against the conservative baseline and emit a receipt.
+        #[must_use]
+        pub fn evaluate(&self) -> ShadowPromoteRollbackReceipt {
+            let mut refusal_reasons = self.structural_refusal_reasons();
+            let shadow_run_decision = self
+                .candidate_bundle
+                .shadow_run_evaluation
+                .as_ref()
+                .map(|shadow| shadow.decision);
+            let regret_margin_basis_points = self
+                .candidate_bundle
+                .shadow_run_evaluation
+                .as_ref()
+                .map_or(0, |shadow| shadow.regret_margin_basis_points);
+            let mut shadow_hold_reasons = self
+                .candidate_bundle
+                .shadow_run_evaluation
+                .as_ref()
+                .map_or_else(Vec::new, |shadow| shadow.hold_reasons.clone());
+            dedup_preserving_order(&mut shadow_hold_reasons);
+
+            if !self.candidate_bundle.verification.accepted {
+                refusal_reasons.extend(
+                    self.candidate_bundle
+                        .verification
+                        .refusal_reasons
+                        .iter()
+                        .map(|reason| format!("bundle verification rejected candidate: {reason}")),
+                );
+            }
+            if shadow_run_decision.is_none() {
+                refusal_reasons
+                    .push("shadow_run_evaluation must be present before promotion".to_string());
+            }
+            if shadow_run_decision == Some(SignedProfileBundleShadowRunDecision::Hold) {
+                refusal_reasons.push("shadow-run gate held the candidate".to_string());
+            }
+            if self.p99_delta_ns > 0 {
+                refusal_reasons.push(format!(
+                    "candidate p99 regressed by {}ns against the conservative baseline",
+                    self.p99_delta_ns
+                ));
+            }
+            if self.p999_delta_ns > 0 {
+                refusal_reasons.push(format!(
+                    "candidate p999 regressed by {}ns against the conservative baseline",
+                    self.p999_delta_ns
+                ));
+            }
+            if self.evidence_age_hours > self.max_evidence_age_hours {
+                refusal_reasons.push(format!(
+                    "evidence age {}h exceeded promotion budget {}h",
+                    self.evidence_age_hours, self.max_evidence_age_hours
+                ));
+            }
+            if self.sample_count < self.min_sample_count {
+                refusal_reasons.push(format!(
+                    "sample count {} was below promotion floor {}",
+                    self.sample_count, self.min_sample_count
+                ));
+            }
+            if self.baseline_evidence_hash_sha256 != self.candidate_evidence_hash_sha256 {
+                refusal_reasons.push(
+                    "candidate and baseline must use the same evidence snapshot hash".to_string(),
+                );
+            }
+            if self.controller_interference_verdict != Some(ControllerInterferenceTwinVerdict::Pass)
+            {
+                let verdict = self
+                    .controller_interference_verdict
+                    .map_or("missing".to_string(), |verdict| {
+                        verdict.as_str().to_string()
+                    });
+                refusal_reasons.push(format!(
+                    "controller interference verdict {verdict} does not allow promotion"
+                ));
+            }
+            let dirty_artifacts = sorted_unique_strings(self.dirty_artifacts.clone());
+            if !dirty_artifacts.is_empty() {
+                refusal_reasons.push(format!(
+                    "unexplained dirty artifacts blocked promotion: {}",
+                    dirty_artifacts.join(",")
+                ));
+            }
+            dedup_preserving_order(&mut refusal_reasons);
+
+            let no_win_reason_present = refusal_reasons.iter().any(|reason| {
+                !(reason.contains("shadow-run gate held")
+                    || reason.contains("candidate p99 regressed")
+                    || reason.contains("candidate p999 regressed"))
+            });
+            let decision = if !self.candidate_bundle.verification.accepted {
+                ShadowPromoteRollbackDecision::Rollback
+            } else if no_win_reason_present {
+                ShadowPromoteRollbackDecision::NoWin
+            } else if shadow_run_decision == Some(SignedProfileBundleShadowRunDecision::Hold)
+                || self.p99_delta_ns > 0
+                || self.p999_delta_ns > 0
+            {
+                ShadowPromoteRollbackDecision::Hold
+            } else {
+                ShadowPromoteRollbackDecision::Promote
+            };
+            let accepted = decision == ShadowPromoteRollbackDecision::Promote;
+            let fallback_decision = match decision {
+                ShadowPromoteRollbackDecision::Promote => "promote_candidate_bundle",
+                ShadowPromoteRollbackDecision::Hold => "hold_conservative_baseline",
+                ShadowPromoteRollbackDecision::Rollback => "rollback_candidate_bundle",
+                ShadowPromoteRollbackDecision::NoWin => "no_win_preserve_conservative_baseline",
+            }
+            .to_string();
+
+            let mut receipt = ShadowPromoteRollbackReceipt {
+                schema_version: SHADOW_PROMOTE_ROLLBACK_RECEIPT_SCHEMA_VERSION.to_string(),
+                scenario_id: self.scenario_id.clone(),
+                decision,
+                accepted,
+                no_win: matches!(decision, ShadowPromoteRollbackDecision::NoWin),
+                fallback_decision,
+                baseline_bundle_digest_sha256: self.baseline_bundle_digest_sha256.clone(),
+                candidate_bundle_digest_sha256: self.candidate_bundle_digest_sha256.clone(),
+                candidate_manifest_digest_sha256: self
+                    .candidate_bundle
+                    .manifest
+                    .manifest_digest_sha256
+                    .clone(),
+                baseline_evidence_hash_sha256: self.baseline_evidence_hash_sha256.clone(),
+                candidate_evidence_hash_sha256: self.candidate_evidence_hash_sha256.clone(),
+                capacity_certificate_id: self.capacity_certificate_id.clone(),
+                latency_certificate_id: self.latency_certificate_id.clone(),
+                shadow_run_decision,
+                regret_margin_basis_points,
+                p99_delta_ns: self.p99_delta_ns,
+                p999_delta_ns: self.p999_delta_ns,
+                shadow_hold_reasons,
+                refusal_reasons,
+                rollback_receipt_digest_sha256: self
+                    .candidate_bundle
+                    .rollback_receipt
+                    .receipt_digest_sha256
+                    .clone(),
+                rollback_receipt_path: self.receipt_path.clone(),
+                dirty_artifacts,
+                replay_command: self.replay_command.clone(),
+                promotion_receipt_digest_sha256: String::new(),
+            };
+            receipt.promotion_receipt_digest_sha256 = receipt.compute_digest();
+            receipt
+        }
+
+        fn structural_refusal_reasons(&self) -> Vec<String> {
+            let mut refusal_reasons = Vec::new();
+            if let Err(reason) = validate_slug_like(&self.scenario_id, "scenario_id") {
+                refusal_reasons.push(reason);
+            }
+            for (label, digest) in [
+                (
+                    "baseline_bundle_digest_sha256",
+                    &self.baseline_bundle_digest_sha256,
+                ),
+                (
+                    "candidate_bundle_digest_sha256",
+                    &self.candidate_bundle_digest_sha256,
+                ),
+                (
+                    "baseline_evidence_hash_sha256",
+                    &self.baseline_evidence_hash_sha256,
+                ),
+                (
+                    "candidate_evidence_hash_sha256",
+                    &self.candidate_evidence_hash_sha256,
+                ),
+            ] {
+                if !is_hex_digest(digest) {
+                    refusal_reasons
+                        .push(format!("{label} must be a 64-character hexadecimal digest"));
+                }
+            }
+            if self.candidate_bundle_digest_sha256
+                != self.candidate_bundle.manifest.final_bundle_digest
+            {
+                refusal_reasons.push(
                 "candidate_bundle_digest_sha256 must match the signed bundle final_bundle_digest"
                     .to_string(),
             );
-        }
-        if let Err(reason) =
-            validate_artifact_json_path(&self.capacity_certificate_id, "capacity_certificate_id")
-        {
-            refusal_reasons.push(reason);
-        }
-        if let Err(reason) =
-            validate_artifact_json_path(&self.latency_certificate_id, "latency_certificate_id")
-        {
-            refusal_reasons.push(reason);
-        }
-        if let Err(reason) = validate_artifact_json_path(&self.receipt_path, "receipt_path") {
-            refusal_reasons.push(reason);
-        }
-        if self.replay_command.trim().is_empty() {
-            refusal_reasons.push("replay_command must not be empty".to_string());
-        }
-        for artifact in &self.dirty_artifacts {
-            if let Err(reason) = validate_artifact_json_path(artifact, "dirty_artifacts") {
+            }
+            if let Err(reason) = validate_artifact_json_path(
+                &self.capacity_certificate_id,
+                "capacity_certificate_id",
+            ) {
                 refusal_reasons.push(reason);
             }
+            if let Err(reason) =
+                validate_artifact_json_path(&self.latency_certificate_id, "latency_certificate_id")
+            {
+                refusal_reasons.push(reason);
+            }
+            if let Err(reason) = validate_artifact_json_path(&self.receipt_path, "receipt_path") {
+                refusal_reasons.push(reason);
+            }
+            if self.replay_command.trim().is_empty() {
+                refusal_reasons.push("replay_command must not be empty".to_string());
+            }
+            for artifact in &self.dirty_artifacts {
+                if let Err(reason) = validate_artifact_json_path(artifact, "dirty_artifacts") {
+                    refusal_reasons.push(reason);
+                }
+            }
+            refusal_reasons
         }
-        refusal_reasons
     }
-}
 
-/// Deterministic receipt emitted before shadow promotion can recommend a candidate.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ShadowPromoteRollbackReceipt {
-    /// Receipt schema version.
-    pub schema_version: String,
-    /// Scenario or rollout identifier.
-    pub scenario_id: String,
-    /// Final promotion gate decision.
-    pub decision: ShadowPromoteRollbackDecision,
-    /// Whether the candidate can be promoted.
-    pub accepted: bool,
-    /// Whether the gate found no safe winner.
-    pub no_win: bool,
-    /// Deterministic fallback or promotion action.
-    pub fallback_decision: String,
-    /// Conservative-baseline config digest.
-    pub baseline_bundle_digest_sha256: String,
-    /// Candidate config digest.
-    pub candidate_bundle_digest_sha256: String,
-    /// Candidate signed manifest digest.
-    pub candidate_manifest_digest_sha256: String,
-    /// Conservative-baseline evidence snapshot digest.
-    pub baseline_evidence_hash_sha256: String,
-    /// Candidate evidence snapshot digest.
-    pub candidate_evidence_hash_sha256: String,
-    /// Capacity certificate artifact or identifier.
-    pub capacity_certificate_id: String,
-    /// Latency certificate artifact or identifier.
-    pub latency_certificate_id: String,
-    /// Underlying signed-bundle shadow decision.
-    pub shadow_run_decision: Option<SignedProfileBundleShadowRunDecision>,
-    /// Baseline loss minus candidate loss in basis points.
-    pub regret_margin_basis_points: i64,
-    /// Candidate p99 latency minus baseline p99 latency.
-    pub p99_delta_ns: i64,
-    /// Candidate p999 latency minus baseline p999 latency.
-    pub p999_delta_ns: i64,
-    /// Hold reasons from the signed-bundle shadow run.
-    pub shadow_hold_reasons: Vec<String>,
-    /// Reasons promotion was refused.
-    pub refusal_reasons: Vec<String>,
-    /// Digest of the rollback receipt chained to the candidate bundle.
-    pub rollback_receipt_digest_sha256: String,
-    /// Artifact path for the rollback receipt.
-    pub rollback_receipt_path: String,
-    /// Dirty or unexplained artifacts observed during signoff.
-    pub dirty_artifacts: Vec<String>,
-    /// Command that replays the receipt.
-    pub replay_command: String,
-    /// Digest over the promotion receipt contents.
-    pub promotion_receipt_digest_sha256: String,
-}
+    /// Deterministic receipt emitted before shadow promotion can recommend a candidate.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ShadowPromoteRollbackReceipt {
+        /// Receipt schema version.
+        pub schema_version: String,
+        /// Scenario or rollout identifier.
+        pub scenario_id: String,
+        /// Final promotion gate decision.
+        pub decision: ShadowPromoteRollbackDecision,
+        /// Whether the candidate can be promoted.
+        pub accepted: bool,
+        /// Whether the gate found no safe winner.
+        pub no_win: bool,
+        /// Deterministic fallback or promotion action.
+        pub fallback_decision: String,
+        /// Conservative-baseline config digest.
+        pub baseline_bundle_digest_sha256: String,
+        /// Candidate config digest.
+        pub candidate_bundle_digest_sha256: String,
+        /// Candidate signed manifest digest.
+        pub candidate_manifest_digest_sha256: String,
+        /// Conservative-baseline evidence snapshot digest.
+        pub baseline_evidence_hash_sha256: String,
+        /// Candidate evidence snapshot digest.
+        pub candidate_evidence_hash_sha256: String,
+        /// Capacity certificate artifact or identifier.
+        pub capacity_certificate_id: String,
+        /// Latency certificate artifact or identifier.
+        pub latency_certificate_id: String,
+        /// Underlying signed-bundle shadow decision.
+        pub shadow_run_decision: Option<SignedProfileBundleShadowRunDecision>,
+        /// Baseline loss minus candidate loss in basis points.
+        pub regret_margin_basis_points: i64,
+        /// Candidate p99 latency minus baseline p99 latency.
+        pub p99_delta_ns: i64,
+        /// Candidate p999 latency minus baseline p999 latency.
+        pub p999_delta_ns: i64,
+        /// Hold reasons from the signed-bundle shadow run.
+        pub shadow_hold_reasons: Vec<String>,
+        /// Reasons promotion was refused.
+        pub refusal_reasons: Vec<String>,
+        /// Digest of the rollback receipt chained to the candidate bundle.
+        pub rollback_receipt_digest_sha256: String,
+        /// Artifact path for the rollback receipt.
+        pub rollback_receipt_path: String,
+        /// Dirty or unexplained artifacts observed during signoff.
+        pub dirty_artifacts: Vec<String>,
+        /// Command that replays the receipt.
+        pub replay_command: String,
+        /// Digest over the promotion receipt contents.
+        pub promotion_receipt_digest_sha256: String,
+    }
 
-impl ShadowPromoteRollbackReceipt {
-    fn compute_digest(&self) -> String {
-        stable_sha256_hex(&[
-            ("schema_version", self.schema_version.clone()),
-            ("scenario_id", self.scenario_id.clone()),
-            ("decision", self.decision.as_str().to_string()),
-            ("accepted", format_bool(self.accepted)),
-            ("no_win", format_bool(self.no_win)),
-            ("fallback_decision", self.fallback_decision.clone()),
-            (
-                "baseline_bundle_digest_sha256",
-                self.baseline_bundle_digest_sha256.clone(),
-            ),
-            (
-                "candidate_bundle_digest_sha256",
-                self.candidate_bundle_digest_sha256.clone(),
-            ),
-            (
-                "candidate_manifest_digest_sha256",
-                self.candidate_manifest_digest_sha256.clone(),
-            ),
-            (
-                "baseline_evidence_hash_sha256",
-                self.baseline_evidence_hash_sha256.clone(),
-            ),
-            (
-                "candidate_evidence_hash_sha256",
-                self.candidate_evidence_hash_sha256.clone(),
-            ),
-            (
-                "capacity_certificate_id",
-                self.capacity_certificate_id.clone(),
-            ),
-            (
-                "latency_certificate_id",
-                self.latency_certificate_id.clone(),
-            ),
-            (
-                "shadow_run_decision",
-                self.shadow_run_decision.map_or_else(
-                    || "none".to_string(),
-                    |decision| decision.as_str().to_string(),
+    impl ShadowPromoteRollbackReceipt {
+        fn compute_digest(&self) -> String {
+            stable_sha256_hex(&[
+                ("schema_version", self.schema_version.clone()),
+                ("scenario_id", self.scenario_id.clone()),
+                ("decision", self.decision.as_str().to_string()),
+                ("accepted", format_bool(self.accepted)),
+                ("no_win", format_bool(self.no_win)),
+                ("fallback_decision", self.fallback_decision.clone()),
+                (
+                    "baseline_bundle_digest_sha256",
+                    self.baseline_bundle_digest_sha256.clone(),
                 ),
-            ),
-            (
-                "regret_margin_basis_points",
-                self.regret_margin_basis_points.to_string(),
-            ),
-            ("p99_delta_ns", self.p99_delta_ns.to_string()),
-            ("p999_delta_ns", self.p999_delta_ns.to_string()),
-            ("shadow_hold_reasons", self.shadow_hold_reasons.join("|")),
-            ("refusal_reasons", self.refusal_reasons.join("|")),
-            (
-                "rollback_receipt_digest_sha256",
-                self.rollback_receipt_digest_sha256.clone(),
-            ),
-            ("rollback_receipt_path", self.rollback_receipt_path.clone()),
-            ("dirty_artifacts", self.dirty_artifacts.join("|")),
-            ("replay_command", self.replay_command.clone()),
-        ])
-    }
-}
-
-/// Schema version for controller provenance dashboards.
-pub const CONTROLLER_PROVENANCE_DASHBOARD_SCHEMA_VERSION: &str =
-    "controller-provenance-dashboard-v1";
-
-/// Final verdict for a controller provenance dashboard.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ControllerProvenanceDashboardVerdict {
-    /// Every required child decision has inspectable provenance.
-    Pass,
-    /// At least one child decision is explicitly unsupported or no-win.
-    NoWin,
-    /// A child decision is missing, stale, proxy-only, or structurally invalid.
-    FailClosed,
-}
-
-impl ControllerProvenanceDashboardVerdict {
-    /// Stable report string.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Pass => "pass",
-            Self::NoWin => "no_win",
-            Self::FailClosed => "fail_closed",
+                (
+                    "candidate_bundle_digest_sha256",
+                    self.candidate_bundle_digest_sha256.clone(),
+                ),
+                (
+                    "candidate_manifest_digest_sha256",
+                    self.candidate_manifest_digest_sha256.clone(),
+                ),
+                (
+                    "baseline_evidence_hash_sha256",
+                    self.baseline_evidence_hash_sha256.clone(),
+                ),
+                (
+                    "candidate_evidence_hash_sha256",
+                    self.candidate_evidence_hash_sha256.clone(),
+                ),
+                (
+                    "capacity_certificate_id",
+                    self.capacity_certificate_id.clone(),
+                ),
+                (
+                    "latency_certificate_id",
+                    self.latency_certificate_id.clone(),
+                ),
+                (
+                    "shadow_run_decision",
+                    self.shadow_run_decision.map_or_else(
+                        || "none".to_string(),
+                        |decision| decision.as_str().to_string(),
+                    ),
+                ),
+                (
+                    "regret_margin_basis_points",
+                    self.regret_margin_basis_points.to_string(),
+                ),
+                ("p99_delta_ns", self.p99_delta_ns.to_string()),
+                ("p999_delta_ns", self.p999_delta_ns.to_string()),
+                ("shadow_hold_reasons", self.shadow_hold_reasons.join("|")),
+                ("refusal_reasons", self.refusal_reasons.join("|")),
+                (
+                    "rollback_receipt_digest_sha256",
+                    self.rollback_receipt_digest_sha256.clone(),
+                ),
+                ("rollback_receipt_path", self.rollback_receipt_path.clone()),
+                ("dirty_artifacts", self.dirty_artifacts.join("|")),
+                ("replay_command", self.replay_command.clone()),
+            ])
         }
     }
-}
 
-impl fmt::Display for ControllerProvenanceDashboardVerdict {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
+    /// Schema version for controller provenance dashboards.
+    pub const CONTROLLER_PROVENANCE_DASHBOARD_SCHEMA_VERSION: &str =
+        "controller-provenance-dashboard-v1";
 
-/// Evidence class represented by a controller provenance row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ControllerProvenanceEvidenceKind {
-    /// Direct source evidence from a child controller artifact.
-    SourceEvidence,
-    /// Capacity or topology certificate evidence.
-    CapacityCertificate,
-    /// Latency or tail-risk certificate evidence.
-    LatencyCertificate,
-    /// Signed profile bundle signature and digest evidence.
-    BundleSignature,
-    /// Shadow promotion or rollback receipt evidence.
-    ShadowReceipt,
-    /// Digital-twin or interference report evidence.
-    InterferenceReport,
-    /// Explicit unsupported or no-win evidence row.
-    UnsupportedNoWin,
-}
-
-impl ControllerProvenanceEvidenceKind {
-    /// Stable report string.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::SourceEvidence => "source_evidence",
-            Self::CapacityCertificate => "capacity_certificate",
-            Self::LatencyCertificate => "latency_certificate",
-            Self::BundleSignature => "bundle_signature",
-            Self::ShadowReceipt => "shadow_receipt",
-            Self::InterferenceReport => "interference_report",
-            Self::UnsupportedNoWin => "unsupported_no_win",
-        }
-    }
-}
-
-impl fmt::Display for ControllerProvenanceEvidenceKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// Exact command class used to reproduce a provenance row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ControllerProvenanceCommandClass {
-    /// Rch-backed cargo test command.
-    RchCargoTest,
-    /// Repo smoke runner script.
-    SmokeRunner,
-    /// Replay command emitted by a child artifact.
-    ReplayCommand,
-}
-
-impl ControllerProvenanceCommandClass {
-    /// Stable report string.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::RchCargoTest => "rch_cargo_test",
-            Self::SmokeRunner => "smoke_runner",
-            Self::ReplayCommand => "replay_command",
-        }
-    }
-}
-
-impl fmt::Display for ControllerProvenanceCommandClass {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// One inspectable controller provenance dashboard row.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ControllerProvenanceDashboardRow {
-    /// Stable decision identifier.
-    pub decision_id: String,
-    /// Bead that owns the source decision.
-    pub owner_bead: String,
-    /// Controller or proof surface name.
-    pub controller: String,
-    /// Contract version emitted by the child surface.
-    pub contract_version: String,
-    /// Kind of evidence represented by this row.
-    pub evidence_kind: ControllerProvenanceEvidenceKind,
-    /// Primary child artifact path.
-    pub source_artifact_path: String,
-    /// Expected SHA-256 digest for the child artifact.
-    pub expected_artifact_sha256: String,
-    /// Observed SHA-256 digest for the child artifact.
-    pub observed_artifact_sha256: String,
-    /// Certificate artifact paths this decision depends on.
-    pub certificate_artifact_ids: Vec<String>,
-    /// Optional signed-bundle signature digest.
-    pub bundle_signature_digest_sha256: Option<String>,
-    /// Command class used by the replay command.
-    pub command_class: ControllerProvenanceCommandClass,
-    /// Exact command that reproduces or verifies this decision.
-    pub replay_command: String,
-    /// Explicit fallback or no-win reason when the row is not a pass row.
-    pub fallback_reason: Option<String>,
-    /// Whether this decision recorded a no-win outcome.
-    pub no_win: bool,
-    /// Whether this decision is explicitly unsupported by the current surface.
-    pub unsupported: bool,
-    /// Whether this row only proxies another green status without source evidence.
-    pub proxy_only: bool,
-}
-
-impl ControllerProvenanceDashboardRow {
-    fn normalized(mut self) -> Self {
-        self.certificate_artifact_ids.sort();
-        self.certificate_artifact_ids.dedup();
-        self
+    /// Final verdict for a controller provenance dashboard.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ControllerProvenanceDashboardVerdict {
+        /// Every required child decision has inspectable provenance.
+        Pass,
+        /// At least one child decision is explicitly unsupported or no-win.
+        NoWin,
+        /// A child decision is missing, stale, proxy-only, or structurally invalid.
+        FailClosed,
     }
 
-    fn validate(&self) -> Vec<String> {
-        let mut reasons = Vec::new();
-        if let Err(reason) = validate_slug_like(&self.decision_id, "decision_id") {
-            reasons.push(reason);
+    impl ControllerProvenanceDashboardVerdict {
+        /// Stable report string.
+        #[must_use]
+        pub const fn as_str(self) -> &'static str {
+            match self {
+                Self::Pass => "pass",
+                Self::NoWin => "no_win",
+                Self::FailClosed => "fail_closed",
+            }
         }
-        if let Err(reason) = validate_slug_like(&self.owner_bead, "owner_bead") {
-            reasons.push(reason);
+    }
+
+    impl fmt::Display for ControllerProvenanceDashboardVerdict {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.as_str())
         }
-        if let Err(reason) = validate_slug_like(&self.controller, "controller") {
-            reasons.push(reason);
+    }
+
+    /// Evidence class represented by a controller provenance row.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ControllerProvenanceEvidenceKind {
+        /// Direct source evidence from a child controller artifact.
+        SourceEvidence,
+        /// Capacity or topology certificate evidence.
+        CapacityCertificate,
+        /// Latency or tail-risk certificate evidence.
+        LatencyCertificate,
+        /// Signed profile bundle signature and digest evidence.
+        BundleSignature,
+        /// Shadow promotion or rollback receipt evidence.
+        ShadowReceipt,
+        /// Digital-twin or interference report evidence.
+        InterferenceReport,
+        /// Explicit unsupported or no-win evidence row.
+        UnsupportedNoWin,
+    }
+
+    impl ControllerProvenanceEvidenceKind {
+        /// Stable report string.
+        #[must_use]
+        pub const fn as_str(self) -> &'static str {
+            match self {
+                Self::SourceEvidence => "source_evidence",
+                Self::CapacityCertificate => "capacity_certificate",
+                Self::LatencyCertificate => "latency_certificate",
+                Self::BundleSignature => "bundle_signature",
+                Self::ShadowReceipt => "shadow_receipt",
+                Self::InterferenceReport => "interference_report",
+                Self::UnsupportedNoWin => "unsupported_no_win",
+            }
         }
-        if self.contract_version.trim().is_empty() {
-            reasons.push(format!(
-                "decision {} contract_version must not be empty",
-                self.decision_id
-            ));
+    }
+
+    impl fmt::Display for ControllerProvenanceEvidenceKind {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.as_str())
         }
-        if let Err(reason) =
-            validate_artifact_json_path(&self.source_artifact_path, "source_artifact_path")
-        {
-            reasons.push(format!("decision {} {reason}", self.decision_id));
+    }
+
+    /// Exact command class used to reproduce a provenance row.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ControllerProvenanceCommandClass {
+        /// Rch-backed cargo test command.
+        RchCargoTest,
+        /// Repo smoke runner script.
+        SmokeRunner,
+        /// Replay command emitted by a child artifact.
+        ReplayCommand,
+    }
+
+    impl ControllerProvenanceCommandClass {
+        /// Stable report string.
+        #[must_use]
+        pub const fn as_str(self) -> &'static str {
+            match self {
+                Self::RchCargoTest => "rch_cargo_test",
+                Self::SmokeRunner => "smoke_runner",
+                Self::ReplayCommand => "replay_command",
+            }
         }
-        if !is_hex_digest(&self.expected_artifact_sha256) {
-            reasons.push(format!(
-                "decision {} expected_artifact_sha256 must be a 64-character hexadecimal digest",
-                self.decision_id
-            ));
+    }
+
+    impl fmt::Display for ControllerProvenanceCommandClass {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.as_str())
         }
-        if !is_hex_digest(&self.observed_artifact_sha256) {
-            reasons.push(format!(
-                "decision {} observed_artifact_sha256 must be a 64-character hexadecimal digest",
-                self.decision_id
-            ));
+    }
+
+    /// One inspectable controller provenance dashboard row.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ControllerProvenanceDashboardRow {
+        /// Stable decision identifier.
+        pub decision_id: String,
+        /// Bead that owns the source decision.
+        pub owner_bead: String,
+        /// Controller or proof surface name.
+        pub controller: String,
+        /// Contract version emitted by the child surface.
+        pub contract_version: String,
+        /// Kind of evidence represented by this row.
+        pub evidence_kind: ControllerProvenanceEvidenceKind,
+        /// Primary child artifact path.
+        pub source_artifact_path: String,
+        /// Expected SHA-256 digest for the child artifact.
+        pub expected_artifact_sha256: String,
+        /// Observed SHA-256 digest for the child artifact.
+        pub observed_artifact_sha256: String,
+        /// Certificate artifact paths this decision depends on.
+        pub certificate_artifact_ids: Vec<String>,
+        /// Optional signed-bundle signature digest.
+        pub bundle_signature_digest_sha256: Option<String>,
+        /// Command class used by the replay command.
+        pub command_class: ControllerProvenanceCommandClass,
+        /// Exact command that reproduces or verifies this decision.
+        pub replay_command: String,
+        /// Explicit fallback or no-win reason when the row is not a pass row.
+        pub fallback_reason: Option<String>,
+        /// Whether this decision recorded a no-win outcome.
+        pub no_win: bool,
+        /// Whether this decision is explicitly unsupported by the current surface.
+        pub unsupported: bool,
+        /// Whether this row only proxies another green status without source evidence.
+        pub proxy_only: bool,
+    }
+
+    impl ControllerProvenanceDashboardRow {
+        fn normalized(mut self) -> Self {
+            self.certificate_artifact_ids.sort();
+            self.certificate_artifact_ids.dedup();
+            self
         }
-        if self.expected_artifact_sha256 != self.observed_artifact_sha256 {
-            reasons.push(format!(
-                "decision {} artifact checksum mismatch for {}",
-                self.decision_id, self.source_artifact_path
-            ));
-        }
-        for artifact_id in &self.certificate_artifact_ids {
-            if let Err(reason) = validate_artifact_json_path(artifact_id, "certificate_artifact_id")
+
+        fn validate(&self) -> Vec<String> {
+            let mut reasons = Vec::new();
+            if let Err(reason) = validate_slug_like(&self.decision_id, "decision_id") {
+                reasons.push(reason);
+            }
+            if let Err(reason) = validate_slug_like(&self.owner_bead, "owner_bead") {
+                reasons.push(reason);
+            }
+            if let Err(reason) = validate_slug_like(&self.controller, "controller") {
+                reasons.push(reason);
+            }
+            if self.contract_version.trim().is_empty() {
+                reasons.push(format!(
+                    "decision {} contract_version must not be empty",
+                    self.decision_id
+                ));
+            }
+            if let Err(reason) =
+                validate_artifact_json_path(&self.source_artifact_path, "source_artifact_path")
             {
                 reasons.push(format!("decision {} {reason}", self.decision_id));
             }
-        }
-        if let Some(reason) = duplicate_string(&self.certificate_artifact_ids) {
-            reasons.push(format!(
-                "decision {} certificate_artifact_ids contains a duplicate entry {reason}",
+            if !is_hex_digest(&self.expected_artifact_sha256) {
+                reasons.push(format!(
+                "decision {} expected_artifact_sha256 must be a 64-character hexadecimal digest",
                 self.decision_id
             ));
-        }
-        if self.evidence_kind == ControllerProvenanceEvidenceKind::BundleSignature
-            && self
-                .bundle_signature_digest_sha256
-                .as_deref()
-                .is_none_or(|digest| !is_hex_digest(digest))
-        {
-            reasons.push(format!(
-                "decision {} bundle_signature_digest_sha256 must be present and valid",
+            }
+            if !is_hex_digest(&self.observed_artifact_sha256) {
+                reasons.push(format!(
+                "decision {} observed_artifact_sha256 must be a 64-character hexadecimal digest",
                 self.decision_id
             ));
+            }
+            if self.expected_artifact_sha256 != self.observed_artifact_sha256 {
+                reasons.push(format!(
+                    "decision {} artifact checksum mismatch for {}",
+                    self.decision_id, self.source_artifact_path
+                ));
+            }
+            for artifact_id in &self.certificate_artifact_ids {
+                if let Err(reason) =
+                    validate_artifact_json_path(artifact_id, "certificate_artifact_id")
+                {
+                    reasons.push(format!("decision {} {reason}", self.decision_id));
+                }
+            }
+            if let Some(reason) = duplicate_string(&self.certificate_artifact_ids) {
+                reasons.push(format!(
+                    "decision {} certificate_artifact_ids contains a duplicate entry {reason}",
+                    self.decision_id
+                ));
+            }
+            if self.evidence_kind == ControllerProvenanceEvidenceKind::BundleSignature
+                && self
+                    .bundle_signature_digest_sha256
+                    .as_deref()
+                    .is_none_or(|digest| !is_hex_digest(digest))
+            {
+                reasons.push(format!(
+                    "decision {} bundle_signature_digest_sha256 must be present and valid",
+                    self.decision_id
+                ));
+            }
+            if self.proxy_only {
+                reasons.push(format!(
+                    "decision {} is proxy-only and lacks source evidence",
+                    self.decision_id
+                ));
+            }
+            if self.replay_command.trim().is_empty() {
+                reasons.push(format!(
+                    "decision {} replay_command must not be empty",
+                    self.decision_id
+                ));
+            } else if let Some(reason) =
+                validate_controller_provenance_command(self.command_class, &self.replay_command)
+            {
+                reasons.push(format!("decision {} {reason}", self.decision_id));
+            }
+            if self.unsupported && !self.no_win {
+                reasons.push(format!(
+                    "decision {} unsupported rows must also be no-win rows",
+                    self.decision_id
+                ));
+            }
+            if (self.unsupported || self.no_win)
+                && self
+                    .fallback_reason
+                    .as_deref()
+                    .is_none_or(|reason| reason.trim().is_empty())
+            {
+                reasons.push(format!(
+                    "decision {} unsupported/no-win rows require an explicit fallback_reason",
+                    self.decision_id
+                ));
+            }
+            reasons
         }
-        if self.proxy_only {
-            reasons.push(format!(
-                "decision {} is proxy-only and lacks source evidence",
-                self.decision_id
-            ));
+
+        fn render(&self) -> String {
+            [
+                self.decision_id.clone(),
+                self.owner_bead.clone(),
+                self.controller.clone(),
+                self.contract_version.clone(),
+                self.evidence_kind.as_str().to_string(),
+                self.source_artifact_path.clone(),
+                self.expected_artifact_sha256.clone(),
+                self.observed_artifact_sha256.clone(),
+                self.certificate_artifact_ids.join(","),
+                self.bundle_signature_digest_sha256
+                    .clone()
+                    .unwrap_or_else(|| "none".to_string()),
+                self.command_class.as_str().to_string(),
+                self.replay_command.clone(),
+                self.fallback_reason
+                    .clone()
+                    .unwrap_or_else(|| "none".to_string()),
+                format_bool(self.no_win),
+                format_bool(self.unsupported),
+                format_bool(self.proxy_only),
+            ]
+            .join("|")
         }
-        if self.replay_command.trim().is_empty() {
-            reasons.push(format!(
-                "decision {} replay_command must not be empty",
-                self.decision_id
-            ));
-        } else if let Some(reason) =
-            validate_controller_provenance_command(self.command_class, &self.replay_command)
-        {
-            reasons.push(format!("decision {} {reason}", self.decision_id));
-        }
-        if self.unsupported && !self.no_win {
-            reasons.push(format!(
-                "decision {} unsupported rows must also be no-win rows",
-                self.decision_id
-            ));
-        }
-        if (self.unsupported || self.no_win)
-            && self
-                .fallback_reason
-                .as_deref()
-                .is_none_or(|reason| reason.trim().is_empty())
-        {
-            reasons.push(format!(
-                "decision {} unsupported/no-win rows require an explicit fallback_reason",
-                self.decision_id
-            ));
-        }
-        reasons
     }
 
-    fn render(&self) -> String {
-        [
-            self.decision_id.clone(),
-            self.owner_bead.clone(),
-            self.controller.clone(),
-            self.contract_version.clone(),
-            self.evidence_kind.as_str().to_string(),
-            self.source_artifact_path.clone(),
-            self.expected_artifact_sha256.clone(),
-            self.observed_artifact_sha256.clone(),
-            self.certificate_artifact_ids.join(","),
-            self.bundle_signature_digest_sha256
-                .clone()
-                .unwrap_or_else(|| "none".to_string()),
-            self.command_class.as_str().to_string(),
-            self.replay_command.clone(),
-            self.fallback_reason
-                .clone()
-                .unwrap_or_else(|| "none".to_string()),
-            format_bool(self.no_win),
-            format_bool(self.unsupported),
-            format_bool(self.proxy_only),
-        ]
-        .join("|")
+    /// Request used to build a controller provenance dashboard.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ControllerProvenanceDashboardRequest {
+        /// Stable scenario or signoff identifier.
+        pub scenario_id: String,
+        /// Owner beads that must have at least one provenance row.
+        pub required_owner_beads: Vec<String>,
+        /// Candidate rows gathered from child controller artifacts.
+        pub rows: Vec<ControllerProvenanceDashboardRow>,
+        /// Command that regenerates the dashboard.
+        pub replay_command: String,
     }
-}
 
-/// Request used to build a controller provenance dashboard.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ControllerProvenanceDashboardRequest {
-    /// Stable scenario or signoff identifier.
-    pub scenario_id: String,
-    /// Owner beads that must have at least one provenance row.
-    pub required_owner_beads: Vec<String>,
-    /// Candidate rows gathered from child controller artifacts.
-    pub rows: Vec<ControllerProvenanceDashboardRow>,
-    /// Command that regenerates the dashboard.
-    pub replay_command: String,
-}
+    impl ControllerProvenanceDashboardRequest {
+        /// Build a deterministic machine-readable and markdown dashboard.
+        #[must_use]
+        pub fn evaluate(&self) -> ControllerProvenanceDashboardReport {
+            let mut required_owner_beads = sorted_unique_strings(self.required_owner_beads.clone());
+            let mut rows = self
+                .rows
+                .clone()
+                .into_iter()
+                .map(ControllerProvenanceDashboardRow::normalized)
+                .collect::<Vec<_>>();
+            rows.sort_by(|left, right| {
+                left.decision_id
+                    .cmp(&right.decision_id)
+                    .then_with(|| left.owner_bead.cmp(&right.owner_bead))
+                    .then_with(|| left.controller.cmp(&right.controller))
+                    .then_with(|| left.source_artifact_path.cmp(&right.source_artifact_path))
+            });
 
-impl ControllerProvenanceDashboardRequest {
-    /// Build a deterministic machine-readable and markdown dashboard.
-    #[must_use]
-    pub fn evaluate(&self) -> ControllerProvenanceDashboardReport {
-        let mut required_owner_beads = sorted_unique_strings(self.required_owner_beads.clone());
-        let mut rows = self
-            .rows
-            .clone()
-            .into_iter()
-            .map(ControllerProvenanceDashboardRow::normalized)
-            .collect::<Vec<_>>();
-        rows.sort_by(|left, right| {
-            left.decision_id
-                .cmp(&right.decision_id)
-                .then_with(|| left.owner_bead.cmp(&right.owner_bead))
-                .then_with(|| left.controller.cmp(&right.controller))
-                .then_with(|| left.source_artifact_path.cmp(&right.source_artifact_path))
-        });
+            let mut failure_reasons = self.structural_failures(&required_owner_beads, &rows);
+            failure_reasons.sort();
+            failure_reasons.dedup();
 
-        let mut failure_reasons = self.structural_failures(&required_owner_beads, &rows);
-        failure_reasons.sort();
-        failure_reasons.dedup();
-
-        let unsupported_rows = rows
-            .iter()
-            .filter(|row| row.unsupported || row.no_win)
-            .map(|row| row.decision_id.clone())
-            .collect::<Vec<_>>();
-        let verdict = if failure_reasons.is_empty() {
-            if unsupported_rows.is_empty() {
-                ControllerProvenanceDashboardVerdict::Pass
+            let unsupported_rows = rows
+                .iter()
+                .filter(|row| row.unsupported || row.no_win)
+                .map(|row| row.decision_id.clone())
+                .collect::<Vec<_>>();
+            let verdict = if failure_reasons.is_empty() {
+                if unsupported_rows.is_empty() {
+                    ControllerProvenanceDashboardVerdict::Pass
+                } else {
+                    ControllerProvenanceDashboardVerdict::NoWin
+                }
             } else {
-                ControllerProvenanceDashboardVerdict::NoWin
+                ControllerProvenanceDashboardVerdict::FailClosed
+            };
+            let accepted = verdict == ControllerProvenanceDashboardVerdict::Pass;
+            let fallback_decision = match verdict {
+                ControllerProvenanceDashboardVerdict::Pass => "accept_controller_signoff_dashboard",
+                ControllerProvenanceDashboardVerdict::NoWin => "hold_for_explicit_no_win_rows",
+                ControllerProvenanceDashboardVerdict::FailClosed => {
+                    "fail_closed_reject_proxy_dashboard"
+                }
             }
-        } else {
-            ControllerProvenanceDashboardVerdict::FailClosed
-        };
-        let accepted = verdict == ControllerProvenanceDashboardVerdict::Pass;
-        let fallback_decision = match verdict {
-            ControllerProvenanceDashboardVerdict::Pass => "accept_controller_signoff_dashboard",
-            ControllerProvenanceDashboardVerdict::NoWin => "hold_for_explicit_no_win_rows",
-            ControllerProvenanceDashboardVerdict::FailClosed => {
-                "fail_closed_reject_proxy_dashboard"
+            .to_string();
+            let owner_beads = sorted_unique_strings(
+                rows.iter()
+                    .map(|row| row.owner_bead.clone())
+                    .collect::<Vec<_>>(),
+            );
+            let dashboard_digest_sha256 = controller_provenance_dashboard_digest(
+                &self.scenario_id,
+                &required_owner_beads,
+                &rows,
+                &failure_reasons,
+                &self.replay_command,
+            );
+            let markdown = render_controller_provenance_dashboard_markdown(
+                &self.scenario_id,
+                verdict,
+                &rows,
+                &failure_reasons,
+            );
+            ControllerProvenanceDashboardReport {
+                schema_version: CONTROLLER_PROVENANCE_DASHBOARD_SCHEMA_VERSION.to_string(),
+                scenario_id: self.scenario_id.clone(),
+                verdict,
+                accepted,
+                no_win: verdict == ControllerProvenanceDashboardVerdict::NoWin,
+                fallback_decision,
+                required_owner_beads: std::mem::take(&mut required_owner_beads),
+                owner_beads,
+                row_count: rows.len(),
+                rows,
+                unsupported_rows,
+                failure_reasons,
+                first_failure: None,
+                dashboard_digest_sha256,
+                markdown,
+                replay_command: self.replay_command.clone(),
             }
+            .with_first_failure()
         }
-        .to_string();
-        let owner_beads = sorted_unique_strings(
-            rows.iter()
-                .map(|row| row.owner_bead.clone())
-                .collect::<Vec<_>>(),
-        );
-        let dashboard_digest_sha256 = controller_provenance_dashboard_digest(
-            &self.scenario_id,
-            &required_owner_beads,
-            &rows,
-            &failure_reasons,
-            &self.replay_command,
-        );
-        let markdown = render_controller_provenance_dashboard_markdown(
-            &self.scenario_id,
-            verdict,
-            &rows,
-            &failure_reasons,
-        );
-        ControllerProvenanceDashboardReport {
-            schema_version: CONTROLLER_PROVENANCE_DASHBOARD_SCHEMA_VERSION.to_string(),
-            scenario_id: self.scenario_id.clone(),
-            verdict,
-            accepted,
-            no_win: verdict == ControllerProvenanceDashboardVerdict::NoWin,
-            fallback_decision,
-            required_owner_beads: std::mem::take(&mut required_owner_beads),
-            owner_beads,
-            row_count: rows.len(),
-            rows,
-            unsupported_rows,
-            failure_reasons,
-            first_failure: None,
-            dashboard_digest_sha256,
-            markdown,
-            replay_command: self.replay_command.clone(),
-        }
-        .with_first_failure()
-    }
 
-    fn structural_failures(
-        &self,
-        required_owner_beads: &[String],
-        rows: &[ControllerProvenanceDashboardRow],
-    ) -> Vec<String> {
-        let mut reasons = Vec::new();
-        if let Err(reason) = validate_slug_like(&self.scenario_id, "scenario_id") {
-            reasons.push(reason);
-        }
-        if self.replay_command.trim().is_empty() {
-            reasons.push("dashboard replay_command must not be empty".to_string());
-        } else if !self
-            .replay_command
-            .contains("run_controller_provenance_dashboard_smoke.sh")
-        {
-            reasons.push(
+        fn structural_failures(
+            &self,
+            required_owner_beads: &[String],
+            rows: &[ControllerProvenanceDashboardRow],
+        ) -> Vec<String> {
+            let mut reasons = Vec::new();
+            if let Err(reason) = validate_slug_like(&self.scenario_id, "scenario_id") {
+                reasons.push(reason);
+            }
+            if self.replay_command.trim().is_empty() {
+                reasons.push("dashboard replay_command must not be empty".to_string());
+            } else if !self
+                .replay_command
+                .contains("run_controller_provenance_dashboard_smoke.sh")
+            {
+                reasons.push(
                 "dashboard replay_command must use run_controller_provenance_dashboard_smoke.sh"
                     .to_string(),
             );
+            }
+            if required_owner_beads.is_empty() {
+                reasons.push("required_owner_beads must not be empty".to_string());
+            }
+            for owner in required_owner_beads {
+                if let Err(reason) = validate_slug_like(owner, "required_owner_beads") {
+                    reasons.push(reason);
+                }
+                if !rows.iter().any(|row| row.owner_bead == *owner) {
+                    reasons.push(format!("required owner bead {owner} has no provenance row"));
+                }
+            }
+            if rows.is_empty() {
+                reasons.push("dashboard rows must not be empty".to_string());
+            }
+            for row in rows {
+                reasons.extend(row.validate());
+            }
+            if let Some(duplicate) = duplicate_controller_provenance_decision(rows) {
+                reasons.push(format!(
+                    "dashboard rows contain duplicate decision_id {duplicate}"
+                ));
+            }
+            reasons
         }
-        if required_owner_beads.is_empty() {
-            reasons.push("required_owner_beads must not be empty".to_string());
+    }
+
+    /// Deterministic controller provenance dashboard report.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ControllerProvenanceDashboardReport {
+        /// Report schema version.
+        pub schema_version: String,
+        /// Scenario identifier.
+        pub scenario_id: String,
+        /// Final dashboard verdict.
+        pub verdict: ControllerProvenanceDashboardVerdict,
+        /// Whether all required rows were present and accepted.
+        pub accepted: bool,
+        /// Whether any row explicitly recorded a no-win outcome.
+        pub no_win: bool,
+        /// Deterministic fallback or acceptance action.
+        pub fallback_decision: String,
+        /// Required owner beads checked by the dashboard.
+        pub required_owner_beads: Vec<String>,
+        /// Owner beads present in the dashboard rows.
+        pub owner_beads: Vec<String>,
+        /// Number of sorted provenance rows.
+        pub row_count: usize,
+        /// Sorted provenance rows.
+        pub rows: Vec<ControllerProvenanceDashboardRow>,
+        /// Decision identifiers that explicitly reported unsupported or no-win.
+        pub unsupported_rows: Vec<String>,
+        /// Deterministically sorted validation failures.
+        pub failure_reasons: Vec<String>,
+        /// First validation failure, if any.
+        pub first_failure: Option<String>,
+        /// Digest over the stable dashboard contents.
+        pub dashboard_digest_sha256: String,
+        /// Markdown rendering with the same rows as the JSON report.
+        pub markdown: String,
+        /// Command that regenerates this dashboard.
+        pub replay_command: String,
+    }
+
+    impl ControllerProvenanceDashboardReport {
+        fn with_first_failure(mut self) -> Self {
+            self.first_failure = self.failure_reasons.first().cloned();
+            self
         }
-        for owner in required_owner_beads {
-            if let Err(reason) = validate_slug_like(owner, "required_owner_beads") {
+    }
+
+    fn validate_controller_provenance_command(
+        command_class: ControllerProvenanceCommandClass,
+        replay_command: &str,
+    ) -> Option<String> {
+        match command_class {
+            ControllerProvenanceCommandClass::RchCargoTest => {
+                if replay_command.contains("rch exec") && replay_command.contains("cargo test") {
+                    None
+                } else {
+                    Some(
+                        "rch_cargo_test command must contain `rch exec` and `cargo test`"
+                            .to_string(),
+                    )
+                }
+            }
+            ControllerProvenanceCommandClass::SmokeRunner => {
+                if replay_command.starts_with("bash scripts/run_") && replay_command.contains(".sh")
+                {
+                    None
+                } else {
+                    Some("smoke_runner command must start with `bash scripts/run_`".to_string())
+                }
+            }
+            ControllerProvenanceCommandClass::ReplayCommand => {
+                if replay_command.contains("replay") || replay_command.contains("rch exec") {
+                    None
+                } else {
+                    Some("replay_command must contain `replay` or `rch exec`".to_string())
+                }
+            }
+        }
+    }
+
+    fn duplicate_controller_provenance_decision(
+        rows: &[ControllerProvenanceDashboardRow],
+    ) -> Option<String> {
+        for (index, row) in rows.iter().enumerate() {
+            if rows
+                .iter()
+                .skip(index + 1)
+                .any(|other| other.decision_id == row.decision_id)
+            {
+                return Some(row.decision_id.clone());
+            }
+        }
+        None
+    }
+
+    fn controller_provenance_dashboard_digest(
+        scenario_id: &str,
+        required_owner_beads: &[String],
+        rows: &[ControllerProvenanceDashboardRow],
+        failure_reasons: &[String],
+        replay_command: &str,
+    ) -> String {
+        stable_sha256_hex(&[
+            (
+                "schema_version",
+                CONTROLLER_PROVENANCE_DASHBOARD_SCHEMA_VERSION.to_string(),
+            ),
+            ("scenario_id", scenario_id.to_string()),
+            ("required_owner_beads", required_owner_beads.join("|")),
+            (
+                "rows",
+                rows.iter()
+                    .map(ControllerProvenanceDashboardRow::render)
+                    .collect::<Vec<_>>()
+                    .join(";"),
+            ),
+            ("failure_reasons", failure_reasons.join("|")),
+            ("replay_command", replay_command.to_string()),
+        ])
+    }
+
+    fn render_controller_provenance_dashboard_markdown(
+        scenario_id: &str,
+        verdict: ControllerProvenanceDashboardVerdict,
+        rows: &[ControllerProvenanceDashboardRow],
+        failure_reasons: &[String],
+    ) -> String {
+        let mut markdown = format!(
+            "# Controller Provenance Dashboard: {scenario_id}\n\nVerdict: {verdict}\n\n| decision_id | owner_bead | controller | evidence_kind | artifact | command_class | status | fallback_reason |\n|---|---|---|---|---|---|---|---|\n"
+        );
+        for row in rows {
+            let status = if row.unsupported {
+                "unsupported"
+            } else if row.no_win {
+                "no_win"
+            } else {
+                "pass"
+            };
+            markdown.push_str(&format!(
+                "| {} | {} | {} | {} | {} | {} | {} | {} |\n",
+                row.decision_id,
+                row.owner_bead,
+                row.controller,
+                row.evidence_kind,
+                row.source_artifact_path,
+                row.command_class,
+                status,
+                row.fallback_reason.as_deref().unwrap_or("none")
+            ));
+        }
+        if !failure_reasons.is_empty() {
+            markdown.push_str("\nFailures:\n");
+            for reason in failure_reasons {
+                markdown.push_str(&format!("- {reason}\n"));
+            }
+        }
+        markdown
+    }
+
+    /// Schema version for controller-interference digital-twin signoff reports.
+    pub const CONTROLLER_INTERFERENCE_DIGITAL_TWIN_REPORT_SCHEMA_VERSION: &str =
+        "controller-interference-digital-twin-report-v1";
+
+    /// Final signoff verdict for a combined-controller digital-twin replay.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ControllerInterferenceTwinVerdict {
+        /// The combined bundle had a clean deterministic replay.
+        Pass,
+        /// The replay found controller conflict and held on a conservative fallback.
+        NoWin,
+        /// The replay inputs were stale, incomplete, or structurally rejected.
+        FailClosed,
+    }
+
+    impl ControllerInterferenceTwinVerdict {
+        /// Stable report string.
+        #[must_use]
+        pub const fn as_str(self) -> &'static str {
+            match self {
+                Self::Pass => "pass",
+                Self::NoWin => "no_win",
+                Self::FailClosed => "fail_closed",
+            }
+        }
+    }
+
+    impl fmt::Display for ControllerInterferenceTwinVerdict {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.as_str())
+        }
+    }
+
+    /// Interference class detected by the controller digital twin.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ControllerInterferenceFindingClass {
+        /// Controller states moved back and forth instead of converging.
+        Oscillation,
+        /// A lower-priority shed path starved evidence or telemetry preservation.
+        PriorityInversion,
+        /// Pressure moved from one protected dimension into another hidden one.
+        HiddenOverloadTransfer,
+        /// One controller held no-win while another still attempted promotion.
+        ConflictingNoWin,
+        /// A controller reused stale, low-confidence, or unlisted evidence.
+        StaleEvidenceReuse,
+        /// Required controller state, version, evidence, or replay metadata was missing.
+        MissingEvidence,
+        /// The signed bundle gate rejected the candidate before interference replay.
+        BundleRejected,
+    }
+
+    impl ControllerInterferenceFindingClass {
+        /// Stable report string.
+        #[must_use]
+        pub const fn as_str(self) -> &'static str {
+            match self {
+                Self::Oscillation => "oscillation",
+                Self::PriorityInversion => "priority_inversion",
+                Self::HiddenOverloadTransfer => "hidden_overload_transfer",
+                Self::ConflictingNoWin => "conflicting_no_win",
+                Self::StaleEvidenceReuse => "stale_evidence_reuse",
+                Self::MissingEvidence => "missing_evidence",
+                Self::BundleRejected => "bundle_rejected",
+            }
+        }
+    }
+
+    impl fmt::Display for ControllerInterferenceFindingClass {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.as_str())
+        }
+    }
+
+    /// Severity of a controller-interference finding.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ControllerInterferenceFindingSeverity {
+        /// Hold the combined policy and fall back conservatively.
+        NoWin,
+        /// Reject the combined policy before signoff.
+        FailClosed,
+    }
+
+    impl ControllerInterferenceFindingSeverity {
+        /// Stable report string.
+        #[must_use]
+        pub const fn as_str(self) -> &'static str {
+            match self {
+                Self::NoWin => "no_win",
+                Self::FailClosed => "fail_closed",
+            }
+        }
+    }
+
+    impl fmt::Display for ControllerInterferenceFindingSeverity {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.as_str())
+        }
+    }
+
+    /// Thresholds used while replaying the combined-controller state vector.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct ControllerInterferenceTwinBudget {
+        /// Maximum age accepted for child controller evidence.
+        pub max_evidence_age_hours: u64,
+        /// Minimum confidence accepted for child controller evidence.
+        pub min_confidence_percent: u8,
+        /// Minimum pressure delta treated as a meaningful controller movement.
+        pub max_allowed_delta_basis_points: u16,
+        /// Minimum telemetry preservation required during non-critical shedding.
+        pub min_preserved_telemetry_basis_points: u16,
+        /// Maximum hidden transfer from queue relief into memory or tail risk.
+        pub max_overload_transfer_basis_points: u16,
+        /// Agent-ceiling delta that turns a no-win hold into a conflict.
+        pub conflicting_no_win_agent_delta: usize,
+    }
+
+    impl Default for ControllerInterferenceTwinBudget {
+        fn default() -> Self {
+            Self {
+                max_evidence_age_hours: 24,
+                min_confidence_percent: 80,
+                max_allowed_delta_basis_points: 1_500,
+                min_preserved_telemetry_basis_points: 8_500,
+                max_overload_transfer_basis_points: 1_500,
+                conflicting_no_win_agent_delta: 64,
+            }
+        }
+    }
+
+    /// One deterministic state vector emitted by a child controller in replay order.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ControllerInterferenceStateVector {
+        /// Replay step index used for deterministic ordering.
+        pub step_index: u32,
+        /// Controller surface name.
+        pub controller: String,
+        /// Controller contract version.
+        pub contract_version: String,
+        /// Policy digest proposed by the controller at this step.
+        pub policy_hash: String,
+        /// Evidence digest consumed by the controller at this step.
+        pub evidence_hash: String,
+        /// Confidence score for the evidence consumed by this state.
+        pub confidence_percent: u8,
+        /// Age of the evidence consumed by this state.
+        pub evidence_age_hours: u64,
+        /// Queue pressure after this controller step.
+        pub queue_pressure_basis_points: u16,
+        /// Tail-risk pressure after this controller step.
+        pub tail_risk_basis_points: u16,
+        /// Memory pressure after this controller step.
+        pub memory_pressure_basis_points: u16,
+        /// Non-critical work shedding requested by this controller step.
+        pub shed_noncritical_basis_points: u16,
+        /// Telemetry/evidence preservation retained by this controller step.
+        pub preserved_telemetry_basis_points: u16,
+        /// Agent ceiling proposed by this controller step.
+        pub target_agent_ceiling: usize,
+        /// Host profile selected by this controller step.
+        pub selected_profile: HostProfileId,
+        /// Whether this controller emitted an explicit no-win decision.
+        pub no_win: bool,
+        /// Whether this controller step activated a conservative fallback.
+        pub fallback_active: bool,
+    }
+
+    impl ControllerInterferenceStateVector {
+        fn validate(&self) -> Vec<String> {
+            let mut reasons = Vec::new();
+            if let Err(reason) = validate_slug_like(&self.controller, "state_vector controller") {
                 reasons.push(reason);
             }
-            if !rows.iter().any(|row| row.owner_bead == *owner) {
-                reasons.push(format!("required owner bead {owner} has no provenance row"));
+            if self.contract_version.trim().is_empty() {
+                reasons.push("state_vector contract_version must not be empty".to_string());
+            }
+            if let Err(reason) = validate_hashish(&self.policy_hash, "state_vector policy_hash") {
+                reasons.push(reason);
+            }
+            if !is_hex_digest(&self.evidence_hash) {
+                reasons.push(
+                    "state_vector evidence_hash must be a 64-character hexadecimal digest"
+                        .to_string(),
+                );
+            }
+            if self.confidence_percent > 100 {
+                reasons.push("state_vector confidence_percent must be <= 100".to_string());
+            }
+            for (label, value) in [
+                (
+                    "queue_pressure_basis_points",
+                    self.queue_pressure_basis_points,
+                ),
+                ("tail_risk_basis_points", self.tail_risk_basis_points),
+                (
+                    "memory_pressure_basis_points",
+                    self.memory_pressure_basis_points,
+                ),
+                (
+                    "shed_noncritical_basis_points",
+                    self.shed_noncritical_basis_points,
+                ),
+                (
+                    "preserved_telemetry_basis_points",
+                    self.preserved_telemetry_basis_points,
+                ),
+            ] {
+                if value > 10_000 {
+                    reasons.push(format!("state_vector {label} must be <= 10000"));
+                }
+            }
+            if self.target_agent_ceiling == 0 {
+                reasons.push("state_vector target_agent_ceiling must be non-zero".to_string());
+            }
+            reasons
+        }
+
+        fn render(&self) -> String {
+            [
+                self.step_index.to_string(),
+                self.controller.clone(),
+                self.contract_version.clone(),
+                self.policy_hash.clone(),
+                self.evidence_hash.clone(),
+                self.confidence_percent.to_string(),
+                self.evidence_age_hours.to_string(),
+                self.queue_pressure_basis_points.to_string(),
+                self.tail_risk_basis_points.to_string(),
+                self.memory_pressure_basis_points.to_string(),
+                self.shed_noncritical_basis_points.to_string(),
+                self.preserved_telemetry_basis_points.to_string(),
+                self.target_agent_ceiling.to_string(),
+                self.selected_profile.as_str().to_string(),
+                format_bool(self.no_win),
+                format_bool(self.fallback_active),
+            ]
+            .join("|")
+        }
+    }
+
+    /// One deterministic finding emitted by the digital twin.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ControllerInterferenceFinding {
+        /// Interference class.
+        pub class: ControllerInterferenceFindingClass,
+        /// Finding severity.
+        pub severity: ControllerInterferenceFindingSeverity,
+        /// Controllers implicated by the finding.
+        pub controllers: Vec<String>,
+        /// Stable human-readable explanation.
+        pub reason: String,
+    }
+
+    impl ControllerInterferenceFinding {
+        fn no_win(
+            class: ControllerInterferenceFindingClass,
+            controllers: Vec<String>,
+            reason: String,
+        ) -> Self {
+            Self {
+                class,
+                severity: ControllerInterferenceFindingSeverity::NoWin,
+                controllers,
+                reason,
             }
         }
-        if rows.is_empty() {
-            reasons.push("dashboard rows must not be empty".to_string());
-        }
-        for row in rows {
-            reasons.extend(row.validate());
-        }
-        if let Some(duplicate) = duplicate_controller_provenance_decision(rows) {
-            reasons.push(format!(
-                "dashboard rows contain duplicate decision_id {duplicate}"
-            ));
-        }
-        reasons
-    }
-}
 
-/// Deterministic controller provenance dashboard report.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ControllerProvenanceDashboardReport {
-    /// Report schema version.
-    pub schema_version: String,
-    /// Scenario identifier.
-    pub scenario_id: String,
-    /// Final dashboard verdict.
-    pub verdict: ControllerProvenanceDashboardVerdict,
-    /// Whether all required rows were present and accepted.
-    pub accepted: bool,
-    /// Whether any row explicitly recorded a no-win outcome.
-    pub no_win: bool,
-    /// Deterministic fallback or acceptance action.
-    pub fallback_decision: String,
-    /// Required owner beads checked by the dashboard.
-    pub required_owner_beads: Vec<String>,
-    /// Owner beads present in the dashboard rows.
-    pub owner_beads: Vec<String>,
-    /// Number of sorted provenance rows.
-    pub row_count: usize,
-    /// Sorted provenance rows.
-    pub rows: Vec<ControllerProvenanceDashboardRow>,
-    /// Decision identifiers that explicitly reported unsupported or no-win.
-    pub unsupported_rows: Vec<String>,
-    /// Deterministically sorted validation failures.
-    pub failure_reasons: Vec<String>,
-    /// First validation failure, if any.
-    pub first_failure: Option<String>,
-    /// Digest over the stable dashboard contents.
-    pub dashboard_digest_sha256: String,
-    /// Markdown rendering with the same rows as the JSON report.
-    pub markdown: String,
-    /// Command that regenerates this dashboard.
-    pub replay_command: String,
-}
-
-impl ControllerProvenanceDashboardReport {
-    fn with_first_failure(mut self) -> Self {
-        self.first_failure = self.failure_reasons.first().cloned();
-        self
-    }
-}
-
-fn validate_controller_provenance_command(
-    command_class: ControllerProvenanceCommandClass,
-    replay_command: &str,
-) -> Option<String> {
-    match command_class {
-        ControllerProvenanceCommandClass::RchCargoTest => {
-            if replay_command.contains("rch exec") && replay_command.contains("cargo test") {
-                None
-            } else {
-                Some("rch_cargo_test command must contain `rch exec` and `cargo test`".to_string())
+        fn fail_closed(
+            class: ControllerInterferenceFindingClass,
+            controllers: Vec<String>,
+            reason: String,
+        ) -> Self {
+            Self {
+                class,
+                severity: ControllerInterferenceFindingSeverity::FailClosed,
+                controllers,
+                reason,
             }
         }
-        ControllerProvenanceCommandClass::SmokeRunner => {
-            if replay_command.starts_with("bash scripts/run_") && replay_command.contains(".sh") {
-                None
-            } else {
-                Some("smoke_runner command must start with `bash scripts/run_`".to_string())
-            }
-        }
-        ControllerProvenanceCommandClass::ReplayCommand => {
-            if replay_command.contains("replay") || replay_command.contains("rch exec") {
-                None
-            } else {
-                Some("replay_command must contain `replay` or `rch exec`".to_string())
-            }
+
+        fn render(&self) -> String {
+            format!(
+                "{}|{}|{}|{}",
+                self.class,
+                self.severity,
+                self.controllers.join(","),
+                self.reason
+            )
         }
     }
-}
 
-fn duplicate_controller_provenance_decision(
-    rows: &[ControllerProvenanceDashboardRow],
-) -> Option<String> {
-    for (index, row) in rows.iter().enumerate() {
-        if rows
-            .iter()
-            .skip(index + 1)
-            .any(|other| other.decision_id == row.decision_id)
-        {
-            return Some(row.decision_id.clone());
-        }
+    /// Digital-twin request for combined controller signoff.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ControllerInterferenceDigitalTwinRequest {
+        /// Stable smoke or rollout scenario identifier.
+        pub scenario_id: String,
+        /// Claimed child controller versions for the combined policy.
+        pub controller_versions: Vec<SignedProfileBundleControllerVersion>,
+        /// Input child evidence hashes consumed by the combined policy.
+        pub input_evidence_hashes: Vec<SignedProfileBundleChildEvidenceHash>,
+        /// Replay-ordered child controller state vectors.
+        pub state_vectors: Vec<ControllerInterferenceStateVector>,
+        /// Digest of the signed profile bundle manifest under review.
+        pub bundle_manifest_digest_sha256: String,
+        /// Whether the signed profile bundle verification gate accepted the candidate.
+        pub bundle_verification_accepted: bool,
+        /// Refusal reasons from the signed profile bundle verification gate.
+        pub bundle_verification_refusal_reasons: Vec<String>,
+        /// Whether signed mode was required for this combined policy.
+        pub signed_mode_required: bool,
+        /// Optional shadow-run decision from the signed bundle layer.
+        pub shadow_run_decision: Option<SignedProfileBundleShadowRunDecision>,
+        /// Optional shadow-run hold reasons from the signed bundle layer.
+        pub shadow_run_hold_reasons: Vec<String>,
+        /// Detection thresholds for this replay.
+        pub budget: ControllerInterferenceTwinBudget,
+        /// Command that replays this exact digital-twin proof.
+        pub replay_command: String,
     }
-    None
-}
 
-fn controller_provenance_dashboard_digest(
-    scenario_id: &str,
-    required_owner_beads: &[String],
-    rows: &[ControllerProvenanceDashboardRow],
-    failure_reasons: &[String],
-    replay_command: &str,
-) -> String {
-    stable_sha256_hex(&[
-        (
-            "schema_version",
-            CONTROLLER_PROVENANCE_DASHBOARD_SCHEMA_VERSION.to_string(),
-        ),
-        ("scenario_id", scenario_id.to_string()),
-        ("required_owner_beads", required_owner_beads.join("|")),
-        (
-            "rows",
-            rows.iter()
-                .map(ControllerProvenanceDashboardRow::render)
-                .collect::<Vec<_>>()
-                .join(";"),
-        ),
-        ("failure_reasons", failure_reasons.join("|")),
-        ("replay_command", replay_command.to_string()),
-    ])
-}
+    impl ControllerInterferenceDigitalTwinRequest {
+        /// Evaluate the combined-controller replay and return a deterministic signoff report.
+        #[must_use]
+        pub fn evaluate(&self) -> ControllerInterferenceDigitalTwinReport {
+            let mut controller_versions = self.controller_versions.clone();
+            controller_versions.sort_by(|left, right| {
+                left.controller
+                    .cmp(&right.controller)
+                    .then_with(|| left.contract_version.cmp(&right.contract_version))
+            });
+            let mut input_evidence_hashes = self.input_evidence_hashes.clone();
+            input_evidence_hashes.sort_by(|left, right| {
+                left.controller
+                    .cmp(&right.controller)
+                    .then_with(|| left.artifact_id.cmp(&right.artifact_id))
+                    .then_with(|| left.digest_sha256.cmp(&right.digest_sha256))
+            });
+            let mut state_vectors = self.state_vectors.clone();
+            state_vectors.sort_by(|left, right| {
+                left.step_index
+                    .cmp(&right.step_index)
+                    .then_with(|| left.controller.cmp(&right.controller))
+                    .then_with(|| left.contract_version.cmp(&right.contract_version))
+                    .then_with(|| left.policy_hash.cmp(&right.policy_hash))
+                    .then_with(|| left.evidence_hash.cmp(&right.evidence_hash))
+            });
 
-fn render_controller_provenance_dashboard_markdown(
-    scenario_id: &str,
-    verdict: ControllerProvenanceDashboardVerdict,
-    rows: &[ControllerProvenanceDashboardRow],
-    failure_reasons: &[String],
-) -> String {
-    let mut markdown = format!(
-        "# Controller Provenance Dashboard: {scenario_id}\n\nVerdict: {verdict}\n\n| decision_id | owner_bead | controller | evidence_kind | artifact | command_class | status | fallback_reason |\n|---|---|---|---|---|---|---|---|\n"
-    );
-    for row in rows {
-        let status = if row.unsupported {
-            "unsupported"
-        } else if row.no_win {
-            "no_win"
-        } else {
-            "pass"
-        };
-        markdown.push_str(&format!(
-            "| {} | {} | {} | {} | {} | {} | {} | {} |\n",
-            row.decision_id,
-            row.owner_bead,
-            row.controller,
-            row.evidence_kind,
-            row.source_artifact_path,
-            row.command_class,
-            status,
-            row.fallback_reason.as_deref().unwrap_or("none")
-        ));
-    }
-    if !failure_reasons.is_empty() {
-        markdown.push_str("\nFailures:\n");
-        for reason in failure_reasons {
-            markdown.push_str(&format!("- {reason}\n"));
-        }
-    }
-    markdown
-}
-
-/// Schema version for controller-interference digital-twin signoff reports.
-pub const CONTROLLER_INTERFERENCE_DIGITAL_TWIN_REPORT_SCHEMA_VERSION: &str =
-    "controller-interference-digital-twin-report-v1";
-
-/// Final signoff verdict for a combined-controller digital-twin replay.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ControllerInterferenceTwinVerdict {
-    /// The combined bundle had a clean deterministic replay.
-    Pass,
-    /// The replay found controller conflict and held on a conservative fallback.
-    NoWin,
-    /// The replay inputs were stale, incomplete, or structurally rejected.
-    FailClosed,
-}
-
-impl ControllerInterferenceTwinVerdict {
-    /// Stable report string.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Pass => "pass",
-            Self::NoWin => "no_win",
-            Self::FailClosed => "fail_closed",
-        }
-    }
-}
-
-impl fmt::Display for ControllerInterferenceTwinVerdict {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// Interference class detected by the controller digital twin.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ControllerInterferenceFindingClass {
-    /// Controller states moved back and forth instead of converging.
-    Oscillation,
-    /// A lower-priority shed path starved evidence or telemetry preservation.
-    PriorityInversion,
-    /// Pressure moved from one protected dimension into another hidden one.
-    HiddenOverloadTransfer,
-    /// One controller held no-win while another still attempted promotion.
-    ConflictingNoWin,
-    /// A controller reused stale, low-confidence, or unlisted evidence.
-    StaleEvidenceReuse,
-    /// Required controller state, version, evidence, or replay metadata was missing.
-    MissingEvidence,
-    /// The signed bundle gate rejected the candidate before interference replay.
-    BundleRejected,
-}
-
-impl ControllerInterferenceFindingClass {
-    /// Stable report string.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Oscillation => "oscillation",
-            Self::PriorityInversion => "priority_inversion",
-            Self::HiddenOverloadTransfer => "hidden_overload_transfer",
-            Self::ConflictingNoWin => "conflicting_no_win",
-            Self::StaleEvidenceReuse => "stale_evidence_reuse",
-            Self::MissingEvidence => "missing_evidence",
-            Self::BundleRejected => "bundle_rejected",
-        }
-    }
-}
-
-impl fmt::Display for ControllerInterferenceFindingClass {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// Severity of a controller-interference finding.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ControllerInterferenceFindingSeverity {
-    /// Hold the combined policy and fall back conservatively.
-    NoWin,
-    /// Reject the combined policy before signoff.
-    FailClosed,
-}
-
-impl ControllerInterferenceFindingSeverity {
-    /// Stable report string.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::NoWin => "no_win",
-            Self::FailClosed => "fail_closed",
-        }
-    }
-}
-
-impl fmt::Display for ControllerInterferenceFindingSeverity {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// Thresholds used while replaying the combined-controller state vector.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ControllerInterferenceTwinBudget {
-    /// Maximum age accepted for child controller evidence.
-    pub max_evidence_age_hours: u64,
-    /// Minimum confidence accepted for child controller evidence.
-    pub min_confidence_percent: u8,
-    /// Minimum pressure delta treated as a meaningful controller movement.
-    pub max_allowed_delta_basis_points: u16,
-    /// Minimum telemetry preservation required during non-critical shedding.
-    pub min_preserved_telemetry_basis_points: u16,
-    /// Maximum hidden transfer from queue relief into memory or tail risk.
-    pub max_overload_transfer_basis_points: u16,
-    /// Agent-ceiling delta that turns a no-win hold into a conflict.
-    pub conflicting_no_win_agent_delta: usize,
-}
-
-impl Default for ControllerInterferenceTwinBudget {
-    fn default() -> Self {
-        Self {
-            max_evidence_age_hours: 24,
-            min_confidence_percent: 80,
-            max_allowed_delta_basis_points: 1_500,
-            min_preserved_telemetry_basis_points: 8_500,
-            max_overload_transfer_basis_points: 1_500,
-            conflicting_no_win_agent_delta: 64,
-        }
-    }
-}
-
-/// One deterministic state vector emitted by a child controller in replay order.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ControllerInterferenceStateVector {
-    /// Replay step index used for deterministic ordering.
-    pub step_index: u32,
-    /// Controller surface name.
-    pub controller: String,
-    /// Controller contract version.
-    pub contract_version: String,
-    /// Policy digest proposed by the controller at this step.
-    pub policy_hash: String,
-    /// Evidence digest consumed by the controller at this step.
-    pub evidence_hash: String,
-    /// Confidence score for the evidence consumed by this state.
-    pub confidence_percent: u8,
-    /// Age of the evidence consumed by this state.
-    pub evidence_age_hours: u64,
-    /// Queue pressure after this controller step.
-    pub queue_pressure_basis_points: u16,
-    /// Tail-risk pressure after this controller step.
-    pub tail_risk_basis_points: u16,
-    /// Memory pressure after this controller step.
-    pub memory_pressure_basis_points: u16,
-    /// Non-critical work shedding requested by this controller step.
-    pub shed_noncritical_basis_points: u16,
-    /// Telemetry/evidence preservation retained by this controller step.
-    pub preserved_telemetry_basis_points: u16,
-    /// Agent ceiling proposed by this controller step.
-    pub target_agent_ceiling: usize,
-    /// Host profile selected by this controller step.
-    pub selected_profile: HostProfileId,
-    /// Whether this controller emitted an explicit no-win decision.
-    pub no_win: bool,
-    /// Whether this controller step activated a conservative fallback.
-    pub fallback_active: bool,
-}
-
-impl ControllerInterferenceStateVector {
-    fn validate(&self) -> Vec<String> {
-        let mut reasons = Vec::new();
-        if let Err(reason) = validate_slug_like(&self.controller, "state_vector controller") {
-            reasons.push(reason);
-        }
-        if self.contract_version.trim().is_empty() {
-            reasons.push("state_vector contract_version must not be empty".to_string());
-        }
-        if let Err(reason) = validate_hashish(&self.policy_hash, "state_vector policy_hash") {
-            reasons.push(reason);
-        }
-        if !is_hex_digest(&self.evidence_hash) {
-            reasons.push(
-                "state_vector evidence_hash must be a 64-character hexadecimal digest".to_string(),
+            let mut findings = self.structural_findings(
+                &controller_versions,
+                &input_evidence_hashes,
+                &state_vectors,
             );
-        }
-        if self.confidence_percent > 100 {
-            reasons.push("state_vector confidence_percent must be <= 100".to_string());
-        }
-        for (label, value) in [
-            (
-                "queue_pressure_basis_points",
-                self.queue_pressure_basis_points,
-            ),
-            ("tail_risk_basis_points", self.tail_risk_basis_points),
-            (
-                "memory_pressure_basis_points",
-                self.memory_pressure_basis_points,
-            ),
-            (
-                "shed_noncritical_basis_points",
-                self.shed_noncritical_basis_points,
-            ),
-            (
-                "preserved_telemetry_basis_points",
-                self.preserved_telemetry_basis_points,
-            ),
-        ] {
-            if value > 10_000 {
-                reasons.push(format!("state_vector {label} must be <= 10000"));
+            let structural_failure = findings.iter().any(|finding| {
+                finding.severity == ControllerInterferenceFindingSeverity::FailClosed
+            });
+
+            if !structural_failure {
+                findings.extend(self.interference_findings(&state_vectors));
             }
-        }
-        if self.target_agent_ceiling == 0 {
-            reasons.push("state_vector target_agent_ceiling must be non-zero".to_string());
-        }
-        reasons
-    }
+            findings.sort_by(|left, right| left.render().cmp(&right.render()));
+            dedup_controller_interference_findings(&mut findings);
 
-    fn render(&self) -> String {
-        [
-            self.step_index.to_string(),
-            self.controller.clone(),
-            self.contract_version.clone(),
-            self.policy_hash.clone(),
-            self.evidence_hash.clone(),
-            self.confidence_percent.to_string(),
-            self.evidence_age_hours.to_string(),
-            self.queue_pressure_basis_points.to_string(),
-            self.tail_risk_basis_points.to_string(),
-            self.memory_pressure_basis_points.to_string(),
-            self.shed_noncritical_basis_points.to_string(),
-            self.preserved_telemetry_basis_points.to_string(),
-            self.target_agent_ceiling.to_string(),
-            self.selected_profile.as_str().to_string(),
-            format_bool(self.no_win),
-            format_bool(self.fallback_active),
-        ]
-        .join("|")
-    }
-}
-
-/// One deterministic finding emitted by the digital twin.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ControllerInterferenceFinding {
-    /// Interference class.
-    pub class: ControllerInterferenceFindingClass,
-    /// Finding severity.
-    pub severity: ControllerInterferenceFindingSeverity,
-    /// Controllers implicated by the finding.
-    pub controllers: Vec<String>,
-    /// Stable human-readable explanation.
-    pub reason: String,
-}
-
-impl ControllerInterferenceFinding {
-    fn no_win(
-        class: ControllerInterferenceFindingClass,
-        controllers: Vec<String>,
-        reason: String,
-    ) -> Self {
-        Self {
-            class,
-            severity: ControllerInterferenceFindingSeverity::NoWin,
-            controllers,
-            reason,
-        }
-    }
-
-    fn fail_closed(
-        class: ControllerInterferenceFindingClass,
-        controllers: Vec<String>,
-        reason: String,
-    ) -> Self {
-        Self {
-            class,
-            severity: ControllerInterferenceFindingSeverity::FailClosed,
-            controllers,
-            reason,
-        }
-    }
-
-    fn render(&self) -> String {
-        format!(
-            "{}|{}|{}|{}",
-            self.class,
-            self.severity,
-            self.controllers.join(","),
-            self.reason
-        )
-    }
-}
-
-/// Digital-twin request for combined controller signoff.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ControllerInterferenceDigitalTwinRequest {
-    /// Stable smoke or rollout scenario identifier.
-    pub scenario_id: String,
-    /// Claimed child controller versions for the combined policy.
-    pub controller_versions: Vec<SignedProfileBundleControllerVersion>,
-    /// Input child evidence hashes consumed by the combined policy.
-    pub input_evidence_hashes: Vec<SignedProfileBundleChildEvidenceHash>,
-    /// Replay-ordered child controller state vectors.
-    pub state_vectors: Vec<ControllerInterferenceStateVector>,
-    /// Digest of the signed profile bundle manifest under review.
-    pub bundle_manifest_digest_sha256: String,
-    /// Whether the signed profile bundle verification gate accepted the candidate.
-    pub bundle_verification_accepted: bool,
-    /// Refusal reasons from the signed profile bundle verification gate.
-    pub bundle_verification_refusal_reasons: Vec<String>,
-    /// Whether signed mode was required for this combined policy.
-    pub signed_mode_required: bool,
-    /// Optional shadow-run decision from the signed bundle layer.
-    pub shadow_run_decision: Option<SignedProfileBundleShadowRunDecision>,
-    /// Optional shadow-run hold reasons from the signed bundle layer.
-    pub shadow_run_hold_reasons: Vec<String>,
-    /// Detection thresholds for this replay.
-    pub budget: ControllerInterferenceTwinBudget,
-    /// Command that replays this exact digital-twin proof.
-    pub replay_command: String,
-}
-
-impl ControllerInterferenceDigitalTwinRequest {
-    /// Evaluate the combined-controller replay and return a deterministic signoff report.
-    #[must_use]
-    pub fn evaluate(&self) -> ControllerInterferenceDigitalTwinReport {
-        let mut controller_versions = self.controller_versions.clone();
-        controller_versions.sort_by(|left, right| {
-            left.controller
-                .cmp(&right.controller)
-                .then_with(|| left.contract_version.cmp(&right.contract_version))
-        });
-        let mut input_evidence_hashes = self.input_evidence_hashes.clone();
-        input_evidence_hashes.sort_by(|left, right| {
-            left.controller
-                .cmp(&right.controller)
-                .then_with(|| left.artifact_id.cmp(&right.artifact_id))
-                .then_with(|| left.digest_sha256.cmp(&right.digest_sha256))
-        });
-        let mut state_vectors = self.state_vectors.clone();
-        state_vectors.sort_by(|left, right| {
-            left.step_index
-                .cmp(&right.step_index)
-                .then_with(|| left.controller.cmp(&right.controller))
-                .then_with(|| left.contract_version.cmp(&right.contract_version))
-                .then_with(|| left.policy_hash.cmp(&right.policy_hash))
-                .then_with(|| left.evidence_hash.cmp(&right.evidence_hash))
-        });
-
-        let mut findings =
-            self.structural_findings(&controller_versions, &input_evidence_hashes, &state_vectors);
-        let structural_failure = findings
-            .iter()
-            .any(|finding| finding.severity == ControllerInterferenceFindingSeverity::FailClosed);
-
-        if !structural_failure {
-            findings.extend(self.interference_findings(&state_vectors));
-        }
-        findings.sort_by(|left, right| left.render().cmp(&right.render()));
-        dedup_controller_interference_findings(&mut findings);
-
-        let verdict = if findings
-            .iter()
-            .any(|finding| finding.severity == ControllerInterferenceFindingSeverity::FailClosed)
-        {
-            ControllerInterferenceTwinVerdict::FailClosed
-        } else if findings.is_empty() {
-            ControllerInterferenceTwinVerdict::Pass
-        } else {
-            ControllerInterferenceTwinVerdict::NoWin
-        };
-        let fallback_decision = match verdict {
-            ControllerInterferenceTwinVerdict::Pass => "accept_combined_policy_bundle",
-            ControllerInterferenceTwinVerdict::NoWin => "hold_conservative_baseline",
-            ControllerInterferenceTwinVerdict::FailClosed => "fail_closed_reject_bundle",
-        }
-        .to_string();
-        let state_vector_hash = controller_interference_state_vector_hash(&state_vectors);
-        ControllerInterferenceDigitalTwinReport {
-            schema_version: CONTROLLER_INTERFERENCE_DIGITAL_TWIN_REPORT_SCHEMA_VERSION.to_string(),
-            scenario_id: self.scenario_id.clone(),
-            verdict,
-            accepted: verdict == ControllerInterferenceTwinVerdict::Pass,
-            no_win: verdict != ControllerInterferenceTwinVerdict::Pass,
-            fallback_decision,
-            bundle_manifest_digest_sha256: self.bundle_manifest_digest_sha256.clone(),
-            signed_mode_required: self.signed_mode_required,
-            controller_versions,
-            input_evidence_hashes,
-            state_vectors,
-            state_vector_hash,
-            findings,
-            replay_command: self.replay_command.clone(),
-        }
-    }
-
-    fn structural_findings(
-        &self,
-        controller_versions: &[SignedProfileBundleControllerVersion],
-        input_evidence_hashes: &[SignedProfileBundleChildEvidenceHash],
-        state_vectors: &[ControllerInterferenceStateVector],
-    ) -> Vec<ControllerInterferenceFinding> {
-        let mut findings = Vec::new();
-        if let Err(reason) = validate_slug_like(&self.scenario_id, "scenario_id") {
-            findings.push(ControllerInterferenceFinding::fail_closed(
-                ControllerInterferenceFindingClass::MissingEvidence,
-                Vec::new(),
-                reason,
-            ));
-        }
-        if self.replay_command.trim().is_empty() {
-            findings.push(ControllerInterferenceFinding::fail_closed(
-                ControllerInterferenceFindingClass::MissingEvidence,
-                Vec::new(),
-                "replay_command must not be empty".to_string(),
-            ));
-        }
-        if !is_hex_digest(&self.bundle_manifest_digest_sha256) {
-            findings.push(ControllerInterferenceFinding::fail_closed(
-                ControllerInterferenceFindingClass::BundleRejected,
-                Vec::new(),
-                "bundle_manifest_digest_sha256 must be a 64-character hexadecimal digest"
-                    .to_string(),
-            ));
-        }
-        if !self.bundle_verification_accepted {
-            let reason = if self.bundle_verification_refusal_reasons.is_empty() {
-                "signed profile bundle verification rejected the candidate".to_string()
+            let verdict = if findings.iter().any(|finding| {
+                finding.severity == ControllerInterferenceFindingSeverity::FailClosed
+            }) {
+                ControllerInterferenceTwinVerdict::FailClosed
+            } else if findings.is_empty() {
+                ControllerInterferenceTwinVerdict::Pass
             } else {
-                self.bundle_verification_refusal_reasons.join("; ")
+                ControllerInterferenceTwinVerdict::NoWin
             };
-            findings.push(ControllerInterferenceFinding::fail_closed(
-                ControllerInterferenceFindingClass::BundleRejected,
-                Vec::new(),
-                reason,
-            ));
+            let fallback_decision = match verdict {
+                ControllerInterferenceTwinVerdict::Pass => "accept_combined_policy_bundle",
+                ControllerInterferenceTwinVerdict::NoWin => "hold_conservative_baseline",
+                ControllerInterferenceTwinVerdict::FailClosed => "fail_closed_reject_bundle",
+            }
+            .to_string();
+            let state_vector_hash = controller_interference_state_vector_hash(&state_vectors);
+            ControllerInterferenceDigitalTwinReport {
+                schema_version: CONTROLLER_INTERFERENCE_DIGITAL_TWIN_REPORT_SCHEMA_VERSION
+                    .to_string(),
+                scenario_id: self.scenario_id.clone(),
+                verdict,
+                accepted: verdict == ControllerInterferenceTwinVerdict::Pass,
+                no_win: verdict != ControllerInterferenceTwinVerdict::Pass,
+                fallback_decision,
+                bundle_manifest_digest_sha256: self.bundle_manifest_digest_sha256.clone(),
+                signed_mode_required: self.signed_mode_required,
+                controller_versions,
+                input_evidence_hashes,
+                state_vectors,
+                state_vector_hash,
+                findings,
+                replay_command: self.replay_command.clone(),
+            }
         }
-        if controller_versions.is_empty() {
-            findings.push(ControllerInterferenceFinding::fail_closed(
-                ControllerInterferenceFindingClass::MissingEvidence,
-                Vec::new(),
-                "controller_versions must not be empty".to_string(),
-            ));
-        }
-        if input_evidence_hashes.is_empty() {
-            findings.push(ControllerInterferenceFinding::fail_closed(
-                ControllerInterferenceFindingClass::MissingEvidence,
-                Vec::new(),
-                "input_evidence_hashes must not be empty".to_string(),
-            ));
-        }
-        if state_vectors.is_empty() {
-            findings.push(ControllerInterferenceFinding::fail_closed(
-                ControllerInterferenceFindingClass::MissingEvidence,
-                Vec::new(),
-                "state_vectors must not be empty".to_string(),
-            ));
-        }
-        for (index, entry) in controller_versions.iter().enumerate() {
-            if let Err(reason) = entry.validate(&format!("controller_versions[{index}]")) {
+
+        fn structural_findings(
+            &self,
+            controller_versions: &[SignedProfileBundleControllerVersion],
+            input_evidence_hashes: &[SignedProfileBundleChildEvidenceHash],
+            state_vectors: &[ControllerInterferenceStateVector],
+        ) -> Vec<ControllerInterferenceFinding> {
+            let mut findings = Vec::new();
+            if let Err(reason) = validate_slug_like(&self.scenario_id, "scenario_id") {
                 findings.push(ControllerInterferenceFinding::fail_closed(
                     ControllerInterferenceFindingClass::MissingEvidence,
-                    vec![entry.controller.clone()],
+                    Vec::new(),
                     reason,
                 ));
             }
-        }
-        if let Some(reason) =
-            duplicate_controller_version(controller_versions, "controller_versions")
-        {
-            findings.push(ControllerInterferenceFinding::fail_closed(
-                ControllerInterferenceFindingClass::MissingEvidence,
-                Vec::new(),
-                reason,
-            ));
-        }
-        for entry in input_evidence_hashes {
-            if let Err(reason) = entry.validate() {
+            if self.replay_command.trim().is_empty() {
                 findings.push(ControllerInterferenceFinding::fail_closed(
                     ControllerInterferenceFindingClass::MissingEvidence,
-                    vec![entry.controller.clone()],
+                    Vec::new(),
+                    "replay_command must not be empty".to_string(),
+                ));
+            }
+            if !is_hex_digest(&self.bundle_manifest_digest_sha256) {
+                findings.push(ControllerInterferenceFinding::fail_closed(
+                    ControllerInterferenceFindingClass::BundleRejected,
+                    Vec::new(),
+                    "bundle_manifest_digest_sha256 must be a 64-character hexadecimal digest"
+                        .to_string(),
+                ));
+            }
+            if !self.bundle_verification_accepted {
+                let reason = if self.bundle_verification_refusal_reasons.is_empty() {
+                    "signed profile bundle verification rejected the candidate".to_string()
+                } else {
+                    self.bundle_verification_refusal_reasons.join("; ")
+                };
+                findings.push(ControllerInterferenceFinding::fail_closed(
+                    ControllerInterferenceFindingClass::BundleRejected,
+                    Vec::new(),
                     reason,
                 ));
             }
-            if !controller_versions
-                .iter()
-                .any(|version| version.controller == entry.controller)
+            if controller_versions.is_empty() {
+                findings.push(ControllerInterferenceFinding::fail_closed(
+                    ControllerInterferenceFindingClass::MissingEvidence,
+                    Vec::new(),
+                    "controller_versions must not be empty".to_string(),
+                ));
+            }
+            if input_evidence_hashes.is_empty() {
+                findings.push(ControllerInterferenceFinding::fail_closed(
+                    ControllerInterferenceFindingClass::MissingEvidence,
+                    Vec::new(),
+                    "input_evidence_hashes must not be empty".to_string(),
+                ));
+            }
+            if state_vectors.is_empty() {
+                findings.push(ControllerInterferenceFinding::fail_closed(
+                    ControllerInterferenceFindingClass::MissingEvidence,
+                    Vec::new(),
+                    "state_vectors must not be empty".to_string(),
+                ));
+            }
+            for (index, entry) in controller_versions.iter().enumerate() {
+                if let Err(reason) = entry.validate(&format!("controller_versions[{index}]")) {
+                    findings.push(ControllerInterferenceFinding::fail_closed(
+                        ControllerInterferenceFindingClass::MissingEvidence,
+                        vec![entry.controller.clone()],
+                        reason,
+                    ));
+                }
+            }
+            if let Some(reason) =
+                duplicate_controller_version(controller_versions, "controller_versions")
             {
                 findings.push(ControllerInterferenceFinding::fail_closed(
+                    ControllerInterferenceFindingClass::MissingEvidence,
+                    Vec::new(),
+                    reason,
+                ));
+            }
+            for entry in input_evidence_hashes {
+                if let Err(reason) = entry.validate() {
+                    findings.push(ControllerInterferenceFinding::fail_closed(
+                        ControllerInterferenceFindingClass::MissingEvidence,
+                        vec![entry.controller.clone()],
+                        reason,
+                    ));
+                }
+                if !controller_versions
+                    .iter()
+                    .any(|version| version.controller == entry.controller)
+                {
+                    findings.push(ControllerInterferenceFinding::fail_closed(
                     ControllerInterferenceFindingClass::MissingEvidence,
                     vec![entry.controller.clone()],
                     format!(
@@ -7862,28 +7905,28 @@ impl ControllerInterferenceDigitalTwinRequest {
                         entry.controller
                     ),
                 ));
+                }
             }
-        }
-        if let Some(reason) = duplicate_child_evidence_controller(input_evidence_hashes) {
-            findings.push(ControllerInterferenceFinding::fail_closed(
-                ControllerInterferenceFindingClass::MissingEvidence,
-                Vec::new(),
-                reason.replace("child_evidence_hashes", "input_evidence_hashes"),
-            ));
-        }
-        for state in state_vectors {
-            for reason in state.validate() {
+            if let Some(reason) = duplicate_child_evidence_controller(input_evidence_hashes) {
                 findings.push(ControllerInterferenceFinding::fail_closed(
                     ControllerInterferenceFindingClass::MissingEvidence,
-                    vec![state.controller.clone()],
-                    reason,
+                    Vec::new(),
+                    reason.replace("child_evidence_hashes", "input_evidence_hashes"),
                 ));
             }
-            if !controller_versions.iter().any(|version| {
-                version.controller == state.controller
-                    && version.contract_version == state.contract_version
-            }) {
-                findings.push(ControllerInterferenceFinding::fail_closed(
+            for state in state_vectors {
+                for reason in state.validate() {
+                    findings.push(ControllerInterferenceFinding::fail_closed(
+                        ControllerInterferenceFindingClass::MissingEvidence,
+                        vec![state.controller.clone()],
+                        reason,
+                    ));
+                }
+                if !controller_versions.iter().any(|version| {
+                    version.controller == state.controller
+                        && version.contract_version == state.contract_version
+                }) {
+                    findings.push(ControllerInterferenceFinding::fail_closed(
                     ControllerInterferenceFindingClass::MissingEvidence,
                     vec![state.controller.clone()],
                     format!(
@@ -7891,37 +7934,37 @@ impl ControllerInterferenceDigitalTwinRequest {
                         state.controller, state.contract_version
                     ),
                 ));
-            }
-            if state.evidence_age_hours > self.budget.max_evidence_age_hours {
-                findings.push(ControllerInterferenceFinding::fail_closed(
-                    ControllerInterferenceFindingClass::StaleEvidenceReuse,
-                    vec![state.controller.clone()],
-                    format!(
-                        "controller {} reused evidence aged {}h above budget {}h",
-                        state.controller,
-                        state.evidence_age_hours,
-                        self.budget.max_evidence_age_hours
-                    ),
-                ));
-            }
-            if state.confidence_percent < self.budget.min_confidence_percent {
-                findings.push(ControllerInterferenceFinding::fail_closed(
-                    ControllerInterferenceFindingClass::StaleEvidenceReuse,
-                    vec![state.controller.clone()],
-                    format!(
-                        "controller {} evidence confidence {}% was below budget {}%",
-                        state.controller,
-                        state.confidence_percent,
-                        self.budget.min_confidence_percent
-                    ),
-                ));
-            }
-            if !input_evidence_hashes.iter().any(|hash| {
-                let controller_matches = hash.controller == state.controller;
-                let evidence_matches = hash.digest_sha256 == state.evidence_hash;
-                controller_matches && evidence_matches
-            }) {
-                findings.push(ControllerInterferenceFinding::fail_closed(
+                }
+                if state.evidence_age_hours > self.budget.max_evidence_age_hours {
+                    findings.push(ControllerInterferenceFinding::fail_closed(
+                        ControllerInterferenceFindingClass::StaleEvidenceReuse,
+                        vec![state.controller.clone()],
+                        format!(
+                            "controller {} reused evidence aged {}h above budget {}h",
+                            state.controller,
+                            state.evidence_age_hours,
+                            self.budget.max_evidence_age_hours
+                        ),
+                    ));
+                }
+                if state.confidence_percent < self.budget.min_confidence_percent {
+                    findings.push(ControllerInterferenceFinding::fail_closed(
+                        ControllerInterferenceFindingClass::StaleEvidenceReuse,
+                        vec![state.controller.clone()],
+                        format!(
+                            "controller {} evidence confidence {}% was below budget {}%",
+                            state.controller,
+                            state.confidence_percent,
+                            self.budget.min_confidence_percent
+                        ),
+                    ));
+                }
+                if !input_evidence_hashes.iter().any(|hash| {
+                    let controller_matches = hash.controller == state.controller;
+                    let evidence_matches = hash.digest_sha256 == state.evidence_hash;
+                    controller_matches && evidence_matches
+                }) {
+                    findings.push(ControllerInterferenceFinding::fail_closed(
                     ControllerInterferenceFindingClass::StaleEvidenceReuse,
                     vec![state.controller.clone()],
                     format!(
@@ -7929,900 +7972,916 @@ impl ControllerInterferenceDigitalTwinRequest {
                         state.controller
                     ),
                 ));
-            }
-        }
-        for entry in controller_versions {
-            if !state_vectors.iter().any(|state| {
-                state.controller == entry.controller
-                    && state.contract_version == entry.contract_version
-            }) {
-                findings.push(ControllerInterferenceFinding::fail_closed(
-                    ControllerInterferenceFindingClass::MissingEvidence,
-                    vec![entry.controller.clone()],
-                    format!(
-                        "state vector for controller {} version {} is missing",
-                        entry.controller, entry.contract_version
-                    ),
-                ));
-            }
-            if !input_evidence_hashes
-                .iter()
-                .any(|hash| hash.controller == entry.controller)
-            {
-                findings.push(ControllerInterferenceFinding::fail_closed(
-                    ControllerInterferenceFindingClass::MissingEvidence,
-                    vec![entry.controller.clone()],
-                    format!(
-                        "input evidence hash for controller {} is missing",
-                        entry.controller
-                    ),
-                ));
-            }
-        }
-        findings
-    }
-
-    fn interference_findings(
-        &self,
-        state_vectors: &[ControllerInterferenceStateVector],
-    ) -> Vec<ControllerInterferenceFinding> {
-        let mut findings = Vec::new();
-        if let Some(finding) = self.detect_oscillation(state_vectors) {
-            findings.push(finding);
-        }
-        findings.extend(self.detect_priority_inversion(state_vectors));
-        findings.extend(self.detect_hidden_overload_transfer(state_vectors));
-        if let Some(finding) = self.detect_conflicting_no_win(state_vectors) {
-            findings.push(finding);
-        }
-        if self.shadow_run_decision == Some(SignedProfileBundleShadowRunDecision::Hold)
-            && state_vectors
-                .iter()
-                .any(|state| !state.no_win && !state.fallback_active)
-        {
-            findings.push(ControllerInterferenceFinding::no_win(
-                ControllerInterferenceFindingClass::ConflictingNoWin,
-                state_vectors
-                    .iter()
-                    .filter(|state| !state.no_win && !state.fallback_active)
-                    .map(|state| state.controller.clone())
-                    .collect(),
-                format!(
-                    "shadow-run hold conflicted with promoting controller states: {}",
-                    self.shadow_run_hold_reasons.join("; ")
-                ),
-            ));
-        }
-        findings
-    }
-
-    fn detect_oscillation(
-        &self,
-        state_vectors: &[ControllerInterferenceStateVector],
-    ) -> Option<ControllerInterferenceFinding> {
-        let mut direction = 0_i8;
-        let mut direction_flips = 0_usize;
-        let mut fallback_toggles = 0_usize;
-        for pair in state_vectors.windows(2) {
-            let previous = &pair[0];
-            let current = &pair[1];
-            let queue_delta = i32::from(current.queue_pressure_basis_points)
-                - i32::from(previous.queue_pressure_basis_points);
-            if queue_delta.unsigned_abs() >= u32::from(self.budget.max_allowed_delta_basis_points) {
-                let next_direction = if queue_delta > 0 { 1 } else { -1 };
-                if direction != 0 && next_direction != direction {
-                    direction_flips += 1;
                 }
-                direction = next_direction;
             }
-            if previous.fallback_active != current.fallback_active {
-                fallback_toggles += 1;
-            }
-        }
-        if direction_flips >= 2 || fallback_toggles >= 2 {
-            return Some(ControllerInterferenceFinding::no_win(
-                ControllerInterferenceFindingClass::Oscillation,
-                state_vectors
+            for entry in controller_versions {
+                if !state_vectors.iter().any(|state| {
+                    state.controller == entry.controller
+                        && state.contract_version == entry.contract_version
+                }) {
+                    findings.push(ControllerInterferenceFinding::fail_closed(
+                        ControllerInterferenceFindingClass::MissingEvidence,
+                        vec![entry.controller.clone()],
+                        format!(
+                            "state vector for controller {} version {} is missing",
+                            entry.controller, entry.contract_version
+                        ),
+                    ));
+                }
+                if !input_evidence_hashes
                     .iter()
-                    .map(|state| state.controller.clone())
-                    .collect(),
-                format!(
-                    "controller replay did not converge: {direction_flips} queue direction flips and {fallback_toggles} fallback toggles"
-                ),
-            ));
+                    .any(|hash| hash.controller == entry.controller)
+                {
+                    findings.push(ControllerInterferenceFinding::fail_closed(
+                        ControllerInterferenceFindingClass::MissingEvidence,
+                        vec![entry.controller.clone()],
+                        format!(
+                            "input evidence hash for controller {} is missing",
+                            entry.controller
+                        ),
+                    ));
+                }
+            }
+            findings
         }
-        None
-    }
 
-    fn detect_priority_inversion(
-        &self,
-        state_vectors: &[ControllerInterferenceStateVector],
-    ) -> Vec<ControllerInterferenceFinding> {
-        state_vectors
-            .iter()
-            .filter(|state| {
-                state.preserved_telemetry_basis_points
-                    < self.budget.min_preserved_telemetry_basis_points
-                    && state.shed_noncritical_basis_points
-                        >= self.budget.max_allowed_delta_basis_points
-            })
-            .map(|state| {
-                ControllerInterferenceFinding::no_win(
-                    ControllerInterferenceFindingClass::PriorityInversion,
-                    vec![state.controller.clone()],
-                    format!(
-                        "controller {} shed {}bps while preserving only {}bps telemetry",
-                        state.controller,
-                        state.shed_noncritical_basis_points,
-                        state.preserved_telemetry_basis_points
-                    ),
-                )
-            })
-            .collect()
-    }
-
-    fn detect_hidden_overload_transfer(
-        &self,
-        state_vectors: &[ControllerInterferenceStateVector],
-    ) -> Vec<ControllerInterferenceFinding> {
-        let mut findings = Vec::new();
-        for pair in state_vectors.windows(2) {
-            let previous = &pair[0];
-            let current = &pair[1];
-            let queue_drop = previous
-                .queue_pressure_basis_points
-                .saturating_sub(current.queue_pressure_basis_points);
-            let memory_rise = current
-                .memory_pressure_basis_points
-                .saturating_sub(previous.memory_pressure_basis_points);
-            let tail_rise = current
-                .tail_risk_basis_points
-                .saturating_sub(previous.tail_risk_basis_points);
-            if queue_drop >= self.budget.max_allowed_delta_basis_points
-                && (memory_rise >= self.budget.max_overload_transfer_basis_points
-                    || tail_rise >= self.budget.max_overload_transfer_basis_points)
+        fn interference_findings(
+            &self,
+            state_vectors: &[ControllerInterferenceStateVector],
+        ) -> Vec<ControllerInterferenceFinding> {
+            let mut findings = Vec::new();
+            if let Some(finding) = self.detect_oscillation(state_vectors) {
+                findings.push(finding);
+            }
+            findings.extend(self.detect_priority_inversion(state_vectors));
+            findings.extend(self.detect_hidden_overload_transfer(state_vectors));
+            if let Some(finding) = self.detect_conflicting_no_win(state_vectors) {
+                findings.push(finding);
+            }
+            if self.shadow_run_decision == Some(SignedProfileBundleShadowRunDecision::Hold)
+                && state_vectors
+                    .iter()
+                    .any(|state| !state.no_win && !state.fallback_active)
             {
                 findings.push(ControllerInterferenceFinding::no_win(
+                    ControllerInterferenceFindingClass::ConflictingNoWin,
+                    state_vectors
+                        .iter()
+                        .filter(|state| !state.no_win && !state.fallback_active)
+                        .map(|state| state.controller.clone())
+                        .collect(),
+                    format!(
+                        "shadow-run hold conflicted with promoting controller states: {}",
+                        self.shadow_run_hold_reasons.join("; ")
+                    ),
+                ));
+            }
+            findings
+        }
+
+        fn detect_oscillation(
+            &self,
+            state_vectors: &[ControllerInterferenceStateVector],
+        ) -> Option<ControllerInterferenceFinding> {
+            let mut direction = 0_i8;
+            let mut direction_flips = 0_usize;
+            let mut fallback_toggles = 0_usize;
+            for pair in state_vectors.windows(2) {
+                let previous = &pair[0];
+                let current = &pair[1];
+                let queue_delta = i32::from(current.queue_pressure_basis_points)
+                    - i32::from(previous.queue_pressure_basis_points);
+                if queue_delta.unsigned_abs()
+                    >= u32::from(self.budget.max_allowed_delta_basis_points)
+                {
+                    let next_direction = if queue_delta > 0 { 1 } else { -1 };
+                    if direction != 0 && next_direction != direction {
+                        direction_flips += 1;
+                    }
+                    direction = next_direction;
+                }
+                if previous.fallback_active != current.fallback_active {
+                    fallback_toggles += 1;
+                }
+            }
+            if direction_flips >= 2 || fallback_toggles >= 2 {
+                return Some(ControllerInterferenceFinding::no_win(
+                    ControllerInterferenceFindingClass::Oscillation,
+                    state_vectors
+                        .iter()
+                        .map(|state| state.controller.clone())
+                        .collect(),
+                    format!(
+                        "controller replay did not converge: {direction_flips} queue direction flips and {fallback_toggles} fallback toggles"
+                    ),
+                ));
+            }
+            None
+        }
+
+        fn detect_priority_inversion(
+            &self,
+            state_vectors: &[ControllerInterferenceStateVector],
+        ) -> Vec<ControllerInterferenceFinding> {
+            state_vectors
+                .iter()
+                .filter(|state| {
+                    state.preserved_telemetry_basis_points
+                        < self.budget.min_preserved_telemetry_basis_points
+                        && state.shed_noncritical_basis_points
+                            >= self.budget.max_allowed_delta_basis_points
+                })
+                .map(|state| {
+                    ControllerInterferenceFinding::no_win(
+                        ControllerInterferenceFindingClass::PriorityInversion,
+                        vec![state.controller.clone()],
+                        format!(
+                            "controller {} shed {}bps while preserving only {}bps telemetry",
+                            state.controller,
+                            state.shed_noncritical_basis_points,
+                            state.preserved_telemetry_basis_points
+                        ),
+                    )
+                })
+                .collect()
+        }
+
+        fn detect_hidden_overload_transfer(
+            &self,
+            state_vectors: &[ControllerInterferenceStateVector],
+        ) -> Vec<ControllerInterferenceFinding> {
+            let mut findings = Vec::new();
+            for pair in state_vectors.windows(2) {
+                let previous = &pair[0];
+                let current = &pair[1];
+                let queue_drop = previous
+                    .queue_pressure_basis_points
+                    .saturating_sub(current.queue_pressure_basis_points);
+                let memory_rise = current
+                    .memory_pressure_basis_points
+                    .saturating_sub(previous.memory_pressure_basis_points);
+                let tail_rise = current
+                    .tail_risk_basis_points
+                    .saturating_sub(previous.tail_risk_basis_points);
+                if queue_drop >= self.budget.max_allowed_delta_basis_points
+                    && (memory_rise >= self.budget.max_overload_transfer_basis_points
+                        || tail_rise >= self.budget.max_overload_transfer_basis_points)
+                {
+                    findings.push(ControllerInterferenceFinding::no_win(
                     ControllerInterferenceFindingClass::HiddenOverloadTransfer,
                     vec![previous.controller.clone(), current.controller.clone()],
                     format!(
                         "queue relief of {queue_drop}bps transferred into memory +{memory_rise}bps and tail +{tail_rise}bps"
                     ),
                 ));
+                }
             }
+            findings
         }
-        findings
+
+        fn detect_conflicting_no_win(
+            &self,
+            state_vectors: &[ControllerInterferenceStateVector],
+        ) -> Option<ControllerInterferenceFinding> {
+            for hold in state_vectors.iter().filter(|state| state.no_win) {
+                for promote in state_vectors.iter().filter(|state| !state.no_win) {
+                    let promoted_agent_ceiling = hold
+                        .target_agent_ceiling
+                        .saturating_add(self.budget.conflicting_no_win_agent_delta);
+                    if promote.target_agent_ceiling > promoted_agent_ceiling
+                        || (!promote.fallback_active
+                            && promote.selected_profile != HostProfileId::ConservativeBaseline)
+                    {
+                        return Some(ControllerInterferenceFinding::no_win(
+                            ControllerInterferenceFindingClass::ConflictingNoWin,
+                            vec![hold.controller.clone(), promote.controller.clone()],
+                            format!(
+                                "controller {} held no-win at ceiling {}, but controller {} proposed {} with profile {}",
+                                hold.controller,
+                                hold.target_agent_ceiling,
+                                promote.controller,
+                                promote.target_agent_ceiling,
+                                promote.selected_profile.as_str()
+                            ),
+                        ));
+                    }
+                }
+            }
+            None
+        }
     }
 
-    fn detect_conflicting_no_win(
-        &self,
+    /// Deterministic signoff report emitted by controller-interference digital twins.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ControllerInterferenceDigitalTwinReport {
+        /// Report schema version.
+        pub schema_version: String,
+        /// Scenario identifier.
+        pub scenario_id: String,
+        /// Final replay verdict.
+        pub verdict: ControllerInterferenceTwinVerdict,
+        /// Whether the combined controller bundle passed signoff.
+        pub accepted: bool,
+        /// Whether the combined controller bundle was held or rejected.
+        pub no_win: bool,
+        /// Deterministic fallback or acceptance decision.
+        pub fallback_decision: String,
+        /// Digest of the signed profile bundle manifest under review.
+        pub bundle_manifest_digest_sha256: String,
+        /// Whether signed mode was required for this combined policy.
+        pub signed_mode_required: bool,
+        /// Sorted controller-version rows used by the replay.
+        pub controller_versions: Vec<SignedProfileBundleControllerVersion>,
+        /// Sorted child evidence hashes used by the replay.
+        pub input_evidence_hashes: Vec<SignedProfileBundleChildEvidenceHash>,
+        /// Replay-ordered controller state vectors.
+        pub state_vectors: Vec<ControllerInterferenceStateVector>,
+        /// Digest of the replay-ordered state vectors.
+        pub state_vector_hash: String,
+        /// Deterministically sorted findings.
+        pub findings: Vec<ControllerInterferenceFinding>,
+        /// Command that replays this exact report.
+        pub replay_command: String,
+    }
+
+    fn controller_interference_state_vector_hash(
         state_vectors: &[ControllerInterferenceStateVector],
-    ) -> Option<ControllerInterferenceFinding> {
-        for hold in state_vectors.iter().filter(|state| state.no_win) {
-            for promote in state_vectors.iter().filter(|state| !state.no_win) {
-                let promoted_agent_ceiling = hold
-                    .target_agent_ceiling
-                    .saturating_add(self.budget.conflicting_no_win_agent_delta);
-                if promote.target_agent_ceiling > promoted_agent_ceiling
-                    || (!promote.fallback_active
-                        && promote.selected_profile != HostProfileId::ConservativeBaseline)
-                {
-                    return Some(ControllerInterferenceFinding::no_win(
-                        ControllerInterferenceFindingClass::ConflictingNoWin,
-                        vec![hold.controller.clone(), promote.controller.clone()],
-                        format!(
-                            "controller {} held no-win at ceiling {}, but controller {} proposed {} with profile {}",
-                            hold.controller,
-                            hold.target_agent_ceiling,
-                            promote.controller,
-                            promote.target_agent_ceiling,
-                            promote.selected_profile.as_str()
-                        ),
-                    ));
+    ) -> String {
+        stable_sha256_hex(&[(
+            "controller_interference_state_vectors",
+            state_vectors
+                .iter()
+                .map(ControllerInterferenceStateVector::render)
+                .collect::<Vec<_>>()
+                .join(";"),
+        )])
+    }
+
+    fn dedup_controller_interference_findings(findings: &mut Vec<ControllerInterferenceFinding>) {
+        let mut deduped = Vec::with_capacity(findings.len());
+        for finding in findings.drain(..) {
+            if !deduped
+                .iter()
+                .any(|existing: &ControllerInterferenceFinding| existing == &finding)
+            {
+                deduped.push(finding);
+            }
+        }
+        *findings = deduped;
+    }
+
+    fn sorted_unique_strings(mut values: Vec<String>) -> Vec<String> {
+        values.sort();
+        values.dedup();
+        values
+    }
+
+    const SIGNED_PROFILE_SHADOW_RUN_P99_WEIGHT: u64 = 4;
+    const SIGNED_PROFILE_SHADOW_RUN_CANCEL_WEIGHT: u64 = 2;
+    const SIGNED_PROFILE_SHADOW_RUN_QUEUE_WEIGHT: u64 = 1;
+    const SIGNED_PROFILE_SHADOW_RUN_MEMORY_WEIGHT: u64 = 3;
+    const SIGNED_PROFILE_SHADOW_RUN_BROWNOUT_WEIGHT: u64 = 3;
+    const SIGNED_PROFILE_SHADOW_RUN_AGENT_CREDIT_WEIGHT: u64 = 2;
+    const SIGNED_PROFILE_SHADOW_RUN_PROMOTE_MARGIN_BPS: i64 = 250;
+
+    fn build_signed_profile_bundle_child_evidence_hashes(
+        evidence: &HostProfileEvidenceSet,
+    ) -> Vec<SignedProfileBundleChildEvidenceHash> {
+        let mut hashes = Vec::new();
+        for kind in [
+            HostProfileEvidenceKind::Brownout,
+            HostProfileEvidenceKind::OtlpBrownout,
+            HostProfileEvidenceKind::AdmissionSteering,
+            HostProfileEvidenceKind::AdaptiveBatchSizing,
+            HostProfileEvidenceKind::BlockingPoolAffinity,
+            HostProfileEvidenceKind::TraceStorageProfile,
+        ] {
+            if let Some(artifact) = evidence.for_kind(kind) {
+                let digest_sha256 = stable_sha256_hex(&[
+                    ("controller", kind.as_str().to_string()),
+                    ("artifact_id", artifact.artifact_id.clone()),
+                    ("contract_version", artifact.contract_version.clone()),
+                    ("validation_passed", format_bool(artifact.validation_passed)),
+                ]);
+                hashes.push(SignedProfileBundleChildEvidenceHash {
+                    controller: kind.as_str().to_string(),
+                    artifact_id: artifact.artifact_id.clone(),
+                    digest_sha256,
+                });
+            }
+        }
+        if let Some(evidence) = &evidence.coordination_workload_expansion {
+            let digest_sha256 = stable_sha256_hex(&[
+                ("controller", "coordination_workload".to_string()),
+                ("artifact_id", evidence.artifact_id.clone()),
+                ("contract_version", evidence.contract_version.clone()),
+                ("pack_hash", evidence.pack_hash.clone()),
+                ("source_bundle_hash", evidence.source_bundle_hash.clone()),
+                ("validation_passed", format_bool(evidence.validation_passed)),
+                ("redaction_status", evidence.redaction_status.to_string()),
+                ("trust_status", evidence.trust_status.to_string()),
+                ("sample_count", evidence.sample_count.to_string()),
+                (
+                    "artifact_age_hours",
+                    evidence.artifact_age_hours.to_string(),
+                ),
+                (
+                    "pressure_basis_points",
+                    evidence.pressure_basis_points.to_string(),
+                ),
+            ]);
+            hashes.push(SignedProfileBundleChildEvidenceHash {
+                controller: "coordination_workload".to_string(),
+                artifact_id: evidence.artifact_id.clone(),
+                digest_sha256,
+            });
+        }
+        hashes
+    }
+
+    fn build_signed_profile_bundle_shadow_run_evaluation(
+        request: &SignedProfileBundleManifestRequest,
+        candidate_certificate: &CapacityEnvelopeCertificate,
+        manifest: &SignedProfileBundleManifest,
+        verification: &SignedProfileBundleVerificationResult,
+    ) -> SignedProfileBundleShadowRunEvaluation {
+        let mut baseline_manual_overrides = request.manual_overrides.clone();
+        if baseline_manual_overrides.worker_threads.is_none() {
+            let baseline_worker_ceiling = request
+                .candidate_worker_counts
+                .iter()
+                .copied()
+                .max()
+                .unwrap_or(candidate_certificate.final_bundle.worker_threads)
+                .min(request.host_resources.cpu_cores)
+                .max(1);
+            baseline_manual_overrides.worker_threads = Some(baseline_worker_ceiling);
+        }
+        let baseline_certificate = CapacityEnvelopePlannerRequest {
+            objective: request.objective,
+            requested_profile: Some(HostProfileId::ConservativeBaseline),
+            host_resources: request.host_resources,
+            controller_evidence: request.controller_evidence.clone(),
+            manual_overrides: baseline_manual_overrides,
+            host_fingerprint: request.host_fingerprint.clone(),
+            evidence_snapshot: request.evidence_snapshot.clone(),
+            candidate_worker_counts: request.candidate_worker_counts.clone(),
+            candidate_agent_counts: request.candidate_agent_counts.clone(),
+            budget: request.capacity_budget,
+            budget_overrides: CapacityEnvelopeBudgetOverrides::default(),
+            environment_note: None,
+            validation_command: None,
+        }
+        .plan();
+        let candidate_point = best_safe_capacity_point(candidate_certificate)
+            .unwrap_or_else(|| synthetic_hold_capacity_point(candidate_certificate));
+        let baseline_point = best_safe_capacity_point(&baseline_certificate)
+            .unwrap_or_else(|| synthetic_hold_capacity_point(&baseline_certificate));
+        let max_agent_count = request
+            .candidate_agent_counts
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(request.evidence_snapshot.measured_agent_count.max(1));
+        let candidate_loss_basis_points = signed_profile_bundle_shadow_run_loss_basis_points(
+            &candidate_point,
+            candidate_certificate.effective_budget,
+            max_agent_count,
+        );
+        let baseline_loss_basis_points = signed_profile_bundle_shadow_run_loss_basis_points(
+            &baseline_point,
+            baseline_certificate.effective_budget,
+            max_agent_count,
+        );
+        let regret_margin_basis_points =
+            signed_profile_bundle_shadow_run_regret_margin_basis_points(
+                baseline_loss_basis_points,
+                candidate_loss_basis_points,
+            );
+        let dominant_reasons = signed_profile_bundle_shadow_run_dominant_reasons(
+            &candidate_point,
+            &baseline_point,
+            regret_margin_basis_points,
+        );
+        let mut hold_reasons = Vec::new();
+        if !verification.accepted {
+            hold_reasons.extend(verification.refusal_reasons.clone());
+        }
+        if manifest.used_safe_fallback {
+            hold_reasons.extend(manifest.planning_refusal_reasons.clone());
+        }
+        if candidate_point.agent_count < baseline_point.agent_count {
+            hold_reasons.push(format!(
+                "candidate safe agent ceiling {} was below conservative baseline {}",
+                candidate_point.agent_count, baseline_point.agent_count
+            ));
+        }
+        if candidate_point.predicted_p99_ns > baseline_point.predicted_p99_ns {
+            hold_reasons.push(format!(
+                "candidate predicted p99 {}ns exceeded conservative baseline {}ns",
+                candidate_point.predicted_p99_ns, baseline_point.predicted_p99_ns
+            ));
+        }
+        if regret_margin_basis_points < SIGNED_PROFILE_SHADOW_RUN_PROMOTE_MARGIN_BPS {
+            hold_reasons.push(format!(
+                "candidate regret margin {}bps was below promote threshold {}bps",
+                regret_margin_basis_points, SIGNED_PROFILE_SHADOW_RUN_PROMOTE_MARGIN_BPS
+            ));
+        }
+        let decision = if hold_reasons.is_empty() {
+            SignedProfileBundleShadowRunDecision::Promote
+        } else {
+            SignedProfileBundleShadowRunDecision::Hold
+        };
+        dedup_preserving_order(&mut hold_reasons);
+        SignedProfileBundleShadowRunEvaluation {
+            decision,
+            candidate_profile: manifest.selected_profile,
+            baseline_profile: HostProfileId::ConservativeBaseline,
+            candidate_worker_count: candidate_point.worker_count,
+            candidate_agent_count: candidate_point.agent_count,
+            baseline_worker_count: baseline_point.worker_count,
+            baseline_agent_count: baseline_point.agent_count,
+            candidate_loss_basis_points,
+            baseline_loss_basis_points,
+            regret_margin_basis_points,
+            hold_reasons,
+            dominant_reasons,
+        }
+    }
+
+    fn best_safe_capacity_point(
+        certificate: &CapacityEnvelopeCertificate,
+    ) -> Option<CapacityEnvelopePointEvaluation> {
+        certificate
+            .evaluations
+            .iter()
+            .filter(|point| point.status == CapacityEnvelopePointStatus::Safe)
+            .max_by_key(|point| (point.agent_count, point.worker_count))
+            .cloned()
+    }
+
+    fn synthetic_hold_capacity_point(
+        certificate: &CapacityEnvelopeCertificate,
+    ) -> CapacityEnvelopePointEvaluation {
+        CapacityEnvelopePointEvaluation {
+            worker_count: certificate
+                .candidate_worker_counts
+                .first()
+                .copied()
+                .unwrap_or(certificate.host_fingerprint.cpu_cores.max(1)),
+            agent_count: certificate
+                .candidate_agent_counts
+                .first()
+                .copied()
+                .unwrap_or(certificate.evidence_snapshot.measured_agent_count.max(1)),
+            predicted_p50_ns: certificate.evidence_snapshot.wake_to_run_p50_ns,
+            predicted_p95_ns: certificate.evidence_snapshot.wake_to_run_p95_ns,
+            predicted_p99_ns: certificate.evidence_snapshot.wake_to_run_p99_ns,
+            predicted_cancellation_debt_units: certificate
+                .evidence_snapshot
+                .cancellation_debt_units,
+            predicted_queue_depth: certificate.evidence_snapshot.measured_queue_depth,
+            predicted_memory_gib: certificate.host_fingerprint.memory_gib,
+            predicted_memory_pressure_basis_points: certificate
+                .effective_budget
+                .max_memory_pressure_basis_points,
+            predicted_brownout_risk_basis_points: certificate
+                .effective_budget
+                .max_brownout_risk_basis_points,
+            status: CapacityEnvelopePointStatus::Refused,
+            refusal_reasons: certificate.refusal_reasons.clone(),
+        }
+    }
+
+    fn signed_profile_bundle_shadow_run_loss_basis_points(
+        point: &CapacityEnvelopePointEvaluation,
+        budget: CapacityEnvelopeBudget,
+        max_agent_count: usize,
+    ) -> u64 {
+        let p99 = normalize_capacity_metric_basis_points(
+            u128::from(point.predicted_p99_ns),
+            u128::from(budget.target_p99_ns.max(1)),
+        );
+        let cancellation = normalize_capacity_metric_basis_points(
+            u128::from(point.predicted_cancellation_debt_units),
+            u128::from(budget.target_cancel_debt_units.max(1)),
+        );
+        let queue = normalize_capacity_metric_basis_points(
+            point.predicted_queue_depth as u128,
+            budget.max_queue_depth.max(1) as u128,
+        );
+        let memory = normalize_capacity_metric_basis_points(
+            u128::from(point.predicted_memory_pressure_basis_points),
+            u128::from(budget.max_memory_pressure_basis_points.max(1)),
+        );
+        let brownout = normalize_capacity_metric_basis_points(
+            u128::from(point.predicted_brownout_risk_basis_points),
+            u128::from(budget.max_brownout_risk_basis_points.max(1)),
+        );
+        let agent_credit = normalize_capacity_metric_basis_points(
+            point.agent_count as u128,
+            max_agent_count.max(1) as u128,
+        );
+        p99.saturating_mul(SIGNED_PROFILE_SHADOW_RUN_P99_WEIGHT)
+            .saturating_add(cancellation.saturating_mul(SIGNED_PROFILE_SHADOW_RUN_CANCEL_WEIGHT))
+            .saturating_add(queue.saturating_mul(SIGNED_PROFILE_SHADOW_RUN_QUEUE_WEIGHT))
+            .saturating_add(memory.saturating_mul(SIGNED_PROFILE_SHADOW_RUN_MEMORY_WEIGHT))
+            .saturating_add(brownout.saturating_mul(SIGNED_PROFILE_SHADOW_RUN_BROWNOUT_WEIGHT))
+            .saturating_sub(
+                agent_credit.saturating_mul(SIGNED_PROFILE_SHADOW_RUN_AGENT_CREDIT_WEIGHT),
+            )
+    }
+
+    fn normalize_capacity_metric_basis_points(numerator: u128, denominator: u128) -> u64 {
+        saturating_mul_div(numerator, 10_000, denominator.max(1)) as u64
+    }
+
+    pub(super) fn signed_profile_bundle_shadow_run_regret_margin_basis_points(
+        baseline_loss_basis_points: u64,
+        candidate_loss_basis_points: u64,
+    ) -> i64 {
+        if baseline_loss_basis_points >= candidate_loss_basis_points {
+            loss_basis_points_delta_to_i64(
+                baseline_loss_basis_points.saturating_sub(candidate_loss_basis_points),
+            )
+        } else {
+            loss_basis_points_delta_to_i64(
+                candidate_loss_basis_points.saturating_sub(baseline_loss_basis_points),
+            )
+            .saturating_neg()
+        }
+    }
+
+    fn loss_basis_points_delta_to_i64(delta: u64) -> i64 {
+        i64::try_from(delta).unwrap_or(i64::MAX)
+    }
+
+    fn signed_profile_bundle_shadow_run_dominant_reasons(
+        candidate: &CapacityEnvelopePointEvaluation,
+        baseline: &CapacityEnvelopePointEvaluation,
+        regret_margin_basis_points: i64,
+    ) -> Vec<String> {
+        let mut reasons = Vec::new();
+        if candidate.predicted_p99_ns < baseline.predicted_p99_ns {
+            reasons.push(format!(
+                "candidate p99 improved by {}ns",
+                baseline
+                    .predicted_p99_ns
+                    .saturating_sub(candidate.predicted_p99_ns)
+            ));
+        } else if candidate.predicted_p99_ns > baseline.predicted_p99_ns {
+            reasons.push(format!(
+                "candidate p99 regressed by {}ns",
+                candidate
+                    .predicted_p99_ns
+                    .saturating_sub(baseline.predicted_p99_ns)
+            ));
+        }
+        if candidate.agent_count > baseline.agent_count {
+            reasons.push(format!(
+                "candidate safe agent ceiling increased by {}",
+                candidate.agent_count.saturating_sub(baseline.agent_count)
+            ));
+        } else if candidate.agent_count < baseline.agent_count {
+            reasons.push(format!(
+                "candidate safe agent ceiling dropped by {}",
+                baseline.agent_count.saturating_sub(candidate.agent_count)
+            ));
+        }
+        if candidate.predicted_memory_pressure_basis_points
+            > baseline.predicted_memory_pressure_basis_points
+        {
+            reasons.push(format!(
+                "candidate memory pressure increased by {}bps",
+                candidate
+                    .predicted_memory_pressure_basis_points
+                    .saturating_sub(baseline.predicted_memory_pressure_basis_points)
+            ));
+        } else if candidate.predicted_memory_pressure_basis_points
+            < baseline.predicted_memory_pressure_basis_points
+        {
+            reasons.push(format!(
+                "candidate memory pressure decreased by {}bps",
+                baseline
+                    .predicted_memory_pressure_basis_points
+                    .saturating_sub(candidate.predicted_memory_pressure_basis_points)
+            ));
+        }
+        reasons.push(format!(
+            "counterfactual regret margin {}bps",
+            regret_margin_basis_points
+        ));
+        reasons
+    }
+
+    fn build_signed_profile_bundle_feature_gates(config: &RuntimeConfig) -> Vec<String> {
+        let mut gates = Vec::new();
+        if config.enable_governor {
+            gates.push("governor".to_string());
+        }
+        if config.enable_read_biased_region_snapshot {
+            gates.push("read_biased_region_snapshot".to_string());
+        }
+        if config.enable_adaptive_cancel_streak {
+            gates.push("adaptive_cancel_streak".to_string());
+        }
+        if !matches!(
+            config.blocking.affinity_profile,
+            BlockingPoolAffinityProfile::Disabled
+        ) {
+            gates.push("blocking_pool_affinity".to_string());
+        }
+        if config.capacity_hints.is_some() {
+            gates.push("capacity_hints".to_string());
+        }
+        if config.trace_storage_profile != TraceStorageProfile::Default {
+            gates.push(format!("trace_storage_{}", config.trace_storage_profile));
+        }
+        if config.browser_ready_handoff_limit > 0 {
+            gates.push("browser_ready_handoff".to_string());
+        }
+        gates
+    }
+
+    fn runtime_config_digest(config: &RuntimeConfig) -> String {
+        stable_sha256_hex(&[
+            ("worker_threads", config.worker_threads.to_string()),
+            (
+                "worker_cohort_map",
+                format_worker_cohort_map(config.worker_cohort_map.as_ref()),
+            ),
+            ("global_queue_limit", config.global_queue_limit.to_string()),
+            ("steal_batch_size", config.steal_batch_size.to_string()),
+            (
+                "blocking_affinity_profile",
+                format_blocking_affinity_profile(config.blocking.affinity_profile),
+            ),
+            (
+                "capacity_hints",
+                format_capacity_hints(config.capacity_hints),
+            ),
+            (
+                "trace_storage_profile",
+                config.trace_storage_profile.to_string(),
+            ),
+            (
+                "browser_ready_handoff_limit",
+                config.browser_ready_handoff_limit.to_string(),
+            ),
+            ("enable_governor", format_bool(config.enable_governor)),
+            (
+                "enable_read_biased_region_snapshot",
+                format_bool(config.enable_read_biased_region_snapshot),
+            ),
+            (
+                "enable_adaptive_cancel_streak",
+                format_bool(config.enable_adaptive_cancel_streak),
+            ),
+        ])
+    }
+
+    fn host_profile_config_diff_digest(entries: &[HostProfileConfigDiffEntry]) -> String {
+        stable_sha256_hex(&[(
+            "config_diff",
+            entries
+                .iter()
+                .map(HostProfileConfigDiffEntry::render)
+                .collect::<Vec<_>>()
+                .join("|"),
+        )])
+    }
+
+    fn signed_profile_bundle_artifact_paths(manifest: &SignedProfileBundleManifest) -> Vec<String> {
+        let mut paths = vec![
+            "signed_profile_bundle_manifest.json".to_string(),
+            "signed_profile_bundle_report.json".to_string(),
+            "rollback_receipt.json".to_string(),
+            manifest.capacity_certificate_reference.artifact_id.clone(),
+        ];
+        paths.extend(
+            manifest
+                .child_evidence_hashes
+                .iter()
+                .map(|entry| entry.artifact_id.clone()),
+        );
+        dedup_preserving_order(&mut paths);
+        paths
+    }
+
+    fn tamper_signed_profile_bundle_manifest(
+        manifest: &mut SignedProfileBundleManifest,
+        field: &str,
+    ) {
+        match field {
+            "config_diff_digest" => {
+                manifest.config_diff_digest = tamper_hex_digest(&manifest.config_diff_digest);
+            }
+            "final_bundle_digest" => {
+                manifest.final_bundle_digest = tamper_hex_digest(&manifest.final_bundle_digest);
+            }
+            "profile_bundle_digest" => {
+                manifest.profile_bundle_digest = tamper_hex_digest(&manifest.profile_bundle_digest);
+            }
+            "manifest_digest_sha256" => {
+                manifest.manifest_digest_sha256 =
+                    tamper_hex_digest(&manifest.manifest_digest_sha256);
+            }
+            "capacity_certificate_reference.artifact_id" => {
+                manifest
+                    .capacity_certificate_reference
+                    .artifact_id
+                    .push_str(".tampered");
+            }
+            "signature.signature_base64" => {
+                if let Some(signature) = manifest.signature.as_mut() {
+                    signature.signature_base64.push_str("tampered");
                 }
+            }
+            "signature.capacity_certificate_digest_sha256" => {
+                if let Some(signature) = manifest.signature.as_mut() {
+                    signature.capacity_certificate_digest_sha256 =
+                        tamper_hex_digest(&signature.capacity_certificate_digest_sha256);
+                }
+            }
+            "signature.child_proof_graph_root_sha256" => {
+                if let Some(signature) = manifest.signature.as_mut() {
+                    signature.child_proof_graph_root_sha256 =
+                        tamper_hex_digest(&signature.child_proof_graph_root_sha256);
+                }
+            }
+            "signature.rollback_chain_digest_sha256" => {
+                if let Some(signature) = manifest.signature.as_mut() {
+                    signature.rollback_chain_digest_sha256 =
+                        tamper_hex_digest(&signature.rollback_chain_digest_sha256);
+                }
+            }
+            _ => {
+                manifest.bundle_id.push_str("-tampered");
+            }
+        }
+    }
+
+    fn signed_profile_bundle_signature_payload(
+        manifest_digest_sha256: &str,
+        signature: &SignedProfileBundleSignature,
+    ) -> Vec<u8> {
+        [
+            SIGNED_PROFILE_BUNDLE_SIGNATURE_DOMAIN.to_string(),
+            signature.signing_domain.clone(),
+            signature.key_id.clone(),
+            signature.public_key.clone(),
+            signature.algorithm.clone(),
+            signature.issued_at_unix_seconds.to_string(),
+            signature.expires_at_unix_seconds.to_string(),
+            signature.bundle_epoch.to_string(),
+            signature.capacity_certificate_digest_sha256.clone(),
+            signature.child_proof_graph_root_sha256.clone(),
+            signature.rollback_chain_digest_sha256.clone(),
+            manifest_digest_sha256.to_string(),
+        ]
+        .join("\n")
+        .into_bytes()
+    }
+
+    fn signed_profile_bundle_capacity_certificate_digest(
+        reference: &SignedProfileBundleCapacityCertificateReference,
+    ) -> String {
+        stable_sha256_hex(&[
+            ("artifact_id", reference.artifact_id.clone()),
+            ("contract_version", reference.contract_version.clone()),
+            ("scenario_id", reference.scenario_id.clone()),
+        ])
+    }
+
+    fn signed_profile_bundle_child_proof_graph_root(
+        hashes: &[SignedProfileBundleChildEvidenceHash],
+    ) -> String {
+        stable_sha256_hex(&[(
+            "child_proof_graph",
+            hashes
+                .iter()
+                .map(|entry| {
+                    format!(
+                        "{}|{}|{}",
+                        entry.controller, entry.artifact_id, entry.digest_sha256
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(";"),
+        )])
+    }
+
+    fn signed_profile_bundle_rollback_chain_digest(
+        previous_config_digest: &str,
+        rollback_command_template: &str,
+        fallback_profile: HostProfileId,
+        capacity_certificate_digest_sha256: &str,
+        child_proof_graph_root_sha256: &str,
+    ) -> String {
+        stable_sha256_hex(&[
+            ("previous_config_digest", previous_config_digest.to_string()),
+            (
+                "rollback_command_template",
+                rollback_command_template.to_string(),
+            ),
+            ("fallback_profile", fallback_profile.as_str().to_string()),
+            (
+                "capacity_certificate_digest_sha256",
+                capacity_certificate_digest_sha256.to_string(),
+            ),
+            (
+                "child_proof_graph_root_sha256",
+                child_proof_graph_root_sha256.to_string(),
+            ),
+        ])
+    }
+
+    fn stable_sha256_hex(fields: &[(&str, String)]) -> String {
+        let mut hasher = Sha256::new();
+        for (key, value) in fields {
+            hasher.update(key.as_bytes());
+            hasher.update([0]);
+            hasher.update(value.as_bytes());
+            hasher.update([0xff]);
+        }
+        let digest = hasher.finalize();
+        digest
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    }
+
+    fn tamper_hex_digest(value: &str) -> String {
+        if !is_hex_digest(value) {
+            return stable_sha256_hex(&[("tampered", value.to_string())]);
+        }
+        let mut chars = value.chars().collect::<Vec<_>>();
+        chars[0] = if chars[0] == '0' { '1' } else { '0' };
+        chars.into_iter().collect()
+    }
+
+    fn validate_token_list(
+        values: &[String],
+        label: &str,
+        allow_empty: bool,
+    ) -> Result<(), String> {
+        if values.is_empty() && !allow_empty {
+            return Err(format!("{label} must not be empty"));
+        }
+        for value in values {
+            validate_slug_like(value, label)?;
+        }
+        if let Some(duplicate) = duplicate_string(values) {
+            return Err(format!("{label} contains a duplicate entry {duplicate}"));
+        }
+        Ok(())
+    }
+
+    fn duplicate_string(values: &[String]) -> Option<String> {
+        for (index, value) in values.iter().enumerate() {
+            if values.iter().skip(index + 1).any(|other| other == value) {
+                return Some(value.clone());
             }
         }
         None
     }
-}
 
-/// Deterministic signoff report emitted by controller-interference digital twins.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ControllerInterferenceDigitalTwinReport {
-    /// Report schema version.
-    pub schema_version: String,
-    /// Scenario identifier.
-    pub scenario_id: String,
-    /// Final replay verdict.
-    pub verdict: ControllerInterferenceTwinVerdict,
-    /// Whether the combined controller bundle passed signoff.
-    pub accepted: bool,
-    /// Whether the combined controller bundle was held or rejected.
-    pub no_win: bool,
-    /// Deterministic fallback or acceptance decision.
-    pub fallback_decision: String,
-    /// Digest of the signed profile bundle manifest under review.
-    pub bundle_manifest_digest_sha256: String,
-    /// Whether signed mode was required for this combined policy.
-    pub signed_mode_required: bool,
-    /// Sorted controller-version rows used by the replay.
-    pub controller_versions: Vec<SignedProfileBundleControllerVersion>,
-    /// Sorted child evidence hashes used by the replay.
-    pub input_evidence_hashes: Vec<SignedProfileBundleChildEvidenceHash>,
-    /// Replay-ordered controller state vectors.
-    pub state_vectors: Vec<ControllerInterferenceStateVector>,
-    /// Digest of the replay-ordered state vectors.
-    pub state_vector_hash: String,
-    /// Deterministically sorted findings.
-    pub findings: Vec<ControllerInterferenceFinding>,
-    /// Command that replays this exact report.
-    pub replay_command: String,
-}
-
-fn controller_interference_state_vector_hash(
-    state_vectors: &[ControllerInterferenceStateVector],
-) -> String {
-    stable_sha256_hex(&[(
-        "controller_interference_state_vectors",
-        state_vectors
-            .iter()
-            .map(ControllerInterferenceStateVector::render)
-            .collect::<Vec<_>>()
-            .join(";"),
-    )])
-}
-
-fn dedup_controller_interference_findings(findings: &mut Vec<ControllerInterferenceFinding>) {
-    let mut deduped = Vec::with_capacity(findings.len());
-    for finding in findings.drain(..) {
-        if !deduped
-            .iter()
-            .any(|existing: &ControllerInterferenceFinding| existing == &finding)
-        {
-            deduped.push(finding);
-        }
-    }
-    *findings = deduped;
-}
-
-fn sorted_unique_strings(mut values: Vec<String>) -> Vec<String> {
-    values.sort();
-    values.dedup();
-    values
-}
-
-const SIGNED_PROFILE_SHADOW_RUN_P99_WEIGHT: u64 = 4;
-const SIGNED_PROFILE_SHADOW_RUN_CANCEL_WEIGHT: u64 = 2;
-const SIGNED_PROFILE_SHADOW_RUN_QUEUE_WEIGHT: u64 = 1;
-const SIGNED_PROFILE_SHADOW_RUN_MEMORY_WEIGHT: u64 = 3;
-const SIGNED_PROFILE_SHADOW_RUN_BROWNOUT_WEIGHT: u64 = 3;
-const SIGNED_PROFILE_SHADOW_RUN_AGENT_CREDIT_WEIGHT: u64 = 2;
-const SIGNED_PROFILE_SHADOW_RUN_PROMOTE_MARGIN_BPS: i64 = 250;
-
-fn build_signed_profile_bundle_child_evidence_hashes(
-    evidence: &HostProfileEvidenceSet,
-) -> Vec<SignedProfileBundleChildEvidenceHash> {
-    let mut hashes = Vec::new();
-    for kind in [
-        HostProfileEvidenceKind::Brownout,
-        HostProfileEvidenceKind::OtlpBrownout,
-        HostProfileEvidenceKind::AdmissionSteering,
-        HostProfileEvidenceKind::AdaptiveBatchSizing,
-        HostProfileEvidenceKind::BlockingPoolAffinity,
-        HostProfileEvidenceKind::TraceStorageProfile,
-    ] {
-        if let Some(artifact) = evidence.for_kind(kind) {
-            let digest_sha256 = stable_sha256_hex(&[
-                ("controller", kind.as_str().to_string()),
-                ("artifact_id", artifact.artifact_id.clone()),
-                ("contract_version", artifact.contract_version.clone()),
-                ("validation_passed", format_bool(artifact.validation_passed)),
-            ]);
-            hashes.push(SignedProfileBundleChildEvidenceHash {
-                controller: kind.as_str().to_string(),
-                artifact_id: artifact.artifact_id.clone(),
-                digest_sha256,
-            });
-        }
-    }
-    if let Some(evidence) = &evidence.coordination_workload_expansion {
-        let digest_sha256 = stable_sha256_hex(&[
-            ("controller", "coordination_workload".to_string()),
-            ("artifact_id", evidence.artifact_id.clone()),
-            ("contract_version", evidence.contract_version.clone()),
-            ("pack_hash", evidence.pack_hash.clone()),
-            ("source_bundle_hash", evidence.source_bundle_hash.clone()),
-            ("validation_passed", format_bool(evidence.validation_passed)),
-            ("redaction_status", evidence.redaction_status.to_string()),
-            ("trust_status", evidence.trust_status.to_string()),
-            ("sample_count", evidence.sample_count.to_string()),
-            (
-                "artifact_age_hours",
-                evidence.artifact_age_hours.to_string(),
-            ),
-            (
-                "pressure_basis_points",
-                evidence.pressure_basis_points.to_string(),
-            ),
-        ]);
-        hashes.push(SignedProfileBundleChildEvidenceHash {
-            controller: "coordination_workload".to_string(),
-            artifact_id: evidence.artifact_id.clone(),
-            digest_sha256,
-        });
-    }
-    hashes
-}
-
-fn build_signed_profile_bundle_shadow_run_evaluation(
-    request: &SignedProfileBundleManifestRequest,
-    candidate_certificate: &CapacityEnvelopeCertificate,
-    manifest: &SignedProfileBundleManifest,
-    verification: &SignedProfileBundleVerificationResult,
-) -> SignedProfileBundleShadowRunEvaluation {
-    let mut baseline_manual_overrides = request.manual_overrides.clone();
-    if baseline_manual_overrides.worker_threads.is_none() {
-        let baseline_worker_ceiling = request
-            .candidate_worker_counts
-            .iter()
-            .copied()
-            .max()
-            .unwrap_or(candidate_certificate.final_bundle.worker_threads)
-            .min(request.host_resources.cpu_cores)
-            .max(1);
-        baseline_manual_overrides.worker_threads = Some(baseline_worker_ceiling);
-    }
-    let baseline_certificate = CapacityEnvelopePlannerRequest {
-        objective: request.objective,
-        requested_profile: Some(HostProfileId::ConservativeBaseline),
-        host_resources: request.host_resources,
-        controller_evidence: request.controller_evidence.clone(),
-        manual_overrides: baseline_manual_overrides,
-        host_fingerprint: request.host_fingerprint.clone(),
-        evidence_snapshot: request.evidence_snapshot.clone(),
-        candidate_worker_counts: request.candidate_worker_counts.clone(),
-        candidate_agent_counts: request.candidate_agent_counts.clone(),
-        budget: request.capacity_budget,
-        budget_overrides: CapacityEnvelopeBudgetOverrides::default(),
-        environment_note: None,
-        validation_command: None,
-    }
-    .plan();
-    let candidate_point = best_safe_capacity_point(candidate_certificate)
-        .unwrap_or_else(|| synthetic_hold_capacity_point(candidate_certificate));
-    let baseline_point = best_safe_capacity_point(&baseline_certificate)
-        .unwrap_or_else(|| synthetic_hold_capacity_point(&baseline_certificate));
-    let max_agent_count = request
-        .candidate_agent_counts
-        .iter()
-        .copied()
-        .max()
-        .unwrap_or(request.evidence_snapshot.measured_agent_count.max(1));
-    let candidate_loss_basis_points = signed_profile_bundle_shadow_run_loss_basis_points(
-        &candidate_point,
-        candidate_certificate.effective_budget,
-        max_agent_count,
-    );
-    let baseline_loss_basis_points = signed_profile_bundle_shadow_run_loss_basis_points(
-        &baseline_point,
-        baseline_certificate.effective_budget,
-        max_agent_count,
-    );
-    let regret_margin_basis_points = signed_profile_bundle_shadow_run_regret_margin_basis_points(
-        baseline_loss_basis_points,
-        candidate_loss_basis_points,
-    );
-    let dominant_reasons = signed_profile_bundle_shadow_run_dominant_reasons(
-        &candidate_point,
-        &baseline_point,
-        regret_margin_basis_points,
-    );
-    let mut hold_reasons = Vec::new();
-    if !verification.accepted {
-        hold_reasons.extend(verification.refusal_reasons.clone());
-    }
-    if manifest.used_safe_fallback {
-        hold_reasons.extend(manifest.planning_refusal_reasons.clone());
-    }
-    if candidate_point.agent_count < baseline_point.agent_count {
-        hold_reasons.push(format!(
-            "candidate safe agent ceiling {} was below conservative baseline {}",
-            candidate_point.agent_count, baseline_point.agent_count
-        ));
-    }
-    if candidate_point.predicted_p99_ns > baseline_point.predicted_p99_ns {
-        hold_reasons.push(format!(
-            "candidate predicted p99 {}ns exceeded conservative baseline {}ns",
-            candidate_point.predicted_p99_ns, baseline_point.predicted_p99_ns
-        ));
-    }
-    if regret_margin_basis_points < SIGNED_PROFILE_SHADOW_RUN_PROMOTE_MARGIN_BPS {
-        hold_reasons.push(format!(
-            "candidate regret margin {}bps was below promote threshold {}bps",
-            regret_margin_basis_points, SIGNED_PROFILE_SHADOW_RUN_PROMOTE_MARGIN_BPS
-        ));
-    }
-    let decision = if hold_reasons.is_empty() {
-        SignedProfileBundleShadowRunDecision::Promote
-    } else {
-        SignedProfileBundleShadowRunDecision::Hold
-    };
-    dedup_preserving_order(&mut hold_reasons);
-    SignedProfileBundleShadowRunEvaluation {
-        decision,
-        candidate_profile: manifest.selected_profile,
-        baseline_profile: HostProfileId::ConservativeBaseline,
-        candidate_worker_count: candidate_point.worker_count,
-        candidate_agent_count: candidate_point.agent_count,
-        baseline_worker_count: baseline_point.worker_count,
-        baseline_agent_count: baseline_point.agent_count,
-        candidate_loss_basis_points,
-        baseline_loss_basis_points,
-        regret_margin_basis_points,
-        hold_reasons,
-        dominant_reasons,
-    }
-}
-
-fn best_safe_capacity_point(
-    certificate: &CapacityEnvelopeCertificate,
-) -> Option<CapacityEnvelopePointEvaluation> {
-    certificate
-        .evaluations
-        .iter()
-        .filter(|point| point.status == CapacityEnvelopePointStatus::Safe)
-        .max_by_key(|point| (point.agent_count, point.worker_count))
-        .cloned()
-}
-
-fn synthetic_hold_capacity_point(
-    certificate: &CapacityEnvelopeCertificate,
-) -> CapacityEnvelopePointEvaluation {
-    CapacityEnvelopePointEvaluation {
-        worker_count: certificate
-            .candidate_worker_counts
-            .first()
-            .copied()
-            .unwrap_or(certificate.host_fingerprint.cpu_cores.max(1)),
-        agent_count: certificate
-            .candidate_agent_counts
-            .first()
-            .copied()
-            .unwrap_or(certificate.evidence_snapshot.measured_agent_count.max(1)),
-        predicted_p50_ns: certificate.evidence_snapshot.wake_to_run_p50_ns,
-        predicted_p95_ns: certificate.evidence_snapshot.wake_to_run_p95_ns,
-        predicted_p99_ns: certificate.evidence_snapshot.wake_to_run_p99_ns,
-        predicted_cancellation_debt_units: certificate.evidence_snapshot.cancellation_debt_units,
-        predicted_queue_depth: certificate.evidence_snapshot.measured_queue_depth,
-        predicted_memory_gib: certificate.host_fingerprint.memory_gib,
-        predicted_memory_pressure_basis_points: certificate
-            .effective_budget
-            .max_memory_pressure_basis_points,
-        predicted_brownout_risk_basis_points: certificate
-            .effective_budget
-            .max_brownout_risk_basis_points,
-        status: CapacityEnvelopePointStatus::Refused,
-        refusal_reasons: certificate.refusal_reasons.clone(),
-    }
-}
-
-fn signed_profile_bundle_shadow_run_loss_basis_points(
-    point: &CapacityEnvelopePointEvaluation,
-    budget: CapacityEnvelopeBudget,
-    max_agent_count: usize,
-) -> u64 {
-    let p99 = normalize_capacity_metric_basis_points(
-        u128::from(point.predicted_p99_ns),
-        u128::from(budget.target_p99_ns.max(1)),
-    );
-    let cancellation = normalize_capacity_metric_basis_points(
-        u128::from(point.predicted_cancellation_debt_units),
-        u128::from(budget.target_cancel_debt_units.max(1)),
-    );
-    let queue = normalize_capacity_metric_basis_points(
-        point.predicted_queue_depth as u128,
-        budget.max_queue_depth.max(1) as u128,
-    );
-    let memory = normalize_capacity_metric_basis_points(
-        u128::from(point.predicted_memory_pressure_basis_points),
-        u128::from(budget.max_memory_pressure_basis_points.max(1)),
-    );
-    let brownout = normalize_capacity_metric_basis_points(
-        u128::from(point.predicted_brownout_risk_basis_points),
-        u128::from(budget.max_brownout_risk_basis_points.max(1)),
-    );
-    let agent_credit = normalize_capacity_metric_basis_points(
-        point.agent_count as u128,
-        max_agent_count.max(1) as u128,
-    );
-    p99.saturating_mul(SIGNED_PROFILE_SHADOW_RUN_P99_WEIGHT)
-        .saturating_add(cancellation.saturating_mul(SIGNED_PROFILE_SHADOW_RUN_CANCEL_WEIGHT))
-        .saturating_add(queue.saturating_mul(SIGNED_PROFILE_SHADOW_RUN_QUEUE_WEIGHT))
-        .saturating_add(memory.saturating_mul(SIGNED_PROFILE_SHADOW_RUN_MEMORY_WEIGHT))
-        .saturating_add(brownout.saturating_mul(SIGNED_PROFILE_SHADOW_RUN_BROWNOUT_WEIGHT))
-        .saturating_sub(agent_credit.saturating_mul(SIGNED_PROFILE_SHADOW_RUN_AGENT_CREDIT_WEIGHT))
-}
-
-fn normalize_capacity_metric_basis_points(numerator: u128, denominator: u128) -> u64 {
-    saturating_mul_div(numerator, 10_000, denominator.max(1)) as u64
-}
-
-pub(super) fn signed_profile_bundle_shadow_run_regret_margin_basis_points(
-    baseline_loss_basis_points: u64,
-    candidate_loss_basis_points: u64,
-) -> i64 {
-    if baseline_loss_basis_points >= candidate_loss_basis_points {
-        loss_basis_points_delta_to_i64(
-            baseline_loss_basis_points.saturating_sub(candidate_loss_basis_points),
-        )
-    } else {
-        loss_basis_points_delta_to_i64(
-            candidate_loss_basis_points.saturating_sub(baseline_loss_basis_points),
-        )
-        .saturating_neg()
-    }
-}
-
-fn loss_basis_points_delta_to_i64(delta: u64) -> i64 {
-    i64::try_from(delta).unwrap_or(i64::MAX)
-}
-
-fn signed_profile_bundle_shadow_run_dominant_reasons(
-    candidate: &CapacityEnvelopePointEvaluation,
-    baseline: &CapacityEnvelopePointEvaluation,
-    regret_margin_basis_points: i64,
-) -> Vec<String> {
-    let mut reasons = Vec::new();
-    if candidate.predicted_p99_ns < baseline.predicted_p99_ns {
-        reasons.push(format!(
-            "candidate p99 improved by {}ns",
-            baseline
-                .predicted_p99_ns
-                .saturating_sub(candidate.predicted_p99_ns)
-        ));
-    } else if candidate.predicted_p99_ns > baseline.predicted_p99_ns {
-        reasons.push(format!(
-            "candidate p99 regressed by {}ns",
-            candidate
-                .predicted_p99_ns
-                .saturating_sub(baseline.predicted_p99_ns)
-        ));
-    }
-    if candidate.agent_count > baseline.agent_count {
-        reasons.push(format!(
-            "candidate safe agent ceiling increased by {}",
-            candidate.agent_count.saturating_sub(baseline.agent_count)
-        ));
-    } else if candidate.agent_count < baseline.agent_count {
-        reasons.push(format!(
-            "candidate safe agent ceiling dropped by {}",
-            baseline.agent_count.saturating_sub(candidate.agent_count)
-        ));
-    }
-    if candidate.predicted_memory_pressure_basis_points
-        > baseline.predicted_memory_pressure_basis_points
-    {
-        reasons.push(format!(
-            "candidate memory pressure increased by {}bps",
-            candidate
-                .predicted_memory_pressure_basis_points
-                .saturating_sub(baseline.predicted_memory_pressure_basis_points)
-        ));
-    } else if candidate.predicted_memory_pressure_basis_points
-        < baseline.predicted_memory_pressure_basis_points
-    {
-        reasons.push(format!(
-            "candidate memory pressure decreased by {}bps",
-            baseline
-                .predicted_memory_pressure_basis_points
-                .saturating_sub(candidate.predicted_memory_pressure_basis_points)
-        ));
-    }
-    reasons.push(format!(
-        "counterfactual regret margin {}bps",
-        regret_margin_basis_points
-    ));
-    reasons
-}
-
-fn build_signed_profile_bundle_feature_gates(config: &RuntimeConfig) -> Vec<String> {
-    let mut gates = Vec::new();
-    if config.enable_governor {
-        gates.push("governor".to_string());
-    }
-    if config.enable_read_biased_region_snapshot {
-        gates.push("read_biased_region_snapshot".to_string());
-    }
-    if config.enable_adaptive_cancel_streak {
-        gates.push("adaptive_cancel_streak".to_string());
-    }
-    if !matches!(
-        config.blocking.affinity_profile,
-        BlockingPoolAffinityProfile::Disabled
-    ) {
-        gates.push("blocking_pool_affinity".to_string());
-    }
-    if config.capacity_hints.is_some() {
-        gates.push("capacity_hints".to_string());
-    }
-    if config.trace_storage_profile != TraceStorageProfile::Default {
-        gates.push(format!("trace_storage_{}", config.trace_storage_profile));
-    }
-    if config.browser_ready_handoff_limit > 0 {
-        gates.push("browser_ready_handoff".to_string());
-    }
-    gates
-}
-
-fn runtime_config_digest(config: &RuntimeConfig) -> String {
-    stable_sha256_hex(&[
-        ("worker_threads", config.worker_threads.to_string()),
-        (
-            "worker_cohort_map",
-            format_worker_cohort_map(config.worker_cohort_map.as_ref()),
-        ),
-        ("global_queue_limit", config.global_queue_limit.to_string()),
-        ("steal_batch_size", config.steal_batch_size.to_string()),
-        (
-            "blocking_affinity_profile",
-            format_blocking_affinity_profile(config.blocking.affinity_profile),
-        ),
-        (
-            "capacity_hints",
-            format_capacity_hints(config.capacity_hints),
-        ),
-        (
-            "trace_storage_profile",
-            config.trace_storage_profile.to_string(),
-        ),
-        (
-            "browser_ready_handoff_limit",
-            config.browser_ready_handoff_limit.to_string(),
-        ),
-        ("enable_governor", format_bool(config.enable_governor)),
-        (
-            "enable_read_biased_region_snapshot",
-            format_bool(config.enable_read_biased_region_snapshot),
-        ),
-        (
-            "enable_adaptive_cancel_streak",
-            format_bool(config.enable_adaptive_cancel_streak),
-        ),
-    ])
-}
-
-fn host_profile_config_diff_digest(entries: &[HostProfileConfigDiffEntry]) -> String {
-    stable_sha256_hex(&[(
-        "config_diff",
-        entries
-            .iter()
-            .map(HostProfileConfigDiffEntry::render)
-            .collect::<Vec<_>>()
-            .join("|"),
-    )])
-}
-
-fn signed_profile_bundle_artifact_paths(manifest: &SignedProfileBundleManifest) -> Vec<String> {
-    let mut paths = vec![
-        "signed_profile_bundle_manifest.json".to_string(),
-        "signed_profile_bundle_report.json".to_string(),
-        "rollback_receipt.json".to_string(),
-        manifest.capacity_certificate_reference.artifact_id.clone(),
-    ];
-    paths.extend(
-        manifest
-            .child_evidence_hashes
-            .iter()
-            .map(|entry| entry.artifact_id.clone()),
-    );
-    dedup_preserving_order(&mut paths);
-    paths
-}
-
-fn tamper_signed_profile_bundle_manifest(manifest: &mut SignedProfileBundleManifest, field: &str) {
-    match field {
-        "config_diff_digest" => {
-            manifest.config_diff_digest = tamper_hex_digest(&manifest.config_diff_digest);
-        }
-        "final_bundle_digest" => {
-            manifest.final_bundle_digest = tamper_hex_digest(&manifest.final_bundle_digest);
-        }
-        "profile_bundle_digest" => {
-            manifest.profile_bundle_digest = tamper_hex_digest(&manifest.profile_bundle_digest);
-        }
-        "manifest_digest_sha256" => {
-            manifest.manifest_digest_sha256 = tamper_hex_digest(&manifest.manifest_digest_sha256);
-        }
-        "capacity_certificate_reference.artifact_id" => {
-            manifest
-                .capacity_certificate_reference
-                .artifact_id
-                .push_str(".tampered");
-        }
-        "signature.signature_base64" => {
-            if let Some(signature) = manifest.signature.as_mut() {
-                signature.signature_base64.push_str("tampered");
+    fn duplicate_controller_version(
+        values: &[SignedProfileBundleControllerVersion],
+        label: &str,
+    ) -> Option<String> {
+        for (index, value) in values.iter().enumerate() {
+            if values.iter().skip(index + 1).any(|other| {
+                other.controller == value.controller
+                    && other.contract_version == value.contract_version
+            }) {
+                return Some(format!(
+                    "{label} contains a duplicate {}@{}",
+                    value.controller, value.contract_version
+                ));
             }
         }
-        "signature.capacity_certificate_digest_sha256" => {
-            if let Some(signature) = manifest.signature.as_mut() {
-                signature.capacity_certificate_digest_sha256 =
-                    tamper_hex_digest(&signature.capacity_certificate_digest_sha256);
+        None
+    }
+
+    fn duplicate_child_evidence_controller(
+        values: &[SignedProfileBundleChildEvidenceHash],
+    ) -> Option<String> {
+        for (index, value) in values.iter().enumerate() {
+            if values
+                .iter()
+                .skip(index + 1)
+                .any(|other| other.controller == value.controller)
+            {
+                return Some(format!(
+                    "child_evidence_hashes contains a duplicate controller {}",
+                    value.controller
+                ));
             }
         }
-        "signature.child_proof_graph_root_sha256" => {
-            if let Some(signature) = manifest.signature.as_mut() {
-                signature.child_proof_graph_root_sha256 =
-                    tamper_hex_digest(&signature.child_proof_graph_root_sha256);
-            }
-        }
-        "signature.rollback_chain_digest_sha256" => {
-            if let Some(signature) = manifest.signature.as_mut() {
-                signature.rollback_chain_digest_sha256 =
-                    tamper_hex_digest(&signature.rollback_chain_digest_sha256);
-            }
-        }
-        _ => {
-            manifest.bundle_id.push_str("-tampered");
-        }
+        None
     }
-}
-
-fn signed_profile_bundle_signature_payload(
-    manifest_digest_sha256: &str,
-    signature: &SignedProfileBundleSignature,
-) -> Vec<u8> {
-    [
-        SIGNED_PROFILE_BUNDLE_SIGNATURE_DOMAIN.to_string(),
-        signature.signing_domain.clone(),
-        signature.key_id.clone(),
-        signature.public_key.clone(),
-        signature.algorithm.clone(),
-        signature.issued_at_unix_seconds.to_string(),
-        signature.expires_at_unix_seconds.to_string(),
-        signature.bundle_epoch.to_string(),
-        signature.capacity_certificate_digest_sha256.clone(),
-        signature.child_proof_graph_root_sha256.clone(),
-        signature.rollback_chain_digest_sha256.clone(),
-        manifest_digest_sha256.to_string(),
-    ]
-    .join("\n")
-    .into_bytes()
-}
-
-fn signed_profile_bundle_capacity_certificate_digest(
-    reference: &SignedProfileBundleCapacityCertificateReference,
-) -> String {
-    stable_sha256_hex(&[
-        ("artifact_id", reference.artifact_id.clone()),
-        ("contract_version", reference.contract_version.clone()),
-        ("scenario_id", reference.scenario_id.clone()),
-    ])
-}
-
-fn signed_profile_bundle_child_proof_graph_root(
-    hashes: &[SignedProfileBundleChildEvidenceHash],
-) -> String {
-    stable_sha256_hex(&[(
-        "child_proof_graph",
-        hashes
-            .iter()
-            .map(|entry| {
-                format!(
-                    "{}|{}|{}",
-                    entry.controller, entry.artifact_id, entry.digest_sha256
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(";"),
-    )])
-}
-
-fn signed_profile_bundle_rollback_chain_digest(
-    previous_config_digest: &str,
-    rollback_command_template: &str,
-    fallback_profile: HostProfileId,
-    capacity_certificate_digest_sha256: &str,
-    child_proof_graph_root_sha256: &str,
-) -> String {
-    stable_sha256_hex(&[
-        ("previous_config_digest", previous_config_digest.to_string()),
-        (
-            "rollback_command_template",
-            rollback_command_template.to_string(),
-        ),
-        ("fallback_profile", fallback_profile.as_str().to_string()),
-        (
-            "capacity_certificate_digest_sha256",
-            capacity_certificate_digest_sha256.to_string(),
-        ),
-        (
-            "child_proof_graph_root_sha256",
-            child_proof_graph_root_sha256.to_string(),
-        ),
-    ])
-}
-
-fn stable_sha256_hex(fields: &[(&str, String)]) -> String {
-    let mut hasher = Sha256::new();
-    for (key, value) in fields {
-        hasher.update(key.as_bytes());
-        hasher.update([0]);
-        hasher.update(value.as_bytes());
-        hasher.update([0xff]);
-    }
-    let digest = hasher.finalize();
-    digest
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>()
-}
-
-fn tamper_hex_digest(value: &str) -> String {
-    if !is_hex_digest(value) {
-        return stable_sha256_hex(&[("tampered", value.to_string())]);
-    }
-    let mut chars = value.chars().collect::<Vec<_>>();
-    chars[0] = if chars[0] == '0' { '1' } else { '0' };
-    chars.into_iter().collect()
-}
-
-fn validate_token_list(values: &[String], label: &str, allow_empty: bool) -> Result<(), String> {
-    if values.is_empty() && !allow_empty {
-        return Err(format!("{label} must not be empty"));
-    }
-    for value in values {
-        validate_slug_like(value, label)?;
-    }
-    if let Some(duplicate) = duplicate_string(values) {
-        return Err(format!("{label} contains a duplicate entry {duplicate}"));
-    }
-    Ok(())
-}
-
-fn duplicate_string(values: &[String]) -> Option<String> {
-    for (index, value) in values.iter().enumerate() {
-        if values.iter().skip(index + 1).any(|other| other == value) {
-            return Some(value.clone());
-        }
-    }
-    None
-}
-
-fn duplicate_controller_version(
-    values: &[SignedProfileBundleControllerVersion],
-    label: &str,
-) -> Option<String> {
-    for (index, value) in values.iter().enumerate() {
-        if values.iter().skip(index + 1).any(|other| {
-            other.controller == value.controller && other.contract_version == value.contract_version
-        }) {
-            return Some(format!(
-                "{label} contains a duplicate {}@{}",
-                value.controller, value.contract_version
-            ));
-        }
-    }
-    None
-}
-
-fn duplicate_child_evidence_controller(
-    values: &[SignedProfileBundleChildEvidenceHash],
-) -> Option<String> {
-    for (index, value) in values.iter().enumerate() {
-        if values
-            .iter()
-            .skip(index + 1)
-            .any(|other| other.controller == value.controller)
-        {
-            return Some(format!(
-                "child_evidence_hashes contains a duplicate controller {}",
-                value.controller
-            ));
-        }
-    }
-    None
-}
 }
 
 #[cfg(feature = "full-runtime")]

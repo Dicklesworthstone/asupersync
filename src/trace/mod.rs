@@ -75,6 +75,7 @@ pub mod incident;
 pub mod independence;
 #[cfg(feature = "full-runtime")]
 pub mod integrity;
+pub mod lifecycle;
 #[allow(
     dead_code,
     reason = "A2 keeps the owned LZ4 codec private and inactive until A4 integration"
@@ -149,8 +150,8 @@ pub use event::{
     BrowserTraceCategory, BrowserTraceCompatibility, BrowserTraceEventSpec, BrowserTraceSchema,
     TRACE_EVENT_SCHEMA_VERSION, TraceData, TraceEvent, TraceEventKind,
     browser_trace_category_for_kind, browser_trace_category_name, browser_trace_log_fields,
-    browser_trace_log_fields_with_capture, browser_trace_schema_v1,
-    redact_browser_trace_event, validate_browser_trace_schema,
+    browser_trace_log_fields_with_capture, browser_trace_schema_v1, redact_browser_trace_event,
+    validate_browser_trace_schema,
 };
 pub use event_structure::{
     Event, EventId, EventStructure, HdaCell, HdaComplex, OwnerKey, TracePoset,
@@ -203,6 +204,17 @@ pub use independence::{
 pub use integrity::{
     IntegrityIssue, IssueSeverity, VerificationOptions, VerificationResult, find_first_corruption,
     is_trace_valid_quick, verify_trace,
+};
+#[cfg(feature = "full-serialization")]
+pub use lifecycle::decode_and_check_lifecycle_trace_json;
+pub use lifecycle::{
+    BudgetChargeKind, DEFAULT_LIFECYCLE_OBSERVATION_CAPACITY, DivergentScheduleArtifact,
+    FormalLifecycleCheckOptions, FormalLifecycleVerdict, LifecycleAbortReason,
+    LifecycleAuditReport, LifecycleCancelKind, LifecycleCaseReport, LifecycleCaseStatus,
+    LifecycleEvent, LifecycleEventKind, LifecycleObligationKind, LifecycleObservationConfig,
+    LifecycleObserverHandle, LifecycleRegionState, LifecycleRuleMismatch, LifecycleRuntimeKind,
+    LifecycleSeedSweepReport, LifecycleSeverity, LifecycleTraceSnapshot, RegionTransitionCause,
+    SlotIdentity, TaskRetirementMode, check_lifecycle_trace, run_lifecycle_seed_sweep,
 };
 pub use minimizer::{
     MinimizationReport, MinimizationStep, ScenarioElement, StepKind, TraceMinimizer,

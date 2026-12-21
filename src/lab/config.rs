@@ -179,6 +179,11 @@ pub struct LabConfig {
     /// Empty means [`ORACLE_ALL`], preserving the historical "check every
     /// suite-reported oracle" default.
     pub oracle_selection: Vec<String>,
+    /// Optional bounded formal lifecycle observation configuration.
+    ///
+    /// Disabled (`None`) by default so normal lab execution pays zero
+    /// observation overhead and yields identical outcomes.
+    pub lifecycle_observation: Option<crate::trace::LifecycleObservationConfig>,
 }
 
 impl LabConfig {
@@ -200,6 +205,7 @@ impl LabConfig {
             enable_cancellation_oracle: true,
             panic_on_cancellation_violation: true,
             oracle_selection: Vec::new(),
+            lifecycle_observation: None,
         }
     }
 
@@ -264,6 +270,23 @@ impl LabConfig {
     #[must_use]
     pub const fn trace_capacity(mut self, capacity: usize) -> Self {
         self.trace_capacity = capacity;
+        self
+    }
+
+    /// Enables bounded formal lifecycle observation for this lab runtime.
+    #[must_use]
+    pub const fn lifecycle_observation(
+        mut self,
+        config: crate::trace::LifecycleObservationConfig,
+    ) -> Self {
+        self.lifecycle_observation = Some(config);
+        self
+    }
+
+    /// Explicitly disables bounded formal lifecycle observation.
+    #[must_use]
+    pub const fn disable_lifecycle_observation(mut self) -> Self {
+        self.lifecycle_observation = None;
         self
     }
 

@@ -2479,6 +2479,13 @@ impl LabRuntime {
         );
         let mut state = RuntimeState::with_reactor(lab_reactor.clone());
         state.trace = TraceBufferHandle::new(config.trace_capacity);
+        if let Some(obs_cfg) = config.lifecycle_observation {
+            state.enable_lifecycle_observation(
+                crate::trace::LifecycleRuntimeKind::Lab,
+                Some(config.seed),
+                obs_cfg,
+            );
+        }
         state.set_logical_clock_mode(crate::trace::distributed::LogicalClockMode::Lamport);
         state.set_obligation_leak_response(if config.panic_on_obligation_leak {
             ObligationLeakResponse::Panic
@@ -2644,6 +2651,13 @@ impl LabRuntime {
     #[must_use]
     pub fn trace(&self) -> &TraceBufferHandle {
         &self.state.trace
+    }
+
+    /// Snapshots the bounded formal lifecycle trace when observation was enabled
+    /// via [`LabConfig::lifecycle_observation`].
+    #[must_use]
+    pub fn lifecycle_trace_snapshot(&self) -> Option<crate::trace::LifecycleTraceSnapshot> {
+        self.state.lifecycle_trace_snapshot()
     }
 
     /// Returns a race report derived from the current trace buffer.
@@ -5104,34 +5118,59 @@ impl LabRuntime {
         }
 
         // 3. Prepare context, enforce budget, and take any cached wakers.
-        let (priority, cached_waker, cached_cancel_waker, current_cx, cx_inner) = self
-            .state
-            .update_task(task_id, |record| {
-                let priority = record.cx_inner.as_ref().map_or(0, |inner| {
-                    let mut guard = inner.write();
+        let (priority, cached_waker, cached_cancel_waker, current_cx, cx_inner, budget_charge) =
+            self.state
+                .update_task(task_id, |record| {
+                    let owner = record.owner;
+                    let (priority, budget_charge) =
+                        record.cx_inner.as_ref().map_or((0, None), |inner| {
+                            let mut guard = inner.write();
 
-                    // Enforce poll quota
-                    if guard.budget.consume_poll().is_none() {
-                        guard.set_cancel_requested(true);
-                        if let Some(existing) = &mut guard.cancel_reason {
-                            existing.strengthen(&crate::types::CancelReason::poll_quota());
-                        } else {
-                            guard.cancel_reason = Some(crate::types::CancelReason::poll_quota());
-                        }
-                    }
+                            // Enforce poll quota
+                            let exhausted = guard.budget.consume_poll().is_none();
+                            if exhausted {
+                                guard.set_cancel_requested(true);
+                                if let Some(existing) = &mut guard.cancel_reason {
+                                    existing.strengthen(&crate::types::CancelReason::poll_quota());
+                                } else {
+                                    guard.cancel_reason =
+                                        Some(crate::types::CancelReason::poll_quota());
+                                }
+                            }
 
-                    guard.budget.priority
-                });
+                            let charge = (
+                                owner,
+                                guard.budget.poll_quota,
+                                guard.budget.cost_quota,
+                                exhausted || guard.budget.poll_quota == 0,
+                            );
+                            (guard.budget.priority, Some(charge))
+                        });
 
-                (
-                    priority,
-                    record.cached_waker.take(),
-                    record.cached_cancel_waker.take(),
-                    record.cx.clone(),
-                    record.cx_inner.clone(),
-                )
-            })
-            .unwrap_or((0, None, None, None, None));
+                    (
+                        priority,
+                        record.cached_waker.take(),
+                        record.cached_cancel_waker.take(),
+                        record.cx.clone(),
+                        record.cx_inner.clone(),
+                        budget_charge,
+                    )
+                })
+                .unwrap_or((0, None, None, None, None, None));
+
+        if let Some((owner, remaining_polls, remaining_cost, exhausted)) = budget_charge {
+            self.state.record_lifecycle_event(
+                self.virtual_time,
+                crate::trace::LifecycleEventKind::BudgetCharged {
+                    task: crate::trace::SlotIdentity::from_task(task_id),
+                    region: crate::trace::SlotIdentity::from_region(owner),
+                    kind: crate::trace::BudgetChargeKind::PollQuota,
+                    remaining_polls,
+                    remaining_cost,
+                    exhausted,
+                },
+            );
+        }
 
         let task_causality = current_cx.as_ref().and_then(|cx| {
             cx.task_causality_runtime()
@@ -5466,10 +5505,13 @@ impl LabRuntime {
                 // create_task wraps user futures to always return Outcome::Ok(())
                 // — the real severity comes from the cancel protocol state machine.
                 self.observe_cancel_correctness(task_id);
-                let terminal_outcome = self.state.task(task_id).and_then(|record| match &record.state {
-                    TaskState::Completed(outcome) => Some(outcome.severity()),
-                    _ => None,
-                });
+                let terminal_outcome =
+                    self.state
+                        .task(task_id)
+                        .and_then(|record| match &record.state {
+                            TaskState::Completed(outcome) => Some(outcome.severity()),
+                            _ => None,
+                        });
                 if let Some(ordinal) = replay_ordinal
                     && let Some(replay) = self.production_replay.as_mut()
                 {
