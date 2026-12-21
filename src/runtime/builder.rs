@@ -6544,6 +6544,20 @@ impl Runtime {
             .lifecycle_trace_snapshot()
     }
 
+    /// Snapshot lock acquisition/contention metrics for the runtime's
+    /// `RuntimeState` mutex. Returns live counters when built with the
+    /// `lock-metrics` feature and a zeroed `"disabled"` snapshot otherwise.
+    #[must_use]
+    pub fn runtime_state_lock_metrics(&self) -> crate::sync::LockMetricsSnapshot {
+        self.inner.state.snapshot()
+    }
+
+    /// Reset lock acquisition/contention metrics on the runtime's
+    /// `RuntimeState` mutex (no-op when `lock-metrics` is disabled).
+    pub fn reset_runtime_state_lock_metrics(&self) {
+        self.inner.state.reset_metrics();
+    }
+
     /// Build a [`TaskInspector`] bound to this runtime's live task state.
     ///
     /// Every inspector query locks the runtime state (and, on the sharded

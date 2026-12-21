@@ -216,6 +216,11 @@ pub mod yield_now;
 /// stored in TLS so only that worker can poll them.
 pub mod local;
 
+/// Opt-in thread-per-core executor with explicit core placement, thread-local
+/// runnable queues, and bounded remote-wake handoffs (FrankenOS UCR-03).
+#[cfg(not(target_arch = "wasm32"))]
+pub mod per_core;
+
 pub use crate::record::RegionLimits;
 pub use crate::sync::{ContendedMutex, LockMetricsSnapshot};
 pub use blocking_pool::{
@@ -248,6 +253,14 @@ pub use builder::{
 pub use builder::{
     CallerDrivenHostServices, NativeLocalHost, RuntimePumpError, RuntimePumpOutcome,
     RuntimePumpReport,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use per_core::{
+    AffinityOutcome, AffinityPolicy, CoreId, CorePlacement, PerCoreBuildError, PerCoreBuilder,
+    PerCoreConfig, PerCoreCx, PerCoreExecutor, PerCoreHandle, PerCoreJoinFuture,
+    PerCoreLockTraces, PerCoreObligation, PerCoreShutdownOutcome, PerCoreShutdownReport,
+    PerCoreSpawnError, PerCoreTaskHandle, PerCoreWakeOutcome, SpawnLockTrace, WakeLockTrace,
+    WorkerPlacementReport, WorkerShutdownReport, available_affinity_cores,
 };
 pub use cache::{
     ArtifactCache, ArtifactCacheConfig, ArtifactMemoryPressureSnapshot, ArtifactMetadata,

@@ -1,0 +1,10 @@
+[package]
+name = "ucr03-per-core-consumer"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+asupersync = { path = "../../..", default-features = false, features = ["runtime-core", "native-runtime", "lock-metrics"] }
