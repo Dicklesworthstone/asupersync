@@ -477,7 +477,9 @@ impl RuntimeHostServices for RecordingNativeHostServices {
     fn kind(&self) -> RuntimeHostServicesKind {
         RuntimeHostServicesKind::NativeStdThread
     }
+}
 
+impl sealed_host_services::RuntimeHostServicesInternal for RecordingNativeHostServices {
     fn spawn_workers(
         &self,
         runtime: &Arc<RuntimeInner>,
@@ -531,7 +533,9 @@ impl RuntimeHostServices for CoordinatedDeadlineMonitorHostServices {
     fn kind(&self) -> RuntimeHostServicesKind {
         RuntimeHostServicesKind::NativeStdThread
     }
+}
 
+impl sealed_host_services::RuntimeHostServicesInternal for CoordinatedDeadlineMonitorHostServices {
     fn spawn_workers(
         &self,
         _runtime: &Arc<RuntimeInner>,

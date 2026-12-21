@@ -313,12 +313,14 @@ impl Events {
         self.inner.clear();
     }
 
-    /// Pushes an event.
+    /// Pushes an event into the poll batch buffer.
     ///
-    /// The container will grow if necessary. Capacity limits should be enforced
-    /// by the reactor's poll batch size, not by dropping events here (which
-    /// would be fatal for edge-triggered notifications).
-    pub(crate) fn push(&mut self, event: Event) {
+    /// External [`Reactor`] implementations call this inside [`Reactor::poll`]
+    /// to report ready or completed tokens to [`IoDriver`](super::IoDriver).
+    /// The container grows if necessary; capacity limits should be enforced by
+    /// the reactor's poll batch size rather than dropping events here (which
+    /// would lose edge-triggered notifications).
+    pub fn push(&mut self, event: Event) {
         self.inner.push(event);
         // Track the logical poll batch capacity requested by the caller, not
         // SmallVec's inline backing capacity. Grow only when retained events

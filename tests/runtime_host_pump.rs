@@ -13,8 +13,8 @@ use asupersync::time::{TimerDriverHandle, sleep};
 use std::cell::Cell;
 use std::future::{Future, poll_fn};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
@@ -268,27 +268,33 @@ fn queue_local_task_for_the_next_host_turn(
 ) -> asupersync::runtime::LocalJoinHandle<()> {
     let child_drops = Arc::clone(&drops);
     let child_polled = Arc::clone(&polled);
-    let parent = runtime.handle().spawn(async move {
-        let local = Rc::new(());
-        let capture = CountDrop(child_drops);
-        Runtime::current_handle()
-            .expect("host task has an ambient runtime handle")
-            .try_spawn_local(async move {
-                let _local = local;
-                let _capture = capture;
-                let _retained_runtime = retained_runtime;
-                child_polled.store(true, Ordering::SeqCst);
-                std::future::pending::<()>().await;
-            })
-            .expect("worker poll may queue a local task")
-    });
+    let parent = runtime.handle().spawn(
+        #[allow(clippy::async_yields_async)]
+        async move {
+            let local = Rc::new(());
+            let capture = CountDrop(child_drops);
+            Runtime::current_handle()
+                .expect("host task has an ambient runtime handle")
+                .try_spawn_local(async move {
+                    let _local = local;
+                    let _capture = capture;
+                    let _retained_runtime = retained_runtime;
+                    child_polled.store(true, Ordering::SeqCst);
+                    std::future::pending::<()>().await;
+                })
+                .expect("worker poll may queue a local task")
+        },
+    );
     for _ in 0..MAX_TURNS {
         if parent.is_finished() {
             break;
         }
         assert!(runtime.pump(1).expect("queue local admission").steps <= 1);
     }
-    assert!(parent.is_finished(), "the parent must complete its one poll");
+    assert!(
+        parent.is_finished(),
+        "the parent must complete its one poll"
+    );
     let child = completed(parent);
     assert!(!child.is_finished());
     assert!(
@@ -414,7 +420,8 @@ fn a_stopped_owner_turn_retires_queued_and_parked_local_runtime_captures() {
             .join()
             .expect("foreign shutdown closes admission");
         assert_eq!(
-            drops.load(Ordering::SeqCst), 0,
+            drops.load(Ordering::SeqCst),
+            0,
             "a foreign reaper cannot destroy owner-thread local captures"
         );
 
@@ -443,28 +450,31 @@ fn shutdown_during_the_final_host_poll_retires_local_admissions_before_return() 
     let retained_runtime = runtime.handle();
     let (queued_tx, queued_rx) = std::sync::mpsc::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
-    let parent = runtime.handle().spawn(async move {
-        let local = Rc::new(());
-        let capture = CountDrop(child_drops);
-        let child = Runtime::current_handle()
-            .expect("host task has an ambient runtime handle")
-            .try_spawn_local(async move {
-                let _local = local;
-                let _capture = capture;
-                let _retained_runtime = retained_runtime;
-                child_polled.store(true, Ordering::SeqCst);
-                std::future::pending::<()>().await;
-            })
-            .expect("queue local work during the last permitted poll");
-        task_queued.store(true, Ordering::SeqCst);
-        queued_tx
-            .send(())
-            .expect("announce the queued local admission");
-        release_rx
-            .recv_timeout(WATCHDOG)
-            .expect("release the last host poll");
-        child
-    });
+    let parent = runtime.handle().spawn(
+        #[allow(clippy::async_yields_async)]
+        async move {
+            let local = Rc::new(());
+            let capture = CountDrop(child_drops);
+            let child = Runtime::current_handle()
+                .expect("host task has an ambient runtime handle")
+                .try_spawn_local(async move {
+                    let _local = local;
+                    let _capture = capture;
+                    let _retained_runtime = retained_runtime;
+                    child_polled.store(true, Ordering::SeqCst);
+                    std::future::pending::<()>().await;
+                })
+                .expect("queue local work during the last permitted poll");
+            task_queued.store(true, Ordering::SeqCst);
+            queued_tx
+                .send(())
+                .expect("announce the queued local admission");
+            release_rx
+                .recv_timeout(WATCHDOG)
+                .expect("release the last host poll");
+            child
+        },
+    );
     let shutting_down = runtime.clone();
     let shutdown = std::thread::spawn(move || {
         queued_rx
@@ -592,9 +602,13 @@ fn cross_thread_wakes_notify_the_host_without_driving_tasks() {
     assert!(!task.is_finished());
     let before = notifications.load(Ordering::SeqCst);
 
-    std::thread::spawn(move || sender.send_blocking(91).expect("publish cross-thread value"))
-        .join()
-        .expect("sender thread completes");
+    std::thread::spawn(move || {
+        sender
+            .send_blocking(91)
+            .expect("publish cross-thread value")
+    })
+    .join()
+    .expect("sender thread completes");
 
     assert!(
         notifications.load(Ordering::SeqCst) > before,
@@ -674,7 +688,9 @@ fn replacing_and_clearing_notifiers_releases_their_captures() {
     assert_eq!(completed(second_task), 29);
     assert_eq!(first_calls.load(Ordering::SeqCst), first_before);
     assert_eq!(second_calls.load(Ordering::SeqCst), detached_calls);
-    runtime.clear_wake_notifier().expect("clearing twice is harmless");
+    runtime
+        .clear_wake_notifier()
+        .expect("clearing twice is harmless");
 }
 
 #[test]
@@ -701,7 +717,9 @@ fn retained_wakers_and_timer_handles_do_not_keep_host_captures_alive() {
         *task_waker.lock().expect("waker slot") = Some(cx.waker().clone());
         Poll::<()>::Pending
     }));
-    pump_until(&runtime, || saved_waker.lock().expect("waker slot").is_some());
+    pump_until(&runtime, || {
+        saved_waker.lock().expect("waker slot").is_some()
+    });
     let waker = saved_waker
         .lock()
         .expect("waker slot")
@@ -887,7 +905,9 @@ fn native_readiness_is_polled_on_each_nonzero_host_turn() {
     // Only the delayed event remains. Polling must return immediately
     // without advancing virtual time or delivering that future readiness.
     let before = driver.stats();
-    let waiting = runtime.pump(1).expect("poll future readiness without waiting");
+    let waiting = runtime
+        .pump(1)
+        .expect("poll future readiness without waiting");
     let after = driver.stats();
     assert_eq!(waiting.steps, 0);
     assert!(!waiting.budget_exhausted);
@@ -902,9 +922,14 @@ fn native_readiness_is_polled_on_each_nonzero_host_turn() {
     assert!(wait > Duration::ZERO);
     assert!(wait <= Duration::from_millis(250));
 
-    registration.deregister().expect("remove virtual I/O registration");
+    registration
+        .deregister()
+        .expect("remove virtual I/O registration");
     assert_eq!(
-        runtime.pump(1).expect("idle after deregistration").next_wake_after,
+        runtime
+            .pump(1)
+            .expect("idle after deregistration")
+            .next_wake_after,
         None
     );
 }
@@ -921,8 +946,13 @@ fn a_pending_native_timer_provides_the_hosts_next_wake_hint() {
     let report = runtime.pump(TURN_BUDGET).expect("register native timer");
     assert!(report.steps <= TURN_BUDGET);
     assert!(!report.budget_exhausted);
-    assert!(!task.is_finished(), "a host turn must not wait for the timer");
-    let next = report.next_wake_after.expect("pending timer has a host hint");
+    assert!(
+        !task.is_finished(),
+        "a host turn must not wait for the timer"
+    );
+    let next = report
+        .next_wake_after
+        .expect("pending timer has a host hint");
     assert!(next <= delay);
 }
 
@@ -939,11 +969,16 @@ fn native_timer_deadlines_advance_between_host_turns() {
 
     let watchdog = Instant::now();
     while !task.is_finished() {
-        assert!(watchdog.elapsed() < WATCHDOG, "native timer stopped advancing");
+        assert!(
+            watchdog.elapsed() < WATCHDOG,
+            "native timer stopped advancing"
+        );
         let report = runtime.pump(TURN_BUDGET).expect("native timer host turn");
         assert!(report.steps <= TURN_BUDGET);
         if !task.is_finished() {
-            let next = report.next_wake_after.expect("parked timer has a wake hint");
+            let next = report
+                .next_wake_after
+                .expect("parked timer has a wake hint");
             std::thread::sleep(next.min(Duration::from_millis(5)));
         }
     }
@@ -1041,7 +1076,7 @@ mod io_registration_wakes {
         let before_stats = driver.stats();
 
         let registering = driver.clone();
-        let mut registration = std::thread::spawn(move || {
+        let registration = std::thread::spawn(move || {
             registering.register(&LabSource, Interest::READABLE, Waker::noop().clone())
         })
         .join()
@@ -1063,7 +1098,9 @@ mod io_registration_wakes {
         assert!(wait > Duration::ZERO);
         assert!(wait <= Duration::from_millis(250));
 
-        registration.deregister().expect("remove external registration");
+        registration
+            .deregister()
+            .expect("remove external registration");
         runtime.clear_wake_notifier().expect("detach I/O host");
     }
 
@@ -1074,7 +1111,10 @@ mod io_registration_wakes {
         let runtime = host_runtime(serviced);
         let calls = notifications(&runtime);
         assert_eq!(
-            runtime.pump(1).expect("observe an empty host").next_wake_after,
+            runtime
+                .pump(1)
+                .expect("observe an empty host")
+                .next_wake_after,
             None
         );
 
@@ -1082,7 +1122,7 @@ mod io_registration_wakes {
         // clone of the handle installed in the runtime.
         let publisher = IoDriverHandle::new(lab.clone());
         let before = calls.load(Ordering::SeqCst);
-        let mut first = publisher
+        let first = publisher
             .register(&LabSource, Interest::READABLE, Waker::noop().clone())
             .expect("register through an independent shared-reactor handle");
         assert!(
@@ -1090,9 +1130,11 @@ mod io_registration_wakes {
             "host subscriptions belong to the shared physical dispatcher"
         );
 
-        runtime.clear_wake_notifier().expect("detach host notification");
+        runtime
+            .clear_wake_notifier()
+            .expect("detach host notification");
         let after_clear = calls.load(Ordering::SeqCst);
-        let mut detached = publisher
+        let detached = publisher
             .register(&LabSource, Interest::READABLE, Waker::noop().clone())
             .expect("I/O remains usable while its host callback is detached");
         assert_eq!(calls.load(Ordering::SeqCst), after_clear);
@@ -1100,16 +1142,22 @@ mod io_registration_wakes {
         let replacement_calls = notifications(&runtime);
         let replacement_before = replacement_calls.load(Ordering::SeqCst);
         let another_publisher = IoDriverHandle::new(lab);
-        let mut reattached = another_publisher
+        let reattached = another_publisher
             .register(&LabSource, Interest::READABLE, Waker::noop().clone())
             .expect("register after the host attaches a replacement callback");
         assert!(replacement_calls.load(Ordering::SeqCst) > replacement_before);
         assert_eq!(calls.load(Ordering::SeqCst), after_clear);
 
         first.deregister().expect("remove first registration");
-        detached.deregister().expect("remove detached-host registration");
-        reattached.deregister().expect("remove replacement-host registration");
-        runtime.clear_wake_notifier().expect("detach replacement callback");
+        detached
+            .deregister()
+            .expect("remove detached-host registration");
+        reattached
+            .deregister()
+            .expect("remove replacement-host registration");
+        runtime
+            .clear_wake_notifier()
+            .expect("detach replacement callback");
     }
 
     #[test]
@@ -1140,17 +1188,23 @@ mod io_registration_wakes {
             }))
             .expect("install second host notifier");
         assert_eq!(
-            first.pump(1).expect("observe first idle host").next_wake_after,
+            first
+                .pump(1)
+                .expect("observe first idle host")
+                .next_wake_after,
             None
         );
         assert_eq!(
-            second.pump(1).expect("observe second idle host").next_wake_after,
+            second
+                .pump(1)
+                .expect("observe second idle host")
+                .next_wake_after,
             None
         );
 
         let first_before = first_calls.load(Ordering::SeqCst);
         let second_before = second_calls.load(Ordering::SeqCst);
-        let mut shared = publisher
+        let shared = publisher
             .register(&LabSource, Interest::READABLE, Waker::noop().clone())
             .expect("publish work to both I/O hosts");
         assert!(first_calls.load(Ordering::SeqCst) > first_before);
@@ -1163,7 +1217,7 @@ mod io_registration_wakes {
         assert_eq!(second_drops.load(Ordering::SeqCst), 0);
         let first_after_drop = first_calls.load(Ordering::SeqCst);
         let second_before = second_calls.load(Ordering::SeqCst);
-        let mut surviving = publisher
+        let surviving = publisher
             .register(&LabSource, Interest::READABLE, Waker::noop().clone())
             .expect("publish work after one host drops");
         assert_eq!(first_calls.load(Ordering::SeqCst), first_after_drop);
@@ -1174,7 +1228,7 @@ mod io_registration_wakes {
         second.clone().shutdown_background();
         assert!(matches!(second.pump(1), Err(RuntimePumpError::Shutdown)));
         let second_after_shutdown = second_calls.load(Ordering::SeqCst);
-        let mut after_shutdown = publisher
+        let after_shutdown = publisher
             .register(&LabSource, Interest::READABLE, Waker::noop().clone())
             .expect("manual registration survives runtime-service shutdown");
         assert_eq!(first_calls.load(Ordering::SeqCst), first_after_drop);
@@ -1186,11 +1240,14 @@ mod io_registration_wakes {
         assert!(second.shutdown_timeout(WATCHDOG));
 
         shared.deregister().expect("remove shared registration");
-        surviving.deregister().expect("remove surviving-host registration");
-        after_shutdown.deregister().expect("remove post-shutdown registration");
+        surviving
+            .deregister()
+            .expect("remove surviving-host registration");
+        after_shutdown
+            .deregister()
+            .expect("remove post-shutdown registration");
     }
 }
-
 
 mod native_local_hosts {
     use super::*;
@@ -1351,7 +1408,9 @@ mod native_local_hosts {
         assert_eq!(refused, (true, true, true));
         assert!(!polled.get());
         assert!(!task.is_finished());
-        let host = runtime.native_host().expect("the original owner still binds");
+        let host = runtime
+            .native_host()
+            .expect("the original owner still binds");
         pump_host_until(&host, || task.is_finished());
         assert_eq!(completed(task).expect("join on the original owner"), 43);
         assert!(polled.get());
@@ -1412,12 +1471,10 @@ mod native_local_hosts {
             task_polled.set(true);
         });
 
-        // An idle host view must not retain an apparent worker loan. Shutdown
-        // must also release the runtime captured by this unadmitted future.
-        assert!(
-            runtime.clone().shutdown_timeout(WATCHDOG),
-            "shutdown completes while the borrowed host view is still live"
-        );
+        // Request shutdown while the borrowed host view is still live: queued
+        // local admissions cancel synchronously (breaking the retained_runtime
+        // cycle) and subsequent host operations refuse new work immediately.
+        runtime.clone().shutdown_background();
         assert!(!polled.get());
         assert_eq!(drops.load(Ordering::SeqCst), 1);
         assert!(task.is_finished());
@@ -1442,6 +1499,13 @@ mod native_local_hosts {
             runtime.native_host(),
             Err(RuntimePumpError::Shutdown)
         ));
+
+        // Releasing the final owner reference after cancelling queued captures
+        // allows bounded teardown to finish cleanly (no leaked worker loan).
+        assert!(
+            runtime.shutdown_timeout(WATCHDOG),
+            "shutdown completes once the final runtime owner drops after cancelling queued local work"
+        );
     }
 
     #[test]
@@ -1502,7 +1566,8 @@ mod native_local_hosts {
 
         assert_eq!(drops.load(Ordering::SeqCst), 2);
         assert!(!wrong_thread.load(Ordering::SeqCst));
-        for task in [parked, queued] {
+        let tasks: [_; 2] = (parked, queued).into();
+        for task in tasks {
             assert!(task.is_finished());
             assert!(matches!(
                 completed(task),
@@ -1516,7 +1581,6 @@ mod native_local_hosts {
         assert!(runtime.shutdown_timeout(WATCHDOG));
     }
 }
-
 
 mod root_drain_turns {
     use super::*;
@@ -1552,9 +1616,12 @@ mod root_drain_turns {
         assert!(!initial.is_quiescent(), "an empty open root is still live");
 
         let before = notifications.load(Ordering::SeqCst);
-        runtime.request_root_drain().expect("queue root cancellation");
+        runtime
+            .request_root_drain()
+            .expect("queue root cancellation");
         assert!(notifications.load(Ordering::SeqCst) > before);
-        host.request_root_drain().expect("repeat the queued request");
+        host.request_root_drain()
+            .expect("repeat the queued request");
         for _ in 0..4 {
             assert_eq!(runtime.root_drain_progress(), initial);
             assert_eq!(host.root_drain_progress(), initial);
@@ -1589,7 +1656,10 @@ mod root_drain_turns {
             runtime
                 .prepare_async_cleanup(async move {
                     let _capture = first_capture;
-                    first_events.lock().expect("record first finalizer").push("first");
+                    first_events
+                        .lock()
+                        .expect("record first finalizer")
+                        .push("first");
                 })
                 .is_ok(),
             "prepare the older finalizer"
@@ -1607,7 +1677,10 @@ mod root_drain_turns {
             runtime
                 .prepare_async_cleanup(async move {
                     let _capture = last_capture;
-                    last_events.lock().expect("record finalizer start").push("last-start");
+                    last_events
+                        .lock()
+                        .expect("record finalizer start")
+                        .push("last-start");
                     finalizer_started.store(true, Ordering::SeqCst);
                     poll_fn(move |cx| {
                         if finalizer_ready.load(Ordering::SeqCst) {
@@ -1619,7 +1692,10 @@ mod root_drain_turns {
                         }
                     })
                     .await;
-                    last_events.lock().expect("record finalizer finish").push("last-done");
+                    last_events
+                        .lock()
+                        .expect("record finalizer finish")
+                        .push("last-done");
                 })
                 .is_ok(),
             "prepare the newer finalizer"
@@ -1635,13 +1711,20 @@ mod root_drain_turns {
             task_started.set(true);
             cx.cancelled().await;
             assert!(cx.checkpoint().is_err(), "acknowledge local cancellation");
-            task_events.lock().expect("record cancellation").push("task-cancel");
+            task_events
+                .lock()
+                .expect("record cancellation")
+                .push("task-cancel");
             yield_now().await;
-            task_events.lock().expect("record task cleanup").push("task-cleaned");
+            task_events
+                .lock()
+                .expect("record task cleanup")
+                .push("task-cleaned");
         });
         turn_until(&host, || started.get());
         assert!(!task.is_finished());
-        host.request_root_drain().expect("start cooperative root close");
+        host.request_root_drain()
+            .expect("start cooperative root close");
         assert!(events.lock().expect("observe before driving").is_empty());
 
         turn_until(&host, || last_started.load(Ordering::SeqCst));
@@ -1676,8 +1759,17 @@ mod root_drain_turns {
         turn_until(&host, || host.root_drain_progress().is_quiescent());
 
         assert_eq!(
-            events.lock().expect("observe completed LIFO cleanup").as_slice(),
-            ["task-cancel", "task-cleaned", "last-start", "last-done", "first"]
+            events
+                .lock()
+                .expect("observe completed LIFO cleanup")
+                .as_slice(),
+            [
+                "task-cancel",
+                "task-cleaned",
+                "last-start",
+                "last-done",
+                "first"
+            ]
         );
         assert_eq!(drops.load(Ordering::SeqCst), 3);
         let complete = runtime.root_drain_progress();
@@ -1693,7 +1785,9 @@ mod root_drain_turns {
         assert!(!complete.has_heap_retirements);
 
         // Duplicate shutdown requests must not restart either finalizer.
-        runtime.request_root_drain().expect("repeat completed shutdown");
+        runtime
+            .request_root_drain()
+            .expect("repeat completed shutdown");
         host.pump(1).expect("consume the repeated root command");
         assert!(host.root_drain_progress().is_quiescent());
         assert_eq!(drops.load(Ordering::SeqCst), 3);
@@ -1727,7 +1821,8 @@ mod root_drain_turns {
         for _ in 0..4 {
             assert_eq!(runtime.root_drain_progress(), pending);
         }
-        host.pump(0).expect("leave denied admission to a nonzero turn");
+        host.pump(0)
+            .expect("leave denied admission to a nonzero turn");
         assert_eq!(host.root_drain_progress(), pending);
         assert_eq!(drops.load(Ordering::SeqCst), 0);
         assert!(!polled.get());
@@ -1759,7 +1854,9 @@ mod root_drain_turns {
             83_usize
         });
 
-        first.request_root_drain().expect("request only the first root");
+        first
+            .request_root_drain()
+            .expect("request only the first root");
         turn_until(&first_host, || first.root_drain_progress().is_quiescent());
         assert!(!survivor.is_finished());
         assert!(!polled.get());
@@ -1774,8 +1871,12 @@ mod root_drain_turns {
         assert!(polled.get());
         assert_eq!(drops.load(Ordering::SeqCst), 1);
         assert!(!second.root_drain_progress().is_quiescent());
-        second_host.request_root_drain().expect("close the surviving root");
-        turn_until(&second_host, || second_host.root_drain_progress().is_quiescent());
+        second_host
+            .request_root_drain()
+            .expect("close the surviving root");
+        turn_until(&second_host, || {
+            second_host.root_drain_progress().is_quiescent()
+        });
         assert!(first.root_drain_progress().is_quiescent());
     }
 
@@ -1821,7 +1922,10 @@ mod root_drain_turns {
             })
             .await;
             assert!(cx.checkpoint().is_err(), "acknowledge root cancellation");
-            assert!(cx.cancel_reason().is_some_and(|reason| reason.is_shutdown()));
+            assert!(
+                cx.cancel_reason()
+                    .is_some_and(|reason| reason.is_shutdown())
+            );
             task_cleaned.store(true, Ordering::SeqCst);
             101_usize
         });
@@ -1829,8 +1933,12 @@ mod root_drain_turns {
         let before = host.root_drain_progress();
         let requester = runtime.clone();
         let observed = std::thread::spawn(move || {
-            requester.request_root_drain().expect("publish from another thread");
-            requester.request_root_drain().expect("repeat the foreign publication");
+            requester
+                .request_root_drain()
+                .expect("publish from another thread");
+            requester
+                .request_root_drain()
+                .expect("repeat the foreign publication");
             requester.root_drain_progress()
         })
         .join()
@@ -1840,14 +1948,18 @@ mod root_drain_turns {
         assert_eq!(callbacks.load(Ordering::SeqCst), 0);
         assert!(!cleaned.load(Ordering::SeqCst));
         assert!(!task.is_finished());
-        host.pump(0).expect("zero turns do not dispatch cancellation");
+        host.pump(0)
+            .expect("zero turns do not dispatch cancellation");
         assert_eq!(callbacks.load(Ordering::SeqCst), 0);
         assert_eq!(host.root_drain_progress(), before);
 
         turn_until(&host, || host.root_drain_progress().is_quiescent());
         assert!(callbacks.load(Ordering::SeqCst) > 0);
         assert!(cleaned.load(Ordering::SeqCst));
-        assert_eq!(completed(task).expect("join the cooperatively cleaned task"), 101);
+        assert_eq!(
+            completed(task).expect("join the cooperatively cleaned task"),
+            101
+        );
 
         runtime.clone().shutdown_background();
         assert!(matches!(

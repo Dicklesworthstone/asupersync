@@ -229,19 +229,26 @@ pub use builder::{
     BrowserRuntimeSelectionResult, BrowserServiceWorkerBrokerSupportDiagnostics,
     BrowserServiceWorkerBrokerSupportReason, BrowserSharedWorkerCoordinatorSupportDiagnostics,
     BrowserSharedWorkerCoordinatorSupportReason, BrowserWorkerFallbackTarget, BrowserWorkerPump,
-    CheckedJoinHandle, DeadlineMonitoringBuilder, JoinHandle, LocalJoinHandle, PumpDrainOutcome,
-    RootDrainOutcome, RootDrainProgress, RootDrainReport, Runtime, RuntimeBuilder, RuntimeHandle,
+    CheckedJoinHandle, DeadlineMonitoringBuilder, JoinHandle, LocalJoinHandle,
+    NativeThreadHostServices, PumpDrainOutcome, RootDrainOutcome, RootDrainProgress,
+    RootDrainReport, Runtime, RuntimeBuilder, RuntimeHandle, RuntimeHostServices,
+    RuntimeHostServicesKind, RuntimeWorkerOwnership,
 };
 #[cfg(not(feature = "full-runtime"))]
 pub use builder::{
     BrowserHostServices, BrowserServiceWorkerBrokerSupportDiagnostics,
     BrowserServiceWorkerBrokerSupportReason, BrowserSharedWorkerCoordinatorSupportDiagnostics,
     BrowserSharedWorkerCoordinatorSupportReason, BrowserWorkerFallbackTarget, BrowserWorkerPump,
-    CheckedJoinHandle, DeadlineMonitoringBuilder, JoinHandle, LocalJoinHandle, PumpDrainOutcome,
-    RootDrainOutcome, RootDrainProgress, RootDrainReport, Runtime, RuntimeBuilder, RuntimeHandle,
+    CheckedJoinHandle, DeadlineMonitoringBuilder, JoinHandle, LocalJoinHandle,
+    NativeThreadHostServices, PumpDrainOutcome, RootDrainOutcome, RootDrainProgress,
+    RootDrainReport, Runtime, RuntimeBuilder, RuntimeHandle, RuntimeHostServices,
+    RuntimeHostServicesKind, RuntimeWorkerOwnership,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use builder::{NativeLocalHost, RuntimePumpError, RuntimePumpReport};
+pub use builder::{
+    CallerDrivenHostServices, NativeLocalHost, RuntimePumpError, RuntimePumpOutcome,
+    RuntimePumpReport,
+};
 pub use cache::{
     ArtifactCache, ArtifactCacheConfig, ArtifactMemoryPressureSnapshot, ArtifactMetadata,
     CacheStatistics, EvictionPolicy,

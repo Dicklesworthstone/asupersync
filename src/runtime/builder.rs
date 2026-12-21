@@ -249,23 +249,64 @@ impl Drop for ScopedRuntimeHandle {
     }
 }
 
-#[allow(dead_code)] // Used on wasm32 target
+/// Identifies which host-services profile owns runtime worker execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RuntimeHostServicesKind {
+pub enum RuntimeHostServicesKind {
+    /// Standard OS worker threads managed by the runtime.
     NativeStdThread,
-    /// Native host with no thread of its own: the caller of `block_on` is the only thread that runs the worker.
+    /// Native host with no scheduler or monitoring thread of its own: the
+    /// embedding caller drives the single worker through [`Runtime::pump`],
+    /// [`NativeLocalHost::pump`], [`Runtime::block_on`], or root drain.
     NativeCallerDriven,
+    /// Browser/WASM single-worker profile driven by [`BrowserWorkerPump`].
     BrowserMicrotask,
 }
 
-#[allow(dead_code)] // Used on wasm32 target
+/// Defines which side owns execution of the runtime's scheduler worker(s).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeWorkerOwnership {
+    /// The runtime spawns and owns OS worker threads.
+    RuntimeManagedThreads,
+    /// The embedding host owns every scheduling turn on the single worker;
+    /// the runtime starts zero scheduler or monitoring threads.
+    HostCallerDriven,
+    /// [`BrowserWorkerPump`] owns the single worker and drains bounded batches.
+    BrowserMicrotaskPump,
+}
+
 impl RuntimeHostServicesKind {
-    const fn as_str(self) -> &'static str {
+    /// Stable lowercase identifier for diagnostics and telemetry.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::NativeStdThread => "native-std-thread",
             Self::NativeCallerDriven => "native-caller-driven",
             Self::BrowserMicrotask => "browser-microtask",
         }
+    }
+
+    /// Returns which side owns worker execution for this host-services profile.
+    #[must_use]
+    pub const fn worker_ownership(self) -> RuntimeWorkerOwnership {
+        match self {
+            Self::NativeStdThread => RuntimeWorkerOwnership::RuntimeManagedThreads,
+            Self::NativeCallerDriven => RuntimeWorkerOwnership::HostCallerDriven,
+            Self::BrowserMicrotask => RuntimeWorkerOwnership::BrowserMicrotaskPump,
+        }
+    }
+
+    /// Whether this profile spawns runtime-managed background worker threads.
+    #[must_use]
+    pub const fn starts_background_worker_threads(self) -> bool {
+        matches!(self, Self::NativeStdThread)
+    }
+
+    /// Whether runtimes built with this profile accept bounded native host
+    /// turns via [`Runtime::pump`], [`Runtime::pump_step`], and
+    /// [`Runtime::native_host`].
+    #[must_use]
+    pub const fn supports_native_pump(self) -> bool {
+        matches!(self, Self::NativeCallerDriven)
     }
 }
 
@@ -328,48 +369,105 @@ fn wait_for_deadline_monitor_tick(
     }
 }
 
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-trait RuntimeHostServices: Send + Sync {
+#[allow(private_interfaces)]
+mod sealed_host_services {
+    use super::{
+        BrowserHostServicesContract, DeadlineMonitorHostService, RuntimeConfig, RuntimeInner,
+        RuntimeState, ThreeLaneWorker,
+    };
+    use std::io;
+    use std::sync::Arc;
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub trait RuntimeHostServicesInternal: Send + Sync {
+        fn browser_contract(&self) -> BrowserHostServicesContract {
+            BrowserHostServicesContract::V1
+        }
+
+        fn spawn_workers(
+            &self,
+            runtime: &Arc<RuntimeInner>,
+            workers: Vec<ThreeLaneWorker>,
+        ) -> io::Result<Vec<std::thread::JoinHandle<()>>>;
+
+        /// E1.2 subsystem 3d (E1.1 row B01): `dispatch_task_table` is the
+        /// scheduler's external shard-A table when the runtime dispatches
+        /// against one; the monitor must snapshot deadlines from the table the
+        /// workers actually run, in addition to the embedded table.
+        fn start_deadline_monitor(
+            &self,
+            config: &RuntimeConfig,
+            state: &Arc<crate::sync::ContendedMutex<RuntimeState>>,
+            dispatch_task_table: Option<
+                Arc<crate::sync::ContendedMutex<crate::runtime::TaskTable>>,
+            >,
+        ) -> DeadlineMonitorHostService;
+    }
+}
+
+/// Stable public host-services contract governing worker ownership and
+/// startup topology for [`RuntimeBuilder::host_services`].
+///
+/// The three built-in implementations express the runtime's explicit ownership
+/// boundary:
+/// - [`NativeThreadHostServices`]: the runtime owns OS worker threads and
+///   optional background monitors (`RuntimeWorkerOwnership::RuntimeManagedThreads`).
+/// - [`CallerDrivenHostServices`] (native targets): the embedding host owns
+///   all execution turns of the single worker (`RuntimeWorkerOwnership::HostCallerDriven`).
+///   The host injects virtual or wall clocks via [`RuntimeBuilder::with_timer_driver`],
+///   custom or platform I/O completion/readiness via [`RuntimeBuilder::with_reactor`]
+///   or [`RuntimeBuilder::with_io_driver`], and wake notification latches via
+///   [`Runtime::set_wake_notifier`], then advances work explicitly through
+///   [`Runtime::pump`], [`Runtime::pump_step`], or [`NativeLocalHost`].
+/// - [`BrowserHostServices`]: [`BrowserWorkerPump`] owns the single worker for
+///   bounded microtask turns (`RuntimeWorkerOwnership::BrowserMicrotaskPump`).
+///
+/// This trait is sealed so internal worker bootstrap types can evolve without
+/// breaking downstream embedders.
+#[allow(private_bounds)]
+pub trait RuntimeHostServices:
+    sealed_host_services::RuntimeHostServicesInternal + Send + Sync
+{
+    /// Returns the host-services profile kind.
     fn kind(&self) -> RuntimeHostServicesKind;
 
-    fn browser_contract(&self) -> BrowserHostServicesContract {
-        BrowserHostServicesContract::V1
+    /// Returns which side owns worker execution under this profile.
+    fn worker_ownership(&self) -> RuntimeWorkerOwnership {
+        self.kind().worker_ownership()
     }
 
+    /// Returns `true` if this profile spawns runtime-managed worker threads.
+    fn starts_background_worker_threads(&self) -> bool {
+        self.kind().starts_background_worker_threads()
+    }
+
+    /// Returns `true` if runtimes constructed with this profile support
+    /// [`Runtime::pump`], [`Runtime::pump_step`], and [`Runtime::native_host`].
+    fn supports_native_pump(&self) -> bool {
+        self.kind().supports_native_pump()
+    }
+
+    /// Returns the browser worker pump if this profile is browser-driven.
     fn browser_pump(&self) -> Option<Arc<BrowserWorkerPump>> {
         None
     }
-
-    fn spawn_workers(
-        &self,
-        runtime: &Arc<RuntimeInner>,
-        workers: Vec<ThreeLaneWorker>,
-    ) -> io::Result<Vec<std::thread::JoinHandle<()>>>;
-
-    /// E1.2 subsystem 3d (E1.1 row B01): `dispatch_task_table` is the
-    /// scheduler's external shard-A table when the runtime dispatches
-    /// against one; the monitor must snapshot deadlines from the table the
-    /// workers actually run, in addition to the embedded table.
-    fn start_deadline_monitor(
-        &self,
-        config: &RuntimeConfig,
-        state: &Arc<crate::sync::ContendedMutex<RuntimeState>>,
-        dispatch_task_table: Option<Arc<crate::sync::ContendedMutex<crate::runtime::TaskTable>>>,
-    ) -> DeadlineMonitorHostService;
 }
 
-#[derive(Default)]
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-struct NativeThreadHostServices;
+/// Standard OS-thread host services: the runtime spawns and manages worker
+/// threads and optional deadline monitoring.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NativeThreadHostServices;
 
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 impl NativeThreadHostServices {
-    const fn new() -> Self {
+    /// Creates the default OS-thread host services implementation.
+    #[must_use]
+    pub const fn new() -> Self {
         Self
     }
 
     // Match the blocking pool's hook policy: a callback panic must not retire
     // the worker before task dispatch or interrupt its normal shutdown.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     fn run_thread_hook(callback: &(dyn Fn() + Send + Sync)) {
         if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(callback))
             && let Err(secondary) =
@@ -525,7 +623,10 @@ impl RuntimeHostServices for NativeThreadHostServices {
     fn kind(&self) -> RuntimeHostServicesKind {
         RuntimeHostServicesKind::NativeStdThread
     }
+}
 
+#[allow(private_interfaces)]
+impl sealed_host_services::RuntimeHostServicesInternal for NativeThreadHostServices {
     fn spawn_workers(
         &self,
         runtime: &Arc<RuntimeInner>,
@@ -546,20 +647,40 @@ impl RuntimeHostServices for NativeThreadHostServices {
 
 /// Host services of the caller-driven topology: they start no scheduler or helper thread.
 ///
-/// The runtime's one worker is handed to the current-thread driver and stays there, so it runs only on a thread that
-/// is inside `block_on` or a root drain, and the deadline monitor is never started. `on_thread_start` and
-/// `on_thread_stop` belong to worker threads, so they would never run here; [`refuse_caller_driven_thread_config`]
-/// refuses them (and the other thread-starting options) when the runtime is built. The separately configured
-/// blocking pool keeps its own admission and thread policy; `LegacyProfile::caller_driven` forbids it.
+/// The embedding host owns all execution cadence of the single worker via
+/// [`Runtime::pump`], [`Runtime::pump_step`], [`NativeLocalHost`], `block_on`,
+/// or root drain. The runtime's one worker is handed to the current-thread
+/// driver and stays there; the deadline monitor is never started. Pair with
+/// `worker_threads(1)` (or use [`RuntimeBuilder::caller_driven`]). Incompatible
+/// options (`worker_threads > 1`, `background_io_driver`, deadline monitor,
+/// resource sampling, `on_thread_start`, `on_thread_stop`) are refused at build
+/// time. Configure blocking-pool admission explicitly with
+/// [`RuntimeBuilder::blocking_admission_policy`] (for example
+/// [`BlockingAdmissionPolicy::Forbidden`]) when no blocking worker threads may
+/// start either.
 #[cfg(not(target_arch = "wasm32"))]
-struct CallerDrivenHostServices;
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CallerDrivenHostServices;
+
+#[cfg(not(target_arch = "wasm32"))]
+impl CallerDrivenHostServices {
+    /// Creates the caller-driven host services implementation.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 impl RuntimeHostServices for CallerDrivenHostServices {
     fn kind(&self) -> RuntimeHostServicesKind {
         RuntimeHostServicesKind::NativeCallerDriven
     }
+}
 
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(private_interfaces)]
+impl sealed_host_services::RuntimeHostServicesInternal for CallerDrivenHostServices {
     fn spawn_workers(
         &self,
         runtime: &Arc<RuntimeInner>,
@@ -975,12 +1096,15 @@ impl RuntimeHostServices for BrowserHostServices {
         RuntimeHostServicesKind::BrowserMicrotask
     }
 
-    fn browser_contract(&self) -> BrowserHostServicesContract {
-        BrowserHostServicesContract::V1
-    }
-
     fn browser_pump(&self) -> Option<Arc<BrowserWorkerPump>> {
         Some(Arc::clone(&self.pump))
+    }
+}
+
+#[allow(private_interfaces)]
+impl sealed_host_services::RuntimeHostServicesInternal for BrowserHostServices {
+    fn browser_contract(&self) -> BrowserHostServicesContract {
+        BrowserHostServicesContract::V1
     }
 
     fn spawn_workers(
@@ -3067,9 +3191,22 @@ impl RuntimeBuilder {
         self
     }
 
-    /// Set the host services implementation for worker and deadline-monitor lifecycle.
+    /// Set the host services implementation governing worker ownership and
+    /// lifecycle startup.
+    ///
+    /// Built-in profiles:
+    /// - [`NativeThreadHostServices`]: runtime-managed OS worker threads.
+    /// - [`CallerDrivenHostServices`] (native): host-driven single worker with
+    ///   no runtime-spawned scheduler or monitoring thread. Pair with
+    ///   `worker_threads(1)` (or start from [`RuntimeBuilder::caller_driven`]);
+    ///   larger worker counts and helper-thread options fail closed at
+    ///   [`Self::build`].
+    /// - [`BrowserHostServices`]: single worker owned by [`BrowserWorkerPump`].
     #[must_use]
-    fn host_services(mut self, host_services: Arc<dyn RuntimeHostServices>) -> Self {
+    pub fn host_services(mut self, host_services: Arc<dyn RuntimeHostServices>) -> Self {
+        if host_services.kind() == RuntimeHostServicesKind::NativeCallerDriven {
+            self.current_thread = true;
+        }
         self.host_services = host_services;
         self
     }
@@ -4629,6 +4766,28 @@ impl RootDrainProgress {
     }
 }
 
+/// High-level scheduling classification for one bounded host pump turn.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimePumpOutcome {
+    /// No runnable task, timer expiry, admission, or lifecycle maintenance step
+    /// executed during this turn (`steps == 0 && !budget_exhausted`).
+    Idle,
+    /// One or more scheduler steps executed and runnable work drained before
+    /// reaching the caller's step allowance (`steps > 0 && !budget_exhausted`).
+    Progressed {
+        /// Number of scheduler steps executed in this turn.
+        steps: usize,
+    },
+    /// The caller's step allowance was reached (including a zero-step probe
+    /// `pump(0)`), so runnable work may still remain and the host should
+    /// schedule another turn before sleeping (`budget_exhausted == true`).
+    BudgetExhausted {
+        /// Number of scheduler steps executed before hitting the allowance.
+        steps: usize,
+    },
+}
+
 /// Observation from one bounded turn of a native caller-driven runtime.
 ///
 /// Idle is a scheduling observation, not a quiescence certificate. Parked
@@ -4657,6 +4816,33 @@ pub struct RuntimePumpReport {
     /// [`Runtime::set_wake_notifier`] and check that latch before sleeping.
     /// With a virtual clock, the host remains responsible for advancing time.
     pub next_wake_after: Option<Duration>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl RuntimePumpReport {
+    /// Classifies this turn as idle, progressed, or budget-exhausted.
+    #[must_use]
+    pub const fn outcome(&self) -> RuntimePumpOutcome {
+        if self.budget_exhausted {
+            RuntimePumpOutcome::BudgetExhausted { steps: self.steps }
+        } else if self.steps == 0 {
+            RuntimePumpOutcome::Idle
+        } else {
+            RuntimePumpOutcome::Progressed { steps: self.steps }
+        }
+    }
+
+    /// Returns `true` when zero steps ran and the turn did not exhaust its budget.
+    #[must_use]
+    pub const fn is_idle(&self) -> bool {
+        self.steps == 0 && !self.budget_exhausted
+    }
+
+    /// Returns `true` when at least one scheduler step ran during this turn.
+    #[must_use]
+    pub const fn made_progress(&self) -> bool {
+        self.steps > 0
+    }
 }
 
 /// Why a native embedding operation could not drive or configure its runtime.
@@ -4728,6 +4914,27 @@ impl NativeLocalHost<'_> {
     /// or [`RuntimePumpError::Shutdown`] after runtime shutdown.
     pub fn pump(&self, max_steps: usize) -> Result<RuntimePumpReport, RuntimePumpError> {
         self.runtime.pump(max_steps)
+    }
+
+    /// Runs a single bounded host pump step (`self.pump(1)`).
+    ///
+    /// # Errors
+    ///
+    /// Returns the same [`RuntimePumpError`] variants as [`Self::pump`].
+    pub fn pump_step(&self) -> Result<RuntimePumpReport, RuntimePumpError> {
+        self.runtime.pump_step()
+    }
+
+    /// Returns the host-services profile governing this runtime.
+    #[must_use]
+    pub fn host_services_kind(&self) -> RuntimeHostServicesKind {
+        self.runtime.host_services_kind()
+    }
+
+    /// Returns which side owns worker execution for this runtime.
+    #[must_use]
+    pub fn worker_ownership(&self) -> RuntimeWorkerOwnership {
+        self.runtime.worker_ownership()
     }
 
     /// Queues root shutdown cancellation for a subsequent host turn.
@@ -5122,6 +5329,18 @@ impl Runtime {
         RuntimeHandle::strong(Arc::clone(&self.inner))
     }
 
+    /// Returns the host-services profile that constructed this runtime.
+    #[must_use]
+    pub fn host_services_kind(&self) -> RuntimeHostServicesKind {
+        self.inner.host_services_kind
+    }
+
+    /// Returns which side owns execution of this runtime's scheduler worker(s).
+    #[must_use]
+    pub fn worker_ownership(&self) -> RuntimeWorkerOwnership {
+        self.inner.host_services_kind.worker_ownership()
+    }
+
     /// Returns the browser worker pump if this runtime was constructed with [`BrowserHostServices`].
     #[must_use]
     pub fn browser_pump(&self) -> Option<Arc<BrowserWorkerPump>> {
@@ -5298,6 +5517,22 @@ impl Runtime {
             budget_exhausted,
             next_wake_after,
         })
+    }
+
+    /// Runs a single bounded, non-parking worker pump step (`self.pump(1)`).
+    ///
+    /// A step polls native I/O readiness without waiting, processes due timers,
+    /// and executes at most one scheduler step. Inspect
+    /// [`RuntimePumpReport::outcome`] to distinguish [`RuntimePumpOutcome::Idle`]
+    /// from [`RuntimePumpOutcome::BudgetExhausted`] (one step executed, hitting
+    /// the single-step allowance).
+    ///
+    /// # Errors
+    ///
+    /// Returns the same [`RuntimePumpError`] variants as [`Self::pump`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn pump_step(&self) -> Result<RuntimePumpReport, RuntimePumpError> {
+        self.pump(1)
     }
 
     /// Installs or replaces a native caller-driven host's wake notification.
@@ -7250,6 +7485,8 @@ struct RuntimeInner {
         std::sync::OnceLock<Arc<crate::runtime::current_thread::CurrentThreadDriver>>,
     /// Browser worker pump if initialized with `BrowserHostServices`.
     browser_pump: std::sync::OnceLock<Arc<BrowserWorkerPump>>,
+    /// Host-services profile that initialized this runtime.
+    host_services_kind: RuntimeHostServicesKind,
     /// Runtime-owned callback slot for bounded native embedding turns.
     #[cfg(not(target_arch = "wasm32"))]
     native_host_wake: Option<Arc<NativeHostWake>>,
@@ -8233,6 +8470,7 @@ impl RuntimeInner {
                 shutdown_completion: Arc::new(RuntimeShutdownCompletion::new()),
                 current_thread_driver: std::sync::OnceLock::new(),
                 browser_pump: std::sync::OnceLock::new(),
+                host_services_kind: host_services.kind(),
                 #[cfg(not(target_arch = "wasm32"))]
                 native_host_wake,
             },
