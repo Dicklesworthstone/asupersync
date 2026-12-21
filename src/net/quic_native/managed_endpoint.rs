@@ -2134,6 +2134,113 @@ impl ManagedQuicEndpoint {
         self.connection_router.connection_stats()
     }
 
+    /// Get UDP endpoint packet and byte counters.
+    #[must_use]
+    pub fn udp_metrics(&self) -> Arc<crate::net::quic_native::EndpointMetrics> {
+        self.udp_endpoint.metrics()
+    }
+
+    /// Register a bounded peer route on this managed endpoint under the
+    /// endpoint's `max_connections` ceiling without starting an autonomous
+    /// background pump.
+    pub async fn register_peer_route(
+        &mut self,
+        cx: &Cx,
+        connection_id: ConnectionId,
+        peer_addr: SocketAddr,
+    ) -> Result<(), ManagedEndpointError> {
+        if cx.checkpoint().is_err() {
+            return Err(ManagedEndpointError::Cancelled);
+        }
+        if self.shutting_down {
+            return Err(ManagedEndpointError::ShuttingDown);
+        }
+        let stats = self.connection_router.connection_stats();
+        if stats.active_connections >= self.config.max_connections {
+            return Err(ManagedEndpointError::MaxConnectionsReached {
+                limit: self.config.max_connections,
+            });
+        }
+        self.connection_router
+            .create_connection(cx, connection_id, peer_addr, self.config.is_server)
+            .await
+            .map_err(Into::into)
+    }
+
+    /// Caller-driven bounded packet send through this managed endpoint's UDP
+    /// socket. Respects `Cx` cancellation and endpoint shutdown without
+    /// spawning background tasks.
+    pub async fn send_packets_batch(
+        &mut self,
+        cx: &Cx,
+        packets: &[OutgoingPacket],
+    ) -> Result<crate::net::quic_native::BatchResult, ManagedEndpointError> {
+        if cx.checkpoint().is_err() {
+            return Err(ManagedEndpointError::Cancelled);
+        }
+        if self.shutting_down {
+            return Err(ManagedEndpointError::ShuttingDown);
+        }
+        self.udp_endpoint
+            .send_batch(cx, packets)
+            .await
+            .map_err(|error| match error {
+                QuicUdpEndpointError::Cancelled => ManagedEndpointError::Cancelled,
+                other => other.into(),
+            })
+    }
+
+    /// Caller-driven bounded packet receive through this managed endpoint's
+    /// UDP socket. Respects `Cx` cancellation and `packet_batch_size`.
+    pub async fn receive_packets_batch(
+        &mut self,
+        cx: &Cx,
+        max_packets: usize,
+    ) -> Result<Vec<ReceivedPacket>, ManagedEndpointError> {
+        if cx.checkpoint().is_err() {
+            return Err(ManagedEndpointError::Cancelled);
+        }
+        if self.shutting_down {
+            return Err(ManagedEndpointError::ShuttingDown);
+        }
+        let bounded = max_packets.min(self.config.packet_batch_size);
+        self.udp_endpoint
+            .receive_batch(cx, bounded)
+            .await
+            .map_err(|error| match error {
+                QuicUdpEndpointError::Cancelled => ManagedEndpointError::Cancelled,
+                other => other.into(),
+            })
+    }
+
+    /// Non-blocking caller-driven single-turn drain of ready UDP datagrams on
+    /// this managed endpoint, bounded by `packet_batch_size`.
+    pub fn try_receive_packets_batch(
+        &mut self,
+        cx: &Cx,
+        max_packets: usize,
+    ) -> Result<Vec<ReceivedPacket>, ManagedEndpointError> {
+        if cx.checkpoint().is_err() {
+            return Err(ManagedEndpointError::Cancelled);
+        }
+        if self.shutting_down {
+            return Err(ManagedEndpointError::ShuttingDown);
+        }
+        let bounded = max_packets.min(self.config.packet_batch_size);
+        let mut task_cx = Context::from_waker(Waker::noop());
+        match self
+            .udp_endpoint
+            .poll_receive_batch(cx, &mut task_cx, bounded)
+        {
+            Poll::Pending => Ok(Vec::new()),
+            Poll::Ready(Ok(packets)) => Ok(packets),
+            Poll::Ready(Err(QuicUdpEndpointError::Cancelled)) => {
+                Err(ManagedEndpointError::Cancelled)
+            }
+            Poll::Ready(Err(other)) => Err(other.into()),
+        }
+    }
+
     /// Protected datagrams assembled and retained until UDP confirms a send.
     ///
     /// This does not count stream data or control frames still owned by a

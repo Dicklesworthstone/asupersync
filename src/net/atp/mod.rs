@@ -24,6 +24,7 @@ pub mod chunk;
 pub mod crypto;
 pub mod datagram;
 pub mod discovery;
+pub mod embedded;
 pub mod handshake;
 pub mod loss;
 pub mod object;
