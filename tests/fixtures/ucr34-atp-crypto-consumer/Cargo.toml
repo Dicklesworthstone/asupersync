@@ -1,0 +1,11 @@
+[package]
+name = "ucr34-atp-crypto-consumer"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+asupersync = { path = "../../.." }
+sha2 = "0.11"

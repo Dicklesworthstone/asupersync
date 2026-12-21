@@ -18,8 +18,10 @@ use crate::atp::manifest::{
 use crate::atp::object::ObjectKind;
 
 pub mod policy;
+pub mod transport_session;
 
 pub use policy::*;
+pub use transport_session::*;
 
 /// Encryption result with metadata for verification.
 ///
