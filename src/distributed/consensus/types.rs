@@ -77,7 +77,7 @@ impl fmt::Display for SequenceNumber {
 }
 
 /// Cryptographic digest of a message.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct MessageDigest(pub [u8; 32]);
 
 impl MessageDigest {
@@ -126,6 +126,8 @@ pub enum PhaseKind {
     ViewChange,
     /// New view phase: new primary establishes view.
     NewView,
+    /// Checkpoint phase: replicas agree on stable execution prefix.
+    Checkpoint,
 }
 
 impl fmt::Display for PhaseKind {
@@ -136,12 +138,13 @@ impl fmt::Display for PhaseKind {
             PhaseKind::Commit => write!(f, "commit"),
             PhaseKind::ViewChange => write!(f, "view-change"),
             PhaseKind::NewView => write!(f, "new-view"),
+            PhaseKind::Checkpoint => write!(f, "checkpoint"),
         }
     }
 }
 
 /// A client request to be ordered and executed.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConsensusRequest {
     /// Unique client identifier.
     pub client_id: String,
@@ -177,7 +180,7 @@ pub struct ConsensusResponse {
 }
 
 /// Batch of requests for consensus.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConsensusBatch {
     /// Requests in this batch.
     pub requests: Vec<ConsensusRequest>,
@@ -310,7 +313,7 @@ impl fmt::Display for ConsensusError {
 impl std::error::Error for ConsensusError {}
 
 /// Certificate proving a message has been validated.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageCertificate {
     /// The message digest.
     pub digest: MessageDigest,

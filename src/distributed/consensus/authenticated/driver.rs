@@ -243,6 +243,7 @@ impl<T: PbftPacketTransport, S: PbftStateMachine> AuthenticatedPbftNode<T, S> {
             outbox.clone(),
         );
         let driver = PbftExecution::new(auth.local_replica().clone(), config, transport, machine)?;
+        driver.set_transport_emits_primary_prepare(true);
         Ok(Self {
             driver,
             packets,

@@ -366,9 +366,9 @@ impl PbftAuthenticator {
                 }
                 Ok(())
             }
-            PbftMessage::ViewChange { .. } | PbftMessage::NewView { .. } => {
-                Err(PbftAuthError::UnsupportedPhase)
-            }
+            PbftMessage::ViewChange { .. }
+            | PbftMessage::NewView { .. }
+            | PbftMessage::Checkpoint { .. } => Err(PbftAuthError::UnsupportedPhase),
         }
     }
 }
