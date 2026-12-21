@@ -316,7 +316,10 @@ fn compact_census_accepts_only_its_claimed_private_bounded_intent() {
         entry.policy.compact_limits(),
     )
     .unwrap();
-    assert_eq!(std::fs::metadata(&intent).unwrap().len(), COMPACT_INTENT_BYTES);
+    assert_eq!(
+        std::fs::metadata(&intent).unwrap().len(),
+        COMPACT_INTENT_BYTES
+    );
     drop(journal);
     drop(catalog);
     assert!(Catalog::open(&path).is_ok());
@@ -355,7 +358,7 @@ fn unknown_profiles_and_retirement_profile_changes_are_refused() {
         drop(catalog);
         let mut bytes = std::fs::read(&path).unwrap();
         // Recompute the checksum so this exercises semantic validation.
-        let mut previous = bytes[48..HEADER as usize].try_into().unwrap();
+        let mut previous: [u8; 32] = bytes[48..HEADER as usize].try_into().unwrap();
         for (index, record) in bytes[HEADER as usize..]
             .chunks_mut(RECORD as usize)
             .enumerate()

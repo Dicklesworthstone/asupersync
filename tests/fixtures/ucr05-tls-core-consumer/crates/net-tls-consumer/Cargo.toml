@@ -1,0 +1,18 @@
+[package]
+name = "ucr05-net-tls-consumer"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+aes = "0.9"
+aes-gcm = "0.11"
+asupersync = { path = "../../../../..", default-features = false, features = ["tls-core"] }
+chacha20poly1305 = "0.11"
+curve25519-dalek = "5.1"
+ed25519-dalek = "3.0"
+getrandom = "0.4"
+hmac = "0.13"
+rustls = { version = "0.23.39", default-features = false, features = ["std", "tls12"] }
+rustls-pki-types = "1.14.1"
+sha2 = "0.11"

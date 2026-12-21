@@ -777,8 +777,24 @@ fn atpd_quic_config(
     })?;
     let cert_chain = load_atpd_cert_chain(cert_path)?;
     let key = load_atpd_private_key(key_path)?;
-    let tls_config = server_config(cert_chain, key, vec![ATP_QUIC_ALPN.to_vec()])
-        .map_err(|err| cli_error(format!("build QUIC server TLS config: {err:?}")))?;
+    let tls_config =
+        server_config(cert_chain, key, vec![ATP_QUIC_ALPN.to_vec()]).map_err(|err| {
+            if matches!(
+                err,
+                asupersync::net::quic_native::tls::QuicTlsError::CryptoProviderFailure {
+                    code: "server_crypto_provider_unavailable" | "crypto_provider_unavailable",
+                    ..
+                }
+            ) {
+                cli_error(format!(
+                    "build QUIC server TLS config: no rustls crypto provider available — rebuild \
+                 with `--features atpd-daemon,tls-ring` (or `--features atpd-daemon,tls`) for \
+                 host QUIC/TLS, or install a rustls CryptoProvider via `tls-core` ({err:?})"
+                ))
+            } else {
+                cli_error(format!("build QUIC server TLS config: {err:?}"))
+            }
+        })?;
 
     let base = QuicConfig {
         symbol_size: QUIC_DEFAULT_SYMBOL_SIZE,
@@ -2734,11 +2750,7 @@ struct ListenerAttached {
 impl ListenerAttached {
     /// Wake the service loop if this listener returns or unwinds unexpectedly.
     /// Per-transfer errors do not retire this guard, so they remain recoverable.
-    fn supervised(
-        mut self,
-        sender: mpsc::Sender<DaemonSignal>,
-        listener: &'static str,
-    ) -> Self {
+    fn supervised(mut self, sender: mpsc::Sender<DaemonSignal>, listener: &'static str) -> Self {
         self.exit_notification = Some((sender, listener));
         self
     }
@@ -2773,9 +2785,7 @@ impl Drop for ListenerAttached {
             }
         };
         self.shutdown.returned.notify_all();
-        if failed
-            && let Some((sender, listener)) = &self.exit_notification
-        {
+        if failed && let Some((sender, listener)) = &self.exit_notification {
             let _ = sender.send(DaemonSignal::ListenerExited(*listener));
         }
     }
@@ -3446,7 +3456,9 @@ mod tests {
             .write_all(b"GET /health HTTP/1.1\r\nhost: localhost\r\n\r\n")
             .expect("request daemon health");
         let mut response = String::new();
-        client.read_to_string(&mut response).expect("read daemon health");
+        client
+            .read_to_string(&mut response)
+            .expect("read daemon health");
         server.join().expect("diagnostics server thread");
         let (header, body) = response.split_once("\r\n\r\n").expect("HTTP response");
         assert!(header.starts_with("HTTP/1.1 503 Service Unavailable"));
@@ -3626,7 +3638,9 @@ mod tests {
             // A simultaneous stop request cannot turn an earlier fatal exit
             // into a successful daemon shutdown.
             stats.shutdown.request();
-            let error = stats.stop_and_drain(1).expect_err("listener death is fatal");
+            let error = stats
+                .stop_and_drain(1)
+                .expect_err("listener death is fatal");
             assert!(error.to_string().contains("test transfer listener"));
             assert_eq!(
                 stats.shutdown.failed_listener(),
@@ -3717,13 +3731,21 @@ mod tests {
                     .expect("fatal listener exit wakes service"),
                 DaemonSignal::ListenerExited("failed QUIC listener")
             );
-            let error = drain.finish().expect_err("daemon exits with listener failure");
+            let error = drain
+                .finish()
+                .expect_err("daemon exits with listener failure");
             assert!(cleaned.load(Ordering::Acquire));
-            assert!(pid_path.exists(), "PID remains claimed throughout the drain");
+            assert!(
+                pid_path.exists(),
+                "PID remains claimed throughout the drain"
+            );
             error
         };
         assert!(error.to_string().contains("failed QUIC listener"));
-        assert!(!pid_path.exists(), "daemon exit releases its PID after draining");
+        assert!(
+            !pid_path.exists(),
+            "daemon exit releases its PID after draining"
+        );
         assert_eq!(stats.shutdown.lock().live, 0);
         let rebound = TcpListener::bind(address).expect("drain released surviving listener port");
         drop(rebound);

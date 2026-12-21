@@ -484,6 +484,7 @@ fn tcp_compression_follows_the_flag() {
     compression_follows_the_flag(Wire::Tcp);
 }
 
+#[cfg(feature = "tls-ring")]
 #[test]
 fn quic_compression_follows_the_flag() {
     compression_follows_the_flag(Wire::Quic);

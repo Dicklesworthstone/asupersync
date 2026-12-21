@@ -1,0 +1,7 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/net-tls-consumer",
+    "crates/atp-cli-consumer",
+    "crates/g2-combined-consumer",
+]

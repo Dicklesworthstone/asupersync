@@ -1,0 +1,26 @@
+[package]
+name = "ucr05-g2-combined-consumer"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+asupersync = { path = "../../../../..", default-features = false, features = [
+    "tls-core",
+    "atp-cli",
+    "atp-local",
+    "atpd-daemon",
+    "quic",
+    "http3",
+    "service-protocols",
+    "native-runtime",
+    "proc-macros",
+] }
+ucr05-atp-cli-consumer = { path = "../atp-cli-consumer" }
+ucr05-net-tls-consumer = { path = "../net-tls-consumer" }
+
+[features]
+default = []
+# Deliberate failing-control feature for UCR-05 graph inspection: reintroduces
+# `ring` via `asupersync/tls` so the combined-graph gate proves it catches regressions.
+deliberate-ring-reintroduction = ["asupersync/tls"]

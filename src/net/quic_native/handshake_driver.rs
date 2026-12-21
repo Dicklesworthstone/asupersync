@@ -2667,6 +2667,17 @@ pub fn client_config(
     roots: Vec<CertificateDer<'static>>,
     alpn: Vec<Vec<u8>>,
 ) -> Result<Arc<ClientConfig>, QuicTlsError> {
+    client_config_with_provider(roots, alpn, None)
+}
+
+/// Build a TLS-1.3-only client config for QUIC using `explicit_provider` when
+/// supplied, or otherwise resolving the configured rustls `CryptoProvider` via
+/// [`crate::tls::resolve_crypto_provider`].
+pub fn client_config_with_provider(
+    roots: Vec<CertificateDer<'static>>,
+    alpn: Vec<Vec<u8>>,
+    explicit_provider: Option<&Arc<rustls::crypto::CryptoProvider>>,
+) -> Result<Arc<ClientConfig>, QuicTlsError> {
     let pinned_end_entities = roots.clone();
     let mut root_store = RootCertStore::empty();
     for cert in roots {
@@ -2674,7 +2685,7 @@ pub fn client_config(
             .add(cert)
             .map_err(|_| handshake_failure("client_root_add_failed"))?;
     }
-    let provider = crate::tls::resolve_crypto_provider(None)
+    let provider = crate::tls::resolve_crypto_provider(explicit_provider)
         .map_err(|_| handshake_failure("client_crypto_provider_unavailable"))?;
     let builder = ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -2707,7 +2718,19 @@ pub fn server_config(
     key: PrivateKeyDer<'static>,
     alpn: Vec<Vec<u8>>,
 ) -> Result<Arc<ServerConfig>, QuicTlsError> {
-    let provider = crate::tls::resolve_crypto_provider(None)
+    server_config_with_provider(cert_chain, key, alpn, None)
+}
+
+/// Build a TLS-1.3-only server config for QUIC using `explicit_provider` when
+/// supplied, or otherwise resolving the configured rustls `CryptoProvider` via
+/// [`crate::tls::resolve_crypto_provider`].
+pub fn server_config_with_provider(
+    cert_chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+    alpn: Vec<Vec<u8>>,
+    explicit_provider: Option<&Arc<rustls::crypto::CryptoProvider>>,
+) -> Result<Arc<ServerConfig>, QuicTlsError> {
+    let provider = crate::tls::resolve_crypto_provider(explicit_provider)
         .map_err(|_| handshake_failure("server_crypto_provider_unavailable"))?;
     let mut config = ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])

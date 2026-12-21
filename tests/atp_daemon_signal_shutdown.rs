@@ -743,6 +743,7 @@ fn atp_serve_rq_sigterm_idle_exits_zero_with_a_stopped_event() {
     assert_idle_atp_serve_stops("rq-idle-term", AtpTransport::Rq, Signal::SIGTERM);
 }
 
+#[cfg(feature = "tls-ring")]
 #[test]
 fn atp_serve_quic_sigterm_idle_exits_zero_and_reports_no_transfer() {
     assert_idle_atp_serve_stops("quic-idle-term", AtpTransport::Quic, Signal::SIGTERM);
@@ -859,6 +860,7 @@ fn atp_serve_rq_sigterm_mid_transfer_drains_the_receive() {
 /// minute (a capped sender never takes QUIC's unpaced source-stream lane). The
 /// staging directory and a still-running sender are witnessed before the
 /// signal.
+#[cfg(feature = "tls-ring")]
 #[test]
 fn atp_serve_quic_sigterm_mid_transfer_drains_the_receive() {
     let root = scratch_root("quic-in-flight");
@@ -1357,6 +1359,7 @@ fn atpd_quic_startup_failure_mid_transfer_drains_before_failing() {
     assert_atpd_startup_failure_drains_receive(false);
 }
 
+#[cfg(feature = "tls-ring")]
 #[test]
 fn atpd_diagnostics_startup_failure_mid_transfer_drains_before_failing() {
     assert_atpd_startup_failure_drains_receive(true);
@@ -1366,6 +1369,7 @@ fn atpd_diagnostics_startup_failure_mid_transfer_drains_before_failing() {
 ///
 /// Both listeners return, and the QUIC listener's interrupted idle accept is
 /// not reported as a failed transfer.
+#[cfg(feature = "tls-ring")]
 #[test]
 fn atpd_with_quic_sigterm_idle_stops_both_listeners() {
     let root = scratch_root("atpd-quic-idle");

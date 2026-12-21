@@ -302,6 +302,15 @@ pub struct QuicServerIdentityVerifier {
 impl QuicServerIdentityVerifier {
     /// Construct a verifier from an explicit root store.
     pub fn from_root_store(root_store: crate::tls::RootCertStore) -> Result<Self, QuicTlsError> {
+        Self::from_root_store_with_provider(root_store, None)
+    }
+
+    /// Construct a verifier from an explicit root store and optional crypto
+    /// provider (falling back to [`crate::tls::resolve_crypto_provider`]).
+    pub fn from_root_store_with_provider(
+        root_store: crate::tls::RootCertStore,
+        explicit_provider: Option<&Arc<rustls::crypto::CryptoProvider>>,
+    ) -> Result<Self, QuicTlsError> {
         let root_count = root_store.len();
         if root_count == 0 {
             return Err(server_identity_failure("server_identity_root_store_empty"));
@@ -309,7 +318,7 @@ impl QuicServerIdentityVerifier {
         // Resolve the provider like every other asupersync TLS configuration;
         // plain `WebPkiServerVerifier::builder` would use rustls's process
         // default, and panic when there is none.
-        let provider = crate::tls::resolve_crypto_provider(None).map_err(|_| {
+        let provider = crate::tls::resolve_crypto_provider(explicit_provider).map_err(|_| {
             QuicTlsError::CryptoProviderFailure {
                 provider: "rustls-quic-server-identity",
                 code: "crypto_provider_unavailable",
@@ -873,7 +882,16 @@ impl RustlsQuicCryptoProvider {
     /// resolved rustls crypto provider (ring when `tls` links it; see the
     /// `crate::tls` module documentation).
     pub fn new_v1(side: RustlsQuicProviderSide) -> Result<Self, QuicTlsError> {
-        let provider = crate::tls::resolve_crypto_provider(None).map_err(|_| {
+        Self::new_v1_with_provider(side, None)
+    }
+
+    /// Construct a QUIC v1 provider using an explicit rustls crypto provider,
+    /// or otherwise resolving via [`crate::tls::resolve_crypto_provider`].
+    pub fn new_v1_with_provider(
+        side: RustlsQuicProviderSide,
+        explicit_provider: Option<&Arc<rustls::crypto::CryptoProvider>>,
+    ) -> Result<Self, QuicTlsError> {
+        let provider = crate::tls::resolve_crypto_provider(explicit_provider).map_err(|_| {
             QuicTlsError::CryptoProviderFailure {
                 provider: "rustls-quic-ring",
                 code: "crypto_provider_unavailable",

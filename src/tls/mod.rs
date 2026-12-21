@@ -119,7 +119,7 @@ pub use types::{
 ///
 /// Returns [`TlsError::Configuration`] when none of the three is available.
 #[cfg(feature = "tls")]
-pub(crate) fn resolve_crypto_provider(
+pub fn resolve_crypto_provider(
     explicit: Option<&std::sync::Arc<rustls::crypto::CryptoProvider>>,
 ) -> Result<std::sync::Arc<rustls::crypto::CryptoProvider>, TlsError> {
     select_crypto_provider(explicit, linked_crypto_provider, || {
