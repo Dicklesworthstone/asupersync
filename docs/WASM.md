@@ -26,7 +26,7 @@ From JavaScript, you get:
 
 - **Structured concurrency scopes**: `runtimeCreate()`, `scopeEnter()`, `scopeClose()`
 - **Task lifecycle**: `taskSpawn()`, `taskJoin()`, `taskCancel()`
-- **Cancel-correct fetch**: `fetchRequest()` with automatic `AbortController` integration
+- **Cancel-correct fetch**: `scope.fetchRequest()` returns a handle whose `join()` delivers status, headers and the whole body (at most 16 MiB) and whose `cancel()` aborts the request; `scope.fetch()` streams. The low-level `fetchRequest()` export of `@asupersync/browser-core` delivers no response; `taskCancel()` aborts it while it waits for one
 - **WebSocket management**: `websocketOpen()`, `websocketSend()`, `websocketRecv()`, `websocketClose()`
 - **Capability-gated WebTransport**: datagrams and reliable byte streams through `openWebTransport()`, with `closeAsync()` and `cancelAsync()` awaiting host cleanup and task retirement; existing synchronous APIs and raw `webtransportOpen()`/`webtransportSend()` helpers retain their contracts
 - **Four-valued outcomes**: every operation returns `ok | err | cancelled | panicked`
@@ -524,6 +524,16 @@ tree. If a contradiction is resolved (e.g. IndexedDB ships in the browser
 package), the corresponding test assertion must be updated.
 
 ### Host-capability fallback rules
+
+Every network operation needs a grant, given when the runtime is created.
+`fetchAuthority` covers `fetch` and `fetchRequest`,
+[`webSocketAuthority`](browser_websocket_ownership.md) covers `connectWebSocket`,
+`connectWebSocketSession` and `openWebSocket`, and
+[`webTransportAuthority`](browser_webtransport_ownership.md) covers
+`openWebTransport`. Each lists exact origins, and a missing grant denies. The Next
+and React adapters and the shared-worker fallback pass them on unchanged. A
+redirect ends a fetch with an error instead of being followed; WebKit still follows
+redirected WebSocket handshakes, which no library can prevent.
 
 1. **WebTransport is optional, not ambient.**
    When `globalThis.WebTransport` is absent, the runtime is not HTTPS-backed,

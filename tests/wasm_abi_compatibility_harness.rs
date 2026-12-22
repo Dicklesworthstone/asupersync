@@ -186,12 +186,12 @@ fn signature_table_payload_shapes_match_v1_contract() {
 // ─── Version constants ──────────────────────────────────────────────
 
 #[test]
-fn version_constants_are_v1_0() {
+fn version_constants_are_v1_1() {
     assert_eq!(WASM_ABI_MAJOR_VERSION, 1);
-    assert_eq!(WASM_ABI_MINOR_VERSION, 0);
+    assert_eq!(WASM_ABI_MINOR_VERSION, 1);
     assert_eq!(
         WasmAbiVersion::CURRENT,
-        WasmAbiVersion { major: 1, minor: 0 }
+        WasmAbiVersion { major: 1, minor: 1 }
     );
 }
 

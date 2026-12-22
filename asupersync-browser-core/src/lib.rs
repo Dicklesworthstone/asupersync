@@ -33,11 +33,11 @@ use crate::types::{
 use asupersync::io::{FetchAuthority, FetchMethod};
 use asupersync::types::WasmDispatcherDiagnostics;
 use asupersync::types::{
-    WASM_ABI_MAJOR_VERSION, WASM_ABI_MINOR_VERSION, WASM_ABI_SIGNATURE_FINGERPRINT_V1,
+    CancelPhase, WASM_ABI_MAJOR_VERSION, WASM_ABI_MINOR_VERSION, WASM_ABI_SIGNATURE_FINGERPRINT_V1,
     WasmAbiCancellation, WasmAbiErrorCode, WasmAbiFailure, WasmAbiOutcomeEnvelope,
-    WasmAbiRecoverability, WasmAbiValue, WasmAbiVersion, WasmDispatchError, WasmExportDispatcher,
-    WasmFetchRequest, WasmHandleRef, WasmScopeEnterRequest, WasmTaskCancelRequest,
-    WasmTaskSpawnRequest,
+    WasmAbiRecoverability, WasmAbiValue, WasmAbiVersion, WasmBoundaryState, WasmDispatchError,
+    WasmExportDispatcher, WasmFetchRequest, WasmHandleKind, WasmHandleRef, WasmScopeEnterRequest,
+    WasmTaskCancelRequest, WasmTaskSpawnRequest,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -52,7 +52,7 @@ use wasm_bindgen_futures::{JsFuture, spawn_local};
 #[cfg(target_arch = "wasm32")]
 use web_sys::{
     AbortController, BinaryType, CloseEvent, Event, MessageEvent, RequestCredentials, RequestInit,
-    Response, Url, WebSocket, WorkerGlobalScope,
+    RequestRedirect, Response, Url, WebSocket, WorkerGlobalScope,
 };
 
 thread_local! {
@@ -64,6 +64,10 @@ thread_local! {
 }
 thread_local! {
     static INFLIGHT_WEBSOCKETS: RefCell<HashMap<WasmHandleRef, BrowserWebSocketHostState>> = RefCell::new(HashMap::new());
+}
+thread_local! {
+    /// The WebSocket grant of each live runtime, fixed when it is created.
+    static WEBSOCKET_GRANTS: RefCell<HashMap<WasmHandleRef, BrowserWebSocketGrant>> = RefCell::new(HashMap::new());
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -110,19 +114,111 @@ struct BrowserFetchAuthorityConfig {
     max_header_count: usize,
 }
 
+/// Permission to open WebSockets. The default permits none.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BrowserWebSocketGrant {
+    #[serde(default)]
+    allowed_origins: Vec<String>,
+    #[serde(default)]
+    allowed_protocols: Vec<String>,
+    #[serde(default)]
+    allow_insecure: bool,
+}
+
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct BrowserRuntimeCreateRequest {
     #[serde(default)]
     fetch_authority: BrowserFetchAuthorityConfig,
     #[serde(default)]
+    web_socket_authority: BrowserWebSocketGrant,
+    #[serde(default)]
     consumer_version: Option<WasmAbiVersion>,
+}
+
+/// What a socket received and `websocket_recv` has not returned yet, oldest first.
+///
+/// A browser cannot slow down the sender, so the inbox has limits. They are the highest
+/// limits that the SDK's `connectWebSocket` accepts. A message beyond them is not dropped
+/// in silence: the reader still gets every message before it and then a failure, and the
+/// socket is closed.
+#[derive(Default)]
+struct WebSocketInbox {
+    outcomes: VecDeque<WasmAbiOutcomeEnvelope>,
+    bytes: usize,
+    overflowed: bool,
+}
+
+impl WebSocketInbox {
+    const MAX_MESSAGES: usize = 4096;
+    const MAX_BYTES: usize = 64 * 1024 * 1024;
+
+    fn has_room_for(&self, bytes: usize) -> bool {
+        self.outcomes.len() < Self::MAX_MESSAGES && bytes <= Self::MAX_BYTES - self.bytes
+    }
+
+    /// Stores the message that `read` returns. The message has at least `least_bytes`, so
+    /// one that cannot fit is refused before `read` copies it. Returns `false` once the
+    /// inbox has overflowed; the caller then closes the socket.
+    fn push_message(
+        &mut self,
+        least_bytes: usize,
+        read: impl FnOnce() -> WasmAbiOutcomeEnvelope,
+    ) -> bool {
+        if self.overflowed {
+            return false;
+        }
+        if self.has_room_for(least_bytes) {
+            let message = read();
+            let bytes = websocket_message_bytes(&message);
+            if self.has_room_for(bytes) {
+                self.bytes += bytes;
+                self.outcomes.push_back(message);
+                return true;
+            }
+        }
+        self.overflowed = true;
+        self.outcomes.push_back(fetch_error_outcome(
+            format!(
+                "websocket receive buffer limit exceeded: at most {} unread messages and {} \
+                 unread bytes",
+                Self::MAX_MESSAGES,
+                Self::MAX_BYTES
+            ),
+            WasmAbiRecoverability::Permanent,
+        ));
+        false
+    }
+
+    /// Stores the outcome of a close or error event, which a socket has only a few of.
+    fn push_event(&mut self, outcome: WasmAbiOutcomeEnvelope) {
+        self.outcomes.push_back(outcome);
+    }
+
+    fn pop(&mut self) -> Option<WasmAbiOutcomeEnvelope> {
+        let outcome = self.outcomes.pop_front()?;
+        self.bytes -= websocket_message_bytes(&outcome);
+        Some(outcome)
+    }
+}
+
+const fn websocket_message_bytes(outcome: &WasmAbiOutcomeEnvelope) -> usize {
+    match outcome {
+        WasmAbiOutcomeEnvelope::Ok {
+            value: WasmAbiValue::String(text),
+        } => text.len(),
+        WasmAbiOutcomeEnvelope::Ok {
+            value: WasmAbiValue::Bytes(bytes),
+        } => bytes.len(),
+        _ => 0,
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
 struct BrowserWebSocketHostState {
     socket: WebSocket,
-    inbox: Rc<RefCell<VecDeque<WasmAbiOutcomeEnvelope>>>,
+    inbox: Rc<RefCell<WebSocketInbox>>,
     _on_message: Closure<dyn FnMut(MessageEvent)>,
     _on_close: Closure<dyn FnMut(CloseEvent)>,
     _on_error: Closure<dyn FnMut(Event)>,
@@ -140,7 +236,7 @@ impl Drop for BrowserWebSocketHostState {
 
 #[cfg(not(target_arch = "wasm32"))]
 struct BrowserWebSocketHostState {
-    inbox: VecDeque<WasmAbiOutcomeEnvelope>,
+    inbox: WebSocketInbox,
     closed: bool,
 }
 
@@ -215,13 +311,22 @@ fn cleanup_released_websockets() {
     drop(retired);
 }
 
+fn cleanup_released_websocket_grants() {
+    WEBSOCKET_GRANTS.with(|grants| {
+        grants
+            .borrow_mut()
+            .retain(|runtime, _| dispatcher_handle_is_live(runtime));
+    });
+}
+
 fn cleanup_released_host_state() {
     // A Rust destructor or observer can unwind. Retire every released owner
     // before resuming a callback panic; no family may strand another family.
-    let cleanups: [fn(); 3] = [
+    let cleanups: [fn(); 4] = [
         local::cleanup_released,
         cleanup_released_fetches,
         cleanup_released_websockets,
+        cleanup_released_websocket_grants,
     ];
     let mut panics = Vec::new();
     for cleanup in cleanups {
@@ -427,6 +532,21 @@ fn take_inflight_fetch(handle: &WasmHandleRef) -> Option<AbortController> {
     INFLIGHT_FETCHES.with(|inflight| inflight.borrow_mut().remove(handle))
 }
 
+/// Abort a host fetch whose handle is `Cancelling`. The entry stays registered: the
+/// rejected host promise then completes the fetch and releases the handle.
+#[cfg(target_arch = "wasm32")]
+fn abort_inflight_fetch(handle: &WasmHandleRef) {
+    // Abort listeners are JS and may call back into this module.
+    let controller = INFLIGHT_FETCHES.with(|inflight| inflight.borrow().get(handle).cloned());
+    if let Some(controller) = controller {
+        controller.abort();
+    }
+}
+
+/// The host-free build starts no fetch.
+#[cfg(not(target_arch = "wasm32"))]
+const fn abort_inflight_fetch(_handle: &WasmHandleRef) {}
+
 #[cfg(target_arch = "wasm32")]
 fn register_inflight_fetch(handle: WasmHandleRef, controller: AbortController) {
     INFLIGHT_FETCHES.with(|inflight| {
@@ -472,6 +592,65 @@ fn normalize_websocket_url(url: &str) -> Result<String, String> {
         ));
     }
     Ok(format!("{}://{rest}", scheme.to_ascii_lowercase()))
+}
+
+/// The canonical origin of a `ws:` or `wss:` URL, written with the HTTP scheme
+/// that has the same hosts and default port.
+fn websocket_origin(url: &str) -> Result<String, String> {
+    let url = normalize_websocket_url(url)?;
+    let http_url = url.replacen("ws", "http", 1);
+    canonicalize_browser_http_url(&http_url)
+        .map(|(_, origin)| origin)
+        .map_err(|error| error.replacen("fetch URL", "websocket URL", 1))
+}
+
+fn canonicalize_websocket_grant(
+    grant: BrowserWebSocketGrant,
+) -> Result<BrowserWebSocketGrant, String> {
+    let allowed_origins = grant
+        .allowed_origins
+        .iter()
+        .map(|origin| websocket_origin(origin))
+        .collect::<Result<_, _>>()?;
+    Ok(BrowserWebSocketGrant {
+        allowed_origins,
+        ..grant
+    })
+}
+
+/// Refuse a socket that the grant of the runtime owning `request.scope` does not cover.
+fn authorize_websocket(request: &BrowserWebSocketOpenRequest) -> Result<(), String> {
+    let origin = websocket_origin(&request.url)?;
+    let insecure = request.url.starts_with("ws:");
+    let protocols = request.protocols.as_deref().unwrap_or_default();
+    let grant = with_dispatcher(|dispatcher| {
+        let mut owner = Some(request.scope);
+        while let Some(handle) = owner {
+            let entry = dispatcher
+                .handles()
+                .get(&handle)
+                .map_err(WasmDispatchError::Handle)?;
+            let grant = WEBSOCKET_GRANTS.with(|grants| grants.borrow().get(&handle).cloned());
+            if grant.is_some() {
+                return Ok(grant);
+            }
+            owner = entry.parent;
+        }
+        Ok(None)
+    })?;
+    let granted = grant.is_some_and(|grant| {
+        grant.allowed_origins.contains(&origin)
+            && (grant.allow_insecure || !insecure)
+            && protocols
+                .iter()
+                .all(|protocol| grant.allowed_protocols.contains(protocol))
+    });
+    if granted {
+        return Ok(());
+    }
+    Err(to_error_string(WasmDispatchError::CapabilityDenied {
+        reason: "websocket_open exceeds the runtime's webSocketAuthority".to_string(),
+    }))
 }
 
 const fn websocket_pending_outcome(handle: WasmHandleRef) -> WasmAbiOutcomeEnvelope {
@@ -578,6 +757,9 @@ async fn run_browser_fetch(
     let init = RequestInit::new();
     init.set_method(&request.method);
     init.set_signal(Some(&signal));
+    // The grant covers the requested origin only, and a browser does not show
+    // where a redirect leads. Refuse it before the next server is contacted.
+    init.set_redirect(RequestRedirect::Error);
     init.set_credentials(if request.credentials {
         RequestCredentials::Include
     } else {
@@ -635,9 +817,24 @@ fn spawn_browser_fetch(handle: WasmHandleRef, request: WasmFetchRequest) -> Resu
     Ok(())
 }
 
+/// Size of a message payload that is still outside of the wasm memory. For text this is
+/// the number of UTF-16 units, which is never more than the number of UTF-8 bytes.
 #[cfg(target_arch = "wasm32")]
-fn websocket_outcome_from_message_event(event: MessageEvent) -> WasmAbiOutcomeEnvelope {
-    let payload = event.data();
+fn websocket_payload_least_bytes(payload: &JsValue) -> usize {
+    let size = payload
+        .dyn_ref::<js_sys::JsString>()
+        .map(js_sys::JsString::length)
+        .or_else(|| {
+            payload
+                .dyn_ref::<js_sys::ArrayBuffer>()
+                .map(js_sys::ArrayBuffer::byte_length)
+        })
+        .unwrap_or(0);
+    usize::try_from(size).unwrap_or(usize::MAX)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn websocket_outcome_from_payload(payload: JsValue) -> WasmAbiOutcomeEnvelope {
     if let Some(text) = payload.as_string() {
         return WasmAbiOutcomeEnvelope::Ok {
             value: WasmAbiValue::String(text),
@@ -681,12 +878,19 @@ fn setup_browser_websocket(
     })?;
     socket.set_binary_type(BinaryType::Arraybuffer);
 
-    let inbox = Rc::new(RefCell::new(VecDeque::new()));
+    let inbox = Rc::new(RefCell::new(WebSocketInbox::default()));
     let inbox_for_message = Rc::clone(&inbox);
+    let socket_for_message = socket.clone();
     let on_message = Closure::wrap(Box::new(move |event: MessageEvent| {
-        inbox_for_message
+        let payload = event.data();
+        let kept = inbox_for_message
             .borrow_mut()
-            .push_back(websocket_outcome_from_message_event(event));
+            .push_message(websocket_payload_least_bytes(&payload), || {
+                websocket_outcome_from_payload(payload)
+            });
+        if !kept {
+            let _ = socket_for_message.close();
+        }
     }) as Box<dyn FnMut(MessageEvent)>);
 
     let inbox_for_close = Rc::clone(&inbox);
@@ -700,7 +904,7 @@ fn setup_browser_websocket(
                 event.reason()
             )
         };
-        inbox_for_close.borrow_mut().push_back(cancelled_outcome(
+        inbox_for_close.borrow_mut().push_event(cancelled_outcome(
             "websocket_close",
             "completed",
             Some(message),
@@ -710,7 +914,7 @@ fn setup_browser_websocket(
 
     let inbox_for_error = Rc::clone(&inbox);
     let on_error = Closure::wrap(Box::new(move |_event: Event| {
-        inbox_for_error.borrow_mut().push_back(fetch_error_outcome(
+        inbox_for_error.borrow_mut().push_event(fetch_error_outcome(
             "browser websocket error event".to_string(),
             WasmAbiRecoverability::Transient,
         ));
@@ -747,7 +951,7 @@ fn setup_browser_websocket(
         sockets.borrow_mut().insert(
             handle,
             BrowserWebSocketHostState {
-                inbox: VecDeque::new(),
+                inbox: WebSocketInbox::default(),
                 closed: false,
             },
         );
@@ -790,18 +994,16 @@ fn send_browser_websocket_message(
         if state.closed {
             return Err(format!("websocket handle {handle:?} is already closed"));
         }
-        match value {
-            WasmAbiValue::String(text) => state.inbox.push_back(WasmAbiOutcomeEnvelope::Ok {
-                value: WasmAbiValue::String(text),
-            }),
-            WasmAbiValue::Bytes(bytes) => state.inbox.push_back(WasmAbiOutcomeEnvelope::Ok {
-                value: WasmAbiValue::Bytes(bytes),
-            }),
-            other => {
-                return Err(format!(
-                    "websocket send requires string/bytes payload, got {other:?}"
-                ));
-            }
+        if !matches!(value, WasmAbiValue::String(_) | WasmAbiValue::Bytes(_)) {
+            return Err(format!(
+                "websocket send requires string/bytes payload, got {value:?}"
+            ));
+        }
+        // The host stand-in for a browser socket receives what it sends.
+        let message = WasmAbiOutcomeEnvelope::Ok { value };
+        let bytes = websocket_message_bytes(&message);
+        if !state.inbox.push_message(bytes, || message) {
+            state.closed = true;
         }
         Ok(())
     })
@@ -812,9 +1014,9 @@ fn recv_browser_websocket_message(
 ) -> Result<WasmAbiOutcomeEnvelope, String> {
     with_websocket_state_mut(handle, |state| {
         #[cfg(target_arch = "wasm32")]
-        let next = state.inbox.borrow_mut().pop_front();
+        let next = state.inbox.borrow_mut().pop();
         #[cfg(not(target_arch = "wasm32"))]
-        let next = state.inbox.pop_front();
+        let next = state.inbox.pop();
 
         Ok(next.unwrap_or_else(websocket_idle_outcome))
     })
@@ -859,7 +1061,7 @@ fn close_browser_websocket_socket(
 ) -> Result<(), String> {
     if let Some(reason) = reason {
         validate_websocket_close_reason(reason)?;
-        state.inbox.push_back(cancelled_outcome(
+        state.inbox.push_event(cancelled_outcome(
             "websocket_close",
             "completed",
             Some(reason.to_string()),
@@ -884,6 +1086,7 @@ pub fn reset_dispatcher_for_tests() {
     INFLIGHT_WEBSOCKETS.with(|sockets| {
         sockets.borrow_mut().clear();
     });
+    WEBSOCKET_GRANTS.with(|grants| grants.borrow_mut().clear());
 }
 
 /// Host-side diagnostics helper for export-boundary tests.
@@ -898,6 +1101,7 @@ fn runtime_create_impl(request_json: Option<String>) -> Result<String, String> {
         |request_json| parse_json(&request_json, "runtime_create.request"),
     )?;
     let fetch_authority = canonicalize_fetch_authority(request.fetch_authority)?;
+    let websocket_grant = canonicalize_websocket_grant(request.web_socket_authority)?;
     let consumer_version = request.consumer_version;
     let handle = with_dispatcher(|dispatcher| {
         let handle = dispatcher.runtime_create(consumer_version)?;
@@ -907,14 +1111,23 @@ fn runtime_create_impl(request_json: Option<String>) -> Result<String, String> {
         }
         Ok(handle)
     })?;
+    WEBSOCKET_GRANTS.with(|grants| grants.borrow_mut().insert(handle, websocket_grant));
     encode_json(&handle, "runtime_create.response")
 }
 
 fn browser_operator_snapshot_impl() -> Result<String, String> {
     cleanup_released_host_state();
     let snapshot = DISPATCHER.with(|dispatcher| {
-        let diagnostics = dispatcher.borrow().diagnostic_snapshot();
-        BrowserOperatorConsoleSnapshot::from_dispatcher_diagnostics(&diagnostics)
+        let dispatcher = dispatcher.borrow();
+        let mut snapshot = BrowserOperatorConsoleSnapshot::from_dispatcher_diagnostics(
+            &dispatcher.diagnostic_snapshot(),
+        );
+        snapshot.tasks.mark_cancelling(
+            dispatcher
+                .handles()
+                .count_in_state(WasmHandleKind::Task, WasmBoundaryState::Cancelling),
+        );
+        snapshot
     });
     encode_json(&snapshot, "browser_operator_snapshot.response")
 }
@@ -985,12 +1198,15 @@ fn task_cancel_impl(
     let request: WasmTaskCancelRequest = parse_json(&request_json, "task_cancel.request")?;
     let consumer_version = parse_consumer_version(consumer_version_json)?;
     local::ensure_cancellable(&request.task)?;
-    let outcome = with_dispatcher(|dispatcher| dispatcher.task_cancel(&request, consumer_version))?;
+    let (outcome, update) = with_dispatcher(|dispatcher| {
+        let outcome = dispatcher.task_cancel(&request, consumer_version)?;
+        let update =
+            dispatcher.apply_runtime_cancel_phase(&request.task, CancelPhase::Cancelling)?;
+        Ok((outcome, update))
+    })?;
     local::cancel_registered(&request);
-
-    #[cfg(target_arch = "wasm32")]
-    if let Some(controller) = take_inflight_fetch(&request.task) {
-        controller.abort();
+    if update.abort_signal_aborted {
+        abort_inflight_fetch(&request.task);
     }
 
     encode_json(&outcome, "task_cancel.response")
@@ -1026,6 +1242,7 @@ fn websocket_open_impl(
     let url = normalize_websocket_url(&request.url)?;
     let request = BrowserWebSocketOpenRequest { url, ..request };
     let consumer_version = parse_consumer_version(consumer_version_json)?;
+    authorize_websocket(&request)?;
     let handle = spawn_websocket_handle(request.scope, consumer_version)?;
     if let Err(setup_err) = setup_browser_websocket(handle, &request) {
         let setup_outcome = fetch_error_outcome(
@@ -1132,9 +1349,91 @@ const fn abi_fingerprint_impl() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        BrowserFetchAuthorityConfig, canonicalize_browser_http_url, canonicalize_fetch_authority,
+        BrowserFetchAuthorityConfig, WebSocketInbox, cancelled_outcome,
+        canonicalize_browser_http_url, canonicalize_fetch_authority,
     };
     use asupersync::io::FetchMethod;
+    use asupersync::types::{WasmAbiErrorCode, WasmAbiOutcomeEnvelope, WasmAbiValue};
+
+    fn text(value: String) -> WasmAbiOutcomeEnvelope {
+        WasmAbiOutcomeEnvelope::Ok {
+            value: WasmAbiValue::String(value),
+        }
+    }
+
+    /// Reads the inbox to its end: the received messages, then the overflow, then the close.
+    fn assert_overflowed_after(inbox: &mut WebSocketInbox, messages: usize) {
+        for index in 0..messages {
+            assert!(
+                matches!(inbox.pop(), Some(WasmAbiOutcomeEnvelope::Ok { .. })),
+                "message {index} was lost"
+            );
+        }
+        let Some(WasmAbiOutcomeEnvelope::Err { failure }) = inbox.pop() else {
+            panic!("the reader was not told about the overflow");
+        };
+        assert_eq!(failure.code, WasmAbiErrorCode::InternalFailure);
+        assert!(failure.message.contains("receive buffer limit exceeded"));
+        assert!(matches!(
+            inbox.pop(),
+            Some(WasmAbiOutcomeEnvelope::Cancelled { .. })
+        ));
+        assert!(inbox.pop().is_none());
+        assert_eq!(inbox.bytes, 0);
+    }
+
+    #[test]
+    fn websocket_inbox_stops_at_its_message_limit() {
+        let mut inbox = WebSocketInbox::default();
+        for _ in 0..WebSocketInbox::MAX_MESSAGES {
+            assert!(inbox.push_message(0, || text(String::new())));
+        }
+        for _ in 0..3 {
+            assert!(!inbox.push_message(0, || panic!("a refused message was copied")));
+        }
+        inbox.push_event(cancelled_outcome(
+            "websocket_close",
+            "completed",
+            None,
+            None,
+        ));
+        assert_overflowed_after(&mut inbox, WebSocketInbox::MAX_MESSAGES);
+        assert!(
+            !inbox.push_message(0, || panic!("a message after the gap was copied")),
+            "messages after an overflow would hide the gap"
+        );
+    }
+
+    #[test]
+    fn websocket_inbox_stops_at_its_byte_limit() {
+        let half = "x".repeat(WebSocketInbox::MAX_BYTES / 2);
+        let mut inbox = WebSocketInbox::default();
+        assert!(inbox.push_message(half.len(), || text(half.clone())));
+        assert!(inbox.pop().is_some(), "reading makes room again");
+        assert!(inbox.push_message(half.len(), || text(half.clone())));
+        assert!(inbox.push_message(half.len(), || text(half.clone())));
+        assert_eq!(inbox.bytes, WebSocketInbox::MAX_BYTES);
+        assert!(!inbox.push_message(1, || panic!("a refused message was copied")));
+        inbox.push_event(cancelled_outcome(
+            "websocket_close",
+            "completed",
+            None,
+            None,
+        ));
+        assert_overflowed_after(&mut inbox, 2);
+
+        // The announced size of a text is its UTF-16 length; its UTF-8 bytes decide.
+        let wide = "\u{20ac}".repeat(WebSocketInbox::MAX_BYTES / 3 + 1);
+        let mut inbox = WebSocketInbox::default();
+        assert!(!inbox.push_message(wide.chars().count(), || text(wide)));
+        inbox.push_event(cancelled_outcome(
+            "websocket_close",
+            "completed",
+            None,
+            None,
+        ));
+        assert_overflowed_after(&mut inbox, 0);
+    }
 
     #[test]
     fn fetch_url_canonicalization_matches_browser_special_url_boundaries() {

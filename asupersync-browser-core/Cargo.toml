@@ -10,7 +10,7 @@ categories = ["asynchronous", "wasm", "web-programming"]
 
 [package.metadata.asupersync_wasm_policy]
 policy_version = "1.0.0"
-abi_version = "1.0"
+abi_version = "1.1"
 owner_track = "asupersync-v2ofj7.2"
 
 [lib]

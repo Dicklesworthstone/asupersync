@@ -328,7 +328,7 @@ fn boundary_event_log_fields_include_contract_keys() {
     };
 
     let fields = event.as_log_fields();
-    assert_eq!(fields.get("abi_version"), Some(&"1.0".to_string()));
+    assert_eq!(fields.get("abi_version"), Some(&"1.1".to_string()));
     assert_eq!(fields.get("symbol"), Some(&"fetch_request".to_string()));
     assert!(fields.contains_key("payload_shape"));
     assert!(fields.contains_key("state_from"));
@@ -1466,6 +1466,50 @@ fn dispatcher_event_log_drain_clears() {
     assert!(d.event_log().is_empty());
 }
 
+/// The log grew by about 96 bytes for each task, for as long as the page was open
+/// (asupersync-bi2462.216). The serial number travels in the version field.
+#[test]
+fn event_log_keeps_the_newest_events_and_counts_the_dropped_ones() {
+    const CAPACITY: usize = WasmBoundaryEventLog::CAPACITY;
+    let mut log = WasmBoundaryEventLog::new();
+    let record = |log: &mut WasmBoundaryEventLog, serial: usize| {
+        log.record(WasmAbiBoundaryEvent {
+            abi_version: WasmAbiVersion {
+                major: 1,
+                minor: u16::try_from(serial).unwrap(),
+            },
+            symbol: WasmAbiSymbol::TaskSpawn,
+            payload_shape: WasmAbiPayloadShape::SpawnRequestV1,
+            state_from: WasmBoundaryState::Unbound,
+            state_to: WasmBoundaryState::Active,
+            compatibility: WasmAbiCompatibilityDecision::Exact,
+        });
+    };
+    let serials = |events: &[WasmAbiBoundaryEvent]| -> Vec<usize> {
+        events
+            .iter()
+            .map(|event| usize::from(event.abi_version.minor))
+            .collect()
+    };
+
+    let total = 3 * CAPACITY + 10;
+    for serial in 0..total {
+        record(&mut log, serial);
+        let recorded = serial + 1;
+        assert_eq!(log.len(), recorded.min(CAPACITY));
+        assert_eq!(log.dropped(), recorded.saturating_sub(CAPACITY) as u64);
+        assert_eq!(serials(&log.events()[log.len() - 1..]), [serial]);
+    }
+    let newest: Vec<usize> = (total - CAPACITY..total).collect();
+    assert_eq!(serials(log.events()), newest);
+    assert_eq!(serials(&log.drain()), newest);
+    assert!(log.is_empty());
+
+    record(&mut log, 7);
+    assert_eq!(serials(log.events()), [7]);
+    assert_eq!(log.dropped(), (total - CAPACITY) as u64);
+}
+
 #[test]
 fn dispatcher_dispatch_count_increments_on_errors() {
     let mut d = WasmExportDispatcher::new();
@@ -1501,6 +1545,104 @@ fn dispatcher_abort_signal_propagation() {
     assert_eq!(
         d.handles().get(&task).unwrap().state,
         WasmBoundaryState::Cancelling
+    );
+}
+
+#[test]
+fn dispatcher_runtime_cancel_drives_a_fetch_and_its_abort_signal() {
+    // Whether a runtime cancel reaches the JS `AbortSignal` depends on the mode.
+    for (mode, reaches_js) in [
+        (WasmAbortPropagationMode::RuntimeToAbortSignal, true),
+        (WasmAbortPropagationMode::Bidirectional, true),
+        (WasmAbortPropagationMode::AbortSignalToRuntime, false),
+    ] {
+        let mut d = WasmExportDispatcher::new().with_abort_mode(mode);
+        let rt = d.runtime_create(None).unwrap();
+        register_example_fetch_authority(&mut d, &rt);
+        let mut fetch = || {
+            d.fetch_request(
+                &WasmFetchRequest {
+                    scope: rt,
+                    url: "https://example.com/data".to_string(),
+                    method: "GET".to_string(),
+                    credentials: false,
+                    body: None,
+                },
+                None,
+            )
+            .unwrap()
+        };
+        let (cancelled, observed) = (fetch(), fetch());
+        let state = |d: &WasmExportDispatcher, handle: &WasmHandleRef| {
+            d.handles().get(handle).unwrap().state
+        };
+
+        // The first phase tells the signal, the later ones do not repeat it.
+        let updates = [
+            (CancelPhase::Requested, WasmBoundaryState::Cancelling),
+            (CancelPhase::Cancelling, WasmBoundaryState::Cancelling),
+            (CancelPhase::Finalizing, WasmBoundaryState::Draining),
+            (CancelPhase::Completed, WasmBoundaryState::Closed),
+        ]
+        .map(|(phase, expected)| {
+            let update = d.apply_runtime_cancel_phase(&observed, phase).unwrap();
+            assert_eq!(state(&d, &observed), expected, "{mode:?} {phase:?}");
+            assert_eq!(
+                update.abort_signal_aborted, reaches_js,
+                "{mode:?} {phase:?}"
+            );
+            update.propagated_to_abort_signal
+        });
+        assert_eq!(updates, [reaches_js, false, false, false], "{mode:?}");
+
+        // The exported cancel takes the same way, and the handle lives until its drain ended.
+        d.task_cancel(
+            &WasmTaskCancelRequest {
+                task: cancelled,
+                kind: "user".to_string(),
+                message: None,
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(state(&d, &cancelled), WasmBoundaryState::Cancelling);
+        let update = d
+            .apply_runtime_cancel_phase(&cancelled, CancelPhase::Cancelling)
+            .unwrap();
+        assert_eq!(update.abort_signal_aborted, reaches_js, "{mode:?}");
+        d.fetch_complete(
+            &cancelled,
+            WasmAbiOutcomeEnvelope::Ok {
+                value: WasmAbiValue::Unit,
+            },
+        )
+        .unwrap();
+        assert!(d.handles().get(&cancelled).is_err(), "{mode:?}");
+    }
+}
+
+#[test]
+fn dispatcher_task_cancel_refuses_owners() {
+    let mut d = WasmExportDispatcher::new();
+    let rt = d.runtime_create(None).unwrap();
+    let refused = d.task_cancel(
+        &WasmTaskCancelRequest {
+            task: rt,
+            kind: "user".to_string(),
+            message: None,
+        },
+        None,
+    );
+    assert!(matches!(
+        refused,
+        Err(WasmDispatchError::InvalidState {
+            symbol: WasmAbiSymbol::TaskCancel,
+            ..
+        })
+    ));
+    assert_eq!(
+        d.handles().get(&rt).unwrap().state,
+        WasmBoundaryState::Active
     );
 }
 
@@ -2066,7 +2208,7 @@ fn diagnostic_log_fields_include_expected_keys() {
     assert!(fields.contains_key("leak_count"));
     assert!(fields.contains_key("abi_version"));
     assert!(fields.contains_key("clean"));
-    assert_eq!(fields.get("abi_version"), Some(&"1.0".to_string()));
+    assert_eq!(fields.get("abi_version"), Some(&"1.1".to_string()));
 }
 
 #[test]

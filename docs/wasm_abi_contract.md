@@ -196,8 +196,20 @@ CI/onboarding contract gate:
 
 ## Migration Notes Ledger
 
-Current ABI entry: `v1.0 fingerprint=4558451663113424898`.
+Current ABI entry: `v1.1 fingerprint=4558451663113424898`.
 
+- `2026-12-22`: `v1.1`. `runtime_create` takes an optional `webSocketAuthority`
+  (`allowedOrigins`, `allowedProtocols`, `allowInsecure`). `websocket_open` refuses
+  with `capability_denied` whatever the grant does not cover, and without a grant it
+  refuses every URL. `fetch_request` fails when the server redirects. The signature
+  table did not change, so the fingerprint is the same.
+  `task_cancel` also accepts the handle of a running fetch and aborts its host
+  request. The boundary event log keeps the newest 4,096 events, and a socket whose
+  unread messages exceed 4,096 or 64 MiB is closed after a failure its reader sees.
+  The two refusals are `BehavioralTightening`, which the policy table maps to a major
+  bump. This entry stays at minor because no package with this ABI has been published,
+  and a consumer that declares `1.0` is already rejected as `ConsumerTooOld`. After the
+  first publication such a change needs a major bump.
 - `2026-02-28`: Initial `v1.0` contract baseline for WASM ABI v1 symbols,
   payload classes, and boundary state-machine semantics.
 

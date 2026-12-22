@@ -99,7 +99,8 @@ export interface TaskSpawnRequest {
 }
 
 export interface TaskCancelRequest {
-  task: TaskHandleLike;
+  /** A running task, or a running fetch, whose host request is then aborted. */
+  task: TaskHandleLike | FetchHandleLike;
   kind: string;
   message?: string;
 }
@@ -113,8 +114,26 @@ export interface FetchAuthority {
   maxHeaderCount?: number;
 }
 
+/** Permission to open WebSockets. A missing field grants nothing. */
+export interface WebSocketAuthority {
+  /** Exact ws: or wss: origins. */
+  allowedOrigins?: readonly string[];
+  allowedProtocols?: readonly string[];
+  /** Also required for every ws: URL. */
+  allowInsecure?: boolean;
+}
+
+/** Permission to open WebTransport sessions. A missing field grants nothing. */
+export interface WebTransportAuthority {
+  /** Exact https: origins. */
+  allowedOrigins?: readonly string[];
+}
+
+/** The network grants of one runtime, fixed at creation. All default to none. */
 export interface RuntimeCreateOptions {
   fetchAuthority?: FetchAuthority;
+  webSocketAuthority?: WebSocketAuthority;
+  webTransportAuthority?: WebTransportAuthority;
 }
 
 export interface FetchRequest {
@@ -227,6 +246,8 @@ export declare class CancellationToken extends BaseHandle {
 
 export declare class FetchHandle extends BaseHandle {
   constructor(rawHandle: FetchHandleRef);
+  /** Abort the host request. The handle is released once the host has settled it. */
+  cancel(kind: string, message?: string, consumerVersion?: AbiVersion | null): Outcome<void>;
 }
 
 export declare const BUDGET_BOUNDS: Readonly<{

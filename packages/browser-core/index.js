@@ -29,6 +29,8 @@ const MIN_SAFE_INTEGER_BIGINT = BigInt(Number.MIN_SAFE_INTEGER);
 const MAX_SAFE_INTEGER_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 
 const REGION_PARENTS = new Map();
+/** The WebTransport origins granted to each live runtime. Sessions are opened here, not in WASM. */
+const WEBTRANSPORT_GRANTS = new Map();
 const INFLIGHT_WEBTRANSPORTS = new Map();
 const reliableStreams = createReliableStreamManager({
   lookup: (session) => lookupWebTransportState(session).state,
@@ -70,7 +72,7 @@ const FETCH_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", 
 export const abiMetadata = Object.freeze({
   abi_version: Object.freeze({
     major: 1,
-    minor: 0,
+    minor: 1,
   }),
   abi_signature_fingerprint_v1: "4558451663113424898",
   profile: "prod",
@@ -196,12 +198,69 @@ function normalizeFetchAuthority(authority = {}) {
   };
 }
 
-function normalizeRuntimeCreateOptions(options = {}) {
-  if (!options || typeof options !== "object" || Array.isArray(options)) {
-    throw new TypeError("RuntimeCreateOptions must be an object");
+function normalizeStringList(value, label) {
+  const list = value ?? [];
+  if (
+    !Array.isArray(list) ||
+    list.some((entry) => typeof entry !== "string" || entry.length === 0)
+  ) {
+    throw new TypeError(`${label} must be an array of non-empty strings`);
+  }
+  return [...new Set(list)];
+}
+
+function normalizeWebSocketAuthority(authority = {}) {
+  if (!authority || typeof authority !== "object" || Array.isArray(authority)) {
+    throw new TypeError("RuntimeCreateOptions.webSocketAuthority must be an object");
+  }
+  const allowInsecure = authority.allowInsecure ?? false;
+  if (typeof allowInsecure !== "boolean") {
+    throw new TypeError("WebSocketAuthority.allowInsecure must be a boolean");
   }
   return {
+    allowedOrigins: normalizeStringList(
+      authority.allowedOrigins,
+      "WebSocketAuthority.allowedOrigins",
+    ),
+    allowedProtocols: normalizeStringList(
+      authority.allowedProtocols,
+      "WebSocketAuthority.allowedProtocols",
+    ),
+    allowInsecure,
+  };
+}
+
+function normalizeWebTransportAuthority(authority = {}) {
+  if (!authority || typeof authority !== "object" || Array.isArray(authority)) {
+    throw new TypeError("RuntimeCreateOptions.webTransportAuthority must be an object");
+  }
+  const origins = normalizeStringList(
+    authority.allowedOrigins,
+    "WebTransportAuthority.allowedOrigins",
+  );
+  return new Set(
+    origins.map((origin) => {
+      const url = new URL(normalizeWebTransportUrl(origin));
+      if (
+        url.pathname !== "/" ||
+        url.search ||
+        url.hash ||
+        url.username ||
+        url.password ||
+        url.hostname.includes("*")
+      ) {
+        throw new TypeError("WebTransportAuthority.allowedOrigins requires exact https:// origins");
+      }
+      return url.origin;
+    }),
+  );
+}
+
+/** The part of the options that the WASM core enforces itself. */
+function normalizeRuntimeCreateOptions(options) {
+  return {
     fetchAuthority: normalizeFetchAuthority(options.fetchAuthority),
+    webSocketAuthority: normalizeWebSocketAuthority(options.webSocketAuthority),
   };
 }
 
@@ -656,8 +715,20 @@ function cleanupScopeOwnedHostState(regionHandle) {
 }
 
 function cleanupRuntimeOwnedHostState(runtimeHandle) {
-  const ownerKeys = deleteOwnedRegionKeys(keyOf(runtimeHandle, "runtimeHandle", "runtime"));
+  const runtimeKey = keyOf(runtimeHandle, "runtimeHandle", "runtime");
+  const ownerKeys = deleteOwnedRegionKeys(runtimeKey);
+  WEBTRANSPORT_GRANTS.delete(runtimeKey);
   closeOwnedWebTransports(ownerKeys, "runtime_close");
+}
+
+/** Whether the runtime that owns this scope may contact the origin. An unknown scope may not. */
+function webTransportOriginIsGranted(scopeKey, origin) {
+  // A parent exists before its child, so this chain cannot contain a cycle.
+  let ownerKey = scopeKey;
+  while (REGION_PARENTS.has(ownerKey)) {
+    ownerKey = REGION_PARENTS.get(ownerKey);
+  }
+  return WEBTRANSPORT_GRANTS.get(ownerKey)?.has(origin) ?? false;
 }
 
 function normalizeWebTransportUrl(url) {
@@ -1150,24 +1221,48 @@ export class FetchHandle extends BaseHandle {
   constructor(rawHandle) {
     super(rawHandle, "fetch_request");
   }
+
+  cancel(kind, message = undefined, consumerVersion = null) {
+    return task_cancel({ task: this, kind, message }, consumerVersion);
+  }
 }
 
+let initializing = null;
+
+/**
+ * Instantiate the WASM module once. The generated loader only remembers a finished
+ * start: a second call during the first one would replace the instance and strand
+ * every handle that the first caller already holds.
+ */
 async function init(input) {
-  return initWasm(input);
+  initializing ??= (async () => initWasm(input))().catch((error) => {
+    initializing = null;
+    throw error;
+  });
+  return initializing;
 }
 
 export default init;
 export { init };
 
 export function runtime_create(options = {}, consumerVersion = null) {
-  return invokeHandleOperation("runtime_create", "runtime", () =>
-    rawRuntimeCreate(
+  let webTransportOrigins;
+  const outcome = invokeHandleOperation("runtime_create", "runtime", () => {
+    if (!options || typeof options !== "object" || Array.isArray(options)) {
+      throw new TypeError("RuntimeCreateOptions must be an object");
+    }
+    webTransportOrigins = normalizeWebTransportAuthority(options.webTransportAuthority);
+    return rawRuntimeCreate(
       JSON.stringify({
         ...normalizeRuntimeCreateOptions(options),
         consumerVersion: consumerVersion ?? undefined,
       }),
-    ),
-  );
+    );
+  });
+  if (outcome.outcome === "ok") {
+    WEBTRANSPORT_GRANTS.set(keyOf(outcome.value, "runtimeHandle", "runtime"), webTransportOrigins);
+  }
+  return outcome;
 }
 
 export function runtime_close(runtimeHandle, consumerVersion = null) {
@@ -1228,15 +1323,16 @@ export function task_join(taskHandle, outcome, consumerVersion = null) {
 }
 
 export function task_cancel(request, consumerVersion = null) {
-  return invokeOutcomeOperation("task_cancel", () =>
-    rawTaskCancel(
-      requestJsonWithHandle("task", request.task, "request.task", "task", {
+  return invokeOutcomeOperation("task_cancel", () => {
+    const handleKind = request.task?.kind === "fetch_request" ? "fetch_request" : "task";
+    return rawTaskCancel(
+      requestJsonWithHandle("task", request.task, "request.task", handleKind, {
         kind: request.kind,
         message: request.message ?? undefined,
       }),
       vjson(consumerVersion),
-    ),
-  );
+    );
+  });
 }
 
 export function fetch_request(request, consumerVersion = null) {
@@ -1326,6 +1422,26 @@ export function webtransport_open(request, consumerVersion = null) {
       "compatibility_rejected",
       "permanent",
       `webtransport_open rejected: ${errorMessage(error)}. Use fetch or WebSocket when a valid HTTPS WebTransport endpoint is unavailable.`,
+    );
+  }
+  let granted;
+  try {
+    granted = webTransportOriginIsGranted(
+      keyOf(request.scope, "request.scope", "region"),
+      new URL(normalizedUrl).origin,
+    );
+  } catch (error) {
+    return failOut(
+      "invalid_handle",
+      "permanent",
+      `webtransport_open rejected: ${errorMessage(error)}`,
+    );
+  }
+  if (!granted) {
+    return failOut(
+      "capability_denied",
+      "permanent",
+      "webtransport_open exceeds the runtime's webTransportAuthority",
     );
   }
   const WebTransportConstructor = resolveWebTransportConstructor();
@@ -1681,7 +1797,7 @@ export const abiVersion = abi_version;
 export const abiFingerprint = abi_fingerprint;
 
 export const rawBindings = Object.freeze({
-  init: initWasm,
+  init,
   runtime_create: rawRuntimeCreate,
   runtime_close: rawRuntimeClose,
   scope_enter: rawScopeEnter,

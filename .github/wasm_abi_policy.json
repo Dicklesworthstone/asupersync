@@ -19,7 +19,7 @@
   },
   "expected": {
     "major_version": 1,
-    "minor_version": 0,
+    "minor_version": 1,
     "signature_fingerprint": 4558451663113424898,
     "symbols": [
       "runtime_create",

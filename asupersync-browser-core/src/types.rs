@@ -139,6 +139,14 @@ impl BrowserOperatorCountSummary {
             cleanup_pending,
         }
     }
+
+    /// Count `cancelling` of the active records as cancelled with their cleanup pending.
+    pub(crate) fn mark_cancelling(&mut self, cancelling: usize) {
+        let cancelling = saturating_usize_to_u32(cancelling).min(self.active);
+        self.active -= cancelling;
+        self.cancelled = self.cancelled.saturating_add(cancelling);
+        self.cleanup_pending = self.cleanup_pending.saturating_add(cancelling);
+    }
 }
 
 /// Browser-visible runtime summary.

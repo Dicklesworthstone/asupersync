@@ -3304,8 +3304,13 @@ Create a runtime with explicit `fetchAuthority.allowedOrigins` and
 streamed response consumption. The returned `FetchStreamHandle` exposes
 `response()` for status and headers, `read()` for the next byte chunk, `cancel()`
 for awaited teardown, and `closed` for the terminal cleanup outcome. HTTP error
-statuses remain ordinary responses. The existing `fetchRequest()` ABI operation
-retains its original behavior.
+statuses remain ordinary responses.
+
+For a response that fits into memory, `scope.fetchRequest({ url, method, body })`
+is shorter: `join()` on its handle returns status, headers and the whole body, and
+`cancel()` aborts the request. The request runs to its end even if nobody joins
+it. It has the same grant and limits as `scope.fetch()`, except that its request
+body may have 16 MiB instead of 1 MiB.
 
 Each streamed fetch owns one ledger task and starts one host request. Authority
 is captured at runtime creation and follows the recorded scope ancestry;

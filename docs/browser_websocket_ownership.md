@@ -5,7 +5,19 @@ explicit grant retained by its runtime. `RegionHandle.adoptWebSocket(socket,
 options)` transfers an existing connecting or open native socket into a region.
 Both return the same handle with awaitable opening, sending and receiving,
 a bounded inbox, native stream pipelines, and a complete asynchronous cleanup
-barrier. The existing `openWebSocket` and low-level WebSocket ABI remain unchanged.
+barrier.
+
+The older `RegionHandle.openWebSocket` and the low-level `websocketOpen` of
+`@asupersync/browser-core` obey the same grant: origin, subprotocols and
+`allowInsecure`. Without one they refuse with `capability_denied`. Sockets opened
+that way do not count towards `maxConcurrentConnections`. `adoptWebSocket` needs
+no grant, because the caller has already opened the socket.
+
+Their inbox keeps at most 4,096 unread messages and 64 MiB of unread message
+bytes, the highest limits that `connectWebSocket` accepts. A message beyond
+either limit closes the socket. `websocketRecv` then still returns every message
+received before it, next an `internal_failure` that names the limit, and last the
+close event. Use `connectWebSocket` to choose lower limits.
 
 ## Creating an authorized connection
 
@@ -55,7 +67,15 @@ Origins are canonicalized exact `ws:` or `wss:` origins. Wildcards, credentials,
 paths beyond the origin's root, queries and fragments are refused in a grant.
 Connection URLs may include paths and queries but not credentials or fragments,
 including an empty `#`. Plain `ws:` additionally requires `allowInsecure: true`;
-secure origins do not implicitly grant their insecure counterparts. There can be
+secure origins do not implicitly grant their insecure counterparts.
+
+A grant covers the origin that is asked for. Chromium and Firefox fail a handshake
+that is answered with a redirect. WebKit follows it, even to an origin without a
+grant, and neither `socket.url` nor a Content-Security-Policy shows or stops it
+(measured in WebKit 27.2). For Safari users, grant only servers that you trust not
+to redirect.
+
+There can be
 at most 64 granted origins and 64 granted subprotocols. A connection may offer
 at most 16 distinct protocol tokens, each at most 128 characters, and every token
 must be granted. An empty offer needs no protocol grant. URLs are limited to

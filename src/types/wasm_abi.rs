@@ -20,7 +20,7 @@ use thiserror::Error;
 /// Current ABI major version.
 pub const WASM_ABI_MAJOR_VERSION: u16 = 1;
 /// Current ABI minor version.
-pub const WASM_ABI_MINOR_VERSION: u16 = 0;
+pub const WASM_ABI_MINOR_VERSION: u16 = 1;
 
 /// Expected fingerprint of [`WASM_ABI_SIGNATURES_V1`].
 ///
@@ -1316,6 +1316,20 @@ impl WasmHandleTable {
         self.slots.len()
     }
 
+    /// Number of live handles of one kind in one boundary state.
+    #[must_use]
+    pub fn count_in_state(&self, kind: WasmHandleKind, state: WasmBoundaryState) -> usize {
+        self.slots
+            .iter()
+            .flatten()
+            .filter(|entry| {
+                entry.handle.kind == kind
+                    && entry.state == state
+                    && entry.ownership != WasmHandleOwnership::Released
+            })
+            .count()
+    }
+
     /// Generates a memory report for diagnostics and leak detection.
     #[must_use]
     pub fn memory_report(&self) -> WasmMemoryReport {
@@ -1607,38 +1621,68 @@ impl WasmDispatchError {
 ///
 /// Collects `WasmAbiBoundaryEvent`s emitted during dispatch for
 /// post-hoc analysis, deterministic replay, and diagnostics.
+///
+/// The log keeps the newest [`Self::CAPACITY`] events. A page can run for days and
+/// dispatches several events for each task, so older events are dropped and counted in
+/// [`Self::dropped`]. A caller that needs every event calls [`Self::drain`] in time.
 #[derive(Debug, Default)]
 pub struct WasmBoundaryEventLog {
+    /// Holds up to twice the capacity, of which only the newest events are visible.
+    /// Removing the older half at once keeps `record` cheap and `events` one slice.
     events: Vec<WasmAbiBoundaryEvent>,
+    dropped: u64,
 }
 
 impl WasmBoundaryEventLog {
+    /// Number of events the log keeps.
+    pub const CAPACITY: usize = 4096;
+
     /// Creates an empty event log.
     #[must_use]
     pub fn new() -> Self {
-        Self { events: Vec::new() }
+        Self::default()
     }
 
-    /// Records a boundary event.
+    /// Records a boundary event. A full log drops its oldest event.
     pub fn record(&mut self, event: WasmAbiBoundaryEvent) {
+        if self.events.len() >= 2 * Self::CAPACITY {
+            self.events.drain(..Self::CAPACITY);
+        }
         self.events.push(event);
+        if self.events.len() > Self::CAPACITY {
+            self.dropped += 1;
+        }
     }
 
-    /// Returns all recorded events.
+    /// Index of the oldest event that is still kept.
+    fn first_kept(&self) -> usize {
+        self.events.len().saturating_sub(Self::CAPACITY)
+    }
+
+    /// Returns the kept events, oldest first.
     #[must_use]
     pub fn events(&self) -> &[WasmAbiBoundaryEvent] {
-        &self.events
+        &self.events[self.first_kept()..]
     }
 
-    /// Drains all events, returning them.
+    /// Drains all kept events, returning them oldest first.
     pub fn drain(&mut self) -> Vec<WasmAbiBoundaryEvent> {
-        std::mem::take(&mut self.events)
+        let first_kept = self.first_kept();
+        let mut events = std::mem::take(&mut self.events);
+        events.drain(..first_kept);
+        events
     }
 
-    /// Number of recorded events.
+    /// Number of events dropped so far because the log was full.
+    #[must_use]
+    pub fn dropped(&self) -> u64 {
+        self.dropped
+    }
+
+    /// Number of kept events.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.events.len()
+        self.events().len()
     }
 
     /// Whether the log is empty.
@@ -1829,21 +1873,13 @@ impl WasmExportDispatcher {
             .map_err(WasmDispatchError::Handle)?
             .state;
 
-        for target in [
-            WasmBoundaryState::Cancelling,
-            WasmBoundaryState::Draining,
-            WasmBoundaryState::Closed,
+        for phase in [
+            CancelPhase::Requested,
+            CancelPhase::Cancelling,
+            CancelPhase::Finalizing,
+            CancelPhase::Completed,
         ] {
-            let current = self
-                .handles
-                .get(handle)
-                .map_err(WasmDispatchError::Handle)?
-                .state;
-            if is_valid_wasm_boundary_transition(current, target) {
-                self.handles
-                    .transition(handle, target)
-                    .map_err(WasmDispatchError::Handle)?;
-            }
+            self.apply_runtime_cancel_phase(handle, phase)?;
         }
 
         if self
@@ -2138,7 +2174,11 @@ impl WasmExportDispatcher {
         Ok(outcome)
     }
 
-    /// `TaskCancel`: requests cancellation of a task.
+    /// `TaskCancel`: requests cancellation of a task or of a running fetch.
+    ///
+    /// The handle stays live in `Cancelling` until its work has been drained and
+    /// `task_join` or `fetch_complete` ends it. The host asks
+    /// [`Self::apply_runtime_cancel_phase`] whether to abort the JS `AbortSignal`.
     pub fn task_cancel(
         &mut self,
         request: &WasmTaskCancelRequest,
@@ -2151,7 +2191,10 @@ impl WasmExportDispatcher {
             .get(&request.task)
             .map_err(WasmDispatchError::Handle)?;
 
-        if entry.handle.kind != WasmHandleKind::Task {
+        if !matches!(
+            entry.handle.kind,
+            WasmHandleKind::Task | WasmHandleKind::FetchRequest
+        ) {
             return Err(WasmDispatchError::InvalidState {
                 state: entry.state,
                 symbol: WasmAbiSymbol::TaskCancel,
@@ -2159,7 +2202,7 @@ impl WasmExportDispatcher {
         }
         let state_from = entry.state;
 
-        // Only active tasks can be cancelled
+        // Only active work can be cancelled
         if state_from != WasmBoundaryState::Active {
             return Err(WasmDispatchError::InvalidState {
                 state: state_from,
@@ -2167,9 +2210,7 @@ impl WasmExportDispatcher {
             });
         }
 
-        self.handles
-            .transition(&request.task, WasmBoundaryState::Cancelling)
-            .map_err(WasmDispatchError::Handle)?;
+        self.apply_runtime_cancel_phase(&request.task, CancelPhase::Requested)?;
 
         self.emit_event(
             WasmAbiSymbol::TaskCancel,
@@ -2323,6 +2364,44 @@ impl WasmExportDispatcher {
                 .map_err(WasmDispatchError::Handle)?;
         }
 
+        Ok(update)
+    }
+
+    /// Applies one phase of a runtime cancellation to a handle: the counterpart of
+    /// [`Self::apply_abort`].
+    ///
+    /// `abort_signal_aborted` in the update tells the host whether the handle's JS
+    /// `AbortSignal` has to be aborted, which the configured abort interop mode
+    /// decides. `propagated_to_abort_signal` is true for the first such phase only.
+    pub fn apply_runtime_cancel_phase(
+        &mut self,
+        handle: &WasmHandleRef,
+        phase: CancelPhase,
+    ) -> Result<WasmAbortInteropUpdate, WasmDispatchError> {
+        let state = self
+            .handles
+            .get(handle)
+            .map_err(WasmDispatchError::Handle)?
+            .state;
+        // A handle that is past `Active` has already had its first phase.
+        let signalled = matches!(
+            state,
+            WasmBoundaryState::Cancelling | WasmBoundaryState::Draining | WasmBoundaryState::Closed
+        );
+        let update = apply_runtime_cancel_phase_event(
+            WasmAbortInteropSnapshot {
+                mode: self.abort_mode,
+                boundary_state: state,
+                abort_signal_aborted: signalled
+                    && self.abort_mode.propagates_runtime_to_abort_signal(),
+            },
+            phase,
+        );
+        if update.next_boundary_state != state {
+            self.handles
+                .transition(handle, update.next_boundary_state)
+                .map_err(WasmDispatchError::Handle)?;
+        }
         Ok(update)
     }
 }
@@ -2655,7 +2734,7 @@ pub struct WasmDispatcherDiagnostics {
     pub dispatch_count: u64,
     /// Handle table memory report.
     pub memory_report: WasmMemoryReport,
-    /// Number of boundary events recorded.
+    /// Number of boundary events the log keeps (at most `WasmBoundaryEventLog::CAPACITY`).
     pub event_count: usize,
     /// Handles that appear leaked (Closed but not released).
     pub leaks: Vec<WasmHandleRef>,

@@ -66,7 +66,7 @@ Required pass/fail status values are:
 
 | Contract ID | Capability Track | Source Contract Input | Runner Command | Pass Criteria | Failure Class | Required Artifacts | Gate Binding |
 |---|---|---|---|---|---|---|---|
-| `EC-T4-01` | `T4` | functional parity D15/D16 + non-functional NF15 | `rch exec -- env CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_tokio_executable_conformance_docs cargo test --test tls_conformance -- --nocapture` | transport-level conformance assertions pass for enabled surfaces | `semantic_drift` | `summary.json`, `event_log.txt` | `Gate-A` |
+| `EC-T4-01` | `T4` | functional parity D15/D16 + non-functional NF15 | `rch exec -- env CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_tokio_executable_conformance_docs cargo test --features tls --test tls_conformance -- --nocapture` | transport-level conformance assertions pass for enabled surfaces | `semantic_drift` | `summary.json`, `event_log.txt` | `Gate-A` |
 | `EC-T4-02` | `T4` | T8.1 cross-domain replay model `LM-S6` | `rch exec -- env CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_tokio_executable_conformance_docs cargo test --test replay_e2e_suite -- --nocapture` | replay-delta signals stay within contract policy | `timing_drift` | `event_log.txt`, `failed_assertions.json`, `repro_manifest.json` | `Gate-C` |
 
 ### 3.4 Track T5 (web/middleware/gRPC)

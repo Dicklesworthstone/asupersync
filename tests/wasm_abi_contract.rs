@@ -177,7 +177,7 @@ fn wasm_abi_signature_matrix_matches_v1_contract() {
 #[test]
 fn wasm_abi_version_and_fingerprint_constants_match_signature_table() {
     assert_eq!(WASM_ABI_MAJOR_VERSION, 1);
-    assert_eq!(WASM_ABI_MINOR_VERSION, 0);
+    assert_eq!(WASM_ABI_MINOR_VERSION, 1);
     assert_eq!(
         wasm_abi_signature_fingerprint(&WASM_ABI_SIGNATURES_V1),
         WASM_ABI_SIGNATURE_FINGERPRINT_V1
@@ -287,7 +287,7 @@ fn wasm_boundary_event_log_fields_are_deterministic() {
             "symbol"
         ]
     );
-    assert_eq!(fields["abi_version"], "1.0");
+    assert_eq!(fields["abi_version"], "1.1");
     assert_eq!(fields["symbol"], "task_cancel");
     assert_eq!(fields["compatibility"], "exact");
     assert_eq!(fields["compatibility_decision"], "exact");

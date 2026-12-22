@@ -6,7 +6,7 @@ use asupersync::types::{
 };
 use asupersync_browser_core::types::{
     BROWSER_OPERATOR_SNAPSHOT_SCHEMA_VERSION, BrowserOperatorConsoleSnapshot,
-    BrowserOperatorSnapshotKind,
+    BrowserOperatorCountSummary, BrowserOperatorSnapshotKind,
 };
 use asupersync_browser_core::{
     abi_fingerprint, abi_version, browser_operator_snapshot, dispatcher_diagnostics_for_tests,
@@ -67,6 +67,21 @@ fn runtime_create_request_json(
         "fetchAuthority": fetch_authority
     })
     .to_string()
+}
+
+/// A runtime that may open sockets to example.com, and one scope of it.
+fn websocket_scope(label: &str, web_socket_authority: serde_json::Value) -> (String, String) {
+    let request = serde_json::json!({ "webSocketAuthority": web_socket_authority }).to_string();
+    let runtime_json = runtime_create(Some(request)).expect("runtime_create succeeds");
+    let scope_json = scope_enter(
+        to_json(&WasmScopeEnterRequest {
+            parent: parse_json(&runtime_json),
+            label: Some(label.to_string()),
+        }),
+        None,
+    )
+    .expect("scope_enter succeeds");
+    (runtime_json, scope_json)
 }
 
 #[test]
@@ -159,6 +174,76 @@ fn browser_operator_snapshot_export_projects_live_dispatcher_diagnostics() {
     assert_eq!(closed.kind, BrowserOperatorSnapshotKind::EmptyRuntime);
     assert_eq!(closed.runtime.logical_tick, 6);
     assert_eq!(closed.tasks.total, 0);
+}
+
+#[test]
+fn cancelled_work_is_visible_until_it_has_been_drained() {
+    reset_dispatcher_for_tests();
+    let task_counts = || {
+        let snapshot = browser_operator_snapshot().expect("snapshot succeeds");
+        parse_json::<BrowserOperatorConsoleSnapshot>(&snapshot).tasks
+    };
+    let cancel = |handle: &WasmHandleRef| {
+        task_cancel(
+            to_json(&WasmTaskCancelRequest {
+                task: *handle,
+                kind: "user".to_string(),
+                message: None,
+            }),
+            None,
+        )
+    };
+
+    let runtime_json = runtime_create(Some(runtime_create_request_json(None, true)))
+        .expect("runtime_create succeeds");
+    let runtime: WasmHandleRef = parse_json(&runtime_json);
+    let spawn = || {
+        task_spawn(
+            to_json(&WasmTaskSpawnRequest {
+                scope: runtime,
+                label: None,
+                cancel_kind: None,
+            }),
+            None,
+        )
+        .expect("task_spawn succeeds")
+    };
+    let (cancelled, untouched) = (spawn(), spawn());
+    let fetch_json = fetch_request(
+        to_json(&WasmFetchRequest {
+            scope: runtime,
+            url: "https://example.com/data".to_string(),
+            method: "GET".to_string(),
+            credentials: false,
+            body: None,
+        }),
+        None,
+    )
+    .expect("fetch_request succeeds");
+    let WasmAbiOutcomeEnvelope::Ok {
+        value: WasmAbiValue::Handle(fetch),
+    } = parse_json(&fetch_json)
+    else {
+        panic!("expected a fetch handle, got {fetch_json}");
+    };
+    assert_eq!(task_counts(), BrowserOperatorCountSummary::new(2, 2, 0, 0));
+
+    // A cancelled fetch is not a cancelled task, and it can be cancelled only once.
+    cancel(&fetch).expect("a running fetch can be cancelled");
+    cancel(&fetch).expect_err("the fetch is already being cancelled");
+    assert_eq!(task_counts(), BrowserOperatorCountSummary::new(2, 2, 0, 0));
+
+    cancel(&parse_json(&cancelled)).expect("a running task can be cancelled");
+    assert_eq!(task_counts(), BrowserOperatorCountSummary::new(2, 1, 1, 1));
+
+    let done = to_json(&WasmAbiOutcomeEnvelope::Ok {
+        value: WasmAbiValue::Unit,
+    });
+    task_join(cancelled, done.clone(), None).expect("the cancelled task ends");
+    assert_eq!(task_counts(), BrowserOperatorCountSummary::new(1, 1, 0, 0));
+    task_join(untouched, done, None).expect("the other task ends");
+    runtime_close(runtime_json, None).expect("runtime_close succeeds");
+    assert!(dispatcher_diagnostics_for_tests().is_clean());
 }
 
 #[test]
@@ -440,13 +525,13 @@ fn adapter_boundary_accepts_backward_compatible_consumer_minor() {
 fn websocket_bridge_round_trip_and_cancel_surface() {
     reset_dispatcher_for_tests();
 
-    let runtime_json = runtime_create(None).expect("runtime_create succeeds");
-    let runtime: WasmHandleRef = parse_json(&runtime_json);
-    let scope_req = WasmScopeEnterRequest {
-        parent: runtime,
-        label: Some("ws".to_string()),
-    };
-    let scope_json = scope_enter(to_json(&scope_req), None).expect("scope_enter succeeds");
+    let (runtime_json, scope_json) = websocket_scope(
+        "ws",
+        serde_json::json!({
+            "allowedOrigins": ["wss://example.com"],
+            "allowedProtocols": ["chat.v1"]
+        }),
+    );
     let scope: WasmHandleRef = parse_json(&scope_json);
 
     let open_json = websocket_open(
@@ -533,13 +618,10 @@ fn websocket_bridge_round_trip_and_cancel_surface() {
 fn websocket_bridge_close_and_validation_surface() {
     reset_dispatcher_for_tests();
 
-    let runtime_json = runtime_create(None).expect("runtime_create succeeds");
-    let runtime: WasmHandleRef = parse_json(&runtime_json);
-    let scope_req = WasmScopeEnterRequest {
-        parent: runtime,
-        label: Some("ws-close".to_string()),
-    };
-    let scope_json = scope_enter(to_json(&scope_req), None).expect("scope_enter succeeds");
+    let (runtime_json, scope_json) = websocket_scope(
+        "ws-close",
+        serde_json::json!({ "allowedOrigins": ["wss://example.com"] }),
+    );
     let scope: WasmHandleRef = parse_json(&scope_json);
 
     let open_json = websocket_open(
@@ -609,16 +691,10 @@ fn websocket_bridge_close_and_validation_surface() {
 fn websocket_close_failure_preserves_host_state_for_retry() {
     reset_dispatcher_for_tests();
 
-    let runtime_json = runtime_create(None).expect("runtime_create succeeds");
-    let runtime: WasmHandleRef = parse_json(&runtime_json);
-    let scope_json = scope_enter(
-        to_json(&WasmScopeEnterRequest {
-            parent: runtime,
-            label: Some("ws-close-retry".to_string()),
-        }),
-        None,
-    )
-    .expect("scope_enter succeeds");
+    let (runtime_json, scope_json) = websocket_scope(
+        "ws-close-retry",
+        serde_json::json!({ "allowedOrigins": ["wss://example.com"] }),
+    );
     let scope: WasmHandleRef = parse_json(&scope_json);
 
     let open_json = websocket_open(
@@ -696,16 +772,10 @@ fn websocket_close_failure_preserves_host_state_for_retry() {
 fn websocket_cancel_failure_preserves_host_state_for_cleanup() {
     reset_dispatcher_for_tests();
 
-    let runtime_json = runtime_create(None).expect("runtime_create succeeds");
-    let runtime: WasmHandleRef = parse_json(&runtime_json);
-    let scope_json = scope_enter(
-        to_json(&WasmScopeEnterRequest {
-            parent: runtime,
-            label: Some("ws-cancel-retry".to_string()),
-        }),
-        None,
-    )
-    .expect("scope_enter succeeds");
+    let (runtime_json, scope_json) = websocket_scope(
+        "ws-cancel-retry",
+        serde_json::json!({ "allowedOrigins": ["wss://example.com"] }),
+    );
     let scope: WasmHandleRef = parse_json(&scope_json);
 
     let open_json = websocket_open(
@@ -766,17 +836,94 @@ fn websocket_cancel_failure_preserves_host_state_for_cleanup() {
     );
 }
 
+/// A server that sends faster than the page reads filled the memory without any limit
+/// (asupersync-bi2462.216). The host socket of these tests receives what it sends.
+#[test]
+fn websocket_flood_ends_with_a_typed_failure_and_a_closed_socket() {
+    const MAX_MESSAGES: usize = 4096;
+    reset_dispatcher_for_tests();
+
+    let (runtime_json, scope_json) = websocket_scope(
+        "ws-flood",
+        serde_json::json!({ "allowedOrigins": ["wss://example.com"] }),
+    );
+    let scope: WasmHandleRef = parse_json(&scope_json);
+    let open_json = websocket_open(
+        serde_json::json!({"scope": scope, "url": "wss://example.com/flood"}).to_string(),
+        None,
+    )
+    .expect("websocket_open succeeds");
+    let socket = match parse_json::<WasmAbiOutcomeEnvelope>(&open_json) {
+        WasmAbiOutcomeEnvelope::Ok {
+            value: WasmAbiValue::Handle(handle),
+        } => handle,
+        other => panic!("expected handle, got {other:?}"),
+    };
+    let send = |text: &str| {
+        websocket_send(
+            serde_json::json!({"socket": socket, "value": {"kind": "string", "value": text}})
+                .to_string(),
+            None,
+        )
+    };
+    let recv = || -> WasmAbiOutcomeEnvelope {
+        let outcome = websocket_recv(serde_json::json!({"socket": socket}).to_string(), None);
+        parse_json(&outcome.expect("websocket_recv succeeds"))
+    };
+
+    // One message more than the inbox holds.
+    for index in 0..=MAX_MESSAGES {
+        send(&index.to_string()).expect("the socket is open until the inbox overflows");
+    }
+    let late = error_message(send("late").expect_err("an overflow closes the socket"));
+    assert!(late.contains("already closed"), "got: {late}");
+
+    // Nothing is lost in silence: every message that fitted, then the failure.
+    for index in 0..MAX_MESSAGES {
+        match recv() {
+            WasmAbiOutcomeEnvelope::Ok {
+                value: WasmAbiValue::String(text),
+            } => assert_eq!(text, index.to_string()),
+            other => panic!("message {index} was lost, got {other:?}"),
+        }
+    }
+    match recv() {
+        WasmAbiOutcomeEnvelope::Err { failure } => {
+            assert_eq!(failure.code, WasmAbiErrorCode::InternalFailure);
+            assert!(
+                failure.message.contains("receive buffer limit exceeded"),
+                "got: {}",
+                failure.message
+            );
+        }
+        other => panic!("the reader was not told about the overflow, got {other:?}"),
+    }
+    assert!(matches!(
+        recv(),
+        WasmAbiOutcomeEnvelope::Ok {
+            value: WasmAbiValue::Unit
+        }
+    ));
+
+    websocket_close(serde_json::json!({"socket": socket}).to_string(), None)
+        .expect("an overflowed socket can be released");
+    scope_close(scope_json, None).expect("scope_close succeeds");
+    runtime_close(runtime_json, None).expect("runtime_close succeeds");
+    let diagnostics = dispatcher_diagnostics_for_tests();
+    assert!(
+        diagnostics.is_clean(),
+        "expected clean diagnostics: {diagnostics:?}"
+    );
+}
+
 #[test]
 fn websocket_binary_message_round_trip() {
     reset_dispatcher_for_tests();
 
-    let runtime_json = runtime_create(None).expect("runtime_create succeeds");
-    let runtime: WasmHandleRef = parse_json(&runtime_json);
-    let scope_req = WasmScopeEnterRequest {
-        parent: runtime,
-        label: Some("ws-binary".to_string()),
-    };
-    let scope_json = scope_enter(to_json(&scope_req), None).expect("scope_enter succeeds");
+    let (runtime_json, scope_json) = websocket_scope(
+        "ws-binary",
+        serde_json::json!({ "allowedOrigins": ["wss://example.com"] }),
+    );
     let scope: WasmHandleRef = parse_json(&scope_json);
 
     let open_json = websocket_open(
@@ -836,13 +983,13 @@ fn websocket_binary_message_round_trip() {
 fn websocket_recv_empty_returns_idle() {
     reset_dispatcher_for_tests();
 
-    let runtime_json = runtime_create(None).expect("runtime_create succeeds");
-    let runtime: WasmHandleRef = parse_json(&runtime_json);
-    let scope_req = WasmScopeEnterRequest {
-        parent: runtime,
-        label: Some("ws-idle".to_string()),
-    };
-    let scope_json = scope_enter(to_json(&scope_req), None).expect("scope_enter succeeds");
+    let (runtime_json, scope_json) = websocket_scope(
+        "ws-idle",
+        serde_json::json!({
+            "allowedOrigins": ["ws://example.com"],
+            "allowInsecure": true
+        }),
+    );
     let scope: WasmHandleRef = parse_json(&scope_json);
 
     let open_json = websocket_open(
@@ -891,13 +1038,10 @@ fn websocket_recv_empty_returns_idle() {
 fn websocket_multiple_handles_in_same_scope() {
     reset_dispatcher_for_tests();
 
-    let runtime_json = runtime_create(None).expect("runtime_create succeeds");
-    let runtime: WasmHandleRef = parse_json(&runtime_json);
-    let scope_req = WasmScopeEnterRequest {
-        parent: runtime,
-        label: Some("ws-multi".to_string()),
-    };
-    let scope_json = scope_enter(to_json(&scope_req), None).expect("scope_enter succeeds");
+    let (runtime_json, scope_json) = websocket_scope(
+        "ws-multi",
+        serde_json::json!({ "allowedOrigins": ["wss://example.com"] }),
+    );
     let scope: WasmHandleRef = parse_json(&scope_json);
 
     // Open two WebSocket connections in the same scope
@@ -1035,16 +1179,111 @@ fn websocket_url_validation_rejects_empty_and_bad_schemes() {
 }
 
 #[test]
+fn websocket_open_needs_the_grant_of_its_own_runtime() {
+    reset_dispatcher_for_tests();
+
+    let open = |scope: WasmHandleRef, url: &str, protocols: &[&str]| {
+        websocket_open(
+            serde_json::json!({ "scope": scope, "url": url, "protocols": protocols }).to_string(),
+            None,
+        )
+    };
+    let assert_denied = |scope: WasmHandleRef, url: &str, protocols: &[&str]| {
+        let error = error_message(open(scope, url, protocols).expect_err("no grant covers it"));
+        let failure: WasmAbiFailure = parse_json(&error);
+        assert_eq!(
+            failure.code,
+            WasmAbiErrorCode::CapabilityDenied,
+            "{url} {protocols:?}: {failure:?}"
+        );
+    };
+
+    let (bare_runtime, bare_scope) = websocket_scope("bare", serde_json::json!({}));
+    let bare: WasmHandleRef = parse_json(&bare_scope);
+    let (granted_runtime, granted_scope) = websocket_scope(
+        "granted",
+        serde_json::json!({
+            "allowedOrigins": ["wss://Example.com:443", "ws://example.com"],
+            "allowedProtocols": ["chat.v1"]
+        }),
+    );
+    let granted: WasmHandleRef = parse_json(&granted_scope);
+    let child_scope = scope_enter(
+        to_json(&WasmScopeEnterRequest {
+            parent: granted,
+            label: None,
+        }),
+        None,
+    )
+    .expect("scope_enter succeeds");
+    let child: WasmHandleRef = parse_json(&child_scope);
+
+    assert_denied(bare, "wss://example.com/feed", &[]);
+    for scope in [granted, child] {
+        assert_denied(scope, "wss://example.com:8443/feed", &[]);
+        assert_denied(scope, "wss://other.example.com/feed", &[]);
+        assert_denied(scope, "wss://example.com.evil.test/feed", &[]);
+        assert_denied(scope, "ws://example.com/feed", &[]);
+        assert_denied(scope, "wss://example.com/feed", &["chat.v1", "chat.v2"]);
+    }
+    // A refusal leaves no task behind: two runtimes and three scopes are all there is.
+    let live_handles = || {
+        dispatcher_diagnostics_for_tests()
+            .memory_report
+            .live_handles
+    };
+    assert_eq!(live_handles(), 5);
+    for scope in [granted, child] {
+        let opened = open(scope, "wss://example.com/feed", &["chat.v1"]).expect("granted");
+        let socket = match parse_json(&opened) {
+            WasmAbiOutcomeEnvelope::Ok {
+                value: WasmAbiValue::Handle(handle),
+            } => handle,
+            other => panic!("expected a socket handle, got {other:?}"),
+        };
+        websocket_close(
+            serde_json::json!({ "socket": socket, "reason": "done" }).to_string(),
+            None,
+        )
+        .expect("close succeeds");
+    }
+    assert_eq!(live_handles(), 5);
+
+    for scope in [child_scope, granted_scope, bare_scope] {
+        scope_close(scope, None).expect("scope_close");
+    }
+    for runtime in [granted_runtime, bare_runtime] {
+        runtime_close(runtime, None).expect("runtime_close");
+    }
+    assert!(dispatcher_diagnostics_for_tests().is_clean());
+
+    // A new runtime in a reused handle slot starts without the old grant.
+    let (_runtime, scope) = websocket_scope("later", serde_json::json!({}));
+    assert_denied(parse_json(&scope), "wss://example.com/feed", &[]);
+}
+
+#[test]
+fn runtime_create_refuses_a_websocket_grant_that_names_no_exact_origin() {
+    reset_dispatcher_for_tests();
+
+    for origin in ["*", "https://example.com", "wss://user@example.com", ""] {
+        let request = serde_json::json!({ "webSocketAuthority": { "allowedOrigins": [origin] } });
+        runtime_create(Some(request.to_string())).expect_err(origin);
+    }
+    assert!(dispatcher_diagnostics_for_tests().is_clean());
+}
+
+#[test]
 fn websocket_url_validation_accepts_mixed_case_ws_schemes() {
     reset_dispatcher_for_tests();
 
-    let runtime_json = runtime_create(None).expect("runtime_create succeeds");
-    let runtime: WasmHandleRef = parse_json(&runtime_json);
-    let scope_req = WasmScopeEnterRequest {
-        parent: runtime,
-        label: Some("ws-case-insensitive".to_string()),
-    };
-    let scope_json = scope_enter(to_json(&scope_req), None).expect("scope_enter succeeds");
+    let (runtime_json, scope_json) = websocket_scope(
+        "ws-case-insensitive",
+        serde_json::json!({
+            "allowedOrigins": ["wss://example.com", "ws://example.com"],
+            "allowInsecure": true
+        }),
+    );
     let scope: WasmHandleRef = parse_json(&scope_json);
 
     for url in ["WSS://example.com/ws", "Ws://example.com/ws"] {

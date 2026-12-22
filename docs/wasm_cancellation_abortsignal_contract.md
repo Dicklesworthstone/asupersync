@@ -52,6 +52,18 @@ state transition rules.
   abort to `true`.
 - Already-aborted signals remain aborted without duplicate propagation events.
 
+`WasmExportDispatcher::apply_runtime_cancel_phase` applies it to a live handle.
+`task_cancel` and the close of an owner go through it. The browser core then aborts
+the host fetch if the update has `abort_signal_aborted`.
+
+## What JavaScript Sees
+
+`browser_operator_snapshot()` counts a task between `requested` and its join under
+`tasks.cancelled` and `tasks.cleanup_pending` instead of `tasks.active`. `requested`
+and `cancelling` share one boundary state, so a page cannot tell them apart. After
+the join the task is gone from the counts, and a cancelled outcome of the SDK
+carries `cancellation.phase = "completed"`.
+
 ## Determinism & Reproducibility
 
 - Interop helpers are pure data transforms (no ambient side effects).

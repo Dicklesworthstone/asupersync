@@ -15,13 +15,26 @@ accepted task retirement:
 message. Both return a cleanup receipt: intentional cancellation can retire
 successfully and produce `Outcome.ok(undefined)`.
 
+## Granting an origin
+
+New sessions are denied by default. Name the exact `https:` origins when creating
+the runtime; wildcards, paths and credentials are refused, and there can be at most
+64. `openWebTransport` to any other origin returns `capability_denied` and creates
+neither a session nor a task. The low-level `webtransportOpen` of
+`@asupersync/browser-core` takes the same `webTransportAuthority` in
+`runtimeCreate`. `fetchAuthority` and `webSocketAuthority` do not grant
+WebTransport.
+
 ## A scope owns the complete workflow
 
-With an existing `BrowserRuntime`, bracket a session and its reliable streams:
+Bracket a session and its reliable streams:
 
 ```ts
-import { Outcome, unwrapOutcome } from "@asupersync/browser";
+import { createBrowserRuntime, Outcome, unwrapOutcome } from "@asupersync/browser";
 
+const runtime = unwrapOutcome(await createBrowserRuntime({
+  webTransportAuthority: { allowedOrigins: ["https://transport.example.test"] },
+}));
 const result = await runtime.withScopeAsync(async scope => {
   const session = unwrapOutcome(scope.openWebTransport(
     "https://transport.example.test/session",
