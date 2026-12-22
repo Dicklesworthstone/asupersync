@@ -233,6 +233,97 @@ async fn authenticated_udp_pair_with_parameters(
     (client.unwrap(), server.unwrap())
 }
 
+/// The kernel refuses to send to port 0. When the connection followed the
+/// source of a valid packet (bf892e787), one packet from there ended it, and
+/// the managed endpoint removed it. No socket can own that address, so the
+/// packet arrives through the buffer of early packets, which both owners feed
+/// into their ordinary receive path.
+#[test]
+fn packet_from_an_unsendable_address_neither_ends_nor_moves_the_connection() {
+    for managed in [false, true] {
+        let runtime = crate::runtime::RuntimeBuilder::current_thread()
+            .with_reactor(crate::runtime::reactor::create_reactor().unwrap())
+            .build()
+            .unwrap();
+        runtime.block_on(runtime.handle().spawn(async move {
+            let cx = Cx::current().expect("native address test runtime");
+            let (mut client, mut server) = authenticated_udp_pair().await;
+            assert!(server.early_one_rtt_packets.is_empty());
+            let peer = server.peer_addr;
+            let server_cid = server.local_cid;
+            let frames = [QuicFrame::Ping];
+            let mut payload = BytesMut::new();
+            NativeQuicConnection::encode_frames(&frames, &mut payload).unwrap();
+            let data = assemble_protected_1rtt_packet(
+                &cx,
+                server_cid,
+                client.connection.inner_mut(),
+                &mut client.protection,
+                &frames,
+                &payload,
+                1,
+                true,
+            )
+            .await
+            .unwrap();
+            let arrival = |src_addr| ReceivedPacket {
+                src_addr,
+                data: data.clone(),
+                receive_time: Instant::now(),
+                transmit_time: None,
+            };
+            server
+                .early_one_rtt_packets
+                .push(arrival("127.0.0.1:0".parse().unwrap()));
+            // Output is due, so a wrong destination is used at once.
+            server.connection.inner_mut().queue_ping(&cx).unwrap();
+            if managed {
+                let config = ManagedEndpointConfig {
+                    is_server: true,
+                    ..ManagedEndpointConfig::default()
+                };
+                let mut endpoint = server.into_managed(&cx, config).unwrap();
+                let mut ticks = 0;
+                let mut tick = Box::pin(crate::time::sleep(cx.now(), Duration::ZERO));
+                endpoint
+                    .run_event_loop_with_application(&cx, |cx, _, task| {
+                        while tick.as_mut().poll(task).is_ready() {
+                            ticks += 1;
+                            if ticks == 10 {
+                                return Poll::Ready(Ok(()));
+                            }
+                            tick =
+                                Box::pin(crate::time::sleep(cx.now(), Duration::from_millis(10)));
+                        }
+                        Poll::Pending
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(endpoint.connection_stats().active_connections, 1);
+                let open = endpoint
+                    .with_connection_mut(&cx, server_cid, |held| held.can_send_app_data())
+                    .expect("a foreign packet must not remove the connection");
+                assert!(open);
+                return;
+            }
+            let foreign = server
+                .drive_io_once(&cx, Duration::from_millis(100))
+                .await
+                .expect("a foreign packet must not end the connection");
+            assert_eq!((foreign.packets_received, foreign.packets_dropped), (0, 1));
+            assert!(foreign.packets_sent > 0, "the due PING left");
+            assert_eq!(server.peer_addr, peer);
+            // The dropped packet did not use up its number.
+            server.early_one_rtt_packets.push(arrival(peer));
+            let genuine = server
+                .drive_io_once(&cx, Duration::from_millis(100))
+                .await
+                .unwrap();
+            assert_eq!((genuine.packets_received, genuine.packets_dropped), (1, 0));
+        }));
+    }
+}
+
 async fn deliver_peer_ack(
     sender: &mut NativeQuicUdpConnection,
     receiver: &mut NativeQuicUdpConnection,

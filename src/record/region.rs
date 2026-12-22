@@ -648,13 +648,18 @@ impl RegionObligationTarget {
         }
     }
 
-    fn make_handle(&self, holder: TaskId, cleanup_task: bool) -> ObligationAdmissionHandle {
+    fn make_handle(
+        &self,
+        holder: TaskId,
+        cleanup_task: bool,
+        live: bool,
+    ) -> ObligationAdmissionHandle {
         ObligationAdmissionHandle {
             state: self.state.clone(),
             inner: self.inner.clone(),
             holder,
             region: self.region,
-            live: AtomicBool::new(true),
+            live: AtomicBool::new(live),
             cleanup_task,
         }
     }
@@ -678,17 +683,7 @@ pub(crate) struct LazyObligationAdmission {
 
 impl Clone for LazyObligationAdmission {
     fn clone(&self) -> Self {
-        if let Some(handle) = self.materialize() {
-            Self::from_handle(Arc::clone(handle))
-        } else {
-            Self {
-                target: None,
-                holder: self.holder,
-                cleanup_task: self.cleanup_task,
-                live: AtomicBool::new(false),
-                materialized: std::sync::OnceLock::new(),
-            }
-        }
+        Self::from_handle(Arc::clone(self.materialize()))
     }
 }
 
@@ -746,26 +741,28 @@ impl LazyObligationAdmission {
             .is_none_or(|handle| handle.is_live())
     }
 
+    /// The handle that all copies of a context share.
+    ///
+    /// After revocation it is given out revoked. It then admits nothing, and
+    /// the caller's own checks name the reason in their order: runtime gone,
+    /// region closed, holder ended.
     #[inline]
-    pub(crate) fn materialize(&self) -> Option<&Arc<ObligationAdmissionHandle>> {
-        if !self.live.load(Ordering::SeqCst) {
-            return None;
-        }
+    pub(crate) fn materialize(&self) -> &Arc<ObligationAdmissionHandle> {
         let handle = self.materialized.get_or_init(|| {
             let target = self
                 .target
                 .as_ref()
                 .expect("unmaterialized LazyObligationAdmission carries a RegionObligationTarget");
-            Arc::new(target.make_handle(self.holder, self.cleanup_task))
+            let live = self.live.load(Ordering::SeqCst);
+            Arc::new(target.make_handle(self.holder, self.cleanup_task, live))
         });
         // Establish total ordering with `revoke()`'s store + SeqCst fence so
         // either `revoke()` observes this handle or we observe `live == false`.
         std::sync::atomic::fence(Ordering::SeqCst);
-        if !self.live.load(Ordering::SeqCst) {
+        if !self.live.load(Ordering::SeqCst) && handle.is_live() {
             handle.revoke();
-            return None;
         }
-        Some(handle)
+        handle
     }
 }
 
@@ -1443,7 +1440,10 @@ impl RegionRecord {
         holder: TaskId,
         cleanup_task: bool,
     ) -> Arc<ObligationAdmissionHandle> {
-        Arc::new(self.obligation_target.make_handle(holder, cleanup_task))
+        Arc::new(
+            self.obligation_target
+                .make_handle(holder, cleanup_task, true),
+        )
     }
 
     #[inline]

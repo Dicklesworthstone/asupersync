@@ -2051,6 +2051,193 @@ mod registered_context_tests {
         });
     }
 
+    /// Every public way to change a copy of a context (`attenuate_*` go
+    /// through `attenuate`). A changed copy gets its own handles, and must
+    /// still share its task's clock, diagnostics and obligation admission.
+    #[cfg(all(feature = "full-runtime", not(target_arch = "wasm32")))]
+    const CHANGES: [(&str, fn(&Cx) -> Cx); 5] = [
+        ("with_pressure", |cx| {
+            cx.clone()
+                .with_pressure(Arc::new(crate::types::SystemPressure::new()))
+        }),
+        ("with_macaroon", |cx| {
+            cx.clone().with_macaroon(changed_copy_macaroon())
+        }),
+        ("with_remote_cap", |cx| {
+            cx.clone().with_remote_cap(crate::remote::RemoteCap::new())
+        }),
+        ("with_evidence_sink", |cx| {
+            cx.clone().with_evidence_sink(None)
+        }),
+        ("attenuate", |cx| {
+            cx.attenuate(crate::cx::CaveatPredicate::MaxUses(5))
+                .expect("the context carries a macaroon")
+        }),
+    ];
+
+    #[cfg(all(feature = "full-runtime", not(target_arch = "wasm32")))]
+    fn changed_copy_macaroon() -> crate::cx::MacaroonToken {
+        let key = crate::security::key::AuthKey::from_seed(7);
+        crate::cx::MacaroonToken::mint(&key, "changed-copy", "child-region")
+    }
+
+    #[cfg(all(feature = "full-runtime", not(target_arch = "wasm32")))]
+    fn register_lease(
+        cx: &Cx,
+    ) -> Result<Option<crate::runtime::obligation_mailbox::ObligationToken>, ObligationAdmissionError>
+    {
+        cx.try_register_obligation_checked(ObligationKind::Lease, cx.task_id())
+    }
+
+    #[cfg(all(feature = "full-runtime", not(target_arch = "wasm32")))]
+    fn thousand_ticks(cx: Cx) -> std::thread::JoinHandle<Vec<u64>> {
+        std::thread::spawn(move || {
+            (0..1_000)
+                .map(|_| match cx.logical_tick() {
+                    crate::trace::distributed::LogicalTime::Lamport(time) => time.raw(),
+                    other => panic!("Lamport is the default clock, got {other:?}"),
+                })
+                .collect()
+        })
+    }
+
+    /// Returns the original, its changed copy and a copy that was changed only
+    /// after the holder had ended, all of them after their region has closed.
+    #[cfg(all(feature = "full-runtime", not(target_arch = "wasm32")))]
+    async fn changed_copies_outlive_their_holder(
+        change: fn(&Cx) -> Cx,
+        used_before: bool,
+        row: &str,
+    ) -> [Cx; 3] {
+        let parent = Cx::current()
+            .unwrap()
+            .with_macaroon(changed_copy_macaroon());
+        let child = parent
+            .open_child_region(ChildRegionSpec::inherit())
+            .await
+            .unwrap();
+        let owner = child.register_context().await.unwrap();
+        let original = owner.cx().clone();
+        if used_before {
+            let token = register_lease(&original).unwrap().unwrap();
+            assert!(token.abort(ObligationAbortReason::Explicit));
+            original.set_request_id("before");
+            let _ = original.logical_tick();
+        }
+        let copy = change(&original);
+
+        original.set_request_id("from the original");
+        assert_eq!(
+            copy.request_id().as_deref(),
+            Some("from the original"),
+            "{row}"
+        );
+        copy.set_request_id("from the copy");
+        assert_eq!(
+            original.request_id().as_deref(),
+            Some("from the copy"),
+            "{row}"
+        );
+
+        let first = thousand_ticks(original.clone());
+        let second = thousand_ticks(copy.clone());
+        let mut times = first.join().unwrap();
+        times.extend(second.join().unwrap());
+        times.sort_unstable();
+        times.dedup();
+        assert_eq!(times.len(), 2_000, "{row}: a logical time occurred twice");
+
+        let token = register_lease(&copy)
+            .unwrap()
+            .expect("a live holder admits through its copies");
+        assert!(token.abort(ObligationAbortReason::Explicit));
+
+        owner.close().await.unwrap();
+        let late = change(&original);
+        let copies = [original, copy, late];
+        for cx in &copies {
+            let refused = register_lease(cx);
+            assert!(
+                matches!(refused, Err(ObligationAdmissionError::HolderNotLive)),
+                "{row}: {refused:?}"
+            );
+        }
+        child.close().await.unwrap();
+        for cx in &copies {
+            let refused = register_lease(cx);
+            assert!(
+                matches!(refused, Err(ObligationAdmissionError::RegionClosed)),
+                "{row}: {refused:?}"
+            );
+        }
+        copies
+    }
+
+    /// br-asupersync-bi2462.270. The refusal names the outermost reason:
+    /// runtime gone, then region closed, then holder ended.
+    #[cfg(all(feature = "full-runtime", not(target_arch = "wasm32")))]
+    #[test]
+    fn native_changed_copies_share_clock_diagnostics_and_revocation() {
+        for (name, change) in CHANGES {
+            bounded(move || {
+                for used_before in [false, true] {
+                    for (workers, sharded) in [(1, false), (2, false), (2, true)] {
+                        let row = format!(
+                            "{name}, used before: {used_before}, workers: {workers}, sharded: {sharded}"
+                        );
+                        let runtime = native_runtime(workers, sharded);
+                        let copies = runtime.block_on(changed_copies_outlive_their_holder(
+                            change,
+                            used_before,
+                            &row,
+                        ));
+                        drained(&runtime);
+                        drop(runtime);
+                        for cx in &copies {
+                            let refused = register_lease(cx);
+                            assert!(
+                                matches!(
+                                    refused,
+                                    Err(ObligationAdmissionError::RuntimeUnavailable)
+                                ),
+                                "{row}: {refused:?}"
+                            );
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    /// The parent never touches its diagnostics before it spawns, so the child
+    /// must not depend on them (br-asupersync-bi2462.270).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn native_child_knows_the_span_of_an_untouched_parent() {
+        bounded(|| {
+            for (workers, sharded) in [(1, false), (2, false), (2, true)] {
+                let runtime = native_runtime(workers, sharded);
+                runtime.block_on(async {
+                    let cx = Cx::current().unwrap();
+                    let mut parent = cx
+                        .spawn(|parent| async move {
+                            let mut child = parent
+                                .spawn(|child| async move { child.diagnostic_context() })
+                                .unwrap();
+                            let seen = child.join(&parent).await.unwrap();
+                            (seen, parent.diagnostic_context())
+                        })
+                        .unwrap();
+                    let (child, parent) = parent.join(&cx).await.unwrap();
+                    assert!(parent.span_id().is_some());
+                    assert_eq!(child.parent_span_id(), parent.span_id());
+                    assert_ne!(child.span_id(), parent.span_id());
+                });
+                drained(&runtime);
+            }
+        });
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn ancestor_cancel_keeps_the_registered_holder_parked_until_release() {

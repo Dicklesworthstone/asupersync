@@ -186,8 +186,7 @@ fn stable_cancellation_store_is_idempotent_atomic_no_compare_swap() {
         source.contains("guard.set_cancel_requested(true);")
             && task_context.contains("self.cancel_requested = value;")
             && task_context.contains("self.publish_cancel_requested(value);")
-            && (task_context.contains(".store(value, crate::sync::atomic::Ordering::Release);")
-                || task_context.contains(".store(value, std::sync::atomic::Ordering::Release);"))
+            && task_context.contains(".store(value, crate::sync::atomic::Ordering::Release);")
             && !task_context.contains("compare_exchange"),
         "REGRESSION: stable cancellation publish no longer uses \
          .store. If it switched to compare_exchange, \
@@ -620,25 +619,40 @@ fn runtime_state_does_not_mutate_cx_cancel_flags_directly() {
 
     let suspect_alternate_paths = ["task.cancel_requested = true;", ".fast_cancel.store(true,"];
 
-    let production_source = source
-        .split_once("\n#[cfg(test)]")
-        .map_or(source.as_str(), |(prod, _)| prod);
+    // A unit test in state.rs may plant such a store. Skip exactly the
+    // top-level items under `#[cfg(test)]`: each one ends at the next line
+    // that closes a block or a statement in the first column.
+    let mut production = Vec::new();
+    let mut test_item = false;
+    for (index, line) in source.lines().enumerate() {
+        test_item |= line == "#[cfg(test)]";
+        if !test_item {
+            production.push((index + 1, line));
+        }
+        let statement = line.starts_with(|first: char| first.is_ascii_alphabetic());
+        if line == "}" || (statement && line.ends_with(';')) {
+            test_item = false;
+        }
+    }
+    assert!(!test_item, "state.rs ends inside a test item");
+    assert!(
+        production
+            .iter()
+            .any(|(_, line)| line.contains("pub fn cancel_request(")),
+        "the scan must cover the runtime's own cancellation entry point"
+    );
 
     let mut findings: Vec<String> = Vec::new();
     for pat in &suspect_alternate_paths {
-        if production_source.contains(pat) {
-            // Check it's only in the legitimate
-            // request_cancel_with_budget call (which is fine)
-            // OR in tests (which live after #[cfg(test)]).
-            for (line_no, line) in production_source.lines().enumerate() {
-                if line.contains(pat) && !line.contains("request_cancel_with_budget") {
-                    let trimmed = line.trim_start();
-                    if !trimmed.starts_with("//") && !trimmed.starts_with("///") {
-                        findings.push(format!(
-                            "state.rs:{line_no}: pattern `{pat}` outside request_cancel_with_budget",
-                            line_no = line_no + 1,
-                        ));
-                    }
+        // Check it's only in the legitimate
+        // request_cancel_with_budget call (which is fine).
+        for (line_no, line) in &production {
+            if line.contains(pat) && !line.contains("request_cancel_with_budget") {
+                let trimmed = line.trim_start();
+                if !trimmed.starts_with("//") && !trimmed.starts_with("///") {
+                    findings.push(format!(
+                        "state.rs:{line_no}: pattern `{pat}` outside request_cancel_with_budget",
+                    ));
                 }
             }
         }

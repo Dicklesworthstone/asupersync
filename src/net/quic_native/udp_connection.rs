@@ -487,6 +487,12 @@ impl NativeQuicUdpConnection {
     /// `initial_dcid` is the destination CID from the client's Initial packet;
     /// a multi-connection listener is responsible for inspecting and routing
     /// that first datagram before calling this single-connection API.
+    ///
+    /// The connection stays on the address the client used in the handshake.
+    /// Application packets from another address are dropped before decryption
+    /// and without an answer. Set `disable_active_migration` in the driver's
+    /// transport parameters to tell the client so; a driver without it is
+    /// accepted and behaves the same.
     pub async fn accept(
         cx: &Cx,
         endpoint: QuicUdpEndpoint,
@@ -1280,8 +1286,12 @@ impl NativeQuicUdpConnection {
                 progress.receive_timed_out = true;
                 return Ok(progress);
             }
-            let address_changed = packet.src_addr != self.peer_addr;
-            if address_changed && packet.data.first().is_none_or(|byte| byte & 0x80 != 0) {
+            // Before decryption: a valid packet proves who wrote it, not that
+            // its source address can receive (RFC 9000 section 9.3). Until
+            // PATH_CHALLENGE validation exists, following the source would aim
+            // this connection's output at a stranger, and using up the packet
+            // number would refuse the genuine copy.
+            if packet.src_addr != self.peer_addr {
                 progress.packets_dropped = progress.packets_dropped.saturating_add(1);
                 self.refuse_foreign_initial(cx, &packet).await;
                 continue;
@@ -1290,10 +1300,6 @@ impl NativeQuicUdpConnection {
                 self.connection.inner().state(),
                 QuicConnectionState::Draining | QuicConnectionState::Closed
             ) {
-                if address_changed {
-                    progress.packets_dropped = progress.packets_dropped.saturating_add(1);
-                    continue;
-                }
                 // Never retransmit retained handshake/application data after
                 // closing. Only matching peer traffic can arm a cached close,
                 // at most once per base PTO, until the drain deadline expires.
@@ -1363,9 +1369,6 @@ impl NativeQuicUdpConnection {
                 progress.packets_dropped = progress.packets_dropped.saturating_add(1);
                 continue;
             }
-            let prev_highest_pn = self
-                .protection
-                .highest_accepted_packet_number(PacketProtectionSpace::OneRtt);
             let unprotected = match unprotect_1rtt_packet_with_connection(
                 cx,
                 self.local_cid,
@@ -1380,10 +1383,9 @@ impl NativeQuicUdpConnection {
                     return Err(NativeQuicUdpConnectionError::Cancelled);
                 }
                 Err(_err) => {
-                    if !address_changed
-                        && self
-                            .protection
-                            .integrity_limit_reached(PacketProtectionSpace::OneRtt)
+                    if self
+                        .protection
+                        .integrity_limit_reached(PacketProtectionSpace::OneRtt)
                     {
                         return Err(NativeQuicUdpConnectionError::Packet(
                             "1-RTT AEAD integrity limit reached".to_string(),
@@ -1440,11 +1442,6 @@ impl NativeQuicUdpConnection {
                     return Err(NativeQuicUdpConnectionError::Cancelled);
                 }
                 return Err(error.into());
-            }
-            if address_changed
-                && prev_highest_pn.is_none_or(|prev| header.packet_number > prev)
-            {
-                self.peer_addr = packet.src_addr;
             }
             self.last_activity = self.last_activity.max(packet.receive_time);
             self.sent_since_receive = false;

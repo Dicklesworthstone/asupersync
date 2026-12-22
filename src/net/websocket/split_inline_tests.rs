@@ -15,7 +15,7 @@ use futures_lite::future;
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
 // In-memory I/O for testing
 struct TestIo {
@@ -3501,4 +3501,161 @@ fn retained_close_receipt_preserves_existing_control_frame_policy() {
         entropy.as_ref(),
     ));
     assert_eq!(ws.io.written, expected);
+}
+
+/// More clones than this in one scenario mean that some loop waits for a clone
+/// to compare equal. The probe then panics, so that such a loop fails its test
+/// instead of hanging the suite.
+const UNEQUAL_CLONE_LIMIT: usize = 1_000;
+
+thread_local! {
+    /// Clones of `unequal_clone_waker` made on this test's thread.
+    static UNEQUAL_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+static UNEQUAL_CLONE_VTABLE: RawWakerVTable = RawWakerVTable::new(
+    clone_unequal_raw_waker,
+    ignore_raw_waker,
+    ignore_raw_waker,
+    ignore_raw_waker,
+);
+
+fn unequal_raw_waker() -> RawWaker {
+    static NEXT: AtomicUsize = AtomicUsize::new(1);
+    let address = NEXT.fetch_add(1, Ordering::Relaxed);
+    RawWaker::new(std::ptr::without_provenance(address), &UNEQUAL_CLONE_VTABLE)
+}
+
+fn clone_unequal_raw_waker(_: *const ()) -> RawWaker {
+    let clones = UNEQUAL_CLONES.get() + 1;
+    UNEQUAL_CLONES.set(clones);
+    assert!(
+        clones <= UNEQUAL_CLONE_LIMIT,
+        "a loop keeps cloning a task waker whose clones never compare equal"
+    );
+    unequal_raw_waker()
+}
+
+fn ignore_raw_waker(_: *const ()) {}
+
+/// A task waker whose clones never compare equal to it. `Waker::will_wake`
+/// allows that, and `Waker::noop()` can behave so in a debug build. An
+/// `Arc<impl Wake>` cannot stand in: its clones share one data pointer.
+#[allow(unsafe_code)]
+fn unequal_clone_waker() -> Waker {
+    // SAFETY: the callbacks own nothing and never dereference the data pointer,
+    // which is only a number that differs between any two wakers.
+    let waker = unsafe { Waker::from_raw(unequal_raw_waker()) };
+    assert!(!waker.clone().will_wake(&waker));
+    UNEQUAL_CLONES.set(0);
+    waker
+}
+
+/// Polls to the end. `TestIo` is ready at the latest on its second poll, so an
+/// operation that needs many polls is stuck.
+fn complete_with_unequal_clones<T>(future: impl Future<Output = T>) -> T {
+    let waker = unequal_clone_waker();
+    let mut task = Context::from_waker(&waker);
+    let mut future = std::pin::pin!(future);
+    for _ in 0..32 {
+        if let Poll::Ready(output) = future.as_mut().poll(&mut task) {
+            return output;
+        }
+    }
+    panic!("the operation must finish within 32 polls");
+}
+
+/// br-asupersync-bi2462.203: the second transport call of a permit looped until
+/// `will_wake` answered true, which it never has to do.
+#[test]
+fn split_writes_finish_when_waker_clones_never_compare_equal() {
+    let entropy: Arc<dyn EntropySource> = Arc::new(FixedEntropy([1, 3, 5, 7]));
+    let cx = test_cx_with_entropy(Arc::clone(&entropy));
+    for peer_closes_first in [false, true] {
+        let mut incoming = encode_server_frame(Frame::ping(Bytes::from_static(b"peer ping")));
+        incoming.extend(encode_server_frame(Frame::text("peer text")));
+        incoming.extend(encode_server_frame(CloseReason::normal().to_frame()));
+        let ws = WebSocket::from_upgraded_with_entropy(
+            TestIo::new(incoming).with_pending_first_write(),
+            WebSocketConfig::default().ping_interval(None),
+            Arc::clone(&entropy),
+        );
+        let (mut read, mut write) = ws.split();
+
+        complete_with_unequal_clones(write.send(&cx, Message::text("local text"))).unwrap();
+        complete_with_unequal_clones(write.ping(Bytes::from_static(b"local ping"))).unwrap();
+        // The read half answers the peer's Ping before it returns the text.
+        let received = complete_with_unequal_clones(read.recv(&cx)).unwrap();
+        assert!(
+            matches!(received, Some(Message::Text(ref text)) if text == "peer text"),
+            "{received:?}"
+        );
+        if !peer_closes_first {
+            complete_with_unequal_clones(write.close(CloseReason::normal())).unwrap();
+        }
+        // Without a local Close, the read half writes the echo.
+        let closed = complete_with_unequal_clones(read.recv(&cx)).unwrap();
+        assert!(matches!(closed, Some(Message::Close(_))), "{closed:?}");
+
+        let ws = read.reunite(write).unwrap();
+        let mut expected = Vec::new();
+        for frame in [
+            Frame::text("local text"),
+            Frame::ping(Bytes::from_static(b"local ping")),
+            Frame::pong(Bytes::from_static(b"peer ping")),
+            CloseReason::normal().to_frame(),
+        ] {
+            expected.extend(encode_client_frame_with_entropy(&frame, entropy.as_ref()));
+        }
+        assert_eq!(
+            ws.io.written, expected,
+            "peer closes first: {peer_closes_first}"
+        );
+    }
+}
+
+#[test]
+fn split_scheduled_ping_goes_out_when_waker_clones_never_compare_equal() {
+    let (clock, timer, cx) = close_timer_context(100);
+    let ws = WebSocket::from_upgraded(
+        TestIo::new(vec![]).with_stalled_reads(),
+        WebSocketConfig::default().ping_interval(Some(std::time::Duration::from_secs(5))),
+    );
+    let (mut read, write) = ws.split();
+    let waker = unequal_clone_waker();
+    let mut task = Context::from_waker(&waker);
+    let mut receive = Box::pin(read.recv(&cx));
+    assert!(receive.as_mut().poll(&mut task).is_pending());
+    assert!(write.shared.lock().io.written.is_empty());
+
+    clock.set(Time::from_secs(105));
+    assert!(timer.process_timers() > 0);
+    assert!(receive.as_mut().poll(&mut task).is_pending());
+    let state = write.shared.lock();
+    assert_eq!(state.io.written.first(), Some(&0x89), "a Ping frame");
+    assert_eq!(state.io.flush_polls, 1);
+}
+
+#[test]
+fn split_transport_calls_clone_the_task_waker_at_most_once_each() {
+    let ws = WebSocket::from_upgraded(TestIo::new(vec![]), WebSocketConfig::default());
+    let (read, _write) = ws.split();
+    let shared = &read.shared;
+    let permit = future::block_on(acquire_write_permit(shared));
+    shared.lock().write_buf.extend_from_slice(b"queued");
+    let waker = unequal_clone_waker();
+    assert!(matches!(
+        poll_split_flush(shared, &waker),
+        Poll::Ready(Ok(()))
+    ));
+    {
+        let state = shared.lock();
+        assert_eq!((state.io.write_polls, state.io.flush_polls), (1, 1));
+        assert!(state.heartbeat_writer.is_some());
+    }
+    assert_eq!(UNEQUAL_CLONES.get(), 2, "one clone for each transport call");
+    drop(permit);
+    let state = shared.lock();
+    assert!(state.heartbeat_writer.is_none());
+    assert_eq!(state.io.written, b"queued");
 }

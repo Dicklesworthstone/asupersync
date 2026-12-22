@@ -180,15 +180,10 @@ impl TrackedNameRegistry {
     }
 
     pub(crate) fn check_runtime(&self, cx: &Cx) -> Result<(), TrackedNameError> {
-        let (gateway, _) = cx
-            .obligation_transfer_destination()
-            .map_err(|err| match err {
-                crate::runtime::obligation_mailbox::ObligationAdmissionError::RuntimeUnavailable => {
-                    TrackedNameError::RuntimeRequired
-                }
-                other => TrackedNameError::Admission(other),
-            })?;
-        let identity = Arc::downgrade(gateway.mailbox());
+        let mailbox = cx
+            .obligation_mailbox()
+            .ok_or(TrackedNameError::RuntimeRequired)?;
+        let identity = Arc::downgrade(mailbox);
         let binding = self.runtime.lock();
         match binding.as_ref() {
             Some(previous) if !Weak::ptr_eq(previous, &identity) => {

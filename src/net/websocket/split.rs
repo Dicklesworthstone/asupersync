@@ -135,6 +135,20 @@ impl<IO> WebSocketShared<IO> {
         }
         Ok(())
     }
+
+    /// Whether a write may still reach the transport. Check it under the lock
+    /// that the transport poll runs under; a new frame also needs an open
+    /// handshake.
+    fn check_write_admission(&self, require_open: bool) -> io::Result<()> {
+        self.check_write_heartbeat()?;
+        if require_open && !self.close_handshake.is_open() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "connection is closing",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Finish stored-waker notifications and retirement even when one callback
@@ -181,6 +195,10 @@ impl Drop for SplitWakerCallbacks {
 /// callbacks under the connection mutex. The common unchanged-Waker poll
 /// needs no clone or allocation. Recheck state after every unlocked callback,
 /// and retire a replaced Waker before transport I/O can commit any bytes.
+///
+/// `Waker::will_wake` is best effort: a clone may compare unequal to its own
+/// original every time. It may therefore only save the clone. This function
+/// clones at most once per call and never waits for the comparison to succeed.
 fn poll_write_with_heartbeat<IO, T>(
     shared: &Arc<Mutex<WebSocketShared<IO>>>,
     task: &mut Context<'_>,
@@ -188,49 +206,34 @@ fn poll_write_with_heartbeat<IO, T>(
     require_open: bool,
     operation: impl FnOnce(&mut WebSocketShared<IO>, &mut Context<'_>) -> Poll<io::Result<T>>,
 ) -> Poll<io::Result<T>> {
-    let mut incoming = None;
-    loop {
-        let mut state = shared.lock();
-        state.check_write_heartbeat()?;
-        if require_open && !state.close_handshake.is_open() {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::NotConnected,
-                "connection is closing",
-            )));
-        }
-        let same_waker = state
-            .heartbeat_writer
-            .as_ref()
-            .is_some_and(|waker| waker.will_wake(task.waker()));
-        if same_waker {
-            if let Some(unused) = incoming.take() {
-                drop(state);
-                {
-                    let mut callbacks = SplitWakerCallbacks::new();
-                    callbacks.run(|| drop(unused));
-                }
-                check_write_after_callback(shared, op_cx)?;
-                continue;
-            }
-        } else if let Some(waker) = incoming.take() {
-            let retired = state.heartbeat_writer.replace(waker);
-            if retired.is_some() {
-                drop(state);
-                {
-                    let mut callbacks = SplitWakerCallbacks::new();
-                    callbacks.run(|| drop(retired));
-                }
-                check_write_after_callback(shared, op_cx)?;
-                continue;
-            }
-        } else {
+    // Declared before the guard, so that an early return releases the mutex
+    // before it drops a clone that was never stored.
+    let mut incoming;
+    let mut state = shared.lock();
+    state.check_write_admission(require_open)?;
+    let registered = state
+        .heartbeat_writer
+        .as_ref()
+        .is_some_and(|waker| waker.will_wake(task.waker()));
+    if !registered {
+        drop(state);
+        incoming = Some(task.waker().clone());
+        check_write_after_callback(shared, op_cx)?;
+        state = shared.lock();
+        state.check_write_admission(require_open)?;
+        let retired = std::mem::replace(&mut state.heartbeat_writer, incoming.take());
+        if retired.is_some() {
             drop(state);
-            incoming = Some(task.waker().clone());
+            {
+                let mut callbacks = SplitWakerCallbacks::new();
+                callbacks.run(|| drop(retired));
+            }
             check_write_after_callback(shared, op_cx)?;
-            continue;
+            state = shared.lock();
+            state.check_write_admission(require_open)?;
         }
-        return operation(&mut state, task);
     }
+    operation(&mut state, task)
 }
 
 /// A stored-waker callback can cancel the operation or make the other half

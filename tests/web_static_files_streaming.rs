@@ -11,7 +11,7 @@ use asupersync::Cx;
 use asupersync::channel::oneshot;
 use asupersync::http::h1::HttpError;
 use asupersync::http::h1::server::{
-    HostPolicy, Http1Config, Http1StreamingConfig, Http1StreamingServer,
+    ConnectionPhase, HostPolicy, Http1Config, Http1StreamingConfig, Http1StreamingServer,
 };
 use asupersync::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use asupersync::net::TcpStream;
@@ -186,7 +186,12 @@ fn static_file_native_get_head_conditionals_and_ranges() {
         assert_eq!(full.header("content-type"), Some("text/plain; charset=utf-8"));
         assert_eq!(full.header("x-static"), Some("bounded"));
         let etag = full.header("etag").unwrap().to_owned();
-        assert_eq!(etag, format!("\"{:x}\"", Sha256::digest(CONTENT)));
+        // sha2 0.11 has no `LowerHex` on a digest, so encode it byte by byte.
+        let digest: String = Sha256::digest(CONTENT)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(etag, format!("\"{digest}\""));
 
         for range in ["", "Range: bytes=0-4\r\n", "Range: bytes=9999-\r\n"] {
             let request = format!("HEAD /asset.txt HTTP/1.1\r\nHost: localhost\r\n{range}\r\n");
@@ -446,7 +451,11 @@ fn static_file_request_cancellation_retires_backpressured_reads() {
         assert_ne!(owner.region_id(), cx.region_id());
         blocked.recv(&cx).await.unwrap();
         owner.cancel_with_reason(CancelReason::user("static file client disconnected"));
-        assert!(serving.join(&cx).await.unwrap().is_err());
+        // The cancelled request ends the connection. That is no error of the
+        // connection task, which only publishes no end of the response.
+        let state = serving.join(&cx).await.unwrap().unwrap();
+        assert_eq!(state.phase, ConnectionPhase::Closing);
+        assert_eq!(state.requests_served, 1);
         let wire = Wire::parse(wire.lock().unwrap().clone());
         wire.status(200);
         assert!(wire.body.is_empty());

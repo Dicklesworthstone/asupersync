@@ -6830,6 +6830,112 @@ fn drain_local_spawn_admissions_pins_stores_and_schedules_on_owner() {
     }
 }
 
+/// br-asupersync-bi2462.271: one worker takes a whole batch of requests. The
+/// workers that the posts had woken looked before the batch was published and
+/// are parked again with their permits used up, so admission has to wake one
+/// of them for every task that the admitting worker does not run itself.
+#[test]
+fn batched_admission_wakes_a_worker_for_every_further_task() {
+    use std::sync::PoisonError;
+
+    const REQUESTS: usize = 8;
+
+    for worker_count in [1, 2, 4, 8, 12] {
+        let state = Arc::new(ContendedMutex::new("runtime_state", RuntimeState::new()));
+        let region = state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .create_root_region(Budget::INFINITE);
+        let mut scheduler = ThreeLaneScheduler::new(worker_count, &state);
+        let mailbox = Arc::new(crate::runtime::spawn_mailbox::SpawnMailbox::new());
+        scheduler.attach_spawn_mailbox(Arc::clone(&mailbox));
+        let mut workers = scheduler.take_workers();
+        let mut admitting = workers.remove(0);
+        let host_wakes = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&host_wakes);
+        admitting.coordinator.set_wake_notifier(Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        let parkers: Vec<_> = workers.iter().map(|worker| worker.parker.clone()).collect();
+        let (woke_tx, woke_rx) = std::sync::mpsc::channel();
+        let sleepers: Vec<_> = parkers
+            .iter()
+            .cloned()
+            .map(|parker| {
+                let woke = woke_tx.clone();
+                thread::spawn(move || {
+                    parker.park();
+                    let _ = woke.send(());
+                })
+            })
+            .collect();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !parkers
+            .iter()
+            .all(|parker| parker.wait_committed_for_test())
+        {
+            assert!(Instant::now() < deadline, "every other worker must park");
+            thread::yield_now();
+        }
+
+        // Enqueued without a notification: those wakes are spent already.
+        for _ in 0..REQUESTS {
+            let provisional = mailbox.allocate_task_id();
+            mailbox.enqueue(
+                crate::runtime::spawn_mailbox::SpawnRequest::new(
+                    provisional,
+                    region,
+                    Budget::INFINITE,
+                    crate::runtime::stored_task::StoredTask::new_with_id(
+                        async { crate::types::Outcome::Ok(()) },
+                        provisional,
+                    ),
+                ),
+                crate::types::Time::ZERO,
+            );
+        }
+        let admitted = admitting.drain_spawn_admissions();
+        let runnable = std::iter::from_fn(|| admitting.global.pop_ready()).count();
+        assert_eq!(runnable, admitted, "the whole batch is in the ready lane");
+        assert!(admitted > 0);
+
+        // A request that stays in the mailbox is found by the next look, so
+        // only the published tasks count.
+        let expected = (admitted - 1).min(parkers.len());
+        let mut woken = 0;
+        while woken < expected && woke_rx.recv_timeout(Duration::from_secs(2)).is_ok() {
+            woken += 1;
+        }
+        let still_parked = parkers
+            .iter()
+            .filter(|parker| {
+                parker.waiting_count_for_test() == 1 && !parker.notification_pending_for_test()
+            })
+            .count();
+        for parker in &parkers {
+            parker.unpark();
+        }
+        for sleeper in sleepers {
+            sleeper.join().expect("parked worker exits after its wake");
+        }
+        assert_eq!(
+            woken, expected,
+            "{worker_count} workers, batch of {admitted}: tasks wait for the admitting worker"
+        );
+        assert_eq!(
+            still_parked,
+            parkers.len() - expected,
+            "{worker_count} workers, batch of {admitted}: nobody is woken without a task"
+        );
+        assert_eq!(
+            host_wakes.load(Ordering::SeqCst),
+            usize::from(expected > 0),
+            "{worker_count} workers: the host is notified once for a batch, never for its own worker"
+        );
+    }
+}
+
 #[test]
 fn mailbox_spawn_observer_reenters_after_publication_and_panic_is_contained() {
     use crate::runtime::state::spawn_observer_test_support::PanickingSpawnMetrics;
@@ -14360,7 +14466,10 @@ fn bi2462_271_drain_spawn_admissions_wakes_waiting_sibling_workers() {
         "bi2462_271_inline_batch worker=0 workers=4 drained={drained} ready_count={ready_count} woken_siblings={woken_slots:?}"
     );
     assert_eq!(drained, 8, "expected one full batch of 8 admitted requests");
-    assert_eq!(ready_count, 8, "all 8 admitted tasks must be in global ready lane");
+    assert_eq!(
+        ready_count, 8,
+        "all 8 admitted tasks must be in global ready lane"
+    );
     assert_eq!(
         woken_slots.len(),
         3,

@@ -2514,6 +2514,10 @@ mod authenticated_accept_tests {
                     parameter.id == 0x173e && parameter.value == vec![7; 4096]
                 })
             );
+            assert!(
+                server_parameters.disable_active_migration,
+                "the client learns that its address must not change, although the template omits it"
+            );
             endpoint.queue_accept_output();
             let pending = endpoint.pending_authenticated_accept.front().unwrap();
             assert!(

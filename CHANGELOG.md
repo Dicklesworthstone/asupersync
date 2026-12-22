@@ -269,6 +269,34 @@ artifacts.
 
 ### Fixed
 
+- **Split WebSocket writes finish whatever waker polls them.**
+  A write, close or scheduled ping on a split WebSocket with a heartbeat
+  registered the task's waker in a loop that ended only when a clone of the
+  waker compared equal to the waker. For a waker that never does, for example
+  one from a combinator with a waker table of its own, the loop never ended and
+  held its worker thread. Registration now clones the waker at most once per
+  poll. Affects 0.7.0.
+- **Native QUIC stays on the address that its handshake verified.**
+  The unreleased interoperability work of GitHub #104 let a connection follow
+  the source address of any valid packet, without asking that address whether
+  it is there. One packet with a stranger's source address could aim a download
+  at the stranger. Packets from another address are dropped before decryption
+  again, as in 0.7.0. `ManagedQuicEndpoint::configure_authenticated_server`,
+  and with it `NativeH3Listener`, now advertises `disable_active_migration`. A
+  client whose NAT gives it a new port ends at its idle timeout and has to
+  connect again; that remains so until path validation exists.
+- **A literal address no longer needs the blocking pool.**
+  `TcpListener::bind("127.0.0.1:0")` and every other call that resolves a
+  string through `net::lookup_all` or `net::lookup_one` started blocking work
+  even when the string was an address already. A runtime with
+  `BlockingAdmissionPolicy::Forbidden` refused it. Such a string is now parsed
+  in the caller. Host names still need the pool, or a configured DNS resolver.
+- **A hedged request that waits for a backup slot keeps one place in line.**
+  While all `max_pending` slots were taken, a waiting request added its waker
+  to a list at every poll, unless the list held a waker that compared equal.
+  Under a combinator that makes a new waker for each poll the list grew until
+  the next slot was freed, and then all of it was woken. A request that ended
+  while it waited also left its waker behind. Affects 0.7.0.
 - **Native actor and server spawning refuses before service setup.**
   `Cx` service producers check runtime availability, spawn capability, and
   strict authorization before creating mailboxes or invoking server policy

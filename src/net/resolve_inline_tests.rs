@@ -223,6 +223,72 @@ fn lookup_all_on_a_forbidden_blocking_pool_returns_unsupported_and_resolves_noth
     open.shutdown();
 }
 
+/// asupersync-bi2462.298: a string that spells out an address needs no blocking work, so a runtime that forbids it can
+/// still bind and connect to one. A name is refused as before, and so is a string that only looks like an address.
+#[test]
+fn literal_address_strings_resolve_on_a_forbidden_blocking_pool() {
+    let forbidden = crate::runtime::BlockingPool::with_config_and_policies(
+        0,
+        1,
+        crate::runtime::blocking_pool::BlockingPoolOptions::default(),
+        crate::runtime::BlockingQueuePolicy::Fifo,
+        crate::runtime::BlockingAdmissionPolicy::Forbidden,
+    );
+    {
+        let cx = Cx::for_testing().with_blocking_pool_handle(Some(forbidden.handle()));
+        let _current = Cx::set_current(Some(cx));
+        future::block_on(async {
+            for text in ["127.0.0.1:9095", "[::1]:9095", "0.0.0.0:0"] {
+                // `std` is the reference: the short way may not change an answer.
+                let expected: Vec<_> = text.to_socket_addrs().unwrap().collect();
+                assert_eq!(lookup_all(text).await.unwrap(), expected);
+                assert_eq!(lookup_all(text.to_owned()).await.unwrap(), expected);
+                assert_eq!(lookup_one(text).await.unwrap(), expected[0]);
+                assert_eq!(lookup_one(text.to_owned()).await.unwrap(), expected[0]);
+            }
+            for host in ["127.0.0.1", "::1"] {
+                let expected: Vec<_> = (host, 9095).to_socket_addrs().unwrap().collect();
+                let owned = (host.to_owned(), 9095);
+                assert_eq!(lookup_all((host, 9095)).await.unwrap(), expected);
+                assert_eq!(lookup_all(owned.clone()).await.unwrap(), expected);
+                assert_eq!(lookup_one((host, 9095)).await.unwrap(), expected[0]);
+                assert_eq!(lookup_one(owned).await.unwrap(), expected[0]);
+            }
+
+            for text in ["localhost:9095", "127.0.0.1", "127.0.0.1:bogus", "::1:x"] {
+                let error = lookup_all(text).await.unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{text}");
+            }
+            // Brackets belong to the text form with a port, not to a host.
+            for host in ["localhost", "[::1]"] {
+                let error = lookup_all((host, 9095)).await.unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{host}");
+            }
+        });
+    }
+    forbidden.shutdown();
+}
+
+/// A caller that is already cancelled got `Interrupted` from the first poll of a lookup; a literal keeps that answer.
+/// Inside a mask the cancellation is not observable yet, so the literal resolves.
+#[test]
+fn literal_address_lookup_refuses_a_cancelled_caller() {
+    let cx = Cx::for_testing();
+    let _current = Cx::set_current(Some(cx.clone()));
+    cx.cancel_with(
+        crate::types::CancelKind::User,
+        Some("bind caller cancelled"),
+    );
+    cx.masked(|| {
+        let resolved = future::block_on(lookup_all("127.0.0.1:9096")).unwrap();
+        assert_eq!(resolved, vec!["127.0.0.1:9096".parse().unwrap()]);
+    });
+    let error = future::block_on(lookup_all("127.0.0.1:9096")).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    let error = future::block_on(lookup_one("127.0.0.1:9096")).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+}
+
 /// A pool that was shut down is a refusal, not a lookup run inline on the polling thread; with an open pool the same
 /// lookup resolves once.
 #[test]

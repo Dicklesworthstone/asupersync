@@ -1099,7 +1099,11 @@ impl ManagedQuicEndpoint {
     /// endpoint may be reconfigured only if it already has authenticated-only
     /// routing; existing connections retain their negotiated configuration.
     /// Automatic admission does not enable the legacy unauthenticated path,
-    /// address migration, or acceptance of 0-RTT application data.
+    /// address migration, or acceptance of 0-RTT application data. The endpoint
+    /// therefore always advertises `disable_active_migration`. A connection
+    /// stays on the address of its handshake: packets from another address are
+    /// dropped before decryption and without an answer, and a client whose NAT
+    /// gives it a new port has to connect again.
     #[cfg(feature = "tls")]
     pub fn configure_authenticated_server(
         &mut self,
@@ -1159,6 +1163,9 @@ impl ManagedQuicEndpoint {
         parameters
             .unknown
             .retain(|parameter| !matches!(parameter.id, 0x00 | 0x0f));
+        // The router keeps every connection on its handshake address, so tell
+        // clients not to change theirs on purpose (RFC 9000 section 18.2).
+        parameters.disable_active_migration = true;
         let mut encoded = Vec::new();
         parameters.encode(&mut encoded).map_err(accept_error)?;
         // Validate rustls QUIC/version/cipher configuration now. No peer input
@@ -1433,6 +1440,11 @@ impl ManagedQuicEndpoint {
     /// Before an authenticated Handshake packet proves return reachability,
     /// output is additionally limited to three times authenticated input bytes.
     /// A blocked flight stays owned while established peers continue progressing.
+    ///
+    /// The connection stays on `expected_peer`: packets from another address
+    /// are dropped before decryption and without an answer. Set
+    /// `disable_active_migration` in the driver's transport parameters to tell
+    /// the client so; a driver without it is accepted and behaves the same.
     #[cfg(feature = "tls")]
     pub fn begin_authenticated_accept(
         &mut self,
