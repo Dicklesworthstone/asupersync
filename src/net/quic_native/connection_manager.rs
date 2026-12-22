@@ -737,9 +737,10 @@ impl ConnectionRouter {
             let now_micros = handle.clock_origin.map_or(now_micros, |origin| {
                 instant_micros_from(origin, packet.receive_time)
             });
+            let address_changed = packet.src_addr != handle.peer_addr;
             #[cfg(feature = "tls")]
             if let Some(authenticated) = &mut handle.authenticated {
-                if packet.src_addr != handle.peer_addr {
+                if address_changed && routing_info.kind != PacketRoutingKind::OneRtt {
                     return Ok(RoutingResult::Drop {
                         reason: "packet source does not match the authenticated peer".to_string(),
                     });
@@ -847,13 +848,25 @@ impl ConnectionRouter {
                     let protection = handle.packet_protection.as_mut().ok_or(
                         ConnectionRouterError::PacketProtectionUnavailable { connection_id },
                     )?;
-                    let unprotected = unprotect_1rtt_packet_now(
+                    let prev_highest_pn = protection
+                        .protection
+                        .highest_accepted_packet_number(PacketProtectionSpace::OneRtt);
+                    let unprotected = match unprotect_1rtt_packet_now(
                         cx,
                         connection_id,
                         &mut protection.protection,
                         Some(&handle.connection),
                         &packet.data,
-                    )?;
+                    ) {
+                        Ok(unprotected) => unprotected,
+                        Err(_) if address_changed => {
+                            // Unauthenticated / spoofed packet from a foreign
+                            // address: drop silently without mutating peer_addr
+                            // or disrupting the live authenticated peer.
+                            return Ok(false);
+                        }
+                        Err(err) => return Err(err),
+                    };
                     if unprotected.peer_key_update {
                         handle
                             .connection
@@ -913,6 +926,16 @@ impl ConnectionRouter {
                             connection_id,
                             reason: error.to_string(),
                         });
+                    }
+                    if address_changed
+                        && prev_highest_pn
+                            .is_none_or(|prev| unprotected.header.packet_number > prev)
+                    {
+                        // RFC 9000 §9.3: cryptographically authenticated 1-RTT
+                        // packet carrying a strictly newer packet number from an
+                        // updated peer address (e.g., NAT rebinding / legitimate
+                        // address migration).
+                        handle.peer_addr = packet.src_addr;
                     }
                     handle.last_activity = handle.last_activity.max(packet.receive_time);
                     handle.sent_since_receive = false;
@@ -2051,6 +2074,11 @@ impl PacketRoutingInfo {
             ProtectedHeaderPrefix::Retry(header) => Self {
                 destination_cid: header.dst_cid,
                 kind: PacketRoutingKind::Retry,
+                space: PacketNumberSpace::Initial,
+            },
+            ProtectedHeaderPrefix::VersionNegotiation(header) => Self {
+                destination_cid: header.dst_cid,
+                kind: PacketRoutingKind::Initial,
                 space: PacketNumberSpace::Initial,
             },
             ProtectedHeaderPrefix::Short { dst_cid, .. } => Self {

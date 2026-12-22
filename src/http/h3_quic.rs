@@ -328,6 +328,7 @@ struct StreamingReceive {
     paused: BTreeSet<StreamId>,
     poll_after: Option<StreamId>,
     waker: Option<Waker>,
+    initial_connection_recv_window: Option<u64>,
 }
 
 /// Remembers which streams have terminated, in memory bounded by how many
@@ -1193,6 +1194,7 @@ impl NativeH3Session {
             paused: BTreeSet::new(),
             poll_after: None,
             waker: None,
+            initial_connection_recv_window: None,
         });
         Ok(())
     }
@@ -1933,25 +1935,41 @@ impl NativeH3Session {
         cx: &Cx,
         connection: &mut QuicConnection,
     ) -> Result<Option<NativeH3Event>, NativeH3SessionError> {
-        self.ensure_ready_for_messages(connection)?;
-        self.reap_request_writers(cx, connection)?;
+        let draining_read_only = self.ensure_readable_for_events(connection)?;
+        if !draining_read_only {
+            self.reap_request_writers(cx, connection)?;
+        }
         if self.streaming_receive.is_some() {
             loop {
-                self.drive_qpack_streams(cx, connection, None)?;
+                if !draining_read_only {
+                    self.drive_qpack_streams(cx, connection, None)?;
+                }
                 if let Some(event) = self.events.pop_front() {
                     return Ok(Some(event));
                 }
                 if !self.drive_streaming_receive(cx, connection)? {
+                    if draining_read_only {
+                        return Err(NativeH3SessionError::InvalidState(
+                            "QUIC connection is not established for application data",
+                        ));
+                    }
                     return Ok(None);
                 }
             }
         }
         loop {
-            self.drive_qpack_streams(cx, connection, None)?;
+            if !draining_read_only {
+                self.drive_qpack_streams(cx, connection, None)?;
+            }
             if let Some(event) = self.events.pop_front() {
                 return Ok(Some(event));
             }
             let Some(readiness) = connection.next_readable_stream(cx)? else {
+                if draining_read_only {
+                    return Err(NativeH3SessionError::InvalidState(
+                        "QUIC connection is not established for application data",
+                    ));
+                }
                 return Ok(None);
             };
             self.process_readiness(cx, connection, readiness)?;
@@ -1965,8 +1983,58 @@ impl NativeH3Session {
         connection: &mut QuicConnection,
         task_cx: &mut TaskContext<'_>,
     ) -> Poll<Result<NativeH3Event, NativeH3SessionError>> {
-        if let Err(error) = self.ensure_ready_for_messages(connection) {
-            return Poll::Ready(Err(error));
+        let draining_read_only = match self.ensure_readable_for_events(connection) {
+            Ok(draining) => draining,
+            Err(error) => return Poll::Ready(Err(error)),
+        };
+        if draining_read_only {
+            // Peer closed the QUIC connection after delivering stream frames:
+            // drain any already-queued HTTP/3 events or buffered stream bytes
+            // before reporting the connection's non-established state.
+            if self.streaming_receive.is_some() {
+                loop {
+                    if let Some(event) = self.events.pop_front() {
+                        return Poll::Ready(Ok(event));
+                    }
+                    match self.drive_streaming_receive(cx, connection) {
+                        Err(error) => return Poll::Ready(Err(error)),
+                        Ok(true) => {}
+                        Ok(false) => match connection.next_readable_stream(cx) {
+                            Ok(Some(readiness)) => {
+                                if let Err(error) =
+                                    self.queue_streaming_readiness(cx, connection, readiness)
+                                {
+                                    return Poll::Ready(Err(error));
+                                }
+                            }
+                            Ok(None) => {
+                                return Poll::Ready(Err(NativeH3SessionError::InvalidState(
+                                    "QUIC connection is not established for application data",
+                                )));
+                            }
+                            Err(error) => return Poll::Ready(Err(error.into())),
+                        },
+                    }
+                }
+            }
+            loop {
+                if let Some(event) = self.events.pop_front() {
+                    return Poll::Ready(Ok(event));
+                }
+                match connection.next_readable_stream(cx) {
+                    Ok(Some(readiness)) => {
+                        if let Err(error) = self.process_readiness(cx, connection, readiness) {
+                            return Poll::Ready(Err(error));
+                        }
+                    }
+                    Ok(None) => {
+                        return Poll::Ready(Err(NativeH3SessionError::InvalidState(
+                            "QUIC connection is not established for application data",
+                        )));
+                    }
+                    Err(error) => return Poll::Ready(Err(error.into())),
+                }
+            }
         }
         // Register before reaping so a concurrent writer drop cannot leave
         // this event consumer parked without a receive-side transport edge.
@@ -2306,7 +2374,47 @@ impl NativeH3Session {
             let limit = usize::try_from(readiness.readable_bytes)
                 .unwrap_or(usize::MAX)
                 .min(max_read);
+            if connection.can_send_app_data()
+                && stream_id.direction() == crate::net::quic_native::StreamDirection::Bidirectional
+                && connection
+                    .inner()
+                    .stream_recv_window_bytes(stream_id)
+                    .is_ok_and(|window| window.is_none())
+                && let Some(initial_window) = connection
+                    .inner()
+                    .streams()
+                    .stream(stream_id)
+                    .ok()
+                    .map(|stream| stream.recv_credit.limit())
+                    .filter(|window| *window > 0)
+            {
+                // Preserve consumption-clocked RFC 9000 §4.1 flow control when
+                // callers do not override per-stream windows explicitly: arming
+                // the stream's own initial receive window lets subsequent reads
+                // replenish MAX_STREAM_DATA only as bytes are actually drained.
+                connection.configure_stream_receive_window(cx, stream_id, initial_window)?;
+            }
             let bytes = connection.read_stream(cx, stream_id, limit)?;
+            if !bytes.is_empty() && connection.can_send_app_data() {
+                let initial_conn_window = *self
+                    .streaming_receive
+                    .as_mut()
+                    .expect("streaming enabled")
+                    .initial_connection_recv_window
+                    .get_or_insert_with(|| connection.inner().streams().connection_recv_limit());
+                if initial_conn_window > 0 {
+                    let streams = connection.inner().streams();
+                    let consumed = streams.consumed_connection_receive_bytes();
+                    let current_limit = streams.connection_recv_limit();
+                    let desired = initial_conn_window
+                        .saturating_add(consumed)
+                        .min((1_u64 << 62) - 1);
+                    let hysteresis = (initial_conn_window / 16).max(1);
+                    if desired >= current_limit.saturating_add(hysteresis) {
+                        connection.advertise_connection_receive_limit(cx, desired)?;
+                    }
+                }
+            }
             readiness.readable_bytes = if bytes.is_empty() {
                 0
             } else {
@@ -3186,6 +3294,33 @@ impl NativeH3Session {
             ));
         }
         Ok(())
+    }
+
+    /// Like [`Self::ensure_ready_for_messages`], but permits read-only draining
+    /// of already-delivered stream bytes when the peer transitioned the QUIC
+    /// connection to `Draining` right after sending response frames.
+    fn ensure_readable_for_events(
+        &self,
+        connection: &QuicConnection,
+    ) -> Result<bool, NativeH3SessionError> {
+        if let Some(sender) = &self.dynamic_send {
+            sender.check_live()?;
+        }
+        self.ensure_transport_role(connection)?;
+        if !self.initialized {
+            return Err(NativeH3SessionError::InvalidState(
+                "HTTP/3 session is not initialized",
+            ));
+        }
+        if connection.can_send_app_data() {
+            return Ok(false);
+        }
+        if connection.state() == crate::net::quic_native::QuicConnectionState::Draining {
+            return Ok(true);
+        }
+        Err(NativeH3SessionError::InvalidState(
+            "QUIC connection is not established for application data",
+        ))
     }
 }
 

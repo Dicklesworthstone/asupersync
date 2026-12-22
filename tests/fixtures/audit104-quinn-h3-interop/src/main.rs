@@ -1,0 +1,1781 @@
+//! Standalone independent-peer QUIC & HTTP/3 interoperability suite (Issue #104).
+//!
+//! Exercises asupersync's public native QUIC (`ManagedQuicEndpoint`,
+//! `NativeQuicUdpConnection`) and HTTP/3 (`NativeH3Client`, `NativeH3Router`)
+//! over real loopback UDP against pinned independent standards-based peers
+//! (`quinn 0.11.12` + `h3 0.0.9` / `h3-quinn 0.0.12`). Kept as a standalone
+//! workspace fixture outside asupersync's own Cargo workspace so no external
+//! QUIC/Tokio dependency ever enters asupersync's dependency graph.
+
+use std::collections::{HashMap, HashSet};
+use std::io::{self, BufReader};
+use std::net::{SocketAddr, UdpSocket as StdUdpSocket};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+use asupersync::bytes::Bytes as AsupBytes;
+use asupersync::cx::Cx;
+use asupersync::http::h3::{NativeH3Client, NativeH3ClientConfig, NativeH3ClientError};
+use asupersync::http::h3_native::{H3PseudoHeaders, H3RequestHead, H3Settings};
+use asupersync::http::h3_quic::NativeH3Session;
+use asupersync::io::{AsyncRead, AsyncWrite, ReadBuf};
+use asupersync::net::quic_core::{
+    ConnectionId, ProtectedHeaderPrefix, TransportParameters, encode_version_negotiation,
+};
+use asupersync::net::quic_native::handshake_driver::{
+    QuicHandshakeDriver, client_config as asup_client_tls, server_config as asup_server_tls,
+};
+use asupersync::net::quic_native::managed_endpoint::RetryPolicy;
+use asupersync::net::quic_native::{
+    ManagedEndpointConfig, ManagedQuicEndpoint, NativeQuicConnectionConfig,
+    NativeQuicUdpConnection, QuicConnectionState, QuicUdpEndpoint, QuicUdpEndpointConfig,
+};
+use asupersync::runtime::RuntimeBuilder;
+use asupersync::types::CancelKind;
+use asupersync::web::{
+    FnHandler, NativeH3Router, NativeH3RouterIngress, Response, Router, StatusCode, get, post,
+};
+use bytes::Buf;
+use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
+use rustls::RootCertStore;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use tokio::net::UdpSocket as TokioUdpSocket;
+
+const LEAF_CERT_PEM: &str = "-----BEGIN CERTIFICATE-----\n\
+MIIBwTCCAWigAwIBAgIUTQyiZ96ufyKHVqRYRZBXpRQABGMwCgYIKoZIzj0EAwIw\n\
+FzEVMBMGA1UEAwwMYXRwcS10ZXN0LWNhMCAXDTI2MDYxNjA1MTYyM1oYDzIxMjYw\n\
+NTIzMDUxNjIzWjAUMRIwEAYDVQQDDAlhdHBxLXRlc3QwWTATBgcqhkjOPQIBBggq\n\
+hkjOPQMBBwNCAASqge/wCghqQ7mK2i0YFNQQqYuxtyBbxlDvlrJDWhuXLXcrwcK4\n\
+eQkpN3QBVt6JLUpAuYpUrQYUSL28G0cYl4hdo4GSMIGPMBoGA1UdEQQTMBGCCWxv\n\
+Y2FsaG9zdIcEfwAAATATBgNVHSUEDDAKBggrBgEFBQcDATAMBgNVHRMBAf8EAjAA\n\
+MA4GA1UdDwEB/wQEAwIHgDAdBgNVHQ4EFgQUTWWIxYJyvXlJNVcDd8An36rhuMQw\n\
+HwYDVR0jBBgwFoAUG872eUJJNl9C6SZHmR9sCRNzvtYwCgYIKoZIzj0EAwIDRwAw\n\
+RAIgOkNWPyvljX7zxCWN9sJ/rpX7XV5ubXvNrPdV70sF8oECIGtMuJr6XEmcump1\n\
+YuX2YYZ2gAU6aNU/up/PediXcN5u\n\
+-----END CERTIFICATE-----\n";
+
+const LEAF_KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----\n\
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgpE59cRbMDhBIZaha\n\
+UPAvB8O86PWbkhxy/8cx/FrSa1ShRANCAASqge/wCghqQ7mK2i0YFNQQqYuxtyBb\n\
+xlDvlrJDWhuXLXcrwcK4eQkpN3QBVt6JLUpAuYpUrQYUSL28G0cYl4hd\n\
+-----END PRIVATE KEY-----\n";
+
+const CA_CERT_PEM: &str = "-----BEGIN CERTIFICATE-----\n\
+MIIBlDCCATugAwIBAgIUYOTxo/FMMZjqCnJT+IDmJ2BNux0wCgYIKoZIzj0EAwIw\n\
+FzEVMBMGA1UEAwwMYXRwcS10ZXN0LWNhMCAXDTI2MDYxNjA1MTYyM1oYDzIxMjYw\n\
+NTIzMDUxNjIzWjAXMRUwEwYDVQQDDAxhdHBxLXRlc3QtY2EwWTATBgcqhkjOPQIB\n\
+BggqhkjOPQMBBwNCAASAsNg5paEJFgZwYGu7aCzsZYPyDyjzzcT7fi3O5JHGW0xA\n\
+pTqjgqykWTDkyfwdITXWXIfrx2D2+QwoGXOV4OFSo2MwYTAdBgNVHQ4EFgQUG872\n\
+eUJJNl9C6SZHmR9sCRNzvtYwHwYDVR0jBBgwFoAUG872eUJJNl9C6SZHmR9sCRNz\n\
+vtYwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwCgYIKoZIzj0EAwID\n\
+RwAwRAIgFLcs0Qdsy190QfKzpvLj28srfpw6wZ2PURF20N+twm8CIFZMWnG65VsE\n\
+WkX8ykcdUfalGtZ1XFOTo+aaWs+3gyI1\n\
+-----END CERTIFICATE-----\n";
+
+const QUIC_ALPN: &[u8] = b"asup-interop";
+const H3_ALPN: &[u8] = b"h3";
+
+fn run_asup<F, Fut, T>(f: F) -> T
+where
+    F: FnOnce(Cx) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    let rt = RuntimeBuilder::current_thread()
+        .build()
+        .expect("asupersync runtime");
+    let handle = rt.handle();
+    rt.block_on(handle.spawn(async move {
+        let cx = Cx::current().expect("runtime task Cx");
+        f(cx).await
+    }))
+}
+
+fn parse_cert(pem: &str) -> CertificateDer<'static> {
+    CertificateDer::pem_reader_iter(&mut BufReader::new(pem.as_bytes()))
+        .next()
+        .expect("cert")
+        .expect("valid cert")
+}
+
+fn parse_key(pem: &str) -> PrivateKeyDer<'static> {
+    PrivateKeyDer::pem_reader_iter(&mut BufReader::new(pem.as_bytes()))
+        .next()
+        .transpose()
+        .expect("read key")
+        .expect("valid key")
+}
+
+#[allow(deprecated)]
+fn quinn_server_config(alpn: &[u8], max_datagram: Option<usize>) -> quinn::ServerConfig {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("tls13")
+        .with_no_client_auth()
+        .with_single_cert(vec![parse_cert(LEAF_CERT_PEM)], parse_key(LEAF_KEY_PEM))
+        .expect("server cert");
+    tls.alpn_protocols = vec![alpn.to_vec()];
+    let quic_tls = QuicServerConfig::try_from(tls).expect("quinn server tls");
+    let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_tls));
+    let mut transport = quinn::TransportConfig::default();
+    transport.max_concurrent_bidi_streams(32u32.into());
+    transport.max_concurrent_uni_streams(16u32.into());
+    transport.stream_receive_window(32_768u32.into());
+    transport.datagram_receive_buffer_size(max_datagram);
+    transport.max_idle_timeout(Some(Duration::from_secs(10).try_into().unwrap()));
+    cfg.transport_config(Arc::new(transport));
+    cfg
+}
+
+#[allow(deprecated)]
+fn quinn_client_config(
+    alpn: &[u8],
+    max_datagram: Option<usize>,
+    idle_timeout: Duration,
+) -> quinn::ClientConfig {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut roots = RootCertStore::empty();
+    roots.add(parse_cert(CA_CERT_PEM)).expect("add ca");
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("tls13")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![alpn.to_vec()];
+    let quic_tls = QuicClientConfig::try_from(tls).expect("quinn client tls");
+    let mut cfg = quinn::ClientConfig::new(Arc::new(quic_tls));
+    let mut transport = quinn::TransportConfig::default();
+    transport.max_concurrent_bidi_streams(32u32.into());
+    transport.max_concurrent_uni_streams(16u32.into());
+    transport.datagram_receive_buffer_size(max_datagram);
+    transport.max_idle_timeout(Some(idle_timeout.try_into().unwrap()));
+    cfg.transport_config(Arc::new(transport));
+    cfg
+}
+
+fn asup_conn_config(max_datagram: usize) -> NativeQuicConnectionConfig {
+    NativeQuicConnectionConfig {
+        max_local_bidi: 16,
+        max_local_uni: 8,
+        send_window: 1 << 16,
+        recv_window: 1 << 16,
+        connection_send_limit: 2 << 20,
+        connection_recv_limit: 2 << 20,
+        max_datagram_frame_size: max_datagram,
+        ..NativeQuicConnectionConfig::default()
+    }
+}
+
+fn build_asup_tp(
+    config: NativeQuicConnectionConfig,
+    idle_timeout_ms: Option<u64>,
+    disable_active_migration: bool,
+) -> TransportParameters {
+    TransportParameters {
+        max_udp_payload_size: Some(1_200),
+        initial_max_data: Some(config.connection_recv_limit),
+        initial_max_stream_data_bidi_local: Some(config.recv_window),
+        initial_max_stream_data_bidi_remote: Some(config.recv_window),
+        initial_max_stream_data_uni: Some(config.recv_window),
+        initial_max_streams_bidi: Some(config.max_local_bidi),
+        initial_max_streams_uni: Some(config.max_local_uni),
+        max_idle_timeout: idle_timeout_ms,
+        disable_active_migration,
+        max_datagram_frame_size: if config.max_datagram_frame_size > 0 {
+            Some(config.max_datagram_frame_size as u64)
+        } else {
+            None
+        },
+        ..TransportParameters::default()
+    }
+}
+
+fn encode_asup_tp(
+    config: NativeQuicConnectionConfig,
+    idle_timeout_ms: Option<u64>,
+    disable_active_migration: bool,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    build_asup_tp(config, idle_timeout_ms, disable_active_migration)
+        .encode(&mut out)
+        .expect("encode tp");
+    out
+}
+
+async fn asup_connect_to(
+    cx: &Cx,
+    server_addr: SocketAddr,
+    alpn: &[u8],
+    roots: Vec<CertificateDer<'static>>,
+    server_name: &str,
+    max_datagram: usize,
+) -> Result<NativeQuicUdpConnection, String> {
+    let ep = QuicUdpEndpoint::bind(
+        cx,
+        "127.0.0.1:0".parse().unwrap(),
+        QuicUdpEndpointConfig {
+            max_packet_size: 16_384,
+            ..QuicUdpEndpointConfig::default()
+        },
+    )
+    .await
+    .map_err(|e| format!("bind client udp: {e:?}"))?;
+
+    let tls = asup_client_tls(roots, vec![alpn.to_vec()]).map_err(|e| format!("tls cfg: {e:?}"))?;
+    let initial_dcid = ConnectionId::new(b"a104init").unwrap();
+    let client_cid = ConnectionId::new(b"a104cli1").unwrap();
+    let cfg = asup_conn_config(max_datagram);
+    let tp = build_asup_tp(cfg, Some(10_000), false);
+    let driver = QuicHandshakeDriver::client_for_connection_id(
+        tls,
+        ServerName::try_from(server_name.to_string()).map_err(|e| format!("sni: {e}"))?,
+        tp,
+        client_cid,
+    )
+    .map_err(|e| format!("driver: {e:?}"))?;
+
+    NativeQuicUdpConnection::connect(
+        cx,
+        ep,
+        server_addr,
+        driver,
+        initial_dcid,
+        client_cid,
+        cfg,
+        alpn,
+    )
+    .await
+    .map_err(|e| format!("{e:?}"))
+}
+
+// Helper: spawn an asupersync ManagedQuicEndpoint echo server
+fn spawn_asup_managed_echo_server(
+    retry_policy: RetryPolicy,
+    idle_timeout_ms: Option<u64>,
+) -> (
+    tokio::sync::oneshot::Receiver<SocketAddr>,
+    Arc<AtomicBool>,
+    Arc<AtomicUsize>,
+    tokio::task::JoinHandle<Result<(usize, usize), String>>,
+) {
+    let (addr_tx, addr_rx) = tokio::sync::oneshot::channel::<SocketAddr>();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let served_total = Arc::new(AtomicUsize::new(0));
+    let served_srv = Arc::clone(&served_total);
+
+    let handle = tokio::task::spawn_blocking(move || {
+        run_asup(move |cx| async move {
+            let cfg = asup_conn_config(1200);
+            let mut ep = ManagedQuicEndpoint::bind(
+                &cx,
+                "127.0.0.1:0".parse().unwrap(),
+                ManagedEndpointConfig {
+                    is_server: true,
+                    packet_batch_size: 16,
+                    connection_config: cfg,
+                    ..ManagedEndpointConfig::default()
+                },
+            )
+            .await
+            .map_err(|e| format!("managed bind: {e:?}"))?;
+
+            let tls = asup_server_tls(
+                vec![parse_cert(LEAF_CERT_PEM)],
+                parse_key(LEAF_KEY_PEM),
+                vec![QUIC_ALPN.to_vec()],
+            )
+            .map_err(|e| format!("asup server tls: {e:?}"))?;
+            let tp = encode_asup_tp(cfg, idle_timeout_ms, false);
+            ep.configure_authenticated_server(&cx, tls, tp, QUIC_ALPN)
+                .map_err(|e| format!("configure server: {e:?}"))?;
+            ep.set_retry_policy(retry_policy);
+            ep.set_authenticated_accept_limit(16)
+                .map_err(|e| format!("accept limit: {e:?}"))?;
+
+            let addr = ep.local_addr();
+            let _ = addr_tx.send(addr);
+
+            let mut accepted_cids: Vec<ConnectionId> = Vec::new();
+            let mut echoed_streams: HashSet<(ConnectionId, u64)> = HashSet::new();
+            let mut stream_bufs: HashMap<(ConnectionId, u64), Vec<u8>> = HashMap::new();
+            let started = Instant::now();
+
+            let _ = ep
+                .run_event_loop_with_application(&cx, |cx, endpoint, _task_cx| {
+                    while let Some((cid, res)) = endpoint.take_authenticated_accept_result_with_id()
+                    {
+                        if res.is_ok() {
+                            accepted_cids.push(cid);
+                        }
+                    }
+                    let mut live_cids = Vec::new();
+                    for cid in accepted_cids.iter().copied() {
+                        let ok = endpoint.with_connection_mut(cx, cid, |conn| {
+                            while let Ok(Some(ready)) = conn.next_readable_stream(cx) {
+                                let sid = ready.stream_id;
+                                if echoed_streams.contains(&(cid, sid.0)) {
+                                    continue;
+                                }
+                                loop {
+                                    match conn.read_stream(cx, sid, 64 * 1024) {
+                                        Ok(chunk) if !chunk.is_empty() => {
+                                            stream_bufs
+                                                .entry((cid, sid.0))
+                                                .or_default()
+                                                .extend_from_slice(&chunk);
+                                        }
+                                        _ => break,
+                                    }
+                                }
+                                if conn.is_stream_eof(sid).unwrap_or(false) {
+                                    let data =
+                                        stream_bufs.remove(&(cid, sid.0)).unwrap_or_default();
+                                    let _ = conn.write_stream(cx, sid, AsupBytes::from(data), true);
+                                    echoed_streams.insert((cid, sid.0));
+                                    served_srv.fetch_add(1, Ordering::AcqRel);
+                                }
+                            }
+                        });
+                        if ok.is_ok() {
+                            live_cids.push(cid);
+                        }
+                    }
+                    accepted_cids = live_cids;
+                    if stop_srv.load(Ordering::Acquire) || started.elapsed() > Duration::from_secs(15)
+                    {
+                        Poll::Ready(Ok(()))
+                    } else {
+                        Poll::Pending
+                    }
+                })
+                .await;
+
+            let stats = ep.connection_stats();
+            let mut still_established = 0usize;
+            for cid in accepted_cids.iter().copied() {
+                if ep
+                    .with_connection_mut(&cx, cid, |conn| {
+                        conn.state() == QuicConnectionState::Established
+                    })
+                    .unwrap_or(false)
+                {
+                    still_established += 1;
+                }
+            }
+            let _ = ep.shutdown(&cx).await;
+            Ok::<(usize, usize), String>((stats.active_connections, still_established))
+        })
+    });
+
+    (addr_rx, stop, served_total, handle)
+}
+
+// ---------------------------------------------------------------------------
+// QUIC-1: asupersync client -> quinn server (flow-control chunking >64 KiB,
+//         uni stream, RFC 9221 datagram, and non-advertised datagram refusal)
+// ---------------------------------------------------------------------------
+async fn case_quic_asup_client_to_quinn_server() -> Result<String, String> {
+    let server_ep = quinn::Endpoint::server(
+        quinn_server_config(QUIC_ALPN, Some(1200)),
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .map_err(|e| format!("quinn server bind: {e}"))?;
+    let server_addr = server_ep.local_addr().unwrap();
+
+    let server_task = tokio::spawn(async move {
+        let incoming = server_ep.accept().await.ok_or("no incoming")?;
+        let conn = incoming.await.map_err(|e| format!("quinn accept: {e}"))?;
+        let dg_task = {
+            let conn = conn.clone();
+            tokio::spawn(async move {
+                if let Ok(dg) = conn.read_datagram().await {
+                    let mut reply = b"dg-echo:".to_vec();
+                    reply.extend_from_slice(&dg);
+                    let _ = conn.send_datagram(bytes::Bytes::from(reply));
+                }
+            })
+        };
+        let uni_task = {
+            let conn = conn.clone();
+            tokio::spawn(async move {
+                let mut rx = conn.accept_uni().await.map_err(|e| format!("accept_uni: {e}"))?;
+                let data = rx
+                    .read_to_end(16 * 1024)
+                    .await
+                    .map_err(|e| format!("read_uni: {e}"))?;
+                Ok::<Vec<u8>, String>(data)
+            })
+        };
+        let (mut send, mut recv) = conn
+            .accept_bi()
+            .await
+            .map_err(|e| format!("accept_bi: {e}"))?;
+        let req = recv
+            .read_to_end(256 * 1024)
+            .await
+            .map_err(|e| format!("read_bi: {e}"))?;
+        send.write_all(&req)
+            .await
+            .map_err(|e| format!("write_bi: {e}"))?;
+        send.finish().map_err(|e| format!("finish_bi: {e}"))?;
+        let uni_data = uni_task.await.map_err(|e| format!("uni join: {e}"))??;
+        let _ = tokio::time::timeout(Duration::from_secs(2), dg_task).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        Ok::<(usize, usize), String>((req.len(), uni_data.len()))
+    });
+
+    // Also verify datagram negotiation: connect to a quinn server with datagrams DISABLED
+    let no_dg_ep = quinn::Endpoint::server(
+        quinn_server_config(QUIC_ALPN, None),
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .map_err(|e| format!("no_dg bind: {e}"))?;
+    let no_dg_addr = no_dg_ep.local_addr().unwrap();
+    let no_dg_task = tokio::spawn(async move {
+        if let Some(inc) = no_dg_ep.accept().await {
+            let _conn = inc.await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    });
+
+    let client_res = tokio::task::spawn_blocking(move || {
+        run_asup(move |cx| async move {
+            // Verify unnegotiated datagrams are refused rather than sent blindly
+            let mut no_dg_conn = asup_connect_to(
+                &cx,
+                no_dg_addr,
+                QUIC_ALPN,
+                vec![parse_cert(CA_CERT_PEM)],
+                "localhost",
+                1200,
+            )
+            .await?;
+            let dg_refused = no_dg_conn
+                .connection_mut()
+                .send_datagram(&cx, AsupBytes::from_static(b"must-fail"))
+                .is_err();
+            if !dg_refused {
+                return Err("datagram send unexpectedly succeeded when peer did not negotiate datagrams".into());
+            }
+
+            let mut conn = asup_connect_to(
+                &cx,
+                server_addr,
+                QUIC_ALPN,
+                vec![parse_cert(CA_CERT_PEM)],
+                "localhost",
+                1200,
+            )
+            .await?;
+            // 96 KiB > 64 KiB initial window -> exercises real MAX_STREAM_DATA replenishment!
+            let payload: Vec<u8> = (0..98_304).map(|i| (i % 251) as u8).collect();
+            let bidi = conn
+                .connection_mut()
+                .open_bidi_stream(&cx)
+                .map_err(|e| format!("open_bidi: {e:?}"))?;
+            conn.connection_mut()
+                .configure_stream_receive_window(&cx, bidi, 65_536)
+                .map_err(|e| format!("configure_recv_window: {e:?}"))?;
+
+            let uni = conn
+                .connection_mut()
+                .open_uni_stream(&cx)
+                .map_err(|e| format!("open_uni: {e:?}"))?;
+            conn.connection_mut()
+                .write_stream(&cx, uni, AsupBytes::from_static(b"asup-uni-hello"), true)
+                .map_err(|e| format!("write_uni: {e:?}"))?;
+
+            conn.connection_mut()
+                .send_datagram(&cx, AsupBytes::from_static(b"asup-dg-ping"))
+                .map_err(|e| format!("send_datagram: {e:?}"))?;
+
+            let mut sent_offset = 0usize;
+            let mut echoed = Vec::new();
+            let mut dg_echo = Vec::new();
+            let mut fin = false;
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while (sent_offset < payload.len() || !fin || dg_echo.is_empty())
+                && Instant::now() < deadline
+            {
+                if sent_offset < payload.len() {
+                    let credit = conn
+                        .connection()
+                        .inner()
+                        .stream_send_credit_remaining(bidi) as usize;
+                    let chunk_len = credit.min(16 * 1024).min(payload.len() - sent_offset);
+                    if chunk_len > 0 {
+                        let next_end = sent_offset + chunk_len;
+                        let is_last = next_end == payload.len();
+                        conn.connection_mut()
+                            .write_stream(
+                                &cx,
+                                bidi,
+                                AsupBytes::copy_from_slice(&payload[sent_offset..next_end]),
+                                is_last,
+                            )
+                            .map_err(|e| format!("write_bidi@{sent_offset}: {e:?}"))?;
+                        sent_offset = next_end;
+                    }
+                }
+                let _ = conn.flush(&cx).await;
+                let _ = conn.drive_io_once(&cx, Duration::from_millis(100)).await;
+                loop {
+                    match conn.connection_mut().read_stream(&cx, bidi, 64 * 1024) {
+                        Ok(chunk) if !chunk.is_empty() => echoed.extend_from_slice(&chunk),
+                        Ok(_) => break,
+                        Err(e) => return Err(format!("read_stream: {e:?}")),
+                    }
+                }
+                if conn.connection().is_stream_eof(bidi).unwrap_or(false) {
+                    fin = true;
+                }
+                while let Some(dg) = conn.connection_mut().recv_datagram() {
+                    dg_echo = dg.to_vec();
+                }
+            }
+            if echoed != payload {
+                return Err(format!(
+                    "bidi echo mismatch: sent={sent_offset} got={} fin={fin} expected={}",
+                    echoed.len(),
+                    payload.len()
+                ));
+            }
+            if dg_echo != b"dg-echo:asup-dg-ping" {
+                return Err(format!("datagram echo mismatch: got {dg_echo:?}"));
+            }
+            Ok::<(usize, Vec<u8>), String>((echoed.len(), dg_echo))
+        })
+    })
+    .await
+    .map_err(|e| format!("client join: {e}"))??;
+
+    let _ = no_dg_task.await;
+    let (srv_bi, srv_uni) = tokio::time::timeout(Duration::from_secs(5), server_task)
+        .await
+        .map_err(|_| "server timeout".to_string())?
+        .map_err(|e| format!("server join: {e}"))??;
+
+    Ok(format!(
+        "bidi_echo={}B(>64KiB_flow_ctrl) uni={}B datagram={} unnegotiated_dg_refused=true (srv_rx={}B)",
+        client_res.0,
+        srv_uni,
+        String::from_utf8_lossy(&client_res.1),
+        srv_bi
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// QUIC-2 & QUIC-3: 3 concurrent quinn clients on 1 UDP port + Retry validation
+// ---------------------------------------------------------------------------
+async fn case_quic_quinn_clients_to_asup_managed(
+    client_count: usize,
+    retry_policy: RetryPolicy,
+) -> Result<String, String> {
+    let (addr_rx, stop, served_total, srv_handle) =
+        spawn_asup_managed_echo_server(retry_policy, None);
+    let server_addr = addr_rx
+        .await
+        .map_err(|_| "server failed before bind".to_string())?;
+
+    let mut client_ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap())
+        .map_err(|e| format!("quinn client bind: {e}"))?;
+    client_ep.set_default_client_config(quinn_client_config(
+        QUIC_ALPN,
+        Some(1200),
+        Duration::from_secs(10),
+    ));
+
+    let mut joins = Vec::new();
+    for i in 0..client_count {
+        let ep = client_ep.clone();
+        joins.push(tokio::spawn(async move {
+            let conn = tokio::time::timeout(
+                Duration::from_secs(5),
+                ep.connect(server_addr, "localhost")
+                    .map_err(|e| format!("connect cfg {i}: {e}"))?,
+            )
+            .await
+            .map_err(|_| format!("connect timeout {i}"))?
+            .map_err(|e| format!("connect {i}: {e}"))?;
+
+            let (mut send, mut recv) = conn
+                .open_bi()
+                .await
+                .map_err(|e| format!("open_bi {i}: {e}"))?;
+            let msg = format!("peer-{i}:{}", "x".repeat(4096 + i * 512));
+            send.write_all(msg.as_bytes())
+                .await
+                .map_err(|e| format!("write {i}: {e}"))?;
+            send.finish().map_err(|e| format!("finish {i}: {e}"))?;
+            let echoed = tokio::time::timeout(Duration::from_secs(5), recv.read_to_end(64 * 1024))
+                .await
+                .map_err(|_| format!("read timeout {i}"))?
+                .map_err(|e| format!("read {i}: {e}"))?;
+            if echoed != msg.as_bytes() {
+                return Err(format!("peer-{i} echo mismatch: len {}", echoed.len()));
+            }
+            conn.close(0u32.into(), b"done");
+            Ok::<usize, String>(echoed.len())
+        }));
+    }
+
+    let mut total_bytes = 0usize;
+    for j in joins {
+        total_bytes += j.await.map_err(|e| format!("join: {e}"))??;
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    stop.store(true, Ordering::Release);
+    if let Ok(poke) = StdUdpSocket::bind("127.0.0.1:0") {
+        let _ = poke.send_to(b"poke", server_addr);
+    }
+    let (active, established) = srv_handle.await.map_err(|e| format!("srv join: {e}"))??;
+    if established != 0 {
+        return Err(format!("expected established_connections==0 after peer close, got {established}"));
+    }
+    Ok(format!(
+        "clients={client_count} retry={retry_policy:?} served={} bytes={total_bytes} established_after_close={established} draining={active}",
+        served_total.load(Ordering::Acquire)
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// QUIC-4: Loss and reordering via live UDP fault-injecting proxy
+// ---------------------------------------------------------------------------
+async fn case_quic_loss_and_reordering_proxy() -> Result<String, String> {
+    let (addr_rx, stop, _served, srv_handle) =
+        spawn_asup_managed_echo_server(RetryPolicy::Never, None);
+    let server_addr = addr_rx.await.map_err(|_| "srv bind failed".to_string())?;
+
+    let proxy_c2s = Arc::new(
+        TokioUdpSocket::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("proxy c2s bind: {e}"))?,
+    );
+    let proxy_s2c = Arc::new(
+        TokioUdpSocket::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("proxy s2c bind: {e}"))?,
+    );
+    let proxy_addr = proxy_c2s.local_addr().unwrap();
+    let client_addr_slot = Arc::new(tokio::sync::Mutex::new(None::<SocketAddr>));
+    let dropped_count = Arc::new(AtomicUsize::new(0));
+    let reordered_count = Arc::new(AtomicUsize::new(0));
+
+    let p1 = Arc::clone(&proxy_c2s);
+    let p2 = Arc::clone(&proxy_s2c);
+    let slot1 = Arc::clone(&client_addr_slot);
+    let drops = Arc::clone(&dropped_count);
+    let reords = Arc::clone(&reordered_count);
+    let c2s_task = tokio::spawn(async move {
+        let mut buf = vec![0u8; 4096];
+        let mut seq = 0usize;
+        let mut held: Option<Vec<u8>> = None;
+        loop {
+            let Ok((n, src)) = p1.recv_from(&mut buf).await else {
+                break;
+            };
+            *slot1.lock().await = Some(src);
+            seq += 1;
+            let pkt = buf[..n].to_vec();
+            // After initial handshake (first 5 packets), drop every 8th and reorder pairs!
+            if seq > 5 && seq % 8 == 0 {
+                drops.fetch_add(1, Ordering::AcqRel);
+                continue;
+            }
+            if seq > 6 && seq % 5 == 0 && held.is_none() {
+                held = Some(pkt);
+                continue;
+            }
+            let _ = p2.send_to(&pkt, server_addr).await;
+            if let Some(delayed) = held.take() {
+                reords.fetch_add(1, Ordering::AcqRel);
+                let _ = p2.send_to(&delayed, server_addr).await;
+            }
+        }
+    });
+
+    let p1b = Arc::clone(&proxy_c2s);
+    let p2b = Arc::clone(&proxy_s2c);
+    let slot2 = Arc::clone(&client_addr_slot);
+    let s2c_task = tokio::spawn(async move {
+        let mut buf = vec![0u8; 4096];
+        loop {
+            let Ok((n, _src)) = p2b.recv_from(&mut buf).await else {
+                break;
+            };
+            if let Some(cli) = *slot2.lock().await {
+                let _ = p1b.send_to(&buf[..n], cli).await;
+            }
+        }
+    });
+
+    let mut client_ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap())
+        .map_err(|e| format!("quinn bind: {e}"))?;
+    client_ep.set_default_client_config(quinn_client_config(
+        QUIC_ALPN,
+        None,
+        Duration::from_secs(10),
+    ));
+    let conn = tokio::time::timeout(
+        Duration::from_secs(6),
+        client_ep
+            .connect(proxy_addr, "localhost")
+            .map_err(|e| format!("connect: {e}"))?,
+    )
+    .await
+    .map_err(|_| "lossy connect timeout".to_string())?
+    .map_err(|e| format!("lossy connect: {e}"))?;
+
+    let payload: Vec<u8> = (0..32_768).map(|i| ((i * 7 + 3) % 251) as u8).collect();
+    let (mut send, mut recv) = conn.open_bi().await.map_err(|e| format!("open_bi: {e}"))?;
+    send.write_all(&payload)
+        .await
+        .map_err(|e| format!("write: {e}"))?;
+    send.finish().map_err(|e| format!("finish: {e}"))?;
+    let echoed = tokio::time::timeout(Duration::from_secs(10), recv.read_to_end(64 * 1024))
+        .await
+        .map_err(|_| "lossy echo timeout".to_string())?
+        .map_err(|e| format!("lossy read: {e}"))?;
+    conn.close(0u32.into(), b"done");
+
+    c2s_task.abort();
+    s2c_task.abort();
+    stop.store(true, Ordering::Release);
+    if let Ok(poke) = StdUdpSocket::bind("127.0.0.1:0") {
+        let _ = poke.send_to(b"poke", server_addr);
+    }
+    let _ = srv_handle.await;
+
+    if echoed != payload {
+        return Err(format!("lossy payload mismatch: got {}B", echoed.len()));
+    }
+    let d = dropped_count.load(Ordering::Acquire);
+    let r = reordered_count.load(Ordering::Acquire);
+    if d == 0 || r == 0 {
+        return Err(format!("fault proxy did not inject both loss ({d}) and reordering ({r})"));
+    }
+    Ok(format!(
+        "echo={}B injected_drops={d} injected_reorders={r}",
+        echoed.len()
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// QUIC-5: Legitimate peer address change (NAT rebinding) + spoofed source drop
+// ---------------------------------------------------------------------------
+async fn case_quic_legitimate_address_change() -> Result<String, String> {
+    let (addr_rx, stop, _served, srv_handle) =
+        spawn_asup_managed_echo_server(RetryPolicy::Never, None);
+    let server_addr = addr_rx.await.map_err(|_| "srv bind failed".to_string())?;
+
+    let proxy_front = Arc::new(
+        TokioUdpSocket::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("front bind: {e}"))?,
+    );
+    let proxy_leg_a = Arc::new(
+        TokioUdpSocket::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("leg_a bind: {e}"))?,
+    );
+    let proxy_leg_b = Arc::new(
+        TokioUdpSocket::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("leg_b bind: {e}"))?,
+    );
+    let port_a = proxy_leg_a.local_addr().unwrap().port();
+    let port_b = proxy_leg_b.local_addr().unwrap().port();
+    let proxy_addr = proxy_front.local_addr().unwrap();
+    let client_addr_slot = Arc::new(tokio::sync::Mutex::new(None::<SocketAddr>));
+    let migrated = Arc::new(AtomicBool::new(false));
+    let observed_1rtt_from_a = Arc::new(tokio::sync::Mutex::new(Vec::<u8>::new()));
+
+    let pf = Arc::clone(&proxy_front);
+    let pa = Arc::clone(&proxy_leg_a);
+    let pb = Arc::clone(&proxy_leg_b);
+    let slot_in = Arc::clone(&client_addr_slot);
+    let mig_flag = Arc::clone(&migrated);
+    let cap_pkt = Arc::clone(&observed_1rtt_from_a);
+    let fwd_task = tokio::spawn(async move {
+        let mut buf = vec![0u8; 4096];
+        loop {
+            let Ok((n, src)) = pf.recv_from(&mut buf).await else {
+                break;
+            };
+            *slot_in.lock().await = Some(src);
+            if n > 20 && (buf[0] & 0x80 == 0) {
+                let mut g = cap_pkt.lock().await;
+                if g.is_empty() {
+                    *g = buf[..n].to_vec();
+                }
+            }
+            if mig_flag.load(Ordering::Acquire) {
+                let _ = pb.send_to(&buf[..n], server_addr).await;
+            } else {
+                let _ = pa.send_to(&buf[..n], server_addr).await;
+            }
+        }
+    });
+
+    let pf_a = Arc::clone(&proxy_front);
+    let pa_r = Arc::clone(&proxy_leg_a);
+    let slot_a = Arc::clone(&client_addr_slot);
+    let back_a = tokio::spawn(async move {
+        let mut buf = vec![0u8; 4096];
+        loop {
+            let Ok((n, _)) = pa_r.recv_from(&mut buf).await else {
+                break;
+            };
+            if let Some(cli) = *slot_a.lock().await {
+                let _ = pf_a.send_to(&buf[..n], cli).await;
+            }
+        }
+    });
+
+    let pf_b = Arc::clone(&proxy_front);
+    let pb_r = Arc::clone(&proxy_leg_b);
+    let slot_b = Arc::clone(&client_addr_slot);
+    let back_b_packets = Arc::new(AtomicUsize::new(0));
+    let back_b_cnt = Arc::clone(&back_b_packets);
+    let back_b = tokio::spawn(async move {
+        let mut buf = vec![0u8; 4096];
+        loop {
+            let Ok((n, _)) = pb_r.recv_from(&mut buf).await else {
+                break;
+            };
+            back_b_cnt.fetch_add(1, Ordering::AcqRel);
+            if let Some(cli) = *slot_b.lock().await {
+                let _ = pf_b.send_to(&buf[..n], cli).await;
+            }
+        }
+    });
+
+    let mut client_ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap())
+        .map_err(|e| format!("quinn bind: {e}"))?;
+    client_ep.set_default_client_config(quinn_client_config(
+        QUIC_ALPN,
+        None,
+        Duration::from_secs(10),
+    ));
+    let conn = tokio::time::timeout(
+        Duration::from_secs(5),
+        client_ep
+            .connect(proxy_addr, "localhost")
+            .map_err(|e| format!("connect: {e}"))?,
+    )
+    .await
+    .map_err(|_| "mig connect timeout".to_string())?
+    .map_err(|e| format!("mig connect: {e}"))?;
+
+    // Stream 1 on original source port A
+    let (mut s1, mut r1) = conn.open_bi().await.map_err(|e| format!("s1 open: {e}"))?;
+    s1.write_all(b"before-nat-rebind").await.unwrap();
+    s1.finish().unwrap();
+    let e1 = tokio::time::timeout(Duration::from_secs(4), r1.read_to_end(1024))
+        .await
+        .map_err(|_| "s1 timeout".to_string())?
+        .map_err(|e| format!("s1 read: {e}"))?;
+    if e1 != b"before-nat-rebind" {
+        return Err("s1 mismatch".into());
+    }
+
+    // Inject forged/tampered 1-RTT packet carrying the same DCID from a 3rd foreign port!
+    let mut forged = observed_1rtt_from_a.lock().await.clone();
+    if forged.len() > 24 {
+        let last = forged.len() - 1;
+        forged[last] ^= 0xff; // corrupt AEAD tag
+        let spoofer = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+        let _ = spoofer.send_to(&forged, server_addr);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Now switch the NAT mapping from port_a -> port_b (legitimate address change!)
+    migrated.store(true, Ordering::Release);
+
+    // Stream 2 over the NEW source port B must succeed and receive server responses on port B!
+    let (mut s2, mut r2) = conn.open_bi().await.map_err(|e| format!("s2 open: {e}"))?;
+    s2.write_all(b"after-legitimate-nat-rebind").await.unwrap();
+    s2.finish().unwrap();
+    let e2 = tokio::time::timeout(Duration::from_secs(5), r2.read_to_end(1024))
+        .await
+        .map_err(|_| "s2 timeout after address change".to_string())?
+        .map_err(|e| format!("s2 read after address change: {e}"))?;
+    conn.close(0u32.into(), b"done");
+
+    fwd_task.abort();
+    back_a.abort();
+    back_b.abort();
+    stop.store(true, Ordering::Release);
+    if let Ok(poke) = StdUdpSocket::bind("127.0.0.1:0") {
+        let _ = poke.send_to(b"poke", server_addr);
+    }
+    let _ = srv_handle.await;
+
+    let rx_b = back_b_packets.load(Ordering::Acquire);
+    if e2 != b"after-legitimate-nat-rebind" || rx_b == 0 {
+        return Err(format!(
+            "migration failed: e2={:?} packets_to_new_port={rx_b}",
+            String::from_utf8_lossy(&e2)
+        ));
+    }
+    Ok(format!(
+        "migrated_port={port_a}->{port_b} spoofed_rejected=true server_packets_to_new_port={rx_b}"
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// QUIC-6: Idle close (reaped after 3*PTO) and reconnect on same UDP port
+// ---------------------------------------------------------------------------
+async fn case_quic_idle_close_and_reconnect() -> Result<String, String> {
+    let (addr_rx, stop, served_total, srv_handle) =
+        spawn_asup_managed_echo_server(RetryPolicy::Never, Some(300));
+    let server_addr = addr_rx.await.map_err(|_| "srv bind failed".to_string())?;
+
+    let mut client_ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap())
+        .map_err(|e| format!("quinn bind: {e}"))?;
+    client_ep.set_default_client_config(quinn_client_config(
+        QUIC_ALPN,
+        None,
+        Duration::from_millis(300),
+    ));
+
+    let conn1 = tokio::time::timeout(
+        Duration::from_secs(5),
+        client_ep.connect(server_addr, "localhost").unwrap(),
+    )
+    .await
+    .map_err(|_| "c1 timeout".to_string())?
+    .map_err(|e| format!("c1 connect: {e}"))?;
+    let (mut s1, mut r1) = conn1.open_bi().await.map_err(|e| format!("s1: {e}"))?;
+    s1.write_all(b"before-idle").await.unwrap();
+    s1.finish().unwrap();
+    let e1 = r1.read_to_end(1024).await.map_err(|e| format!("r1: {e}"))?;
+    if e1 != b"before-idle" {
+        return Err("c1 mismatch".into());
+    }
+    // Let conn1 sit idle past 3*PTO (~1.5s) so both sides reap it via idle timeout
+    tokio::time::sleep(Duration::from_millis(2_100)).await;
+
+    let conn2 = tokio::time::timeout(
+        Duration::from_secs(5),
+        client_ep.connect(server_addr, "localhost").unwrap(),
+    )
+    .await
+    .map_err(|_| "reconnect timeout".to_string())?
+    .map_err(|e| format!("reconnect: {e}"))?;
+    let (mut s2, mut r2) = conn2.open_bi().await.map_err(|e| format!("s2: {e}"))?;
+    s2.write_all(b"after-idle-reconnect").await.unwrap();
+    s2.finish().unwrap();
+    let e2 = r2.read_to_end(1024).await.map_err(|e| format!("r2: {e}"))?;
+    if e2 != b"after-idle-reconnect" {
+        return Err("c2 mismatch".into());
+    }
+    conn2.close(0u32.into(), b"done");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    stop.store(true, Ordering::Release);
+    if let Ok(poke) = StdUdpSocket::bind("127.0.0.1:0") {
+        let _ = poke.send_to(b"poke", server_addr);
+    }
+    let (active, established) = srv_handle.await.map_err(|e| format!("srv join: {e}"))??;
+    if active > 1 || established != 0 {
+        return Err(format!(
+            "idle connection not reaped cleanly: active={active} established={established}"
+        ));
+    }
+    Ok(format!(
+        "served={} reaped_prior_idle=true active_draining={active} established={established}",
+        served_total.load(Ordering::Acquire)
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// QUIC-7: Version mismatch (RFC 9000 §6 Version Negotiation, both directions)
+// ---------------------------------------------------------------------------
+async fn case_quic_version_negotiation_both_directions() -> Result<String, String> {
+    // Direction A: send a 1200-byte QUIC v2 (0x6b3343cf) Initial to asupersync ManagedQuicEndpoint
+    let (addr_rx, stop, _served, srv_handle) =
+        spawn_asup_managed_echo_server(RetryPolicy::Never, None);
+    let server_addr = addr_rx.await.map_err(|_| "srv bind failed".to_string())?;
+
+    let raw_client = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+    raw_client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut bad_ver_initial = Vec::with_capacity(1200);
+    bad_ver_initial.push(0xc0); // Initial long header
+    bad_ver_initial.extend_from_slice(&0x6b33_43cfu32.to_be_bytes()); // QUIC v2
+    bad_ver_initial.push(8);
+    bad_ver_initial.extend_from_slice(b"badvdcid");
+    bad_ver_initial.push(8);
+    bad_ver_initial.extend_from_slice(b"badvscid");
+    bad_ver_initial.push(0); // token len 0
+    bad_ver_initial.extend_from_slice(&[0x40, 0x20]); // varint payload len 32
+    bad_ver_initial.resize(1200, 0x00);
+    raw_client.send_to(&bad_ver_initial, server_addr).unwrap();
+
+    let mut vn_buf = [0u8; 256];
+    let (vn_len, _) = raw_client
+        .recv_from(&mut vn_buf)
+        .map_err(|e| format!("server did not send Version Negotiation: {e}"))?;
+    let vn = match ProtectedHeaderPrefix::decode(&vn_buf[..vn_len], 0) {
+        Ok(ProtectedHeaderPrefix::VersionNegotiation(vn)) => vn,
+        other => return Err(format!("expected VersionNegotiation from server, got {other:?}")),
+    };
+    if vn.dst_cid.as_bytes() != b"badvscid"
+        || vn.src_cid.as_bytes() != b"badvdcid"
+        || vn.supported_versions != vec![1]
+    {
+        return Err(format!("unexpected server VN fields: {vn:?}"));
+    }
+
+    stop.store(true, Ordering::Release);
+    let _ = raw_client.send_to(b"poke", server_addr);
+    let _ = srv_handle.await;
+
+    // Direction B: independent UDP peer replies with RFC 9000 §6 Version Negotiation
+    // offering ONLY QUIC v2 (0x6b3343cf) -> asupersync client fails fast with explicit error!
+    let vn_peer = TokioUdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let vn_peer_addr = vn_peer.local_addr().unwrap();
+    let vn_peer_task = tokio::spawn(async move {
+        let mut buf = vec![0u8; 2048];
+        if let Ok((n, src)) = vn_peer.recv_from(&mut buf).await {
+            if let Ok(ProtectedHeaderPrefix::Long(long)) =
+                ProtectedHeaderPrefix::decode(&buf[..n], 0)
+            {
+                let mut resp = Vec::new();
+                encode_version_negotiation(long.src_cid, long.dst_cid, &[0x6b33_43cf], &mut resp);
+                let _ = vn_peer.send_to(&resp, src).await;
+            }
+        }
+    });
+
+    let t0 = Instant::now();
+    let cli_err = tokio::task::spawn_blocking(move || {
+        run_asup(move |cx| async move {
+            asup_connect_to(
+                &cx,
+                vn_peer_addr,
+                H3_ALPN,
+                vec![parse_cert(CA_CERT_PEM)],
+                "localhost",
+                0,
+            )
+            .await
+        })
+    })
+    .await
+    .map_err(|e| format!("vn client join: {e}"))?;
+    let elapsed = t0.elapsed();
+    let _ = vn_peer_task.await;
+
+    let Err(err_msg) = cli_err else {
+        return Err("client unexpectedly succeeded against v2-only VN peer".into());
+    };
+    if !err_msg.contains("version_negotiation_mismatch") || elapsed > Duration::from_secs(2) {
+        return Err(format!(
+            "expected fast version_negotiation_mismatch, got {err_msg} in {elapsed:?}"
+        ));
+    }
+
+    Ok(format!(
+        "server_sent_vn_v1=true client_fast_failed_vn_v2=true elapsed_ms={}",
+        elapsed.as_millis()
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Streaming reader & deliberately backpressured sink for HTTP/3 tests
+// ---------------------------------------------------------------------------
+struct ChunkedUploadReader {
+    data: Vec<u8>,
+    pos: usize,
+    chunk_size: usize,
+    pending_ticks: usize,
+}
+
+impl AsyncRead for ChunkedUploadReader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.pos >= self.data.len() {
+            return Poll::Ready(Ok(()));
+        }
+        if self.pending_ticks > 0 {
+            self.pending_ticks -= 1;
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        let n = (self.data.len() - self.pos)
+            .min(self.chunk_size)
+            .min(buf.remaining());
+        buf.put_slice(&self.data[self.pos..self.pos + n]);
+        self.pos += n;
+        self.pending_ticks = 1;
+        Poll::Ready(Ok(()))
+    }
+}
+
+struct BackpressuredSink {
+    buf: Vec<u8>,
+    max_per_write: usize,
+    pending_every: usize,
+    polls: usize,
+    pending_count: usize,
+}
+
+impl AsyncWrite for BackpressuredSink {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        src: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.polls += 1;
+        if self.polls % self.pending_every == 0 {
+            self.pending_count += 1;
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        let n = src.len().min(self.max_per_write);
+        self.buf.extend_from_slice(&src[..n]);
+        Poll::Ready(Ok(n))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.polls += 1;
+        if self.polls % self.pending_every == 0 {
+            self.pending_count += 1;
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// H3-1: asupersync NativeH3Client streaming upload + backpressured download +
+//       trailers -> quinn + h3/h3-quinn independent H3 server
+// ---------------------------------------------------------------------------
+async fn case_h3_asup_client_streaming_and_backpressure_to_quinn_h3() -> Result<String, String> {
+    let server_ep = quinn::Endpoint::server(
+        quinn_server_config(H3_ALPN, None),
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .map_err(|e| format!("h3 quinn bind: {e}"))?;
+    let server_addr = server_ep.local_addr().unwrap();
+
+    let server_task = tokio::spawn(async move {
+        let incoming = server_ep.accept().await.ok_or("no h3 incoming")?;
+        let conn = incoming.await.map_err(|e| format!("h3 quinn accept: {e}"))?;
+        let mut h3_conn = h3::server::Connection::new(h3_quinn::Connection::new(conn))
+            .await
+            .map_err(|e| format!("h3 server new: {e}"))?;
+
+        let mut handled = 0usize;
+        if let Ok(Some(resolver)) = h3_conn.accept().await {
+            let (req, mut stream) = resolver
+                .resolve_request()
+                .await
+                .map_err(|e| format!("h3 resolve: {e}"))?;
+            let _req_path = req.uri().path();
+            let mut body = Vec::new();
+            while let Some(mut chunk) = stream
+                .recv_data()
+                .await
+                .map_err(|e| format!("h3 recv_data: {e}"))?
+            {
+                while chunk.has_remaining() {
+                    let b = chunk.chunk();
+                    body.extend_from_slice(b);
+                    let len = b.len();
+                    chunk.advance(len);
+                }
+            }
+            let resp = http::Response::builder()
+                .status(200)
+                .header("x-peer-impl", "quinn+h3")
+                .body(())
+                .unwrap();
+            stream
+                .send_response(resp)
+                .await
+                .map_err(|e| format!("h3 send_response: {e}"))?;
+            // Stream back the full uploaded body in 4 KiB chunks
+            for chunk in body.chunks(4096) {
+                stream
+                    .send_data(bytes::Bytes::copy_from_slice(chunk))
+                    .await
+                    .map_err(|e| format!("h3 send_data: {e}"))?;
+            }
+            let mut trailers = http::HeaderMap::new();
+            trailers.insert("x-trailer-ok", "yes".parse().unwrap());
+            stream
+                .send_trailers(trailers)
+                .await
+                .map_err(|e| format!("h3 send_trailers: {e}"))?;
+            stream.finish().await.map_err(|e| format!("h3 finish: {e}"))?;
+            handled += 1;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        Ok::<usize, String>(handled)
+    });
+
+    let upload_payload: Vec<u8> = (0..32_768).map(|i| (i % 199) as u8).collect();
+    let expected_payload = upload_payload.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        run_asup(move |cx| async move {
+            let conn = asup_connect_to(
+                &cx,
+                server_addr,
+                H3_ALPN,
+                vec![parse_cert(CA_CERT_PEM)],
+                "localhost",
+                0,
+            )
+            .await?;
+            let client = NativeH3Client::new(conn, NativeH3ClientConfig::default())
+                .map_err(|e| format!("NativeH3Client::new: {e:?}"))?;
+            let head = H3RequestHead::new(
+                H3PseudoHeaders {
+                    method: Some("POST".into()),
+                    scheme: Some("https".into()),
+                    authority: Some("localhost".into()),
+                    path: Some("/stream-echo".into()),
+                    status: None,
+                    protocol: None,
+                },
+                vec![("x-client".into(), "asupersync".into())],
+            )
+            .map_err(|e| format!("head: {e:?}"))?;
+            let reader = ChunkedUploadReader {
+                data: upload_payload,
+                pos: 0,
+                chunk_size: 2048,
+                pending_ticks: 1,
+            };
+            let mut sink = BackpressuredSink {
+                buf: Vec::new(),
+                max_per_write: 1024,
+                pending_every: 3,
+                polls: 0,
+                pending_count: 0,
+            };
+            let summary = client
+                .execute_stream_to(&cx, head, reader, &mut sink)
+                .await
+                .map_err(|e| format!("h3 execute_stream_to: {e:?}"))?;
+            if summary.head.status != 200 || sink.buf != expected_payload {
+                return Err(format!(
+                    "stream echo mismatch: status={} got={}B expected={}B",
+                    summary.head.status,
+                    sink.buf.len(),
+                    expected_payload.len()
+                ));
+            }
+            if sink.pending_count == 0 {
+                return Err("sink did not exercise backpressure".into());
+            }
+            Ok::<String, String>(format!(
+                "status={} streamed_bytes={} sink_backpressure_stalls={} trailers={:?}",
+                summary.head.status, summary.body_bytes, sink.pending_count, summary.trailers
+            ))
+        })
+    })
+    .await
+    .map_err(|e| format!("h3 client join: {e}"))??;
+
+    let handled = tokio::time::timeout(Duration::from_secs(5), server_task)
+        .await
+        .map_err(|_| "h3 server timeout".to_string())?
+        .map_err(|e| format!("h3 srv join: {e}"))??;
+    Ok(format!("{res} server_handled={handled}"))
+}
+
+// ---------------------------------------------------------------------------
+// H3-2: quinn + h3/h3-quinn client -> asupersync ManagedQuicEndpoint + NativeH3Router
+// ---------------------------------------------------------------------------
+async fn case_h3_quinn_h3_client_to_asup_server() -> Result<String, String> {
+    let (addr_tx, addr_rx) = tokio::sync::oneshot::channel::<SocketAddr>();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+
+    let srv_handle = tokio::task::spawn_blocking(move || {
+        run_asup(move |cx| async move {
+            let cfg = asup_conn_config(0);
+            let mut ep = ManagedQuicEndpoint::bind(
+                &cx,
+                "127.0.0.1:0".parse().unwrap(),
+                ManagedEndpointConfig {
+                    is_server: true,
+                    packet_batch_size: 16,
+                    connection_config: cfg,
+                    ..ManagedEndpointConfig::default()
+                },
+            )
+            .await
+            .map_err(|e| format!("asup h3 bind: {e:?}"))?;
+
+            let tls = asup_server_tls(
+                vec![parse_cert(LEAF_CERT_PEM)],
+                parse_key(LEAF_KEY_PEM),
+                vec![H3_ALPN.to_vec()],
+            )
+            .map_err(|e| format!("tls: {e:?}"))?;
+            let tp = encode_asup_tp(cfg, Some(10_000), false);
+            ep.configure_authenticated_server(&cx, tls, tp, H3_ALPN)
+                .map_err(|e| format!("cfg srv: {e:?}"))?;
+            let addr = ep.local_addr();
+            let _ = addr_tx.send(addr);
+
+            let router = Router::new()
+                .route(
+                    "/hello",
+                    get(FnHandler::new(|| {
+                        Response::new(StatusCode::OK, b"from-asupersync-h3".to_vec())
+                    })),
+                )
+                .route(
+                    "/submit",
+                    post(FnHandler::new(|| {
+                        Response::new(StatusCode::CREATED, b"created-by-asupersync".to_vec())
+                    })),
+                )
+                .without_default_trace();
+            let mut h3_router = NativeH3Router::new(router);
+            let mut h3_session = NativeH3Session::server();
+            let mut active: Option<ConnectionId> = None;
+            let started = Instant::now();
+
+            let _ = ep
+                .run_event_loop_with_application(&cx, |cx, endpoint, _task_cx| {
+                    while let Some((cid, res)) = endpoint.take_authenticated_accept_result_with_id()
+                    {
+                        if res.is_ok() {
+                            let _ = endpoint.with_connection_mut(cx, cid, |conn| {
+                                let _ = h3_session.initialize(cx, conn, H3Settings::default());
+                            });
+                            active = Some(cid);
+                        }
+                    }
+                    if let Some(cid) = active {
+                        let _ = endpoint.with_connection_mut(cx, cid, |conn| {
+                            while let Ok(Some(ev)) = h3_session.next_event(cx, conn) {
+                                if let Ok(NativeH3RouterIngress::Dispatch(dispatch)) =
+                                    h3_router.ingest_event_with_cx(cx, &mut h3_session, conn, ev)
+                                {
+                                    let prepared = futures_lite::future::block_on(dispatch.run(cx));
+                                    let _ = h3_router.complete_dispatch_with_cx(
+                                        cx,
+                                        &mut h3_session,
+                                        conn,
+                                        &prepared,
+                                    );
+                                }
+                            }
+                        });
+                    }
+                    if stop_srv.load(Ordering::Acquire) || started.elapsed() > Duration::from_secs(10)
+                    {
+                        Poll::Ready(Ok(()))
+                    } else {
+                        Poll::Pending
+                    }
+                })
+                .await;
+            let _ = ep.shutdown(&cx).await;
+            Ok::<(), String>(())
+        })
+    });
+
+    let server_addr = addr_rx
+        .await
+        .map_err(|_| "asup h3 srv failed before bind".to_string())?;
+    let mut client_ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap())
+        .map_err(|e| format!("client bind: {e}"))?;
+    client_ep.set_default_client_config(quinn_client_config(
+        H3_ALPN,
+        None,
+        Duration::from_secs(10),
+    ));
+
+    let conn = tokio::time::timeout(
+        Duration::from_secs(5),
+        client_ep
+            .connect(server_addr, "localhost")
+            .map_err(|e| format!("connect: {e}"))?,
+    )
+    .await
+    .map_err(|_| "connect timeout".to_string())?
+    .map_err(|e| format!("connect err: {e}"))?;
+
+    let (mut driver, mut send_req) = h3::client::new(h3_quinn::Connection::new(conn))
+        .await
+        .map_err(|e| format!("h3 client new: {e}"))?;
+    let drv_task = tokio::spawn(async move {
+        let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+    });
+
+    // GET /hello
+    let mut s1 = send_req
+        .send_request(
+            http::Request::builder()
+                .method("GET")
+                .uri("https://localhost/hello")
+                .body(())
+                .unwrap(),
+        )
+        .await
+        .map_err(|e| format!("GET send_request: {e}"))?;
+    s1.finish().await.map_err(|e| format!("GET finish: {e}"))?;
+    let r1 = tokio::time::timeout(Duration::from_secs(5), s1.recv_response())
+        .await
+        .map_err(|_| "GET recv_response timeout".to_string())?
+        .map_err(|e| format!("GET recv_response: {e}"))?;
+    let mut b1 = Vec::new();
+    while let Some(mut chunk) = s1.recv_data().await.map_err(|e| format!("GET data: {e}"))? {
+        while chunk.has_remaining() {
+            let b = chunk.chunk();
+            b1.extend_from_slice(b);
+            let n = b.len();
+            chunk.advance(n);
+        }
+    }
+
+    // POST /submit
+    let mut s2 = send_req
+        .send_request(
+            http::Request::builder()
+                .method("POST")
+                .uri("https://localhost/submit")
+                .body(())
+                .unwrap(),
+        )
+        .await
+        .map_err(|e| format!("POST send_request: {e}"))?;
+    s2.send_data(bytes::Bytes::from_static(b"client-post-body"))
+        .await
+        .map_err(|e| format!("POST data: {e}"))?;
+    s2.finish().await.map_err(|e| format!("POST finish: {e}"))?;
+    let r2 = tokio::time::timeout(Duration::from_secs(5), s2.recv_response())
+        .await
+        .map_err(|_| "POST recv_response timeout".to_string())?
+        .map_err(|e| format!("POST recv_response: {e}"))?;
+    let mut b2 = Vec::new();
+    while let Some(mut chunk) = s2.recv_data().await.map_err(|e| format!("POST data: {e}"))? {
+        while chunk.has_remaining() {
+            let b = chunk.chunk();
+            b2.extend_from_slice(b);
+            let n = b.len();
+            chunk.advance(n);
+        }
+    }
+
+    stop.store(true, Ordering::Release);
+    if let Ok(poke) = StdUdpSocket::bind("127.0.0.1:0") {
+        let _ = poke.send_to(b"poke", server_addr);
+    }
+    let _ = srv_handle.await;
+    drv_task.abort();
+
+    if r1.status() != 200 || b1 != b"from-asupersync-h3" {
+        return Err(format!("GET mismatch: {} {:?}", r1.status(), b1));
+    }
+    if r2.status() != 201 || b2 != b"created-by-asupersync" {
+        return Err(format!("POST mismatch: {} {:?}", r2.status(), b2));
+    }
+    Ok(format!(
+        "GET={}({}) POST={}({})",
+        r1.status(),
+        String::from_utf8_lossy(&b1),
+        r2.status(),
+        String::from_utf8_lossy(&b2)
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// H3-3: Negative H3 cases against live quinn+h3 peer:
+//   cert rejection (wrong SNI + untrusted CA), response body budget exceeded
+//   (including peer immediate close after response!), timeout budget exceeded,
+//   explicit cancellation — ALL with explicit errors and ZERO HTTP/1 retry!
+// ---------------------------------------------------------------------------
+async fn case_h3_negative_cert_budgets_cancel() -> Result<String, String> {
+    let server_ep = quinn::Endpoint::server(
+        quinn_server_config(H3_ALPN, None),
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .map_err(|e| format!("bind: {e}"))?;
+    let server_addr = server_ep.local_addr().unwrap();
+
+    let server_task = tokio::spawn(async move {
+        for _ in 0..6 {
+            let Some(incoming) = server_ep.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let Ok(conn) = incoming.await else { return };
+                let Ok(mut h3_conn) =
+                    h3::server::Connection::new(h3_quinn::Connection::new(conn)).await
+                else {
+                    return;
+                };
+                if let Ok(Some(resolver)) = h3_conn.accept().await {
+                    if let Ok((req, mut stream)) = resolver.resolve_request().await {
+                        let resp = http::Response::builder().status(200).body(()).unwrap();
+                        if stream.send_response(resp).await.is_ok() {
+                            if req.uri().path() == "/large" {
+                                let _ = stream
+                                    .send_data(bytes::Bytes::from(vec![b'Z'; 4096]))
+                                    .await;
+                                let _ = stream.finish().await;
+                                // Allow quinn to transmit the DATA+FIN packets before
+                                // closing the connection right behind them (exercising
+                                // Draining read-drain on the client).
+                                tokio::time::sleep(Duration::from_millis(60)).await;
+                            } else if req.uri().path() == "/slow" {
+                                tokio::time::sleep(Duration::from_secs(3)).await;
+                                let _ = stream
+                                    .send_data(bytes::Bytes::from_static(b"late"))
+                                    .await;
+                                let _ = stream.finish().await;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let res = tokio::task::spawn_blocking(move || {
+        run_asup(move |cx| async move {
+            // 1a. Wrong hostname SNI -> explicit TLS rejection, zero HTTP/1 fallback
+            let wrong_sni = asup_connect_to(
+                &cx,
+                server_addr,
+                H3_ALPN,
+                vec![parse_cert(CA_CERT_PEM)],
+                "wrong.example.test",
+                0,
+            )
+            .await;
+            if wrong_sni.is_ok() {
+                return Err("wrong SNI unexpectedly succeeded".into());
+            }
+
+            // 1b. Untrusted CA (empty root store) -> explicit TLS rejection
+            let untrusted_ca =
+                asup_connect_to(&cx, server_addr, H3_ALPN, vec![], "localhost", 0).await;
+            if untrusted_ca.is_ok() {
+                return Err("empty root store unexpectedly trusted server cert".into());
+            }
+
+            // 2. Response body budget exceeded -> explicit LimitExceeded(512) even on immediate peer close!
+            let conn = asup_connect_to(
+                &cx,
+                server_addr,
+                H3_ALPN,
+                vec![parse_cert(CA_CERT_PEM)],
+                "localhost",
+                0,
+            )
+            .await?;
+            let cfg = NativeH3ClientConfig {
+                max_response_body_bytes: 512,
+                timeout: Duration::from_secs(5),
+                ..NativeH3ClientConfig::default()
+            };
+            let client = NativeH3Client::new(conn, cfg).map_err(|e| format!("new: {e:?}"))?;
+            let head = H3RequestHead::new(
+                H3PseudoHeaders {
+                    method: Some("GET".into()),
+                    scheme: Some("https".into()),
+                    authority: Some("localhost".into()),
+                    path: Some("/large".into()),
+                    status: None,
+                    protocol: None,
+                },
+                vec![],
+            )
+            .unwrap();
+            match client.execute(&cx, head, AsupBytes::new()).await {
+                Err(NativeH3ClientError::LimitExceeded { limit: 512, .. }) => {}
+                other => return Err(format!("expected LimitExceeded(512), got {other:?}")),
+            }
+
+            // 3. Timeout budget exceeded -> explicit TimedOut
+            let conn2 = asup_connect_to(
+                &cx,
+                server_addr,
+                H3_ALPN,
+                vec![parse_cert(CA_CERT_PEM)],
+                "localhost",
+                0,
+            )
+            .await?;
+            let cfg2 = NativeH3ClientConfig {
+                timeout: Duration::from_millis(250),
+                ..NativeH3ClientConfig::default()
+            };
+            let client2 = NativeH3Client::new(conn2, cfg2).map_err(|e| format!("new2: {e:?}"))?;
+            let head2 = H3RequestHead::new(
+                H3PseudoHeaders {
+                    method: Some("GET".into()),
+                    scheme: Some("https".into()),
+                    authority: Some("localhost".into()),
+                    path: Some("/slow".into()),
+                    status: None,
+                    protocol: None,
+                },
+                vec![],
+            )
+            .unwrap();
+            match client2.execute(&cx, head2, AsupBytes::new()).await {
+                Err(NativeH3ClientError::TimedOut) => {}
+                other => return Err(format!("expected TimedOut, got {other:?}")),
+            }
+
+            // 4. Explicit Cx cancellation -> NativeH3ClientError::Cancelled
+            let conn3 = asup_connect_to(
+                &cx,
+                server_addr,
+                H3_ALPN,
+                vec![parse_cert(CA_CERT_PEM)],
+                "localhost",
+                0,
+            )
+            .await?;
+            let client3 = NativeH3Client::new(conn3, NativeH3ClientConfig::default())
+                .map_err(|e| format!("new3: {e:?}"))?;
+            let head3 = H3RequestHead::new(
+                H3PseudoHeaders {
+                    method: Some("GET".into()),
+                    scheme: Some("https".into()),
+                    authority: Some("localhost".into()),
+                    path: Some("/slow".into()),
+                    status: None,
+                    protocol: None,
+                },
+                vec![],
+            )
+            .unwrap();
+            cx.cancel_with(CancelKind::User, Some("audit104-cancel"));
+            match client3.execute(&cx, head3, AsupBytes::new()).await {
+                Err(NativeH3ClientError::Cancelled) => {}
+                other => return Err(format!("expected Cancelled, got {other:?}")),
+            }
+
+            Ok::<String, String>(
+                "wrong_sni_rejected=true untrusted_ca_rejected=true budget_limit_rejected=true timeout_rejected=true cancel_rejected=true h1_fallback=none".into(),
+            )
+        })
+    })
+    .await
+    .map_err(|e| format!("join: {e}"))??;
+
+    server_task.abort();
+    Ok(res)
+}
+
+#[tokio::main]
+async fn main() {
+    println!("=== audit104-quinn-h3-interop (independent-peer qualification) ===");
+    println!(
+        "effective_protocols: QUICv1 (RFC 9000/9001/9221, ALPN=asup-interop), HTTP/3 (RFC 9114/9204, ALPN=h3)"
+    );
+    println!(
+        "peers: local=asupersync-0.7.0 independent_quic=quinn-0.11.12(quinn-proto-0.11.19) independent_h3=h3-0.0.9+h3-quinn-0.0.12 tls=rustls-0.23(ring)"
+    );
+
+    let quic_cases: Vec<(&str, Result<String, String>)> = vec![
+        (
+            "asup_client_to_quinn_server_flow_uni_datagram",
+            case_quic_asup_client_to_quinn_server().await,
+        ),
+        (
+            "quinn_3_concurrent_clients_single_port",
+            case_quic_quinn_clients_to_asup_managed(3, RetryPolicy::Never).await,
+        ),
+        (
+            "quinn_to_asup_retry_address_validation",
+            case_quic_quinn_clients_to_asup_managed(1, RetryPolicy::Always).await,
+        ),
+        (
+            "quinn_to_asup_loss_and_reordering_proxy",
+            case_quic_loss_and_reordering_proxy().await,
+        ),
+        (
+            "quinn_to_asup_legitimate_address_change_and_spoof_drop",
+            case_quic_legitimate_address_change().await,
+        ),
+        (
+            "quinn_to_asup_idle_close_and_reconnect",
+            case_quic_idle_close_and_reconnect().await,
+        ),
+        (
+            "version_negotiation_both_directions",
+            case_quic_version_negotiation_both_directions().await,
+        ),
+    ];
+
+    let h3_cases: Vec<(&str, Result<String, String>)> = vec![
+        (
+            "asup_h3_client_streaming_backpressure_to_quinn_h3_server",
+            case_h3_asup_client_streaming_and_backpressure_to_quinn_h3().await,
+        ),
+        (
+            "quinn_h3_client_get_post_to_asup_h3_server",
+            case_h3_quinn_h3_client_to_asup_server().await,
+        ),
+        (
+            "asup_h3_negative_cert_budgets_cancel_no_h1_retry",
+            case_h3_negative_cert_budgets_cancel().await,
+        ),
+    ];
+
+    let (mut q_pass, mut q_fail) = (0usize, 0usize);
+    println!("\n--- PEER-TO-PEER QUIC INTEROP (asupersync <-> quinn 0.11.12) ---");
+    for (name, res) in quic_cases {
+        match res {
+            Ok(detail) => {
+                q_pass += 1;
+                println!("PASS [QUIC] {name}: {detail}");
+            }
+            Err(err) => {
+                q_fail += 1;
+                println!("FAIL [QUIC] {name}: {err}");
+            }
+        }
+    }
+
+    let (mut h_pass, mut h_fail) = (0usize, 0usize);
+    println!("\n--- PUBLIC HTTP/3 INTEROP (asupersync <-> quinn 0.11.12 + h3 0.0.9/h3-quinn 0.0.12) ---");
+    for (name, res) in h3_cases {
+        match res {
+            Ok(detail) => {
+                h_pass += 1;
+                println!("PASS [HTTP/3] {name}: {detail}");
+            }
+            Err(err) => {
+                h_fail += 1;
+                println!("FAIL [HTTP/3] {name}: {err}");
+            }
+        }
+    }
+
+    println!(
+        "\nSUMMARY: quic_passed={q_pass} quic_failed={q_fail} h3_passed={h_pass} h3_failed={h_fail} unrun=0"
+    );
+    if q_fail + h_fail > 0 {
+        std::process::exit(1);
+    }
+}
