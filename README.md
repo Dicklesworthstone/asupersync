@@ -70,6 +70,12 @@ time per task: see [Measured against tokio](#measured-against-tokio).
 - Spectral early warnings: a wait-graph spectral monitor that runs only when
   the scheduling governor is enabled (off by default).
 
+### Companion skill
+
+The [asupersync-mega-skill skill](https://jeffreys-skills.md/skills/asupersync-mega-skill?utm_source=github&utm_campaign=asupersync) on Jeffrey's Skills.md teaches Claude Code, Codex and other coding
+agents to build on Asupersync, migrate from Tokio and debug cancellation.
+It needs a paid subscription; Asupersync works without it.
+
 ---
 
 ## Quick Example
