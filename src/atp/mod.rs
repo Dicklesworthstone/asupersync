@@ -36,6 +36,8 @@ pub mod mailbox;
 pub mod directory_reconcile;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod discovery_service;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod remote_transfer_service;
 pub mod manifest;
 pub mod manifest_chunk_commitment;
 pub mod object;
