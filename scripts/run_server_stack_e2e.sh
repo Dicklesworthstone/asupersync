@@ -324,11 +324,16 @@ fi
 scenario_s1_baseline
 scenario_s4_drain
 
+tests_passed=0
+tests_failed=0
 for sid in S1-baseline S4-sigterm-drain; do
     emit_event "$sid" "scenario" "${SCENARIO_STATUS[$sid]}" "${SCENARIO_DETAIL[$sid]}"
     if [[ "${SCENARIO_STATUS[$sid]}" == "failed" ]]; then
         overall_status="failed"
+        tests_failed=$((tests_failed + 1))
         [[ -n "$failed_scenario" ]] || failed_scenario="$sid"
+    elif [[ "${SCENARIO_STATUS[$sid]}" == "passed" ]]; then
+        tests_passed=$((tests_passed + 1))
     fi
 done
 
@@ -360,6 +365,8 @@ cat >"$SUMMARY_JSON" <<EOF_SUMMARY
   "target_dir": "${SERVER_STACK_TARGET_DIR}",
   "fixture": "examples/production_service.rs",
   "failed_scenario": "${failed_scenario}",
+  "tests_passed": ${tests_passed},
+  "tests_failed": ${tests_failed},
   "events_ndjson": "${EVENTS_NDJSON}",
   "scenarios": [${scenarios_json}]
 }

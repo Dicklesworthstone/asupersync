@@ -11,6 +11,7 @@ set -euo pipefail
 #   ./scripts/run_phase6_e2e.sh --suite geo  # run a single suite
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "${ROOT_DIR}/scripts/count_matches.sh"
 OUTPUT_DIR="${ROOT_DIR}/target/phase6-e2e"
 RCH_BIN="${RCH_BIN:-rch}"
 PHASE6_TIMEOUT="${PHASE6_TIMEOUT:-1800}"
@@ -81,6 +82,8 @@ echo ""
 PASS=0
 FAIL=0
 TOTAL=0
+TESTS_PASSED=0
+TESTS_FAILED=0
 
 pushd "${ROOT_DIR}" >/dev/null
 
@@ -109,13 +112,14 @@ for name in "${SUITE_NAMES[@]}"; do
 
     reject_rch_local_fallback_log "$name" "$log_file"
 
-    passed="$(grep -c "^test .* ok$" "$log_file" 2>/dev/null || true)"
-    failed="$(grep -c "^test .* FAILED$" "$log_file" 2>/dev/null || true)"
-    if [[ -z "$passed" ]]; then
-        passed="0"
-    fi
-    if [[ -z "$failed" ]]; then
-        failed="0"
+    passed="$(count_matches "^test .* ok$" "$log_file")"
+    failed="$(count_matches "^test .* FAILED$" "$log_file")"
+    TESTS_PASSED=$((TESTS_PASSED + passed))
+    TESTS_FAILED=$((TESTS_FAILED + failed))
+    # Cargo exits 0 without running a test. The raptorq runner keeps its test
+    # lines in its own logs and checks them there.
+    if [[ "$rc" -eq 0 && "$passed" -eq 0 && "$name" != "raptorq" ]]; then
+        rc=1
     fi
 
     if [ "$rc" -eq 0 ]; then
@@ -169,6 +173,8 @@ cat > "$SUMMARY_FILE" << ENDJSON
   "suites_total": ${TOTAL},
   "suites_passed": ${PASS},
   "suites_failed": ${FAIL},
+  "tests_passed": ${TESTS_PASSED},
+  "tests_failed": ${TESTS_FAILED},
   "rch_bin": "${RCH_BIN}",
   "rch_target_root": "${RCH_TARGET_ROOT}",
   "report_file": "${REPORT_FILE}",

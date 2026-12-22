@@ -19,6 +19,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+source "$SCRIPT_DIR/count_matches.sh"
 TLA_DIR="$PROJECT_DIR/formal/tla"
 OUTPUT_DIR="$TLA_DIR/output"
 SPEC="$TLA_DIR/Asupersync.tla"
@@ -133,7 +134,7 @@ if $CI_MODE; then
 
     # Extract state count from log
     STATES=$(grep -oP '\d+ distinct states found' "$LOGFILE" | grep -oP '\d+' || echo "unknown")
-    VIOLATIONS=$(grep -c 'Error:' "$LOGFILE" || echo "0")
+    VIOLATIONS="$(count_matches 'Error:' "$LOGFILE")"
 
     cat > "$OUTPUT_DIR/result.json" <<ENDJSON
 {

@@ -16,6 +16,8 @@
 
 set -euo pipefail
 
+source "$(dirname "${BASH_SOURCE[0]}")/count_matches.sh"
+
 LEAN_DIR="formal/lean"
 REPORT_FILE="$LEAN_DIR/regression_report.json"
 JSON_OUTPUT=false
@@ -96,7 +98,7 @@ done <<< "$BUILD_OUTPUT"
 
 # Count theorems from the Lean source
 if [ -f "$LEAN_DIR/Asupersync.lean" ]; then
-  THEOREM_COUNT=$(grep -c "^theorem\|^lemma\|^instance" "$LEAN_DIR/Asupersync.lean" 2>/dev/null || echo 0)
+  THEOREM_COUNT="$(count_matches "^theorem\|^lemma\|^instance" "$LEAN_DIR/Asupersync.lean")"
 fi
 
 # ─── Determine overall status ────────────────────────────────────

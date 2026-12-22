@@ -27,6 +27,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
+source "${SCRIPT_DIR}/count_matches.sh"
 OUTPUT_DIR="${PROJECT_ROOT}/target/e2e-results/http"
 TIMESTAMP="$(date +%Y%m%d_%H%M%S)"
 RUN_STARTED_TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -156,8 +157,8 @@ fi
 echo ""
 echo ">>> [4/4] Collecting artifacts..."
 
-PASSED=$(grep -c "^test .* ok$" "$LOG_FILE" 2>/dev/null || echo "0")
-FAILED=$(grep -c "^test .* FAILED$" "$LOG_FILE" 2>/dev/null || echo "0")
+PASSED="$(count_matches "^test .* ok$" "$LOG_FILE")"
+FAILED="$(count_matches "^test .* FAILED$" "$LOG_FILE")"
 SUITE_ID="http_e2e"
 SCENARIO_ID="E2E-SUITE-HTTP"
 SUMMARY_FILE="${ARTIFACT_DIR}/summary.json"

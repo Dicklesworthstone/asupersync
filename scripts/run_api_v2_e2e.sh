@@ -599,12 +599,14 @@ if (( REAL_FAILURES < 0 )); then REAL_FAILURES=0; fi
 if (( REAL_FAILURES > 0 )); then OVERALL=1; else OVERALL=${OVERALL}; fi
 
 python3 - "${RUN_DIR}" "${RUN_ID}" "${DURATION_MS}" "${STAGES_TOTAL}" "${REAL_FAILURES}" \
-    "${REHEARSED_FAILURES}" "${REHEARSED}" "${SKIP_CARGO}" "${STAGES_BLOCKED}" "${BLOCKING_POOL_ONLY}" <<'PY'
-import json, sys, pathlib
+    "${REHEARSED_FAILURES}" "${REHEARSED}" "${SKIP_CARGO}" "${STAGES_BLOCKED}" "${BLOCKING_POOL_ONLY}" \
+    "${RUN_START_MS}" <<'PY'
+import datetime, json, sys, pathlib
 
 run_dir = pathlib.Path(sys.argv[1])
 run_id, duration_ms, total, real_failed, rehearsed_failed, rehearsed, skip_cargo, blocked = sys.argv[2:10]
 blocking_pool_only = sys.argv[10] == "1"
+start_ms = sys.argv[11]
 
 events = []
 for i, line in enumerate((run_dir / "events.ndjson").read_text().splitlines(), start=1):
@@ -630,8 +632,25 @@ for e in events:
     if not isinstance(e.get("duration_ms"), int):
         errors.append(f"event {e.get('stage')!r} duration_ms is not an integer")
 
+def utc(ms):
+    return datetime.datetime.fromtimestamp(ms / 1000, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+outcome = "fail" if int(real_failed) > 0 or errors else "blocked" if int(blocked) > 0 else "pass"
 summary = {
     "schema": "api-v2-user-journey-e2e-v1",
+    "schema_version": "e2e-suite-summary-v3",
+    "suite_id": "api-v2-journey",
+    "scenario_id": "E2E-SUITE-API-V2-USER-JOURNEY",
+    "seed": "unused",
+    "started_ts": utc(int(start_ms)),
+    "ended_ts": utc(int(start_ms) + int(duration_ms)),
+    "status": "passed" if outcome == "pass" else "failed",
+    "failure_class": "none" if outcome == "pass" else f"stage_{outcome}",
+    "repro_command": "bash scripts/run_api_v2_e2e.sh",
+    "artifact_path": str(run_dir / "summary.json"),
+    "tests_passed": sum(1 for e in events if e.get("status") == "pass"),
+    "tests_failed": int(real_failed),
     "run_id": run_id,
     "duration_ms": int(duration_ms),
     "stages_total": int(total),
@@ -641,11 +660,7 @@ summary = {
     "failure_rehearsed": rehearsed == "1",
     "cargo_stages_skipped": skip_cargo == "1",
     "blocking_pool_only": blocking_pool_only,
-    "status": (
-        "fail"
-        if int(real_failed) > 0 or errors
-        else "blocked" if int(blocked) > 0 else "pass"
-    ),
+    "outcome": outcome,
     "stages": [{k: e[k] for k in ("stage", "status", "duration_ms")} for e in events],
     "artifact_contract_errors": errors,
     "no_claim": (
@@ -665,6 +680,7 @@ summary = {
     ),
 }
 (run_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+print(f"Summary: {run_dir / 'summary.json'}")
 
 if errors:
     print("API_V2_E2E FAIL: artifact contract violations", file=sys.stderr)
@@ -672,7 +688,7 @@ if errors:
         print(f"  - {err}", file=sys.stderr)
     sys.exit(1)
 print(
-    f"API_V2_E2E {summary['status'].upper()}: {total} stages, {real_failed} failed"
+    f"API_V2_E2E {outcome.upper()}: {total} stages, {real_failed} failed"
     + (f", {rehearsed_failed} rehearsed failure(s)" if int(rehearsed_failed) else "")
     + f", {int(duration_ms)/1000:.1f}s"
 )

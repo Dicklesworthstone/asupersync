@@ -1782,6 +1782,8 @@ jq -n \
       failure_class: $failure_class,
       repro_command: $repro_command,
       artifact_path: $artifact_path,
+      tests_passed: $passed,
+      tests_failed: $failed,
       counts: {
         total: $total,
         passed: $passed,

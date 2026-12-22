@@ -5,8 +5,8 @@
 # and produces a unified summary report with deterministic artifact manifests.
 #
 # Usage:
-#   ./scripts/run_all_e2e.sh               # run all suites
-#   ./scripts/run_all_e2e.sh --suite NAME   # run a single suite
+#   ./scripts/run_all_e2e.sh               # run all suites of the default order
+#   ./scripts/run_all_e2e.sh --suite NAME   # run one registered suite, also an on-demand one
 #   ./scripts/run_all_e2e.sh --suite dependency-sovereignty --scenario ID
 #   ./scripts/run_all_e2e.sh --list         # list available suites
 #   ./scripts/run_all_e2e.sh --verify-matrix # validate canonical E2E matrix
@@ -87,46 +87,26 @@ extract_labeled_path() {
     trim_string "$extracted"
 }
 
-latest_match_file() {
+# Prints the newest file (kind f) or folder (kind d) below a root whose name
+# matches. No `find -printf`: only GNU find knows it.
+latest_match() {
     local root="$1"
-    local pattern="$2"
-    local match
+    local kind="$2"
+    local pattern="$3"
+    local newest=""
+    local candidate
     if [[ ! -d "$root" ]]; then
         return 1
     fi
-    match="$(
-        find "$root" -type f -name "$pattern" -printf '%T@ %p\n' 2>/dev/null \
-            | sort -nr \
-            | head -n1 \
-            | cut -d' ' -f2- || true
-    )"
-    match="$(trim_string "$match")"
-    if [[ -n "$match" ]]; then
-        printf '%s' "$match"
-        return 0
-    fi
-    return 1
-}
-
-latest_match_dir() {
-    local root="$1"
-    local pattern="$2"
-    local match
-    if [[ ! -d "$root" ]]; then
+    while IFS= read -r -d '' candidate; do
+        if [[ -z "$newest" || "$candidate" -nt "$newest" ]]; then
+            newest="$candidate"
+        fi
+    done < <(find "$root" -type "$kind" -name "$pattern" -print0 2>/dev/null)
+    if [[ -z "$newest" ]]; then
         return 1
     fi
-    match="$(
-        find "$root" -type d -name "$pattern" -printf '%T@ %p\n' 2>/dev/null \
-            | sort -nr \
-            | head -n1 \
-            | cut -d' ' -f2- || true
-    )"
-    match="$(trim_string "$match")"
-    if [[ -n "$match" ]]; then
-        printf '%s' "$match"
-        return 0
-    fi
-    return 1
+    printf '%s' "$newest"
 }
 
 is_json_file() {
@@ -470,6 +450,10 @@ declare -A SUITE_ARTIFACT_DIR_GLOBS=(
     [doctor-frankensuite-export]="artifacts_*"
     [doctor-e2e-proof-lane]="artifacts_*"
     [phase6]=""
+    [server-stack]="20*"
+    [agent-dx]="20*"
+    [api-v2-journey]="run_*"
+    [sched-perf]="20*"
 )
 
 # Canonical scenario IDs (C1/D4) for suite-level completeness tracking.
@@ -503,6 +487,7 @@ declare -A SUITE_CANONICAL_SCENARIO_ID=(
     [doctor-frankensuite-export]="E2E-SUITE-DOCTOR-FRANKENSUITE-EXPORT"
     [doctor-e2e-proof-lane]="E2E-SUITE-DOCTOR-E2E-PROOF-LANE"
     [phase6]="E2E-SUITE-PHASE6"
+    [server-stack]="E2E-SUITE-SERVER-STACK"
     [agent-dx]="E2E-SUITE-AGENT-DX-AFFORDANCE"
     [api-v2-journey]="E2E-SUITE-API-V2-USER-JOURNEY"
     [sched-perf]="E2E-SUITE-SCHED-PERF-INVARIANT-FLOOR"
@@ -529,6 +514,14 @@ SUITE_ORDER=(
     doctor-frankensuite-export doctor-e2e-proof-lane
     phase6
     api-v2-journey
+)
+
+# Registered suites that a run without --suite leaves out, with the reason.
+# Every name in SUITES stands in SUITE_ORDER or here; --verify-matrix checks it.
+declare -A SUITE_ON_DEMAND=(
+    [server-stack]="its fixture limit is shorter than a cold remote build (br-asupersync-1do8g1)"
+    [agent-dx]="builds the lib tests with the fuzz features, over 12 minutes and killed for memory (br-asupersync-1do8g1)"
+    [sched-perf]="its first stage is a benchmark of about 20 minutes (br-asupersync-sched-hot-path-perf-bt4y5f.8)"
 )
 
 verify_matrix_gate() {
@@ -575,10 +568,27 @@ verify_matrix_gate() {
         echo "  \"suite_rows\": ["
         local first_suite=1
         local name
-        for name in "${SUITE_ORDER[@]}"; do
+        local -A times_listed=()
+        for name in "${!SUITES[@]}"; do
+            times_listed[$name]=0
+        done
+        for name in "${SUITE_ORDER[@]}" "${!SUITE_ON_DEMAND[@]}"; do
+            times_listed[$name]=$((${times_listed[$name]:-0} + 1))
+        done
+        local -a all_suites=("${SUITE_ORDER[@]}")
+        while IFS= read -r name; do
+            if [[ " ${SUITE_ORDER[*]} " != *" ${name} "* ]]; then
+                all_suites+=("$name")
+            fi
+        done < <(printf '%s\n' "${!times_listed[@]}" | LC_ALL=C sort)
+        for name in "${all_suites[@]}"; do
             total_suite_rows=$((total_suite_rows + 1))
+            local listed_once=0
+            if [[ "${times_listed[$name]}" -eq 1 ]]; then
+                listed_once=1
+            fi
             local scenario_id="${SUITE_CANONICAL_SCENARIO_ID[$name]:-}"
-            local script="${SUITES[$name]}"
+            local script="${SUITES[$name]:-}"
             local script_path="${SCRIPT_DIR}/${script}"
             local artifact_root_rel="${SUITE_ARTIFACT_ROOTS[$name]:-}"
             local artifact_root_abs
@@ -599,7 +609,8 @@ verify_matrix_gate() {
             if [[ -x "$script_path" ]]; then
                 script_executable=1
             fi
-            if [[ -n "$artifact_root_rel" && ( -n "$summary_glob" || -n "$artifact_dir_glob" ) ]]; then
+            if [[ -n "$artifact_root_rel" && ( -n "$summary_glob" || -n "$artifact_dir_glob" ) &&
+                -n "${SUITE_SUMMARY_GLOBS[$name]+x}" && -n "${SUITE_ARTIFACT_DIR_GLOBS[$name]+x}" ]]; then
                 artifact_route_configured=1
             fi
             if [[ "$script_executable" -eq 1 ]]; then
@@ -611,7 +622,8 @@ verify_matrix_gate() {
                 replay_command="TEST_LOG_LEVEL=${TEST_LOG_LEVEL} RUST_LOG=${RUST_LOG} TEST_SEED=${TEST_SEED} E2E_TIMEOUT=${E2E_TIMEOUT} WASM_FAULT_MATRIX_MODE=${WASM_FAULT_MATRIX_MODE} bash ${SCRIPT_DIR}/run_all_e2e.sh --suite ${name}"
             fi
 
-            if [[ -z "$scenario_id" || "$script_exists" -eq 0 || "$script_executable" -eq 0 || "$artifact_route_configured" -eq 0 || "$replay_route_configured" -eq 0 ]]; then
+            if [[ "$listed_once" -eq 0 || -z "$scenario_id" || "$script_exists" -eq 0 || "$script_executable" -eq 0 || "$artifact_route_configured" -eq 0 || "$replay_route_configured" -eq 0 ]]; then
+                echo "Matrix row not complete: ${name} (listed once: $(json_bool "$listed_once"))" >&2
                 row_ok=0
                 suite_failures=$((suite_failures + 1))
             fi
@@ -621,9 +633,11 @@ verify_matrix_gate() {
             else
                 echo ","
             fi
-            printf '    {"scenario_id":"%s","suite":"%s","script":"%s","script_exists":%s,"script_executable":%s,"artifact_root":"%s","summary_glob":"%s","artifact_dir_glob":"%s","artifact_route_configured":%s,"fault_matrix_mode":"%s","replay_command":"%s","replay_route_configured":%s,"row_ok":%s}' \
+            printf '    {"scenario_id":"%s","suite":"%s","on_demand_reason":"%s","listed_once":%s,"script":"%s","script_exists":%s,"script_executable":%s,"artifact_root":"%s","summary_glob":"%s","artifact_dir_glob":"%s","artifact_route_configured":%s,"fault_matrix_mode":"%s","replay_command":"%s","replay_route_configured":%s,"row_ok":%s}' \
                 "$(json_escape "$scenario_id")" \
                 "$(json_escape "$name")" \
+                "$(json_escape "${SUITE_ON_DEMAND[$name]:-}")" \
+                "$(json_bool "$listed_once")" \
                 "$(json_escape "$script_path")" \
                 "$(json_bool "$script_exists")" \
                 "$(json_bool "$script_executable")" \
@@ -763,14 +777,23 @@ if [[ -n "$SCENARIO_FILTER" ]]; then
 fi
 
 if [[ "$LIST_ONLY" -eq 1 ]]; then
+    list_suite() {
+        local script="${SUITES[$1]}"
+        if [ -x "${SCRIPT_DIR}/${script}" ]; then
+            echo "  $1  (${script})"
+        else
+            echo "  $1  (${script}) [not executable]"
+        fi
+    }
     echo "Available E2E suites:"
     for name in "${SUITE_ORDER[@]}"; do
-        script="${SUITES[$name]}"
-        if [ -x "${SCRIPT_DIR}/${script}" ]; then
-            echo "  ${name}  (${script})"
-        else
-            echo "  ${name}  (${script}) [not executable]"
-        fi
+        list_suite "$name"
+    done
+    echo ""
+    echo "Only with --suite NAME:"
+    for name in "${!SUITE_ON_DEMAND[@]}"; do
+        list_suite "$name"
+        echo "      ${SUITE_ON_DEMAND[$name]}"
     done
     exit 0
 fi
@@ -778,6 +801,17 @@ fi
 if [[ -n "$FILTER" && -z "${SUITES[$FILTER]+x}" ]]; then
     echo "Unknown suite: $FILTER"
     echo "Run with --list to see available suites"
+    exit 1
+fi
+
+# The suites of this run: the named one, in the default order or not, or all of
+# the default order. Everything below walks this list.
+SELECTED_SUITES=("${SUITE_ORDER[@]}")
+if [[ -n "$FILTER" ]]; then
+    SELECTED_SUITES=("$FILTER")
+fi
+if [[ "${#SELECTED_SUITES[@]}" -eq 0 ]]; then
+    echo "No suite selected" >&2
     exit 1
 fi
 
@@ -819,7 +853,6 @@ echo "-------------------------------------------------------------------"
 TOTAL=0
 PASS=0
 FAIL=0
-SKIP=0
 REPLAY_UNVERIFIED=0
 ARTIFACT_INCOMPLETE=0
 FAILURE_CONTRACT_VIOLATIONS=0
@@ -840,11 +873,7 @@ if [[ "$self_syntax_rc" -ne 0 ]]; then
     SELF_SYNTAX_OK=0
 fi
 
-for name in "${SUITE_ORDER[@]}"; do
-    if [[ -n "$FILTER" && "$name" != "$FILTER" ]]; then
-        continue
-    fi
-
+for name in "${SELECTED_SUITES[@]}"; do
     script="${SUITES[$name]}"
     script_path="${SCRIPT_DIR}/${script}"
     suite_log="${REPORT_DIR}/${name}.log"
@@ -867,9 +896,9 @@ for name in "${SUITE_ORDER[@]}"; do
     printf "\n>>> %-25s" "[${name}]"
 
     if [ ! -x "$script_path" ]; then
-        echo "SKIP (script not executable)"
-        SKIP=$((SKIP + 1))
-        RESULTS[$name]="SKIP"
+        echo "FAIL (script missing or not executable)"
+        FAIL=$((FAIL + 1))
+        RESULTS[$name]="FAIL"
         EXIT_CODES[$name]=127
         DURATION_MS[$name]=0
         suite_exit_code=127
@@ -881,7 +910,7 @@ for name in "${SUITE_ORDER[@]}"; do
             "$(json_escape "$suite_id")" \
             "$(json_escape "$scenario_id")" \
             "$(json_escape "$script_path")" \
-            "SKIP" \
+            "FAIL" \
             127 \
             0 \
             "$(json_escape "$suite_log")" \
@@ -891,6 +920,10 @@ for name in "${SUITE_ORDER[@]}"; do
         printf '%s\n' "$manifest_json" >> "$MANIFEST_NDJSON"
         continue
     fi
+
+    # Only a summary that is not older than this file belongs to this run.
+    run_marker="${REPORT_DIR}/${name}.started"
+    : > "$run_marker"
 
     set +e
     if [[ "$name" == "wasm-cross-framework" ]]; then
@@ -904,20 +937,6 @@ for name in "${SUITE_ORDER[@]}"; do
     suite_end_s="$(date +%s)"
     suite_duration_ms=$(((suite_end_s - suite_start_s) * 1000))
     DURATION_MS[$name]="$suite_duration_ms"
-
-    if [ "$rc" -eq 0 ]; then
-        echo "PASS"
-        PASS=$((PASS + 1))
-        RESULTS[$name]="PASS"
-    elif [ "$rc" -eq 124 ]; then
-        echo "TIMEOUT (${E2E_TIMEOUT}s)"
-        FAIL=$((FAIL + 1))
-        RESULTS[$name]="TIMEOUT"
-    else
-        echo "FAIL (exit $rc)"
-        FAIL=$((FAIL + 1))
-        RESULTS[$name]="FAIL"
-    fi
     EXIT_CODES[$name]="$suite_exit_code"
 
     artifact_root_rel="${SUITE_ARTIFACT_ROOTS[$name]:-}"
@@ -932,10 +951,15 @@ for name in "${SUITE_ORDER[@]}"; do
     if [[ -z "$summary_path" ]]; then
         summary_glob="${SUITE_SUMMARY_GLOBS[$name]:-}"
         if [[ -n "$summary_glob" && -n "$artifact_root_abs" ]]; then
-            summary_path="$(latest_match_file "$artifact_root_abs" "$summary_glob" || true)"
+            summary_path="$(latest_match "$artifact_root_abs" f "$summary_glob" || true)"
         fi
     fi
     summary_path="$(trim_string "$summary_path")"
+    summary_is_stale=0
+    if [[ -n "$summary_path" && -f "$summary_path" && "$summary_path" -ot "$run_marker" ]]; then
+        summary_is_stale=1
+        summary_path=""
+    fi
 
     artifact_dir=""
     if [[ -n "$summary_path" && -f "$summary_path" ]]; then
@@ -959,7 +983,7 @@ for name in "${SUITE_ORDER[@]}"; do
     if [[ -z "$artifact_dir" ]]; then
         artifact_dir_glob="${SUITE_ARTIFACT_DIR_GLOBS[$name]:-}"
         if [[ -n "$artifact_dir_glob" && -n "$artifact_root_abs" ]]; then
-            artifact_dir="$(latest_match_dir "$artifact_root_abs" "$artifact_dir_glob" || true)"
+            artifact_dir="$(latest_match "$artifact_root_abs" d "$artifact_dir_glob" || true)"
         fi
     fi
     if [[ -z "$artifact_dir" && -n "$artifact_root_abs" && -d "$artifact_root_abs" ]]; then
@@ -979,6 +1003,9 @@ for name in "${SUITE_ORDER[@]}"; do
     summary_schema_required=1
     summary_schema_ok=0
     summary_schema_reason="missing_summary"
+    if [[ "$summary_is_stale" -eq 1 ]]; then
+        summary_schema_reason="summary_of_an_earlier_run"
+    fi
     failure_contract_ok=1
 
     if [[ -f "$suite_log" ]]; then
@@ -1027,6 +1054,30 @@ for name in "${SUITE_ORDER[@]}"; do
         else
             summary_schema_reason="non_json_summary"
         fi
+    fi
+
+    # A suite passes when it exits 0 and its own summary says so and counts at
+    # least one passed test. A summary that breaks the contract is judged below.
+    if [ "$suite_exit_code" -eq 124 ]; then
+        RESULTS[$name]="TIMEOUT"
+        echo "TIMEOUT (${E2E_TIMEOUT}s)"
+    elif [ "$suite_exit_code" -ne 0 ]; then
+        RESULTS[$name]="FAIL"
+        echo "FAIL (exit $suite_exit_code)"
+    elif [[ "$summary_schema_ok" -eq 1 ]] && ! jq -e '.status == "passed"' "$summary_path" >/dev/null; then
+        RESULTS[$name]="FAIL"
+        echo "FAIL (exit 0, but its summary says failed)"
+    elif [[ "$summary_schema_ok" -eq 1 ]] && ! jq -e '(.tests_passed | type) == "number" and .tests_passed > 0' "$summary_path" >/dev/null; then
+        RESULTS[$name]="FAIL"
+        echo "FAIL (its summary counts no passed test)"
+    else
+        RESULTS[$name]="PASS"
+        echo "PASS"
+    fi
+    if [[ "${RESULTS[$name]}" == "PASS" ]]; then
+        PASS=$((PASS + 1))
+    else
+        FAIL=$((FAIL + 1))
     fi
 
     contract_violation=0
@@ -1188,7 +1239,7 @@ fi
     echo "  \"total\": ${TOTAL},"
     echo "  \"passed\": ${PASS},"
     echo "  \"failed\": ${FAIL},"
-    echo "  \"skipped\": ${SKIP},"
+    echo "  \"skipped\": 0,"
     echo "  \"log_quality_min_score\": ${LOG_QUALITY_MIN_SCORE},"
     echo "  \"log_quality_violations\": ${LOG_QUALITY_VIOLATIONS},"
     echo "  \"manifest_ndjson\": \"$(json_escape "$MANIFEST_NDJSON")\","
@@ -1197,11 +1248,8 @@ fi
     echo "  \"replay_verification\": \"$(json_escape "$REPLAY_VERIFICATION_FILE")\","
     echo "  \"suites\": {"
     first=true
-    for name in "${SUITE_ORDER[@]}"; do
-        if [[ -n "$FILTER" && "$name" != "$FILTER" ]]; then
-            continue
-        fi
-        result="${RESULTS[$name]:-SKIP}"
+    for name in "${SELECTED_SUITES[@]}"; do
+        result="${RESULTS[$name]}"
         if [ "$first" = true ]; then
             first=false
         else
@@ -1224,15 +1272,10 @@ echo "  Seed:     ${TEST_SEED}"
 echo "  Suites:   ${TOTAL} total"
 echo "  Passed:   ${PASS}"
 echo "  Failed:   ${FAIL}"
-echo "  Skipped:  ${SKIP}"
 echo ""
 
-for name in "${SUITE_ORDER[@]}"; do
-    if [[ -n "$FILTER" && "$name" != "$FILTER" ]]; then
-        continue
-    fi
-    result="${RESULTS[$name]:-SKIP}"
-    printf "  %-25s %s\n" "$name" "$result"
+for name in "${SELECTED_SUITES[@]}"; do
+    printf "  %-25s %s\n" "$name" "${RESULTS[$name]}"
 done
 
 echo ""
@@ -1249,7 +1292,7 @@ if [ "$FAILURE_CONTRACT_VIOLATIONS" -gt 0 ]; then
     exit 2
 fi
 
-if [ "$FAIL" -gt 0 ]; then
+if [ "$FAIL" -gt 0 ] || [ "$PASS" -eq 0 ]; then
     echo "  Status: FAILED"
     echo "==================================================================="
     exit 1

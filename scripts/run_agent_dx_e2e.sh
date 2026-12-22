@@ -256,10 +256,13 @@ with open(out, "w", encoding="utf-8") as fh:
         "status": status,
         "repro_command": repro,
         "artifact_path": artifact,
+        "tests_passed": sum(1 for stage in stages if stage["status"] == "passed"),
+        "tests_failed": sum(1 for stage in stages if stage["status"] == "failed"),
         "stages": stages,
     }, fh, indent=2)
     fh.write("\n")
 PY
+echo "Summary: ${SUMMARY}"
 
 log "RESULT: ${STATUS}  summary=${SUMMARY}"
 [ "$FAILED" -eq 0 ] || exit 1

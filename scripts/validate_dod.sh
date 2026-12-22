@@ -6,6 +6,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
+source "${SCRIPT_DIR}/count_matches.sh"
 DOD_LOG="${PROJECT_ROOT}/artifacts/dod_validation_$(date +%Y%m%d_%H%M%S).log"
 
 # Color codes
@@ -274,7 +275,8 @@ check_anti_patterns() {
         local assertion_count=0
         while IFS= read -r test_file; do
             if [[ -f "$test_file" ]]; then
-                local assertions=$(grep -c "assert\|expect" "$test_file" 2>/dev/null || echo 0)
+                local assertions
+                assertions="$(count_matches "assert\|expect" "$test_file")"
                 assertion_count=$((assertion_count + assertions))
             fi
         done <<< "$test_files"
