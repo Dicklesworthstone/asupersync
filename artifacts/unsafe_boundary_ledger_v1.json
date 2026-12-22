@@ -40,7 +40,8 @@
       "asupersync-x2cqdf (2026-10-10) registers six locators in src/sync/mutex_cancel_tests.rs for raw_waker_probe exercising L3 (cancellation during RawWaker clone outside the mutex state lock). Categories, invariants, evidence, and no-claim boundaries are documented.",
       "asupersync-rp8mnn (2026-10-12) re-locates two src/bin/atp.rs locators by +26 lines (13757, 13765 to 13783, 13791) after adding BondRecvArgs --rq-auth-key-stdin CLI support and unit test. No unsafe site is added or removed; categories, invariants, evidence, and no-claim boundaries are unchanged.",
       "2026-11-12 (FR Windows host): registers src/process/windows_pipe.rs (12 locators: overlapped child-pipe I/O for ChildStdin/ChildStdout/ChildStderr on Windows) and re-locates 0 src/process.rs locators that the new cfg(windows) stream fields and poll arms moved. 28 src/process.rs locators that were already stale at the parent commit are left as found.",
-      "asupersync-8ynh18 (2026-11-14) refreshes the 14 existing locators moved by safe-only source-error delivery: two src/net/unix/stream.rs sites move from actual parent lines 830/850 to 884/904, and twelve src/process.rs sites after the child-pipe poll methods move by +16 lines. These 14 entries also had pre-existing locator drift, resolved against parent 75f280b62c16c5148efc79603ee9ca1d0924e796 and the reviewed working sources. Unrelated baseline drift is unchanged. No unsafe operation is added, removed, or modified; categories, invariants, evidence, and no-claim boundaries are unchanged. This locator refresh is not an executed contract or platform safety receipt."
+      "asupersync-8ynh18 (2026-11-14) refreshes the 14 existing locators moved by safe-only source-error delivery: two src/net/unix/stream.rs sites move from actual parent lines 830/850 to 884/904, and twelve src/process.rs sites after the child-pipe poll methods move by +16 lines. These 14 entries also had pre-existing locator drift, resolved against parent 75f280b62c16c5148efc79603ee9ca1d0924e796 and the reviewed working sources. Unrelated baseline drift is unchanged. No unsafe operation is added, removed, or modified; categories, invariants, evidence, and no-claim boundaries are unchanged. This locator refresh is not an executed contract or platform safety receipt.",
+      "asupersync-bi2462.177 (2026-12-22) registers src/runtime/reactor/completion.rs (12 locators: io_uring_completion module allow_unsafe_code plus eventfd creation/read/write, F_DUPFD_CLOEXEC descriptor duplication, io_uring SQ push, and unlocked poll waits for CQE/wake/stop eventfds). Categories, invariants, evidence, and explicit no-claim boundaries are documented in this ledger and docs/unsafe_boundary_ledger.md."
     ]
   },
   "required_row_fields": [
@@ -364,11 +365,11 @@
     }
   },
   "summary": {
-    "boundary_rows": 107,
-    "operation_count": 932,
+    "boundary_rows": 108,
+    "operation_count": 944,
     "operation_kind_counts": {
-      "allow_unsafe_code": 115,
-      "unsafe_block": 690,
+      "allow_unsafe_code": 116,
+      "unsafe_block": 701,
       "unsafe_fn": 104,
       "unsafe_impl": 23,
       "unsafe_trait": 0
@@ -387,7 +388,7 @@
       "observability-test-boundary": 1,
       "platform-resource-metrics": 2,
       "process-signal-ffi": 4,
-      "reactor-ffi": 5,
+      "reactor-ffi": 6,
       "secret-memory-security": 3,
       "simd-kernel": 1,
       "stream-test-boundary": 1,
@@ -4078,6 +4079,83 @@
           "kind": "unsafe_block",
           "line": 204,
           "pattern": "unsafe { env::set_var(name, value) };"
+        }
+      ]
+    },
+    {
+      "site_id": "unsafe-src-runtime-reactor-completion-rs",
+      "path": "src/runtime/reactor/completion.rs",
+      "category": "reactor-ffi",
+      "scope": "file-or-item-boundary",
+      "feature_or_platform_gate": "cfg(all(any(target_os = \"linux\", target_os = \"android\"), feature = \"io-uring\"))",
+      "why_safe_rust_is_insufficient": "Linux io_uring completion submission embeds raw buffer pointers and file descriptors in SQEs whose kernel-visible lifetimes cannot be checked by Rust's borrow checker, and requires narrow libc eventfd/poll/fcntl(F_DUPFD_CLOEXEC) FFI to wake unlocked reap waiters, run the autonomous CQE watcher, and keep target descriptors alive across failed submissions.",
+      "safety_invariant": "Every submitted buffer pointer comes from a Box<[u8]> stored in the corresponding UringSlot (Vacant -> Queued -> InFlight -> ReadyNotReaped -> Vacant) and every valid target descriptor is duplicated with F_DUPFD_CLOEXEC into a single OwnedFd stored in the same slot. Once an SQE is pushed into the submission ring, submit() failure keeps the slot in Queued so neither the buffer nor the duplicated descriptor is ever returned or dropped early. Drop runs a bounded submit_with_args(1, 50ms) drain up to a 2s deadline and intentionally leaks any still-active buffer and dup_fd via std::mem::forget (incrementing LEAKED_COMPLETION_BUFFERS) rather than freeing memory the kernel may still reference. Eventfd descriptors are created with EFD_NONBLOCK | EFD_CLOEXEC, immediately wrapped in OwnedFd inside Arc<UringEventFds>, and polled strictly outside the inner reactor mutex; the autonomous CQE watcher thread is signaled via stop_fd and joined in Drop before eventfds close.",
+      "expected_evidence": "Category-specific evidence is defined in docs/unsafe_boundary_ledger.md. The reactor-ffi policy requires target-gated RCH compilation (default, io-uring, and io-uring,test-internals) plus live Linux io_uring E2E regressions (E2E-RT-17 in tests/native_runtime_e2e.rs covering submit failure buffer ownership, bounded Drop with uncancellable ops, concurrent submit/cancel during blocking reap, and autonomous pump waker) and the exhaustive 3-slot state-machine test in tests/ucr02_completion_reactor.rs.",
+      "explicit_no_claims": [
+        "This row is an inventory and schema baseline, not fresh execution proof for every kernel version or architecture.",
+        "Linux io_uring proof does not prove Android, macOS, Windows, or pre-5.11 kernel behavior (kernels lacking IORING_FEAT_EXT_ARG return Unsupported).",
+        "Bounded Drop leaks still-active buffers on timeout to preserve memory safety; it does not claim arbitrary uncancellable kernel ops complete before drop."
+      ],
+      "operation_locators": [
+        {
+          "kind": "allow_unsafe_code",
+          "line": 926,
+          "pattern": "#![allow(unsafe_code)]"
+        },
+        {
+          "kind": "unsafe_block",
+          "line": 952,
+          "pattern": "let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };"
+        },
+        {
+          "kind": "unsafe_block",
+          "line": 957,
+          "pattern": "Ok(unsafe { OwnedFd::from_raw_fd(fd) })"
+        },
+        {
+          "kind": "unsafe_block",
+          "line": 964,
+          "pattern": "let _ = unsafe {"
+        },
+        {
+          "kind": "unsafe_block",
+          "line": 977,
+          "pattern": "let _ = unsafe {"
+        },
+        {
+          "kind": "unsafe_block",
+          "line": 994,
+          "pattern": "let dup = unsafe { libc::fcntl(raw_fd, libc::F_DUPFD_CLOEXEC, 0) };"
+        },
+        {
+          "kind": "unsafe_block",
+          "line": 999,
+          "pattern": "Some(unsafe { OwnedFd::from_raw_fd(dup) })"
+        },
+        {
+          "kind": "unsafe_block",
+          "line": 1137,
+          "pattern": "if unsafe { self.ring.submission().push(&entry) }.is_err() {"
+        },
+        {
+          "kind": "unsafe_block",
+          "line": 1537,
+          "pattern": "let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };"
+        },
+        {
+          "kind": "unsafe_block",
+          "line": 1778,
+          "pattern": "let push_res = unsafe { inner.ring.submission().push(&sqe) };"
+        },
+        {
+          "kind": "unsafe_block",
+          "line": 1931,
+          "pattern": "let rc = unsafe { libc::poll(pfd.as_mut_ptr(), 1, poll_timeout_ms) };"
+        },
+        {
+          "kind": "unsafe_block",
+          "line": 1961,
+          "pattern": "let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, poll_timeout_ms) };"
         }
       ]
     },

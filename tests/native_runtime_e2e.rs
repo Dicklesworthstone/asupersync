@@ -56,6 +56,15 @@ const RT_04: Scenario = Scenario {
     id: "E2E-RT-04",
     bead: "asupersync-bi2462.270",
 };
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    feature = "io-uring",
+    feature = "test-internals"
+))]
+const RT_17: Scenario = Scenario {
+    id: "E2E-RT-17",
+    bead: "asupersync-bi2462.177",
+};
 
 impl Scenario {
     fn row(&self, step: &str, workers: usize, expected: &str, observed: &str, started: Instant) {
@@ -464,5 +473,415 @@ fn batch_of_children_starts_while_the_first_holds_its_worker() {
         assert_eq!(observed, expected);
         let report = runtime.shutdown_drained(Duration::from_secs(5));
         assert_eq!(report.outcome, RootDrainOutcome::Quiescent, "{report:?}");
+    }
+}
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    feature = "io-uring",
+    feature = "test-internals"
+))]
+mod rt17_io_uring_completion_e2e {
+    use super::{CHILD_RUN, Owned, RT_17};
+    use asupersync::runtime::reactor::{
+        CompletionBuffer, CompletionCancelOutcome, CompletionOp, CompletionReactor,
+        IoUringCompletionReactor, leaked_completion_buffers,
+    };
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    const RT17_CHILD_LIMIT: Duration = Duration::from_secs(8);
+
+    fn wait_child_bounded(child: &mut Owned, started: Instant) {
+        let status = loop {
+            if let Some(status) = child.0.try_wait().unwrap() {
+                break Some(status);
+            }
+            if started.elapsed() >= RT17_CHILD_LIMIT {
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let ended = status.map_or_else(
+            || "still running, ended by the parent".to_owned(),
+            |status| status.to_string(),
+        );
+        RT_17.row("child exit", 1, "exit status: 0", &ended, started);
+        assert!(
+            status.is_some_and(|status| status.success()),
+            "child: {ended}"
+        );
+    }
+
+    fn kernel_release() -> String {
+        std::fs::read_to_string("/proc/sys/kernel/osrelease")
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_else(|_| "unknown".to_owned())
+    }
+
+    /// E2E-RT-17 (defect 1): injected `ring.submit()` failure after SQE push
+    /// must NOT return the buffer or recycle the slot while the SQE remains
+    /// queued in the ring.
+    #[test]
+    fn e2e_rt17_io_uring_submit_failure_buffer_ownership() {
+        let started = Instant::now();
+        if std::env::var_os(CHILD_RUN).is_none() {
+            let mut child = Owned::start(
+                "rt17_io_uring_completion_e2e::e2e_rt17_io_uring_submit_failure_buffer_ownership",
+                CHILD_RUN,
+                "1",
+            );
+            wait_child_bounded(&mut child, started);
+            return;
+        }
+        let release = kernel_release();
+        let reactor = IoUringCompletionReactor::new(4)
+            .unwrap_or_else(|err| panic!("io_uring unavailable on kernel {release}: {err}"));
+
+        let (sock_a_rd, mut sock_a_wr) = UnixStream::pair().expect("pair A");
+        let (sock_b_rd, mut sock_b_wr) = UnixStream::pair().expect("pair B");
+
+        // Buffer A filled with sentinel 0xAA.
+        let buf_a = CompletionBuffer::from_vec(vec![0xAA; 64]);
+        let buf_a_id = buf_a.id();
+        reactor.set_inject_next_submit_error_for_test(Some(libc::EAGAIN));
+        let first = reactor.submit(CompletionOp::FileReadAt {
+            fd: sock_a_rd.as_raw_fd() as i64,
+            offset: u64::MAX,
+            buffer: buf_a,
+        });
+        let op_a = match first {
+            Ok(id) => id,
+            Err(err) => {
+                // Buffer-ownership oracle: if the reactor wrongly returned buf_a
+                // synchronously while leaving its SQE in the ring, submitting a
+                // second op flushes the stale SQE and writing to sock_a_wr lets
+                // the kernel overwrite our returned buffer!
+                let returned_a = err.buffer.expect("buffer returned on Err");
+                let buf_b = CompletionBuffer::from_vec(vec![0xBB; 64]);
+                let _ = reactor.submit(CompletionOp::FileReadAt {
+                    fd: sock_b_rd.as_raw_fd() as i64,
+                    offset: u64::MAX,
+                    buffer: buf_b,
+                });
+                let _ = sock_a_wr.write_all(b"KERNEL-UAF-OVERWRITE-SENTINEL!!!");
+                let _ = sock_b_wr.write_all(b"B-PAYLOAD");
+                std::thread::sleep(Duration::from_millis(50));
+                let corrupted = returned_a.as_slice().iter().any(|&b| b != 0xAA);
+                RT_17.row(
+                    "submit_failure_ownership",
+                    1,
+                    "Queued Ok(id) without returning buffer",
+                    &format!("Err({:?}), returned_buf_corrupted={corrupted}", err.kind),
+                    started,
+                );
+                panic!(
+                    "failed ring.submit() returned buffer synchronously (UAF risk; corrupted={corrupted}, kernel={release})"
+                );
+            }
+        };
+
+        // Submit op B cleanly: this also flushes queued op A into the kernel.
+        let buf_b = CompletionBuffer::from_vec(vec![0xBB; 64]);
+        let buf_b_id = buf_b.id();
+        let op_b = reactor
+            .submit(CompletionOp::FileReadAt {
+                fd: sock_b_rd.as_raw_fd() as i64,
+                offset: u64::MAX,
+                buffer: buf_b,
+            })
+            .expect("submit op B");
+        assert_ne!(op_a, op_b, "slot must not be reused while op A is queued");
+        assert_ne!(
+            op_a.slot(),
+            op_b.slot(),
+            "op B must occupy a distinct slot while op A is queued"
+        );
+
+        sock_a_wr.write_all(b"PAYLOAD-A").expect("write A");
+        sock_b_wr.write_all(b"PAYLOAD-B").expect("write B");
+
+        let mut events = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while events.len() < 2 && Instant::now() < deadline {
+            reactor
+                .reap(&mut events, 4, Some(Duration::from_millis(100)))
+                .expect("reap A and B");
+        }
+        assert_eq!(events.len(), 2, "both A and B must complete cleanly");
+        let ev_a = events.iter().find(|e| e.id == op_a).expect("event A");
+        let ev_b = events.iter().find(|e| e.id == op_b).expect("event B");
+        assert_eq!(
+            ev_a.buffer.as_ref().unwrap().id(),
+            buf_a_id,
+            "event A must return buffer A"
+        );
+        assert_eq!(ev_a.buffer.as_ref().unwrap().as_slice(), b"PAYLOAD-A");
+        assert_eq!(
+            ev_b.buffer.as_ref().unwrap().id(),
+            buf_b_id,
+            "event B must return buffer B"
+        );
+        assert_eq!(ev_b.buffer.as_ref().unwrap().as_slice(), b"PAYLOAD-B");
+
+        let report = reactor.shutdown().expect("shutdown");
+        assert_eq!(report.outstanding_operations, 0);
+        assert_eq!(report.outstanding_buffers, 0);
+        RT_17.row(
+            "submit_failure_ownership",
+            1,
+            "both A and B completed with disjoint slots and intact buffers",
+            &format!("kernel={release} op_a={op_a} op_b={op_b}"),
+            started,
+        );
+    }
+
+    /// E2E-RT-17 (defect 2): `Drop` with an uncancellable in-flight op returns
+    /// within its bounded deadline, leaks the buffer safely, and increments
+    /// `leaked_completion_buffers()`.
+    #[test]
+    fn e2e_rt17_io_uring_drop_bounded_with_uncancellable_op() {
+        let started = Instant::now();
+        if std::env::var_os(CHILD_RUN).is_none() {
+            let mut child = Owned::start(
+                "rt17_io_uring_completion_e2e::e2e_rt17_io_uring_drop_bounded_with_uncancellable_op",
+                CHILD_RUN,
+                "1",
+            );
+            wait_child_bounded(&mut child, started);
+            return;
+        }
+        let release = kernel_release();
+        let before_leaks = leaked_completion_buffers();
+        let (sock_rd, _sock_wr) = UnixStream::pair().expect("pair");
+        let drop_elapsed = {
+            let reactor = IoUringCompletionReactor::new(4)
+                .unwrap_or_else(|err| panic!("io_uring unavailable on kernel {release}: {err}"));
+            reactor.set_withhold_teardown_cancel_for_test(true);
+            let buf = CompletionBuffer::from_vec(vec![0xCC; 128]);
+            let _op = reactor
+                .submit(CompletionOp::FileReadAt {
+                    fd: sock_rd.as_raw_fd() as i64,
+                    offset: u64::MAX,
+                    buffer: buf,
+                })
+                .expect("submit blocking read");
+            let drop_started = Instant::now();
+            drop(reactor);
+            drop_started.elapsed()
+        };
+        let after_leaks = leaked_completion_buffers();
+        let leaked_delta = after_leaks.saturating_sub(before_leaks);
+        RT_17.row(
+            "drop_bounded_leak",
+            1,
+            "drop < 4s and leaked_delta == 1",
+            &format!(
+                "kernel={release} drop_ms={} leaked_delta={leaked_delta}",
+                drop_elapsed.as_millis()
+            ),
+            started,
+        );
+        assert!(
+            drop_elapsed < Duration::from_secs(4),
+            "Drop must respect its timeout bound, took {drop_elapsed:?}"
+        );
+        assert_eq!(
+            leaked_delta, 1,
+            "in-flight buffer surviving drop deadline must be leaked and counted once"
+        );
+    }
+
+    /// E2E-RT-17 (defect 3): a second thread can `submit` and `cancel` while a
+    /// first thread is blocked in `reap(None)` (and `reap(Some(d))`).
+    #[test]
+    fn e2e_rt17_io_uring_concurrent_submit_and_cancel_during_blocking_reap() {
+        let started = Instant::now();
+        if std::env::var_os(CHILD_RUN).is_none() {
+            let mut child = Owned::start(
+                "rt17_io_uring_completion_e2e::e2e_rt17_io_uring_concurrent_submit_and_cancel_during_blocking_reap",
+                CHILD_RUN,
+                "1",
+            );
+            wait_child_bounded(&mut child, started);
+            return;
+        }
+        let release = kernel_release();
+        let reactor = Arc::new(
+            IoUringCompletionReactor::new(8)
+                .unwrap_or_else(|err| panic!("io_uring unavailable on kernel {release}: {err}")),
+        );
+        let (sock_rd, _sock_wr) = UnixStream::pair().expect("pair");
+        let blocking_op = reactor
+            .submit(CompletionOp::FileReadAt {
+                fd: sock_rd.as_raw_fd() as i64,
+                offset: u64::MAX,
+                buffer: CompletionBuffer::new(32),
+            })
+            .expect("submit blocking read");
+
+        let reaper_entered = Arc::new(AtomicBool::new(false));
+        let r1 = Arc::clone(&reactor);
+        let entered1 = Arc::clone(&reaper_entered);
+        let reaper = std::thread::spawn(move || {
+            entered1.store(true, Ordering::Release);
+            let mut events = Vec::new();
+            let mut deadline = Instant::now() + Duration::from_secs(4);
+            while events.len() < 2 && Instant::now() < deadline {
+                r1.reap(&mut events, 8, None).expect("reap(None)");
+                deadline = deadline.max(Instant::now());
+            }
+            events
+        });
+
+        while !reaper_entered.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        // Let reaper park inside `reap(None)`.
+        std::thread::sleep(Duration::from_millis(60));
+
+        let nop_op = reactor
+            .submit(CompletionOp::Nop)
+            .expect("concurrent submit");
+        let cancel_outcome = reactor.cancel(blocking_op);
+        assert_eq!(cancel_outcome, CompletionCancelOutcome::CancelRequested);
+
+        let events = reaper.join().expect("reaper join");
+        assert!(
+            events.iter().any(|e| e.id == nop_op && e.is_completed()),
+            "concurrent Nop must complete: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e.id == blocking_op && e.is_cancelled()),
+            "concurrent cancel must terminate blocking_op: {events:?}"
+        );
+        let report = reactor.shutdown().expect("shutdown");
+        assert_eq!(report.outstanding_operations, 0);
+        assert_eq!(report.outstanding_buffers, 0);
+        RT_17.row(
+            "concurrent_reap_submit_cancel",
+            2,
+            "nop completed and blocking_op cancelled without deadlock",
+            &format!("kernel={release} events={}", events.len()),
+            started,
+        );
+    }
+
+    /// E2E-RT-17 (defect 4): a kernel completion arriving while NO thread is
+    /// inside the reactor fires the attached pump waker autonomously, and
+    /// completions harvested by `cancel`, `accounting`, and `shutdown` fire the
+    /// waker outside the lock.
+    #[test]
+    fn e2e_rt17_io_uring_autonomous_pump_waker_and_auxiliary_drain() {
+        let started = Instant::now();
+        if std::env::var_os(CHILD_RUN).is_none() {
+            let mut child = Owned::start(
+                "rt17_io_uring_completion_e2e::e2e_rt17_io_uring_autonomous_pump_waker_and_auxiliary_drain",
+                CHILD_RUN,
+                "1",
+            );
+            wait_child_bounded(&mut child, started);
+            return;
+        }
+        let release = kernel_release();
+        let reactor = Arc::new(
+            IoUringCompletionReactor::new(8)
+                .unwrap_or_else(|err| panic!("io_uring unavailable on kernel {release}: {err}")),
+        );
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        let reactor_for_cb = Arc::clone(&reactor);
+        reactor.attach_pump_waker(Arc::new(move || {
+            wakes_cb.fetch_add(1, Ordering::AcqRel);
+            // Re-entering `accounting()` from the waker proves the reactor
+            // invoked the callback AFTER releasing its internal lock.
+            let _ = reactor_for_cb.accounting();
+        }));
+
+        // Part A: autonomous wake while NO thread calls into the reactor.
+        let (sock_rd, mut sock_wr) = UnixStream::pair().expect("pair");
+        let rd_op = reactor
+            .submit(CompletionOp::FileReadAt {
+                fd: sock_rd.as_raw_fd() as i64,
+                offset: u64::MAX,
+                buffer: CompletionBuffer::new(16),
+            })
+            .expect("submit read");
+        assert_eq!(wakes.load(Ordering::Acquire), 0);
+        sock_wr.write_all(b"WAKE").expect("trigger CQE");
+
+        let wait_deadline = Instant::now() + Duration::from_secs(1);
+        while wakes.load(Ordering::Acquire) == 0 && Instant::now() < wait_deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let auto_wakes = wakes.load(Ordering::Acquire);
+        assert!(
+            auto_wakes >= 1,
+            "pump waker must fire autonomously on kernel CQE while no thread is inside reactor (kernel={release})"
+        );
+        let mut events = Vec::new();
+        reactor
+            .reap(&mut events, 4, Some(Duration::from_millis(200)))
+            .expect("reap rd_op");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].id, rd_op);
+
+        // Part B: completions collected during `accounting()`, `cancel()`, and
+        // `shutdown()` fire the pump waker outside the lock.
+        let before_aux = wakes.load(Ordering::Acquire);
+        let nop1 = reactor.submit(CompletionOp::Nop).expect("submit nop1");
+        std::thread::sleep(Duration::from_millis(20));
+        let _ = reactor.accounting();
+        let after_acct = wakes.load(Ordering::Acquire);
+        assert!(
+            after_acct > before_aux,
+            "waker must fire for nop1 collected via eventfd/accounting"
+        );
+        events.clear();
+        reactor
+            .reap(&mut events, 4, Some(Duration::ZERO))
+            .expect("reap nop1");
+        assert_eq!(events[0].id, nop1);
+
+        let before_cancel = wakes.load(Ordering::Acquire);
+        let nop2 = reactor.submit(CompletionOp::Nop).expect("submit nop2");
+        std::thread::sleep(Duration::from_millis(20));
+        let _ = reactor.cancel(nop2);
+        let after_cancel = wakes.load(Ordering::Acquire);
+        assert!(
+            after_cancel > before_cancel,
+            "waker must fire for nop2 collected via eventfd/cancel"
+        );
+        events.clear();
+        reactor
+            .reap(&mut events, 4, Some(Duration::ZERO))
+            .expect("reap nop2");
+        assert_eq!(events[0].id, nop2);
+
+        let before_shutdown = wakes.load(Ordering::Acquire);
+        let _nop3 = reactor.submit(CompletionOp::Nop).expect("submit nop3");
+        std::thread::sleep(Duration::from_millis(20));
+        let report = reactor.shutdown().expect("shutdown");
+        assert_eq!(report.drained_events.len(), 1);
+        assert!(
+            wakes.load(Ordering::Acquire) > before_shutdown,
+            "waker must fire for nop3 collected during shutdown"
+        );
+        RT_17.row(
+            "autonomous_pump_waker",
+            1,
+            "autonomous wake >= 1 and reentrant-safe auxiliary wakes",
+            &format!(
+                "kernel={release} auto_wakes={auto_wakes} total_wakes={}",
+                wakes.load(Ordering::Acquire)
+            ),
+            started,
+        );
     }
 }

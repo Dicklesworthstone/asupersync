@@ -40,6 +40,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 static NEXT_BUFFER_ID: AtomicU64 = AtomicU64::new(1);
+static LEAKED_COMPLETION_BUFFERS: AtomicU64 = AtomicU64::new(0);
+
+/// Process-wide count of [`CompletionBuffer`] allocations intentionally leaked
+/// during reactor teardown because the kernel did not finish in-flight
+/// operations before the teardown deadline.
+///
+/// A bounded leak prevents use-after-free when an uncancellable kernel
+/// operation outlives reactor drop; normal operations always return buffers to
+/// callers via [`CompletionEvent`] or [`CompletionShutdownReport`].
+#[must_use]
+pub fn leaked_completion_buffers() -> u64 {
+    LEAKED_COMPLETION_BUFFERS.load(Ordering::Acquire)
+}
 
 /// Generation-tagged identity for a submitted completion operation.
 ///
@@ -304,11 +317,19 @@ pub enum CompletionSubmitErrorKind {
 }
 
 /// Synchronous error returned from [`CompletionReactor::submit`], preserving caller buffer ownership.
+///
+/// A buffer is returned synchronously only when the operation was rejected
+/// **before** entering the backend submission ring (for example `QueueFull`,
+/// `ShuttingDown`, or `InvalidOperation`). Once an `io_uring` SQE has been
+/// pushed into the submission ring, `submit()` returns `Ok(id)` even if the
+/// immediate `ring.submit()` syscall fails so the slot and buffer remain
+/// owned by the reactor until a terminal [`CompletionEvent`] is reaped.
 #[derive(Debug)]
 pub struct CompletionSubmitError {
     /// Reason submission was rejected.
     pub kind: CompletionSubmitErrorKind,
-    /// Caller's buffer returned untouched if the rejected operation carried one.
+    /// Caller's buffer returned untouched when the operation was rejected
+    /// before entering the backend submission ring.
     pub buffer: Option<CompletionBuffer>,
 }
 
@@ -908,26 +929,104 @@ mod io_uring_completion {
         CompletionAccountingSnapshot, CompletionBuffer, CompletionCancelOutcome, CompletionEvent,
         CompletionOp, CompletionOpId, CompletionOutcome, CompletionPumpWaker, CompletionReactor,
         CompletionShutdownReport, CompletionSubmitError, CompletionSubmitErrorKind, Interest,
-        next_generation,
+        LEAKED_COMPLETION_BUFFERS, next_generation,
     };
     use crate::sync::pl::Mutex;
     use io_uring::{IoUring, opcode, squeue, types};
     use std::collections::VecDeque;
     use std::fmt;
     use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
     /// Distinguishes internal `AsyncCancel` CQEs (`user_data == 0`) from live operation CQEs
     /// (which always have non-zero generation in the upper 32 bits).
     const INTERNAL_CANCEL_USER_DATA: u64 = 0;
 
+    fn create_eventfd() -> io::Result<OwnedFd> {
+        // SAFETY: `eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)` creates a fresh kernel
+        // file descriptor with no borrowed pointers; negative return is checked
+        // immediately before transferring ownership to `OwnedFd`.
+        let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fd >= 0` is a newly created, uniquely owned descriptor.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    fn signal_eventfd(fd: RawFd) {
+        let val: u64 = 1;
+        // SAFETY: `val` is a valid 8-byte aligned stack object for the duration
+        // of the nonblocking `write(2)` syscall on an owned eventfd.
+        let _ = unsafe {
+            libc::write(
+                fd,
+                (&raw const val).cast::<libc::c_void>(),
+                std::mem::size_of::<u64>(),
+            )
+        };
+    }
+
+    fn drain_eventfd(fd: RawFd) {
+        let mut val: u64 = 0;
+        // SAFETY: `val` is a valid 8-byte writable stack object for the duration
+        // of the nonblocking `read(2)` syscall on an owned eventfd.
+        let _ = unsafe {
+            libc::read(
+                fd,
+                (&raw mut val).cast::<libc::c_void>(),
+                std::mem::size_of::<u64>(),
+            )
+        };
+    }
+
+    fn dup_fd_cloexec(raw_fd: RawFd) -> Option<OwnedFd> {
+        if raw_fd < 0 {
+            return None;
+        }
+        // SAFETY: `fcntl(F_DUPFD_CLOEXEC)` inspects only the integer descriptor
+        // number and either returns a fresh unique fd (`>= 0`) or `-1` (e.g.
+        // `EBADF`, in which case we fall back to passing `raw_fd` to the SQE so
+        // the kernel reports `EBADF` via CQE).
+        let dup = unsafe { libc::fcntl(raw_fd, libc::F_DUPFD_CLOEXEC, 0) };
+        if dup < 0 {
+            return None;
+        }
+        // SAFETY: `dup >= 0` is a freshly duplicated, uniquely owned descriptor.
+        Some(unsafe { OwnedFd::from_raw_fd(dup) })
+    }
+
+    struct UringEventFds {
+        cqe_fd: OwnedFd,
+        wake_fd: OwnedFd,
+        stop_fd: OwnedFd,
+    }
+
     enum UringSlotState {
         Vacant,
+        /// SQE has been pushed into the submission ring, but `ring.submit()` has
+        /// not yet succeeded. Buffer and duplicated descriptor remain owned by
+        /// this slot until the SQE is submitted and its terminal CQE is reaped
+        /// (or intentionally leaked on drop timeout).
+        Queued {
+            buffer: Option<CompletionBuffer>,
+            dup_fd: Option<OwnedFd>,
+            is_read: bool,
+            cancel_requested: bool,
+            cancel_sqe_pushed: bool,
+        },
+        /// SQE has been submitted to the kernel and awaits a terminal CQE.
         InFlight {
             buffer: Option<CompletionBuffer>,
-            cancel_requested: bool,
+            dup_fd: Option<OwnedFd>,
             is_read: bool,
+            cancel_requested: bool,
+            cancel_sqe_pushed: bool,
         },
+        /// Terminal CQE has been drained into `ready`; waiting for `reap()`.
         ReadyNotReaped,
     }
 
@@ -949,25 +1048,38 @@ mod io_uring_completion {
         late_completions_ignored: u64,
         queue_full_rejections: u64,
         wake_notifications: u64,
+        cq_overflow_observations: u64,
         pump_waker: Option<CompletionPumpWaker>,
+        #[cfg(any(test, feature = "test-internals"))]
+        inject_next_submit_errno: Option<i32>,
+        #[cfg(any(test, feature = "test-internals"))]
+        withhold_teardown_cancel: bool,
     }
 
     impl UringCompletionInner {
-        fn count_in_flight(&self) -> usize {
+        fn count_active(&self) -> usize {
             self.slots
                 .iter()
-                .filter(|slot| matches!(slot.state, UringSlotState::InFlight { .. }))
+                .filter(|slot| {
+                    matches!(
+                        slot.state,
+                        UringSlotState::Queued { .. } | UringSlotState::InFlight { .. }
+                    )
+                })
                 .count()
         }
 
         fn count_held_buffers(&self) -> usize {
-            let in_flight_bufs = self
+            let active_bufs = self
                 .slots
                 .iter()
                 .filter(|slot| {
                     matches!(
                         slot.state,
-                        UringSlotState::InFlight {
+                        UringSlotState::Queued {
+                            buffer: Some(_),
+                            ..
+                        } | UringSlotState::InFlight {
                             buffer: Some(_),
                             ..
                         }
@@ -975,7 +1087,7 @@ mod io_uring_completion {
                 })
                 .count();
             let ready_bufs = self.ready.iter().filter(|ev| ev.buffer.is_some()).count();
-            in_flight_bufs + ready_bufs
+            active_bufs + ready_bufs
         }
 
         fn interest_to_poll_mask(interest: Interest) -> u32 {
@@ -998,7 +1110,120 @@ mod io_uring_completion {
             mask
         }
 
+        fn push_pending_cancel_sqes(&mut self) -> usize {
+            let mut pushed = 0usize;
+            for (idx, slot) in self.slots.iter_mut().enumerate() {
+                let id = CompletionOpId::new(idx as u32, slot.generation);
+                let needs_cancel = match &slot.state {
+                    UringSlotState::Queued {
+                        cancel_requested: true,
+                        cancel_sqe_pushed: false,
+                        ..
+                    }
+                    | UringSlotState::InFlight {
+                        cancel_requested: true,
+                        cancel_sqe_pushed: false,
+                        ..
+                    } => true,
+                    _ => false,
+                };
+                if !needs_cancel {
+                    continue;
+                }
+                let entry = opcode::AsyncCancel::new(id.to_user_data())
+                    .build()
+                    .user_data(INTERNAL_CANCEL_USER_DATA);
+                // SAFETY: `AsyncCancel` carries no user buffer pointers.
+                if unsafe { self.ring.submission().push(&entry) }.is_err() {
+                    break;
+                }
+                match &mut slot.state {
+                    UringSlotState::Queued {
+                        cancel_sqe_pushed, ..
+                    }
+                    | UringSlotState::InFlight {
+                        cancel_sqe_pushed, ..
+                    } => *cancel_sqe_pushed = true,
+                    _ => {}
+                }
+                pushed += 1;
+            }
+            pushed
+        }
+
+        fn promote_queued_to_in_flight(&mut self) {
+            for slot in &mut self.slots {
+                if matches!(slot.state, UringSlotState::Queued { .. }) {
+                    let prev = std::mem::replace(&mut slot.state, UringSlotState::Vacant);
+                    if let UringSlotState::Queued {
+                        buffer,
+                        dup_fd,
+                        is_read,
+                        cancel_requested,
+                        cancel_sqe_pushed,
+                    } = prev
+                    {
+                        slot.state = UringSlotState::InFlight {
+                            buffer,
+                            dup_fd,
+                            is_read,
+                            cancel_requested,
+                            cancel_sqe_pushed,
+                        };
+                    }
+                }
+            }
+        }
+
+        fn call_ring_submit(&mut self) -> io::Result<usize> {
+            #[cfg(any(test, feature = "test-internals"))]
+            if let Some(errno) = self.inject_next_submit_errno.take() {
+                return Err(io::Error::from_raw_os_error(errno));
+            }
+            self.ring.submit()
+        }
+
+        /// Push any pending cancel SQEs and submit queued SQEs to the kernel.
+        ///
+        /// If `ring.submit()` fails, all `Queued` slots remain `Queued` (their
+        /// buffers and duplicated descriptors stay owned by the reactor) and a
+        /// subsequent submit/cancel/reap/shutdown flushes them safely.
+        fn flush_submissions(&mut self) -> io::Result<()> {
+            let _ = self.push_pending_cancel_sqes();
+            let has_sqes = !self.ring.submission().is_empty();
+            let has_queued = self
+                .slots
+                .iter()
+                .any(|s| matches!(s.state, UringSlotState::Queued { .. }));
+            if !has_sqes && !has_queued {
+                return Ok(());
+            }
+            match self.call_ring_submit() {
+                Ok(_) => {
+                    self.promote_queued_to_in_flight();
+                    // If the SQ was previously full and deferred some AsyncCancel
+                    // SQEs, push and submit them now that SQ space freed up.
+                    if self.push_pending_cancel_sqes() > 0 {
+                        let _ = self.ring.submit();
+                    }
+                    Ok(())
+                }
+                Err(err) => Err(err),
+            }
+        }
+
         fn drain_cqes(&mut self) -> Option<CompletionPumpWaker> {
+            let overflow = u64::from(self.ring.completion().overflow());
+            if overflow > 0 {
+                self.cq_overflow_observations =
+                    self.cq_overflow_observations.saturating_add(overflow);
+                // Flush overflowed kernel CQEs via zero-wait `submit_with_args`
+                // so the kernel drains its overflow list into the CQ ring.
+                let ts = types::Timespec::new().sec(0).nsec(0);
+                let args = types::SubmitArgs::new().timespec(&ts);
+                let _ = self.ring.submitter().submit_with_args(0, &args);
+            }
+
             let mut newly_ready = 0usize;
             let cqes: Vec<(u64, i32)> = self
                 .ring
@@ -1023,16 +1248,27 @@ mod io_uring_completion {
                     continue;
                 }
                 let prev = std::mem::replace(&mut slot.state, UringSlotState::ReadyNotReaped);
-                let UringSlotState::InFlight {
-                    mut buffer,
-                    is_read,
-                    ..
-                } = prev
-                else {
-                    slot.state = prev;
-                    self.late_completions_ignored = self.late_completions_ignored.saturating_add(1);
-                    continue;
+                let (mut buffer, dup_fd, is_read) = match prev {
+                    UringSlotState::Queued {
+                        buffer,
+                        dup_fd,
+                        is_read,
+                        ..
+                    }
+                    | UringSlotState::InFlight {
+                        buffer,
+                        dup_fd,
+                        is_read,
+                        ..
+                    } => (buffer, dup_fd, is_read),
+                    other => {
+                        slot.state = other;
+                        self.late_completions_ignored =
+                            self.late_completions_ignored.saturating_add(1);
+                        continue;
+                    }
                 };
+                drop(dup_fd);
 
                 let outcome = if res == -libc::ECANCELED {
                     self.cancelled_total = self.cancelled_total.saturating_add(1);
@@ -1074,30 +1310,75 @@ mod io_uring_completion {
 
     impl Drop for UringCompletionInner {
         fn drop(&mut self) {
-            // Ensure no kernel SQE retains a pointer into an owned CompletionBuffer
-            // before dropping the slots/buffers.
+            // Ensure no kernel SQE retains a pointer into a freed CompletionBuffer.
             self.shutting_down = true;
-            let in_flight_ids: Vec<CompletionOpId> = self
-                .slots
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, slot)| {
-                    matches!(slot.state, UringSlotState::InFlight { .. })
-                        .then_some(CompletionOpId::new(idx as u32, slot.generation))
-                })
-                .collect();
-            for id in in_flight_ids {
-                let entry = opcode::AsyncCancel::new(id.to_user_data())
-                    .build()
-                    .user_data(INTERNAL_CANCEL_USER_DATA);
-                // SAFETY: `AsyncCancel` carries no user buffer pointers.
-                let _ = unsafe { self.ring.submission().push(&entry) };
+            let _ = self.drain_cqes();
+
+            #[cfg(any(test, feature = "test-internals"))]
+            let withhold_cancel = self.withhold_teardown_cancel;
+            #[cfg(not(any(test, feature = "test-internals")))]
+            let withhold_cancel = false;
+
+            if !withhold_cancel {
+                for slot in &mut self.slots {
+                    match &mut slot.state {
+                        UringSlotState::Queued {
+                            cancel_requested, ..
+                        }
+                        | UringSlotState::InFlight {
+                            cancel_requested, ..
+                        } => *cancel_requested = true,
+                        _ => {}
+                    }
+                }
+                let _ = self.flush_submissions();
             }
-            let _ = self.ring.submit();
+
             let deadline = Instant::now() + Duration::from_secs(2);
-            while self.count_in_flight() > 0 && Instant::now() < deadline {
-                let _ = self.ring.submit_and_wait(1);
+            while self.count_active() > 0 && Instant::now() < deadline {
+                if !withhold_cancel {
+                    let _ = self.push_pending_cancel_sqes();
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let slice = remaining.min(Duration::from_millis(50));
+                let ts = types::Timespec::new()
+                    .sec(slice.as_secs())
+                    .nsec(slice.subsec_nanos());
+                let args = types::SubmitArgs::new().timespec(&ts);
+                let _ = self.ring.submitter().submit_with_args(1, &args);
                 let _ = self.drain_cqes();
+            }
+
+            // If any operations are still active past the bounded drop deadline,
+            // intentionally leak their buffers and duplicated descriptors so the
+            // kernel never writes to or reads from freed/reused memory.
+            let mut leaked_buffers = 0u64;
+            for slot in &mut self.slots {
+                if matches!(
+                    slot.state,
+                    UringSlotState::Queued { .. } | UringSlotState::InFlight { .. }
+                ) {
+                    let prev = std::mem::replace(&mut slot.state, UringSlotState::Vacant);
+                    let (buffer, dup_fd) = match prev {
+                        UringSlotState::Queued { buffer, dup_fd, .. }
+                        | UringSlotState::InFlight { buffer, dup_fd, .. } => (buffer, dup_fd),
+                        _ => (None, None),
+                    };
+                    if let Some(buf) = buffer {
+                        std::mem::forget(buf);
+                        leaked_buffers = leaked_buffers.saturating_add(1);
+                    }
+                    if let Some(fd) = dup_fd {
+                        std::mem::forget(fd);
+                    }
+                }
+            }
+            if leaked_buffers > 0 {
+                LEAKED_COMPLETION_BUFFERS.fetch_add(leaked_buffers, Ordering::AcqRel);
+                crate::tracing_compat::warn!(
+                    leaked_buffers,
+                    "IoUringCompletionReactor dropped with in-flight kernel operations past teardown deadline; leaked buffers to prevent use-after-free"
+                );
             }
         }
     }
@@ -1105,7 +1386,25 @@ mod io_uring_completion {
     /// Linux `io_uring` completion reactor executing file and event operations
     /// directly in the kernel without blocking file threads.
     pub struct IoUringCompletionReactor {
+        watcher: Mutex<Option<std::thread::JoinHandle<()>>>,
+        watcher_active: AtomicBool,
         inner: Mutex<UringCompletionInner>,
+        eventfds: Arc<UringEventFds>,
+        pump_waker_slot: Arc<Mutex<Option<CompletionPumpWaker>>>,
+    }
+
+    impl Drop for IoUringCompletionReactor {
+        fn drop(&mut self) {
+            // Stop and join the autonomous CQE eventfd watcher before tearing
+            // down the ring so it never races Drop or fires callbacks after Drop.
+            signal_eventfd(self.eventfds.stop_fd.as_raw_fd());
+            if let Some(handle) = self.watcher.lock().take() {
+                let _ = handle.join();
+            }
+            // Also wake any concurrent reap waiter (cannot exist during &mut self
+            // Drop, but keeping wake_fd signaled is harmless and explicit).
+            signal_eventfd(self.eventfds.wake_fd.as_raw_fd());
+        }
     }
 
     impl fmt::Debug for IoUringCompletionReactor {
@@ -1123,10 +1422,14 @@ mod io_uring_completion {
     impl IoUringCompletionReactor {
         /// Create a bounded Linux `io_uring` completion reactor.
         ///
+        /// Requires kernel support for `IORING_FEAT_EXT_ARG` (Linux 5.11+) so
+        /// bounded teardown waits and timed reaps never hang or busy-spin.
+        ///
         /// # Errors
         ///
-        /// Returns an I/O error if `capacity == 0`, exceeds `u16::MAX`, or if the
-        /// kernel rejects `io_uring_setup`.
+        /// Returns an I/O error if `capacity == 0`, exceeds `u16::MAX`, the
+        /// kernel lacks `IORING_FEAT_EXT_ARG`, `eventfd` registration fails,
+        /// or `io_uring_setup` is rejected.
         pub fn new(capacity: usize) -> io::Result<Self> {
             if capacity == 0 || capacity > usize::from(u16::MAX) {
                 return Err(io::Error::new(
@@ -1140,6 +1443,18 @@ mod io_uring_completion {
                 .next_power_of_two()
                 .max(8);
             let ring = IoUring::new(ring_entries)?;
+            if !ring.params().is_feature_ext_arg() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "io_uring completion reactor requires IORING_FEAT_EXT_ARG (Linux 5.11+)",
+                ));
+            }
+
+            let cqe_fd = create_eventfd()?;
+            let wake_fd = create_eventfd()?;
+            let stop_fd = create_eventfd()?;
+            ring.submitter().register_eventfd(cqe_fd.as_raw_fd())?;
+
             let mut slots = Vec::with_capacity(capacity);
             let mut free_slots = VecDeque::with_capacity(capacity);
             for idx in 0..capacity {
@@ -1150,6 +1465,8 @@ mod io_uring_completion {
                 free_slots.push_back(idx as u32);
             }
             Ok(Self {
+                watcher: Mutex::new(None),
+                watcher_active: AtomicBool::new(false),
                 inner: Mutex::new(UringCompletionInner {
                     ring,
                     capacity,
@@ -1163,14 +1480,108 @@ mod io_uring_completion {
                     late_completions_ignored: 0,
                     queue_full_rejections: 0,
                     wake_notifications: 0,
+                    cq_overflow_observations: 0,
                     pump_waker: None,
+                    #[cfg(any(test, feature = "test-internals"))]
+                    inject_next_submit_errno: None,
+                    #[cfg(any(test, feature = "test-internals"))]
+                    withhold_teardown_cancel: false,
                 }),
+                eventfds: Arc::new(UringEventFds {
+                    cqe_fd,
+                    wake_fd,
+                    stop_fd,
+                }),
+                pump_waker_slot: Arc::new(Mutex::new(None)),
             })
         }
 
-        /// Attach or replace a pump wake callback invoked when CQEs become ready.
+        /// Kernel `io_uring` parameter/feature summary (`io_uring_params`) for diagnostics.
+        #[must_use]
+        pub fn ring_features(&self) -> String {
+            format!("{:?}", self.inner.lock().ring.params())
+        }
+
+        /// Attach or replace a pump wake callback invoked when CQEs become ready,
+        /// including autonomously via the registered `eventfd` when no caller is
+        /// inside the reactor.
         pub fn attach_pump_waker(&self, waker: CompletionPumpWaker) {
+            *self.pump_waker_slot.lock() = Some(Arc::clone(&waker));
             self.inner.lock().pump_waker = Some(waker);
+
+            let mut watcher_guard = self.watcher.lock();
+            if watcher_guard.is_none() {
+                let eventfds = Arc::clone(&self.eventfds);
+                let waker_slot = Arc::clone(&self.pump_waker_slot);
+                let spawned = std::thread::Builder::new()
+                    .name("asupersync-uring-cqe-wake".to_owned())
+                    .spawn(move || {
+                        let cqe_raw = eventfds.cqe_fd.as_raw_fd();
+                        let wake_raw = eventfds.wake_fd.as_raw_fd();
+                        let stop_raw = eventfds.stop_fd.as_raw_fd();
+                        loop {
+                            let mut pfds = [
+                                libc::pollfd {
+                                    fd: cqe_raw,
+                                    events: libc::POLLIN,
+                                    revents: 0,
+                                },
+                                libc::pollfd {
+                                    fd: stop_raw,
+                                    events: libc::POLLIN,
+                                    revents: 0,
+                                },
+                            ];
+                            // SAFETY: `pfds` is a valid 2-element array of `pollfd`
+                            // pointing to descriptors kept alive by `eventfds: Arc<_>`.
+                            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+                            if rc < 0 {
+                                let err = io::Error::last_os_error();
+                                if err.kind() == io::ErrorKind::Interrupted {
+                                    continue;
+                                }
+                                break;
+                            }
+                            if (pfds[1].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP))
+                                != 0
+                            {
+                                break;
+                            }
+                            if (pfds[0].revents & libc::POLLIN) != 0 {
+                                drain_eventfd(cqe_raw);
+                                // Forward wakeup to any thread blocked in `reap()`.
+                                signal_eventfd(wake_raw);
+                                // Invoke callback strictly without holding any lock.
+                                let cb = waker_slot.lock().clone();
+                                if let Some(wake) = cb {
+                                    wake();
+                                }
+                            }
+                        }
+                    });
+                if let Ok(handle) = spawned {
+                    *watcher_guard = Some(handle);
+                    self.watcher_active.store(true, Ordering::Release);
+                    // Wake any thread currently polling `[cqe_fd, wake_fd]` so it
+                    // observes `watcher_active == true`.
+                    signal_eventfd(self.eventfds.wake_fd.as_raw_fd());
+                }
+            }
+        }
+
+        /// Test-only hook: inject an OS error on the next `ring.submit()` call
+        /// after the SQE has already been pushed into the submission ring.
+        #[cfg(any(test, feature = "test-internals"))]
+        pub fn set_inject_next_submit_error_for_test(&self, errno: Option<i32>) {
+            self.inner.lock().inject_next_submit_errno = errno;
+        }
+
+        /// Test-only hook: withhold `AsyncCancel` SQEs during `Drop` and
+        /// `shutdown()` so an uncompleted pipe read exercises teardown timeout
+        /// and buffer-leak safety on a real kernel ring.
+        #[cfg(any(test, feature = "test-internals"))]
+        pub fn set_withhold_teardown_cancel_for_test(&self, withhold: bool) {
+            self.inner.lock().withhold_teardown_cancel = withhold;
         }
     }
 
@@ -1180,226 +1591,267 @@ mod io_uring_completion {
         }
 
         fn submit(&self, op: CompletionOp) -> Result<CompletionOpId, CompletionSubmitError> {
-            let mut inner = self.inner.lock();
-            if inner.shutting_down {
-                return Err(CompletionSubmitError {
-                    kind: CompletionSubmitErrorKind::ShuttingDown,
-                    buffer: op.into_buffer(),
-                });
-            }
-            let Some(slot_idx) = inner.free_slots.pop_front() else {
-                inner.queue_full_rejections = inner.queue_full_rejections.saturating_add(1);
-                return Err(CompletionSubmitError {
-                    kind: CompletionSubmitErrorKind::QueueFull {
-                        capacity: inner.capacity,
-                    },
-                    buffer: op.into_buffer(),
-                });
-            };
-
-            let id = CompletionOpId::new(slot_idx, inner.slots[slot_idx as usize].generation);
-            let user_data = id.to_user_data();
-
-            // Store the owned buffer in the slot BEFORE building the SQE so the
-            // heap address inside `Box<[u8]>` stays pinned for the kernel's lifetime.
-            let (sqe, is_read): (squeue::Entry, bool) = match op {
-                CompletionOp::FileReadAt { fd, offset, buffer } => {
-                    let Ok(raw_fd) = i32::try_from(fd) else {
-                        inner.free_slots.push_front(slot_idx);
-                        return Err(CompletionSubmitError {
-                            kind: CompletionSubmitErrorKind::InvalidOperation {
-                                reason: "file descriptor out of i32 range",
-                            },
-                            buffer: Some(buffer),
-                        });
-                    };
-                    let Ok(len_u32) = u32::try_from(buffer.capacity()) else {
-                        inner.free_slots.push_front(slot_idx);
-                        return Err(CompletionSubmitError {
-                            kind: CompletionSubmitErrorKind::InvalidOperation {
-                                reason: "read buffer length exceeds u32::MAX",
-                            },
-                            buffer: Some(buffer),
-                        });
-                    };
-                    inner.slots[slot_idx as usize].state = UringSlotState::InFlight {
-                        buffer: Some(buffer),
-                        cancel_requested: false,
-                        is_read: true,
-                    };
-                    let ptr = match &mut inner.slots[slot_idx as usize].state {
-                        UringSlotState::InFlight {
-                            buffer: Some(buf), ..
-                        } => buf.as_mut_capacity_slice().as_mut_ptr(),
-                        _ => unreachable!("just installed buffer"),
-                    };
-                    let entry = opcode::Read::new(types::Fd(raw_fd), ptr, len_u32)
-                        .offset(offset)
-                        .build()
-                        .user_data(user_data);
-                    (entry, true)
+            let (result, waker) = {
+                let mut inner = self.inner.lock();
+                if inner.shutting_down {
+                    return Err(CompletionSubmitError {
+                        kind: CompletionSubmitErrorKind::ShuttingDown,
+                        buffer: op.into_buffer(),
+                    });
                 }
-                CompletionOp::FileWriteAt { fd, offset, buffer } => {
-                    let Ok(raw_fd) = i32::try_from(fd) else {
-                        inner.free_slots.push_front(slot_idx);
-                        return Err(CompletionSubmitError {
-                            kind: CompletionSubmitErrorKind::InvalidOperation {
-                                reason: "file descriptor out of i32 range",
-                            },
-                            buffer: Some(buffer),
-                        });
-                    };
-                    let Ok(len_u32) = u32::try_from(buffer.len()) else {
-                        inner.free_slots.push_front(slot_idx);
-                        return Err(CompletionSubmitError {
-                            kind: CompletionSubmitErrorKind::InvalidOperation {
-                                reason: "write buffer length exceeds u32::MAX",
-                            },
-                            buffer: Some(buffer),
-                        });
-                    };
-                    inner.slots[slot_idx as usize].state = UringSlotState::InFlight {
-                        buffer: Some(buffer),
-                        cancel_requested: false,
-                        is_read: false,
-                    };
-                    let ptr = match &inner.slots[slot_idx as usize].state {
-                        UringSlotState::InFlight {
-                            buffer: Some(buf), ..
-                        } => buf.as_slice().as_ptr(),
-                        _ => unreachable!("just installed buffer"),
-                    };
-                    let entry = opcode::Write::new(types::Fd(raw_fd), ptr, len_u32)
-                        .offset(offset)
-                        .build()
-                        .user_data(user_data);
-                    (entry, false)
+
+                // Flush previously queued SQEs and drain ready CQEs before checking
+                // capacity so backpressure reflects current ring space accurately.
+                let _ = inner.flush_submissions();
+                let waker = inner.drain_cqes();
+
+                if inner.ring.submission().is_full() {
+                    inner.queue_full_rejections = inner.queue_full_rejections.saturating_add(1);
+                    return Err(CompletionSubmitError {
+                        kind: CompletionSubmitErrorKind::QueueFull {
+                            capacity: inner.capacity,
+                        },
+                        buffer: op.into_buffer(),
+                    });
                 }
-                CompletionOp::FileSync { fd, datasync } => {
-                    let Ok(raw_fd) = i32::try_from(fd) else {
-                        inner.free_slots.push_front(slot_idx);
-                        return Err(CompletionSubmitError {
-                            kind: CompletionSubmitErrorKind::InvalidOperation {
-                                reason: "file descriptor out of i32 range",
-                            },
-                            buffer: None,
-                        });
-                    };
-                    inner.slots[slot_idx as usize].state = UringSlotState::InFlight {
-                        buffer: None,
-                        cancel_requested: false,
-                        is_read: false,
-                    };
-                    let mut fsync = opcode::Fsync::new(types::Fd(raw_fd));
-                    if datasync {
-                        fsync = fsync.flags(types::FsyncFlags::DATASYNC);
+
+                let Some(slot_idx) = inner.free_slots.pop_front() else {
+                    inner.queue_full_rejections = inner.queue_full_rejections.saturating_add(1);
+                    return Err(CompletionSubmitError {
+                        kind: CompletionSubmitErrorKind::QueueFull {
+                            capacity: inner.capacity,
+                        },
+                        buffer: op.into_buffer(),
+                    });
+                };
+
+                let id = CompletionOpId::new(slot_idx, inner.slots[slot_idx as usize].generation);
+                let user_data = id.to_user_data();
+
+                // Store the owned buffer and duplicated fd in the slot BEFORE
+                // building the SQE so the heap address inside `Box<[u8]>` stays
+                // pinned for the kernel's lifetime.
+                let sqe: squeue::Entry = match op {
+                    CompletionOp::FileReadAt { fd, offset, buffer } => {
+                        let Ok(raw_fd) = i32::try_from(fd) else {
+                            inner.free_slots.push_front(slot_idx);
+                            return Err(CompletionSubmitError {
+                                kind: CompletionSubmitErrorKind::InvalidOperation {
+                                    reason: "file descriptor out of i32 range",
+                                },
+                                buffer: Some(buffer),
+                            });
+                        };
+                        let Ok(len_u32) = u32::try_from(buffer.capacity()) else {
+                            inner.free_slots.push_front(slot_idx);
+                            return Err(CompletionSubmitError {
+                                kind: CompletionSubmitErrorKind::InvalidOperation {
+                                    reason: "read buffer length exceeds u32::MAX",
+                                },
+                                buffer: Some(buffer),
+                            });
+                        };
+                        let dup_fd = dup_fd_cloexec(raw_fd);
+                        let sqe_fd = dup_fd.as_ref().map_or(raw_fd, AsRawFd::as_raw_fd);
+                        inner.slots[slot_idx as usize].state = UringSlotState::Queued {
+                            buffer: Some(buffer),
+                            dup_fd,
+                            is_read: true,
+                            cancel_requested: false,
+                            cancel_sqe_pushed: false,
+                        };
+                        let ptr = match &mut inner.slots[slot_idx as usize].state {
+                            UringSlotState::Queued {
+                                buffer: Some(buf), ..
+                            } => buf.as_mut_capacity_slice().as_mut_ptr(),
+                            _ => unreachable!("just installed buffer"),
+                        };
+                        opcode::Read::new(types::Fd(sqe_fd), ptr, len_u32)
+                            .offset(offset)
+                            .build()
+                            .user_data(user_data)
                     }
-                    (fsync.build().user_data(user_data), false)
-                }
-                CompletionOp::EventWait { fd, interest } => {
-                    let Ok(raw_fd) = i32::try_from(fd) else {
-                        inner.free_slots.push_front(slot_idx);
-                        return Err(CompletionSubmitError {
-                            kind: CompletionSubmitErrorKind::InvalidOperation {
-                                reason: "event descriptor out of i32 range",
-                            },
+                    CompletionOp::FileWriteAt { fd, offset, buffer } => {
+                        let Ok(raw_fd) = i32::try_from(fd) else {
+                            inner.free_slots.push_front(slot_idx);
+                            return Err(CompletionSubmitError {
+                                kind: CompletionSubmitErrorKind::InvalidOperation {
+                                    reason: "file descriptor out of i32 range",
+                                },
+                                buffer: Some(buffer),
+                            });
+                        };
+                        let Ok(len_u32) = u32::try_from(buffer.len()) else {
+                            inner.free_slots.push_front(slot_idx);
+                            return Err(CompletionSubmitError {
+                                kind: CompletionSubmitErrorKind::InvalidOperation {
+                                    reason: "write buffer length exceeds u32::MAX",
+                                },
+                                buffer: Some(buffer),
+                            });
+                        };
+                        let dup_fd = dup_fd_cloexec(raw_fd);
+                        let sqe_fd = dup_fd.as_ref().map_or(raw_fd, AsRawFd::as_raw_fd);
+                        inner.slots[slot_idx as usize].state = UringSlotState::Queued {
+                            buffer: Some(buffer),
+                            dup_fd,
+                            is_read: false,
+                            cancel_requested: false,
+                            cancel_sqe_pushed: false,
+                        };
+                        let ptr = match &inner.slots[slot_idx as usize].state {
+                            UringSlotState::Queued {
+                                buffer: Some(buf), ..
+                            } => buf.as_slice().as_ptr(),
+                            _ => unreachable!("just installed buffer"),
+                        };
+                        opcode::Write::new(types::Fd(sqe_fd), ptr, len_u32)
+                            .offset(offset)
+                            .build()
+                            .user_data(user_data)
+                    }
+                    CompletionOp::FileSync { fd, datasync } => {
+                        let Ok(raw_fd) = i32::try_from(fd) else {
+                            inner.free_slots.push_front(slot_idx);
+                            return Err(CompletionSubmitError {
+                                kind: CompletionSubmitErrorKind::InvalidOperation {
+                                    reason: "file descriptor out of i32 range",
+                                },
+                                buffer: None,
+                            });
+                        };
+                        let dup_fd = dup_fd_cloexec(raw_fd);
+                        let sqe_fd = dup_fd.as_ref().map_or(raw_fd, AsRawFd::as_raw_fd);
+                        inner.slots[slot_idx as usize].state = UringSlotState::Queued {
                             buffer: None,
-                        });
+                            dup_fd,
+                            is_read: false,
+                            cancel_requested: false,
+                            cancel_sqe_pushed: false,
+                        };
+                        let mut fsync = opcode::Fsync::new(types::Fd(sqe_fd));
+                        if datasync {
+                            fsync = fsync.flags(types::FsyncFlags::DATASYNC);
+                        }
+                        fsync.build().user_data(user_data)
+                    }
+                    CompletionOp::EventWait { fd, interest } => {
+                        let Ok(raw_fd) = i32::try_from(fd) else {
+                            inner.free_slots.push_front(slot_idx);
+                            return Err(CompletionSubmitError {
+                                kind: CompletionSubmitErrorKind::InvalidOperation {
+                                    reason: "event descriptor out of i32 range",
+                                },
+                                buffer: None,
+                            });
+                        };
+                        let dup_fd = dup_fd_cloexec(raw_fd);
+                        let sqe_fd = dup_fd.as_ref().map_or(raw_fd, AsRawFd::as_raw_fd);
+                        inner.slots[slot_idx as usize].state = UringSlotState::Queued {
+                            buffer: None,
+                            dup_fd,
+                            is_read: false,
+                            cancel_requested: false,
+                            cancel_sqe_pushed: false,
+                        };
+                        let mask = UringCompletionInner::interest_to_poll_mask(interest);
+                        opcode::PollAdd::new(types::Fd(sqe_fd), mask)
+                            .build()
+                            .user_data(user_data)
+                    }
+                    CompletionOp::Nop => {
+                        inner.slots[slot_idx as usize].state = UringSlotState::Queued {
+                            buffer: None,
+                            dup_fd: None,
+                            is_read: false,
+                            cancel_requested: false,
+                            cancel_sqe_pushed: false,
+                        };
+                        opcode::Nop::new().build().user_data(user_data)
+                    }
+                };
+
+                // SAFETY: Any buffer pointer embedded in `sqe` points into the
+                // heap allocation of a `Box<[u8]>` owned by
+                // `inner.slots[slot_idx]`, which is retained until its terminal
+                // CQE is reaped or intentionally leaked on drop timeout.
+                let push_res = unsafe { inner.ring.submission().push(&sqe) };
+                if push_res.is_err() {
+                    let prev = std::mem::replace(
+                        &mut inner.slots[slot_idx as usize].state,
+                        UringSlotState::Vacant,
+                    );
+                    inner.free_slots.push_front(slot_idx);
+                    let buffer = match prev {
+                        UringSlotState::Queued { buffer, .. } => buffer,
+                        _ => None,
                     };
-                    inner.slots[slot_idx as usize].state = UringSlotState::InFlight {
-                        buffer: None,
-                        cancel_requested: false,
-                        is_read: false,
-                    };
-                    let mask = UringCompletionInner::interest_to_poll_mask(interest);
-                    let entry = opcode::PollAdd::new(types::Fd(raw_fd), mask)
-                        .build()
-                        .user_data(user_data);
-                    (entry, false)
+                    inner.queue_full_rejections = inner.queue_full_rejections.saturating_add(1);
+                    return Err(CompletionSubmitError {
+                        kind: CompletionSubmitErrorKind::QueueFull {
+                            capacity: inner.capacity,
+                        },
+                        buffer,
+                    });
                 }
-                CompletionOp::Nop => {
-                    inner.slots[slot_idx as usize].state = UringSlotState::InFlight {
-                        buffer: None,
-                        cancel_requested: false,
-                        is_read: false,
-                    };
-                    (opcode::Nop::new().build().user_data(user_data), false)
-                }
+
+                // Once the SQE is in the submission ring, the slot owns the
+                // buffer regardless of whether `ring.submit()` succeeds now or
+                // is retried on the next submit/cancel/reap/shutdown. Never
+                // recycle the slot or return the buffer before a terminal CQE.
+                inner.submitted_total = inner.submitted_total.saturating_add(1);
+                let _ = inner.flush_submissions();
+                (Ok(id), waker)
             };
-            let _ = is_read;
 
-            // SAFETY: Any buffer pointer embedded in `sqe` points into the heap
-            // allocation of a `Box<[u8]>` owned by `inner.slots[slot_idx]`, which
-            // is retained until its terminal CQE is reaped or drained on drop.
-            let push_res = unsafe { inner.ring.submission().push(&sqe) };
-            if push_res.is_err() {
-                let prev = std::mem::replace(
-                    &mut inner.slots[slot_idx as usize].state,
-                    UringSlotState::Vacant,
-                );
-                inner.free_slots.push_front(slot_idx);
-                let buffer = match prev {
-                    UringSlotState::InFlight { buffer, .. } => buffer,
-                    _ => None,
-                };
-                inner.queue_full_rejections = inner.queue_full_rejections.saturating_add(1);
-                return Err(CompletionSubmitError {
-                    kind: CompletionSubmitErrorKind::QueueFull {
-                        capacity: inner.capacity,
-                    },
-                    buffer,
-                });
+            signal_eventfd(self.eventfds.wake_fd.as_raw_fd());
+            if let Some(wake) = waker {
+                wake();
             }
-
-            if let Err(err) = inner.ring.submit() {
-                let prev = std::mem::replace(
-                    &mut inner.slots[slot_idx as usize].state,
-                    UringSlotState::Vacant,
-                );
-                inner.free_slots.push_front(slot_idx);
-                let buffer = match prev {
-                    UringSlotState::InFlight { buffer, .. } => buffer,
-                    _ => None,
-                };
-                return Err(CompletionSubmitError {
-                    kind: CompletionSubmitErrorKind::Backend(err.kind()),
-                    buffer,
-                });
-            }
-
-            inner.submitted_total = inner.submitted_total.saturating_add(1);
-            Ok(id)
+            result
         }
 
         fn cancel(&self, id: CompletionOpId) -> CompletionCancelOutcome {
-            let mut inner = self.inner.lock();
-            // First harvest any already-posted kernel CQEs so cancel-after-completion
-            // observes the true completed state accurately.
-            let _ = inner.drain_cqes();
+            let (outcome, waker, should_wake_reaper) = {
+                let mut inner = self.inner.lock();
+                // First harvest any already-posted kernel CQEs so cancel-after-completion
+                // observes the true completed state accurately.
+                let mut waker = inner.drain_cqes();
 
-            let Some(slot) = inner.slots.get_mut(id.slot() as usize) else {
-                return CompletionCancelOutcome::NotFoundOrStale;
-            };
-            if slot.generation != id.generation() {
-                return CompletionCancelOutcome::NotFoundOrStale;
-            }
-            match &mut slot.state {
-                UringSlotState::Vacant => CompletionCancelOutcome::NotFoundOrStale,
-                UringSlotState::ReadyNotReaped => CompletionCancelOutcome::AlreadyCompleted,
-                UringSlotState::InFlight {
-                    cancel_requested, ..
-                } => {
-                    *cancel_requested = true;
-                    let cancel_sqe = opcode::AsyncCancel::new(id.to_user_data())
-                        .build()
-                        .user_data(INTERNAL_CANCEL_USER_DATA);
-                    // SAFETY: `AsyncCancel` holds no user buffer references.
-                    if unsafe { inner.ring.submission().push(&cancel_sqe) }.is_ok() {
-                        let _ = inner.ring.submit();
-                    }
-                    CompletionCancelOutcome::CancelRequested
+                let Some(slot) = inner.slots.get_mut(id.slot() as usize) else {
+                    return CompletionCancelOutcome::NotFoundOrStale;
+                };
+                if slot.generation != id.generation() {
+                    return CompletionCancelOutcome::NotFoundOrStale;
                 }
+                let (outcome, wake_reaper) = match &mut slot.state {
+                    UringSlotState::Vacant => (CompletionCancelOutcome::NotFoundOrStale, false),
+                    UringSlotState::ReadyNotReaped => {
+                        (CompletionCancelOutcome::AlreadyCompleted, false)
+                    }
+                    UringSlotState::Queued {
+                        cancel_requested, ..
+                    }
+                    | UringSlotState::InFlight {
+                        cancel_requested, ..
+                    } => {
+                        *cancel_requested = true;
+                        let _ = inner.flush_submissions();
+                        if let Some(w) = inner.drain_cqes() {
+                            waker = Some(w);
+                        }
+                        (CompletionCancelOutcome::CancelRequested, true)
+                    }
+                };
+                (outcome, waker, wake_reaper)
+            };
+            if should_wake_reaper {
+                signal_eventfd(self.eventfds.wake_fd.as_raw_fd());
             }
+            if let Some(wake) = waker {
+                wake();
+            }
+            outcome
         }
 
         fn reap(
@@ -1411,45 +1863,196 @@ mod io_uring_completion {
             if max_events == 0 {
                 return Ok(0);
             }
-            let (reaped, waker) = {
+            let deadline = timeout.map(|dur| Instant::now() + dur);
+            let mut total_reaped = 0usize;
+            let mut waker_to_fire: Option<CompletionPumpWaker> = None;
+
+            loop {
+                let (reaped_now, has_active, more_ready) = {
+                    let mut inner = self.inner.lock();
+                    let _ = inner.flush_submissions();
+                    if let Some(w) = inner.drain_cqes() {
+                        waker_to_fire = Some(w);
+                    }
+                    let mut reaped = 0usize;
+                    while total_reaped + reaped < max_events {
+                        let Some(event) = inner.ready.pop_front() else {
+                            break;
+                        };
+                        let slot_idx = event.id.slot();
+                        if let Some(slot) = inner.slots.get_mut(slot_idx as usize)
+                            && slot.generation == event.id.generation()
+                            && matches!(slot.state, UringSlotState::ReadyNotReaped)
+                        {
+                            slot.state = UringSlotState::Vacant;
+                            slot.generation = next_generation(slot.generation);
+                            inner.free_slots.push_back(slot_idx);
+                        }
+                        out.push(event);
+                        reaped += 1;
+                    }
+                    (reaped, inner.count_active() > 0, !inner.ready.is_empty())
+                };
+                total_reaped += reaped_now;
+
+                if total_reaped > 0 || !has_active {
+                    if more_ready {
+                        signal_eventfd(self.eventfds.wake_fd.as_raw_fd());
+                    }
+                    break;
+                }
+
+                let poll_timeout_ms: libc::c_int = match deadline {
+                    Some(dl) => {
+                        let now = Instant::now();
+                        if now >= dl {
+                            break;
+                        }
+                        let rem_ms = dl.saturating_duration_since(now).as_millis();
+                        let clamped = rem_ms.clamp(1, u128::from(libc::c_int::MAX as u32));
+                        clamped as libc::c_int
+                    }
+                    None => -1,
+                };
+
+                // Wait strictly OUTSIDE `self.inner` mutex so other threads can
+                // concurrently call `submit()`, `cancel()`, `accounting()`, or
+                // `shutdown()` without deadlocking.
+                let watcher_on = self.watcher_active.load(Ordering::Acquire);
+                let wake_raw = self.eventfds.wake_fd.as_raw_fd();
+                if watcher_on {
+                    let mut pfd = [libc::pollfd {
+                        fd: wake_raw,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    }];
+                    // SAFETY: `pfd` points to a valid 1-element `pollfd` array
+                    // referencing `wake_fd` owned by `self.eventfds`.
+                    let rc = unsafe { libc::poll(pfd.as_mut_ptr(), 1, poll_timeout_ms) };
+                    if rc < 0 {
+                        let err = io::Error::last_os_error();
+                        if err.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                    if rc == 0 {
+                        break;
+                    }
+                    if (pfd[0].revents & libc::POLLIN) != 0 {
+                        drain_eventfd(wake_raw);
+                    }
+                } else {
+                    let cqe_raw = self.eventfds.cqe_fd.as_raw_fd();
+                    let mut pfds = [
+                        libc::pollfd {
+                            fd: cqe_raw,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                        libc::pollfd {
+                            fd: wake_raw,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                    ];
+                    // SAFETY: `pfds` points to a valid 2-element `pollfd` array
+                    // referencing `cqe_fd` and `wake_fd` owned by `self.eventfds`.
+                    let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, poll_timeout_ms) };
+                    if rc < 0 {
+                        let err = io::Error::last_os_error();
+                        if err.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                    if rc == 0 {
+                        break;
+                    }
+                    if (pfds[0].revents & libc::POLLIN) != 0 {
+                        drain_eventfd(cqe_raw);
+                    }
+                    if (pfds[1].revents & libc::POLLIN) != 0 {
+                        drain_eventfd(wake_raw);
+                    }
+                }
+            }
+
+            if let Some(wake) = waker_to_fire {
+                wake();
+            }
+            Ok(total_reaped)
+        }
+
+        fn accounting(&self) -> CompletionAccountingSnapshot {
+            let (snapshot, waker) = {
                 let mut inner = self.inner.lock();
+                let waker = inner.drain_cqes();
+                let snapshot = CompletionAccountingSnapshot {
+                    capacity: inner.capacity,
+                    in_flight_operations: inner.count_active(),
+                    ready_completions: inner.ready.len(),
+                    held_buffers: inner.count_held_buffers(),
+                    submitted_total: inner.submitted_total,
+                    completed_total: inner.completed_total,
+                    cancelled_total: inner.cancelled_total,
+                    late_completions_ignored: inner.late_completions_ignored,
+                    queue_full_rejections: inner.queue_full_rejections,
+                    wake_notifications: inner.wake_notifications,
+                };
+                (snapshot, waker)
+            };
+            if let Some(wake) = waker {
+                wake();
+            }
+            snapshot
+        }
+
+        fn shutdown(&self) -> io::Result<CompletionShutdownReport> {
+            let (report, waker) = {
+                let mut inner = self.inner.lock();
+                inner.shutting_down = true;
                 let mut waker = inner.drain_cqes();
 
-                if inner.ready.is_empty() && inner.count_in_flight() > 0 {
-                    match timeout {
-                        Some(dur) if dur.is_zero() => {}
-                        Some(dur) => {
-                            let ts = types::Timespec::new()
-                                .sec(dur.as_secs())
-                                .nsec(dur.subsec_nanos());
-                            let args = types::SubmitArgs::new().timespec(&ts);
-                            match inner.ring.submitter().submit_with_args(1, &args) {
-                                Ok(_) => {}
-                                Err(err)
-                                    if matches!(
-                                        err.raw_os_error(),
-                                        Some(libc::ETIME | libc::EINTR)
-                                    ) => {}
-                                Err(err) => return Err(err),
+                #[cfg(any(test, feature = "test-internals"))]
+                let withhold_cancel = inner.withhold_teardown_cancel;
+                #[cfg(not(any(test, feature = "test-internals")))]
+                let withhold_cancel = false;
+
+                if !withhold_cancel {
+                    for slot in &mut inner.slots {
+                        match &mut slot.state {
+                            UringSlotState::Queued {
+                                cancel_requested, ..
                             }
-                            if let Some(w) = inner.drain_cqes() {
-                                waker = Some(w);
-                            }
+                            | UringSlotState::InFlight {
+                                cancel_requested, ..
+                            } => *cancel_requested = true,
+                            _ => {}
                         }
-                        None => {
-                            inner.ring.submit_and_wait(1)?;
-                            if let Some(w) = inner.drain_cqes() {
-                                waker = Some(w);
-                            }
-                        }
+                    }
+                    let _ = inner.flush_submissions();
+                }
+
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while inner.count_active() > 0 && Instant::now() < deadline {
+                    if !withhold_cancel {
+                        let _ = inner.push_pending_cancel_sqes();
+                    }
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    let slice = remaining.min(Duration::from_millis(50));
+                    let ts = types::Timespec::new()
+                        .sec(slice.as_secs())
+                        .nsec(slice.subsec_nanos());
+                    let args = types::SubmitArgs::new().timespec(&ts);
+                    let _ = inner.ring.submitter().submit_with_args(1, &args);
+                    if let Some(w) = inner.drain_cqes() {
+                        waker = Some(w);
                     }
                 }
 
-                let mut reaped = 0;
-                while reaped < max_events {
-                    let Some(event) = inner.ready.pop_front() else {
-                        break;
-                    };
+                let mut drained_events = Vec::new();
+                while let Some(event) = inner.ready.pop_front() {
                     let slot_idx = event.id.slot();
                     if let Some(slot) = inner.slots.get_mut(slot_idx as usize)
                         && slot.generation == event.id.generation()
@@ -1459,88 +2062,23 @@ mod io_uring_completion {
                         slot.generation = next_generation(slot.generation);
                         inner.free_slots.push_back(slot_idx);
                     }
-                    out.push(event);
-                    reaped += 1;
+                    drained_events.push(event);
                 }
-                (reaped, waker)
+
+                let report = CompletionShutdownReport {
+                    outstanding_operations: inner.count_active() + inner.ready.len(),
+                    outstanding_buffers: inner.count_held_buffers(),
+                    drained_events,
+                    late_completions_ignored: inner.late_completions_ignored,
+                };
+                (report, waker)
             };
+
+            signal_eventfd(self.eventfds.wake_fd.as_raw_fd());
             if let Some(wake) = waker {
                 wake();
             }
-            Ok(reaped)
-        }
-
-        fn accounting(&self) -> CompletionAccountingSnapshot {
-            let mut inner = self.inner.lock();
-            let _ = inner.drain_cqes();
-            CompletionAccountingSnapshot {
-                capacity: inner.capacity,
-                in_flight_operations: inner.count_in_flight(),
-                ready_completions: inner.ready.len(),
-                held_buffers: inner.count_held_buffers(),
-                submitted_total: inner.submitted_total,
-                completed_total: inner.completed_total,
-                cancelled_total: inner.cancelled_total,
-                late_completions_ignored: inner.late_completions_ignored,
-                queue_full_rejections: inner.queue_full_rejections,
-                wake_notifications: inner.wake_notifications,
-            }
-        }
-
-        fn shutdown(&self) -> io::Result<CompletionShutdownReport> {
-            let mut inner = self.inner.lock();
-            inner.shutting_down = true;
-            let _ = inner.drain_cqes();
-
-            // Submit AsyncCancel for all still-in-flight operations and wait for
-            // every kernel CQE so zero buffers remain pinned by the kernel.
-            let in_flight: Vec<CompletionOpId> = inner
-                .slots
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, slot)| {
-                    matches!(slot.state, UringSlotState::InFlight { .. })
-                        .then_some(CompletionOpId::new(idx as u32, slot.generation))
-                })
-                .collect();
-
-            for id in in_flight {
-                let cancel_sqe = opcode::AsyncCancel::new(id.to_user_data())
-                    .build()
-                    .user_data(INTERNAL_CANCEL_USER_DATA);
-                // SAFETY: `AsyncCancel` carries no buffer pointer.
-                let _ = unsafe { inner.ring.submission().push(&cancel_sqe) };
-            }
-            let _ = inner.ring.submit();
-
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while inner.count_in_flight() > 0 && Instant::now() < deadline {
-                let ts = types::Timespec::new().sec(0).nsec(50_000_000);
-                let args = types::SubmitArgs::new().timespec(&ts);
-                let _ = inner.ring.submitter().submit_with_args(1, &args);
-                let _ = inner.drain_cqes();
-            }
-
-            let mut drained_events = Vec::new();
-            while let Some(event) = inner.ready.pop_front() {
-                let slot_idx = event.id.slot();
-                if let Some(slot) = inner.slots.get_mut(slot_idx as usize)
-                    && slot.generation == event.id.generation()
-                    && matches!(slot.state, UringSlotState::ReadyNotReaped)
-                {
-                    slot.state = UringSlotState::Vacant;
-                    slot.generation = next_generation(slot.generation);
-                    inner.free_slots.push_back(slot_idx);
-                }
-                drained_events.push(event);
-            }
-
-            Ok(CompletionShutdownReport {
-                outstanding_operations: inner.count_in_flight() + inner.ready.len(),
-                outstanding_buffers: inner.count_held_buffers(),
-                drained_events,
-                late_completions_ignored: inner.late_completions_ignored,
-            })
+            Ok(report)
         }
     }
 }

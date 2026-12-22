@@ -149,7 +149,7 @@ pub use completion::{
     CompletionAccountingSnapshot, CompletionBuffer, CompletionCancelOutcome, CompletionEvent,
     CompletionOp, CompletionOpId, CompletionOutcome, CompletionPumpWaker, CompletionReactor,
     CompletionShutdownReport, CompletionSubmitError, CompletionSubmitErrorKind,
-    HostCompletionReactor, HostPendingOpKind, HostPendingSubmission,
+    HostCompletionReactor, HostPendingOpKind, HostPendingSubmission, leaked_completion_buffers,
 };
 pub use interest::Interest;
 #[cfg(feature = "full-runtime")]

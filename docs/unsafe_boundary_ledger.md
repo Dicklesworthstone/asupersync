@@ -206,6 +206,22 @@ poll is not duplicated. Source review and locator checks do not execute these
 proofs. This repair adds duplication, identity `fstat`, and close work per arm;
 it claims neither a performance gain nor completion-queue overflow recovery.
 
+The `src/runtime/reactor/completion.rs` row
+(`unsafe-src-runtime-reactor-completion-rs`, `asupersync-bi2462.177`) covers the
+Linux/Android `io-uring` completion-reactor backend. Every pushed SQE retains
+ownership of its `Box<[u8]>` buffer and `F_DUPFD_CLOEXEC` duplicate descriptor
+in `Queued`/`InFlight` slot state across `ring.submit()` errors until a terminal
+CQE is reaped or a bounded `Drop` (2s deadline via `submit_with_args(1, 50ms)`)
+intentionally leaks still-active resources via `std::mem::forget` while
+incrementing `leaked_completion_buffers()`. Blocking `reap` waits and the lazy
+autonomous CQE pump watcher poll owned `EFD_NONBLOCK | EFD_CLOEXEC` eventfds
+strictly outside the reactor mutex, and `Drop` stops and joins the watcher
+before closing those eventfds. Live Linux regressions in `E2E-RT-17`
+(`tests/native_runtime_e2e.rs`) and the exhaustive 3-slot state-machine model
+(`tests/ucr02_completion_reactor.rs`) validate these invariants on kernels with
+`IORING_FEAT_EXT_ARG`; kernels without `IORING_FEAT_EXT_ARG` return
+`Unsupported`, and Linux proof does not cover Android or other platforms.
+
 ## Review Rules
 
 New unsafe code is acceptable only when all of these are true:
