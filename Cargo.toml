@@ -264,8 +264,9 @@ slim-runtime-profile = ["runtime-core", "native-runtime"]
 desktop-runtime-profile = ["runtime-core", "native-runtime", "process", "service-protocols"]
 # Canonical wasm browser profiles (FP-BR-* in the wasm build plan).
 # runtime-core is part of every profile so a consumer can select only the
-# profile under default-features = false. native-runtime stays out: it is
-# forbidden on wasm32 at src/lib.rs.
+# profile under default-features = false. Native OS dependencies stay excluded
+# on wasm32 via target-gated dependency tables and build.rs emits the
+# native-runtime cfg only on non-wasm32 targets.
 wasm-browser-dev = ["wasm-runtime", "browser-io", "runtime-core"]
 wasm-browser-prod = ["wasm-runtime", "browser-io", "runtime-core"]
 wasm-browser-deterministic = ["wasm-runtime", "deterministic-mode", "browser-trace", "runtime-core"]

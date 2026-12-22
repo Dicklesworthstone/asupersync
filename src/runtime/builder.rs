@@ -360,7 +360,7 @@ impl DeadlineMonitorHostService {
 ///
 /// Returns `true` only when the full interval elapsed and the caller should
 /// perform a scan. A shutdown signal or sender disconnect terminates the loop.
-#[cfg_attr(target_arch = "wasm32", expect(dead_code))]
+#[cfg_attr(not(feature = "native-runtime"), allow(dead_code))]
 fn wait_for_deadline_monitor_tick(
     shutdown: &std::sync::mpsc::Receiver<()>,
     check_interval: Duration,
@@ -9188,7 +9188,7 @@ impl RuntimeInner {
         }
     }
 
-    #[cfg_attr(target_arch = "wasm32", expect(dead_code))]
+    #[cfg_attr(not(feature = "native-runtime"), allow(dead_code))]
     fn finish_teardown_with_spawner(
         teardown: impl FnOnce() + Send + 'static,
         mut spawn: impl FnMut(Box<dyn FnOnce() + Send + 'static>) -> io::Result<()>,

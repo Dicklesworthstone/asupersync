@@ -973,7 +973,12 @@ where T: AsyncRead + AsyncWrite + Unpin,
                         self.check_owner(task)?;
                         return Poll::Ready(Err(closed_error()));
                     }
-                    Poll::Pending => {}
+                    Poll::Pending => {
+                        // Re-check session close after registering the receive
+                        // waker so a close() that landed between the earlier
+                        // seal_input() and poll_recv() cannot park the driver.
+                        self.seal_input();
+                    }
                 }
             }
 

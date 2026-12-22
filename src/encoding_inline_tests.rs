@@ -730,3 +730,31 @@ fn owned_encoding_retains_validation_and_pool_failure_boundaries() {
     ));
     assert_eq!(exhausted.stats().source_symbols, 1);
 }
+
+#[test]
+fn single_block_repair_encoder_matches_range_across_strided_esis() {
+    let object = ObjectId::new_for_test(105);
+    let data: Vec<u8> = (0..1024usize).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+    let cfg = test_config(64, 1024, 1.5);
+    let mut pipeline = EncodingPipeline::new(cfg.clone(), SymbolPool::new(PoolConfig::default()));
+    let expected: Vec<Symbol> = pipeline
+        .encode_single_block_repair_range(object, 3, &data, 0, 12)
+        .map(|res| res.expect("range repair").symbol().clone())
+        .collect();
+    let k = 16u32; // 1024 / 64
+
+    let cached_pipeline = EncodingPipeline::new(cfg, SymbolPool::new(PoolConfig::default()));
+    let encoder = cached_pipeline
+        .single_block_repair_encoder(object, 3, &data)
+        .expect("single-block repair encoder");
+
+    // Positive: strided multi-donor repair ESIs match range encoding bit-for-bit.
+    for offset in [0u32, 1, 3, 6, 9, 11] {
+        let sym = encoder.emit_repair(k + offset).expect("emit cached repair");
+        assert_eq!(sym, expected[offset as usize]);
+    }
+
+    // Negative: source ESI (< K) is rejected cleanly.
+    let err = encoder.emit_repair(k - 1).unwrap_err();
+    assert!(matches!(err, EncodingError::InvalidConfig { .. }));
+}

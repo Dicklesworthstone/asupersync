@@ -339,14 +339,18 @@ fn cx_struct_uses_arc_for_per_task_shared_state() {
     // so it survives thread migration intact.
     let source = read("src/cx/cx.rs");
 
-    let suspect_field_patterns = ["inner: Arc<", "observability: Arc<", "handles: Arc<"];
+    let suspect_field_patterns = [
+        "inner: Arc<",
+        "handles: Arc<",
+        "state: std::sync::OnceLock<Arc<crate::sync::pl::RwLock<ObservabilityState>>>,",
+    ];
     for pat in &suspect_field_patterns {
         assert!(
             source.contains(pat),
-            "REGRESSION: Cx field starting with `{pat}` is \
+            "REGRESSION: Cx shared state pattern `{pat}` is \
              gone. Cx state is no longer Arc-wrapped — \
-             tasks migrating across threads may not \
-             preserve cancel state, observability, or \
+             tasks migrating across threads or cloned via Arc::make_mut \
+             may not preserve cancel state, observability, or \
              handle references.",
         );
     }

@@ -105,6 +105,14 @@ impl DiagnosticContext {
         self
     }
 
+    /// Sets the parent span ID (internal use for lazy child span inheritance).
+    #[inline]
+    #[must_use]
+    pub(crate) fn with_parent_span_id(mut self, id: SpanId) -> Self {
+        self.parent_span_id = Some(id);
+        self
+    }
+
     /// Sets the max completed spans config (internal use).
     #[inline]
     #[must_use]

@@ -81,8 +81,7 @@ impl DeadlineCompletionState {
 }
 
 #[derive(Debug)]
-// Only the native monitor consumes completion records in a background thread.
-#[cfg_attr(target_arch = "wasm32", expect(dead_code))]
+#[cfg_attr(not(feature = "native-runtime"), allow(dead_code))]
 struct DeadlineCompletion {
     task_id: TaskId,
     task_type: Option<String>,
@@ -113,13 +112,12 @@ pub(crate) struct DeadlineCompletionQueue {
     callback_panics: AtomicU64,
 }
 
+#[cfg_attr(not(feature = "native-runtime"), allow(dead_code))]
 impl DeadlineCompletionQueue {
-    #[cfg_attr(target_arch = "wasm32", expect(dead_code))]
     pub(crate) fn new() -> Self {
         Self::with_capacity(MAX_QUEUED_DEADLINE_COMPLETIONS)
     }
 
-    #[cfg_attr(target_arch = "wasm32", expect(dead_code))]
     fn with_capacity(capacity: usize) -> Self {
         Self {
             inner: crate::sync::pl::Mutex::new(DeadlineCompletionQueueState::default()),
@@ -130,7 +128,6 @@ impl DeadlineCompletionQueue {
 
     /// Called while the snapshot still owns its task-table guard. A completion
     /// cannot retire that same record before this shared witness is registered.
-    #[cfg_attr(target_arch = "wasm32", expect(dead_code))]
     pub(crate) fn observe_task(&self, task_id: TaskId) -> Arc<DeadlineCompletionState> {
         let mut inner = self.inner.lock();
         Arc::clone(inner.tracked.entry(task_id).or_default())
@@ -157,7 +154,6 @@ impl DeadlineCompletionQueue {
         }
     }
 
-    #[cfg_attr(target_arch = "wasm32", expect(dead_code))]
     fn take(&self, close: bool) -> VecDeque<DeadlineCompletion> {
         let mut inner = self.inner.lock();
         if close {
@@ -167,7 +163,6 @@ impl DeadlineCompletionQueue {
         std::mem::take(&mut inner.completions)
     }
 
-    #[cfg_attr(target_arch = "wasm32", expect(dead_code))]
     fn processed(&self) {
         let mut inner = self.inner.lock();
         inner.processed = inner.processed.saturating_add(1);
@@ -470,7 +465,7 @@ impl DeadlineTaskSnapshot {
         }
     }
 
-    #[cfg_attr(target_arch = "wasm32", expect(dead_code))]
+    #[cfg_attr(not(feature = "native-runtime"), allow(dead_code))]
     pub(crate) fn for_native_monitor(
         task: &TaskRecord,
         completions: &DeadlineCompletionQueue,
@@ -559,14 +554,14 @@ impl DeadlineMonitor {
         self.metrics_provider = Some(provider);
     }
 
-    #[cfg_attr(target_arch = "wasm32", expect(dead_code))]
+    #[cfg_attr(not(feature = "native-runtime"), allow(dead_code))]
     pub(crate) fn attach_native_completions(&mut self, queue: Arc<DeadlineCompletionQueue>) {
         self.native_completions = Some(queue);
     }
 
     /// Consume a bounded batch without holding either queue or runtime locks.
     /// Closing atomically seals the queue and takes every accepted observation.
-    #[cfg_attr(target_arch = "wasm32", expect(dead_code))]
+    #[cfg_attr(not(feature = "native-runtime"), allow(dead_code))]
     pub(crate) fn drain_native_completions(&mut self, close: bool) {
         let Some(queue) = self.native_completions.clone() else {
             return;

@@ -1421,7 +1421,7 @@ pub(crate) fn cancel_local_spawns_for_mailbox(mailbox: &Arc<SpawnMailbox>) {
 /// requests before worker teardown finishes. The TLS lane also resolves any
 /// leftovers at actual thread exit, including requests retained across native
 /// host pump turns that have no enclosing worker loop.
-#[cfg_attr(target_arch = "wasm32", expect(dead_code))]
+#[cfg_attr(not(feature = "native-runtime"), allow(dead_code))]
 pub(crate) struct CancelLocalSpawnsOnExit(pub(crate) Arc<SpawnMailbox>);
 
 impl Drop for CancelLocalSpawnsOnExit {

@@ -263,6 +263,43 @@ impl EncodingPipeline {
         self.encode_single_block_internal(object_id, sbn, data, Some(repair_count))
     }
 
+    /// Builds a reusable single-block repair encoder so strided/multi-donor
+    /// repair emissions pay the `SystematicEncoder` setup cost once per block
+    /// instead of once per repair symbol.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn single_block_repair_encoder(
+        &self,
+        object_id: ObjectId,
+        sbn: u8,
+        data: &[u8],
+    ) -> Result<SingleBlockRepairEncoder, EncodingError> {
+        let (blocks, symbol_size) = self.plan_single_block(sbn, data)?;
+        let block = blocks.into_iter().next().ok_or_else(|| {
+            EncodingError::InvalidConfig {
+                reason: "cannot build single-block repair encoder for empty block".to_string(),
+            }
+        })?;
+        if block.k == 0 {
+            return Err(EncodingError::InvalidConfig {
+                reason: "cannot build single-block repair encoder for K=0 block".to_string(),
+            });
+        }
+        let source_symbols = build_source_symbols(data, &block, symbol_size);
+        let seed = seed_for_block(object_id, block.sbn);
+        let encoder = SystematicEncoder::new(&source_symbols, symbol_size, seed).ok_or_else(
+            || EncodingError::ComputationFailed {
+                details: "systematic encoder failed: singular constraint matrix".to_string(),
+            },
+        )?;
+        Ok(SingleBlockRepairEncoder {
+            object_id,
+            sbn: block.sbn,
+            symbol_size,
+            k: block.k,
+            encoder,
+        })
+    }
+
     /// Encodes only repair symbols for one source block.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn encode_single_block_repair_range<'a>(
@@ -707,6 +744,46 @@ impl EncodingCursor {
             .systematic_encoder
             .as_ref()
             .expect("systematic encoder must be initialized"))
+    }
+}
+
+/// Reusable single-block RaptorQ repair encoder that amortizes
+/// [`SystematicEncoder::new`] across arbitrary (including strided multi-donor)
+/// repair ESIs within the same source block.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) struct SingleBlockRepairEncoder {
+    object_id: ObjectId,
+    sbn: u8,
+    symbol_size: usize,
+    k: usize,
+    encoder: SystematicEncoder,
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+impl SingleBlockRepairEncoder {
+    /// Emits the repair symbol at `esi` (`esi >= k`) for this block.
+    pub(crate) fn emit_repair(&self, esi: u32) -> Result<Symbol, EncodingError> {
+        let k_u32 = u32::try_from(self.k).unwrap_or(u32::MAX);
+        if esi < k_u32 {
+            return Err(EncodingError::InvalidConfig {
+                reason: format!("repair ESI {esi} must be >= K ({})", self.k),
+            });
+        }
+        let repair = self.encoder.repair_symbol(esi);
+        if repair.len() != self.symbol_size {
+            return Err(EncodingError::ComputationFailed {
+                details: format!(
+                    "systematic repair symbol size mismatch: expected {}, got {}",
+                    self.symbol_size,
+                    repair.len()
+                ),
+            });
+        }
+        Ok(Symbol::new(
+            SymbolId::new(self.object_id, self.sbn, esi),
+            repair,
+            SymbolKind::Repair,
+        ))
     }
 }
 

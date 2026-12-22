@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 #[cfg(not(target_arch = "wasm32"))]
 static START_TIME: OnceLock<Instant> = OnceLock::new();
-#[cfg_attr(target_arch = "wasm32", expect(dead_code))]
+#[cfg_attr(not(feature = "native-runtime"), allow(dead_code))]
 const CUSTOM_TIME_GETTER_POLL_INTERVAL: Duration = Duration::from_millis(1);
 
 /// Returns the canonical process epoch shared by every wall-clock-based time
@@ -215,7 +215,7 @@ fn is_global_fallback_driver(handle: &TimerDriverHandle) -> bool {
 /// a one-time WARN so the fallback shows up in logs instead of running silently,
 /// matching the established `br-asupersync-9nn568` fallback-warn idiom in
 /// `runtime::scheduler::three_lane`.
-#[cfg_attr(target_arch = "wasm32", expect(dead_code))]
+#[cfg_attr(not(feature = "native-runtime"), allow(dead_code))]
 static FALLBACK_TIMER_WARNED: AtomicBool = AtomicBool::new(false);
 
 /// Returns `true` exactly once for a given flag — the first caller observes the
@@ -224,7 +224,7 @@ static FALLBACK_TIMER_WARNED: AtomicBool = AtomicBool::new(false);
 /// local flag without depending on process-global state or a `tracing`
 /// subscriber.
 #[inline]
-#[cfg_attr(target_arch = "wasm32", expect(dead_code))]
+#[cfg_attr(not(feature = "native-runtime"), allow(dead_code))]
 fn claim_first_call(flag: &AtomicBool) -> bool {
     !flag.swap(true, Ordering::Relaxed)
 }
@@ -234,7 +234,7 @@ fn claim_first_call(flag: &AtomicBool) -> bool {
 /// Called when a `Sleep` is polled with neither a bound nor an ambient (`Cx`)
 /// timer driver and routes through the process-global shared fallback timer.
 #[inline]
-#[cfg_attr(target_arch = "wasm32", expect(dead_code))]
+#[cfg_attr(not(feature = "native-runtime"), allow(dead_code))]
 fn warn_missing_timer_driver_once() {
     if claim_first_call(&FALLBACK_TIMER_WARNED) {
         crate::tracing_compat::warn!(
@@ -1313,7 +1313,7 @@ impl Drop for Sleep {
 }
 
 #[inline]
-#[cfg_attr(target_arch = "wasm32", expect(dead_code))]
+#[cfg_attr(not(feature = "native-runtime"), allow(dead_code))]
 fn fallback_waker_for_completion(
     current: Option<&Arc<AtomicBool>>,
     registration: &Arc<AtomicBool>,

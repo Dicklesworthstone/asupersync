@@ -678,16 +678,16 @@ pub(crate) struct LazyObligationAdmission {
 
 impl Clone for LazyObligationAdmission {
     fn clone(&self) -> Self {
-        let materialized = std::sync::OnceLock::new();
-        if let Some(handle) = self.materialized.get() {
-            let _ = materialized.set(Arc::clone(handle));
-        }
-        Self {
-            target: self.target.clone(),
-            holder: self.holder,
-            cleanup_task: self.cleanup_task,
-            live: AtomicBool::new(self.live.load(Ordering::Acquire)),
-            materialized,
+        if let Some(handle) = self.materialize() {
+            Self::from_handle(Arc::clone(handle))
+        } else {
+            Self {
+                target: None,
+                holder: self.holder,
+                cleanup_task: self.cleanup_task,
+                live: AtomicBool::new(false),
+                materialized: std::sync::OnceLock::new(),
+            }
         }
     }
 }
@@ -728,6 +728,9 @@ impl LazyObligationAdmission {
     #[inline]
     pub(crate) fn revoke(&self) {
         self.live.store(false, Ordering::SeqCst);
+        // Pair with the SeqCst fence in `materialize` so an Acquire/Release
+        // OnceLock publication cannot be missed after `live` becomes false.
+        std::sync::atomic::fence(Ordering::SeqCst);
         if let Some(handle) = self.materialized.get() {
             handle.revoke();
         }
@@ -755,6 +758,9 @@ impl LazyObligationAdmission {
                 .expect("unmaterialized LazyObligationAdmission carries a RegionObligationTarget");
             Arc::new(target.make_handle(self.holder, self.cleanup_task))
         });
+        // Establish total ordering with `revoke()`'s store + SeqCst fence so
+        // either `revoke()` observes this handle or we observe `live == false`.
+        std::sync::atomic::fence(Ordering::SeqCst);
         if !self.live.load(Ordering::SeqCst) {
             handle.revoke();
             return None;
