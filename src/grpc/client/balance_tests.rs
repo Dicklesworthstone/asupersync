@@ -1431,7 +1431,6 @@ fn returned_stream_keeps_the_deadline_captured_before_its_codec_factory() {
 // classifier. Explicit HTTP/2 non-processing signals must still permit retry.
 mod pooled_replay {
     use super::*;
-    use crate::codec::Decoder as _;
     use crate::grpc::client::{NativeH2Conn, NativeH2Io, NativeH2TestIo, lock_unpoisoned};
     use crate::http::h2::ErrorCode;
     use crate::http::h2::frame::{Frame, GoAwayFrame, RstStreamFrame, Setting, SettingsFrame};

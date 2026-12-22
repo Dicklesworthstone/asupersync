@@ -279,7 +279,11 @@ mod native_streaming_owner {
                             triggered = true;
                             if deadline {
                                 clock.advance_to(owner_deadline.unwrap());
-                                timer.process_timers();
+                                // The live owner runtime shares this timer driver and may fire
+                                // the expired deadline concurrently as soon as the virtual clock
+                                // advances; either this manual pump or the runtime must deliver
+                                // the wakeup verified below.
+                                let _ = timer.process_timers();
                             } else {
                                 owner.cancel_with_reason(CancelReason::user("stop parked extraction"));
                             }

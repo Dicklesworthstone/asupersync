@@ -281,7 +281,7 @@ fn http_readiness_timeout_drops_incomplete_response_and_withholds_route() {
         let mut refresh = Box::pin(health.refresh(&cx));
         until_received(refresh.as_mut(), &received).await;
         clock.advance(2_000_000_000);
-        timer.process_timers();
+        assert!(timer.process_timers() > 0);
         let report = refresh.await.unwrap();
         assert_eq!((report.probed, report.timed_out, report.healthy), (1, 1, 0));
         assert!(health.endpoints().is_empty());
@@ -372,7 +372,7 @@ fn http_readiness_direct_probe_deadline_wakes_parked_response() {
         assert!(pending.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
         let before = wake.0.load(Ordering::SeqCst);
         clock.advance(2_000_000_000);
-        timer.process_timers();
+        assert!(timer.process_timers() > 0);
         assert!(wake.0.load(Ordering::SeqCst) > before, "deadline did not wake the parked probe");
         assert_eq!(pending.await, ProbeOutcome::Unhealthy);
         assert_eq!(timer.pending_count(), 0);

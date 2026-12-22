@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 //! Loopback e2e for transfer progress reporting (b0k8qo.11.5 / J5).
 //!
 //! A real ATP-over-TCP transfer must drive `send_path_filtered`'s progress

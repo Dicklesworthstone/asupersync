@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 //! Metadata-fidelity gate for the ATP-over-TCP transport (J1,
 //! `asupersync-arq-quic-epic-b0k8qo.11.1`).
 //!

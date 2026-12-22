@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 //! Loopback e2e for rsync-parity selective sync over real ATP-over-TCP:
 //! include/exclude filters on the sender (b0k8qo.11.4 / J4) and `--delete`
 //! mirroring on the receiver (b0k8qo.11.3 / J3).

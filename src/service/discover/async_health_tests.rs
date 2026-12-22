@@ -337,13 +337,13 @@ fn probe_timeout_wakes_without_socket_progress_and_starts_on_admission() {
     let mut refresh = Box::pin(health.refresh(&cx));
     assert!(refresh.as_mut().poll(&mut task).is_pending());
     clock.advance(3_000_000_000);
-    cx.timer_driver().unwrap().process_timers();
+    assert!(cx.timer_driver().unwrap().process_timers() > 0);
     assert!(wake.0.load(Ordering::SeqCst) > 0);
     assert!(refresh.as_mut().poll(&mut task).is_pending());
     assert_eq!(gates.started.load(Ordering::SeqCst), 2);
     assert_eq!(gates.dropped.load(Ordering::SeqCst), 1);
     clock.advance(3_000_000_000);
-    cx.timer_driver().unwrap().process_timers();
+    assert!(cx.timer_driver().unwrap().process_timers() > 0);
     assert!(matches!(refresh.as_mut().poll(&mut task), Poll::Ready(Ok(AsyncHealthRefresh { probed: 2, timed_out: 2, healthy: 0, .. }))));
     drop(refresh);
     assert_eq!(health.endpoint_health(&1).unwrap().next_probe_at, Some(Time::from_secs(15)));
@@ -489,7 +489,7 @@ fn expired_waiter_cannot_release_another_refresh_or_start_a_probe() {
     assert!(leader.as_mut().poll(&mut task).is_pending());
     assert!(waiting.as_mut().poll(&mut task).is_pending());
     clock.advance(1_000_000_000);
-    cx.timer_driver().unwrap().process_timers();
+    assert!(cx.timer_driver().unwrap().process_timers() > 0);
     assert!(wake.0.load(Ordering::SeqCst) > 0);
     assert!(matches!(waiting.as_mut().poll(&mut task), Poll::Ready(Err(AsyncHealthDiscoveryError::Cancelled))));
     drop(waiting);

@@ -1,11 +1,14 @@
 use super::*;
 use crate::bytes::BytesMut;
 use crate::codec::Decoder;
+use crate::http::h2::connection::CLIENT_PREFACE;
 use crate::http::h2::frame::{GoAwayFrame, SettingsFrame};
-use crate::http::h2::Setting;
+use crate::http::h2::{Connection, FrameCodec, Setting, Settings};
 use crate::io::ReadBuf;
+use crate::time::TimerDriverHandle;
+use crate::types::Time;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::task::Wake;
+use std::task::{Wake, Waker};
 
 #[derive(Default)]
 struct WakeCount(AtomicUsize);
@@ -386,7 +389,8 @@ fn request_deadline_wakes_driver_without_repolling_the_request() {
     let wake = Arc::new(WakeCount::default()); let waker = Waker::from(Arc::clone(&wake));
     assert!(driver.as_mut().poll(&mut Context::from_waker(&waker)).is_pending()); peer.collect();
     let before = wake.0.load(Ordering::SeqCst);
-    clock.advance(10); timer.process_timers();
+    clock.advance(10);
+    assert!(timer.process_timers() > 0);
     assert!(wake.0.load(Ordering::SeqCst) > before);
     turn(&mut driver); peer.collect(); assert!(peer.reset(1));
     assert!(matches!(ready(timed), Err(Http2ClientError::DeadlineExceeded)));
@@ -412,7 +416,8 @@ fn closing_session_bounds_a_parked_transport_shutdown() {
     assert!(driver.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
     assert!(peer.wire.lock().shutdowns > 0);
     let before = wake.0.load(Ordering::SeqCst);
-    clock.advance(10); timer.process_timers();
+    clock.advance(10);
+    assert!(timer.process_timers() > 0);
     assert!(wake.0.load(Ordering::SeqCst) > before);
     assert!(matches!(poll(driver.as_mut()), Poll::Ready(Err(Http2ClientError::DeadlineExceeded))));
     assert_eq!(peer.wire.lock().drops, 1);
@@ -682,7 +687,8 @@ mod streaming {
         let wake = Arc::new(WakeCount::default()); let waker = Waker::from(Arc::clone(&wake));
         assert!(driver.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
         let before = wake.0.load(Ordering::SeqCst);
-        clock.advance(10); timer.process_timers();
+        clock.advance(10);
+        assert!(timer.process_timers() > 0);
         assert!(wake.0.load(Ordering::SeqCst) > before);
         turn(&mut driver); peer.collect(); assert!(peer.reset(1));
         assert!(matches!(next(&mut response.body), Poll::Ready(Some(Err(Http2ClientError::DeadlineExceeded)))));

@@ -713,7 +713,7 @@ fn upload_errors_cancel_and_deadlines_reset_only_the_owning_stream() {
                     }
                     Fault::Deadline => {
                         clock.advance(10);
-                        timer.process_timers();
+                        assert!(timer.process_timers() > 0);
                         Code::DeadlineExceeded
                     }
                     Fault::ProducerDeadline => {

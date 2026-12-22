@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 #![allow(missing_docs)]
 //! br-asupersync-vu86e3 — wire-format regression test for JetStream
 //! durable-consumer create + pull semantics.

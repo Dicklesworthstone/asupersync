@@ -6957,8 +6957,15 @@ fn released_local_spawn_credit_resumes_lab_region_cleanup() {
     use crate::runtime::spawn_mailbox::RegionCommand;
 
     let mut lab = LabRuntime::new(LabConfig::new(0x0053_5001).max_steps(128));
-    let closing = lab.state.create_root_region(Budget::INFINITE);
-    let untouched = lab.state.create_root_region(Budget::INFINITE);
+    let root = lab.state.create_root_region(Budget::INFINITE);
+    let closing = lab
+        .state
+        .create_child_region(root, Budget::INFINITE)
+        .expect("mint closing child region");
+    let untouched = lab
+        .state
+        .create_child_region(root, Budget::INFINITE)
+        .expect("mint untouched child region");
     let pending = lab.state.region(closing).unwrap().pending_spawn_handle();
     let reservation = pending.reserve();
     let finalized = Arc::new(Mutex::new(Vec::new()));
@@ -6992,6 +6999,7 @@ fn released_local_spawn_credit_resumes_lab_region_cleanup() {
     assert!(lab.run_until_idle() < 128);
     assert_eq!(*finalized.lock(), ["closed"]);
     lab.state.close_region_command(untouched, &CancelReason::shutdown());
+    lab.state.close_region_command(root, &CancelReason::shutdown());
     assert!(lab.run_until_idle() < 128);
     assert_eq!(lab.state.live_task_count(), 0);
     assert_eq!(lab.state.pending_obligation_count(), 0);

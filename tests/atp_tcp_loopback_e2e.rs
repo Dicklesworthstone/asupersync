@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 //! End-to-end gate for the real ATP-over-TCP transport (`asupersync-qk02uw`).
 //!
 //! Two independent runtimes (mirroring two processes) move a real file and a

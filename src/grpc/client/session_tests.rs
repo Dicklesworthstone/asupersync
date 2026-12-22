@@ -2,7 +2,6 @@
 //! br-asupersync-server-stack-hardening-eeexl1 / C14.3.
 
 use super::*;
-use crate::codec::Decoder as _;
 use crate::http::h2::{
     ErrorCode, FrameCodec, Http2Client, Http2SessionConfig, Http2SessionDriver, Settings,
 };
@@ -1267,7 +1266,7 @@ mod server_streaming {
                         Stop::OwnerCancel | Stop::Deadline => {
                             let expected = if matches!(stop, Stop::Deadline) {
                                 clock.advance(10);
-                                timer.process_timers();
+                                assert!(timer.process_timers() > 0);
                                 Code::DeadlineExceeded
                             } else {
                                 let cancelled = cx.clone();
@@ -1694,7 +1693,7 @@ fn shared_unary_virtual_deadline_resets_only_the_observed_rpc() {
             let expire = async {
                 assert_eq!(observed.recv(&owner).await.unwrap(), 1);
                 clock.advance(10);
-                timer.process_timers();
+                assert!(timer.process_timers() > 0);
             };
             let (first, (second, ())) = drive(
                 &mut driver,
@@ -1776,7 +1775,7 @@ fn shared_unary_deadline_includes_local_admission_and_queued_stream_wait() {
             let advance = async {
                 observed.recv(&owner).await.unwrap();
                 clock.advance(10);
-                timer.process_timers();
+                assert!(timer.process_timers() > 0);
             };
             let (first, ((), ())) = drive(
                 &mut driver,

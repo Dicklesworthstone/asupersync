@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 //! Runnable security proof for ATP-over-TCP head-of-line DoS hardening
 //! (bead `asupersync-atp-transport-dos-hardening-abmj9q`, finding 1).
 //!

@@ -500,7 +500,7 @@ fn native_probe_timeout_retires_io_and_records_real_failure_backoff() {
         let mut refresh = Box::pin(health.refresh(&cx));
         observe_pending(refresh.as_mut(), &mut steps[0], &harness, None).await;
         clock.advance(3_000_000_000);
-        cx.timer_driver().unwrap().process_timers();
+        assert!(cx.timer_driver().unwrap().process_timers() > 0);
         let report = within(refresh.as_mut()).await.unwrap();
         drop(refresh);
         assert_eq!((report.probed, report.timed_out, report.healthy), (1, 1, 0));

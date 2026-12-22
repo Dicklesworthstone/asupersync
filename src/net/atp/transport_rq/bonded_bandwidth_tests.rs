@@ -42,7 +42,7 @@ fn drive_with_clock<F: Future>(
             return result;
         }
         clock.advance(1_000_000);
-        driver.process_timers();
+        let _ = driver.process_timers();
     }
     panic!("bonded send did not complete in five virtual seconds");
 }
@@ -496,14 +496,14 @@ fn bonded_datagram_cap_spans_udp_fanout_and_repair_pacer() {
     );
     let delay_ns = u64::try_from(source_bytes.len()).unwrap() * 1_000_000;
     clock.advance(delay_ns - 1);
-    driver.process_timers();
+    assert_eq!(driver.process_timers(), 0);
     assert!(send.as_mut().poll(&mut task).is_pending());
     assert_eq!(
         receivers[1].recv(&mut received).unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
     );
     clock.advance(1);
-    driver.process_timers();
+    assert!(driver.process_timers() > 0);
     assert!(matches!(send.as_mut().poll(&mut task), Poll::Ready(Ok(()))));
     drop(send);
 

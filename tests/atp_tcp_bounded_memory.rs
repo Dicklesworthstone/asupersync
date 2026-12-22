@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 //! Bounded-memory proof for the streaming ATP-over-TCP transport
 //! (`asupersync-qk02uw` / `asupersync-mixdaw`).
 //!
