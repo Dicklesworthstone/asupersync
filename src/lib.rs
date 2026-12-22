@@ -241,6 +241,7 @@ pub mod link;
 #[cfg(feature = "full-runtime")]
 pub mod migration;
 pub mod monitor;
+#[cfg(any(target_arch = "wasm32", feature = "native-runtime"))]
 pub mod net;
 pub mod obligation;
 pub mod observability;
@@ -321,6 +322,7 @@ pub mod messaging;
 // selecting `process` restores the complete module in that profile too.
 #[cfg(all(
     not(target_arch = "wasm32"),
+    feature = "native-runtime",
     any(not(feature = "slim-runtime-profile"), feature = "process")
 ))]
 pub mod process;

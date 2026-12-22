@@ -131,21 +131,25 @@ fn duration_to_nanos(duration: Duration) -> u64 {
 /// owns the standard wall-clock [`TimerDriver`](super::driver::TimerDriver) and
 /// services every off-`Cx` sleep through the same wheel the runtime uses. It is
 /// started lazily on the first off-`Cx` wall-clock sleep and never joined.
+#[cfg(feature = "native-runtime")]
 struct GlobalFallbackTimer {
     driver: TimerDriverHandle,
     pump: std::thread::Thread,
 }
 
+#[cfg(feature = "native-runtime")]
 static GLOBAL_FALLBACK: OnceLock<GlobalFallbackTimer> = OnceLock::new();
 
 /// Idle park used by the pump when no timers are pending. It only bounds how
 /// long the pump sleeps when the wheel is empty; an arriving timer unparks the
 /// pump immediately (see `arm` handling in `Sleep::poll`), so this does not
 /// delay any registered deadline.
+#[cfg(feature = "native-runtime")]
 const FALLBACK_PUMP_IDLE_PARK: Duration = Duration::from_millis(250);
 
 /// Returns the process-global shared fallback timer, starting its pump thread on
 /// first use.
+#[cfg(feature = "native-runtime")]
 fn global_fallback_timer() -> &'static GlobalFallbackTimer {
     GLOBAL_FALLBACK.get_or_init(|| {
         let driver = TimerDriverHandle::with_wall_clock();
@@ -169,6 +173,7 @@ fn global_fallback_timer() -> &'static GlobalFallbackTimer {
 /// deadline (or `FALLBACK_PUMP_IDLE_PARK` when the wheel is empty). A newly
 /// armed sleep unparks this thread, so the park is recomputed against the
 /// sooner deadline without busy-polling.
+#[cfg(feature = "native-runtime")]
 fn fallback_pump_loop(driver: &TimerDriverHandle) -> ! {
     loop {
         let _ = driver.process_timers();
@@ -190,6 +195,7 @@ fn fallback_pump_loop(driver: &TimerDriverHandle) -> ! {
 }
 
 /// Whether `handle` is the process-global shared fallback driver.
+#[cfg(feature = "native-runtime")]
 #[inline]
 fn is_global_fallback_driver(handle: &TimerDriverHandle) -> bool {
     GLOBAL_FALLBACK
@@ -566,7 +572,14 @@ impl Sleep {
     #[inline]
     #[must_use]
     pub(crate) fn with_wall_clock(deadline: Time) -> Self {
-        Self::with_timer_driver(deadline, global_fallback_timer().driver.clone())
+        #[cfg(feature = "native-runtime")]
+        {
+            Self::with_timer_driver(deadline, global_fallback_timer().driver.clone())
+        }
+        #[cfg(not(feature = "native-runtime"))]
+        {
+            Self::new(deadline)
+        }
     }
 
     /// Returns the deadline for this sleep.
@@ -962,21 +975,29 @@ impl Sleep {
             .clone()
             .or_else(|| ambient_timer_driver.clone())
             .or_else(|| {
-                // No bound or ambient (Cx) driver. For the common wall-clock
-                // case, route through the process-global shared fallback timer
-                // instead of spawning an OS thread per Sleep
-                // (br-asupersync-runtime-cpu-overhaul-5vt09v.3.5). A custom
-                // logical clock (`time_getter`) keeps the short-poll thread
-                // fallback below, since the wall-clock shared driver cannot
-                // observe an injected clock.
-                (explicit_now.is_none() && self.time_getter.is_none()).then(|| {
-                    // Defense-in-depth: surface the missing timer driver once so a
-                    // mis-configured consumer is caught in logs instead of silently
-                    // running on the fallback
-                    // (br-asupersync-runtime-cpu-overhaul-5vt09v.3.5).
-                    warn_missing_timer_driver_once();
-                    global_fallback_timer().driver.clone()
-                })
+                #[cfg(feature = "native-runtime")]
+                {
+                    // No bound or ambient (Cx) driver. For the common wall-clock
+                    // case, route through the process-global shared fallback timer
+                    // instead of spawning an OS thread per Sleep
+                    // (br-asupersync-runtime-cpu-overhaul-5vt09v.3.5). A custom
+                    // logical clock (`time_getter`) keeps the short-poll thread
+                    // fallback below, since the wall-clock shared driver cannot
+                    // observe an injected clock.
+                    (explicit_now.is_none() && self.time_getter.is_none()).then(|| {
+                        // Defense-in-depth: surface the missing timer driver once so a
+                        // mis-configured consumer is caught in logs instead of silently
+                        // running on the fallback
+                        // (br-asupersync-runtime-cpu-overhaul-5vt09v.3.5).
+                        warn_missing_timer_driver_once();
+                        global_fallback_timer().driver.clone()
+                    })
+                }
+                #[cfg(not(feature = "native-runtime"))]
+                {
+                    let _ = explicit_now;
+                    None
+                }
             });
         let now = explicit_now.unwrap_or_else(|| {
             if let Some(timer) = self.bound_timer_driver.as_ref() {
@@ -1148,9 +1169,12 @@ impl Sleep {
                     // fallback timer, wake its pump so it re-parks to the
                     // possibly-sooner next deadline. Arming a sooner timer MUST
                     // unpark the pump or the wakeup waits for the prior park.
+                    #[cfg(feature = "native-runtime")]
                     if armed && is_global_fallback_driver(timer) {
                         global_fallback_timer().pump.unpark();
                     }
+                    #[cfg(not(feature = "native-runtime"))]
+                    let _ = armed;
                 } else {
                     // No timer driver; cancel any existing registration.
                     let trace = if state.timer_driver.is_some() && state.timer_handle.is_some() {
@@ -1174,6 +1198,7 @@ impl Sleep {
                         }
                     }
 
+                    #[cfg(feature = "native-runtime")]
                     if state.fallback.is_none() {
                         // Fallback: spawn background thread for timing.
                         //

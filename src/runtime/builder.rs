@@ -174,9 +174,10 @@ use crate::runtime::config::{
     AdaptiveReadyBatchConfig, RuntimeCapacityHints, RuntimeConfig, RuntimeStorageBounds,
     SchedulerPlacementMode, WorkerCohortMapping,
 };
+#[cfg(feature = "native-runtime")]
+use crate::runtime::deadline_monitor::DeadlineTaskSnapshot;
 use crate::runtime::deadline_monitor::{
-    AdaptiveDeadlineConfig, DeadlineTaskSnapshot, DeadlineWarning, MonitorConfig,
-    default_warning_handler,
+    AdaptiveDeadlineConfig, DeadlineWarning, MonitorConfig, default_warning_handler,
 };
 use crate::runtime::io_driver::IoDriverHandle;
 use crate::runtime::reactor::{IoReactorCapabilitySnapshot, IoUringCapabilityPolicy, Reactor};
@@ -479,6 +480,7 @@ impl NativeThreadHostServices {
         }
     }
 
+    #[cfg(feature = "native-runtime")]
     fn spawn_worker_threads(
         runtime: &Arc<RuntimeInner>,
         workers: Vec<ThreeLaneWorker>,
@@ -539,6 +541,27 @@ impl NativeThreadHostServices {
         Ok(worker_threads)
     }
 
+    #[cfg(not(feature = "native-runtime"))]
+    fn spawn_worker_threads(
+        _runtime: &Arc<RuntimeInner>,
+        _workers: Vec<ThreeLaneWorker>,
+    ) -> io::Result<Vec<std::thread::JoinHandle<()>>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "native OS worker threads are unavailable without feature `native-runtime`; use RuntimeBuilder::host_supplied()",
+        ))
+    }
+
+    #[cfg(not(feature = "native-runtime"))]
+    fn start_deadline_monitor(
+        _config: &RuntimeConfig,
+        _state: &Arc<crate::sync::ContendedMutex<RuntimeState>>,
+        _dispatch_task_table: Option<Arc<crate::sync::ContendedMutex<crate::runtime::TaskTable>>>,
+    ) -> DeadlineMonitorHostService {
+        DeadlineMonitorHostService::disabled()
+    }
+
+    #[cfg(feature = "native-runtime")]
     fn start_deadline_monitor(
         config: &RuntimeConfig,
         state: &Arc<crate::sync::ContendedMutex<RuntimeState>>,
@@ -767,14 +790,92 @@ pub(crate) struct ThreadCensus {
     pub(crate) loan_driver: bool,
 }
 
+/// Identifies a host-supplied or forbidden ambient service validated by
+/// [`RuntimeBuilder::host_supplied`] and [`RuntimeBuilder::build_host_supplied`].
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HostSuppliedServiceKind {
+    /// Embedder-supplied clock and timer driver (`with_timer_driver`).
+    Clock,
+    /// Embedder-supplied I/O reactor or driver (`with_reactor` / `with_io_driver`).
+    Io,
+    /// Embedder-supplied parking / wake notification hook (`with_wake_notifier`).
+    WakeNotifier,
+    /// Multi-worker OS scheduler topology (`worker_threads != 1`).
+    WorkerThreads,
+    /// Runtime-managed blocking thread pool (`blocking_threads` / non-`Forbidden` admission).
+    BlockingPool,
+    /// Runtime-managed background I/O thread (`background_io_driver(true)`).
+    BackgroundIoDriver,
+    /// Runtime-managed deadline monitor thread (`deadline_monitoring`).
+    DeadlineMonitor,
+    /// Runtime-managed resource sampling thread (`resource_sampling`).
+    ResourceSampling,
+    /// Worker-thread start/stop hooks (`on_thread_start` / `on_thread_stop`).
+    ThreadHooks,
+    /// Host services profile (`NativeThreadHostServices` instead of `CallerDrivenHostServices`).
+    HostServices,
+    /// Runtime initialization failure after service validation succeeded.
+    RuntimeInit,
+}
+
+/// Typed failure returned when a host-supplied runtime build is missing a
+/// required embedder service or requests an unsupported ambient OS service.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostSuppliedServiceError {
+    /// Which service requirement or prohibition failed.
+    pub service: HostSuppliedServiceKind,
+    /// Actionable diagnostic explaining the missing or forbidden service.
+    pub message: String,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl HostSuppliedServiceError {
+    fn missing(service: HostSuppliedServiceKind, message: impl Into<String>) -> Self {
+        Self {
+            service,
+            message: message.into(),
+        }
+    }
+
+    fn refused(service: HostSuppliedServiceKind, message: impl Into<String>) -> Self {
+        Self {
+            service,
+            message: message.into(),
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::fmt::Display for HostSuppliedServiceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "host-supplied service {:?}: {}", self.service, self.message)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::error::Error for HostSuppliedServiceError {}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl From<HostSuppliedServiceError> for Error {
+    fn from(err: HostSuppliedServiceError) -> Self {
+        Error::new(crate::error::ErrorKind::ConfigError).with_message(err.to_string())
+    }
+}
+
 fn default_runtime_host_services() -> Arc<dyn RuntimeHostServices> {
     #[cfg(target_arch = "wasm32")]
     {
         Arc::new(BrowserHostServices::new())
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native-runtime"))]
     {
         Arc::new(NativeThreadHostServices::new())
+    }
+    #[cfg(all(not(target_arch = "wasm32"), not(feature = "native-runtime")))]
+    {
+        Arc::new(CallerDrivenHostServices::new())
     }
 }
 
@@ -2951,10 +3052,24 @@ pub struct RuntimeBuilder {
     /// Set by [`RuntimeBuilder::resource_sampling`]: how often a sampler
     /// thread refreshes resource pressure (asupersync-1ir2em).
     resource_sampling: Option<Duration>,
+    /// Set by [`RuntimeBuilder::host_supplied`]: require explicit embedder
+    /// clock, I/O, and wake-notifier services and forbid silent OS fallbacks.
+    #[cfg(not(target_arch = "wasm32"))]
+    host_supplied_strict: bool,
+    /// Optional embedder wake/parking callback registered during `build()`
+    /// before any work is driven.
+    #[cfg(not(target_arch = "wasm32"))]
+    wake_notifier: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
-/// The builder's on-demand blocking pool maximum; wasm32 has no pool threads.
-const DEFAULT_BLOCKING_MAX_THREADS: usize = if cfg!(target_arch = "wasm32") { 0 } else { 512 };
+/// The builder's on-demand blocking pool maximum; wasm32 and host-supplied
+/// profiles without `native-runtime` have no pool threads.
+const DEFAULT_BLOCKING_MAX_THREADS: usize =
+    if cfg!(any(target_arch = "wasm32", not(feature = "native-runtime"))) {
+        0
+    } else {
+        512
+    };
 
 #[cfg(test)]
 mod small_storage_tests {
@@ -3084,9 +3199,17 @@ impl RuntimeBuilder {
             scheduler_evidence_sink: None,
             blocking_sized: false,
             blocking_queue_policy: BlockingQueuePolicy::Fifo,
-            blocking_admission_policy: BlockingAdmissionPolicy::Unbounded,
+            blocking_admission_policy: if cfg!(feature = "native-runtime") {
+                BlockingAdmissionPolicy::Unbounded
+            } else {
+                BlockingAdmissionPolicy::Forbidden
+            },
             blocking_thread_stack_size: None,
             resource_sampling: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            host_supplied_strict: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            wake_notifier: None,
         }
     }
 
@@ -3962,6 +4085,123 @@ impl RuntimeBuilder {
     /// Build a runtime from this configuration.
     #[allow(clippy::result_large_err)]
     pub fn build(self) -> Result<Runtime, Error> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.host_supplied_strict {
+            return self.build_host_supplied().map_err(Error::from);
+        }
+        #[cfg(all(not(target_arch = "wasm32"), not(feature = "native-runtime")))]
+        {
+            if self.host_services.kind() == RuntimeHostServicesKind::NativeStdThread {
+                return Err(Error::new(crate::error::ErrorKind::ConfigError).with_message(
+                    "native OS worker threads are unavailable without feature `native-runtime`; use RuntimeBuilder::host_supplied() or RuntimeBuilder::caller_driven()",
+                ));
+            }
+            if self.config.blocking.min_threads > 0
+                || self.config.blocking.max_threads > 0
+                || self.blocking_admission_policy != BlockingAdmissionPolicy::Forbidden
+            {
+                return Err(Error::new(crate::error::ErrorKind::ConfigError).with_message(
+                    "blocking thread pool is unavailable without feature `native-runtime`; configure BlockingAdmissionPolicy::Forbidden",
+                ));
+            }
+        }
+        self.build_inner()
+    }
+
+    /// Validates that every required embedder service is present and no
+    /// runtime-managed OS thread service is requested for a host-supplied
+    /// runtime.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn validate_host_supplied(&self) -> Result<(), HostSuppliedServiceError> {
+        if self.host_services.kind() != RuntimeHostServicesKind::NativeCallerDriven {
+            return Err(HostSuppliedServiceError::refused(
+                HostSuppliedServiceKind::HostServices,
+                "host-supplied runtime requires CallerDrivenHostServices (no runtime-managed worker threads)",
+            ));
+        }
+        if self.config.worker_threads != 1 {
+            return Err(HostSuppliedServiceError::refused(
+                HostSuppliedServiceKind::WorkerThreads,
+                format!(
+                    "host-supplied runtime requires worker_threads == 1, got {}",
+                    self.config.worker_threads
+                ),
+            ));
+        }
+        if self.timer_driver.is_none() {
+            return Err(HostSuppliedServiceError::missing(
+                HostSuppliedServiceKind::Clock,
+                "missing supplied clock/timer service: call with_timer_driver(...) explicitly (silent WallClock fallback is forbidden)",
+            ));
+        }
+        if self.reactor.is_none() && self.io_driver.is_none() {
+            return Err(HostSuppliedServiceError::missing(
+                HostSuppliedServiceKind::Io,
+                "missing supplied I/O service: call with_reactor(...) or with_io_driver(...) explicitly (silent OS reactor fallback is forbidden)",
+            ));
+        }
+        if self.wake_notifier.is_none() {
+            return Err(HostSuppliedServiceError::missing(
+                HostSuppliedServiceKind::WakeNotifier,
+                "missing supplied wake/parking hook: call with_wake_notifier(...) explicitly",
+            ));
+        }
+        if self.blocking_admission_policy != BlockingAdmissionPolicy::Forbidden
+            || self.config.blocking.min_threads > 0
+            || self.config.blocking.max_threads > 0
+        {
+            return Err(HostSuppliedServiceError::refused(
+                HostSuppliedServiceKind::BlockingPool,
+                "host-supplied runtime forbids blocking pool threads (require blocking_threads(0, 0) and BlockingAdmissionPolicy::Forbidden)",
+            ));
+        }
+        if self.background_io_driver {
+            return Err(HostSuppliedServiceError::refused(
+                HostSuppliedServiceKind::BackgroundIoDriver,
+                "host-supplied runtime forbids background_io_driver helper threads",
+            ));
+        }
+        if self
+            .config
+            .deadline_monitor
+            .as_ref()
+            .is_some_and(|monitor| monitor.enabled)
+        {
+            return Err(HostSuppliedServiceError::refused(
+                HostSuppliedServiceKind::DeadlineMonitor,
+                "host-supplied runtime forbids the deadline monitor helper thread",
+            ));
+        }
+        if self.resource_sampling.is_some() {
+            return Err(HostSuppliedServiceError::refused(
+                HostSuppliedServiceKind::ResourceSampling,
+                "host-supplied runtime forbids the resource sampling helper thread",
+            ));
+        }
+        if self.config.on_thread_start.is_some() || self.config.on_thread_stop.is_some() {
+            return Err(HostSuppliedServiceError::refused(
+                HostSuppliedServiceKind::ThreadHooks,
+                "host-supplied runtime forbids worker thread start/stop hooks",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Builds a host-supplied runtime, returning a typed
+    /// [`HostSuppliedServiceError`] whenever a required service (clock, I/O,
+    /// wake/parking notifier) is omitted or an unsupported OS-thread service
+    /// is requested.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn build_host_supplied(mut self) -> Result<Runtime, HostSuppliedServiceError> {
+        self.validate_host_supplied()?;
+        self.platform_reactor = false;
+        self.host_supplied_strict = false;
+        self.build_inner()
+            .map_err(|err| HostSuppliedServiceError::refused(HostSuppliedServiceKind::RuntimeInit, err.to_string()))
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn build_inner(self) -> Result<Runtime, Error> {
         let Self {
             config,
             storage_bounds,
@@ -3986,6 +4226,10 @@ impl RuntimeBuilder {
             blocking_admission_policy,
             blocking_thread_stack_size,
             resource_sampling,
+            #[cfg(not(target_arch = "wasm32"))]
+            host_supplied_strict: _,
+            #[cfg(not(target_arch = "wasm32"))]
+            wake_notifier,
         } = self;
         #[cfg(target_arch = "wasm32")]
         let _ = (platform_reactor, io_uring_capability_policy);
@@ -4105,6 +4349,13 @@ impl RuntimeBuilder {
             if let Some(gateway) = gateway {
                 gateway.set_scoped_cpu_worker_limit(limit);
             }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(notifier) = wake_notifier {
+            runtime.set_wake_notifier(notifier).map_err(|err| {
+                Error::new(crate::error::ErrorKind::ConfigError)
+                    .with_message(format!("failed to install host wake notifier: {err}"))
+            })?;
         }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(interval) = resource_sampling {
@@ -4468,6 +4719,42 @@ impl RuntimeBuilder {
     #[must_use]
     pub fn caller_driven() -> Self {
         Self::current_thread().caller_driven_topology()
+    }
+
+    /// Supplies an embedder wake/parking notification hook to be installed on
+    /// the caller-driven runtime during [`Self::build`] or
+    /// [`Self::build_host_supplied`].
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn with_wake_notifier(mut self, notifier: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.wake_notifier = Some(notifier);
+        self
+    }
+
+    /// Preset: strict host-supplied runtime with zero ambient threads, zero OS
+    /// reactor construction, zero blocking pool threads, and zero system
+    /// discovery.
+    ///
+    /// The embedder must explicitly supply:
+    /// - a clock/timer service via [`Self::with_timer_driver`],
+    /// - an I/O reactor or driver via [`Self::with_reactor`] or [`Self::with_io_driver`],
+    /// - a parking/wake notification callback via [`Self::with_wake_notifier`],
+    /// and drives execution and shutdown explicitly through [`Runtime::pump`],
+    /// [`Runtime::pump_step`], [`Runtime::native_host`], or
+    /// [`Runtime::shutdown_drained`]. Omitting any required service or enabling
+    /// an OS-thread service returns a typed [`HostSuppliedServiceError`] from
+    /// [`Self::build_host_supplied`] (or `ErrorKind::ConfigError` from
+    /// [`Self::build`]) rather than silently falling back.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn host_supplied() -> Self {
+        let mut builder = Self::caller_driven()
+            .worker_threads(1)
+            .enable_platform_reactor(false)
+            .blocking_threads(0, 0)
+            .blocking_admission_policy(BlockingAdmissionPolicy::Forbidden);
+        builder.host_supplied_strict = true;
+        builder
     }
 
     /// Preset: multi-threaded runtime with the deterministic default worker count.
@@ -5983,13 +6270,23 @@ impl Runtime {
     /// [#60]: https://github.com/Dicklesworthstone/asupersync/issues/60
     #[must_use = "the return value reports whether teardown completed within the bound"]
     pub fn shutdown_timeout(self, timeout: Duration) -> bool {
-        self.shutdown_timeout_with_spawner(timeout, |job| {
-            std::thread::Builder::new()
-                .name("asupersync-shutdown".into())
-                .spawn(job)
-                .map(crate::runtime::spawn_blocking::reap_spawned_thread)
-                .is_ok()
-        })
+        #[cfg(feature = "native-runtime")]
+        {
+            self.shutdown_timeout_with_spawner(timeout, |job| {
+                std::thread::Builder::new()
+                    .name("asupersync-shutdown".into())
+                    .spawn(job)
+                    .map(crate::runtime::spawn_blocking::reap_spawned_thread)
+                    .is_ok()
+            })
+        }
+        #[cfg(not(feature = "native-runtime"))]
+        {
+            self.shutdown_timeout_with_spawner(timeout, |job| {
+                job();
+                true
+            })
+        }
     }
 
     fn shutdown_timeout_with_spawner(
@@ -7888,40 +8185,48 @@ impl RuntimeInner {
     #[cfg(not(target_arch = "wasm32"))]
     #[allow(clippy::result_large_err)]
     fn start_background_io_driver(self: &Arc<Self>) -> Result<(), Error> {
-        let (io, timers) = {
-            let state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (state.io_driver_handle(), state.timer_driver_handle())
-        };
-        let io = io.ok_or_else(|| {
-            Error::new(crate::error::ErrorKind::ConfigError)
-                .with_message("background_io_driver requires an attached I/O driver")
-        })?;
-        let shutdown = self.scheduler.shutdown_signal();
-        let runtime_handle = RuntimeHandle::weak(self);
-        let mut builder =
-            std::thread::Builder::new().name(format!("{}-io", self.config.thread_name_prefix));
-        if self.config.thread_stack_size > 0 {
-            builder = builder.stack_size(self.config.thread_stack_size);
+        #[cfg(not(feature = "native-runtime"))]
+        {
+            Err(Error::new(crate::error::ErrorKind::ConfigError)
+                .with_message("background_io_driver requires feature `native-runtime`"))
         }
-        let thread = builder
-            .spawn(move || {
-                // The thread holds only a weak runtime handle. The independent
-                // driver and shutdown token cannot keep RuntimeInner alive.
-                let _runtime = ScopedRuntimeHandle::new(runtime_handle);
-                background_io::run(io, timers, shutdown);
-            })
-            .map_err(|error| {
-                Error::new(crate::error::ErrorKind::Internal)
-                    .with_message(format!("failed to spawn background I/O driver: {error}"))
+        #[cfg(feature = "native-runtime")]
+        {
+            let (io, timers) = {
+                let state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (state.io_driver_handle(), state.timer_driver_handle())
+            };
+            let io = io.ok_or_else(|| {
+                Error::new(crate::error::ErrorKind::ConfigError)
+                    .with_message("background_io_driver requires an attached I/O driver")
             })?;
-        // A readiness/timer Waker may drop the last Runtime on this thread.
-        // The shared join list makes existing teardown detect that thread ID
-        // and transfer all joins to its off-thread reaper instead of self-join.
-        self.worker_threads.lock().push(thread);
-        Ok(())
+            let shutdown = self.scheduler.shutdown_signal();
+            let runtime_handle = RuntimeHandle::weak(self);
+            let mut builder =
+                std::thread::Builder::new().name(format!("{}-io", self.config.thread_name_prefix));
+            if self.config.thread_stack_size > 0 {
+                builder = builder.stack_size(self.config.thread_stack_size);
+            }
+            let thread = builder
+                .spawn(move || {
+                    // The thread holds only a weak runtime handle. The independent
+                    // driver and shutdown token cannot keep RuntimeInner alive.
+                    let _runtime = ScopedRuntimeHandle::new(runtime_handle);
+                    background_io::run(io, timers, shutdown);
+                })
+                .map_err(|error| {
+                    Error::new(crate::error::ErrorKind::Internal)
+                        .with_message(format!("failed to spawn background I/O driver: {error}"))
+                })?;
+            // A readiness/timer Waker may drop the last Runtime on this thread.
+            // The shared join list makes existing teardown detect that thread ID
+            // and transfer all joins to its off-thread reaper instead of self-join.
+            self.worker_threads.lock().push(thread);
+            Ok(())
+        }
     }
 
     /// Must run before creating any RuntimeHandle or starting host workers:
@@ -8867,12 +9172,19 @@ impl RuntimeInner {
     }
 
     fn finish_teardown_off_worker(teardown: impl FnOnce() + Send + 'static) {
-        Self::finish_teardown_with_spawner(teardown, |job| {
-            std::thread::Builder::new()
-                .name("asupersync-worker-teardown".into())
-                .spawn(job)
-                .map(|_| ())
-        });
+        #[cfg(feature = "native-runtime")]
+        {
+            Self::finish_teardown_with_spawner(teardown, |job| {
+                std::thread::Builder::new()
+                    .name("asupersync-worker-teardown".into())
+                    .spawn(job)
+                    .map(|_| ())
+            });
+        }
+        #[cfg(not(feature = "native-runtime"))]
+        {
+            teardown();
+        }
     }
 
     fn finish_teardown_with_spawner(

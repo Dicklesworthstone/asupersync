@@ -119,24 +119,27 @@ mod registration;
 pub mod source;
 pub mod token;
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(all(any(target_os = "linux", target_os = "android"), feature = "native-runtime"))]
 pub mod epoll;
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(all(any(target_os = "linux", target_os = "android"), feature = "native-runtime"))]
 #[path = "io_uring.rs"]
 pub mod uring;
 
-#[cfg(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "dragonfly"
+#[cfg(all(
+    any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ),
+    feature = "native-runtime"
 ))]
 pub mod kqueue;
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "native-runtime"))]
 pub mod windows;
 
 pub use browser::{BrowserReactor, BrowserReactorConfig};
@@ -157,26 +160,29 @@ pub use registration::Registration;
 pub use source::{Source, SourceId, SourceWrapper, next_source_id};
 pub use token::{SlabToken, TokenSlab};
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(all(any(target_os = "linux", target_os = "android"), feature = "native-runtime"))]
 pub use epoll::EpollReactor;
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "native-runtime"))]
 pub use windows::IocpReactor;
 
-#[cfg(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "dragonfly"
+#[cfg(all(
+    any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ),
+    feature = "native-runtime"
 ))]
 pub use kqueue::KqueueReactor;
 
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(all(any(target_os = "linux", target_os = "android"), feature = "native-runtime"))]
 pub use uring::IoUringReactor;
 
 use smallvec::SmallVec;
@@ -1204,13 +1210,13 @@ impl Reactor for ObservedReactor {
 ///
 /// # Errors
 /// Returns an error if no supported reactor backend can be created.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(all(any(target_os = "linux", target_os = "android"), feature = "native-runtime"))]
 pub fn create_reactor() -> io::Result<Arc<dyn Reactor>> {
     create_reactor_with_policy(IoUringCapabilityPolicy::default())
 }
 
 /// Creates the Linux/Android reactor with typed advanced-capability policy.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(all(any(target_os = "linux", target_os = "android"), feature = "native-runtime"))]
 pub fn create_reactor_with_policy(policy: IoUringCapabilityPolicy) -> io::Result<Arc<dyn Reactor>> {
     #[cfg(feature = "io-uring")]
     {
@@ -1250,13 +1256,16 @@ pub fn create_reactor_with_policy(policy: IoUringCapabilityPolicy) -> io::Result
     ))
 }
 
-#[cfg(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "dragonfly"
+#[cfg(all(
+    any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ),
+    feature = "native-runtime"
 ))]
 /// Creates the default reactor implementation for the current target.
 pub fn create_reactor() -> io::Result<Arc<dyn Reactor>> {
@@ -1264,13 +1273,16 @@ pub fn create_reactor() -> io::Result<Arc<dyn Reactor>> {
 }
 
 /// Creates the BSD-family reactor with typed advanced-capability policy.
-#[cfg(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "dragonfly"
+#[cfg(all(
+    any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ),
+    feature = "native-runtime"
 ))]
 pub fn create_reactor_with_policy(policy: IoUringCapabilityPolicy) -> io::Result<Arc<dyn Reactor>> {
     Ok(ObservedReactor::wrap(
@@ -1284,14 +1296,14 @@ pub fn create_reactor_with_policy(policy: IoUringCapabilityPolicy) -> io::Result
     ))
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "native-runtime"))]
 /// Creates the default reactor implementation for the current target.
 pub fn create_reactor() -> io::Result<Arc<dyn Reactor>> {
     create_reactor_with_policy(IoUringCapabilityPolicy::default())
 }
 
 /// Creates the Windows reactor with typed advanced-capability policy.
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "native-runtime"))]
 pub fn create_reactor_with_policy(policy: IoUringCapabilityPolicy) -> io::Result<Arc<dyn Reactor>> {
     Ok(ObservedReactor::wrap(
         Arc::new(IocpReactor::new()?),
@@ -1324,42 +1336,49 @@ pub fn create_reactor_with_policy(policy: IoUringCapabilityPolicy) -> io::Result
     ))
 }
 
-#[cfg(not(any(
-    target_os = "linux",
-    target_os = "android",
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "dragonfly",
-    target_os = "windows",
-    target_arch = "wasm32"
-)))]
+#[cfg(any(
+    all(not(target_arch = "wasm32"), not(feature = "native-runtime")),
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "windows",
+        target_arch = "wasm32"
+    ))
+))]
 /// Creates the default reactor implementation for the current target.
 pub fn create_reactor() -> io::Result<Arc<dyn Reactor>> {
     create_reactor_with_policy(IoUringCapabilityPolicy::default())
 }
 
-/// Returns unsupported for targets without a reactor backend.
-#[cfg(not(any(
-    target_os = "linux",
-    target_os = "android",
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "dragonfly",
-    target_os = "windows",
-    target_arch = "wasm32"
-)))]
+/// Returns unsupported for targets without a platform reactor backend (or when
+/// built without `native-runtime` under the host-supplied runtime profile).
+#[cfg(any(
+    all(not(target_arch = "wasm32"), not(feature = "native-runtime")),
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "windows",
+        target_arch = "wasm32"
+    ))
+))]
 pub fn create_reactor_with_policy(
     _policy: IoUringCapabilityPolicy,
 ) -> io::Result<Arc<dyn Reactor>> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        "no supported reactor backend for this platform",
+        "platform OS reactor unavailable without feature `native-runtime`; supply a host reactor via RuntimeBuilder::with_reactor() or with_io_driver()",
     ))
 }
 

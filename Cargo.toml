@@ -168,7 +168,12 @@ browser-trace = []
 deterministic-mode = []
 # Compatibility markers for the planned runtime module split.
 runtime-core = []
-native-runtime = []
+native-runtime = ["dep:polling", "dep:socket2", "dep:libc", "dep:windows-sys"]
+# Host-supplied runtime profile: scheduler, time, context, cancellation, and
+# completion/readiness abstractions with no unconditional Unix/OS-thread/socket
+# dependencies. Embedders supply worker entry, parking/wake notification, clock,
+# I/O, and shutdown through `RuntimeBuilder::host_supplied()`.
+host-supplied-runtime = ["runtime-core"]
 # Granular opt-in feature bundles for heavy / optional runtime subsystems.
 # Excluded from `slim-runtime-profile` (and bare `--no-default-features`) so
 # resource-constrained firmware targets pay zero proc-macro or crypto/serde bloat.
@@ -195,6 +200,7 @@ full-serialization = [
     "dep:prost",
 ]
 full-platform = [
+    "native-runtime",
     "dep:nix",
     "dep:signal-hook",
     "dep:sysinfo",
@@ -236,7 +242,7 @@ service-protocols = ["full-runtime"]
 # optional with it. It is also absent on wasm32, whatever this feature says.
 # tests/fixtures/process-gate-consumer is the compiler check that the API is
 # absent only in the explicit slim selection, and restored when requested.
-process = []
+process = ["native-runtime"]
 # Explicit opt-in to the reduced native module surface. With defaults disabled,
 # this profile omits HTTP/WebSocket/gRPC unless `service-protocols` is selected,
 # and child-process support unless `process` is selected. This is not a
@@ -341,7 +347,7 @@ lock-metrics = []
 # Zero cost when disabled. Adds comprehensive tracking and attribution for debugging obligation leaks.
 obligation-leak-detection = []
 # Enable io_uring reactor for Linux/Android modern async I/O (requires kernel 5.1+).
-io-uring = ["dep:io-uring"]
+io-uring = ["native-runtime", "dep:io-uring"]
 # Enable TLS support via rustls. The rustls ring provider is selected here so
 # TLS remains fully functional out of the box; certificate pin hashing itself
 # uses the existing pure-Rust sha2 dependency and does not depend on ring.
@@ -692,7 +698,7 @@ io-uring = { version = "0.7", optional = true }
 # `asupersync-signal-poll-win` with sub-ms latency on signal delivery
 # and proper kernel-event-driven wakeup on runtime drop.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = [
+windows-sys = { version = "0.61.2", optional = true, features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
     "Win32_Networking_WinSock",
@@ -737,9 +743,9 @@ web-sys = { version = "0.3", features = [
 # Native-only dependencies: platform I/O, sockets, signals, and ATP crypto.
 # These are excluded from wasm32 browser builds (umelq.3.3).
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-polling = "3.11"
-socket2 = { version = "0.6", features = ["all"] }
-libc = "0.2"
+polling = { version = "3.11", optional = true }
+socket2 = { version = "0.6", features = ["all"], optional = true }
+libc = { version = "0.2", optional = true }
 nix = { version = "0.31", features = ["dir", "fs", "net", "poll", "process", "signal", "socket", "time", "uio", "user"], optional = true }
 signal-hook = { version = "0.4", optional = true }
 aes-gcm = { version = "0.11", optional = true }

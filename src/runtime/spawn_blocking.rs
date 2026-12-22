@@ -1343,9 +1343,20 @@ impl Drop for FallbackGuard {
 fn spawn_fallback_thread(
     work: impl FnOnce() + Send + 'static,
 ) -> std::io::Result<thread::JoinHandle<()>> {
-    thread::Builder::new()
-        .name("asupersync-blocking".to_string())
-        .spawn(work)
+    #[cfg(feature = "native-runtime")]
+    {
+        thread::Builder::new()
+            .name("asupersync-blocking".to_string())
+            .spawn(work)
+    }
+    #[cfg(not(feature = "native-runtime"))]
+    {
+        let _ = work;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "blocking fallback threads are unavailable without feature `native-runtime`",
+        ))
+    }
 }
 
 /// Owns a fallback thread's handle so the thread is joined, never detached.

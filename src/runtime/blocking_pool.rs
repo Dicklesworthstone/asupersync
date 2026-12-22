@@ -1684,6 +1684,50 @@ fn rollback_failed_worker_spawn_locked(inner: &BlockingPoolInner) -> Option<Stra
 }
 
 /// Spawn a new worker thread on the given pool inner.
+#[cfg(not(feature = "native-runtime"))]
+fn spawn_thread_on_inner(inner: &Arc<BlockingPoolInner>) {
+    let stranded_tasks = {
+        let _spawn_guard = inner.mutex.lock();
+        if inner.active_threads.load(Ordering::Acquire) == 0 {
+            let mut tasks = Vec::new();
+            while let Some(task) = inner.queue.pop() {
+                tasks.push(task);
+            }
+            let mut recorded_cohort_pending = 0usize;
+            let mut drained_cohort_tasks = 0usize;
+            if let Some(affinity) = inner.affinity.as_ref() {
+                for (queue, pending) in affinity
+                    .cohort_queues
+                    .iter()
+                    .zip(&affinity.cohort_pending_counts)
+                {
+                    recorded_cohort_pending =
+                        recorded_cohort_pending.saturating_add(pending.swap(0, Ordering::AcqRel));
+                    while let Some(task) = queue.pop() {
+                        drained_cohort_tasks = drained_cohort_tasks.saturating_add(1);
+                        tasks.push(task);
+                    }
+                }
+            }
+            let recorded_pending = inner.pending_count.swap(0, Ordering::AcqRel);
+            Some(StrandedBlockingTasks {
+                tasks,
+                recorded_pending,
+                recorded_cohort_pending,
+                drained_cohort_tasks,
+            })
+        } else {
+            None
+        }
+    };
+    if let Some(stranded_tasks) = stranded_tasks {
+        inner.admission.notify();
+        stranded_tasks.cancel();
+    }
+}
+
+/// Spawn a new worker thread on the given pool inner.
+#[cfg(feature = "native-runtime")]
 fn spawn_thread_on_inner(inner: &Arc<BlockingPoolInner>) {
     // Build the named thread builder before mutating worker accounting.
     // `std::thread::Builder::name` panics on interior NUL bytes, so doing

@@ -218,7 +218,7 @@ pub mod local;
 
 /// Opt-in thread-per-core executor with explicit core placement, thread-local
 /// runnable queues, and bounded remote-wake handoffs (FrankenOS UCR-03).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-runtime"))]
 pub mod per_core;
 
 pub use crate::record::RegionLimits;
@@ -251,10 +251,10 @@ pub use builder::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use builder::{
-    CallerDrivenHostServices, NativeLocalHost, RuntimePumpError, RuntimePumpOutcome,
-    RuntimePumpReport,
+    CallerDrivenHostServices, HostSuppliedServiceError, HostSuppliedServiceKind, NativeLocalHost,
+    RuntimePumpError, RuntimePumpOutcome, RuntimePumpReport,
 };
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-runtime"))]
 pub use per_core::{
     AffinityOutcome, AffinityPolicy, CoreId, CorePlacement, PerCoreBuildError, PerCoreBuilder,
     PerCoreConfig, PerCoreCx, PerCoreExecutor, PerCoreHandle, PerCoreJoinFuture,

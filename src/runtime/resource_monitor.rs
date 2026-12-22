@@ -5494,12 +5494,15 @@ mod platform {
 
     // ----- macOS / BSD ------------------------------------------------------
 
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd",
-        target_os = "dragonfly"
+    #[cfg(all(
+        any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        ),
+        feature = "native-runtime"
     ))]
     #[allow(unsafe_code)]
     pub fn process_rss_bytes() -> std::io::Result<u64> {
@@ -5553,12 +5556,29 @@ mod platform {
         Ok(count as u64)
     }
 
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd",
-        target_os = "dragonfly"
+    #[cfg(all(
+        any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        ),
+        not(feature = "native-runtime")
+    ))]
+    pub fn process_rss_bytes() -> std::io::Result<u64> {
+        unsupported("process_rss_bytes")
+    }
+
+    #[cfg(all(
+        any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        ),
+        feature = "native-runtime"
     ))]
     #[allow(unsafe_code)]
     pub fn load_avg_1min_scaled() -> std::io::Result<u64> {
@@ -6009,7 +6029,21 @@ mod platform {
 
     // ----- Cross-platform helpers (Unix / fallback) -------------------------
 
-    #[cfg(unix)]
+    #[cfg(all(
+        any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        ),
+        not(feature = "native-runtime")
+    ))]
+    pub fn load_avg_1min_scaled() -> std::io::Result<u64> {
+        unsupported("load_avg_1min_scaled")
+    }
+
+    #[cfg(all(unix, feature = "native-runtime"))]
     #[allow(unsafe_code, clippy::unnecessary_cast)]
     pub fn fd_rlimit() -> std::io::Result<(u64, u64)> {
         // SAFETY: `getrlimit(RLIMIT_NOFILE, ...)` writes into the provided pointer.
@@ -6024,7 +6058,7 @@ mod platform {
         Ok((cur, max))
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "native-runtime"))]
     #[allow(unsafe_code, clippy::unnecessary_cast)]
     #[cfg_attr(target_os = "ios", allow(dead_code))] // no rlimit consumer on iOS
     pub fn address_space_rlimit() -> std::io::Result<(u64, u64)> {
@@ -6061,7 +6095,7 @@ mod platform {
         ))
     }
 
-    #[cfg(not(any(unix, windows)))]
+    #[cfg(any(not(any(unix, windows)), all(unix, not(feature = "native-runtime"))))]
     pub fn fd_rlimit() -> std::io::Result<(u64, u64)> {
         // No portable equivalent of RLIMIT_NOFILE; default to a
         // conservative pair and let the operator override via custom
@@ -6069,8 +6103,11 @@ mod platform {
         Ok((512, 1024))
     }
 
-    #[cfg(target_arch = "wasm32")]
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg(any(target_arch = "wasm32", all(unix, not(feature = "native-runtime"))))]
+    #[cfg_attr(
+        any(target_arch = "wasm32", not(feature = "native-runtime")),
+        allow(dead_code)
+    )]
     pub fn address_space_rlimit() -> std::io::Result<(u64, u64)> {
         Ok((u64::MAX, u64::MAX))
     }
@@ -6085,7 +6122,14 @@ mod platform {
         target_os = "dragonfly"
     ))]
     pub fn num_cpus() -> u64 {
-        std::thread::available_parallelism().map_or(1, |n| n.get() as u64)
+        #[cfg(feature = "native-runtime")]
+        {
+            std::thread::available_parallelism().map_or(1, |n| n.get() as u64)
+        }
+        #[cfg(not(feature = "native-runtime"))]
+        {
+            1
+        }
     }
 
     /// The host's online CPU count, the divisor for host-wide signals such as
@@ -6616,35 +6660,43 @@ impl ResourceSampler {
     /// [`Self::MIN_INTERVAL`]. `None` when the monitor is already active or the
     /// thread cannot be spawned.
     pub(crate) fn start(monitor: Arc<ResourceMonitor>, interval: Duration) -> Option<Self> {
-        let interval = interval.max(Self::MIN_INTERVAL);
-        monitor.start().ok()?;
-        let mut config = monitor.config.read().clone();
-        config.collection_interval = interval;
-        monitor.update_config(config);
-        let (shutdown, stop_signal) = std::sync::mpsc::channel::<()>();
-        let sampled = Arc::clone(&monitor);
-        let thread = std::thread::Builder::new()
-            .name("asupersync-resource-sampler".to_owned())
-            .spawn(move || {
-                while stop_signal.recv_timeout(interval)
-                    == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-                {
-                    // A failed probe keeps the previous measurements, and a
-                    // panicking one does not end sampling.
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        sampled.process_current_state()
-                    }));
-                }
-            });
-        if let Ok(thread) = thread {
-            Some(Self {
-                monitor,
-                shutdown: Some(shutdown),
-                thread: Some(thread),
-            })
-        } else {
-            monitor.stop();
+        #[cfg(not(feature = "native-runtime"))]
+        {
+            let _ = (monitor, interval);
             None
+        }
+        #[cfg(feature = "native-runtime")]
+        {
+            let interval = interval.max(Self::MIN_INTERVAL);
+            monitor.start().ok()?;
+            let mut config = monitor.config.read().clone();
+            config.collection_interval = interval;
+            monitor.update_config(config);
+            let (shutdown, stop_signal) = std::sync::mpsc::channel::<()>();
+            let sampled = Arc::clone(&monitor);
+            let thread = std::thread::Builder::new()
+                .name("asupersync-resource-sampler".to_owned())
+                .spawn(move || {
+                    while stop_signal.recv_timeout(interval)
+                        == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                    {
+                        // A failed probe keeps the previous measurements, and a
+                        // panicking one does not end sampling.
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            sampled.process_current_state()
+                        }));
+                    }
+                });
+            if let Ok(thread) = thread {
+                Some(Self {
+                    monitor,
+                    shutdown: Some(shutdown),
+                    thread: Some(thread),
+                })
+            } else {
+                monitor.stop();
+                None
+            }
         }
     }
 

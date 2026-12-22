@@ -2263,12 +2263,19 @@ impl RuntimeConfig {
 /// hard-code `worker_threads(N)` to a fixed value.
 #[must_use]
 pub fn ambient_default_worker_threads() -> usize {
-    std::thread::available_parallelism()
-        .map_or(
-            RuntimeConfig::DEFAULT_WORKER_THREADS,
-            std::num::NonZeroUsize::get,
-        )
-        .max(1)
+    #[cfg(feature = "native-runtime")]
+    {
+        std::thread::available_parallelism()
+            .map_or(
+                RuntimeConfig::DEFAULT_WORKER_THREADS,
+                std::num::NonZeroUsize::get,
+            )
+            .max(1)
+    }
+    #[cfg(not(feature = "native-runtime"))]
+    {
+        1
+    }
 }
 
 impl Default for RuntimeConfig {

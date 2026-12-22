@@ -304,11 +304,22 @@ impl SecurePath {
 }
 
 fn create_no_follow_file(path: &Path) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    options.custom_flags(libc::O_NOFOLLOW);
-    options.open(path)
+    #[cfg(all(unix, not(feature = "native-runtime")))]
+    {
+        let _ = path;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "O_NOFOLLOW file creation requires feature `native-runtime`",
+        ))
+    }
+    #[cfg(not(all(unix, not(feature = "native-runtime"))))]
+    {
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(all(unix, feature = "native-runtime"))]
+        options.custom_flags(libc::O_NOFOLLOW);
+        options.open(path)
+    }
 }
 
 fn write_all_no_follow(path: &Path, bytes: &[u8]) -> io::Result<()> {

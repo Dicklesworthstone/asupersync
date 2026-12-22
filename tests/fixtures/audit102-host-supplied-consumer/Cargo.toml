@@ -1,0 +1,12 @@
+[package]
+name = "asupersync-audit102-host-supplied-consumer"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Standalone downstream workspace so root dev-dependencies and default
+# features cannot unify into this consumer graph.
+[workspace]
+
+[dependencies]
+asupersync = { path = "../../..", default-features = false, features = ["host-supplied-runtime"] }
