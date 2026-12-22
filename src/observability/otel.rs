@@ -54,7 +54,7 @@ use crate::grpc::protobuf::{ProtoMessage, ProtobufWireLimits};
 use crate::observability::entry::LogEntry;
 use crate::observability::level::LogLevel;
 use crate::observability::metrics::{MetricsProvider, OutcomeKind};
-use crate::sync::atomic::{AtomicU64, Ordering};
+use crate::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use crate::sync::pl::{Mutex, RwLock};
 use crate::types::{CancelKind, RegionId, TaskId};
 use opentelemetry::KeyValue;
@@ -1663,6 +1663,7 @@ struct OwnedOtlpMetricsState {
     gauges: BTreeMap<OwnedMetricStream, i64>,
     histograms: BTreeMap<OwnedMetricStream, OwnedHistogramState>,
     rejected_updates: u64,
+    negative_gauge_observations: u64,
     terminal_error: Option<OwnedOtlpMetricsError>,
 }
 
@@ -1693,6 +1694,7 @@ impl OwnedOtlpMetrics {
                 gauges: BTreeMap::new(),
                 histograms: BTreeMap::new(),
                 rejected_updates: 0,
+                negative_gauge_observations: 0,
                 terminal_error: None,
             }),
             config,
@@ -1709,6 +1711,16 @@ impl OwnedOtlpMetrics {
     #[must_use]
     pub fn rejected_updates(&self) -> u64 {
         self.state.lock().rejected_updates
+    }
+
+    /// Number of times a signed gauge sum dipped below zero due to out-of-order
+    /// lifecycle callbacks (e.g., completion observed before spawn dispatch).
+    ///
+    /// Exported gauge points are clamped to `max(0, sum)` and do not terminate
+    /// metrics collection.
+    #[must_use]
+    pub fn negative_gauge_observations(&self) -> u64 {
+        self.state.lock().negative_gauge_observations
     }
 
     /// Atomically start a new cumulative epoch. Gauges retain their current
@@ -1823,6 +1835,11 @@ impl OwnedOtlpMetrics {
         let mut state = self.state.lock();
         if !self.cardinality_available(&state.counters, &stream) {
             state.rejected_updates = state.rejected_updates.saturating_add(1);
+            crate::tracing_compat::warn!(
+                stream = name,
+                delta = 1_i64,
+                "rejected owned OTLP counter update due to cardinality limit"
+            );
             return;
         }
         let value = state.counters.entry(stream).or_insert(0);
@@ -1831,6 +1848,11 @@ impl OwnedOtlpMetrics {
             None => {
                 state.rejected_updates = state.rejected_updates.saturating_add(1);
                 state.terminal_error = Some(OwnedOtlpMetricsError::InvalidNumericValue);
+                crate::tracing_compat::warn!(
+                    stream = name,
+                    delta = 1_i64,
+                    "rejected owned OTLP counter update due to u64 overflow"
+                );
             }
         }
     }
@@ -1839,11 +1861,28 @@ impl OwnedOtlpMetrics {
         let stream = OwnedMetricStream::new(name, Vec::new());
         let mut state = self.state.lock();
         let value = state.gauges.entry(stream).or_insert(0);
-        match value.checked_add(delta).filter(|next| *next >= 0) {
-            Some(next) => *value = next,
+        match value.checked_add(delta) {
+            Some(next) => {
+                *value = next;
+                if next < 0 {
+                    state.negative_gauge_observations =
+                        state.negative_gauge_observations.saturating_add(1);
+                    crate::tracing_compat::warn!(
+                        stream = name,
+                        delta = delta,
+                        signed_sum = next,
+                        "owned OTLP gauge temporarily negative after out-of-order lifecycle callback; clamping exported value to 0"
+                    );
+                }
+            }
             None => {
                 state.rejected_updates = state.rejected_updates.saturating_add(1);
                 state.terminal_error = Some(OwnedOtlpMetricsError::InvalidNumericValue);
+                crate::tracing_compat::warn!(
+                    stream = name,
+                    delta = delta,
+                    "rejected owned OTLP gauge update due to i64 overflow"
+                );
             }
         }
     }
@@ -1853,6 +1892,11 @@ impl OwnedOtlpMetrics {
         let mut state = self.state.lock();
         if !self.cardinality_available(&state.histograms, &stream) {
             state.rejected_updates = state.rejected_updates.saturating_add(1);
+            crate::tracing_compat::warn!(
+                stream = name,
+                delta = value,
+                "rejected owned OTLP histogram update due to cardinality limit"
+            );
             return;
         }
         let histogram = state
@@ -1862,6 +1906,12 @@ impl OwnedOtlpMetrics {
         if let Err(error) = histogram.record(value) {
             state.rejected_updates = state.rejected_updates.saturating_add(1);
             state.terminal_error = Some(error);
+            crate::tracing_compat::warn!(
+                stream = name,
+                delta = value,
+                error = error.code(),
+                "rejected owned OTLP histogram update due to numeric bounds"
+            );
         }
     }
 
@@ -1981,7 +2031,7 @@ fn build_owned_otlp_metrics(
     for (stream, value) in &state.gauges {
         let point = NumberDataPoint {
             time_unix_nano: point_time_unix_nano,
-            value: Some(NumberDataPointValue::Int(*value)),
+            value: Some(NumberDataPointValue::Int((*value).max(0))),
             attributes: owned_otlp_stream_attributes(&stream.attributes)?,
             ..NumberDataPoint::default()
         };
@@ -8809,9 +8859,10 @@ impl std::fmt::Debug for OtelMetrics {
 #[derive(Debug, Default)]
 #[allow(clippy::struct_field_names)]
 struct MetricsState {
-    active_tasks: AtomicU64,
-    active_regions: AtomicU64,
-    active_obligations: AtomicU64,
+    active_tasks: AtomicI64,
+    active_regions: AtomicI64,
+    active_obligations: AtomicI64,
+    negative_gauge_observations: AtomicU64,
 }
 
 impl MetricsState {
@@ -8820,11 +8871,17 @@ impl MetricsState {
     }
 
     fn dec_tasks(&self) {
-        let _ = self
-            .active_tasks
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                Some(v.saturating_sub(1))
-            });
+        let prev = self.active_tasks.fetch_sub(1, Ordering::Relaxed);
+        if prev <= 0 {
+            self.negative_gauge_observations
+                .fetch_add(1, Ordering::Relaxed);
+            crate::tracing_compat::warn!(
+                stream = "asupersync.tasks.active",
+                delta = -1_i64,
+                signed_sum = prev.saturating_sub(1),
+                "OtelMetrics active_tasks gauge temporarily negative; clamping observed value to 0"
+            );
+        }
     }
 
     fn inc_regions(&self) {
@@ -8832,11 +8889,17 @@ impl MetricsState {
     }
 
     fn dec_regions(&self) {
-        let _ = self
-            .active_regions
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                Some(v.saturating_sub(1))
-            });
+        let prev = self.active_regions.fetch_sub(1, Ordering::Relaxed);
+        if prev <= 0 {
+            self.negative_gauge_observations
+                .fetch_add(1, Ordering::Relaxed);
+            crate::tracing_compat::warn!(
+                stream = "asupersync.regions.active",
+                delta = -1_i64,
+                signed_sum = prev.saturating_sub(1),
+                "OtelMetrics active_regions gauge temporarily negative; clamping observed value to 0"
+            );
+        }
     }
 
     fn inc_obligations(&self) {
@@ -8844,11 +8907,17 @@ impl MetricsState {
     }
 
     fn dec_obligations(&self) {
-        let _ = self
-            .active_obligations
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                Some(v.saturating_sub(1))
-            });
+        let prev = self.active_obligations.fetch_sub(1, Ordering::Relaxed);
+        if prev <= 0 {
+            self.negative_gauge_observations
+                .fetch_add(1, Ordering::Relaxed);
+            crate::tracing_compat::warn!(
+                stream = "asupersync.obligations.active",
+                delta = -1_i64,
+                signed_sum = prev.saturating_sub(1),
+                "OtelMetrics active_obligations gauge temporarily negative; clamping observed value to 0"
+            );
+        }
     }
 }
 
@@ -8909,16 +8978,26 @@ impl OtlpResourceBuilder {
         self
     }
 
-    /// Load attributes from OTEL_RESOURCE_ATTRIBUTES environment variable.
+    /// Load attributes from `OTEL_RESOURCE_ATTRIBUTES` and `OTEL_SERVICE_NAME`
+    /// environment variables.
     ///
-    /// **OTLP COMPLIANCE**: Environment attributes MUST override defaults but
-    /// MUST be overridden by programmatic attributes.
+    /// **OTLP COMPLIANCE**: Environment attributes override defaults and are
+    /// overridden by programmatic attributes. Per the OpenTelemetry resource
+    /// specification, `OTEL_SERVICE_NAME` takes precedence over `service.name`
+    /// in `OTEL_RESOURCE_ATTRIBUTES`.
     ///
     /// **Format**: "key1=value1,key2=value2,key3=value3"
     #[must_use]
     pub fn with_env_resource_attributes(mut self) -> Self {
         if let Ok(env_attrs_str) = std::env::var("OTEL_RESOURCE_ATTRIBUTES") {
             self.env_attrs = parse_otel_resource_attributes(&env_attrs_str);
+        }
+        if let Ok(service_name) = std::env::var("OTEL_SERVICE_NAME") {
+            let trimmed = service_name.trim();
+            if !trimmed.is_empty() {
+                self.env_attrs
+                    .insert("service.name".to_string(), trimmed.to_string());
+            }
         }
         self
     }
@@ -8961,6 +9040,17 @@ impl OtlpResourceBuilder {
         }
 
         final_attrs
+    }
+
+    /// Build an `opentelemetry_sdk::Resource` with OTLP specification priority
+    /// (`programmatic > OTEL_SERVICE_NAME > OTEL_RESOURCE_ATTRIBUTES > defaults`)
+    /// in deterministic sorted key order.
+    #[must_use]
+    pub fn build_sdk_resource(self) -> opentelemetry_sdk::Resource {
+        let merged: BTreeMap<String, String> = self.build().into_iter().collect();
+        opentelemetry_sdk::Resource::builder_empty()
+            .with_attributes(merged.into_iter().map(|(k, v)| KeyValue::new(k, v)))
+            .build()
     }
 
     /// Get current programmatic attributes.
@@ -9059,36 +9149,87 @@ impl OtelMetrics {
         Self::new_with_config(meter, MetricsConfig::default())
     }
 
-    /// Constructs a new OpenTelemetry metrics provider with OTLP-compliant resource detection.
+    /// Legacy constructor preserved for signature compatibility (ADR-003).
     ///
-    /// **OTLP SPECIFICATION COMPLIANCE**: This method implements proper resource detection
-    /// priority per OTLP specification: programmatic > environment > defaults.
+    /// **Important**: This method accepts an already-constructed [`Meter`], so
+    /// it **does not attach** any resource attributes to exported telemetry —
+    /// any `programmatic_attrs` passed here are discarded (with a warning log).
     ///
-    /// **Resource Detection**:
-    /// - Reads OTEL_RESOURCE_ATTRIBUTES environment variable
-    /// - Applies programmatic attributes if provided
-    /// - Uses default attributes as fallback
-    /// - Follows OTLP priority order
-    ///
-    /// **Note**: This is a convenience method. For external SDK integration,
-    /// use the resource attributes with `opentelemetry_sdk::Resource::new()`.
+    /// To actually attach detected and programmatic OTLP resource attributes
+    /// (`programmatic > OTEL_SERVICE_NAME > OTEL_RESOURCE_ATTRIBUTES > defaults`),
+    /// construct the provider and metrics together with
+    /// [`Self::with_provider_builder_and_resource_detection`] or
+    /// [`Self::with_exporter_and_resource_detection`], or attach
+    /// [`OtlpResourceBuilder::build_sdk_resource`] to your own
+    /// `SdkMeterProvider::builder().with_resource(...)`.
     #[must_use]
     pub fn new_with_resource_detection(
         meter: Meter,
         programmatic_attrs: Option<HashMap<String, String>>,
     ) -> Self {
-        // Build resource attributes with OTLP-compliant priority
-        let mut resource_builder = create_otlp_resource_attributes();
-        if let Some(attrs) = programmatic_attrs {
-            resource_builder = resource_builder.with_attributes(attrs);
+        if let Some(ref attrs) = programmatic_attrs
+            && !attrs.is_empty()
+        {
+            crate::tracing_compat::warn!(
+                dropped_attribute_count = attrs.len(),
+                "OtelMetrics::new_with_resource_detection cannot attach resource attributes to an existing Meter; \
+                 use OtelMetrics::with_provider_builder_and_resource_detection or with_exporter_and_resource_detection instead"
+            );
         }
-        let _resource_attrs = resource_builder.build();
-
-        // Note: The meter should already be configured with these resource attributes
-        // when the MeterProvider was created. This method demonstrates the proper
-        // resource detection pattern that should be used during SDK setup.
-
         Self::new_with_config(meter, MetricsConfig::default())
+    }
+
+    /// Finish a caller-configured `MeterProviderBuilder` (with any
+    /// `PeriodicReader`, `ManualReader`, or views) after attaching OTLP-merged
+    /// resource attributes (`programmatic > OTEL_SERVICE_NAME >
+    /// OTEL_RESOURCE_ATTRIBUTES > defaults`), paired with [`OtelMetrics`].
+    #[must_use]
+    pub fn with_provider_builder_and_resource_detection(
+        provider_builder: opentelemetry_sdk::metrics::MeterProviderBuilder,
+        programmatic_attrs: Option<HashMap<String, String>>,
+        config: MetricsConfig,
+    ) -> (Self, opentelemetry_sdk::metrics::SdkMeterProvider) {
+        use opentelemetry::metrics::MeterProvider as _;
+
+        let mut builder = create_otlp_resource_attributes();
+        if let Some(attrs) = programmatic_attrs {
+            builder = builder.with_attributes(attrs);
+        }
+        let resource = builder.build_sdk_resource();
+        let provider = provider_builder.with_resource(resource).build();
+        let meter = provider.meter("asupersync");
+        let metrics = Self::new_with_config(meter, config);
+        (metrics, provider)
+    }
+
+    /// Build an `SdkMeterProvider` with a [`PushMetricExporter`](opentelemetry_sdk::metrics::exporter::PushMetricExporter)
+    /// and OTLP-merged resource attributes
+    /// (`programmatic > OTEL_SERVICE_NAME > OTEL_RESOURCE_ATTRIBUTES > defaults`),
+    /// returning both [`OtelMetrics`] and the owning `SdkMeterProvider`.
+    #[must_use]
+    pub fn with_exporter_and_resource_detection<E>(
+        exporter: E,
+        programmatic_attrs: Option<HashMap<String, String>>,
+        config: MetricsConfig,
+    ) -> (Self, opentelemetry_sdk::metrics::SdkMeterProvider)
+    where
+        E: opentelemetry_sdk::metrics::exporter::PushMetricExporter,
+    {
+        let reader = opentelemetry_sdk::metrics::PeriodicReader::builder(exporter).build();
+        Self::with_provider_builder_and_resource_detection(
+            opentelemetry_sdk::metrics::SdkMeterProvider::builder().with_reader(reader),
+            programmatic_attrs,
+            config,
+        )
+    }
+
+    /// Number of times an active-resource gauge temporarily dipped below zero
+    /// due to out-of-order lifecycle callbacks.
+    #[must_use]
+    pub fn negative_gauge_observations(&self) -> u64 {
+        self.state
+            .negative_gauge_observations
+            .load(Ordering::Relaxed)
     }
 
     /// Constructs a new OpenTelemetry metrics provider with configuration.
@@ -9104,7 +9245,8 @@ impl OtelMetrics {
             .with_callback({
                 let state = Arc::clone(&state);
                 move |observer| {
-                    observer.observe(state.active_tasks.load(Ordering::Relaxed), &[]);
+                    let count = state.active_tasks.load(Ordering::Relaxed).max(0) as u64;
+                    observer.observe(count, &[]);
                 }
             })
             .build();
@@ -9115,7 +9257,8 @@ impl OtelMetrics {
             .with_callback({
                 let state = Arc::clone(&state);
                 move |observer| {
-                    observer.observe(state.active_regions.load(Ordering::Relaxed), &[]);
+                    let count = state.active_regions.load(Ordering::Relaxed).max(0) as u64;
+                    observer.observe(count, &[]);
                 }
             })
             .build();
@@ -9126,7 +9269,8 @@ impl OtelMetrics {
             .with_callback({
                 let state = Arc::clone(&state);
                 move |observer| {
-                    observer.observe(state.active_obligations.load(Ordering::Relaxed), &[]);
+                    let count = state.active_obligations.load(Ordering::Relaxed).max(0) as u64;
+                    observer.observe(count, &[]);
                 }
             })
             .build();
