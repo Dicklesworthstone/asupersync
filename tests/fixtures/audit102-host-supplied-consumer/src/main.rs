@@ -41,6 +41,19 @@ impl std::os::unix::io::AsRawFd for SyntheticHostSource {
     }
 }
 
+#[cfg(windows)]
+struct SyntheticHostSource(std::os::windows::io::RawSocket);
+
+#[cfg(windows)]
+impl std::os::windows::io::AsRawSocket for SyntheticHostSource {
+    fn as_raw_socket(&self) -> std::os::windows::io::RawSocket {
+        self.0
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+struct SyntheticHostSource(i32);
+
 /// Pure safe embedder-supplied readiness reactor (zero OS syscalls, zero threads).
 #[derive(Default)]
 struct EmbedderReactor {
@@ -60,7 +73,14 @@ impl EmbedderReactor {
     }
 
     fn registered_tokens(&self) -> Vec<Token> {
-        let mut tokens: Vec<Token> = self.inner.lock().unwrap().registered.keys().copied().collect();
+        let mut tokens: Vec<Token> = self
+            .inner
+            .lock()
+            .unwrap()
+            .registered
+            .keys()
+            .copied()
+            .collect();
         tokens.sort();
         tokens
     }
@@ -146,6 +166,10 @@ impl Future for HostIoWait {
             return Poll::Ready(Ok(()));
         }
         #[cfg(unix)]
+        let source = SyntheticHostSource(self.source_fd);
+        #[cfg(windows)]
+        let source = SyntheticHostSource(self.source_fd as std::os::windows::io::RawSocket);
+        #[cfg(not(any(unix, windows)))]
         let source = SyntheticHostSource(self.source_fd);
         let reg = match self
             .io_driver
@@ -364,7 +388,10 @@ fn main() {
     let mut cancel_handle = runtime.block_on(async move {
         let cx = Cx::current().expect("block_on installs root Cx");
         cx.spawn(move |child_cx| async move {
-            let permit = tx.reserve(&child_cx).await.expect("reserve obligation permit");
+            let permit = tx
+                .reserve(&child_cx)
+                .await
+                .expect("reserve obligation permit");
             cancel_ready_task.store(true, Ordering::Release);
             loop {
                 if child_cx.checkpoint().is_err() {
@@ -429,11 +456,17 @@ fn main() {
         let cx = Cx::current().expect("root Cx");
         let a = timer_handle.await;
         let b = io_handle.await;
-        let c = cancel_handle.join(&cx).await.expect("cancelled task cleaned up");
+        let c = cancel_handle
+            .join(&cx)
+            .await
+            .expect("cancelled task cleaned up");
         (a, b, c)
     });
     assert_eq!((v1, v2, v3), (101, 202, 303));
-    assert!(rx.try_recv().is_err(), "aborted permit must emit no message");
+    assert!(
+        rx.try_recv().is_err(),
+        "aborted permit must emit no message"
+    );
 
     if let Some(t) = current_process_thread_count() {
         assert_eq!(t, 1, "pumping must keep process at 1 OS thread, got {t}");

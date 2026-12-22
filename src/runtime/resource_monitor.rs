@@ -30,9 +30,9 @@ use crate::runtime::scheduler::SchedulerEvidenceMetrics;
 use crate::sync::LockMetricsSnapshot;
 use crate::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::sync::lock_ordering::{LockModule, LockOrderAtlasSnapshot, LockRank};
+use crate::sync::pl::RwLock;
 use crate::types::pressure::SystemPressure;
 use crate::types::{CapabilityBudget, RegionId};
-use crate::sync::pl::RwLock;
 #[cfg(feature = "full-serialization")]
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -5666,7 +5666,7 @@ mod platform {
         ))
     }
 
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "native-runtime"))]
     #[allow(unsafe_code)]
     pub fn process_fd_count() -> std::io::Result<u64> {
         use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
@@ -5682,7 +5682,12 @@ mod platform {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(all(windows, not(feature = "native-runtime")))]
+    pub fn process_fd_count() -> std::io::Result<u64> {
+        unsupported("process_fd_count")
+    }
+
+    #[cfg(all(windows, feature = "native-runtime"))]
     pub fn load_avg_1min_scaled() -> std::io::Result<u64> {
         let current = windows_cpu_times()?;
         let mut previous = WINDOWS_CPU_TIMES
@@ -5702,7 +5707,12 @@ mod platform {
         Ok(scaled)
     }
 
-    #[cfg(windows)]
+    #[cfg(all(windows, not(feature = "native-runtime")))]
+    pub fn load_avg_1min_scaled() -> std::io::Result<u64> {
+        unsupported("load_avg_1min_scaled")
+    }
+
+    #[cfg(all(windows, feature = "native-runtime"))]
     #[allow(unsafe_code)]
     pub fn process_connection_count() -> std::io::Result<u64> {
         use windows_sys::Win32::System::Threading::GetCurrentProcessId;
@@ -5739,7 +5749,12 @@ mod platform {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(all(windows, not(feature = "native-runtime")))]
+    pub fn process_connection_count() -> std::io::Result<u64> {
+        unsupported("process_connection_count")
+    }
+
+    #[cfg(all(windows, feature = "native-runtime"))]
     #[derive(Clone, Copy)]
     struct WindowsCpuTimes {
         idle: u64,
@@ -5747,23 +5762,23 @@ mod platform {
         user: u64,
     }
 
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "native-runtime"))]
     impl WindowsCpuTimes {
         fn total(self) -> u64 {
             self.kernel.saturating_add(self.user)
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "native-runtime"))]
     static WINDOWS_CPU_TIMES: std::sync::Mutex<Option<WindowsCpuTimes>> =
         std::sync::Mutex::new(None);
 
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "native-runtime"))]
     fn filetime_to_u64(filetime: windows_sys::Win32::Foundation::FILETIME) -> u64 {
         (u64::from(filetime.dwHighDateTime) << 32) | u64::from(filetime.dwLowDateTime)
     }
 
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "native-runtime"))]
     #[allow(unsafe_code)]
     fn windows_cpu_times() -> std::io::Result<WindowsCpuTimes> {
         use windows_sys::Win32::Foundation::FILETIME;
@@ -5786,13 +5801,13 @@ mod platform {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "native-runtime"))]
     mod windows_address_family {
         pub const IPV4: u32 = windows_sys::Win32::Networking::WinSock::AF_INET as u32;
         pub const IPV6: u32 = windows_sys::Win32::Networking::WinSock::AF_INET6 as u32;
     }
 
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "native-runtime"))]
     #[allow(unsafe_code)]
     fn windows_ip_table(
         mut fetch: impl FnMut(*mut core::ffi::c_void, *mut u32) -> u32,
@@ -5829,7 +5844,7 @@ mod platform {
         ))
     }
 
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "native-runtime"))]
     #[allow(unsafe_code)]
     fn count_windows_owner_pid_rows<Row>(
         table_name: &'static str,
@@ -5875,7 +5890,7 @@ mod platform {
         Ok(count)
     }
 
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "native-runtime"))]
     #[allow(unsafe_code)]
     fn windows_tcp_owner_pid_count(pid: u32, family: u32) -> std::io::Result<u64> {
         use windows_sys::Win32::NetworkManagement::IpHelper::{
@@ -5908,7 +5923,7 @@ mod platform {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "native-runtime"))]
     #[allow(unsafe_code)]
     fn windows_udp_owner_pid_count(pid: u32, family: u32) -> std::io::Result<u64> {
         use windows_sys::Win32::NetworkManagement::IpHelper::{
@@ -5937,18 +5952,28 @@ mod platform {
         }
     }
 
-    // ----- Unsupported platforms (others) -----------------------------------
+    // ----- Unsupported platforms (others & no-native-runtime fallbacks) -----
 
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd",
-        target_os = "dragonfly",
-        windows
-    )))]
+    #[cfg(any(
+        not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly",
+            windows
+        )),
+        not(feature = "native-runtime")
+    ))]
+    #[cfg_attr(
+        all(
+            any(target_os = "linux", target_os = "android"),
+            not(feature = "native-runtime")
+        ),
+        allow(dead_code)
+    )]
     fn unsupported<T>(what: &'static str) -> std::io::Result<T> {
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,

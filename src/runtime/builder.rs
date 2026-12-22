@@ -795,6 +795,7 @@ pub(crate) struct ThreadCensus {
 /// [`RuntimeBuilder::host_supplied`] and [`RuntimeBuilder::build_host_supplied`].
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum HostSuppliedServiceKind {
     /// Embedder-supplied clock and timer driver (`with_timer_driver`).
     Clock,
@@ -824,6 +825,7 @@ pub enum HostSuppliedServiceKind {
 /// required embedder service or requests an unsupported ambient OS service.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct HostSuppliedServiceError {
     /// Which service requirement or prohibition failed.
     pub service: HostSuppliedServiceKind,
@@ -851,7 +853,11 @@ impl HostSuppliedServiceError {
 #[cfg(not(target_arch = "wasm32"))]
 impl std::fmt::Display for HostSuppliedServiceError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "host-supplied service {:?}: {}", self.service, self.message)
+        write!(
+            f,
+            "host-supplied service {:?}: {}",
+            self.service, self.message
+        )
     }
 }
 
@@ -4197,8 +4203,9 @@ impl RuntimeBuilder {
         self.validate_host_supplied()?;
         self.platform_reactor = false;
         self.host_supplied_strict = false;
-        self.build_inner()
-            .map_err(|err| HostSuppliedServiceError::refused(HostSuppliedServiceKind::RuntimeInit, err.to_string()))
+        self.build_inner().map_err(|err| {
+            HostSuppliedServiceError::refused(HostSuppliedServiceKind::RuntimeInit, err.to_string())
+        })
     }
 
     #[allow(clippy::result_large_err)]
@@ -4228,7 +4235,7 @@ impl RuntimeBuilder {
             blocking_thread_stack_size,
             resource_sampling,
             #[cfg(not(target_arch = "wasm32"))]
-            host_supplied_strict: _,
+                host_supplied_strict: _,
             #[cfg(not(target_arch = "wasm32"))]
             wake_notifier,
         } = self;
@@ -8994,9 +9001,9 @@ impl RuntimeInner {
         if let Some(mailbox) = &self.spawn_mailbox {
             let join_state = Arc::new(Mutex::new(JoinState::with_producers(2)));
             let task_producer = JoinProducer::from_reserved(Arc::clone(&join_state));
-            let cancel_lease = crate::runtime::spawn_mailbox::JoinCancelLease::new(
-                Arc::clone(&join_state) as Arc<dyn crate::runtime::spawn_mailbox::JoinCancelTarget>,
-            );
+            let cancel_lease =
+                crate::runtime::spawn_mailbox::JoinCancelLease::new(Arc::clone(&join_state)
+                    as Arc<dyn crate::runtime::spawn_mailbox::JoinCancelTarget>);
             let wrapped = async move {
                 let result = CatchUnwind { inner: future }.await;
                 let outcome = handle_spawn_outcome(&result);
