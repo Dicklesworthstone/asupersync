@@ -13902,6 +13902,7 @@ impl RuntimeState {
         self.task_pressure.clone()
     }
 
+    #[cfg_attr(target_arch = "wasm32", expect(dead_code))]
     pub(crate) fn set_deadline_completions(
         &mut self,
         queue: Arc<super::deadline_monitor::DeadlineCompletionQueue>,

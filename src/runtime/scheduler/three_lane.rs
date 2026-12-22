@@ -6890,6 +6890,7 @@ impl ThreeLaneWorker {
     /// Then, on this thread and before it exits, this runtime's `spawn_local`
     /// requests still queued on the thread's lane resolve as cancelled, also
     /// when the loop unwinds (br-asupersync-01oghn M1).
+    #[cfg_attr(target_arch = "wasm32", expect(dead_code))]
     pub(crate) fn run_worker_thread(&mut self) {
         let _cancel_on_exit = self.spawn_mailbox.as_ref().map(|mailbox| {
             crate::runtime::spawn_mailbox::CancelLocalSpawnsOnExit(Arc::clone(mailbox))
