@@ -41,7 +41,8 @@
       "asupersync-rp8mnn (2026-10-12) re-locates two src/bin/atp.rs locators by +26 lines (13757, 13765 to 13783, 13791) after adding BondRecvArgs --rq-auth-key-stdin CLI support and unit test. No unsafe site is added or removed; categories, invariants, evidence, and no-claim boundaries are unchanged.",
       "2026-11-12 (FR Windows host): registers src/process/windows_pipe.rs (12 locators: overlapped child-pipe I/O for ChildStdin/ChildStdout/ChildStderr on Windows) and re-locates 0 src/process.rs locators that the new cfg(windows) stream fields and poll arms moved. 28 src/process.rs locators that were already stale at the parent commit are left as found.",
       "asupersync-8ynh18 (2026-11-14) refreshes the 14 existing locators moved by safe-only source-error delivery: two src/net/unix/stream.rs sites move from actual parent lines 830/850 to 884/904, and twelve src/process.rs sites after the child-pipe poll methods move by +16 lines. These 14 entries also had pre-existing locator drift, resolved against parent 75f280b62c16c5148efc79603ee9ca1d0924e796 and the reviewed working sources. Unrelated baseline drift is unchanged. No unsafe operation is added, removed, or modified; categories, invariants, evidence, and no-claim boundaries are unchanged. This locator refresh is not an executed contract or platform safety receipt.",
-      "asupersync-bi2462.177 (2026-12-22) registers src/runtime/reactor/completion.rs (12 locators: io_uring_completion module allow_unsafe_code plus eventfd creation/read/write, F_DUPFD_CLOEXEC descriptor duplication, io_uring SQ push, and unlocked poll waits for CQE/wake/stop eventfds). Categories, invariants, evidence, and explicit no-claim boundaries are documented in this ledger and docs/unsafe_boundary_ledger.md."
+      "asupersync-bi2462.177 (2026-12-22) registers src/runtime/reactor/completion.rs (12 locators: io_uring_completion module allow_unsafe_code plus eventfd creation/read/write, F_DUPFD_CLOEXEC descriptor duplication, io_uring SQ push, and unlocked poll waits for CQE/wake/stop eventfds). Categories, invariants, evidence, and explicit no-claim boundaries are documented in this ledger and docs/unsafe_boundary_ledger.md.",
+      "asupersync-bi2462.251 (2026-12-22) appends two narrow Unix process-group cleanup locators to unsafe-src-process-rs (src/process.rs:6295 non-full-platform/macOS libc::waitid(WEXITED|WNOHANG|WNOWAIT) and src/process.rs:6382 macOS libc::proc_listpids(PROC_PGRP_ONLY=2)) at the end of src/process.rs so existing locators keep their line numbers. Linux with full-platform uses safe nix waitid and /proc enumeration; macOS paths are cross-compiled and explicitly disclosed as unexecuted natively on macOS until a Mac host run completes."
     ]
   },
   "required_row_fields": [
@@ -366,10 +367,10 @@
   },
   "summary": {
     "boundary_rows": 108,
-    "operation_count": 944,
+    "operation_count": 946,
     "operation_kind_counts": {
       "allow_unsafe_code": 116,
-      "unsafe_block": 701,
+      "unsafe_block": 703,
       "unsafe_fn": 104,
       "unsafe_impl": 23,
       "unsafe_trait": 0
@@ -2829,6 +2830,16 @@
           "kind": "unsafe_block",
           "line": 5362,
           "pattern": "let child_alive = unsafe { libc::kill(isolated_pid, 0) == 0 };"
+        },
+        {
+          "kind": "unsafe_block",
+          "line": 6295,
+          "pattern": "let (ret, si_pid, si_code, si_status) = unsafe {"
+        },
+        {
+          "kind": "unsafe_block",
+          "line": 6382,
+          "pattern": "let pids = unsafe {"
         }
       ]
     },

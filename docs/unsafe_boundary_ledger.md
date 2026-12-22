@@ -288,6 +288,18 @@ explicitly rather than resolved or interpreted. Native Unix lifecycle tests
 and a Windows cross-target check do not execute these Win32 calls; a native
 Windows lifecycle lane is required before claiming runtime coverage.
 
+Owned process-group cleanup note for `src/process.rs` (`asupersync-bi2462.251`):
+the `unsafe-src-process-rs` row also covers two append-only Unix FFI calls at
+the end of `src/process.rs`: `libc::waitid(P_PID, pid, &mut info, WEXITED |
+WNOHANG | WNOWAIT)` (used on macOS, BSD, and non-`full-platform` Linux builds;
+`full-platform` Linux uses safe `nix::sys::wait::waitid`) and macOS
+`libc::proc_listpids(PROC_PGRP_ONLY = 2, pgid, ...)` to enumerate live members
+of an owned process group while the exited leader remains an unreaped zombie
+reserving its PGID. Both calls operate only on stack-zeroed `siginfo_t` or
+length-checked `Vec<libc::pid_t>` buffers for direct owned children; Linux tests
+and macOS cross-target checks do not execute the macOS `proc_listpids` path
+natively.
+
 breakage rehearsal for unsafe review changes:
 
 1. Add a temporary unledgered unsafe site in a local throwaway edit.

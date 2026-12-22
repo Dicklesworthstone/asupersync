@@ -62,7 +62,10 @@ use std::cmp::Ordering;
 use std::os::unix::io::{AsRawFd, RawFd};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
-#[cfg(all(feature = "full-platform", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    feature = "full-platform",
+    any(target_os = "linux", target_os = "macos")
+))]
 use std::os::unix::{ffi::OsStrExt, net::UnixStream};
 #[cfg(windows)]
 use std::os::windows::{
@@ -687,7 +690,10 @@ impl ExactImageCommand {
             )));
         }
         crate::cx::io_gate::require_ambient_io("process::ExactImageCommand::spawn")?;
-        #[cfg(all(feature = "full-platform", any(target_os = "linux", target_os = "macos")))]
+        #[cfg(all(
+            feature = "full-platform",
+            any(target_os = "linux", target_os = "macos")
+        ))]
         {
             spawn_exact_image_unix(self)
         }
@@ -696,7 +702,10 @@ impl ExactImageCommand {
             spawn_exact_image_windows(self)
         }
         #[cfg(not(any(
-            all(feature = "full-platform", any(target_os = "linux", target_os = "macos")),
+            all(
+                feature = "full-platform",
+                any(target_os = "linux", target_os = "macos")
+            ),
             windows
         )))]
         {
@@ -708,12 +717,18 @@ impl ExactImageCommand {
     }
 }
 
-#[cfg(all(feature = "full-platform", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    feature = "full-platform",
+    any(target_os = "linux", target_os = "macos")
+))]
 type ExactImagePipe = UnixStream;
 #[cfg(windows)]
 type ExactImagePipe = std::fs::File;
 #[cfg(not(any(
-    all(feature = "full-platform", any(target_os = "linux", target_os = "macos")),
+    all(
+        feature = "full-platform",
+        any(target_os = "linux", target_os = "macos")
+    ),
     windows
 )))]
 #[derive(Debug)]
@@ -729,14 +744,20 @@ pub struct ExactImageChildStdin {
 impl std::io::Write for ExactImageChildStdin {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         #[cfg(any(
-            all(feature = "full-platform", any(target_os = "linux", target_os = "macos")),
+            all(
+                feature = "full-platform",
+                any(target_os = "linux", target_os = "macos")
+            ),
             windows
         ))]
         {
             std::io::Write::write(&mut self.inner, buf)
         }
         #[cfg(not(any(
-            all(feature = "full-platform", any(target_os = "linux", target_os = "macos")),
+            all(
+                feature = "full-platform",
+                any(target_os = "linux", target_os = "macos")
+            ),
             windows
         )))]
         {
@@ -750,14 +771,20 @@ impl std::io::Write for ExactImageChildStdin {
 
     fn flush(&mut self) -> io::Result<()> {
         #[cfg(any(
-            all(feature = "full-platform", any(target_os = "linux", target_os = "macos")),
+            all(
+                feature = "full-platform",
+                any(target_os = "linux", target_os = "macos")
+            ),
             windows
         ))]
         {
             std::io::Write::flush(&mut self.inner)
         }
         #[cfg(not(any(
-            all(feature = "full-platform", any(target_os = "linux", target_os = "macos")),
+            all(
+                feature = "full-platform",
+                any(target_os = "linux", target_os = "macos")
+            ),
             windows
         )))]
         {
@@ -779,14 +806,20 @@ pub struct ExactImageChildStdout {
 impl std::io::Read for ExactImageChildStdout {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         #[cfg(any(
-            all(feature = "full-platform", any(target_os = "linux", target_os = "macos")),
+            all(
+                feature = "full-platform",
+                any(target_os = "linux", target_os = "macos")
+            ),
             windows
         ))]
         {
             self.inner.read(buf)
         }
         #[cfg(not(any(
-            all(feature = "full-platform", any(target_os = "linux", target_os = "macos")),
+            all(
+                feature = "full-platform",
+                any(target_os = "linux", target_os = "macos")
+            ),
             windows
         )))]
         {
@@ -809,14 +842,20 @@ pub struct ExactImageChildStderr {
 impl std::io::Read for ExactImageChildStderr {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         #[cfg(any(
-            all(feature = "full-platform", any(target_os = "linux", target_os = "macos")),
+            all(
+                feature = "full-platform",
+                any(target_os = "linux", target_os = "macos")
+            ),
             windows
         ))]
         {
             self.inner.read(buf)
         }
         #[cfg(not(any(
-            all(feature = "full-platform", any(target_os = "linux", target_os = "macos")),
+            all(
+                feature = "full-platform",
+                any(target_os = "linux", target_os = "macos")
+            ),
             windows
         )))]
         {
@@ -914,14 +953,20 @@ impl Drop for ExactImageChild {
 }
 
 #[cfg(not(any(
-    all(feature = "full-platform", any(target_os = "linux", target_os = "macos")),
+    all(
+        feature = "full-platform",
+        any(target_os = "linux", target_os = "macos")
+    ),
     windows
 )))]
 #[derive(Debug)]
 struct ExactImagePlatformChild;
 
 #[cfg(not(any(
-    all(feature = "full-platform", any(target_os = "linux", target_os = "macos")),
+    all(
+        feature = "full-platform",
+        any(target_os = "linux", target_os = "macos")
+    ),
     windows
 )))]
 impl ExactImagePlatformChild {
@@ -951,7 +996,10 @@ impl ExactImagePlatformChild {
     }
 }
 
-#[cfg(all(feature = "full-platform", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    feature = "full-platform",
+    any(target_os = "linux", target_os = "macos")
+))]
 #[derive(Debug)]
 struct ExactImagePlatformChild {
     pid: nix::unistd::Pid,
@@ -960,7 +1008,10 @@ struct ExactImagePlatformChild {
     tree_terminated: bool,
 }
 
-#[cfg(all(feature = "full-platform", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    feature = "full-platform",
+    any(target_os = "linux", target_os = "macos")
+))]
 impl ExactImagePlatformChild {
     fn id(&self) -> u32 {
         debug_assert!(self.pid.as_raw() > 0);
@@ -1047,7 +1098,10 @@ impl ExactImagePlatformChild {
     }
 }
 
-#[cfg(all(feature = "full-platform", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    feature = "full-platform",
+    any(target_os = "linux", target_os = "macos")
+))]
 fn exact_image_exit_status(status: nix::sys::wait::WaitStatus) -> Option<ExitStatus> {
     match status {
         nix::sys::wait::WaitStatus::Exited(_, code) => {
@@ -1060,12 +1114,18 @@ fn exact_image_exit_status(status: nix::sys::wait::WaitStatus) -> Option<ExitSta
     }
 }
 
-#[cfg(all(feature = "full-platform", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    feature = "full-platform",
+    any(target_os = "linux", target_os = "macos")
+))]
 fn nix_errno_to_io(error: nix::errno::Errno) -> io::Error {
     io::Error::from_raw_os_error(error as i32)
 }
 
-#[cfg(all(feature = "full-platform", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    feature = "full-platform",
+    any(target_os = "linux", target_os = "macos")
+))]
 fn exact_image_spawn_error(program: &Path, error: nix::errno::Errno) -> ProcessError {
     match error {
         nix::errno::Errno::ENOENT => ProcessError::NotFound(program.display().to_string()),
@@ -1076,14 +1136,20 @@ fn exact_image_spawn_error(program: &Path, error: nix::errno::Errno) -> ProcessE
     }
 }
 
-#[cfg(all(feature = "full-platform", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    feature = "full-platform",
+    any(target_os = "linux", target_os = "macos")
+))]
 fn exact_image_cstring(bytes: &[u8], what: &str) -> Result<std::ffi::CString, ProcessError> {
     std::ffi::CString::new(bytes).map_err(|_| {
         ProcessError::InvalidConfiguration(format!("{what} contains an interior NUL byte"))
     })
 }
 
-#[cfg(all(feature = "full-platform", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    feature = "full-platform",
+    any(target_os = "linux", target_os = "macos")
+))]
 fn exact_image_unix_vectors(
     command: &ExactImageCommand,
 ) -> Result<(Vec<std::ffi::CString>, Vec<std::ffi::CString>), ProcessError> {
@@ -1120,7 +1186,10 @@ fn exact_image_unix_vectors(
     Ok((argv, env))
 }
 
-#[cfg(all(feature = "full-platform", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    feature = "full-platform",
+    any(target_os = "linux", target_os = "macos")
+))]
 fn reserve_exact_image_standard_fds() -> io::Result<Vec<std::fs::File>> {
     let mut reservations = Vec::new();
     loop {
@@ -1136,7 +1205,10 @@ fn reserve_exact_image_standard_fds() -> io::Result<Vec<std::fs::File>> {
     }
 }
 
-#[cfg(all(feature = "full-platform", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    feature = "full-platform",
+    any(target_os = "linux", target_os = "macos")
+))]
 fn add_exact_image_close_action(
     actions: &mut nix::spawn::PosixSpawnFileActions,
     fd: RawFd,
@@ -1157,7 +1229,10 @@ fn add_exact_image_close_action(
 /// this call's success condition, not a failure. Linux accepts the same
 /// sequence and returns `Ok`. These sockets come straight from
 /// `UnixStream::pair()`, so no other source of `ENOTCONN` is reachable.
-#[cfg(all(feature = "full-platform", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    feature = "full-platform",
+    any(target_os = "linux", target_os = "macos")
+))]
 fn shutdown_exact_image_direction(
     stream: &UnixStream,
     direction: std::net::Shutdown,
@@ -1178,7 +1253,10 @@ fn shutdown_exact_image_direction(
 /// same host and load, same output bytes. 4 MB and 16 MB were no faster.
 /// Linux starts at about 208 KB (`net.core.wmem_default`) and clamps requests
 /// to `wmem_max`, so it keeps its default (br-asupersync-u9dtoj).
-#[cfg(all(feature = "full-platform", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    feature = "full-platform",
+    any(target_os = "linux", target_os = "macos")
+))]
 const EXACT_IMAGE_STREAM_BUFFER_BYTES: usize = 1 << 20;
 
 /// On macOS, raises the send buffer of `writer` and the receive buffer of
@@ -1188,7 +1266,10 @@ const EXACT_IMAGE_STREAM_BUFFER_BYTES: usize = 1 << 20;
 /// Best effort: the size only affects throughput, so a host that refuses it
 /// (`kern.ipc.maxsockbuf` below 1 MB) still gets a working child with the
 /// default buffers.
-#[cfg(all(feature = "full-platform", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    feature = "full-platform",
+    any(target_os = "linux", target_os = "macos")
+))]
 fn size_exact_image_stream(writer: &UnixStream, reader: &UnixStream) {
     if cfg!(target_os = "macos") {
         let _ =
@@ -1198,7 +1279,10 @@ fn size_exact_image_stream(writer: &UnixStream, reader: &UnixStream) {
     }
 }
 
-#[cfg(all(feature = "full-platform", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    feature = "full-platform",
+    any(target_os = "linux", target_os = "macos")
+))]
 fn spawn_exact_image_unix(command: &ExactImageCommand) -> Result<ExactImageChild, ProcessError> {
     use std::net::Shutdown;
 
@@ -5998,7 +6082,10 @@ impl Child {
 /// observe an exit without reaping (Linux `waitid` with `WNOWAIT`), the child
 /// stays an unreaped zombie, which keeps the number reserved, until the group
 /// has been killed.
-#[cfg(all(feature = "full-platform", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    feature = "full-platform",
+    any(target_os = "linux", target_os = "macos")
+))]
 #[derive(Clone, Copy, Debug)]
 enum ExactImageExit {
     /// Not seen to exit yet.
@@ -6010,11 +6097,17 @@ enum ExactImageExit {
 }
 
 /// Whether [`exact_image_peek_exit`] leaves an exited child unreaped.
-#[cfg(all(feature = "full-platform", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    feature = "full-platform",
+    any(target_os = "linux", target_os = "macos")
+))]
 const EXACT_IMAGE_PEEK_KEEPS_ZOMBIE: bool =
     cfg!(all(target_os = "linux", not(target_env = "uclibc")));
 
-#[cfg(all(feature = "full-platform", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    feature = "full-platform",
+    any(target_os = "linux", target_os = "macos")
+))]
 impl ExactImageExit {
     fn observed(self) -> Option<ExitStatus> {
         match self {
@@ -6035,7 +6128,11 @@ impl ExactImageExit {
 
 /// Reports, without blocking, whether `pid` has exited. On Linux the child is
 /// left unreaped; elsewhere (no `waitid` in nix) it is reaped, as before.
-#[cfg(all(feature = "full-platform", target_os = "linux", not(target_env = "uclibc")))]
+#[cfg(all(
+    feature = "full-platform",
+    target_os = "linux",
+    not(target_env = "uclibc")
+))]
 fn exact_image_peek_exit(pid: nix::unistd::Pid) -> nix::Result<nix::sys::wait::WaitStatus> {
     use nix::sys::wait::{Id, WaitPidFlag};
     nix::sys::wait::waitid(
@@ -6052,7 +6149,10 @@ fn exact_image_peek_exit(pid: nix::unistd::Pid) -> nix::Result<nix::sys::wait::W
     nix::sys::wait::waitpid(pid, Some(nix::sys::wait::WaitPidFlag::WNOHANG))
 }
 
-#[cfg(all(feature = "full-platform", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    feature = "full-platform",
+    any(target_os = "linux", target_os = "macos")
+))]
 impl ExactImagePlatformChild {
     /// Blocks until the direct child exits. On Linux the child is left
     /// unreaped, so [`ExactImageChild::wait`] kills the group while the zombie
@@ -6107,7 +6207,10 @@ impl ExactImagePlatformChild {
 }
 
 #[cfg(not(any(
-    all(feature = "full-platform", any(target_os = "linux", target_os = "macos")),
+    all(
+        feature = "full-platform",
+        any(target_os = "linux", target_os = "macos")
+    ),
     windows
 )))]
 impl ExactImagePlatformChild {
@@ -6152,6 +6255,290 @@ pub use bounded_output::{
 mod windows_pipe;
 
 // Region-owned process lifetimes preserve the legacy Child drop contract above.
+// Append-only helpers for `src/process/owned.rs` (`asupersync-bi2462.251`):
+// placed here so all existing unsafe-ledger line locators above stay put.
+#[cfg(all(
+    feature = "full-platform",
+    target_os = "linux",
+    not(target_env = "uclibc")
+))]
+fn peek_child_exit_nowait(pid: libc::pid_t) -> Result<Option<ExitStatus>, ProcessError> {
+    loop {
+        match exact_image_peek_exit(nix::unistd::Pid::from_raw(pid)) {
+            Ok(nix::sys::wait::WaitStatus::StillAlive) => return Ok(None),
+            Ok(status) => {
+                if let Some(exit_status) = exact_image_exit_status(status) {
+                    return Ok(Some(exit_status));
+                }
+                return Ok(None);
+            }
+            Err(nix::errno::Errno::EINTR) => {}
+            Err(error) => return Err(ProcessError::Io(nix_errno_to_io(error))),
+        }
+    }
+}
+
+#[cfg(all(
+    unix,
+    not(all(
+        feature = "full-platform",
+        target_os = "linux",
+        not(target_env = "uclibc")
+    ))
+))]
+fn peek_child_exit_nowait(pid: libc::pid_t) -> Result<Option<ExitStatus>, ProcessError> {
+    let id = libc::id_t::try_from(pid)
+        .map_err(|_| ProcessError::Io(io::Error::from_raw_os_error(libc::EINVAL)))?;
+    loop {
+        // SAFETY: `info` is zero-initialized before `waitid(P_PID, ..., WEXITED | WNOHANG | WNOWAIT)`
+        // writes kernel exit status for our direct child `pid` without reaping it.
+        let (ret, si_pid, si_code, si_status) = unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            let ret = libc::waitid(
+                libc::P_PID,
+                id,
+                &raw mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            );
+            (ret, info.si_pid(), info.si_code, info.si_status())
+        };
+        if ret != 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(ProcessError::Io(error));
+        }
+        if si_pid == 0 {
+            return Ok(None);
+        }
+        if si_code == libc::CLD_EXITED {
+            return Ok(Some(ExitStatus::from_parts(Some(si_status), None)));
+        }
+        if si_code == libc::CLD_KILLED || si_code == libc::CLD_DUMPED {
+            return Ok(Some(ExitStatus::from_parts(None, Some(si_status))));
+        }
+        return Ok(None);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn list_process_group_members(pgid: libc::pid_t, exclude_pid: Option<libc::pid_t>) -> Vec<u32> {
+    let mut members = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return members;
+    };
+    for entry in entries.flatten() {
+        let Ok(pid_u32) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let Ok(pid) = libc::pid_t::try_from(pid_u32) else {
+            continue;
+        };
+        if exclude_pid == Some(pid) {
+            continue;
+        }
+        let Ok(stat) =
+            std::fs::read_to_string(Path::new("/proc").join(pid_u32.to_string()).join("stat"))
+        else {
+            continue;
+        };
+        let Some((_, rest)) = stat.rsplit_once(") ") else {
+            continue;
+        };
+        let mut fields = rest.split_whitespace();
+        let Some(state) = fields.next() else {
+            continue;
+        };
+        if matches!(state, "Z" | "X" | "x") {
+            continue;
+        }
+        let _ppid = fields.next();
+        let Some(member_pgid) = fields
+            .next()
+            .and_then(|value| value.parse::<libc::pid_t>().ok())
+        else {
+            continue;
+        };
+        if member_pgid == pgid {
+            members.push(pid_u32);
+        }
+    }
+    members.sort_unstable();
+    members.dedup();
+    members
+}
+
+#[cfg(target_os = "macos")]
+fn list_process_group_members(pgid: libc::pid_t, exclude_pid: Option<libc::pid_t>) -> Vec<u32> {
+    // `PROC_PGRP_ONLY` is defined as 2 in `<sys/proc_info.h>` (not re-exported by `libc`).
+    const PROC_PGRP_ONLY: u32 = 2;
+    let Ok(typeinfo) = u32::try_from(pgid) else {
+        return Vec::new();
+    };
+    let pid_size = std::mem::size_of::<libc::pid_t>();
+    // SAFETY: `proc_listpids` with a null buffer queries the required byte size; the second call
+    // writes at most `buf_bytes` into the owned `Vec<libc::pid_t>` allocation.
+    let pids = unsafe {
+        let needed = libc::proc_listpids(PROC_PGRP_ONLY, typeinfo, std::ptr::null_mut(), 0);
+        if needed <= 0 {
+            return Vec::new();
+        }
+        let capacity = (needed as usize / pid_size).saturating_add(64);
+        let Some(buf_bytes) = capacity
+            .checked_mul(pid_size)
+            .and_then(|bytes| libc::c_int::try_from(bytes).ok())
+        else {
+            return Vec::new();
+        };
+        let mut buf = vec![0 as libc::pid_t; capacity];
+        let written = libc::proc_listpids(
+            PROC_PGRP_ONLY,
+            typeinfo,
+            buf.as_mut_ptr().cast::<libc::c_void>(),
+            buf_bytes,
+        );
+        if written <= 0 {
+            return Vec::new();
+        }
+        let count = (written as usize / pid_size).min(buf.len());
+        buf.truncate(count);
+        buf
+    };
+    let mut members: Vec<u32> = pids
+        .into_iter()
+        .filter(|&pid| pid > 0 && exclude_pid != Some(pid))
+        .filter_map(|pid| u32::try_from(pid).ok())
+        .collect();
+    members.sort_unstable();
+    members.dedup();
+    members
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn list_process_group_members(_pgid: libc::pid_t, _exclude_pid: Option<libc::pid_t>) -> Vec<u32> {
+    Vec::new()
+}
+
+#[cfg(unix)]
+fn signal_process_group_raw(pgid: libc::pid_t, sig: i32) -> Result<(), ProcessError> {
+    ChildSignalTarget::ProcessGroup(pgid).send(sig)
+}
+
+#[cfg(unix)]
+fn signal_pid_raw(pid: libc::pid_t, sig: i32) -> Result<(), ProcessError> {
+    ChildSignalTarget::Process(pid).send(sig)
+}
+
+#[cfg(unix)]
+fn probe_process_group_exists(pgid: libc::pid_t) -> Result<bool, ProcessError> {
+    match ChildSignalTarget::ProcessGroup(pgid).send(0) {
+        Ok(()) => Ok(true),
+        Err(ProcessError::Io(error)) if error.raw_os_error() == Some(libc::ESRCH) => Ok(false),
+        #[cfg(target_os = "macos")]
+        Err(ProcessError::Io(error)) if error.raw_os_error() == Some(libc::EPERM) => {
+            Ok(!list_process_group_members(pgid, None).is_empty())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn validate_linux_cgroup_dir(path: &Path) -> Result<(), ProcessError> {
+    if !path.is_dir() {
+        return Err(ProcessError::Io(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("linux cgroup directory does not exist: {}", path.display()),
+        )));
+    }
+    let procs = path.join("cgroup.procs");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&procs)
+        .map(|_| ())
+        .map_err(ProcessError::Io)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn validate_linux_cgroup_dir(_path: &Path) -> Result<(), ProcessError> {
+    Err(ProcessError::Unsupported(
+        "linux cgroup containment is only supported on Linux".to_owned(),
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn attach_linux_cgroup_pid(path: &Path, pid: libc::pid_t) -> Result<(), ProcessError> {
+    std::fs::write(path.join("cgroup.procs"), format!("{pid}\n")).map_err(ProcessError::Io)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn attach_linux_cgroup_pid(_path: &Path, _pid: libc::pid_t) -> Result<(), ProcessError> {
+    Err(ProcessError::Unsupported(
+        "linux cgroup containment is only supported on Linux".to_owned(),
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn list_linux_cgroup_members(path: &Path, exclude_pid: Option<libc::pid_t>) -> Vec<u32> {
+    let Ok(contents) = std::fs::read_to_string(path.join("cgroup.procs")) else {
+        return Vec::new();
+    };
+    let mut members: Vec<u32> = contents
+        .lines()
+        .filter_map(|line| line.trim().parse::<u32>().ok())
+        .filter(|&pid| {
+            if let Ok(raw) = libc::pid_t::try_from(pid) {
+                if exclude_pid == Some(raw) {
+                    return false;
+                }
+            }
+            // Exclude exited zombies waiting on reap.
+            let Ok(stat) =
+                std::fs::read_to_string(Path::new("/proc").join(pid.to_string()).join("stat"))
+            else {
+                return false;
+            };
+            stat.rsplit_once(") ")
+                .and_then(|(_, rest)| rest.split_whitespace().next())
+                .is_some_and(|state| !matches!(state, "Z" | "X" | "x"))
+        })
+        .collect();
+    members.sort_unstable();
+    members.dedup();
+    members
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn list_linux_cgroup_members(_path: &Path, _exclude_pid: Option<libc::pid_t>) -> Vec<u32> {
+    Vec::new()
+}
+
+#[cfg(target_os = "linux")]
+fn kill_linux_cgroup(path: &Path) -> Result<bool, ProcessError> {
+    match std::fs::write(path.join("cgroup.kill"), "1\n") {
+        Ok(()) => Ok(true),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::Unsupported
+            ) || error.raw_os_error() == Some(libc::ENOSYS) =>
+        {
+            for pid in list_linux_cgroup_members(path, None) {
+                if let Ok(raw) = libc::pid_t::try_from(pid) {
+                    let _ = signal_pid_raw(raw, libc::SIGKILL);
+                }
+            }
+            Ok(false)
+        }
+        Err(error) => Err(ProcessError::Io(error)),
+    }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn kill_linux_cgroup(_path: &Path) -> Result<bool, ProcessError> {
+    Ok(false)
+}
+
 #[cfg(unix)]
 mod owned;
 #[cfg(unix)]
