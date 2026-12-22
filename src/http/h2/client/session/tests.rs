@@ -949,3 +949,380 @@ mod streaming {
         assert!(session.is_closed()); assert_eq!(peer.wire.lock().drops, 1);
     }
 }
+
+mod bi2462_269_close_race_tests {
+    use super::*;
+    use std::mem::ManuallyDrop;
+    use std::task::{RawWaker, RawWakerVTable};
+
+    struct CloneTriggerWaker {
+        target_clone: usize,
+        clones: AtomicUsize,
+        wakes: AtomicUsize,
+        hook: Mutex<Option<Box<dyn FnOnce() + Send + 'static>>>,
+    }
+
+    impl CloneTriggerWaker {
+        fn new(target_clone: usize, hook: Option<Box<dyn FnOnce() + Send + 'static>>) -> Arc<Self> {
+            Arc::new(Self {
+                target_clone,
+                clones: AtomicUsize::new(0),
+                wakes: AtomicUsize::new(0),
+                hook: Mutex::new(hook),
+            })
+        }
+
+        #[allow(unsafe_code)]
+        fn waker(self: &Arc<Self>) -> Waker {
+            let data = Arc::into_raw(Arc::clone(self)).cast();
+            let raw = RawWaker::new(data, &VTABLE);
+            // SAFETY: `data` owns one strong `Arc<CloneTriggerWaker>` and every
+            // vtable operation below preserves or consumes ownership per
+            // `RawWaker` contract.
+            unsafe { Waker::from_raw(raw) }
+        }
+
+        fn clones(&self) -> usize {
+            self.clones.load(Ordering::SeqCst)
+        }
+
+        fn wakes(&self) -> usize {
+            self.wakes.load(Ordering::SeqCst)
+        }
+    }
+
+    #[allow(unsafe_code)]
+    unsafe fn raw_clone(data: *const ()) -> RawWaker {
+        let probe = ManuallyDrop::new(unsafe {
+            Arc::<CloneTriggerWaker>::from_raw(data.cast::<CloneTriggerWaker>())
+        });
+        let nth = probe.clones.fetch_add(1, Ordering::SeqCst) + 1;
+        if probe.target_clone != 0 && nth == probe.target_clone {
+            if let Some(hook) = probe.hook.lock().take() {
+                hook();
+            }
+        }
+        let cloned = Arc::clone(&*probe);
+        RawWaker::new(Arc::into_raw(cloned).cast(), &VTABLE)
+    }
+
+    #[allow(unsafe_code)]
+    unsafe fn raw_wake(data: *const ()) {
+        let probe = unsafe { Arc::<CloneTriggerWaker>::from_raw(data.cast::<CloneTriggerWaker>()) };
+        probe.wakes.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[allow(unsafe_code)]
+    unsafe fn raw_wake_by_ref(data: *const ()) {
+        let probe = ManuallyDrop::new(unsafe {
+            Arc::<CloneTriggerWaker>::from_raw(data.cast::<CloneTriggerWaker>())
+        });
+        probe.wakes.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[allow(unsafe_code)]
+    unsafe fn raw_drop(data: *const ()) {
+        let _ = unsafe { Arc::<CloneTriggerWaker>::from_raw(data.cast::<CloneTriggerWaker>()) };
+    }
+
+    static VTABLE: RawWakerVTable =
+        RawWakerVTable::new(raw_clone, raw_wake, raw_wake_by_ref, raw_drop);
+
+    fn start_parked_idle_session() -> (Http2Session, Pin<Box<Http2SessionDriver<TestIo>>>, Peer) {
+        let (session, mut driver, mut peer) = start(&Http2Client::new(), config(2, 2), 4, 65_535);
+        // Complete initial SETTINGS handshake and drain all initial outbound frames
+        // with a first waker until the driver is genuinely idle and parked.
+        for _ in 0..4 {
+            turn(&mut driver);
+            peer.collect();
+        }
+        assert!(peer.wire.lock().outgoing.is_empty());
+        assert!(peer.wire.lock().incoming.is_empty());
+        (session, driver, peer)
+    }
+
+    #[test]
+    fn bi2462_269_raw_waker_close_on_every_clone_never_parks_driver() {
+        let (probe_session, mut probe_driver, _probe_peer) = start_parked_idle_session();
+        let counter = CloneTriggerWaker::new(0, None);
+        let waker = counter.waker();
+        let mut task_cx = Context::from_waker(&waker);
+        assert!(probe_driver.as_mut().poll(&mut task_cx).is_pending());
+        let total_clones = counter.clones();
+        assert!(
+            total_clones >= 2,
+            "expected parked driver poll to clone waker at least twice, got {total_clones}"
+        );
+        probe_session.close();
+        assert!(ready(probe_driver).is_ok());
+
+        for target_clone in 1..=total_clones {
+            let (session, mut driver, _peer) = start_parked_idle_session();
+            let close_session = session.clone();
+            let probe = CloneTriggerWaker::new(
+                target_clone,
+                Some(Box::new(move || {
+                    close_session.close();
+                })),
+            );
+            let waker = probe.waker();
+            let mut task_cx = Context::from_waker(&waker);
+            let poll_result = driver.as_mut().poll(&mut task_cx);
+            let wakes = probe.wakes();
+            let finishing = driver.finishing;
+            eprintln!(
+                "bi2462_269_raw_waker target_clone={target_clone}/{total_clones} clones={} wakes={wakes} finishing={finishing} drain_started={} pending={}",
+                probe.clones(),
+                driver.drain_started,
+                poll_result.is_pending()
+            );
+            if poll_result.is_pending() {
+                assert!(
+                    wakes > 0 || finishing,
+                    "close() on clone {target_clone}/{total_clones} parked driver without waking second waker (wakes={wakes}, finishing={finishing}, drain_started={})",
+                    driver.drain_started
+                );
+            }
+            assert!(ready(driver).is_ok());
+        }
+    }
+
+    #[test]
+    fn bi2462_269_close_between_seal_check_and_poll_recv_idle_and_active() {
+        // Case A: Idle driver — queue one GET whose caller is already cancelled
+        // so pass 0 receives and completes it leaving zero active streams, then
+        // call close() inside the hold between seal_input() and poll_recv() on
+        // pass 1. Without `progress = true`, poll_inner returns Pending with
+        // finishing=false and wakes=0 and parks until drain_timeout.
+        {
+            let (session, mut driver, _peer) = start_parked_idle_session();
+            let caller_cx = Cx::for_testing();
+            let mut cancelled_req =
+                Box::pin(session.get("http://example.test/cancelled").send(&caller_cx));
+            assert!(poll(cancelled_req.as_mut()).is_pending());
+            caller_cx.cancel_fast(crate::types::CancelKind::User);
+
+            let pass_counter = Arc::new(AtomicUsize::new(0));
+            let close_session = session.clone();
+            let pass_for_hook = Arc::clone(&pass_counter);
+            driver.as_mut().get_mut().set_between_seal_and_poll_recv_hook(move || {
+                let pass = pass_for_hook.fetch_add(1, Ordering::SeqCst);
+                if pass == 1 {
+                    close_session.close();
+                }
+            });
+
+            let wakes = Arc::new(WakeCount::default());
+            let waker = Waker::from(Arc::clone(&wakes));
+            let mut task_cx = Context::from_waker(&waker);
+            let poll_result = driver.as_mut().poll(&mut task_cx);
+            let wake_count = wakes.0.load(Ordering::SeqCst);
+            let finishing = driver.finishing;
+            let drain_started = driver.drain_started;
+            eprintln!(
+                "bi2462_269_hold_idle passes={} wakes={wake_count} finishing={finishing} drain_started={} pending={}",
+                pass_counter.load(Ordering::SeqCst),
+                drain_started,
+                poll_result.is_pending()
+            );
+            assert!(
+                pass_counter.load(Ordering::SeqCst) >= 2,
+                "hold hook must reach pass 1 after receiving cancelled GET"
+            );
+            assert!(matches!(
+                poll(cancelled_req.as_mut()),
+                Poll::Ready(Err(Http2ClientError::Cancelled(_)))
+            ));
+            if poll_result.is_pending() {
+                assert!(
+                    finishing || wake_count > 0,
+                    "idle driver parked after close() between seal_input() and poll_recv() (finishing={finishing}, wakes={wake_count}, drain_started={drain_started})"
+                );
+            }
+            driver.as_mut().get_mut().clear_between_seal_and_poll_recv_hook();
+            assert!(ready(driver).is_ok());
+        }
+
+        // Case B: One active stream — close() between seal_input() and poll_recv()
+        // starts graceful drain, keeps the active stream alive until its
+        // response arrives, then emits GOAWAY and completes cleanly.
+        {
+            let (session, mut driver, mut peer) = start_parked_idle_session();
+            let live_cx = Cx::for_testing();
+            let mut live_req = Box::pin(session.get("http://example.test/live").send(&live_cx));
+            assert!(poll(live_req.as_mut()).is_pending());
+            turn(&mut driver);
+            peer.collect();
+            assert_eq!(peer.streams(), vec![1]);
+
+            let cancelled_cx = Cx::for_testing();
+            let mut cancelled_req =
+                Box::pin(session.get("http://example.test/cancelled").send(&cancelled_cx));
+            assert!(poll(cancelled_req.as_mut()).is_pending());
+            cancelled_cx.cancel_fast(crate::types::CancelKind::User);
+
+            let pass_counter = Arc::new(AtomicUsize::new(0));
+            let close_session = session.clone();
+            let pass_for_hook = Arc::clone(&pass_counter);
+            driver.as_mut().get_mut().set_between_seal_and_poll_recv_hook(move || {
+                let pass = pass_for_hook.fetch_add(1, Ordering::SeqCst);
+                if pass == 1 {
+                    close_session.close();
+                }
+            });
+
+            let wakes = Arc::new(WakeCount::default());
+            let waker = Waker::from(Arc::clone(&wakes));
+            let mut task_cx = Context::from_waker(&waker);
+            let poll_result = driver.as_mut().poll(&mut task_cx);
+            assert!(poll_result.is_pending(), "active stream must keep session open");
+            assert!(driver.drain_started, "drain must have started");
+            assert!(driver.incoming_closed, "re-poll must observe closed incoming channel");
+            assert!(!driver.finishing, "must not send GOAWAY while stream 1 is active");
+            assert!(matches!(
+                poll(cancelled_req.as_mut()),
+                Poll::Ready(Err(Http2ClientError::Cancelled(_)))
+            ));
+
+            driver.as_mut().get_mut().clear_between_seal_and_poll_recv_hook();
+            peer.response(1, b"ok");
+            assert!(ready(driver).is_ok());
+            let resp = ready(live_req).expect("active stream should finish during drain");
+            assert_eq!(resp.status, 200);
+            assert_eq!(resp.body.as_ref(), b"ok");
+        }
+    }
+
+    #[test]
+    fn bi2462_269_native_socket_close_from_another_thread_ends_idle_driver() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::sync::mpsc as std_mpsc;
+        use std::time::Instant;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let (handshake_tx, handshake_rx) = std_mpsc::channel();
+        let (goaway_tx, goaway_rx) = std_mpsc::channel();
+
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept");
+            sock.set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("read timeout");
+            let mut preface = [0u8; 24];
+            sock.read_exact(&mut preface).expect("client preface");
+            assert_eq!(&preface, CLIENT_PREFACE);
+
+            // Send server SETTINGS immediately.
+            let mut server_conn = Connection::server(Settings::default());
+            server_conn.queue_initial_settings();
+            let mut out = BytesMut::new();
+            while let Some(frame) = server_conn.next_frame() {
+                frame.encode(&mut out).expect("encode server settings");
+            }
+            sock.write_all(&out).expect("write server settings");
+            sock.flush().expect("flush server settings");
+
+            let mut codec = FrameCodec::new();
+            let mut buf = BytesMut::new();
+            let mut tmp = [0u8; 4096];
+            let mut saw_settings = false;
+            let mut saw_goaway = false;
+            while !saw_goaway {
+                match sock.read(&mut tmp) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&tmp[..n]);
+                        while let Some(frame) = codec.decode(&mut buf).expect("decode client frame")
+                        {
+                            if matches!(frame, Frame::Settings(ref s) if !s.ack) {
+                                saw_settings = true;
+                            }
+                            if let Frame::GoAway(ref g) = frame {
+                                saw_goaway = g.error_code == ErrorCode::NoError;
+                            }
+                            let _ = server_conn.process_frame(frame);
+                            out.clear();
+                            while let Some(resp) = server_conn.next_frame() {
+                                resp.encode(&mut out).expect("encode response frame");
+                            }
+                            if !out.is_empty() {
+                                sock.write_all(&out).expect("write ack");
+                                sock.flush().expect("flush ack");
+                            }
+                            if saw_settings {
+                                let _ = handshake_tx.send(());
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::TimedOut =>
+                    {
+                        break;
+                    }
+                    Err(e) => panic!("server read error: {e}"),
+                }
+            }
+            let _ = goaway_tx.send(saw_goaway);
+        });
+
+        let runtime = crate::runtime::RuntimeBuilder::new()
+            .worker_threads(2)
+            .build()
+            .expect("native runtime");
+        let handle = runtime.handle();
+        let (driver_done_tx, driver_done_rx) = std_mpsc::channel();
+
+        let (session, start_time) = runtime.block_on(async move {
+            let cx = Cx::current().expect("current runtime cx");
+            let stream = crate::net::TcpStream::connect(addr)
+                .await
+                .expect("connect loopback");
+            let client = Http2Client::new().timeout(Duration::from_secs(5));
+            let (session, driver) = client
+                .session_on(
+                    &cx,
+                    format!("http://{addr}"),
+                    stream,
+                    Http2SessionConfig::default(),
+                )
+                .await
+                .expect("start h2 session");
+            let _driver_handle = handle.spawn(async move {
+                let res = driver.await;
+                let _ = driver_done_tx.send(res);
+            });
+            // Wait for handshake completion plus a brief settle so driver parks idle.
+            handshake_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("h2 settings handshake");
+            std::thread::sleep(Duration::from_millis(30));
+            let close_session = session.clone();
+            let t0 = Instant::now();
+            let closer = std::thread::spawn(move || {
+                close_session.close();
+            });
+            closer.join().expect("closer thread");
+            (session, t0)
+        });
+        let driver_result = driver_done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("idle driver must end promptly after cross-thread close(), not wait for 5s drain_timeout");
+        let elapsed = start_time.elapsed();
+        eprintln!("bi2462_269_native_close elapsed_ms={}", elapsed.as_millis());
+        assert!(driver_result.is_ok(), "driver returned error: {driver_result:?}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "idle driver took too long to drain: {elapsed:?}"
+        );
+        assert!(session.is_closed());
+        assert!(
+            goaway_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("server goaway status"),
+            "peer must observe GOAWAY(NoError)"
+        );
+        server.join().expect("server thread");
+        drop(runtime);
+    }
+}

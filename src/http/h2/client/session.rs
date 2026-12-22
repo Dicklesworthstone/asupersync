@@ -569,6 +569,8 @@ pub struct Http2SessionDriver<T> {
     read_closed: bool,
     drain_timeout: Duration,
     drain_started: bool,
+    #[cfg(any(test, feature = "test-internals"))]
+    between_seal_and_poll_recv_hook: Option<Box<dyn FnMut() + Send>>,
 }
 
 impl<T> fmt::Debug for Http2SessionDriver<T> {
@@ -664,12 +666,31 @@ impl Http2Client {
             response_limit: self.max_response_body,
             last_upload: 0, poisoned: false, incoming_closed: false, peer_goaway: None, finishing: false, read_closed: false,
             drain_timeout: self.timeout, drain_started: false,
+            #[cfg(any(test, feature = "test-internals"))]
+            between_seal_and_poll_recv_hook: None,
         };
         (handle, driver)
     }
 }
 
 impl<T> Http2SessionDriver<T> {
+    /// Install a test-only callback invoked inside `poll_inner` after the
+    /// `seal_input()` check and immediately before `incoming.poll_recv()`.
+    ///
+    /// Exposed under `test-internals` so out-of-crate E2E harnesses (e.g.,
+    /// E2E-RT-05) can deterministically exercise the `close()` window between
+    /// the seal check and receive-waker registration.
+    #[cfg(any(test, feature = "test-internals"))]
+    pub fn set_between_seal_and_poll_recv_hook(&mut self, hook: impl FnMut() + Send + 'static) {
+        self.between_seal_and_poll_recv_hook = Some(Box::new(hook));
+    }
+
+    /// Remove any previously installed between-seal-and-`poll_recv` hook.
+    #[cfg(any(test, feature = "test-internals"))]
+    pub fn clear_between_seal_and_poll_recv_hook(&mut self) {
+        self.between_seal_and_poll_recv_hook = None;
+    }
+
     fn retire(&mut self, error: Http2ClientError) {
         let _owner = self.control.as_ref().map(|control| control.caller.cx.clone().set_current_restricted());
         self.conn = None;
@@ -953,6 +974,10 @@ where T: AsyncRead + AsyncWrite + Unpin,
         for _ in 0..POLL_STEPS {
             self.seal_input();
             self.check_owner(task)?;
+            #[cfg(any(test, feature = "test-internals"))]
+            if let Some(hook) = self.between_seal_and_poll_recv_hook.as_mut() {
+                hook();
+            }
             if !self.incoming_closed {
                 match self.incoming.poll_recv(&owner, task) {
                     Poll::Ready(Ok(mut pending)) => {
@@ -977,7 +1002,10 @@ where T: AsyncRead + AsyncWrite + Unpin,
                         // Re-check session close after registering the receive
                         // waker so a close() that landed between the earlier
                         // seal_input() and poll_recv() cannot park the driver.
-                        self.seal_input();
+                        if self.shared.is_closed() && !self.drain_started {
+                            self.seal_input();
+                            progress = true;
+                        }
                     }
                 }
             }
