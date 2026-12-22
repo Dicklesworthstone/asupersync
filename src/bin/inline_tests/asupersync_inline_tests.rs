@@ -3434,6 +3434,7 @@ fn atp_get_dry_run_produces_receive_plan() {
         verbose: true,
         progress: false,
         explain: false,
+        discovery: AtpDiscoveryClientArgs::default(),
     };
 
     let result = atp_get(&args, &mut output);
@@ -3471,6 +3472,7 @@ fn atp_get_deny_policy_rejects_transfer() {
         verbose: false,
         progress: false,
         explain: false,
+        discovery: AtpDiscoveryClientArgs::default(),
     };
 
     let result = atp_get(&args, &mut output);
@@ -3500,6 +3502,7 @@ fn atp_get_json_output_contains_plan_fields() {
         verbose: false,
         progress: false,
         explain: false,
+        discovery: AtpDiscoveryClientArgs::default(),
     };
 
     let result = atp_get(&args, &mut output);
@@ -3556,12 +3559,13 @@ fn atp_get_quarantine_policy_shows_appropriate_message() {
         verbose: false,
         progress: false,
         explain: false,
+        discovery: AtpDiscoveryClientArgs::default(),
     };
 
-    // The plan decision is reported honestly, but executing a pull is not
-    // wired in v1, so the command must fail closed afterwards.
-    let err = atp_get(&args, &mut output).expect_err("get execution must fail closed");
-    assert_eq!(err.error_type, "atp_not_implemented");
+    // The plan decision is reported honestly, and executing a pull without a
+    // configured live discovery service still fails closed afterwards.
+    let err = atp_get(&args, &mut output).expect_err("get execution must fail closed without service");
+    assert_eq!(err.error_type, "atp_discovery_service_unavailable");
 
     output.flush().expect("flush output");
     let output_str = capture.contents();
@@ -3589,6 +3593,7 @@ fn parse_destination_policy_handles_all_variants() {
         verbose: false,
         progress: false,
         explain: false,
+        discovery: AtpDiscoveryClientArgs::default(),
     };
     let policy = parse_destination_policy(&deny_args).expect("deny policy should parse");
     assert!(matches!(policy, DestinationPolicy::Deny));
@@ -3607,6 +3612,7 @@ fn parse_destination_policy_handles_all_variants() {
         verbose: false,
         progress: false,
         explain: false,
+        discovery: AtpDiscoveryClientArgs::default(),
     };
     let policy = parse_destination_policy(&allow_args).expect("allow-listed policy should parse");
     if let DestinationPolicy::AllowListed {
@@ -3639,6 +3645,7 @@ fn parse_destination_policy_handles_all_variants() {
         verbose: false,
         progress: false,
         explain: false,
+        discovery: AtpDiscoveryClientArgs::default(),
     };
     let result = parse_destination_policy(&invalid_args);
     assert!(result.is_err(), "invalid policy should error");
@@ -3919,12 +3926,13 @@ fn atp_share_fails_closed_until_share_tokens_are_real() {
         destination_policy: "auto".to_string(),
         single_use: false,
         revocable: false,
+        revoke: false,
+        discovery: AtpDiscoveryClientArgs::default(),
     };
 
-    // Nothing can redeem a locally minted share code; the command must not
-    // fabricate one (br-asupersync-qk02uw).
+    // Without a live discovery service, share must fail closed without fabricating a code.
     let err = atp_share(&args, &mut output).expect_err("atp share must fail closed");
-    assert_eq!(err.error_type, "atp_not_implemented");
+    assert_eq!(err.error_type, "atp_discovery_service_unavailable");
 
     // Clean up test file
     let _ = fs::remove_file(test_file);
@@ -3944,6 +3952,8 @@ fn atp_share_still_validates_capabilities_before_failing_closed() {
         destination_policy: "auto".to_string(),
         single_use: false,
         revocable: false,
+        revoke: false,
+        discovery: AtpDiscoveryClientArgs::default(),
     };
 
     let err = atp_share(&args, &mut output).expect_err("invalid capability must error");
@@ -3954,6 +3964,7 @@ fn atp_share_still_validates_capabilities_before_failing_closed() {
 fn atp_pair_initiate_fails_closed() {
     let mut output = Output::new(OutputFormat::JsonPretty);
     let args = AtpPairArgs {
+        discovery: AtpPairDiscoveryArgs::default(),
         command: AtpPairCommand::Initiate {
             peer_hint: Some("test_peer".to_string()),
             confirmation_method: "visual".to_string(),
@@ -3961,16 +3972,16 @@ fn atp_pair_initiate_fails_closed() {
         },
     };
 
-    // Pairing was pure security theater (locally fabricated session ids and
-    // confirmation phrases, no peer contact); it must fail closed.
+    // Without a live discovery service, pairing must fail closed.
     let err = atp_pair(&args, &mut output).expect_err("pair initiate must fail closed");
-    assert_eq!(err.error_type, "atp_not_implemented");
+    assert_eq!(err.error_type, "atp_discovery_service_unavailable");
 }
 
 #[test]
 fn atp_pair_confirm_fails_closed() {
     let mut output = Output::new(OutputFormat::JsonPretty);
     let args = AtpPairArgs {
+        discovery: AtpPairDiscoveryArgs::default(),
         command: AtpPairCommand::Confirm {
             pairing_token: "atp://pair/pair_1234567890abcdef/method:visual/timeout:300".to_string(),
             confirmation_phrase: "Ocean Blue Mountain".to_string(),
@@ -3978,18 +3989,19 @@ fn atp_pair_confirm_fails_closed() {
     };
 
     let err = atp_pair(&args, &mut output).expect_err("pair confirm must fail closed");
-    assert_eq!(err.error_type, "atp_not_implemented");
+    assert_eq!(err.error_type, "atp_discovery_service_unavailable");
 }
 
 #[test]
 fn atp_pair_list_fails_closed() {
     let mut output = Output::new(OutputFormat::JsonPretty);
     let args = AtpPairArgs {
+        discovery: AtpPairDiscoveryArgs::default(),
         command: AtpPairCommand::List { detailed: false },
     };
 
     let err = atp_pair(&args, &mut output).expect_err("pair list must fail closed");
-    assert_eq!(err.error_type, "atp_not_implemented");
+    assert_eq!(err.error_type, "atp_discovery_service_unavailable");
 }
 
 #[test]
@@ -4010,12 +4022,14 @@ fn atp_seed_fails_closed() {
         relay_enabled: true,
         tags: vec!["test".to_string(), "fixture".to_string()],
         verify_integrity: true,
+        max_bandwidth_bps: 0,
+        stop: false,
+        discovery: AtpDiscoveryClientArgs::default(),
     };
 
-    // Content seeding needs a running atpd cache/relay; reporting content
-    // as seeded without one is fabrication.
+    // Without a live discovery/donor service, seeding must fail closed.
     let err = atp_seed(&args, &mut output).expect_err("atp seed must fail closed");
-    assert_eq!(err.error_type, "atp_not_implemented");
+    assert_eq!(err.error_type, "atp_discovery_service_unavailable");
 
     // Clean up test file
     let _ = fs::remove_file(test_file);
@@ -4043,6 +4057,7 @@ fn atp_send_explain_fails_closed_before_touching_the_network() {
     assert_eq!(err.error_type, "atp_target_unresolved");
 }
 
+#[allow(dead_code)]
 fn assert_atp_not_implemented(result: Result<(), CliError>, context: &str) {
     let err = result.expect_err(context);
     assert_eq!(err.error_type, "atp_not_implemented");
@@ -4598,6 +4613,8 @@ fn atp_share_revocation_url_handles_short_share_codes() {
         destination_policy: "auto".to_string(),
         single_use: false,
         revocable: true,
+        revoke: false,
+        discovery: AtpDiscoveryClientArgs::default(),
     };
     let output = AtpShareOutput::new(&args, "short".to_string());
 

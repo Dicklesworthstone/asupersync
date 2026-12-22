@@ -459,6 +459,9 @@ struct AtpGetArgs {
     /// Explain path, scheduler, and repair decisions
     #[arg(long = "explain", action = ArgAction::SetTrue)]
     explain: bool,
+
+    #[command(flatten)]
+    discovery: AtpDiscoveryClientArgs,
 }
 
 #[derive(Args, Debug)]
@@ -613,10 +616,69 @@ struct AtpShareArgs {
     /// Enable revocation capability
     #[arg(long = "revocable", action = clap::ArgAction::SetTrue)]
     revocable: bool,
+
+    /// Revoke an existing share code (pass the share code as SOURCE)
+    #[arg(long = "revoke", action = clap::ArgAction::SetTrue)]
+    revoke: bool,
+
+    #[command(flatten)]
+    discovery: AtpDiscoveryClientArgs,
+}
+
+#[derive(Args, Debug, Clone, Default)]
+struct AtpDiscoveryClientArgs {
+    /// Authenticated ATP peer-discovery/share/seed service address (host:port; falls back to ASUPERSYNC_ATP_DISCOVERY_SERVICE)
+    #[arg(long = "service")]
+    service: Option<String>,
+
+    /// Caller peer label for discovery authentication (falls back to ASUPERSYNC_ATP_CALLER)
+    #[arg(long = "caller")]
+    caller: Option<String>,
+
+    /// Caller authentication token (redacted from all diagnostics; falls back to ASUPERSYNC_ATP_AUTH_TOKEN)
+    #[arg(long = "auth-token")]
+    auth_token: Option<String>,
+
+    /// Discovery service RPC timeout in milliseconds
+    #[arg(long = "timeout-ms", default_value_t = 5_000)]
+    timeout_ms: u64,
+}
+
+#[derive(Args, Debug, Clone, Default)]
+struct AtpPairDiscoveryArgs {
+    /// Authenticated ATP peer-discovery service address (host:port; falls back to ASUPERSYNC_ATP_DISCOVERY_SERVICE)
+    #[arg(long = "service", global = true)]
+    service: Option<String>,
+
+    /// Caller peer label for pairing authentication (falls back to ASUPERSYNC_ATP_CALLER)
+    #[arg(long = "caller", global = true)]
+    caller: Option<String>,
+
+    /// Caller authentication token (redacted from all diagnostics; falls back to ASUPERSYNC_ATP_AUTH_TOKEN)
+    #[arg(long = "auth-token", global = true)]
+    auth_token: Option<String>,
+
+    /// Discovery service RPC timeout in milliseconds
+    #[arg(long = "timeout-ms", default_value_t = 5_000, global = true)]
+    timeout_ms: u64,
+}
+
+impl From<&AtpPairDiscoveryArgs> for AtpDiscoveryClientArgs {
+    fn from(args: &AtpPairDiscoveryArgs) -> Self {
+        Self {
+            service: args.service.clone(),
+            caller: args.caller.clone(),
+            auth_token: args.auth_token.clone(),
+            timeout_ms: args.timeout_ms,
+        }
+    }
 }
 
 #[derive(Args, Debug)]
 struct AtpPairArgs {
+    #[command(flatten)]
+    discovery: AtpPairDiscoveryArgs,
+
     #[command(subcommand)]
     command: AtpPairCommand,
 }
@@ -694,6 +756,17 @@ struct AtpSeedArgs {
     /// Verify seed integrity before caching
     #[arg(long = "verify", action = clap::ArgAction::SetTrue)]
     verify_integrity: bool,
+
+    /// Maximum outbound donor bandwidth in bytes/sec (0 = unlimited)
+    #[arg(long = "max-bandwidth", default_value_t = 0)]
+    max_bandwidth_bps: u64,
+
+    /// Stop and withdraw an active seed (pass the seed ID or atp://seed/... URI as SOURCE)
+    #[arg(long = "stop", action = clap::ArgAction::SetTrue)]
+    stop: bool,
+
+    #[command(flatten)]
+    discovery: AtpDiscoveryClientArgs,
 }
 
 #[derive(Args, Debug)]
@@ -5407,6 +5480,46 @@ fn atp_get(args: &AtpGetArgs, output: &mut Output) -> Result<(), CliError> {
     // Parse destination policy from CLI arguments
     let destination_policy = parse_destination_policy(args)?;
 
+    let live_service_requested = args.discovery.service.is_some()
+        || std::env::var("ASUPERSYNC_ATP_DISCOVERY_SERVICE").is_ok()
+        || args.transfer_id.starts_with("atp://share/")
+        || args.transfer_id.starts_with("atp://seed/");
+
+    if live_service_requested && !args.dry_run {
+        if matches!(destination_policy, DestinationPolicy::Deny) {
+            return Err(
+                CliError::new("receive_denied", "Receive plan was denied")
+                    .detail("Destination policy 'deny' forbids writing retrieved objects")
+                    .exit_code(ExitCode::USER_ERROR),
+            );
+        }
+        let client = build_atp_discovery_client(&args.discovery, "get")?;
+        let dest_root = match &destination_policy {
+            DestinationPolicy::Deny => unreachable!("handled above"),
+            DestinationPolicy::InboxOnly { inbox_root } => inbox_root.clone(),
+            DestinationPolicy::QuarantineOnly { quarantine_root } => quarantine_root.clone(),
+            DestinationPolicy::AllowListed { .. } => args
+                .destination
+                .clone()
+                .unwrap_or_else(|| PathBuf::from(".")),
+        };
+        if matches!(destination_policy, DestinationPolicy::AllowListed { .. }) && !args.accept {
+            return Err(CliError::new(
+                "atp_confirmation_required",
+                "Direct commit retrieval requires explicit --accept confirmation",
+            )
+            .detail("Re-run with --accept or use --policy quarantine-only / --policy inbox-only")
+            .exit_code(ExitCode::USER_ERROR));
+        }
+        let receipt = client
+            .fetch_object_verified(&args.transfer_id, &dest_root, args.allow_overwrite)
+            .map_err(map_discovery_error)?;
+        output
+            .write(&JsonOutputValue::new(receipt))
+            .map_err(output_write_error("ATP get receipt"))?;
+        return Ok(());
+    }
+
     // Get destination root path
     let destination_root = args
         .destination
@@ -5496,13 +5609,17 @@ fn atp_get(args: &AtpGetArgs, output: &mut Output) -> Result<(), CliError> {
         }
     }
 
-    // Plan evaluation is real (local policy/preflight machinery), but actually
-    // pulling a transfer by id requires daemon-tracked transfer state that is
-    // not wired in v1. The old path printed fabricated progress chunks behind
-    // thread::sleep and claimed the transfer was "prepared" while moving
-    // nothing (br-asupersync-qk02uw). Fail closed after reporting the decision;
-    // use --dry-run for the honest plan preview.
-    atp_not_implemented("get")
+    // Without a configured live peer-discovery service, fail closed honestly
+    // after reporting the local receive preflight decision.
+    Err(build_atp_discovery_client(&args.discovery, "get")
+        .err()
+        .unwrap_or_else(|| {
+            CliError::new(
+                "atp_discovery_service_unavailable",
+                "ATP discovery service unavailable for live get",
+            )
+            .exit_code(ExitCode::RUNTIME_ERROR)
+        }))
 }
 
 fn build_cli_receive_plan(input: ReceivePreflightInput<'_>) -> Result<ReceivePlan, CliError> {
@@ -6124,7 +6241,96 @@ fn atp_mirror(args: &AtpMirrorArgs, output: &mut Output) -> Result<(), CliError>
     Ok(())
 }
 
+fn build_atp_discovery_client(
+    args: &AtpDiscoveryClientArgs,
+    command: &str,
+) -> Result<asupersync::atp::discovery_service::AtpDiscoveryClient, CliError> {
+    let endpoint = args
+        .service
+        .clone()
+        .or_else(|| std::env::var("ASUPERSYNC_ATP_DISCOVERY_SERVICE").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CliError::new(
+                "atp_discovery_service_unavailable",
+                format!("ATP peer-discovery service is not configured for `{command}`"),
+            )
+            .detail(
+                "Pass --service host:port or set ASUPERSYNC_ATP_DISCOVERY_SERVICE to connect to a live peer-discovery service; refusing to fabricate local grants or identities.",
+            )
+            .context("service_reachable", serde_json::json!(false))
+            .exit_code(ExitCode::RUNTIME_ERROR)
+        })?;
+
+    let caller = args
+        .caller
+        .clone()
+        .or_else(|| std::env::var("ASUPERSYNC_ATP_CALLER").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CliError::new(
+                "atp_discovery_unauthenticated",
+                format!("Missing caller identity for `atp {command}`"),
+            )
+            .detail("Pass --caller <label> or set ASUPERSYNC_ATP_CALLER")
+            .exit_code(ExitCode::USER_ERROR)
+        })?;
+
+    let auth_token = args
+        .auth_token
+        .clone()
+        .or_else(|| std::env::var("ASUPERSYNC_ATP_AUTH_TOKEN").ok())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CliError::new(
+                "atp_discovery_unauthenticated",
+                format!("Missing authentication token for `atp {command}`"),
+            )
+            .detail("Pass --auth-token <token> or set ASUPERSYNC_ATP_AUTH_TOKEN")
+            .exit_code(ExitCode::USER_ERROR)
+        })?;
+
+    Ok(
+        asupersync::atp::discovery_service::AtpDiscoveryClient::new(endpoint, caller, auth_token)
+            .with_timeout(std::time::Duration::from_millis(args.timeout_ms.max(100))),
+    )
+}
+
+fn map_discovery_error(err: asupersync::atp::discovery_service::DiscoveryServiceError) -> CliError {
+    use asupersync::atp::discovery_service::DiscoveryServiceError;
+    let code = err.error_code();
+    let exit_code = match &err {
+        DiscoveryServiceError::Unavailable { .. }
+        | DiscoveryServiceError::PeerDirectoryMissing { .. }
+        | DiscoveryServiceError::Internal { .. } => ExitCode::RUNTIME_ERROR,
+        _ => ExitCode::USER_ERROR,
+    };
+    let mut cli = CliError::new(code, "ATP discovery/share operation failed")
+        .detail(err.to_string())
+        .exit_code(exit_code);
+    if matches!(err, DiscoveryServiceError::Unavailable { .. }) {
+        cli = cli.context("service_reachable", serde_json::json!(false));
+    }
+    cli
+}
+
 fn atp_share(args: &AtpShareArgs, output: &mut Output) -> Result<(), CliError> {
+    use asupersync::atp::discovery_service::{DiscoveryRequest, DiscoveryResponse};
+
+    if args.revoke {
+        let client = build_atp_discovery_client(&args.discovery, "share --revoke")?;
+        let share_code = args.source.display().to_string();
+        let resp = client
+            .call(&DiscoveryRequest::ShareRevoke { share_code })
+            .map_err(map_discovery_error)?;
+        output
+            .write(&JsonOutputValue::new(resp))
+            .map_err(output_write_error("ATP share revoke"))?;
+        return Ok(());
+    }
+
     // Validate source path exists
     if !args.source.exists() {
         return Err(
@@ -6146,29 +6352,48 @@ fn atp_share(args: &AtpShareArgs, output: &mut Output) -> Result<(), CliError> {
         }
     }
 
-    let _ = output;
-    // The old implementation minted `atp://share/...` codes from a local hash.
-    // Nothing anywhere can redeem such a code (`atp send` rejects non-host:port
-    // targets and no daemon serves shares), so emitting one fabricates a
-    // capability grant that does not exist. Fail closed until share tokens are
-    // backed by a daemon that can actually serve them.
-    atp_not_implemented("share")
+    let client = build_atp_discovery_client(&args.discovery, "share")?;
+    let canonical_source = fs::canonicalize(&args.source).unwrap_or_else(|_| args.source.clone());
+    let resp = client
+        .call(&DiscoveryRequest::ShareCreate {
+            source_path: canonical_source,
+            expires_seconds: args.expires_seconds,
+            max_downloads: args.max_downloads,
+            policy: args.policy.clone(),
+            capabilities: args.capabilities.clone(),
+            quota_bytes: args.quota_bytes,
+            recipient_peer: args.peer_id.clone(),
+            destination_policy: args.destination_policy.clone(),
+            single_use: args.single_use,
+            revocable: args.revocable,
+        })
+        .map_err(map_discovery_error)?;
+    match resp {
+        DiscoveryResponse::ShareCreated { .. } => {
+            output
+                .write(&JsonOutputValue::new(resp))
+                .map_err(output_write_error("ATP share grant"))?;
+            Ok(())
+        }
+        other => Err(CliError::new(
+            "atp_discovery_protocol_error",
+            "Unexpected response from ATP discovery service",
+        )
+        .detail(format!("operation=share, response={other:?}"))
+        .exit_code(ExitCode::RUNTIME_ERROR)),
+    }
 }
 
 fn atp_pair(args: &AtpPairArgs, output: &mut Output) -> Result<(), CliError> {
-    // The old implementation fabricated the entire pairing ceremony locally:
-    // session ids and tokens were hashes of the wall clock, `confirm` accepted
-    // any three-word phrase without contacting any peer, and `list` always
-    // printed an empty table. That is security theater — no key exchange, no
-    // peer, no session state. Fail closed until pairing is backed by a real
-    // daemon handshake (br-asupersync-qk02uw).
-    let _ = output;
+    use asupersync::atp::discovery_service::DiscoveryRequest;
+
+    let disc_args: AtpDiscoveryClientArgs = (&args.discovery).into();
     match &args.command {
         AtpPairCommand::Initiate {
+            peer_hint,
             confirmation_method,
-            ..
+            timeout_seconds,
         } => {
-            // Keep argument validation so usage errors stay precise.
             if !["visual", "audio", "manual"].contains(&confirmation_method.as_str()) {
                 return Err(
                     CliError::new("invalid_argument", "Invalid confirmation method")
@@ -6179,9 +6404,23 @@ fn atp_pair(args: &AtpPairArgs, output: &mut Output) -> Result<(), CliError> {
                         .exit_code(ExitCode::USER_ERROR),
                 );
             }
-            atp_not_implemented("pair initiate")
+            let client = build_atp_discovery_client(&disc_args, "pair initiate")?;
+            let resp = client
+                .call(&DiscoveryRequest::PairInitiate {
+                    peer_hint: peer_hint.clone(),
+                    confirmation_method: confirmation_method.clone(),
+                    timeout_seconds: *timeout_seconds,
+                })
+                .map_err(map_discovery_error)?;
+            output
+                .write(&JsonOutputValue::new(resp))
+                .map_err(output_write_error("ATP pair initiate"))?;
+            Ok(())
         }
-        AtpPairCommand::Confirm { pairing_token, .. } => {
+        AtpPairCommand::Confirm {
+            pairing_token,
+            confirmation_phrase,
+        } => {
             if !pairing_token.starts_with("atp://pair/") {
                 return Err(
                     CliError::new("invalid_argument", "Invalid pairing token format")
@@ -6189,7 +6428,18 @@ fn atp_pair(args: &AtpPairArgs, output: &mut Output) -> Result<(), CliError> {
                         .exit_code(ExitCode::USER_ERROR),
                 );
             }
-            atp_not_implemented("pair confirm")
+            let client = build_atp_discovery_client(&disc_args, "pair confirm")?;
+            let resp = client
+                .call(&DiscoveryRequest::PairConfirm {
+                    pairing_token: pairing_token.clone(),
+                    confirmation_phrase: confirmation_phrase.clone(),
+                    display_name: None,
+                })
+                .map_err(map_discovery_error)?;
+            output
+                .write(&JsonOutputValue::new(resp))
+                .map_err(output_write_error("ATP pair confirm"))?;
+            Ok(())
         }
         AtpPairCommand::Cancel { session_id } => {
             if !session_id.starts_with("pair_") {
@@ -6199,13 +6449,47 @@ fn atp_pair(args: &AtpPairArgs, output: &mut Output) -> Result<(), CliError> {
                         .exit_code(ExitCode::USER_ERROR),
                 );
             }
-            atp_not_implemented("pair cancel")
+            let client = build_atp_discovery_client(&disc_args, "pair cancel")?;
+            let resp = client
+                .call(&DiscoveryRequest::PairCancel {
+                    session_id: session_id.clone(),
+                })
+                .map_err(map_discovery_error)?;
+            output
+                .write(&JsonOutputValue::new(resp))
+                .map_err(output_write_error("ATP pair cancel"))?;
+            Ok(())
         }
-        AtpPairCommand::List { .. } => atp_not_implemented("pair list"),
+        AtpPairCommand::List { detailed } => {
+            let client = build_atp_discovery_client(&disc_args, "pair list")?;
+            let resp = client
+                .call(&DiscoveryRequest::PairList {
+                    detailed: *detailed,
+                })
+                .map_err(map_discovery_error)?;
+            output
+                .write(&JsonOutputValue::new(resp))
+                .map_err(output_write_error("ATP pair list"))?;
+            Ok(())
+        }
     }
 }
 
 fn atp_seed(args: &AtpSeedArgs, output: &mut Output) -> Result<(), CliError> {
+    use asupersync::atp::discovery_service::DiscoveryRequest;
+
+    if args.stop {
+        let client = build_atp_discovery_client(&args.discovery, "seed --stop")?;
+        let seed_id = args.source.display().to_string();
+        let resp = client
+            .call(&DiscoveryRequest::SeedStop { seed_id })
+            .map_err(map_discovery_error)?;
+        output
+            .write(&JsonOutputValue::new(resp))
+            .map_err(output_write_error("ATP seed stop"))?;
+        return Ok(());
+    }
+
     // Validate source path exists
     if !args.source.exists() {
         return Err(
@@ -6256,11 +6540,24 @@ fn atp_seed(args: &AtpSeedArgs, output: &mut Output) -> Result<(), CliError> {
         }
     }
 
-    let _ = output;
-    // Validation above is a useful pre-check, but content seeding requires a
-    // running atpd cache/relay to register and serve the content; not wired in
-    // v1. Fail closed rather than report content as seeded when it is not.
-    atp_not_implemented("seed")
+    let client = build_atp_discovery_client(&args.discovery, "seed")?;
+    let canonical_source = fs::canonicalize(&args.source).unwrap_or_else(|_| args.source.clone());
+    let resp = client
+        .call(&DiscoveryRequest::SeedStart {
+            source_path: canonical_source,
+            policy: args.policy.clone(),
+            ttl_seconds: args.ttl_seconds,
+            max_size_bytes: args.max_size_bytes,
+            max_bandwidth_bytes_per_sec: args.max_bandwidth_bps,
+            priority: args.priority.clone(),
+            relay_enabled: args.relay_enabled,
+            tags: args.tags.clone(),
+        })
+        .map_err(map_discovery_error)?;
+    output
+        .write(&JsonOutputValue::new(resp))
+        .map_err(output_write_error("ATP seed start"))?;
+    Ok(())
 }
 
 fn atp_watch(args: &AtpWatchArgs, output: &mut Output) -> Result<(), CliError> {
