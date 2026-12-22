@@ -2035,3 +2035,158 @@ fn body_size_limit_checks_content_length_before_reading_body_dos_prevention() {
     println!("  4. RFC 9110 compliance: ✅");
     println!("\n✅ STATUS: WEB BODY SIZE LIMITS ARE SECURE");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn bi2462_204_2_streaming_raw_json_form_distinguish_request_vs_caller_cancel() {
+    use crate::types::CancelKind;
+
+    for kind in [CancelKind::User, CancelKind::Deadline] {
+        // 1. StreamingRawBody::collect_bounded_with_cx — request Cx cancelled
+        {
+            let req_cx = Cx::for_testing();
+            let (mut writer, req, control) = streaming_extractor_request(
+                &req_cx,
+                BodyKind::ContentLength(16),
+                "application/octet-stream",
+                16,
+            );
+            let body = StreamingRawBody::from_request(req).expect("raw body");
+            let mut fut = std::pin::pin!(body.collect_bounded_with_cx(&req_cx, 16));
+            let waker = std::task::Waker::noop().clone();
+            let mut task_cx = Context::from_waker(&waker);
+            assert!(std::future::Future::poll(fut.as_mut(), &mut task_cx).is_pending());
+            req_cx.cancel_fast(kind);
+            let Poll::Ready(Err(StreamingRawBodyCollectError::Body(
+                IncomingBodyError::Cancelled { kind: observed },
+            ))) = std::future::Future::poll(fut.as_mut(), &mut task_cx)
+            else {
+                panic!("raw collect must return Cancelled for {kind:?}");
+            };
+            assert_eq!(observed, kind);
+            drop(fut);
+            assert!(
+                !writer.consumer_dropped(),
+                "raw collect request cancel must not mark ConsumerDropped ({kind:?})"
+            );
+            assert_eq!(
+                block_on(writer.push_bytes(&req_cx, b"x")),
+                Err(IncomingBodyError::Cancelled { kind })
+            );
+            drop(control);
+        }
+
+        // 2. StreamingRawBody::collect_bounded_with_cx — caller-only Cx cancelled
+        {
+            let req_cx = Cx::for_testing();
+            let caller_cx = Cx::for_testing();
+            let (mut writer, req, control) = streaming_extractor_request(
+                &req_cx,
+                BodyKind::ContentLength(16),
+                "application/octet-stream",
+                16,
+            );
+            let body = StreamingRawBody::from_request(req).expect("raw body");
+            let mut fut = std::pin::pin!(body.collect_bounded_with_cx(&caller_cx, 16));
+            let waker = std::task::Waker::noop().clone();
+            let mut task_cx = Context::from_waker(&waker);
+            assert!(std::future::Future::poll(fut.as_mut(), &mut task_cx).is_pending());
+            caller_cx.cancel_fast(kind);
+            let Poll::Ready(Err(StreamingRawBodyCollectError::Body(
+                IncomingBodyError::Cancelled { kind: observed },
+            ))) = std::future::Future::poll(fut.as_mut(), &mut task_cx)
+            else {
+                panic!("caller-only cancel must terminate raw collect ({kind:?})");
+            };
+            assert_eq!(observed, kind);
+            drop(fut);
+            assert!(
+                writer.consumer_dropped(),
+                "caller-only cancel must preserve ConsumerDropped ({kind:?})"
+            );
+            assert_eq!(
+                block_on(writer.push_bytes(&req_cx, b"x")),
+                Err(IncomingBodyError::ConsumerDropped)
+            );
+            drop(control);
+        }
+
+        // 3. Json & Form — request Cx vs caller-only Cx
+        for (content_type, is_json) in [
+            ("application/json", true),
+            ("application/x-www-form-urlencoded", false),
+        ] {
+            for cancel_request in [true, false] {
+                let req_cx = Cx::for_testing();
+                let caller_cx = if cancel_request {
+                    req_cx.clone()
+                } else {
+                    Cx::for_testing()
+                };
+                let (mut writer, req, control) = streaming_extractor_request(
+                    &req_cx,
+                    BodyKind::ContentLength(16),
+                    content_type,
+                    16,
+                );
+                let waker = std::task::Waker::noop().clone();
+                let mut task_cx = Context::from_waker(&waker);
+                if is_json {
+                    let mut fut =
+                        std::pin::pin!(Json::<serde_json::Value>::from_request_with_cx(
+                            &caller_cx, req
+                        ));
+                    assert!(std::future::Future::poll(fut.as_mut(), &mut task_cx).is_pending());
+                    caller_cx.cancel_fast(kind);
+                    assert!(matches!(
+                        std::future::Future::poll(fut.as_mut(), &mut task_cx),
+                        Poll::Ready(Err(_))
+                    ));
+                } else {
+                    let mut fut = std::pin::pin!(
+                        Form::<HashMap<String, String>>::from_request_with_cx(&caller_cx, req)
+                    );
+                    assert!(std::future::Future::poll(fut.as_mut(), &mut task_cx).is_pending());
+                    caller_cx.cancel_fast(kind);
+                    assert!(matches!(
+                        std::future::Future::poll(fut.as_mut(), &mut task_cx),
+                        Poll::Ready(Err(_))
+                    ));
+                }
+                if cancel_request {
+                    assert!(!writer.consumer_dropped());
+                    assert_eq!(
+                        block_on(writer.push_bytes(&req_cx, b"x")),
+                        Err(IncomingBodyError::Cancelled { kind })
+                    );
+                } else {
+                    assert!(writer.consumer_dropped());
+                    assert_eq!(
+                        block_on(writer.push_bytes(&req_cx, b"x")),
+                        Err(IncomingBodyError::ConsumerDropped)
+                    );
+                }
+                drop(control);
+            }
+        }
+    }
+
+    // 4. Already-finished body + later cancellation must not overwrite completed state.
+    {
+        let req_cx = Cx::for_testing();
+        let (mut writer, req, control) = streaming_extractor_request(
+            &req_cx,
+            BodyKind::ContentLength(2),
+            "application/json",
+            2,
+        );
+        block_on(writer.push_bytes(&req_cx, b"{}")).expect("push complete json");
+        writer.finish(&req_cx).expect("finish json");
+        let parsed =
+            block_on(Json::<serde_json::Value>::from_request_with_cx(&req_cx, req)).expect("ok");
+        assert_eq!(parsed.0, serde_json::json!({}));
+        req_cx.cancel_fast(CancelKind::Deadline);
+        assert!(!writer.consumer_dropped());
+        drop(control);
+    }
+}

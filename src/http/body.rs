@@ -904,6 +904,13 @@ impl<B> Limited<B> {
     pub(crate) fn length_limit_actual(&self) -> Option<u64> {
         self.length_limit_actual
     }
+
+    /// Borrow the wrapped inner body mutably so crate-internal extractors can
+    /// record terminal request-context cancellation without consuming a frame.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn inner_mut(&mut self) -> &mut B {
+        &mut self.inner
+    }
 }
 
 /// Error returned when a limited body exceeds its limit.

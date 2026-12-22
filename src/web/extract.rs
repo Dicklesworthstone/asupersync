@@ -2108,6 +2108,13 @@ impl StreamingRawBody {
         self.inner
     }
 
+    /// Record cancellation of the underlying request body's own `Cx` before
+    /// an extractor returns early on cancellation, leaving caller-only
+    /// cancellations on the existing `ConsumerDropped` path.
+    pub(super) fn record_request_cancellation_if_active(&mut self) -> Option<IncomingBodyError> {
+        self.inner.record_request_cancellation_if_active()
+    }
+
     /// Explicitly collect the stream under a caller-selected byte limit.
     ///
     /// Data-frame order and the terminal trailer map are preserved. Exceeding
@@ -2168,8 +2175,12 @@ impl StreamingRawBody {
             let frame =
                 match std::future::poll_fn(|poll_cx| {
                     if let Some(observer) = cancellation.as_mut()
-                        && let Some(error) = observer.poll_cancelled(poll_cx)
+                        && let Some(caller_error) = observer.poll_cancelled(poll_cx)
                     {
+                        let error = body
+                            .inner_mut()
+                            .record_request_cancellation_if_active()
+                            .unwrap_or(caller_error);
                         return Poll::Ready(Some(Err(LimitedError::Inner(error))));
                     }
                     Pin::new(&mut body).poll_frame(poll_cx)

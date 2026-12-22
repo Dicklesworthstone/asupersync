@@ -1155,19 +1155,29 @@ impl StreamingMultipart {
             let body = self.body.as_mut().ok_or_else(|| {
                 ExtractionError::bad_request("multipart field stream body is unavailable")
             })?;
-            let read = crate::time::timeout_at(
-                deadline,
-                std::future::poll_fn(|poll_cx| Pin::new(&mut *body).poll_frame(poll_cx)),
-            );
-            let mut read = std::pin::pin!(read);
-            let next = std::future::poll_fn(|poll_cx| {
-                if let Some(error) = cancellation.poll_cancelled(poll_cx) {
-                    return std::task::Poll::Ready(Ok(Some(Err(error))));
-                }
-                std::future::Future::poll(read.as_mut(), poll_cx)
-            })
-            .await
-            .map_err(|_| {
+            let mut caller_cancelled = None;
+            let next = {
+                let read = crate::time::timeout_at(
+                    deadline,
+                    std::future::poll_fn(|poll_cx| Pin::new(&mut *body).poll_frame(poll_cx)),
+                );
+                let mut read = std::pin::pin!(read);
+                std::future::poll_fn(|poll_cx| {
+                    if let Some(error) = cancellation.poll_cancelled(poll_cx) {
+                        caller_cancelled = Some(error);
+                        return std::task::Poll::Ready(Ok(None));
+                    }
+                    std::future::Future::poll(read.as_mut(), poll_cx)
+                })
+                .await
+            };
+            if let Some(caller_error) = caller_cancelled {
+                let error = body
+                    .record_request_cancellation_if_active()
+                    .unwrap_or(caller_error);
+                return Err(StreamingMultipartError::from_body_error(error));
+            }
+            let next = next.map_err(|_| {
                 StreamingMultipartError::with_diagnostic(
                     StreamingMultipartErrorKind::Timeout,
                     StatusCode::REQUEST_TIMEOUT,
@@ -2096,21 +2106,35 @@ async fn extract_streaming_multipart(cx: &Cx, req: Request) -> Result<Multipart,
 
     loop {
         let deadline = decoder.read_deadline();
-        let read = crate::time::timeout_at(
-            deadline,
-            std::future::poll_fn(|poll_cx| Pin::new(&mut body).poll_frame(poll_cx)),
-        );
-        let mut read = std::pin::pin!(read);
-        let next = std::future::poll_fn(|poll_cx| {
-            // Explicit cancellation keeps its existing precedence over the
-            // multipart parser timeout, including after a parked frame wait.
-            if let Some(error) = cancellation.poll_cancelled(poll_cx) {
-                return std::task::Poll::Ready(Ok(Some(Err(error))));
-            }
-            std::future::Future::poll(read.as_mut(), poll_cx)
-        })
-        .await
-        .map_err(|_| multipart_timeout_error("multipart request body timed out"))?;
+        let mut caller_cancelled = None;
+        let next = {
+            let read = crate::time::timeout_at(
+                deadline,
+                std::future::poll_fn(|poll_cx| Pin::new(&mut body).poll_frame(poll_cx)),
+            );
+            let mut read = std::pin::pin!(read);
+            std::future::poll_fn(|poll_cx| {
+                // Explicit cancellation keeps its existing precedence over the
+                // multipart parser timeout, including after a parked frame wait.
+                if let Some(error) = cancellation.poll_cancelled(poll_cx) {
+                    caller_cancelled = Some(error);
+                    return std::task::Poll::Ready(Ok(None));
+                }
+                std::future::Future::poll(read.as_mut(), poll_cx)
+            })
+            .await
+        };
+        if let Some(caller_error) = caller_cancelled {
+            let error = body
+                .record_request_cancellation_if_active()
+                .unwrap_or(caller_error);
+            return Err(streaming_extraction_error(
+                "multipart",
+                StreamingRawBodyCollectError::Body(error),
+            ));
+        }
+        let next =
+            next.map_err(|_| multipart_timeout_error("multipart request body timed out"))?;
         let Some(frame) = next else {
             break;
         };

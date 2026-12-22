@@ -1051,6 +1051,57 @@ impl IncomingRequestBody {
             waker.wake();
         }
     }
+    /// Record cancellation of the body's own request context without polling a
+    /// frame, matching [`Body::poll_frame`]'s `RecvError::Cancelled` branch.
+    ///
+    /// Returns `Some(error)` only when the body is not yet terminal and its
+    /// own request `Cx` is cancelled. When only an outer caller `Cx` (such as
+    /// a tighter extractor deadline) is cancelled, or the body already reached
+    /// a terminal state, returns `None` and leaves the body untouched so
+    /// existing `ConsumerDropped` / terminal-result semantics are preserved.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn record_request_cancellation_if_active(&mut self) -> Option<IncomingBodyError> {
+        if self.done {
+            return None;
+        }
+        let _owner = Cx::set_current(Some(self.cx.clone()));
+        if self.cx.checkpoint().is_ok() {
+            return None;
+        }
+        Some(self.finish_request_cancelled())
+    }
+
+    fn finish_request_cancelled(&mut self) -> IncomingBodyError {
+        let error = IncomingBodyError::cancelled(&self.cx);
+        // The driver publishes a peer/reset/framing cause before
+        // cancelling its owned handler. Preserve that earlier cause
+        // instead of turning a concrete transport failure into the
+        // subsequent region's generic cancellation classification.
+        let error = if IncomingProducerTerminal::load(&self.shared.producer_terminal)
+            == IncomingProducerTerminal::Failed
+        {
+            self.shared.terminal_error.lock().clone().unwrap_or(error)
+        } else {
+            error
+        };
+        self.done = true;
+        self.terminal_observed = true;
+        self.size_hint = SizeHint::with_exact(0);
+        #[cfg(all(
+            not(target_arch = "wasm32"),
+            any(feature = "http2-streaming", all(feature = "http3", feature = "tls"))
+        ))]
+        self.record_framed_consumer_error(error.clone());
+        self.shared
+            .consumer_terminal
+            .store(IncomingConsumerTerminal::Failed as u8, Ordering::Release);
+        #[cfg(all(
+            not(target_arch = "wasm32"),
+            any(feature = "http2-streaming", all(feature = "http3", feature = "tls"))
+        ))]
+        self.shared.wake_framed_producer();
+        error
+    }
 }
 
 impl Body for IncomingRequestBody {
@@ -1225,34 +1276,7 @@ impl Body for IncomingRequestBody {
                 Poll::Ready(Some(Ok(frame)))
             }
             Poll::Ready(Err(RecvError::Cancelled)) => {
-                let error = IncomingBodyError::cancelled(&self.cx);
-                // The driver publishes a peer/reset/framing cause before
-                // cancelling its owned handler. Preserve that earlier cause
-                // instead of turning a concrete transport failure into the
-                // subsequent region's generic cancellation classification.
-                let error = if IncomingProducerTerminal::load(&self.shared.producer_terminal)
-                    == IncomingProducerTerminal::Failed
-                {
-                    self.shared.terminal_error.lock().clone().unwrap_or(error)
-                } else {
-                    error
-                };
-                self.done = true;
-                self.terminal_observed = true;
-                self.size_hint = SizeHint::with_exact(0);
-                #[cfg(all(
-                    not(target_arch = "wasm32"),
-                    any(feature = "http2-streaming", all(feature = "http3", feature = "tls"))
-                ))]
-                self.record_framed_consumer_error(error.clone());
-                self.shared
-                    .consumer_terminal
-                    .store(IncomingConsumerTerminal::Failed as u8, Ordering::Release);
-                #[cfg(all(
-                    not(target_arch = "wasm32"),
-                    any(feature = "http2-streaming", all(feature = "http3", feature = "tls"))
-                ))]
-                self.shared.wake_framed_producer();
+                let error = self.finish_request_cancelled();
                 Poll::Ready(Some(Err(error)))
             }
             Poll::Ready(Err(RecvError::Disconnected)) => {

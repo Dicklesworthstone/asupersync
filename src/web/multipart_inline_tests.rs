@@ -1664,3 +1664,143 @@ fn body_diagnostic_streaming_field_limits_and_cancellation_keep_typed_statuses()
     assert_eq!(drain_failed.status(), StatusCode::REQUEST_TIMEOUT);
     assert_eq!(drain_failed.diagnostic_code(), "ASUP-E508");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn bi2462_204_2_multipart_paths_distinguish_request_vs_caller_cancel() {
+    use crate::http::h1::stream::{BodyKind, IncomingBodyError};
+    use crate::types::CancelKind;
+
+    for kind in [CancelKind::User, CancelKind::Deadline] {
+        // 1. Buffered Multipart::from_request_with_cx — request vs caller-only cancel
+        for cancel_request in [true, false] {
+            let req_cx = Cx::for_testing();
+            let caller_cx = if cancel_request {
+                req_cx.clone()
+            } else {
+                Cx::for_testing()
+            };
+            let (mut writer, req, control) = streaming_multipart_request(
+                &req_cx,
+                BodyKind::ContentLength(64),
+                MultipartLimits::default(),
+            );
+            let mut fut = std::pin::pin!(Multipart::from_request_with_cx(&caller_cx, req));
+            let waker = std::task::Waker::noop().clone();
+            let mut task_cx = std::task::Context::from_waker(&waker);
+            assert!(std::future::Future::poll(fut.as_mut(), &mut task_cx).is_pending());
+            caller_cx.cancel_fast(kind);
+            assert!(matches!(
+                std::future::Future::poll(fut.as_mut(), &mut task_cx),
+                std::task::Poll::Ready(Err(_))
+            ));
+            drop(fut);
+            if cancel_request {
+                assert!(!writer.consumer_dropped());
+                assert_eq!(
+                    multipart_block_on(writer.push_bytes(&req_cx, &transfer_chunk(b"x"))),
+                    Err(IncomingBodyError::Cancelled { kind })
+                );
+            } else {
+                assert!(writer.consumer_dropped());
+                assert_eq!(
+                    multipart_block_on(writer.push_bytes(&req_cx, &transfer_chunk(b"x"))),
+                    Err(IncomingBodyError::ConsumerDropped)
+                );
+            }
+            drop(control);
+        }
+
+        // 2. StreamingMultipart::next_field — request Cx cancel
+        {
+            let req_cx = Cx::for_testing();
+            let (mut writer, req, control) = streaming_multipart_request(
+                &req_cx,
+                BodyKind::Chunked,
+                MultipartLimits::default(),
+            );
+            let mut mp = StreamingMultipart::from_request(req).expect("streaming multipart");
+            {
+                let mut next = std::pin::pin!(mp.next_field(&req_cx));
+                let waker = std::task::Waker::noop().clone();
+                let mut task_cx = std::task::Context::from_waker(&waker);
+                assert!(std::future::Future::poll(next.as_mut(), &mut task_cx).is_pending());
+                req_cx.cancel_fast(kind);
+                let std::task::Poll::Ready(Err(err)) =
+                    std::future::Future::poll(next.as_mut(), &mut task_cx)
+                else {
+                    panic!("next_field must return Err on request cancel ({kind:?})");
+                };
+                assert_eq!(err.cancel_kind(), Some(kind));
+            }
+            drop(mp);
+            assert!(!writer.consumer_dropped());
+            assert_eq!(
+                multipart_block_on(writer.push_bytes(&req_cx, &transfer_chunk(b"x"))),
+                Err(IncomingBodyError::Cancelled { kind })
+            );
+            drop(control);
+        }
+
+        // 3. StreamingMultipartField::next_chunk — request Cx vs caller-only Cx
+        for cancel_request in [true, false] {
+            let req_cx = Cx::for_testing();
+            let caller_cx = if cancel_request {
+                req_cx.clone()
+            } else {
+                Cx::for_testing()
+            };
+            let (mut writer, req, control) = streaming_multipart_request(
+                &req_cx,
+                BodyKind::Chunked,
+                MultipartLimits::default(),
+            );
+            let header_chunk = transfer_chunk(
+                b"--B\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nhello world 1234567890",
+            );
+            multipart_block_on(writer.push_bytes(&req_cx, &header_chunk))
+                .expect("push field header");
+            let mut mp = StreamingMultipart::from_request(req).expect("streaming multipart");
+            {
+                let mut field = multipart_block_on(mp.next_field(&req_cx))
+                    .expect("next_field ok")
+                    .expect("field present");
+                let first = multipart_block_on(field.next_chunk(&req_cx))
+                    .expect("first chunk ok")
+                    .expect("first chunk bytes");
+                assert!(!first.is_empty(), "first chunk should yield body prefix");
+
+                {
+                    let mut chunk_fut = std::pin::pin!(field.next_chunk(&caller_cx));
+                    let waker = std::task::Waker::noop().clone();
+                    let mut task_cx = std::task::Context::from_waker(&waker);
+                    assert!(
+                        std::future::Future::poll(chunk_fut.as_mut(), &mut task_cx).is_pending()
+                    );
+                    caller_cx.cancel_fast(kind);
+                    let std::task::Poll::Ready(Err(err)) =
+                        std::future::Future::poll(chunk_fut.as_mut(), &mut task_cx)
+                    else {
+                        panic!("next_chunk must return Err on cancel ({kind:?})");
+                    };
+                    assert_eq!(err.cancel_kind(), Some(kind));
+                }
+            }
+            drop(mp);
+            if cancel_request {
+                assert!(!writer.consumer_dropped());
+                assert_eq!(
+                    multipart_block_on(writer.push_bytes(&req_cx, &transfer_chunk(b"x"))),
+                    Err(IncomingBodyError::Cancelled { kind })
+                );
+            } else {
+                assert!(writer.consumer_dropped());
+                assert_eq!(
+                    multipart_block_on(writer.push_bytes(&req_cx, &transfer_chunk(b"x"))),
+                    Err(IncomingBodyError::ConsumerDropped)
+                );
+            }
+            drop(control);
+        }
+    }
+}
