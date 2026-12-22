@@ -648,6 +648,295 @@ fn verify_matrix_rejects_non_positive_retention_days() {
     );
 }
 
+/// Runs copies of the real runner and of real suite scripts in a temporary
+/// project, with fake suites or a fake `rch` (asupersync-bi2462.291).
+#[cfg(unix)]
+mod runner_verdicts {
+    use super::{repo_root, validate_suite_summary_v3};
+    use serde_json::Value;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Output};
+    use std::time::{Duration, SystemTime};
+    use tempfile::TempDir;
+
+    /// Stands in for every registered suite: green with three tests, unless a
+    /// case plants other values in `fake/<script>`.
+    const FAKE_SUITE: &str = r#"#!/usr/bin/env bash
+root="$(cd "$(dirname "$0")/.." && pwd)"
+me="$(basename "$0")"
+status=passed; tests=',"tests_passed":3'; code=0; write=1
+[ -f "$root/fake/$me" ] && . "$root/fake/$me"
+echo ran >> "$root/ran.txt"
+if [ "$write" = 1 ]; then
+    dir="$root/target/fake/$me"
+    mkdir -p "$dir"
+    printf '{"schema_version":"e2e-suite-summary-v3","suite_id":"s","scenario_id":"S","seed":"1","started_ts":"t","ended_ts":"t","status":"%s","repro_command":"r","artifact_path":"p"%s}' "$status" "$tests" > "$dir/summary.json"
+    echo "  Summary: $dir/summary.json"
+fi
+exit "$code"
+"#;
+
+    const HTTP: &str = "test_http_e2e.sh";
+
+    fn write_executable(path: &Path, content: &str) {
+        fs::write(path, content).expect("write script");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("make executable");
+    }
+
+    fn copy_script(project: &Path, name: &str) {
+        let content = fs::read_to_string(repo_root().join("scripts").join(name))
+            .unwrap_or_else(|error| panic!("read scripts/{name}: {error}"));
+        write_executable(&project.join("scripts").join(name), &content);
+    }
+
+    fn runner(project: &Path) -> PathBuf {
+        project.join("scripts/run_all_e2e.sh")
+    }
+
+    /// Replaces text in the copy of the runner, and insists that it was there.
+    fn change_runner(project: &Path, from: &str, to: &str) {
+        let content = fs::read_to_string(runner(project)).expect("read runner copy");
+        assert!(content.contains(from), "the runner has no `{from}`");
+        fs::write(runner(project), content.replacen(from, to, 1)).expect("write runner copy");
+    }
+
+    fn plant(project: &Path, script: &str, result: &str) {
+        fs::write(project.join("fake").join(script), result).expect("plant suite result");
+    }
+
+    fn project() -> TempDir {
+        let project = tempfile::tempdir().expect("create project");
+        let root = project.path();
+        fs::create_dir(root.join("scripts")).expect("create scripts");
+        fs::create_dir(root.join("fake")).expect("create fake");
+        copy_script(root, "run_all_e2e.sh");
+        copy_script(root, "run_raptorq_e2e.sh");
+        let content = fs::read_to_string(runner(root)).expect("read runner copy");
+        let mut suites = 0;
+        for line in content.lines() {
+            let script = line
+                .trim()
+                .split_once("]=\"")
+                .and_then(|(_, value)| value.strip_suffix('"'));
+            if let Some(script) = script.filter(|value| value.ends_with(".sh")) {
+                write_executable(&root.join("scripts").join(script), FAKE_SUITE);
+                suites += 1;
+            }
+        }
+        assert!(suites > 30, "found only {suites} registered suites");
+        project
+    }
+
+    fn run(project: &Path, args: &[&str]) -> Output {
+        Command::new("bash")
+            .arg(runner(project))
+            .args(args)
+            .current_dir(project)
+            .output()
+            .expect("run the runner")
+    }
+
+    /// Plants a fault, runs the runner and checks its exit code and how many
+    /// suites really ran.
+    fn check(name: &str, fault: fn(&Path), args: &[&str], exit: i32, suites_run: usize) -> String {
+        let project = project();
+        fault(project.path());
+        let output = run(project.path(), args);
+        let ran = fs::read_to_string(project.path().join("ran.txt")).unwrap_or_default();
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            (output.status.code(), ran.lines().count()),
+            (Some(exit), suites_run),
+            "{name}: (exit code, suites run)\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        stdout
+    }
+
+    fn no_fault(_: &Path) {}
+
+    #[test]
+    fn a_named_suite_runs_even_when_the_default_order_leaves_it_out() {
+        for suite in ["http", "server-stack", "agent-dx", "sched-perf"] {
+            check(suite, no_fault, &["--suite", suite], 0, 1);
+        }
+        check(
+            "red on-demand suite",
+            |root| plant(root, "run_server_stack_e2e.sh", "status=failed\ncode=1\n"),
+            &["--suite", "server-stack"],
+            1,
+            1,
+        );
+        let list = check("list", no_fault, &["--list"], 0, 0);
+        for suite in ["http", "server-stack", "agent-dx", "sched-perf"] {
+            assert!(
+                list.contains(&format!("  {suite}  (")),
+                "no {suite} in:\n{list}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_run_that_executes_no_suite_fails() {
+        check("unknown", no_fault, &["--suite", "nonsense"], 1, 0);
+        check(
+            "empty default order",
+            |root| change_runner(root, "SUITE_ORDER=(\n", "SUITE_ORDER=()\nIGNORED=(\n"),
+            &[],
+            1,
+            0,
+        );
+        check(
+            "script not executable",
+            |root| {
+                let script = root.join("scripts").join(HTTP);
+                fs::set_permissions(script, fs::Permissions::from_mode(0o644)).expect("chmod");
+            },
+            &["--suite", "http"],
+            1,
+            0,
+        );
+        check(
+            "script missing",
+            |root| {
+                fs::rename(root.join("scripts").join(HTTP), root.join("moved.sh")).expect("move");
+            },
+            &["--suite", "http"],
+            1,
+            0,
+        );
+    }
+
+    #[test]
+    fn a_suite_passes_only_with_passed_tests_in_a_summary_of_this_run() {
+        let http = &["--suite", "http"];
+        check(
+            "zero tests",
+            |root| plant(root, HTTP, "tests=',\"tests_passed\":0'\n"),
+            http,
+            1,
+            1,
+        );
+        check(
+            "no test count",
+            |root| plant(root, HTTP, "tests=\n"),
+            http,
+            1,
+            1,
+        );
+        check(
+            "exit 0 with a failed summary",
+            |root| plant(root, HTTP, "status=failed\n"),
+            http,
+            1,
+            1,
+        );
+        check(
+            "green summary of an earlier run",
+            |root| {
+                plant(root, HTTP, "write=0\n");
+                let earlier = root.join("target/e2e-results/http/artifacts_old");
+                fs::create_dir_all(&earlier).expect("create earlier artifacts");
+                let summary = earlier.join("summary.json");
+                let green = r#"{"schema_version":"e2e-suite-summary-v3","suite_id":"s","scenario_id":"S","seed":"1","started_ts":"t","ended_ts":"t","status":"passed","repro_command":"r","artifact_path":"p","tests_passed":3}"#;
+                fs::write(&summary, green).expect("write earlier summary");
+                fs::File::options()
+                    .write(true)
+                    .open(&summary)
+                    .and_then(|file| {
+                        file.set_modified(SystemTime::now() - Duration::from_secs(3600))
+                    })
+                    .expect("age the earlier summary");
+            },
+            http,
+            2,
+            1,
+        );
+    }
+
+    #[test]
+    fn the_matrix_fails_for_a_registered_suite_in_no_list() {
+        check("complete matrix", no_fault, &["--verify-matrix"], 0, 0);
+        check(
+            "unlisted suite",
+            |root| {
+                let entry = "    [http]=\"test_http_e2e.sh\"\n";
+                change_runner(
+                    root,
+                    entry,
+                    &format!("{entry}    [orphan]=\"test_http_e2e.sh\"\n"),
+                );
+            },
+            &["--verify-matrix"],
+            1,
+            0,
+        );
+    }
+
+    #[test]
+    fn a_green_suite_log_gives_a_readable_summary() {
+        let project = tempfile::tempdir().expect("create project");
+        let root = project.path();
+        fs::create_dir(root.join("scripts")).expect("create scripts");
+        copy_script(root, "count_matches.sh");
+        let rch = root.join("fake_rch.sh");
+        write_executable(
+            &rch,
+            "#!/usr/bin/env bash\nprintf '%s\\n' 'running 2 tests' 'test one::a ... ok' \
+             'test one::b ... ok' 'test result: ok. 2 passed; 0 failed; 0 ignored'\n",
+        );
+        for suite in ["distributed", "fabric", "http", "messaging", "transport"] {
+            let script = format!("test_{suite}_e2e.sh");
+            copy_script(root, &script);
+            let output = Command::new("bash")
+                .arg(root.join("scripts").join(&script))
+                .env("RCH_BIN", &rch)
+                .current_dir(root)
+                .output()
+                .expect("run suite script");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{suite}:\n{stdout}\n{stderr}");
+            let path = stdout
+                .lines()
+                .find_map(|line| line.split_once("Summary:").map(|(_, path)| path.trim()))
+                .unwrap_or_else(|| panic!("{suite} names no summary:\n{stdout}"));
+            let text = fs::read_to_string(path).expect("read summary");
+            let summary: Value = serde_json::from_str(&text)
+                .unwrap_or_else(|error| panic!("{suite}: {error} in\n{text}"));
+            assert_eq!(validate_suite_summary_v3(&summary), Vec::<String>::new());
+            assert_eq!(summary["status"], "passed", "{suite}");
+            assert!(
+                summary["tests_passed"].as_u64() > Some(0),
+                "{suite}: {text}"
+            );
+            assert_eq!(summary["tests_failed"], 0, "{suite}");
+        }
+    }
+
+    #[test]
+    fn no_script_counts_with_a_second_zero() {
+        for entry in fs::read_dir(repo_root().join("scripts")).expect("list scripts") {
+            let path = entry.expect("read entry").path();
+            if path.extension().is_none_or(|extension| extension != "sh") {
+                continue;
+            }
+            let content = fs::read_to_string(&path).expect("read script");
+            for (index, line) in content.lines().enumerate() {
+                let code = !line.trim_start().starts_with('#');
+                assert!(
+                    !(code && line.contains("grep -c") && line.contains("|| echo")),
+                    "{}:{}: use count_matches, this prints two numbers: {line}",
+                    path.display(),
+                    index + 1
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn dependency_sovereignty_runner_is_registered_and_fail_closed() {
     let runner = fs::read_to_string("scripts/run_dependency_sovereignty_e2e.sh")
