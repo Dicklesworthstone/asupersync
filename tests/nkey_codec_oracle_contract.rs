@@ -604,6 +604,11 @@ fn terminal_receipt_pins_the_complete_n2_surface_without_cutover_overclaim() {
 
 #[test]
 fn manifest_and_lock_keep_the_oracle_out_of_normal_build_and_release_graphs() {
+    // PROVENANCE binds the historical codec receipt. Check the live production
+    // dependency independently so an upgrade cannot relabel that receipt.
+    const LIVE_VERSION: &str = "0.5.0";
+    const LIVE_CHECKSUM: &str = "1b68e0fc9430489b72170d75b2f0c4df176b467641690f8ee4ad95b0a8459166";
+
     let edges = nkey_and_reference_client_edges();
     assert_eq!(
         edges,
@@ -623,30 +628,31 @@ fn manifest_and_lock_keep_the_oracle_out_of_normal_build_and_release_graphs() {
             .get("dependencies")
             .and_then(|value| value.get("nkeys"))
             .and_then(toml::Value::as_str),
-        Some(PROVENANCE.rust_version),
+        Some(LIVE_VERSION),
         "a table-valued dependency with features/default-feature drift must fail closed"
     );
 
     let lock: toml::Value =
         toml::from_str(&read_repo_file("Cargo.lock")).expect("lockfile must parse");
-    let package = lock
+    let mut packages = lock
         .get("package")
         .and_then(toml::Value::as_array)
         .expect("lock packages")
         .iter()
-        .find(|package| {
-            package.get("name").and_then(toml::Value::as_str) == Some("nkeys")
-                && package.get("version").and_then(toml::Value::as_str)
-                    == Some(PROVENANCE.rust_version)
-        })
-        .expect("pinned nkeys lock package");
+        .filter(|package| package.get("name").and_then(toml::Value::as_str) == Some("nkeys"));
+    let package = packages.next().expect("pinned nkeys lock package");
+    assert!(packages.next().is_none(), "exactly one nkeys lock package");
+    assert_eq!(
+        package.get("version").and_then(toml::Value::as_str),
+        Some(LIVE_VERSION)
+    );
     assert_eq!(
         package.get("source").and_then(toml::Value::as_str),
         Some("registry+https://github.com/rust-lang/crates.io-index")
     );
     assert_eq!(
         package.get("checksum").and_then(toml::Value::as_str),
-        Some(PROVENANCE.rust_checksum)
+        Some(LIVE_CHECKSUM)
     );
     assert_eq!(
         package
@@ -662,8 +668,8 @@ fn manifest_and_lock_keep_the_oracle_out_of_normal_build_and_release_graphs() {
             "ed25519-dalek",
             "getrandom 0.2.17",
             "log",
-            "rand 0.8.7",
-            "signatory",
+            "rand 0.10.4",
+            "zeroize",
         ]
         .into_iter()
         .collect()
