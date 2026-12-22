@@ -30,6 +30,8 @@ pub mod h2;
 pub(crate) mod handoff;
 #[cfg(not(target_arch = "wasm32"))]
 mod listener_cancel;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod write_progress;
 
 // Conformance tests for H1 vs H2 header decoder equivalence
 #[cfg(test)]

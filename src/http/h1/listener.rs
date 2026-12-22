@@ -435,6 +435,7 @@ pub struct Http1Listener<F> {
     handler: Arc<F>,
     config: Http1ListenerConfig,
     streaming_config: Option<Http1StreamingConfig>,
+    write_progress: crate::http::write_progress::WriteProgressOverrides,
     shutdown_signal: ShutdownSignal,
     connection_manager: ConnectionManager,
     stats: Arc<Http1ListenerStats>,
@@ -514,6 +515,7 @@ where
             handler: Arc::new(handler),
             config,
             streaming_config: None,
+            write_progress: crate::http::write_progress::WriteProgressOverrides::default(),
             shutdown_signal,
             connection_manager,
             stats,
@@ -540,6 +542,7 @@ where
             handler: Arc::new(handler),
             config,
             streaming_config: None,
+            write_progress: crate::http::write_progress::WriteProgressOverrides::default(),
             shutdown_signal,
             connection_manager,
             stats,
@@ -590,6 +593,7 @@ where
             handler: Arc::new(handler),
             config,
             streaming_config: None,
+            write_progress: crate::http::write_progress::WriteProgressOverrides::default(),
             shutdown_signal,
             connection_manager,
             stats,
@@ -643,6 +647,7 @@ where
             handler: Arc::new(handler),
             config,
             streaming_config: None,
+            write_progress: crate::http::write_progress::WriteProgressOverrides::default(),
             shutdown_signal,
             connection_manager,
             stats,
@@ -694,6 +699,7 @@ where
             handler: Arc::new(handler),
             config,
             streaming_config: None,
+            write_progress: crate::http::write_progress::WriteProgressOverrides::default(),
             shutdown_signal,
             connection_manager,
             stats,
@@ -774,7 +780,7 @@ where
                     .spawn(move |connection_cx| async move {
                         let _guard = guard;
                         let peer_addr = stream.peer_addr();
-                        let Some((stream, early_data_gate)) = accept_http1_tls(
+                        let Some((stream, early_data_gate, bytes_written)) = accept_http1_tls(
                             stream,
                             acceptor,
                             config.idle_timeout,
@@ -791,7 +797,8 @@ where
                         )
                         .with_shutdown_signal(shutdown)
                         .with_in_flight_requests(in_flight)
-                        .with_early_data_gate(early_data_gate);
+                        .with_early_data_gate(early_data_gate)
+                        .with_optional_write_byte_counter(Some(bytes_written));
                         if let Err(error) = server
                             .serve_owned_with_peer_addr(&connection_cx, stream, peer_addr)
                             .await
@@ -880,7 +887,7 @@ where
                     .spawn(move |connection_cx| async move {
                         let _guard = guard;
                         let peer_addr = stream.peer_addr();
-                        let Some((stream, early_data_gate)) = accept_http1_tls(
+                        let Some((stream, early_data_gate, bytes_written)) = accept_http1_tls(
                             stream,
                             acceptor,
                             config.idle_timeout,
@@ -897,7 +904,8 @@ where
                         )
                         .with_shutdown_signal(shutdown)
                         .with_in_flight_requests(in_flight)
-                        .with_early_data_gate(early_data_gate);
+                        .with_early_data_gate(early_data_gate)
+                        .with_optional_write_byte_counter(Some(bytes_written));
                         if let Err(error) = server
                             .serve_sse_owned_with_peer_addr(&connection_cx, stream, peer_addr)
                             .await
@@ -1090,6 +1098,7 @@ impl<F> Http1Listener<F> {
             handler: Arc::new(handler),
             config,
             streaming_config: None,
+            write_progress: crate::http::write_progress::WriteProgressOverrides::default(),
             shutdown_signal,
             connection_manager,
             stats,
@@ -1118,11 +1127,13 @@ where
         self.run_with(
             runtime,
             move |stream, guard, handler, config, shutdown, in_flight, runtime| {
+                let write_progress = config.write_progress_overrides();
                 spawn_stream_connection::<F, Fut, R>(
                     stream,
                     guard,
                     handler,
                     config.connection,
+                    write_progress,
                     shutdown,
                     in_flight,
                     Arc::clone(&body_budget),
@@ -1150,6 +1161,7 @@ where
             Some(cx.clone()),
             move |stream, guard, handler, config, shutdown_signal, in_flight_requests| {
                 let body_budget = Arc::clone(&body_budget);
+                let write_progress = config.write_progress_overrides();
                 spawner
                     .spawn(move |_connection_cx| {
                         serve_stream_connection::<F, Fut, R>(
@@ -1157,6 +1169,7 @@ where
                             guard,
                             handler,
                             config.connection,
+                            write_progress,
                             shutdown_signal,
                             in_flight_requests,
                             body_budget,
@@ -1193,6 +1206,7 @@ where
             Some(cx.clone()),
             move |stream, guard, handler, config, shutdown_signal, in_flight_requests| {
                 let body_budget = Arc::clone(&body_budget);
+                let write_progress = config.write_progress_overrides();
                 spawner
                     .spawn(move |connection_cx| {
                         serve_owned_stream_connection(
@@ -1201,6 +1215,7 @@ where
                             guard,
                             handler,
                             config.connection,
+                            write_progress,
                             shutdown_signal,
                             in_flight_requests,
                             body_budget,
@@ -1250,11 +1265,13 @@ where
         self.run_with(
             runtime,
             move |stream, guard, handler, config, shutdown, in_flight, runtime| {
+                let write_progress = config.write_progress_overrides();
                 spawn_tls_connection::<F, Fut, R>(
                     stream,
                     guard,
                     handler,
                     config.connection,
+                    write_progress,
                     shutdown,
                     in_flight,
                     Arc::clone(&body_budget),
@@ -1293,6 +1310,7 @@ where
             move |stream, guard, handler, config, shutdown, in_flight| {
                 let acceptor = acceptor.clone();
                 let body_budget = Arc::clone(&body_budget);
+                let write_progress = config.write_progress_overrides();
                 spawner
                     .spawn(move |connection_cx| {
                         serve_owned_tls_connection(
@@ -1301,6 +1319,7 @@ where
                             guard,
                             handler,
                             config.connection,
+                            write_progress,
                             shutdown,
                             in_flight,
                             body_budget,
@@ -1383,7 +1402,7 @@ where
                     .spawn(move |connection_cx| async move {
                         let _guard = guard;
                         let peer_addr = stream.peer_addr();
-                        let Some((stream, early_data_gate)) = accept_http1_tls(
+                        let Some((stream, early_data_gate, bytes_written)) = accept_http1_tls(
                             stream,
                             acceptor,
                             config.idle_timeout,
@@ -1400,7 +1419,8 @@ where
                         )
                         .with_shutdown_signal(shutdown)
                         .with_in_flight_requests(in_flight)
-                        .with_early_data_gate(early_data_gate);
+                        .with_early_data_gate(early_data_gate)
+                        .with_optional_write_byte_counter(Some(bytes_written));
                         if let Err(error) = server
                             .serve_produced_owned_with_peer_addr(&connection_cx, stream, peer_addr)
                             .await
@@ -1436,6 +1456,31 @@ impl<F> Http1Listener<F> {
     pub fn with_streaming_config(mut self, config: Http1StreamingConfig) -> Self {
         self.config.http_config = config.connection.clone();
         self.streaming_config = Some(config);
+        self
+    }
+
+    /// Configure the minimum sustained response write rate enforced while
+    /// writes are pending across all connections accepted by this listener
+    /// (default 240 B/s after one `idle_timeout` grace period when
+    /// `idle_timeout` is `Some`). Pass `None` to disable the rate bound.
+    #[must_use]
+    pub fn response_write_min_rate(
+        mut self,
+        min_bytes_per_sec: Option<u64>,
+        grace_period: Duration,
+    ) -> Self {
+        self.write_progress = self
+            .write_progress
+            .with_min_rate(min_bytes_per_sec, grace_period);
+        self
+    }
+
+    /// Configure an optional total active-write bound per response across all
+    /// connections accepted by this listener. Time spent waiting for producers
+    /// or idle between requests is not charged.
+    #[must_use]
+    pub fn response_write_total_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.write_progress = self.write_progress.with_total_timeout(timeout);
         self
     }
 
@@ -1586,7 +1631,7 @@ impl<F> Http1Listener<F> {
 
             // Spawn connection handler
             let handler = Arc::clone(&self.handler);
-            let http_config = self
+            let mut http_config = self
                 .streaming_config
                 .as_ref()
                 .map_or_else(
@@ -1594,6 +1639,10 @@ impl<F> Http1Listener<F> {
                     Clone::clone,
                 )
                 .with_streaming_body_budget(Arc::clone(&self.stats.streaming_body_budget));
+            if self.write_progress != crate::http::write_progress::WriteProgressOverrides::default()
+            {
+                http_config = http_config.with_write_progress_overrides(self.write_progress);
+            }
             let shutdown_signal = self.shutdown_signal.clone();
             let in_flight_requests = Arc::clone(&self.in_flight_requests);
             let handle = match spawn_connection(
@@ -1771,6 +1820,14 @@ impl H1Stream {
             Self::Handoff(_, peer) => *peer,
         }
     }
+
+    fn external_write_byte_counter(&self) -> Option<Arc<AtomicU64>> {
+        match self {
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Handoff(stream, _) => stream.socket_bytes_written_counter().cloned(),
+            _ => None,
+        }
+    }
 }
 
 impl crate::io::AsyncRead for H1Stream {
@@ -1921,6 +1978,7 @@ fn spawn_stream_connection<F, Fut, R>(
     guard: ConnectionGuard,
     handler: Arc<F>,
     config: Http1Config,
+    write_progress: crate::http::write_progress::WriteProgressOverrides,
     shutdown_signal: ShutdownSignal,
     in_flight_requests: Arc<AtomicUsize>,
     body_budget: Arc<BodyBudget>,
@@ -1937,6 +1995,7 @@ where
             guard,
             handler,
             config,
+            write_progress,
             shutdown_signal,
             in_flight_requests,
             body_budget,
@@ -1946,24 +2005,31 @@ where
         H1Stream::Unix(stream) => runtime.try_spawn(serve_without_upgrades(
             stream,
             None,
+            None,
             guard,
             handler,
             config,
+            write_progress,
             shutdown_signal,
             in_flight_requests,
             body_budget,
         )),
         #[cfg(not(target_arch = "wasm32"))]
-        H1Stream::Handoff(stream, peer) => runtime.try_spawn(serve_without_upgrades(
-            stream,
-            peer,
-            guard,
-            handler,
-            config,
-            shutdown_signal,
-            in_flight_requests,
-            body_budget,
-        )),
+        H1Stream::Handoff(stream, peer) => {
+            let counter = stream.socket_bytes_written_counter().cloned();
+            runtime.try_spawn(serve_without_upgrades(
+                stream,
+                peer,
+                counter,
+                guard,
+                handler,
+                config,
+                write_progress,
+                shutdown_signal,
+                in_flight_requests,
+                body_budget,
+            ))
+        }
     }
 }
 
@@ -1976,6 +2042,7 @@ async fn serve_owned_stream_connection<F, Fut, R>(
     guard: ConnectionGuard,
     handler: Arc<F>,
     config: Http1Config,
+    write_progress: crate::http::write_progress::WriteProgressOverrides,
     shutdown_signal: ShutdownSignal,
     in_flight_requests: Arc<AtomicUsize>,
     body_budget: Arc<BodyBudget>,
@@ -1988,6 +2055,7 @@ async fn serve_owned_stream_connection<F, Fut, R>(
 
     let _guard = guard;
     let peer_addr = stream.peer_addr();
+    let external_counter = stream.external_write_byte_counter();
     let admission = match &stream {
         H1Stream::Tcp(_) => UpgradeAdmission::Any,
         #[cfg(unix)]
@@ -2004,7 +2072,9 @@ async fn serve_owned_stream_connection<F, Fut, R>(
     let server = Http1Server::with_config_upgradeable(move |request| handler(request), config)
         .with_shutdown_signal(shutdown_signal.clone())
         .with_in_flight_requests(in_flight_requests)
-        .with_body_budget(body_budget);
+        .with_body_budget(body_budget)
+        .with_write_progress_overrides(write_progress)
+        .with_optional_write_byte_counter(external_counter);
     match server
         .serve_connection_using(
             stream,
@@ -2039,11 +2109,13 @@ async fn serve_owned_stream_connection<F, Fut, R>(
 }
 
 /// [`serve_connection`] for a connection of either transport.
+#[allow(clippy::too_many_arguments)]
 async fn serve_stream_connection<F, Fut, R>(
     stream: H1Stream,
     guard: ConnectionGuard,
     handler: Arc<F>,
     config: Http1Config,
+    write_progress: crate::http::write_progress::WriteProgressOverrides,
     shutdown_signal: ShutdownSignal,
     in_flight_requests: Arc<AtomicUsize>,
     body_budget: Arc<BodyBudget>,
@@ -2059,6 +2131,7 @@ async fn serve_stream_connection<F, Fut, R>(
                 guard,
                 handler,
                 config,
+                write_progress,
                 shutdown_signal,
                 in_flight_requests,
                 body_budget,
@@ -2070,9 +2143,11 @@ async fn serve_stream_connection<F, Fut, R>(
             serve_without_upgrades(
                 stream,
                 None,
+                None,
                 guard,
                 handler,
                 config,
+                write_progress,
                 shutdown_signal,
                 in_flight_requests,
                 body_budget,
@@ -2081,12 +2156,15 @@ async fn serve_stream_connection<F, Fut, R>(
         }
         #[cfg(not(target_arch = "wasm32"))]
         H1Stream::Handoff(stream, peer) => {
+            let counter = stream.socket_bytes_written_counter().cloned();
             serve_without_upgrades(
                 stream,
                 peer,
+                counter,
                 guard,
                 handler,
                 config,
+                write_progress,
                 shutdown_signal,
                 in_flight_requests,
                 body_budget,
@@ -2105,9 +2183,11 @@ async fn serve_stream_connection<F, Fut, R>(
 async fn serve_without_upgrades<S, F, Fut, R>(
     stream: S,
     peer_addr: Option<SocketAddr>,
+    external_counter: Option<Arc<AtomicU64>>,
     guard: ConnectionGuard,
     handler: Arc<F>,
     config: Http1Config,
+    write_progress: crate::http::write_progress::WriteProgressOverrides,
     shutdown_signal: ShutdownSignal,
     in_flight_requests: Arc<AtomicUsize>,
     body_budget: Arc<BodyBudget>,
@@ -2121,7 +2201,9 @@ async fn serve_without_upgrades<S, F, Fut, R>(
     let server = Http1Server::with_config_upgradeable(move |req| handler(req), config)
         .with_shutdown_signal(shutdown_signal.clone())
         .with_in_flight_requests(in_flight_requests)
-        .with_body_budget(body_budget);
+        .with_body_budget(body_budget)
+        .with_write_progress_overrides(write_progress)
+        .with_optional_write_byte_counter(external_counter);
     serve_with_transport_upgrades(server, stream, peer_addr, &shutdown_signal).await;
 }
 
@@ -2163,6 +2245,7 @@ fn spawn_connection<F, Fut, R>(
     guard: ConnectionGuard,
     handler: Arc<F>,
     config: Http1Config,
+    write_progress: crate::http::write_progress::WriteProgressOverrides,
     shutdown_signal: ShutdownSignal,
     in_flight_requests: Arc<AtomicUsize>,
     body_budget: Arc<BodyBudget>,
@@ -2178,6 +2261,7 @@ where
         guard,
         handler,
         config,
+        write_progress,
         shutdown_signal,
         in_flight_requests,
         body_budget,
@@ -2186,11 +2270,13 @@ where
 
 /// One HTTP/1.1 connection, from first byte to close or upgrade session end.
 /// The connection guard is held for the whole future.
+#[allow(clippy::too_many_arguments)]
 async fn serve_connection<F, Fut, R>(
     stream: crate::net::tcp::stream::TcpStream,
     guard: ConnectionGuard,
     handler: Arc<F>,
     config: Http1Config,
+    write_progress: crate::http::write_progress::WriteProgressOverrides,
     shutdown_signal: ShutdownSignal,
     in_flight_requests: Arc<AtomicUsize>,
     body_budget: Arc<BodyBudget>,
@@ -2203,7 +2289,8 @@ async fn serve_connection<F, Fut, R>(
     let server = Http1Server::with_config_upgradeable(move |req| handler(req), config)
         .with_shutdown_signal(shutdown_signal.clone())
         .with_in_flight_requests(in_flight_requests)
-        .with_body_budget(body_budget);
+        .with_body_budget(body_budget)
+        .with_write_progress_overrides(write_progress);
     let peer_addr = stream.peer_addr().ok();
     if let Ok(Http1ServeOutcome::Upgraded {
         io,
@@ -2232,6 +2319,7 @@ fn spawn_tls_connection<F, Fut, R>(
     guard: ConnectionGuard,
     handler: Arc<F>,
     config: Http1Config,
+    write_progress: crate::http::write_progress::WriteProgressOverrides,
     shutdown_signal: ShutdownSignal,
     in_flight_requests: Arc<AtomicUsize>,
     body_budget: Arc<BodyBudget>,
@@ -2246,7 +2334,7 @@ where
     let handle = runtime.try_spawn(async move {
         let _guard = guard;
         let peer_addr = stream.peer_addr();
-        let Some((tls_stream, early_data_gate)) = accept_http1_tls(
+        let Some((tls_stream, early_data_gate, bytes_written)) = accept_http1_tls(
             stream,
             acceptor,
             config.idle_timeout,
@@ -2262,7 +2350,9 @@ where
             .with_shutdown_signal(shutdown_signal.clone())
             .with_in_flight_requests(in_flight_requests)
             .with_body_budget(body_budget)
-            .with_early_data_gate(early_data_gate);
+            .with_early_data_gate(early_data_gate)
+            .with_write_progress_overrides(write_progress)
+            .with_optional_write_byte_counter(Some(bytes_written));
         // `wss://`: upgrade actions made with `Http1Upgrade::new_any` run over
         // the TLS stream; TCP-typed ones are refused before the `101`.
         serve_with_transport_upgrades(server, tls_stream, peer_addr, &shutdown_signal).await;
@@ -2271,6 +2361,10 @@ where
 }
 
 /// One handshake policy for both legacy and region-owned HTTPS listeners.
+///
+/// Wraps the underlying socket in [`crate::http::write_progress::WriteByteCounter`]
+/// before TLS termination so response write progress counts ciphertext bytes
+/// accepted by the transport beneath TLS.
 ///
 /// When `acceptor.early_data_enabled()` is true, accepts TLS 1.3 0-RTT via
 /// [`TlsAcceptor::accept_with_early_data`] and returns the paired
@@ -2284,10 +2378,16 @@ async fn accept_http1_tls(
     shutdown_signal: &ShutdownSignal,
     owner: Option<Cx>,
 ) -> Option<(
-    crate::tls::TlsStream<H1Stream>,
+    crate::tls::TlsStream<crate::http::write_progress::WriteByteCounter<H1Stream>>,
     Option<crate::tls::EarlyDataRequestGate>,
+    Arc<AtomicU64>,
 )> {
     let peer_addr = stream.peer_addr();
+    let bytes_written = stream
+        .external_write_byte_counter()
+        .unwrap_or_else(|| Arc::new(AtomicU64::new(0)));
+    let stream =
+        crate::http::write_progress::WriteByteCounter::new(stream, Arc::clone(&bytes_written));
     // asupersync-hylbr1: the acceptor enforces its own timeout, if any.
     // Otherwise a silent TLS peer has the same bound as the first HTTP head.
     let handshake_bound = match acceptor.handshake_timeout() {
@@ -2345,7 +2445,7 @@ async fn accept_http1_tls(
         return None;
     }
     let gate = acceptor.early_data_request_gate(&tls_stream);
-    Some((tls_stream, gate))
+    Some((tls_stream, gate, bytes_written))
 }
 
 #[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
@@ -2356,6 +2456,7 @@ async fn serve_owned_tls_connection<F, Fut, R>(
     guard: ConnectionGuard,
     handler: Arc<F>,
     config: Http1Config,
+    write_progress: crate::http::write_progress::WriteProgressOverrides,
     shutdown_signal: ShutdownSignal,
     in_flight_requests: Arc<AtomicUsize>,
     body_budget: Arc<BodyBudget>,
@@ -2369,7 +2470,7 @@ async fn serve_owned_tls_connection<F, Fut, R>(
 
     let _guard = guard;
     let peer_addr = stream.peer_addr();
-    let Some((tls_stream, early_data_gate)) = accept_http1_tls(
+    let Some((tls_stream, early_data_gate, bytes_written)) = accept_http1_tls(
         stream,
         acceptor,
         config.idle_timeout,
@@ -2391,7 +2492,9 @@ async fn serve_owned_tls_connection<F, Fut, R>(
         .with_shutdown_signal(shutdown_signal.clone())
         .with_in_flight_requests(in_flight_requests)
         .with_body_budget(body_budget)
-        .with_early_data_gate(early_data_gate);
+        .with_early_data_gate(early_data_gate)
+        .with_write_progress_overrides(write_progress)
+        .with_optional_write_byte_counter(Some(bytes_written));
     match server
         .serve_connection_using(
             tls_stream,
@@ -2433,12 +2536,14 @@ async fn serve_owned_streaming_connection<F, Fut>(
 {
     let _guard = guard;
     let peer_addr = stream.peer_addr();
+    let external_counter = stream.external_write_byte_counter();
     let server = Http1StreamingServer::with_config(
         move |request_cx, request| handler(request_cx, request),
         config,
     )
     .with_shutdown_signal(shutdown_signal)
-    .with_in_flight_requests(in_flight_requests);
+    .with_in_flight_requests(in_flight_requests)
+    .with_optional_write_byte_counter(external_counter);
     if let Err(error) = server
         .serve_owned_with_peer_addr(&cx, stream, peer_addr)
         .await
@@ -2464,12 +2569,14 @@ async fn serve_owned_produced_connection<F, Fut>(
 {
     let _guard = guard;
     let peer_addr = stream.peer_addr();
+    let external_counter = stream.external_write_byte_counter();
     let server = Http1StreamingServer::with_config_produced(
         move |request_cx, request| handler(request_cx, request),
         config,
     )
     .with_shutdown_signal(shutdown_signal)
-    .with_in_flight_requests(in_flight_requests);
+    .with_in_flight_requests(in_flight_requests)
+    .with_optional_write_byte_counter(external_counter);
     if let Err(error) = server
         .serve_produced_owned_with_peer_addr(&cx, stream, peer_addr)
         .await
@@ -2496,12 +2603,14 @@ async fn serve_owned_sse_connection<F, Fut, S>(
 {
     let _guard = guard;
     let peer_addr = stream.peer_addr();
+    let external_counter = stream.external_write_byte_counter();
     let server = Http1StreamingServer::with_config_sse(
         move |request_cx, request| handler(request_cx, request),
         config,
     )
     .with_shutdown_signal(shutdown_signal)
-    .with_in_flight_requests(in_flight_requests);
+    .with_in_flight_requests(in_flight_requests)
+    .with_optional_write_byte_counter(external_counter);
     if let Err(error) = server
         .serve_sse_owned_with_peer_addr(&cx, stream, peer_addr)
         .await
@@ -2527,13 +2636,15 @@ where
 {
     let handle = runtime.try_spawn(async move {
         let _guard = guard;
+        let peer_addr = stream.peer_addr();
+        let external_counter = stream.external_write_byte_counter();
         let server = Http1StreamingServer::with_config(
             move |request_cx, request| handler(request_cx, request),
             config,
         )
         .with_shutdown_signal(shutdown_signal)
-        .with_in_flight_requests(in_flight_requests);
-        let peer_addr = stream.peer_addr();
+        .with_in_flight_requests(in_flight_requests)
+        .with_optional_write_byte_counter(external_counter);
         let Some(connection_cx) = Cx::current() else {
             return;
         };
@@ -2563,13 +2674,15 @@ where
 {
     let handle = runtime.try_spawn(async move {
         let _guard = guard;
+        let peer_addr = stream.peer_addr();
+        let external_counter = stream.external_write_byte_counter();
         let server = Http1StreamingServer::with_config_produced(
             move |request_cx, request| handler(request_cx, request),
             config,
         )
         .with_shutdown_signal(shutdown_signal)
-        .with_in_flight_requests(in_flight_requests);
-        let peer_addr = stream.peer_addr();
+        .with_in_flight_requests(in_flight_requests)
+        .with_optional_write_byte_counter(external_counter);
         let Some(connection_cx) = Cx::current() else {
             return;
         };
@@ -2597,13 +2710,15 @@ where
 {
     let handle = runtime.try_spawn(async move {
         let _guard = guard;
+        let peer_addr = stream.peer_addr();
+        let external_counter = stream.external_write_byte_counter();
         let server = Http1StreamingServer::with_config_sse(
             move |request_cx, request| handler(request_cx, request),
             config,
         )
         .with_shutdown_signal(shutdown_signal)
-        .with_in_flight_requests(in_flight_requests);
-        let peer_addr = stream.peer_addr();
+        .with_in_flight_requests(in_flight_requests)
+        .with_optional_write_byte_counter(external_counter);
         let Some(connection_cx) = Cx::current() else {
             return;
         };

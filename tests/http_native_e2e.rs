@@ -312,3 +312,782 @@ fn split_writer_delivers_when_every_waker_clone_differs() {
         "child: {ended}"
     );
 }
+
+/// Companion scenarios for `asupersync-bi2462.181` (Suite `bi2462.294.2`:
+/// `E2E-HTTP-01`, `E2E-HTTP-02`, `E2E-HTTP-03`).
+///
+/// Exercises real loopback TCP with small `SO_SNDBUF`/`SO_RCVBUF` (`4096`) and
+/// bodies many times larger than kernel socket buffers so writes genuinely
+/// backpressure across multiple `idle_timeout` windows.
+mod bi2462_181_response_write_progress_e2e {
+    use asupersync::Cx;
+    use asupersync::http::h1::listener::{Http1Listener, Http1ListenerConfig};
+    use asupersync::http::h1::server::{HostPolicy, Http1Config, Http1Server};
+    use asupersync::http::h1::stream::Http1ProducedResponse;
+    use asupersync::http::h1::types::Response;
+    use asupersync::net::tcp::listener::TcpListener as AsyncTcpListener;
+    use asupersync::net::tcp::stream::TcpStream as AsyncTcpStream;
+    use asupersync::runtime::RuntimeBuilder;
+    use std::io::{ErrorKind, Read, Write};
+    use std::net::{SocketAddr, TcpStream as StdTcpStream};
+    use std::num::NonZeroUsize;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    const BODY_LEN: usize = 512 * 1024;
+    const SMALL_SOCK_BUF: usize = 4096;
+
+    fn fnv1a_64(bytes: &[u8]) -> u64 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        hash
+    }
+
+    fn make_payload(len: usize) -> Vec<u8> {
+        (0..len)
+            .map(|i| b'a' + u8::try_from(i % 26).expect("mod 26 fits u8"))
+            .collect()
+    }
+
+    fn emit_row(
+        scenario: &str,
+        step: &str,
+        port: u16,
+        expected: &str,
+        observed: &str,
+        started: Instant,
+    ) {
+        let commit = std::env::var("E2E_COMMIT").unwrap_or_else(|_| "unknown".to_owned());
+        println!(
+            "E2E_ROW {{\"schema_version\":1,\"bead_id\":\"asupersync-bi2462.181\",\
+             \"scenario_id\":\"{scenario}\",\"step\":\"{step}\",\"commit\":\"{commit}\",\
+             \"port\":{port},\"expected_outcome\":\"{expected}\",\
+             \"observed_outcome\":\"{observed}\",\"duration_ms\":{}}}",
+            started.elapsed().as_millis()
+        );
+    }
+
+    fn bind_small_buf_listener() -> (AsyncTcpListener, SocketAddr) {
+        let sock = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )
+        .expect("create listener socket");
+        sock.set_reuse_address(true).expect("reuse addr");
+        sock.set_send_buffer_size(SMALL_SOCK_BUF)
+            .expect("small listener SO_SNDBUF");
+        let addr: SocketAddr = "127.0.0.1:0".parse().expect("loopback addr");
+        sock.bind(&addr.into()).expect("bind loopback");
+        sock.listen(16).expect("listen");
+        sock.set_nonblocking(true).expect("nonblocking");
+        let std_listener: std::net::TcpListener = sock.into();
+        let bound = std_listener.local_addr().expect("local_addr");
+        let async_listener =
+            AsyncTcpListener::from_std(std_listener).expect("AsyncTcpListener::from_std");
+        (async_listener, bound)
+    }
+
+    fn connect_small_buf_client(addr: SocketAddr, read_timeout: Duration) -> StdTcpStream {
+        let sock = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )
+        .expect("create client socket");
+        sock.set_recv_buffer_size(SMALL_SOCK_BUF)
+            .expect("small client SO_RCVBUF");
+        sock.connect(&addr.into()).expect("connect server");
+        let stream: StdTcpStream = sock.into();
+        stream.set_nonblocking(false).expect("blocking client");
+        stream
+            .set_read_timeout(Some(read_timeout))
+            .expect("set read timeout");
+        stream
+    }
+
+    fn listener_config(idle_timeout: Duration) -> Http1ListenerConfig {
+        Http1ListenerConfig::default()
+            .drain_timeout(Duration::from_secs(3))
+            .hard_drain_timeout(Duration::from_secs(5))
+            .http_config(Http1Config {
+                allowed_hosts: HostPolicy::allow_list(vec!["localhost".to_owned()]),
+                idle_timeout: Some(idle_timeout),
+                keep_alive: false,
+                request_drain_grace: Duration::from_millis(50),
+                ..Http1Config::default()
+            })
+    }
+
+    fn decode_chunked(mut raw: &[u8]) -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
+        loop {
+            let Some(pos) = raw.windows(2).position(|w| w == b"\r\n") else {
+                return Err(format!(
+                    "truncated chunk-size line after {} decoded bytes",
+                    out.len()
+                ));
+            };
+            let size_str = std::str::from_utf8(&raw[..pos])
+                .map_err(|e| format!("non-utf8 chunk size: {e}"))?
+                .trim();
+            let size = usize::from_str_radix(size_str, 16)
+                .map_err(|e| format!("invalid chunk size {size_str:?}: {e}"))?;
+            raw = &raw[pos + 2..];
+            if size == 0 {
+                if !raw.starts_with(b"\r\n") {
+                    return Err(format!(
+                        "missing terminal CRLF after {} decoded bytes",
+                        out.len()
+                    ));
+                }
+                return Ok(out);
+            }
+            if raw.len() < size + 2 {
+                return Err(format!(
+                    "truncated chunk payload: need {}, have {} (after {} decoded bytes)",
+                    size + 2,
+                    raw.len(),
+                    out.len()
+                ));
+            }
+            out.extend_from_slice(&raw[..size]);
+            if &raw[size..size + 2] != b"\r\n" {
+                return Err("missing chunk trailing CRLF".to_owned());
+            }
+            raw = &raw[size + 2..];
+        }
+    }
+
+    fn read_throttled_response(
+        mut stream: StdTcpStream,
+        chunk_bytes: usize,
+        pace: Duration,
+    ) -> Result<(Vec<u8>, Duration, usize), (String, Vec<u8>, Duration)> {
+        let started = Instant::now();
+        let mut raw = Vec::new();
+        let mut buf = vec![0_u8; chunk_bytes];
+        let mut reads = 0usize;
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) => return Ok((raw, started.elapsed(), reads)),
+                Ok(n) => {
+                    raw.extend_from_slice(&buf[..n]);
+                    reads += 1;
+                    if !pace.is_zero() {
+                        std::thread::sleep(pace);
+                    }
+                }
+                Err(err) => {
+                    return Err((
+                        format!(
+                            "read error after {} bytes ({reads} reads): {err}",
+                            raw.len()
+                        ),
+                        raw,
+                        started.elapsed(),
+                    ));
+                }
+            }
+        }
+    }
+
+    fn wait_for_zero_slots(
+        manager: &asupersync::server::connection::ConnectionManager,
+        in_flight: &AtomicUsize,
+        limit: Duration,
+    ) -> (usize, usize) {
+        let start = Instant::now();
+        while start.elapsed() < limit {
+            let active = manager.active_connections().len();
+            let inflight = in_flight.load(Ordering::Acquire);
+            if active == 0 && inflight == 0 {
+                return (0, 0);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        (
+            manager.active_connections().len(),
+            in_flight.load(Ordering::Acquire),
+        )
+    }
+
+    /// E2E-HTTP-01: Steady reader slower than `idle_timeout` must complete both
+    /// a buffered HTTP/1 response and a single-large-chunk streamed response
+    /// with exact digest parity and zero leaked slots.
+    #[test]
+    fn e2e_http01_steady_slow_reader_buffered_and_streamed_completes() {
+        let payload = Arc::new(make_payload(BODY_LEN));
+        let expected_digest = fnv1a_64(&payload);
+        let idle = Duration::from_millis(300);
+
+        // --- Part A: Buffered HTTP/1 response ---
+        {
+            let started = Instant::now();
+            let runtime = RuntimeBuilder::new()
+                .worker_threads(2)
+                .build()
+                .expect("build runtime");
+            let handle = runtime.handle();
+            let payload_for_handler = Arc::clone(&payload);
+            runtime.block_on(async move {
+                let (tcp_listener, addr) = bind_small_buf_listener();
+                let listener = Http1Listener::from_listener(
+                    tcp_listener,
+                    move |_req| {
+                        let body = Arc::clone(&payload_for_handler);
+                        async move { Response::new(200, "OK", body.as_ref().clone()) }
+                    },
+                    listener_config(idle),
+                );
+                let manager = listener.connection_manager().clone();
+                let in_flight = listener.in_flight_requests();
+                let shutdown = listener.shutdown_signal();
+                let slots_before = (
+                    manager.active_connections().len(),
+                    in_flight.load(Ordering::Acquire),
+                );
+                let srv = handle
+                    .clone()
+                    .try_spawn(async move { listener.run(&handle).await })
+                    .expect("spawn buffered listener");
+
+                let client_thread = std::thread::spawn(move || {
+                    let mut stream = connect_small_buf_client(addr, Duration::from_secs(10));
+                    stream
+                        .write_all(b"GET /buffered HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                        .expect("send buffered GET");
+                    // 4 KiB every 10 ms => ~400 KiB/s (~1.3s for 512 KiB, > 4x idle_timeout).
+                    read_throttled_response(stream, 4096, Duration::from_millis(10))
+                });
+
+                let client_res = client_thread.join().expect("client join");
+                let slots_after = wait_for_zero_slots(&manager, &in_flight, Duration::from_secs(3));
+                let _ = shutdown.begin_drain(Duration::from_secs(1));
+                let _ = srv.await;
+
+                let (raw, elapsed, reads) = client_res.unwrap_or_else(|(msg, raw, dur)| {
+                    panic!("buffered slow reader failed after {dur:?} ({} bytes): {msg}", raw.len())
+                });
+                let split = raw
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .expect("buffered response headers");
+                let body = &raw[split + 4..];
+                let digest = fnv1a_64(body);
+                emit_row(
+                    "E2E-HTTP-01",
+                    "h1_buffered_steady_slow_reader",
+                    addr.port(),
+                    &format!("len={BODY_LEN} digest={expected_digest:#x} elapsed>={idle:?} slots=(0,0)"),
+                    &format!(
+                        "len={} digest={digest:#x} elapsed={elapsed:?} reads={reads} slots_before={slots_before:?} slots_after={slots_after:?}",
+                        body.len()
+                    ),
+                    started,
+                );
+                assert_eq!(
+                    body.len(),
+                    BODY_LEN,
+                    "buffered response truncated after {elapsed:?} (got {} of {BODY_LEN} bytes)",
+                    body.len()
+                );
+                assert_eq!(digest, expected_digest, "buffered response digest mismatch");
+                assert!(
+                    elapsed >= idle * 2,
+                    "transfer finished too fast ({elapsed:?}) to prove multi-window write progress"
+                );
+                assert_eq!(slots_after, (0, 0), "slots must return to zero");
+            });
+        }
+
+        // --- Part B: Streamed produced HTTP/1 response in ONE large chunk ---
+        {
+            let started = Instant::now();
+            let runtime = RuntimeBuilder::new()
+                .worker_threads(2)
+                .build()
+                .expect("build runtime");
+            let handle = runtime.handle();
+            let payload_for_handler = Arc::clone(&payload);
+            runtime.block_on(async move {
+                let (tcp_listener, addr) = bind_small_buf_listener();
+                let listener = Http1Listener::from_listener_produced(
+                    tcp_listener,
+                    move |_cx, _req| {
+                        let body = Arc::clone(&payload_for_handler);
+                        async move {
+                            Http1ProducedResponse::chunked_with_max_frame_bytes(
+                                NonZeroUsize::MIN,
+                                NonZeroUsize::new(BODY_LEN).expect("nonzero body len"),
+                                200,
+                                "OK",
+                                move |producer_cx, mut sender| async move {
+                                    // Entire 512 KiB payload in a single chunk.
+                                    sender.send_chunk(&producer_cx, body.as_slice()).await?;
+                                    sender.finish(&producer_cx)?;
+                                    Ok(sender)
+                                },
+                            )
+                        }
+                    },
+                    listener_config(idle),
+                );
+                let manager = listener.connection_manager().clone();
+                let in_flight = listener.in_flight_requests();
+                let shutdown = listener.shutdown_signal();
+                let slots_before = (
+                    manager.active_connections().len(),
+                    in_flight.load(Ordering::Acquire),
+                );
+                let srv = handle
+                    .clone()
+                    .try_spawn(async move { listener.run_produced(&handle).await })
+                    .expect("spawn produced listener");
+
+                let client_thread = std::thread::spawn(move || {
+                    let mut stream = connect_small_buf_client(addr, Duration::from_secs(10));
+                    stream
+                        .write_all(b"GET /streamed HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                        .expect("send streamed GET");
+                    read_throttled_response(stream, 4096, Duration::from_millis(10))
+                });
+
+                let client_res = client_thread.join().expect("client join");
+                let slots_after = wait_for_zero_slots(&manager, &in_flight, Duration::from_secs(3));
+                let _ = shutdown.begin_drain(Duration::from_secs(1));
+                let _ = srv.await;
+
+                let (raw, elapsed, reads) = client_res.unwrap_or_else(|(msg, raw, dur)| {
+                    panic!("streamed slow reader failed after {dur:?} ({} bytes): {msg}", raw.len())
+                });
+                let split = raw
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .expect("streamed response headers");
+                let decoded = decode_chunked(&raw[split + 4..]).unwrap_or_else(|err| {
+                    panic!(
+                        "streamed single-chunk response truncated after {elapsed:?} (raw_body={} bytes): {err}",
+                        raw.len() - (split + 4)
+                    )
+                });
+                let digest = fnv1a_64(&decoded);
+                emit_row(
+                    "E2E-HTTP-01",
+                    "h1_streamed_single_large_chunk_steady_slow_reader",
+                    addr.port(),
+                    &format!("len={BODY_LEN} digest={expected_digest:#x} elapsed>={idle:?} slots=(0,0)"),
+                    &format!(
+                        "len={} digest={digest:#x} elapsed={elapsed:?} reads={reads} slots_before={slots_before:?} slots_after={slots_after:?}",
+                        decoded.len()
+                    ),
+                    started,
+                );
+                assert_eq!(decoded.len(), BODY_LEN, "streamed body length mismatch");
+                assert_eq!(digest, expected_digest, "streamed body digest mismatch");
+                assert!(
+                    elapsed >= idle * 2,
+                    "streamed transfer finished too fast ({elapsed:?})"
+                );
+                assert_eq!(slots_after, (0, 0), "slots must return to zero");
+            });
+        }
+    }
+
+    /// E2E-HTTP-02: Stalled reader is cut at `idle_timeout` and trickle reader
+    /// with default minimum-rate bound is cut and releases its connection slot.
+    #[test]
+    fn e2e_http02_stalled_reader_and_trickle_reader_cut_and_release_slots() {
+        let payload = Arc::new(make_payload(BODY_LEN));
+        let idle = Duration::from_millis(300);
+
+        // --- Part A: Stalled reader (reads 0 bytes) ---
+        {
+            let started = Instant::now();
+            let runtime = RuntimeBuilder::new()
+                .worker_threads(2)
+                .build()
+                .expect("build runtime");
+            let handle = runtime.handle();
+            let payload_for_handler = Arc::clone(&payload);
+            runtime.block_on(async move {
+                let (tcp_listener, addr) = bind_small_buf_listener();
+                let listener = Http1Listener::from_listener(
+                    tcp_listener,
+                    move |_req| {
+                        let body = Arc::clone(&payload_for_handler);
+                        async move { Response::new(200, "OK", body.as_ref().clone()) }
+                    },
+                    listener_config(idle),
+                );
+                let manager = listener.connection_manager().clone();
+                let in_flight = listener.in_flight_requests();
+                let shutdown = listener.shutdown_signal();
+                let srv = handle
+                    .clone()
+                    .try_spawn(async move { listener.run(&handle).await })
+                    .expect("spawn stalled listener");
+
+                let mut client = connect_small_buf_client(addr, Duration::from_secs(5));
+                client
+                    .write_all(b"GET /stalled HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    .expect("send GET");
+
+                // Hold socket open without reading; server must cut near `idle`
+                // and release connection + request slots.
+                let wait_start = Instant::now();
+                let mut saw_active = false;
+                while wait_start.elapsed() < Duration::from_secs(3) {
+                    if !manager.active_connections().is_empty() {
+                        saw_active = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert!(saw_active, "server must observe active connection");
+                let slots_after = wait_for_zero_slots(&manager, &in_flight, Duration::from_secs(3));
+                let cut_elapsed = wait_start.elapsed();
+                drop(client);
+                let _ = shutdown.begin_drain(Duration::from_secs(1));
+                let _ = srv.await;
+
+                emit_row(
+                    "E2E-HTTP-02",
+                    "stalled_reader_cut",
+                    addr.port(),
+                    "cut near idle_timeout (<=2s) and slots=(0,0)",
+                    &format!("cut_elapsed={cut_elapsed:?} slots_after={slots_after:?}"),
+                    started,
+                );
+                assert_eq!(
+                    slots_after,
+                    (0, 0),
+                    "stalled connection slot must be released"
+                );
+                assert!(
+                    cut_elapsed < Duration::from_secs(2),
+                    "stalled reader took too long to cut: {cut_elapsed:?}"
+                );
+            });
+        }
+
+        // --- Part B: Trickle reader (reads 16 bytes every 100 ms = 160 B/s < 240 B/s default) ---
+        {
+            let started = Instant::now();
+            let runtime = RuntimeBuilder::new()
+                .worker_threads(2)
+                .build()
+                .expect("build runtime");
+            let handle = runtime.handle();
+            let payload_for_handler = Arc::clone(&payload);
+            runtime.block_on(async move {
+                let (tcp_listener, addr) = bind_small_buf_listener();
+                let listener = Http1Listener::from_listener(
+                    tcp_listener,
+                    move |_req| {
+                        let body = Arc::clone(&payload_for_handler);
+                        async move { Response::new(200, "OK", body.as_ref().clone()) }
+                    },
+                    listener_config(idle),
+                );
+                let manager = listener.connection_manager().clone();
+                let in_flight = listener.in_flight_requests();
+                let shutdown = listener.shutdown_signal();
+                let srv = handle
+                    .clone()
+                    .try_spawn(async move { listener.run(&handle).await })
+                    .expect("spawn trickle listener");
+
+                let stop_client = Arc::new(AtomicBool::new(false));
+                let stop_clone = Arc::clone(&stop_client);
+                let client_thread = std::thread::spawn(move || {
+                    let mut stream = connect_small_buf_client(addr, Duration::from_secs(5));
+                    stream
+                        .write_all(b"GET /trickle HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                        .expect("send trickle GET");
+                    let mut total = 0usize;
+                    let mut buf = [0_u8; 16];
+                    while !stop_clone.load(Ordering::Acquire) {
+                        match stream.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                total += n;
+                                std::thread::sleep(Duration::from_millis(100));
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    total
+                });
+
+                let wait_start = Instant::now();
+                while wait_start.elapsed() < Duration::from_secs(2) {
+                    if !manager.active_connections().is_empty() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let slots_after = wait_for_zero_slots(&manager, &in_flight, Duration::from_secs(4));
+                let cut_elapsed = wait_start.elapsed();
+                stop_client.store(true, Ordering::Release);
+                let client_bytes = client_thread.join().expect("trickle client join");
+                let _ = shutdown.begin_drain(Duration::from_secs(1));
+                let _ = srv.await;
+
+                emit_row(
+                    "E2E-HTTP-02",
+                    "trickle_reader_default_rate_bound_cut",
+                    addr.port(),
+                    "cut before full body and slots=(0,0)",
+                    &format!(
+                        "cut_elapsed={cut_elapsed:?} client_bytes={client_bytes} slots_after={slots_after:?}"
+                    ),
+                    started,
+                );
+                assert_eq!(slots_after, (0, 0), "trickle connection slot must be released");
+                assert!(
+                    client_bytes < BODY_LEN,
+                    "trickle reader must be cut before receiving full {BODY_LEN}-byte body (got {client_bytes})"
+                );
+                assert!(
+                    cut_elapsed < Duration::from_secs(3),
+                    "trickle reader took too long to cut: {cut_elapsed:?}"
+                );
+            });
+        }
+    }
+
+    /// E2E-HTTP-03: SSE stream of ~20 bytes per interval to an eager reader
+    /// stays open across several grace periods; force-close and owner
+    /// cancellation immediately interrupt a slow write.
+    #[test]
+    fn e2e_http03_sse_stays_open_and_force_close_and_cancel_interrupt_slow_write() {
+        let idle = Duration::from_millis(250);
+
+        // --- Part A: SSE stream (~22 bytes every 120ms for 10 events = 1.2s = ~5 grace periods) ---
+        {
+            let started = Instant::now();
+            let runtime = RuntimeBuilder::new()
+                .worker_threads(2)
+                .build()
+                .expect("build runtime");
+            let handle = runtime.handle();
+            runtime.block_on(async move {
+                let (tcp_listener, addr) = bind_small_buf_listener();
+                let listener = Http1Listener::from_listener_produced(
+                    tcp_listener,
+                    |_cx, _req| async move {
+                        Http1ProducedResponse::chunked(
+                            NonZeroUsize::MIN,
+                            200,
+                            "OK",
+                            |producer_cx, mut sender| async move {
+                                for idx in 0..10u32 {
+                                    let line = format!("data: sse-event-{idx:02}\n\n");
+                                    sender.send_chunk(&producer_cx, line.as_bytes()).await?;
+                                    if idx < 9 {
+                                        let now = asupersync::time::wall_now();
+                                        asupersync::time::sleep(now, Duration::from_millis(120))
+                                            .await;
+                                    }
+                                }
+                                sender.finish(&producer_cx)?;
+                                Ok(sender)
+                            },
+                        )
+                    },
+                    listener_config(idle),
+                );
+                let manager = listener.connection_manager().clone();
+                let in_flight = listener.in_flight_requests();
+                let shutdown = listener.shutdown_signal();
+                let srv = handle
+                    .clone()
+                    .try_spawn(async move { listener.run_produced(&handle).await })
+                    .expect("spawn sse listener");
+
+                let client_thread = std::thread::spawn(move || {
+                    let mut stream = connect_small_buf_client(addr, Duration::from_secs(10));
+                    stream
+                        .write_all(b"GET /sse HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                        .expect("send SSE GET");
+                    read_throttled_response(stream, 4096, Duration::ZERO)
+                });
+
+                let client_res = client_thread.join().expect("sse client join");
+                let slots_after = wait_for_zero_slots(&manager, &in_flight, Duration::from_secs(3));
+                let _ = shutdown.begin_drain(Duration::from_secs(1));
+                let _ = srv.await;
+
+                let (raw, elapsed, _reads) = client_res.expect("SSE stream must complete cleanly");
+                let split = raw
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .expect("SSE headers");
+                let decoded = decode_chunked(&raw[split + 4..]).expect("SSE chunked decode");
+                let text = String::from_utf8(decoded).expect("SSE utf8");
+                let events = text.matches("data: sse-event-").count();
+                emit_row(
+                    "E2E-HTTP-03",
+                    "sse_eager_reader_multi_grace",
+                    addr.port(),
+                    "events=10 elapsed>=900ms slots=(0,0)",
+                    &format!("events={events} elapsed={elapsed:?} slots_after={slots_after:?}"),
+                    started,
+                );
+                assert_eq!(
+                    events, 10,
+                    "all 10 SSE events must arrive across multiple grace periods"
+                );
+                assert!(
+                    elapsed >= Duration::from_millis(900),
+                    "SSE stream should span several grace periods: {elapsed:?}"
+                );
+                assert_eq!(slots_after, (0, 0));
+            });
+        }
+
+        // --- Part B: Force-close interrupts an active slow write ---
+        {
+            let started = Instant::now();
+            let payload = Arc::new(make_payload(BODY_LEN));
+            let runtime = RuntimeBuilder::new()
+                .worker_threads(2)
+                .build()
+                .expect("build runtime");
+            let handle = runtime.handle();
+            runtime.block_on(async move {
+                let (tcp_listener, addr) = bind_small_buf_listener();
+                let listener = Http1Listener::from_listener(
+                    tcp_listener,
+                    move |_req| {
+                        let body = Arc::clone(&payload);
+                        async move { Response::new(200, "OK", body.as_ref().clone()) }
+                    },
+                    listener_config(Duration::from_secs(5)),
+                );
+                let manager = listener.connection_manager().clone();
+                let in_flight = listener.in_flight_requests();
+                let shutdown = listener.shutdown_signal();
+                let srv = handle
+                    .clone()
+                    .try_spawn(async move { listener.run(&handle).await })
+                    .expect("spawn force-close listener");
+
+                let client_thread = std::thread::spawn(move || {
+                    let mut stream = connect_small_buf_client(addr, Duration::from_secs(5));
+                    stream
+                        .write_all(b"GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                        .expect("send slow GET");
+                    read_throttled_response(stream, 2048, Duration::from_millis(25))
+                });
+
+                // Wait until transfer is in-flight, then force-close.
+                let now = asupersync::time::wall_now();
+                asupersync::time::sleep(now, Duration::from_millis(200)).await;
+                let force_at = Instant::now();
+                let _ = shutdown.begin_drain(Duration::from_millis(1));
+                let _ = shutdown.begin_force_close();
+                let _ = srv.await;
+                let stop_elapsed = force_at.elapsed();
+                let _ = client_thread.join();
+                let slots_after = (
+                    manager.active_connections().len(),
+                    in_flight.load(Ordering::Acquire),
+                );
+                emit_row(
+                    "E2E-HTTP-03",
+                    "force_close_interrupts_slow_write",
+                    addr.port(),
+                    "stop_elapsed<1s slots=(0,0)",
+                    &format!("stop_elapsed={stop_elapsed:?} slots_after={slots_after:?}"),
+                    started,
+                );
+                assert!(
+                    stop_elapsed < Duration::from_secs(1),
+                    "force-close must interrupt slow write promptly: {stop_elapsed:?}"
+                );
+                assert_eq!(slots_after, (0, 0));
+            });
+        }
+
+        // --- Part C: Owner cancellation interrupts an active slow write ---
+        {
+            let started = Instant::now();
+            let payload = Arc::new(make_payload(BODY_LEN));
+            let runtime = RuntimeBuilder::new()
+                .worker_threads(2)
+                .build()
+                .expect("build runtime");
+            let handle = runtime.handle();
+            runtime.block_on(async move {
+                let (tcp_listener, addr) = bind_small_buf_listener();
+                let owner_cx = Cx::current().expect("runtime owner cx");
+                let cancel_cx = owner_cx.clone();
+                let body_for_handler = Arc::clone(&payload);
+                let client_thread = std::thread::spawn(move || {
+                    let mut stream = connect_small_buf_client(addr, Duration::from_secs(5));
+                    stream
+                        .write_all(b"GET /cancel HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                        .expect("send cancel GET");
+                    read_throttled_response(stream, 2048, Duration::from_millis(25))
+                });
+                let (stream, _) = tcp_listener.accept().await.expect("accept cancel conn");
+                let server = Http1Server::with_config(
+                    move |_req| {
+                        let body = Arc::clone(&body_for_handler);
+                        async move { Response::new(200, "OK", body.as_ref().clone()) }
+                    },
+                    Http1Config {
+                        allowed_hosts: HostPolicy::allow_list(vec!["localhost".to_owned()]),
+                        idle_timeout: Some(Duration::from_secs(5)),
+                        keep_alive: false,
+                        ..Http1Config::default()
+                    },
+                );
+                let cancel_task = handle
+                    .try_spawn(async move {
+                        let now = asupersync::time::wall_now();
+                        asupersync::time::sleep(now, Duration::from_millis(200)).await;
+                        cancel_cx.cancel_with(
+                            asupersync::types::CancelKind::User,
+                            Some("test owner cancel during slow write"),
+                        );
+                    })
+                    .expect("spawn canceller");
+                let serve_start = Instant::now();
+                let res = server.serve_owned(&owner_cx, stream).await;
+                let elapsed = serve_start.elapsed();
+                cancel_task.await;
+                let _ = client_thread.join();
+
+                let is_interrupted = matches!(
+                    &res,
+                    Err(asupersync::http::h1::HttpError::Io(io_err))
+                        if io_err.kind() == ErrorKind::Interrupted
+                );
+                emit_row(
+                    "E2E-HTTP-03",
+                    "owner_cancel_interrupts_slow_write",
+                    addr.port(),
+                    "Interrupted within 1s",
+                    &format!("is_interrupted={is_interrupted} elapsed={elapsed:?} res={res:?}"),
+                    started,
+                );
+                assert!(
+                    is_interrupted,
+                    "owner cancel must interrupt slow write with Interrupted, got: {res:?}"
+                );
+                assert!(
+                    elapsed < Duration::from_secs(1),
+                    "owner cancel took too long: {elapsed:?}"
+                );
+                let _ = std::any::type_name::<AsyncTcpStream>();
+            });
+        }
+    }
+}

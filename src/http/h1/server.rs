@@ -163,9 +163,20 @@ pub struct Http1Config {
     /// the body's accumulated socket waits (asupersync-1to1qw). It also
     /// bounds the TLS handshake on `Http1Listener::run_tls` (feature `tls`)
     /// when the acceptor sets no handshake timeout of its own.
-    /// Response writes, flushes, and waits for the next produced body frame
-    /// also use this bound. Successful frame transmission starts a new window.
-    /// `None` means no timeout; force-close still interrupts a pending response.
+    ///
+    /// For response writes (buffered, streaming, produced, and SSE), this
+    /// bounds a stalled write: whenever the underlying transport accepts
+    /// additional bytes (counted beneath TLS when TLS is active), the write
+    /// progress window resets, so a steady slow reader can finish responses
+    /// that take longer than `idle_timeout`. To close trickle readers, a
+    /// default minimum write rate of 240 B/s is enforced after a grace period
+    /// of one `idle_timeout`, counting only time spent with a write pending
+    /// (never producer waits). Tune or disable the rate bound or add a total
+    /// active-write cap via builder methods on `Http1Server`,
+    /// `Http1StreamingServer`, or `Http1Listener`. Producer waits for the
+    /// next body frame or terminal receipt still use one `idle_timeout`
+    /// window. `None` disables both the stall timeout and the default rate
+    /// bound; force-close still interrupts a pending response.
     pub idle_timeout: Option<Duration>,
     /// br-asupersync-t9yqht, br-asupersync-scxixg: Host header validation policy.
     /// SECURITY: Defends against Host header injection attacks where attackers
@@ -318,6 +329,7 @@ pub struct Http1StreamingConfig {
     preserve_response_on_drain_failure: bool,
     request_body_policy: Option<Http1RequestBodyPolicy>,
     streaming_body_budget: Option<Arc<BodyBudget>>,
+    write_progress: crate::http::write_progress::WriteProgressOverrides,
 }
 
 #[derive(Clone)]
@@ -349,6 +361,7 @@ impl From<Http1Config> for Http1StreamingConfig {
             preserve_response_on_drain_failure: false,
             request_body_policy: None,
             streaming_body_budget: None,
+            write_progress: crate::http::write_progress::WriteProgressOverrides::default(),
         }
     }
 }
@@ -367,6 +380,20 @@ impl Http1StreamingConfig {
     pub(crate) fn with_streaming_body_budget(mut self, budget: Arc<BodyBudget>) -> Self {
         self.streaming_body_budget = Some(budget);
         self
+    }
+
+    pub(crate) const fn with_write_progress_overrides(
+        mut self,
+        overrides: crate::http::write_progress::WriteProgressOverrides,
+    ) -> Self {
+        self.write_progress = overrides;
+        self
+    }
+
+    pub(crate) const fn write_progress_overrides(
+        &self,
+    ) -> crate::http::write_progress::WriteProgressOverrides {
+        self.write_progress
     }
 
     /// Resolve static request-body policy from a validated head, before body
@@ -1209,6 +1236,8 @@ pub struct Http1Server<F> {
     in_flight_requests: Option<Arc<AtomicUsize>>,
     body_budget: Option<Arc<BodyBudget>>,
     early_data_gate: Option<EarlyDataRequestGate>,
+    write_progress: crate::http::write_progress::WriteProgressOverrides,
+    write_byte_counter: Option<Arc<crate::sync::atomic::AtomicU64>>,
 }
 
 impl<F, Fut> Http1Server<F>
@@ -1244,6 +1273,8 @@ where
             in_flight_requests: None,
             body_budget: None,
             early_data_gate: None,
+            write_progress: crate::http::write_progress::WriteProgressOverrides::default(),
+            write_byte_counter: None,
         }
     }
 
@@ -1256,7 +1287,49 @@ where
             in_flight_requests: None,
             body_budget: None,
             early_data_gate: None,
+            write_progress: crate::http::write_progress::WriteProgressOverrides::default(),
+            write_byte_counter: None,
         }
+    }
+
+    /// Configure the minimum sustained response write rate enforced while
+    /// writes are pending (default 240 B/s after one `idle_timeout` grace
+    /// period when `idle_timeout` is `Some`). Pass `None` to disable the rate
+    /// bound.
+    #[must_use]
+    pub fn response_write_min_rate(
+        mut self,
+        min_bytes_per_sec: Option<u64>,
+        grace_period: Duration,
+    ) -> Self {
+        self.write_progress = self
+            .write_progress
+            .with_min_rate(min_bytes_per_sec, grace_period);
+        self
+    }
+
+    /// Configure an optional total active-write bound per response. Time spent
+    /// idle between requests or waiting for handlers is not charged.
+    #[must_use]
+    pub fn response_write_total_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.write_progress = self.write_progress.with_total_timeout(timeout);
+        self
+    }
+
+    pub(crate) const fn with_write_progress_overrides(
+        mut self,
+        overrides: crate::http::write_progress::WriteProgressOverrides,
+    ) -> Self {
+        self.write_progress = overrides;
+        self
+    }
+
+    pub(crate) fn with_optional_write_byte_counter(
+        mut self,
+        counter: Option<Arc<crate::sync::atomic::AtomicU64>>,
+    ) -> Self {
+        self.write_byte_counter = counter;
+        self
     }
 
     /// Attach a shutdown signal for graceful drain / force-close coordination.
@@ -1499,10 +1572,16 @@ where
             .saturating_add(self.config.max_body_size)
             .saturating_add(64 * 1024)
             .max(crate::codec::framed_read::DEFAULT_MAX_BUFFER_LEN);
+        let (io, bytes_written) =
+            crate::http::write_progress::MaybeCountedIo::wrap(io, self.write_byte_counter.clone());
         let mut framed = Framed::new(io, codec).with_max_buffer_len(max_buffer_len);
-        let response_write =
-            ResponseWritePolicy::new(self.config.idle_timeout, self.shutdown_signal.as_ref())
-                .with_owner(connection_owner.as_ref());
+        let response_write = ResponseWritePolicy::new(
+            self.config.idle_timeout,
+            self.write_progress,
+            bytes_written.as_ref(),
+            self.shutdown_signal.as_ref(),
+        )
+        .with_owner(connection_owner.as_ref());
         let mut state = ConnectionState::new(buffered_connection_now(connection_owner.as_ref()));
 
         loop {
@@ -1870,7 +1949,7 @@ where
                     ));
                 }
                 return Ok(Http1ServeOutcome::Upgraded {
-                    io: parts.inner,
+                    io: parts.inner.into_inner(),
                     read_ahead: parts.read_buf,
                     upgrade,
                 });
@@ -2007,6 +2086,7 @@ pub struct Http1StreamingServer<F> {
     shutdown_signal: Option<ShutdownSignal>,
     in_flight_requests: Option<Arc<AtomicUsize>>,
     early_data_gate: Option<EarlyDataRequestGate>,
+    write_byte_counter: Option<Arc<crate::sync::atomic::AtomicU64>>,
 }
 
 /// Head-only admission is complete before either executor creates a body.
@@ -2130,6 +2210,7 @@ impl<F> Http1StreamingServer<F> {
             shutdown_signal: None,
             in_flight_requests: None,
             early_data_gate: None,
+            write_byte_counter: None,
         }
     }
 
@@ -2149,7 +2230,46 @@ impl<F> Http1StreamingServer<F> {
             shutdown_signal: None,
             in_flight_requests: None,
             early_data_gate: None,
+            write_byte_counter: None,
         }
+    }
+
+    /// Configure the minimum sustained response write rate enforced while
+    /// writes are pending (default 240 B/s after one `idle_timeout` grace
+    /// period when `idle_timeout` is `Some`). Pass `None` to disable the rate
+    /// bound.
+    #[must_use]
+    pub fn response_write_min_rate(
+        mut self,
+        min_bytes_per_sec: Option<u64>,
+        grace_period: Duration,
+    ) -> Self {
+        let overrides = self
+            .config
+            .write_progress_overrides()
+            .with_min_rate(min_bytes_per_sec, grace_period);
+        self.config = self.config.with_write_progress_overrides(overrides);
+        self
+    }
+
+    /// Configure an optional total active-write bound per response. Time spent
+    /// waiting for producers or SSE intervals is not charged.
+    #[must_use]
+    pub fn response_write_total_timeout(mut self, timeout: Option<Duration>) -> Self {
+        let overrides = self
+            .config
+            .write_progress_overrides()
+            .with_total_timeout(timeout);
+        self.config = self.config.with_write_progress_overrides(overrides);
+        self
+    }
+
+    pub(crate) fn with_optional_write_byte_counter(
+        mut self,
+        counter: Option<Arc<crate::sync::atomic::AtomicU64>>,
+    ) -> Self {
+        self.write_byte_counter = counter;
+        self
     }
 
     /// Attaches graceful shutdown coordination.
@@ -2193,6 +2313,7 @@ where
             shutdown_signal: None,
             in_flight_requests: None,
             early_data_gate: None,
+            write_byte_counter: None,
         }
     }
 
@@ -2214,8 +2335,16 @@ where
     where
         T: AsyncRead + AsyncWrite + Unpin + Send,
     {
-        self.serve_connection_using(cx, io, peer_addr, execute_legacy_streaming::<F, Fut, T>)
-            .await
+        let (io, bytes_written) =
+            crate::http::write_progress::MaybeCountedIo::wrap(io, self.write_byte_counter.clone());
+        self.serve_connection_using(
+            cx,
+            io,
+            bytes_written,
+            peer_addr,
+            execute_legacy_streaming::<F, Fut, crate::http::write_progress::MaybeCountedIo<T>>,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_lines)]
@@ -2223,6 +2352,7 @@ where
         self,
         cx: &Cx,
         mut io: T,
+        bytes_written: Arc<crate::sync::atomic::AtomicU64>,
         peer_addr: Option<SocketAddr>,
         execute: Execute,
     ) -> Result<ConnectionState, HttpError>
@@ -2235,9 +2365,13 @@ where
         let execution_config = Arc::new(self.config.clone());
         let mut read_buffer = BytesMut::with_capacity(8192);
         let mut state = ConnectionState::new(connection_now(cx));
-        let response_write =
-            ResponseWritePolicy::new(self.config.idle_timeout, self.shutdown_signal.as_ref())
-                .with_owner(Some(cx));
+        let response_write = ResponseWritePolicy::new(
+            self.config.idle_timeout,
+            self.config.write_progress_overrides(),
+            bytes_written.as_ref(),
+            self.shutdown_signal.as_ref(),
+        )
+        .with_owner(Some(cx));
 
         loop {
             state.phase = ConnectionPhase::Idle;
@@ -2558,11 +2692,19 @@ where
         T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let owned = OwnedRequests::new(cx.clone())?;
-        self.serve_connection_using(cx, io, peer_addr, move |handler, io, buffer, execution| {
-            owned
-                .clone()
-                .execute_streaming(handler, io, buffer, execution)
-        })
+        let (io, bytes_written) =
+            crate::http::write_progress::MaybeCountedIo::wrap(io, self.write_byte_counter.clone());
+        self.serve_connection_using(
+            cx,
+            io,
+            bytes_written,
+            peer_addr,
+            move |handler, io, buffer, execution| {
+                owned
+                    .clone()
+                    .execute_streaming(handler, io, buffer, execution)
+            },
+        )
         .await
     }
 }
@@ -2609,9 +2751,12 @@ impl<F> Http1StreamingServer<F> {
             let response = handler(request_cx.clone(), request);
             async move { live_sse_produced_response(request_cx, response.await) }
         };
+        let (io, bytes_written) =
+            crate::http::write_progress::MaybeCountedIo::wrap(io, self.write_byte_counter);
         serve_produced_connection(
             cx,
             io,
+            bytes_written,
             peer_addr,
             adapted,
             self.config,
@@ -2650,9 +2795,12 @@ impl<F> Http1StreamingServer<F> {
         Fut: Future<Output = Http1ProducedResponse> + Send,
         T: AsyncRead + AsyncWrite + Unpin + Send,
     {
+        let (io, bytes_written) =
+            crate::http::write_progress::MaybeCountedIo::wrap(io, self.write_byte_counter);
         serve_produced_connection(
             cx,
             io,
+            bytes_written,
             peer_addr,
             self.handler,
             self.config,
@@ -2711,9 +2859,12 @@ impl<F> Http1StreamingServer<F> {
         T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let owned = OwnedRequests::new(cx.clone())?;
+        let (io, bytes_written) =
+            crate::http::write_progress::MaybeCountedIo::wrap(io, self.write_byte_counter);
         serve_produced_connection_using(
             cx,
             io,
+            bytes_written,
             peer_addr,
             self.handler,
             self.config,
@@ -2765,6 +2916,8 @@ impl<F> Http1StreamingServer<F> {
         T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let owned = OwnedRequests::new(cx.clone())?;
+        let (io, bytes_written) =
+            crate::http::write_progress::MaybeCountedIo::wrap(io, self.write_byte_counter);
         let handler = self.handler;
         let adapted = move |request_cx: Cx, request: StreamingServerRequest| {
             let response = handler(request_cx.clone(), request);
@@ -2773,6 +2926,7 @@ impl<F> Http1StreamingServer<F> {
         serve_produced_connection_using(
             cx,
             io,
+            bytes_written,
             peer_addr,
             adapted,
             self.config,
@@ -2822,6 +2976,7 @@ struct ProducedRequestExecution {
     streaming: StreamingRequestExecution,
     policy: ProducedResponsePolicy,
     head_committed: Arc<AtomicBool>,
+    bytes_written: Arc<crate::sync::atomic::AtomicU64>,
 }
 
 /// Only plain response data crosses the subtree retirement barrier. Never
@@ -2852,10 +3007,11 @@ impl ProducedCompletion {
                     .await
             }
             Self::Bytes(bytes) => {
-                write_all_within_idle(io, bytes.as_ref(), response_write)
+                let mut tracker = crate::http::write_progress::WriteProgressTracker::new();
+                write_all_within_idle(io, bytes.as_ref(), response_write, &mut tracker)
                     .await
                     .map_err(HttpError::Io)?;
-                flush_within_idle(io, response_write)
+                flush_within_idle(io, response_write, &mut tracker)
                     .await
                     .map_err(HttpError::Io)
             }
@@ -2888,6 +3044,7 @@ where
 async fn serve_produced_connection<F, Fut, T>(
     cx: &Cx,
     io: T,
+    bytes_written: Arc<crate::sync::atomic::AtomicU64>,
     peer_addr: Option<SocketAddr>,
     handler: F,
     config: Http1StreamingConfig,
@@ -2904,6 +3061,7 @@ where
     serve_produced_connection_using(
         cx,
         io,
+        bytes_written,
         peer_addr,
         handler,
         config,
@@ -2921,6 +3079,7 @@ where
 async fn serve_produced_connection_using<F, Fut, T, Execute, Execution>(
     cx: &Cx,
     mut io: T,
+    bytes_written: Arc<crate::sync::atomic::AtomicU64>,
     peer_addr: Option<SocketAddr>,
     handler: F,
     config: Http1StreamingConfig,
@@ -2940,8 +3099,13 @@ where
 {
     let mut read_buffer = BytesMut::with_capacity(8192);
     let mut state = ConnectionState::new(connection_now(cx));
-    let response_write = ResponseWritePolicy::new(config.idle_timeout, shutdown_signal.as_ref())
-        .with_owner(owned.then_some(cx));
+    let response_write = ResponseWritePolicy::new(
+        config.idle_timeout,
+        config.write_progress_overrides(),
+        bytes_written.as_ref(),
+        shutdown_signal.as_ref(),
+    )
+    .with_owner(owned.then_some(cx));
 
     if cx.checkpoint().is_err()
         || shutdown_signal
@@ -3131,6 +3295,7 @@ where
             },
             policy,
             head_committed: Arc::clone(&head_committed),
+            bytes_written: Arc::clone(&bytes_written),
         },
     )
     .await?;
@@ -3261,6 +3426,7 @@ where
         streaming,
         policy,
         head_committed,
+        bytes_written,
     } = execution;
     let config = streaming.config;
     let shutdown_signal = streaming.request.shutdown;
@@ -3269,7 +3435,12 @@ where
     // The actual task context supplies the timer. Keep committed-frame and
     // finished-sender ordering under the enclosing protocol's cancellation
     // boundary; connection cancellation gates final publication after close.
-    let response_write = ResponseWritePolicy::new(config.idle_timeout, shutdown_signal.as_ref());
+    let response_write = ResponseWritePolicy::new(
+        config.idle_timeout,
+        config.write_progress_overrides(),
+        bytes_written.as_ref(),
+        shutdown_signal.as_ref(),
+    );
     #[cfg(not(target_arch = "wasm32"))]
     let (writer, body) = if defer_completion {
         use crate::http::h1::stream::IncomingBodyAdmissionError;
@@ -3708,7 +3879,9 @@ fn validate_produced_response_head(
                 {
                     return Err(HttpError::BadContentLength);
                 }
-                let length = length.parse::<u64>().map_err(|_| HttpError::BadContentLength)?;
+                let length = length
+                    .parse::<u64>()
+                    .map_err(|_| HttpError::BadContentLength)?;
                 if head.status != 304 && length != 0 {
                     return Err(HttpError::BadContentLength);
                 }
@@ -3882,6 +4055,7 @@ where
     let encoded_head = response.head.serialize();
     let body_kind = response.body.kind();
     let mut remaining = body_kind.exact_size();
+    let mut write_tracker = crate::http::write_progress::WriteProgressTracker::new();
     let defer_head = defer_completion && body_kind.is_empty();
     let mut terminal_bytes = if defer_head {
         // An empty fixed body completes with its head, so that head belongs
@@ -3891,7 +4065,14 @@ where
         // Once attempted, a partial head may be visible. Later failures must
         // close without a fallback status or successful message boundary.
         head_committed.store(true, Ordering::Release);
-        if let Err(error) = write_all_within_idle(io, encoded_head.as_ref(), response_write).await {
+        if let Err(error) = write_all_within_idle(
+            io,
+            encoded_head.as_ref(),
+            response_write,
+            &mut write_tracker,
+        )
+        .await
+        {
             record_h1_body_diagnostic(
                 WebBodyDiagnostic::ClientAbort,
                 "client transport failed while writing the response head",
@@ -3905,7 +4086,7 @@ where
             .await;
             return Err(HttpError::Io(error));
         }
-        if let Err(error) = flush_within_idle(io, response_write).await {
+        if let Err(error) = flush_within_idle(io, response_write, &mut write_tracker).await {
             record_h1_body_diagnostic(
                 WebBodyDiagnostic::ClientAbort,
                 "client transport failed while flushing the response head",
@@ -4010,7 +4191,8 @@ where
                 return Ok(ProducedCompletion::Bytes(final_chunk));
             }
             if let Err(error) =
-                write_all_within_idle(io, final_chunk.as_ref(), response_write).await
+                write_all_within_idle(io, final_chunk.as_ref(), response_write, &mut write_tracker)
+                    .await
             {
                 record_h1_body_diagnostic(
                     WebBodyDiagnostic::ClientAbort,
@@ -4018,7 +4200,7 @@ where
                 );
                 return Err(HttpError::Io(error));
             }
-            if let Err(error) = flush_within_idle(io, response_write).await {
+            if let Err(error) = flush_within_idle(io, response_write, &mut write_tracker).await {
                 record_h1_body_diagnostic(
                     WebBodyDiagnostic::ClientAbort,
                     "client transport failed while flushing the terminal chunk",
@@ -4116,8 +4298,13 @@ where
                     return Ok(ProducedCompletion::Bytes(encoded_frame));
                 }
 
-                if let Err(error) =
-                    write_all_within_idle(io, encoded_frame.as_ref(), response_write).await
+                if let Err(error) = write_all_within_idle(
+                    io,
+                    encoded_frame.as_ref(),
+                    response_write,
+                    &mut write_tracker,
+                )
+                .await
                 {
                     record_h1_body_diagnostic(
                         WebBodyDiagnostic::ClientAbort,
@@ -4129,7 +4316,8 @@ where
                     );
                     return Err(HttpError::Io(error));
                 }
-                if let Err(error) = flush_within_idle(io, response_write).await {
+                if let Err(error) = flush_within_idle(io, response_write, &mut write_tracker).await
+                {
                     record_h1_body_diagnostic(
                         WebBodyDiagnostic::ClientAbort,
                         "client transport failed while flushing response trailers",
@@ -4167,10 +4355,15 @@ where
         // current write and flush complete. Transport-error cleanup below is
         // the sole exception: it polls under cancellation for a bounded drain.
         let write_result = async {
-            write_all_within_idle(io, encoded_frame.as_ref(), response_write)
-                .await
-                .map_err(HttpError::Io)?;
-            flush_within_idle(io, response_write)
+            write_all_within_idle(
+                io,
+                encoded_frame.as_ref(),
+                response_write,
+                &mut write_tracker,
+            )
+            .await
+            .map_err(HttpError::Io)?;
+            flush_within_idle(io, response_write, &mut write_tracker)
                 .await
                 .map_err(HttpError::Io)
         }
@@ -4653,24 +4846,37 @@ impl Drop for InFlightRequestGuard {
     }
 }
 
-/// One response-progress policy for buffered, streaming and error responses.
-/// A progress step is a complete buffered response, a body frame write/flush,
-/// or the wait for the next producer frame/terminal receipt. Force-close is
-/// effective even when the configured idle timeout is disabled.
+/// One response-progress policy for buffered, streaming, produced, and error
+/// responses.
+///
+/// Transport writes, flushes, and shutdowns use the shared byte-progress and
+/// minimum-rate engine (`crate::http::write_progress`), resetting the stall
+/// window whenever the underlying transport accepts additional bytes (measured
+/// beneath TLS when TLS is active) and enforcing the rolling minimum write rate
+/// only across active pending-write time. Producer waits (`run`,
+/// `finish_producer_within_idle`) remain bounded by one `idle_timeout` window
+/// without charging write-rate time. Force-close is effective even when the
+/// configured idle timeout is disabled.
 #[derive(Clone, Copy)]
 struct ResponseWritePolicy<'a> {
     idle_timeout: Option<Duration>,
+    write_policy: crate::http::write_progress::WriteProgressPolicy,
+    bytes_written: &'a crate::sync::atomic::AtomicU64,
     shutdown_signal: Option<&'a ShutdownSignal>,
     connection_owner: Option<&'a Cx>,
 }
 
 impl<'a> ResponseWritePolicy<'a> {
-    const fn new(
+    fn new(
         idle_timeout: Option<Duration>,
+        overrides: crate::http::write_progress::WriteProgressOverrides,
+        bytes_written: &'a crate::sync::atomic::AtomicU64,
         shutdown_signal: Option<&'a ShutdownSignal>,
     ) -> Self {
         Self {
             idle_timeout,
+            write_policy: overrides.resolve(idle_timeout),
+            bytes_written,
             shutdown_signal,
             connection_owner: None,
         }
@@ -4725,11 +4931,47 @@ impl<'a> ResponseWritePolicy<'a> {
             })
     }
 
+    async fn run_write_step<F, T>(
+        self,
+        tracker: &mut crate::http::write_progress::WriteProgressTracker,
+        poll_op: F,
+    ) -> std::io::Result<T>
+    where
+        F: FnMut(&mut Context<'_>) -> Poll<std::io::Result<T>>,
+    {
+        crate::http::write_progress::drive_write_progress(
+            tracker,
+            self.write_policy,
+            self.bytes_written,
+            crate::http::write_progress::TimerRequirement::FallbackWallClock,
+            self.connection_owner,
+            self.shutdown_signal,
+            self.connection_owner.is_some(),
+            "HTTP/1 response write",
+            poll_op,
+        )
+        .await
+    }
+
+    async fn run_write_future<F, T>(
+        self,
+        tracker: &mut crate::http::write_progress::WriteProgressTracker,
+        progress: F,
+    ) -> std::io::Result<T>
+    where
+        F: Future<Output = std::io::Result<T>>,
+    {
+        let mut progress = std::pin::pin!(progress);
+        self.run_write_step(tracker, |cx| progress.as_mut().poll(cx))
+            .await
+    }
+
     async fn flush_framed<T>(self, framed: &mut Framed<T, Http1Codec>) -> Result<(), HttpError>
     where
         T: AsyncRead + AsyncWrite + Unpin,
     {
-        self.run(poll_fn(|task_cx| {
+        let mut tracker = crate::http::write_progress::WriteProgressTracker::new();
+        self.run_write_step(&mut tracker, |task_cx| {
             if Cx::with_current(|cx| cx.checkpoint().is_err()).unwrap_or(false) {
                 return Poll::Ready(Err(std::io::Error::new(
                     std::io::ErrorKind::Interrupted,
@@ -4737,13 +4979,14 @@ impl<'a> ResponseWritePolicy<'a> {
                 )));
             }
             framed.poll_flush(task_cx)
-        }))
+        })
         .await
         .map_err(HttpError::Io)
     }
 
     async fn close_transport<T: AsyncWrite + Unpin>(self, io: &mut T) -> std::io::Result<()> {
-        self.run(io.shutdown()).await
+        let mut tracker = crate::http::write_progress::WriteProgressTracker::new();
+        self.run_write_future(&mut tracker, io.shutdown()).await
     }
 
     async fn write_streaming_response<T>(
@@ -4763,7 +5006,8 @@ impl<'a> ResponseWritePolicy<'a> {
         }
         let mut encoded = BytesMut::new();
         Http1Codec::new().encode(response, &mut encoded)?;
-        self.run(async {
+        let mut tracker = crate::http::write_progress::WriteProgressTracker::new();
+        self.run_write_future(&mut tracker, async {
             io.write_all(encoded.as_ref()).await?;
             io.flush().await
         })
@@ -4772,22 +5016,27 @@ impl<'a> ResponseWritePolicy<'a> {
     }
 }
 
-/// Raw produced-body writes share the response policy used by buffered flushes.
+/// Raw produced-body writes share the byte-progress and minimum-rate policy
+/// used by buffered flushes.
 async fn write_all_within_idle<T: AsyncWrite + Unpin>(
     io: &mut T,
     bytes: &[u8],
     response_write: ResponseWritePolicy<'_>,
+    tracker: &mut crate::http::write_progress::WriteProgressTracker,
 ) -> std::io::Result<()> {
-    response_write.run(io.write_all(bytes)).await
+    response_write
+        .run_write_future(tracker, io.write_all(bytes))
+        .await
 }
 
-/// Bound a single `flush` on a raw socket by `idle_timeout`. See
-/// [`write_all_within_idle`].
+/// Bound a single `flush` on a raw socket by byte-progress and minimum-rate
+/// policy. See [`write_all_within_idle`].
 async fn flush_within_idle<T: AsyncWrite + Unpin>(
     io: &mut T,
     response_write: ResponseWritePolicy<'_>,
+    tracker: &mut crate::http::write_progress::WriteProgressTracker,
 ) -> std::io::Result<()> {
-    response_write.run(io.flush()).await
+    response_write.run_write_future(tracker, io.flush()).await
 }
 
 async fn finish_producer_within_idle(

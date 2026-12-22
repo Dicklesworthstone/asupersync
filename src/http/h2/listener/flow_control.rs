@@ -108,11 +108,12 @@ impl H2FlowControlProgress {
 pub(super) async fn write_with_deadline(
     framed: &mut Framed<H2Transport, ListenerFrameCodec>,
     signal: &ShutdownSignal,
-    write_timeout: Duration,
+    write_policy: crate::http::write_progress::WriteProgressPolicy,
+    write_tracker: &mut crate::http::write_progress::WriteProgressTracker,
     operation: H2WriteOperation,
     flow_deadline: Option<(u32, Time)>,
 ) -> Result<(), H2PumpWriteError> {
-    let write = bounded_h2_write(framed, signal, write_timeout, operation);
+    let write = bounded_h2_write(framed, signal, write_policy, write_tracker, operation);
     match flow_deadline {
         Some((stream_id, deadline)) => match crate::time::timeout_at(deadline, write).await {
             Ok(result) => result.map_err(H2PumpWriteError::Transport),

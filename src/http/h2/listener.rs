@@ -108,6 +108,7 @@ struct H2TransportTimeouts {
     tls_handshake: Duration,
     preface: Duration,
     write_progress: Duration,
+    write_progress_overrides: crate::http::write_progress::WriteProgressOverrides,
     flow_control: Duration,
     keepalive: Option<H2Keepalive>,
 }
@@ -119,9 +120,18 @@ impl Default for H2TransportTimeouts {
             tls_handshake: Duration::from_secs(10),
             preface: Duration::from_secs(10),
             write_progress: Duration::from_secs(10),
+            write_progress_overrides: crate::http::write_progress::WriteProgressOverrides::default(
+            ),
             flow_control: Duration::from_secs(10),
             keepalive: None,
         }
+    }
+}
+
+impl H2TransportTimeouts {
+    fn write_policy(&self) -> crate::http::write_progress::WriteProgressPolicy {
+        self.write_progress_overrides
+            .resolve(Some(self.write_progress))
     }
 }
 
@@ -179,7 +189,16 @@ fn h2_driver_now() -> Time {
 /// progress after the framed plaintext buffer has already emptied.
 struct H2Socket<S = TcpStream> {
     stream: S,
-    bytes_written: u64,
+    bytes_written: Arc<crate::sync::atomic::AtomicU64>,
+}
+
+impl<S> H2Socket<S> {
+    fn new(stream: S) -> Self {
+        Self {
+            stream,
+            bytes_written: Arc::new(crate::sync::atomic::AtomicU64::new(0)),
+        }
+    }
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for H2Socket<S> {
@@ -199,8 +218,11 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for H2Socket<S> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let result = Pin::new(&mut self.stream).poll_write(cx, buf);
-        if let Poll::Ready(Ok(written)) = &result {
-            self.bytes_written = self.bytes_written.wrapping_add(*written as u64);
+        if let Poll::Ready(Ok(written)) = &result
+            && *written > 0
+        {
+            self.bytes_written
+                .fetch_add(*written as u64, crate::sync::atomic::Ordering::Relaxed);
         }
         result
     }
@@ -211,8 +233,11 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for H2Socket<S> {
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         let result = Pin::new(&mut self.stream).poll_write_vectored(cx, bufs);
-        if let Poll::Ready(Ok(written)) = &result {
-            self.bytes_written = self.bytes_written.wrapping_add(*written as u64);
+        if let Poll::Ready(Ok(written)) = &result
+            && *written > 0
+        {
+            self.bytes_written
+                .fetch_add(*written as u64, crate::sync::atomic::Ordering::Relaxed);
         }
         result
     }
@@ -243,21 +268,21 @@ enum H2Transport {
 }
 
 impl H2Transport {
-    fn bytes_written(&self) -> u64 {
+    fn bytes_written_counter(&self) -> Arc<crate::sync::atomic::AtomicU64> {
         match self {
-            Self::Plain(socket) => socket.bytes_written,
+            Self::Plain(socket) => Arc::clone(&socket.bytes_written),
             #[cfg(unix)]
-            Self::Unix(socket) => socket.bytes_written,
+            Self::Unix(socket) => Arc::clone(&socket.bytes_written),
             #[cfg(not(target_arch = "wasm32"))]
             Self::Handoff(socket) => {
                 if let Some(counter) = socket.stream.socket_bytes_written_counter() {
-                    counter.load(crate::sync::atomic::Ordering::Relaxed)
+                    Arc::clone(counter)
                 } else {
-                    socket.bytes_written
+                    Arc::clone(&socket.bytes_written)
                 }
             }
             #[cfg(feature = "tls")]
-            Self::Tls(stream) => stream.get_ref().bytes_written,
+            Self::Tls(stream) => Arc::clone(&stream.get_ref().bytes_written),
         }
     }
 }
@@ -903,7 +928,9 @@ fn request_head_from_h2_headers(headers: Vec<Header>) -> Result<H2StreamingReque
         .ok_or_else(|| H2Error::protocol("invalid :method token"))?;
     let connect_authority = if method == Method::Connect && protocol.is_none() {
         if path.is_some() || scheme.is_some() {
-            return Err(H2Error::protocol("ordinary CONNECT forbids :path and :scheme"));
+            return Err(H2Error::protocol(
+                "ordinary CONNECT forbids :path and :scheme",
+            ));
         }
         let target = authority
             .as_ref()
@@ -914,7 +941,9 @@ fn request_head_from_h2_headers(headers: Vec<Header>) -> Result<H2StreamingReque
             if matches!(name.as_str(), "content-length" | "te" | "trailer")
                 || CONNECTION_SPECIFIC_HEADERS.contains(&name.as_str())
             {
-                return Err(H2Error::protocol("CONNECT cannot declare HTTP body framing"));
+                return Err(H2Error::protocol(
+                    "CONNECT cannot declare HTTP body framing",
+                ));
             }
             if name.eq_ignore_ascii_case("host") {
                 if host_seen || !value.eq_ignore_ascii_case(target) {
@@ -3058,57 +3087,36 @@ enum H2WriteOperation {
     Close,
 }
 
-/// The transport's readiness, flush, and shutdown waits all have the same
-/// progress deadline. Only bytes actually accepted by the socket extend it;
-/// wakeups, queued frames, and peer traffic cannot keep a stalled write alive.
+/// The transport's readiness, flush, and shutdown waits all share the common
+/// byte-progress and minimum-rate policy (`crate::http::write_progress`). Only
+/// bytes actually accepted by the underlying socket extend the progress
+/// deadline; wakeups, queued frames, and peer traffic cannot keep a stalled or
+/// trickling write alive.
 async fn bounded_h2_write(
     framed: &mut Framed<H2Transport, ListenerFrameCodec>,
     signal: &ShutdownSignal,
-    timeout: Duration,
+    write_policy: crate::http::write_progress::WriteProgressPolicy,
+    write_tracker: &mut crate::http::write_progress::WriteProgressTracker,
     operation: H2WriteOperation,
 ) -> io::Result<()> {
-    let timer = Cx::current()
-        .and_then(|cx| cx.timer_driver())
-        .ok_or_else(|| io::Error::other("HTTP/2 transport requires a timer driver"))?;
-    let mut expires_at = timer.now() + timeout;
-    let mut deadline = ServerRequestDeadline::new(timer.clone(), expires_at);
-    let mut force = std::pin::pin!(signal.wait_for_phase(ShutdownPhase::ForceClosing));
-    std::future::poll_fn(|cx| {
-        if signal.phase() as u8 >= ShutdownPhase::ForceClosing as u8
-            || force.as_mut().poll(cx).is_ready()
-        {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "HTTP/2 transport force-closed",
-            )));
-        }
-        if timer.now() > expires_at {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "HTTP/2 transport write made no progress before its deadline",
-            )));
-        }
-        let before = framed.get_ref().bytes_written();
-        let result = match operation {
+    let counter = framed.get_ref().bytes_written_counter();
+    crate::http::write_progress::drive_write_progress(
+        write_tracker,
+        write_policy,
+        counter.as_ref(),
+        crate::http::write_progress::TimerRequirement::RequireTimerDriver(
+            "HTTP/2 transport requires a timer driver",
+        ),
+        None,
+        Some(signal),
+        false,
+        "HTTP/2 transport write",
+        |cx| match operation {
             H2WriteOperation::Ready => framed.poll_ready(cx),
             H2WriteOperation::Flush => framed.poll_flush(cx),
             H2WriteOperation::Close => framed.poll_close(cx),
-        };
-        if result.is_ready() {
-            return result;
-        }
-        if framed.get_ref().bytes_written() != before {
-            expires_at = timer.now() + timeout;
-            deadline = ServerRequestDeadline::new(timer.clone(), expires_at);
-        }
-        if Pin::new(&mut deadline).poll(cx).is_ready() {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "HTTP/2 transport write made no progress before its deadline",
-            )));
-        }
-        Poll::Pending
-    })
+        },
+    )
     .await
 }
 
@@ -3126,11 +3134,12 @@ async fn pump_writes(
     conn: &mut Connection,
     framed: &mut Framed<H2Transport, ListenerFrameCodec>,
     signal: &ShutdownSignal,
-    write_timeout: Duration,
+    write_policy: crate::http::write_progress::WriteProgressPolicy,
     mut progress: Option<&mut H2FlowControlProgress>,
     response_guards: &HashMap<u32, Arc<InFlightRequestGuard>>,
     produced_bodies: &BTreeMap<u32, ActiveProducedBody>,
 ) -> Result<(), H2PumpWriteError> {
+    let mut write_tracker = crate::http::write_progress::WriteProgressTracker::new();
     loop {
         if let Some(progress) = &mut progress {
             let _ = progress.next_deadline(
@@ -3146,7 +3155,8 @@ async fn pump_writes(
         flow_control::write_with_deadline(
             framed,
             signal,
-            write_timeout,
+            write_policy,
+            &mut write_tracker,
             H2WriteOperation::Ready,
             progress
                 .as_deref()
@@ -3185,7 +3195,8 @@ async fn pump_writes(
             flow_control::write_with_deadline(
                 framed,
                 signal,
-                write_timeout,
+                write_policy,
+                &mut write_tracker,
                 H2WriteOperation::Flush,
                 progress
                     .as_deref()
@@ -3200,7 +3211,8 @@ async fn pump_writes(
     flow_control::write_with_deadline(
         framed,
         signal,
-        write_timeout,
+        write_policy,
+        &mut write_tracker,
         H2WriteOperation::Flush,
         progress
             .as_deref()
@@ -3222,14 +3234,14 @@ async fn pump_writes_with_body_diagnostics(
     produced_bodies: &mut BTreeMap<u32, ActiveProducedBody>,
     response_guards: &HashMap<u32, Arc<InFlightRequestGuard>>,
     signal: &ShutdownSignal,
-    write_timeout: Duration,
+    write_policy: crate::http::write_progress::WriteProgressPolicy,
     progress: Option<&mut H2FlowControlProgress>,
 ) -> io::Result<Option<u32>> {
     match pump_writes(
         conn,
         framed,
         signal,
-        write_timeout,
+        write_policy,
         progress,
         response_guards,
         produced_bodies,
@@ -4142,10 +4154,7 @@ where
         .ok_or_else(|| io::Error::other("h2 connection task requires a runtime Cx"))?;
     let mut stream = match stream {
         H2Accepted::Tcp(stream) => {
-            let socket = H2Socket {
-                stream,
-                bytes_written: 0,
-            };
+            let socket = H2Socket::new(stream);
             let transport = h2_tcp_transport(
                 &task_cx,
                 socket,
@@ -4164,15 +4173,9 @@ where
         }
         // `run` refuses TLS on a Unix-domain listener before accepting.
         #[cfg(unix)]
-        H2Accepted::Unix(stream) => H2Transport::Unix(H2Socket {
-            stream,
-            bytes_written: 0,
-        }),
+        H2Accepted::Unix(stream) => H2Transport::Unix(H2Socket::new(stream)),
         #[cfg(not(target_arch = "wasm32"))]
-        H2Accepted::Handoff(stream) => H2Transport::Handoff(H2Socket {
-            stream,
-            bytes_written: 0,
-        }),
+        H2Accepted::Handoff(stream) => H2Transport::Handoff(H2Socket::new(stream)),
     };
     let mut request_owners = H2RequestOwners::new(&task_cx).await?;
     #[cfg(feature = "http2-streaming")]
@@ -4272,7 +4275,7 @@ where
                 &mut produced_bodies,
                 &response_guards,
                 &shutdown_signal,
-                transport_timeouts.write_progress,
+                transport_timeouts.write_policy(),
                 Some(&mut flow_control_progress),
             )
             .await?;
@@ -4320,10 +4323,12 @@ where
             #[cfg(feature = "http2-streaming")]
             let can_close = can_close && incoming.as_ref().is_none_or(StreamingRequests::is_empty);
             if can_close {
+                let mut close_tracker = crate::http::write_progress::WriteProgressTracker::new();
                 bounded_h2_write(
                     &mut framed,
                     &shutdown_signal,
-                    transport_timeouts.write_progress,
+                    transport_timeouts.write_policy(),
+                    &mut close_tracker,
                     H2WriteOperation::Close,
                 )
                 .await?;
@@ -4491,14 +4496,17 @@ where
                         &mut produced_bodies,
                         &response_guards,
                         &shutdown_signal,
-                        transport_timeouts.write_progress,
+                        transport_timeouts.write_policy(),
                         None,
                     )
                     .await?;
+                    let mut close_tracker =
+                        crate::http::write_progress::WriteProgressTracker::new();
                     let _ = bounded_h2_write(
                         &mut framed,
                         &shutdown_signal,
-                        transport_timeouts.write_progress,
+                        transport_timeouts.write_policy(),
+                        &mut close_tracker,
                         H2WriteOperation::Close,
                     )
                     .await;
@@ -4524,10 +4532,12 @@ where
                         return Ok(());
                     }
                     state.pings_sent += 1;
+                    let mut ping_tracker = crate::http::write_progress::WriteProgressTracker::new();
                     bounded_h2_write(
                         &mut framed,
                         &shutdown_signal,
-                        transport_timeouts.write_progress,
+                        transport_timeouts.write_policy(),
+                        &mut ping_tracker,
                         H2WriteOperation::Ready,
                     )
                     .await?;
@@ -4555,14 +4565,17 @@ where
                         &mut produced_bodies,
                         &response_guards,
                         &shutdown_signal,
-                        transport_timeouts.write_progress,
+                        transport_timeouts.write_policy(),
                         None,
                     )
                     .await?;
+                    let mut close_tracker =
+                        crate::http::write_progress::WriteProgressTracker::new();
                     let _ = bounded_h2_write(
                         &mut framed,
                         &shutdown_signal,
-                        transport_timeouts.write_progress,
+                        transport_timeouts.write_policy(),
+                        &mut close_tracker,
                         H2WriteOperation::Close,
                     )
                     .await;
@@ -4698,14 +4711,17 @@ where
                         &mut produced_bodies,
                         &response_guards,
                         &shutdown_signal,
-                        transport_timeouts.write_progress,
+                        transport_timeouts.write_policy(),
                         None,
                     )
                     .await?;
+                    let mut close_tracker =
+                        crate::http::write_progress::WriteProgressTracker::new();
                     let _ = bounded_h2_write(
                         &mut framed,
                         &shutdown_signal,
-                        transport_timeouts.write_progress,
+                        transport_timeouts.write_policy(),
+                        &mut close_tracker,
                         H2WriteOperation::Close,
                     )
                     .await;
@@ -4751,14 +4767,17 @@ where
                                 &mut produced_bodies,
                                 &response_guards,
                                 &shutdown_signal,
-                                transport_timeouts.write_progress,
+                                transport_timeouts.write_policy(),
                                 None,
                             )
                             .await?;
+                            let mut close_tracker =
+                                crate::http::write_progress::WriteProgressTracker::new();
                             let _ = bounded_h2_write(
                                 &mut framed,
                                 &shutdown_signal,
-                                transport_timeouts.write_progress,
+                                transport_timeouts.write_policy(),
+                                &mut close_tracker,
                                 H2WriteOperation::Close,
                             )
                             .await;
@@ -6240,9 +6259,39 @@ impl<F> Http2Listener<F> {
     /// Bounds a transport write, flush, or shutdown that makes no progress.
     /// The default is ten seconds. Only bytes accepted by the socket reset
     /// this deadline; force-close interrupts every pending transport wait.
+    /// A default minimum-rate bound of 240 B/s after one progress window is
+    /// also enforced unless overridden via [`Self::write_min_rate`].
     #[must_use]
     pub fn write_progress_timeout(mut self, timeout: Duration) -> Self {
         self.transport_timeouts.write_progress = timeout;
+        self
+    }
+
+    /// Configures the minimum sustained write rate enforced while transport
+    /// writes are pending (default 240 B/s after one `write_progress_timeout`
+    /// grace period). Pass `None` to disable the rate bound.
+    #[must_use]
+    pub fn write_min_rate(
+        mut self,
+        min_bytes_per_sec: Option<u64>,
+        grace_period: Duration,
+    ) -> Self {
+        self.transport_timeouts.write_progress_overrides = self
+            .transport_timeouts
+            .write_progress_overrides
+            .with_min_rate(min_bytes_per_sec, grace_period);
+        self
+    }
+
+    /// Configures an optional total active-write bound for a single transport
+    /// flush cycle. Time spent waiting for producers or idle between responses
+    /// is never charged.
+    #[must_use]
+    pub fn write_total_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.transport_timeouts.write_progress_overrides = self
+            .transport_timeouts
+            .write_progress_overrides
+            .with_total_timeout(timeout);
         self
     }
 

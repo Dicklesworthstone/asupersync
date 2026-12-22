@@ -1371,10 +1371,7 @@ fn a_ready_producer_does_not_hold_off_the_peers_frames() {
         let mut client = TcpStream::connect(addr).await.expect("connect");
         let (server, _) = tcp.accept().await.expect("accept");
         let mut framed = listener_framed(
-            H2Transport::Plain(H2Socket {
-                stream: server,
-                bytes_written: 0,
-            }),
+            H2Transport::Plain(H2Socket::new(server)),
             crate::http::h2::frame::DEFAULT_MAX_FRAME_SIZE,
         );
         // Two PINGs in one write: once the first is read, the second has
