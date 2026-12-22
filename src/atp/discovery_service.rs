@@ -1932,7 +1932,7 @@ fn stream_file_bounded(
         detail: format!("open donor file: {err}"),
     })?;
     let started = Instant::now();
-    let mut buf = [0u8; STREAM_CHUNK_BYTES];
+    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
     let mut sent_total = 0u64;
     loop {
         let n = file.read(&mut buf).map_err(|err| DiscoveryServiceError::Internal {
@@ -2107,7 +2107,7 @@ impl AtpDiscoveryClient {
                 .create_new(true)
                 .write(true)
                 .open(&staging_path)?;
-            let mut buf = [0u8; STREAM_CHUNK_BYTES];
+            let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
             while received < byte_len {
                 let want = usize::try_from((byte_len - received).min(buf.len() as u64))
                     .unwrap_or(buf.len());
@@ -2270,7 +2270,7 @@ fn is_safe_single_filename(name: &str) -> bool {
 fn hash_file_hex(path: &Path) -> io::Result<(u64, String)> {
     let mut f = File::open(path)?;
     let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
+    let mut buf = vec![0u8; 64 * 1024];
     let mut total = 0u64;
     loop {
         let n = f.read(&mut buf)?;

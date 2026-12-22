@@ -5,7 +5,16 @@
 //! client side of parity contract C14.3 and the request-isolation requirements
 //! of `br-asupersync-server-stack-hardening-eeexl1`.
 
-use super::*;
+use super::{
+    Arc, AsyncRead, AsyncWrite, Bytes, CancelReason, Cancellation, ConnectionState, Cx, DATA_CHUNK,
+    Duration, ErrorCode, Frame, Future, H2Error, Header, Http2Client, Http2ClientError,
+    Http2ClientIo, Http2Conn, Http2RequestBuilder, Http2Response, Method, Mutex, NonZeroUsize,
+    Origin, OwnedSemaphorePermit, POLL_STEPS, ParsedUrl, Pin, Poll, PreparedRequest, ReceivedFrame,
+    RequestControl, ResponseState, Scheme, Semaphore, Stream, budget_now, fmt, invalid, io,
+    is_overhead_frame, poll_fn, protocol, require_native_io,
+};
+#[cfg(feature = "http2-streaming")]
+use super::{Waker, header_size};
 use crate::channel::{mpsc, oneshot};
 use std::collections::{BTreeMap, VecDeque};
 use std::task::Context;

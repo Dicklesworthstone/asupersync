@@ -835,18 +835,11 @@ impl AdmissionPublication {
                 drop(cached);
                 wakes
             }
+        } else if let Some(inner) = self.cx_inner.upgrade() {
+            crate::runtime::task_handle::publish_admitted_cancel_state(&inner, None, publish_lane)
         } else {
-            let wakes = if let Some(inner) = self.cx_inner.upgrade() {
-                crate::runtime::task_handle::publish_admitted_cancel_state(
-                    &inner,
-                    None,
-                    publish_lane,
-                )
-            } else {
-                publish_lane(None);
-                crate::types::task_context::CancelWakeEffects::empty()
-            };
-            wakes
+            publish_lane(None);
+            crate::types::task_context::CancelWakeEffects::empty()
         };
         (cancel_wakes, spawn_effects)
     }

@@ -4,7 +4,14 @@
 //! is the authoritative predecessor receipt. The same name reservation covers
 //! drainage, successor admission, and an unconsumed replacement receipt.
 
-use super::*;
+use super::{
+    Arc, AtomicBool, BTreeMap, ChildName, Cx, DynamicChildCompletion, DynamicChildId,
+    DynamicChildState, DynamicControlError, DynamicServiceChildInfo, DynamicServiceChildState,
+    DynamicSupervisorClient, DynamicSupervisorError, DynamicWorkerConfig, Future,
+    ManagedChildFactory, ManagedSupervisor, Mutex, Operation, Ordering, Record, Request, Response,
+    Route, Shared, ShutdownPanics, Signal, UnstartedManagedSupervisor, Work, WorkerFactory,
+    cancelled,
+};
 use crate::cx::{DynamicChildReplacement, DynamicSupervisor};
 
 pub(super) struct Receipt<E> {

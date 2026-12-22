@@ -1118,8 +1118,10 @@ impl ProtectedTransferReceipt {
 }
 
 /// Fail-closed receiver staging authenticated chunks from a dual TCP+UDP
-/// [`JointTransportSession`]. Publishes ZERO plaintext and NO receipt unless
-/// every control frame, symbol packet, and final SHA-256 check passes.
+/// [`JointTransportSession`].
+///
+/// Publishes ZERO plaintext and NO receipt unless every control frame, symbol
+/// packet, and final SHA-256 check passes.
 pub struct ProtectedDualTransportReceiver {
     session: JointTransportSession,
     manifest: Option<ProtectedTransferManifest>,

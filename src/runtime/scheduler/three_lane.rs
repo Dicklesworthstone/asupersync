@@ -8195,6 +8195,7 @@ impl ThreeLaneWorker {
         } else {
             0
         };
+        let _ = sibling_wakes;
         crate::tracing_compat::trace!(
             worker = self.id,
             batch_size = admitted_count,
@@ -10835,7 +10836,7 @@ impl ThreeLaneWorker {
                     let may_be_cancelling = !schedule_cancel
                         && fast_cancel_check
                             .as_ref()
-                            .map_or(true, |flag| flag.load(Ordering::Acquire));
+                            .is_none_or(|flag| flag.load(Ordering::Acquire));
                     if may_be_cancelling {
                         let cx_inner_for_finish = if cx_inner.is_some() {
                             cx_inner

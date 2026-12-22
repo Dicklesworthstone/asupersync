@@ -611,10 +611,10 @@ impl Command {
             drop(receipt);
             return match owner.join(cx).await {
                 Ok(_)
-                | Err(OwnedProcessError::Cancelled(_))
-                | Err(OwnedProcessError::Join(JoinError::Cancelled(_))) => {
-                    Err(OwnedProcessError::Cancelled(reason))
-                }
+                | Err(
+                    OwnedProcessError::Cancelled(_)
+                    | OwnedProcessError::Join(JoinError::Cancelled(_)),
+                ) => Err(OwnedProcessError::Cancelled(reason)),
                 Err(error) => Err(error),
             };
         }

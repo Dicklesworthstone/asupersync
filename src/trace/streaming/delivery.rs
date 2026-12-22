@@ -23,9 +23,11 @@ pub enum EvidenceDeliveryError {
     PreparationFailed,
 }
 
-/// Delivers one bounded chunk per call. Only sink acceptance advances the
-/// exported checkpoint. Read-ahead, backpressure, closure and sink errors
-/// leave the last acknowledged checkpoint available for restart.
+/// Delivers one bounded chunk per call.
+///
+/// Only sink acceptance advances the exported checkpoint. Read-ahead,
+/// backpressure, closure and sink errors leave the last acknowledged
+/// checkpoint available for restart.
 ///
 /// A live session retains its pending chunk and up to one encoded look-ahead
 /// record. Retrying a refused chunk presents identical bytes and the same

@@ -723,7 +723,7 @@ fn hash_regular_file(path: &Path, max_file_bytes: u64) -> Result<(u64, String), 
         detail: err.to_string(),
     })?;
     let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
+    let mut buf = vec![0u8; 64 * 1024];
     let mut total = 0u64;
     loop {
         let n = file.read(&mut buf).map_err(|err| ReconcileError::Io {
@@ -1615,7 +1615,7 @@ fn copy_verified_detecting_source_mutation(
                 detail: err.to_string(),
             })?;
         let mut hasher = Sha256::new();
-        let mut buf = [0u8; 64 * 1024];
+        let mut buf = vec![0u8; 64 * 1024];
         let mut total = 0u64;
         loop {
             let n = reader.read(&mut buf).map_err(|err| ReconcileError::Io {

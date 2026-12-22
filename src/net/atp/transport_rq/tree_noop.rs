@@ -1,6 +1,14 @@
 //! Signed zero-payload completion for regular-file RQ directory trees.
 
-use super::*;
+use super::{
+    BTreeMap, Cx, DeferredParentSyncs, DeltaObjectRequest, DeltaWireMode, EntryDigest,
+    EntryMetadata, FileKind, Frame, Path, PathBuf, RQ_STREAM_HASH_BUFFER_SIZE, RqConfig,
+    RqDeltaSessionContext, RqError, SecurityContext, TransferManifest,
+    flat_merkle_root_from_digests, hash_file_streaming, hex_encode, join_relative, merkle,
+    read_rq_entry_metadata, reject_destination_symlink_prefix, rq_decode_delta_root,
+    rq_merkle_error, safe_base_for_root_name, sign_rq_delta_control, verify_reused_regular_file,
+    verify_rq_delta_control,
+};
 
 const OFFER: u16 = 0x5257;
 const KEY: &[u8] = b"atp-rq-tree-noop-key-v1";

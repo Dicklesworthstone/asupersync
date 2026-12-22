@@ -2288,10 +2288,10 @@ impl ManagedQuicEndpoint {
             return Err(ManagedEndpointError::ShuttingDown);
         }
         let bounded = max_packets.min(self.config.packet_batch_size);
-        let mut task_cx = Context::from_waker(Waker::noop());
+        let task_cx = Context::from_waker(Waker::noop());
         match self
             .udp_endpoint
-            .poll_receive_batch(cx, &mut task_cx, bounded)
+            .poll_receive_batch(cx, &task_cx, bounded)
         {
             Poll::Pending => Ok(Vec::new()),
             Poll::Ready(Ok(packets)) => Ok(packets),

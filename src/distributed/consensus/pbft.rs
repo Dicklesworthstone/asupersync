@@ -1359,8 +1359,7 @@ impl<T: PbftTransport> PbftNode<T> {
                 promote_stable_checkpoint_locked(&mut state, &mut meta, pending);
             }
 
-            let mut outbound_checkpoint = None;
-            if meta.watermarks.checkpoint_interval > 0
+            let outbound_checkpoint = if meta.watermarks.checkpoint_interval > 0
                 && sequence.0 % meta.watermarks.checkpoint_interval == 0
             {
                 meta.local_checkpoints
@@ -1371,12 +1370,14 @@ impl<T: PbftTransport> PbftNode<T> {
                     sequence,
                     &new_prefix_digest,
                 )?;
-                outbound_checkpoint = Some(PbftMessage::Checkpoint {
+                Some(PbftMessage::Checkpoint {
                     sequence,
                     state_digest: new_prefix_digest,
                     replica_id: self.replica_id.clone(),
-                });
-            }
+                })
+            } else {
+                None
+            };
 
             (batch, outbound_checkpoint)
         };
@@ -2409,15 +2410,15 @@ fn reconcile_view_changes(
                 Some(ref current) if cp.sequence > current.sequence => {
                     selected_checkpoint = Some(cp.clone());
                 }
-                Some(ref current) if cp.sequence == current.sequence => {
-                    if cp.state_digest != current.state_digest {
-                        return Err(Error::new(ErrorKind::InvalidStateTransition).with_message(
-                            format!(
-                                "PBFT view-change quorum contains conflicting checkpoint digests at {}",
-                                cp.sequence
-                            ),
-                        ));
-                    }
+                Some(ref current)
+                    if cp.sequence == current.sequence && cp.state_digest != current.state_digest =>
+                {
+                    return Err(Error::new(ErrorKind::InvalidStateTransition).with_message(
+                        format!(
+                            "PBFT view-change quorum contains conflicting checkpoint digests at {}",
+                            cp.sequence
+                        ),
+                    ));
                 }
                 _ => {}
             }
@@ -2452,14 +2453,15 @@ fn reconcile_view_changes(
                 match best {
                     None => best = Some(candidate),
                     Some(current) if candidate.view > current.view => best = Some(candidate),
-                    Some(current) if candidate.view == current.view => {
-                        if candidate.digest != current.digest {
-                            return Err(Error::new(ErrorKind::InvalidStateTransition)
-                                .with_message(format!(
-                                    "PBFT conflicting prepared certificates for {seq} in {}",
-                                    candidate.view
-                                )));
-                        }
+                    Some(current)
+                        if candidate.view == current.view && candidate.digest != current.digest =>
+                    {
+                        return Err(Error::new(ErrorKind::InvalidStateTransition).with_message(
+                            format!(
+                                "PBFT conflicting prepared certificates for {seq} in {}",
+                                candidate.view
+                            ),
+                        ));
                     }
                     _ => {}
                 }

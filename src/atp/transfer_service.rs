@@ -1080,7 +1080,7 @@ fn hash_file_prefix_hex(path: &Path, byte_limit: u64) -> io::Result<String> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
     let mut remaining = byte_limit;
-    let mut buf = [0u8; 64 * 1024];
+    let mut buf = vec![0u8; 64 * 1024];
     while remaining > 0 {
         let to_read = usize::try_from(remaining.min(buf.len() as u64)).unwrap_or(buf.len());
         let n = file.read(&mut buf[..to_read])?;
@@ -1103,7 +1103,7 @@ fn hash_entire_file_hex(path: &Path) -> io::Result<(u64, String)> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
     let mut total = 0u64;
-    let mut buf = [0u8; 64 * 1024];
+    let mut buf = vec![0u8; 64 * 1024];
     loop {
         let n = file.read(&mut buf)?;
         if n == 0 {
@@ -1623,8 +1623,75 @@ pub struct AtpTransferService {
     data_addr: SocketAddr,
     state: Arc<Mutex<DurableServiceState>>,
     shutdown: Arc<AtomicBool>,
+    active_conns: Arc<Mutex<ActiveConnections>>,
     control_thread: Option<JoinHandle<()>>,
     data_thread: Option<JoinHandle<()>>,
+}
+
+struct ActiveConnections {
+    closed: bool,
+    next_id: u64,
+    streams: BTreeMap<u64, TcpStream>,
+    handles: Vec<JoinHandle<()>>,
+}
+
+impl ActiveConnections {
+    fn new() -> Self {
+        Self {
+            closed: false,
+            next_id: 1,
+            streams: BTreeMap::new(),
+            handles: Vec::new(),
+        }
+    }
+
+    fn register_stream(&mut self, stream: &TcpStream) -> Option<u64> {
+        self.handles.retain(|h| !h.is_finished());
+        if self.closed {
+            return None;
+        }
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        if let Ok(cloned) = stream.try_clone() {
+            self.streams.insert(id, cloned);
+        }
+        Some(id)
+    }
+
+    fn push_handle(&mut self, handle: JoinHandle<()>) {
+        self.handles.push(handle);
+    }
+
+    fn remove_stream(&mut self, id: u64) {
+        self.streams.remove(&id);
+    }
+
+    fn close_and_shutdown_streams(&mut self) {
+        self.closed = true;
+        let active = std::mem::take(&mut self.streams);
+        for (_, stream) in active {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    fn take_handles(&mut self) -> Vec<JoinHandle<()>> {
+        std::mem::take(&mut self.handles)
+    }
+}
+
+struct ActiveStreamGuard {
+    active: Arc<Mutex<ActiveConnections>>,
+    id: u64,
+}
+
+impl Drop for ActiveStreamGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.remove_stream(self.id);
+    }
 }
 
 impl fmt::Debug for AtpTransferService {
@@ -1683,13 +1750,20 @@ impl AtpTransferService {
                 })?;
 
         let shutdown = Arc::new(AtomicBool::new(false));
+        let active_conns = Arc::new(Mutex::new(ActiveConnections::new()));
 
         let ctrl_state = Arc::clone(&state);
         let ctrl_shutdown = Arc::clone(&shutdown);
+        let ctrl_active = Arc::clone(&active_conns);
         let control_thread = thread::Builder::new()
             .name("asupersync-atp-ctrl-svc".to_string())
             .spawn(move || {
-                run_control_accept_loop(control_listener, ctrl_state, ctrl_shutdown);
+                run_control_accept_loop(
+                    control_listener,
+                    ctrl_state,
+                    ctrl_shutdown,
+                    ctrl_active,
+                );
             })
             .map_err(|err| TransferServiceError::Internal {
                 detail: format!("spawn control loop: {err}"),
@@ -1697,10 +1771,11 @@ impl AtpTransferService {
 
         let data_state = Arc::clone(&state);
         let data_shutdown = Arc::clone(&shutdown);
+        let data_active = Arc::clone(&active_conns);
         let data_thread = thread::Builder::new()
             .name("asupersync-atp-data-svc".to_string())
             .spawn(move || {
-                run_data_accept_loop(data_listener, data_state, data_shutdown);
+                run_data_accept_loop(data_listener, data_state, data_shutdown, data_active);
             })
             .map_err(|err| TransferServiceError::Internal {
                 detail: format!("spawn data loop: {err}"),
@@ -1711,6 +1786,7 @@ impl AtpTransferService {
             data_addr,
             state,
             shutdown,
+            active_conns,
             control_thread: Some(control_thread),
             data_thread: Some(data_thread),
         })
@@ -1776,12 +1852,30 @@ impl AtpTransferService {
 
     fn stop_inner(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
+        {
+            let mut active = self
+                .active_conns
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            active.close_and_shutdown_streams();
+        }
         let _ = TcpStream::connect_timeout(&self.control_addr, Duration::from_millis(50));
         let _ = TcpStream::connect_timeout(&self.data_addr, Duration::from_millis(50));
         if let Some(handle) = self.control_thread.take() {
             let _ = handle.join();
         }
         if let Some(handle) = self.data_thread.take() {
+            let _ = handle.join();
+        }
+        let handles = {
+            let mut active = self
+                .active_conns
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            active.close_and_shutdown_streams();
+            active.take_handles()
+        };
+        for handle in handles {
             let _ = handle.join();
         }
     }
@@ -1797,6 +1891,7 @@ fn run_control_accept_loop(
     listener: TcpListener,
     state: Arc<Mutex<DurableServiceState>>,
     shutdown: Arc<AtomicBool>,
+    active_conns: Arc<Mutex<ActiveConnections>>,
 ) {
     while !shutdown.load(Ordering::SeqCst) {
         match listener.accept() {
@@ -1807,6 +1902,19 @@ fn run_control_accept_loop(
                 let _ = stream.set_nonblocking(false);
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+                let conn_id = {
+                    let mut active = active_conns
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    active.register_stream(&stream)
+                };
+                let Some(id) = conn_id else {
+                    break;
+                };
+                let _guard = ActiveStreamGuard {
+                    active: Arc::clone(&active_conns),
+                    id,
+                };
                 handle_control_connection(stream, &state);
             }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
@@ -1826,6 +1934,7 @@ fn run_data_accept_loop(
     listener: TcpListener,
     state: Arc<Mutex<DurableServiceState>>,
     shutdown: Arc<AtomicBool>,
+    active_conns: Arc<Mutex<ActiveConnections>>,
 ) {
     while !shutdown.load(Ordering::SeqCst) {
         match listener.accept() {
@@ -1836,12 +1945,26 @@ fn run_data_accept_loop(
                 let _ = stream.set_nonblocking(false);
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+                let mut active = active_conns
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let Some(id) = active.register_stream(&stream) else {
+                    break;
+                };
                 let state = Arc::clone(&state);
-                let _ = thread::Builder::new()
+                let guard = ActiveStreamGuard {
+                    active: Arc::clone(&active_conns),
+                    id,
+                };
+                match thread::Builder::new()
                     .name("asupersync-atp-data-conn".to_string())
                     .spawn(move || {
+                        let _guard = guard;
                         handle_data_connection(stream, peer, &state);
-                    });
+                    }) {
+                    Ok(handle) => active.push_handle(handle),
+                    Err(_) => active.remove_stream(id),
+                }
             }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(10));
@@ -3079,6 +3202,7 @@ fn handle_data_connection(
                 let write_res = OpenOptions::new()
                     .create(true)
                     .write(true)
+                    .truncate(false)
                     .open(&staging_path)
                     .and_then(|mut file| {
                         file.seek(SeekFrom::Start(offset))?;

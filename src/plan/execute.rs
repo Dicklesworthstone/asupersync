@@ -1054,8 +1054,8 @@ where
 /// order. As with the captured race, remaining futures are dropped on return;
 /// this inline interpreter has no child cancellation contexts to drain.
 #[allow(clippy::future_not_send)] // inline single-task driver; see `ExecPlan::execute`
-async fn drive_successes<'f, T>(
-    futs: Vec<EvalFut<'f, T>>,
+async fn drive_successes<T>(
+    futs: Vec<EvalFut<'_, T>>,
     required: usize,
     is_success: &SuccessPred<T>,
 ) -> Result<Vec<T>, PlanExecError> {

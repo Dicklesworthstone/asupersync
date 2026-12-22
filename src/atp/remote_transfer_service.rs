@@ -2043,10 +2043,77 @@ impl IntermediaryState {
     }
 }
 
+struct ActiveConnections {
+    closed: bool,
+    next_id: u64,
+    streams: BTreeMap<u64, TcpStream>,
+    handles: Vec<JoinHandle<()>>,
+}
+
+impl ActiveConnections {
+    fn new() -> Self {
+        Self {
+            closed: false,
+            next_id: 1,
+            streams: BTreeMap::new(),
+            handles: Vec::new(),
+        }
+    }
+
+    fn register_stream(&mut self, stream: &TcpStream) -> Option<u64> {
+        self.handles.retain(|h| !h.is_finished());
+        if self.closed {
+            return None;
+        }
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        if let Ok(cloned) = stream.try_clone() {
+            self.streams.insert(id, cloned);
+        }
+        Some(id)
+    }
+
+    fn push_handle(&mut self, handle: JoinHandle<()>) {
+        self.handles.push(handle);
+    }
+
+    fn remove_stream(&mut self, id: u64) {
+        self.streams.remove(&id);
+    }
+
+    fn close_and_shutdown_streams(&mut self) {
+        self.closed = true;
+        let active = std::mem::take(&mut self.streams);
+        for (_, stream) in active {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    fn take_handles(&mut self) -> Vec<JoinHandle<()>> {
+        std::mem::take(&mut self.handles)
+    }
+}
+
+struct ActiveStreamGuard {
+    active: Arc<Mutex<ActiveConnections>>,
+    id: u64,
+}
+
+impl Drop for ActiveStreamGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.remove_stream(self.id);
+    }
+}
+
 /// Live TCP-backed ATP relay / deferred-mailbox intermediary service.
 pub struct LiveRelayMailboxService {
     listen_addr: SocketAddr,
     stop: Arc<AtomicBool>,
+    active_conns: Arc<Mutex<ActiveConnections>>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -2080,13 +2147,31 @@ impl LiveRelayMailboxService {
         )?));
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
+        let active_conns = Arc::new(Mutex::new(ActiveConnections::new()));
+        let active_for_worker = Arc::clone(&active_conns);
         let worker = thread::spawn(move || {
             while !stop_flag.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        if stop_flag.load(Ordering::Acquire) {
+                            break;
+                        }
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                        let conn_id = {
+                            let mut active = active_for_worker
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            active.register_stream(&stream)
+                        };
+                        let Some(id) = conn_id else {
+                            break;
+                        };
+                        let _guard = ActiveStreamGuard {
+                            active: Arc::clone(&active_for_worker),
+                            id,
+                        };
                         let state_ref = Arc::clone(&state);
                         handle_intermediary_connection(&mut stream, &state_ref);
                     }
@@ -2100,6 +2185,7 @@ impl LiveRelayMailboxService {
         Ok(Self {
             listen_addr: bound_addr,
             stop,
+            active_conns,
             worker: Some(worker),
         })
     }
@@ -2110,23 +2196,41 @@ impl LiveRelayMailboxService {
         self.listen_addr
     }
 
-    /// Stop the listener cleanly and join its worker thread.
-    pub fn stop(mut self) {
+    fn stop_inner(&mut self) {
         self.stop.store(true, Ordering::Release);
+        {
+            let mut active = self
+                .active_conns
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            active.close_and_shutdown_streams();
+        }
         let _ = TcpStream::connect(self.listen_addr);
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
+        let handles = {
+            let mut active = self
+                .active_conns
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            active.close_and_shutdown_streams();
+            active.take_handles()
+        };
+        for handle in handles {
+            let _ = handle.join();
+        }
+    }
+
+    /// Stop the listener cleanly and join its worker thread.
+    pub fn stop(mut self) {
+        self.stop_inner();
     }
 }
 
 impl Drop for LiveRelayMailboxService {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        let _ = TcpStream::connect(self.listen_addr);
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
-        }
+        self.stop_inner();
     }
 }
 
@@ -2134,11 +2238,7 @@ fn handle_intermediary_connection(
     stream: &mut TcpStream,
     state: &Arc<Mutex<IntermediaryState>>,
 ) {
-    loop {
-        let envelope: SignedRpcEnvelope = match read_framed_json(stream) {
-            Ok(env) => env,
-            Err(_) => break,
-        };
+    while let Ok(envelope) = read_framed_json::<SignedRpcEnvelope>(stream) {
         let response = {
             let mut guard = state
                 .lock()
@@ -2200,10 +2300,11 @@ fn handle_intermediary_connection(
 // ---------------------------------------------------------------------------
 
 /// Fault/adversarial behavior profile for a live swarm donor process.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SwarmDonorBehavior {
     /// Serves authentic `#100` AEAD-sealed chunks promptly.
+    #[default]
     Honest,
     /// Delays every chunk response by `delay_ms` (simulating slow/late donor).
     Late { delay_ms: u64 },
@@ -2214,12 +2315,6 @@ pub enum SwarmDonorBehavior {
         target_chunk_index: u32,
         substitute_chunk_index: u32,
     },
-}
-
-impl Default for SwarmDonorBehavior {
-    fn default() -> Self {
-        Self::Honest
-    }
 }
 
 /// Durable dataset bundle published to a swarm donor process.
@@ -2514,6 +2609,7 @@ impl SwarmDonorState {
 pub struct LiveSwarmDonorService {
     listen_addr: SocketAddr,
     stop: Arc<AtomicBool>,
+    active_conns: Arc<Mutex<ActiveConnections>>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -2551,17 +2647,38 @@ impl LiveSwarmDonorService {
         });
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
+        let active_conns = Arc::new(Mutex::new(ActiveConnections::new()));
+        let active_for_worker = Arc::clone(&active_conns);
         let worker = thread::spawn(move || {
             while !stop_flag.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        if stop_flag.load(Ordering::Acquire) {
+                            break;
+                        }
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                        let mut active = active_for_worker
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let Some(id) = active.register_stream(&stream) else {
+                            break;
+                        };
                         let state_ref = Arc::clone(&state);
-                        thread::spawn(move || {
-                            handle_swarm_donor_connection(&mut stream, &state_ref);
-                        });
+                        let guard = ActiveStreamGuard {
+                            active: Arc::clone(&active_for_worker),
+                            id,
+                        };
+                        match thread::Builder::new()
+                            .name("asupersync-atp-donor-conn".to_owned())
+                            .spawn(move || {
+                                let _guard = guard;
+                                handle_swarm_donor_connection(&mut stream, &state_ref);
+                            }) {
+                            Ok(handle) => active.push_handle(handle),
+                            Err(_) => active.remove_stream(id),
+                        }
                     }
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));
@@ -2573,6 +2690,7 @@ impl LiveSwarmDonorService {
         Ok(Self {
             listen_addr: bound_addr,
             stop,
+            active_conns,
             worker: Some(worker),
         })
     }
@@ -2583,32 +2701,46 @@ impl LiveSwarmDonorService {
         self.listen_addr
     }
 
-    /// Stop the donor cleanly.
-    pub fn stop(mut self) {
+    fn stop_inner(&mut self) {
         self.stop.store(true, Ordering::Release);
+        {
+            let mut active = self
+                .active_conns
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            active.close_and_shutdown_streams();
+        }
         let _ = TcpStream::connect(self.listen_addr);
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
+        let handles = {
+            let mut active = self
+                .active_conns
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            active.close_and_shutdown_streams();
+            active.take_handles()
+        };
+        for handle in handles {
+            let _ = handle.join();
+        }
+    }
+
+    /// Stop the donor cleanly.
+    pub fn stop(mut self) {
+        self.stop_inner();
     }
 }
 
 impl Drop for LiveSwarmDonorService {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        let _ = TcpStream::connect(self.listen_addr);
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
-        }
+        self.stop_inner();
     }
 }
 
 fn handle_swarm_donor_connection(stream: &mut TcpStream, state: &Arc<SwarmDonorState>) {
-    loop {
-        let envelope: SignedRpcEnvelope = match read_framed_json(stream) {
-            Ok(env) => env,
-            Err(_) => break,
-        };
+    while let Ok(envelope) = read_framed_json::<SignedRpcEnvelope>(stream) {
         let auth_ok = state
             .accounts
             .get(&envelope.caller_peer)
@@ -3317,9 +3449,11 @@ impl RemoteTransferClient {
         for addr in donor_addrs {
             match self.negotiate(addr, ModeNegotiationOffer::protected(RemoteTransferMode::Swarm)) {
                 Ok(_) => {}
-                Err(err @ RemoteTransferError::Unauthorized { .. })
-                | Err(err @ RemoteTransferError::UnsupportedCombination { .. })
-                | Err(err @ RemoteTransferError::UnprotectedDowngradeDenied { .. }) => {
+                Err(
+                    err @ (RemoteTransferError::Unauthorized { .. }
+                    | RemoteTransferError::UnsupportedCombination { .. }
+                    | RemoteTransferError::UnprotectedDowngradeDenied { .. }),
+                ) => {
                     return Err(err);
                 }
                 Err(err) => {
@@ -3357,8 +3491,10 @@ impl RemoteTransferClient {
                         quarantined: false,
                     });
                 }
-                Err(err @ RemoteTransferError::Unauthorized { .. })
-                | Err(err @ RemoteTransferError::TransferExpired { .. }) => return Err(err),
+                Err(
+                    err @ (RemoteTransferError::Unauthorized { .. }
+                    | RemoteTransferError::TransferExpired { .. }),
+                ) => return Err(err),
                 Err(err) => {
                     last_err = Some(err);
                 }
@@ -3568,8 +3704,10 @@ impl RemoteTransferClient {
                         write_json_atomic(&ckpt_path, &ckpt)?;
                         chunk_verified = true;
                     }
-                    Err(err @ RemoteTransferError::Unauthorized { .. })
-                    | Err(err @ RemoteTransferError::TransferExpired { .. }) => {
+                    Err(
+                        err @ (RemoteTransferError::Unauthorized { .. }
+                        | RemoteTransferError::TransferExpired { .. }),
+                    ) => {
                         write_json_atomic(&ckpt_path, &ckpt)?;
                         return Err(err);
                     }
