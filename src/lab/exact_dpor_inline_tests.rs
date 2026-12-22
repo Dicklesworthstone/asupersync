@@ -958,26 +958,31 @@ mod modeled_io {
 
     #[test]
     fn distinct_live_io_tokens_do_not_generate_guidance() {
-        // Keep both registrations alive through analysis, so the test checks
-        // distinct live tokens rather than relying on slab reuse behavior.
-        let retained = RefCell::new(Vec::new());
+        // Register both I/O sources before either task runs so both tokens are
+        // simultaneously live (independent of slab reuse), then let each task
+        // rearm and retire its own registration so the runtime reaches
+        // quiescence with an empty I/O driver.
         let completed = Arc::new(AtomicUsize::new(0));
         let captures = RefCell::new(Vec::new());
         let report = ExactDporExplorer::new(LabConfig::new(2), limits())
-            .explore_with_reactor_model(ReadinessMode::OneShot, |runtime, _model| {
+            .explore_with_reactor_model(ReadinessMode::OneShot, |runtime, model| {
                 let driver = runtime.state.io_driver_handle().unwrap();
                 let region = runtime.state.create_root_region(Budget::INFINITE);
-                for _ in 0..2 {
-                    let registration = Arc::new(Mutex::new(
+                let registrations: Vec<_> = (0..2)
+                    .map(|_| {
                         driver
                             .register(
                                 &std::io::stdin(),
                                 Interest::READABLE,
                                 Waker::noop().clone(),
                             )
-                            .unwrap(),
-                    ));
-                    retained.borrow_mut().push(Arc::clone(&registration));
+                            .unwrap()
+                    })
+                    .collect();
+                assert_eq!(model.registration_count(), 2);
+                assert_ne!(registrations[0].token(), registrations[1].token());
+                for registration in registrations {
+                    let mut registration = Some(registration);
                     let finished = Arc::clone(&completed);
                     let (task, _join) = runtime
                         .state
@@ -985,12 +990,11 @@ mod modeled_io {
                             region,
                             Budget::INFINITE,
                             std::future::poll_fn(move |task_cx| {
+                                let mut reg = registration.take().unwrap();
                                 assert!(
-                                    registration
-                                        .lock()
-                                        .rearm(Interest::READABLE, task_cx.waker())
-                                        .unwrap()
+                                    reg.rearm(Interest::READABLE, task_cx.waker()).unwrap()
                                 );
+                                drop(reg);
                                 finished.fetch_add(1, Ordering::SeqCst);
                                 Poll::Ready(())
                             }),
@@ -1011,10 +1015,18 @@ mod modeled_io {
             .iter()
             .filter_map(|event| decode_io_registration_trace(event).unwrap())
             .collect();
-        assert_eq!(effects.len(), 2);
-        assert!(effects.iter().all(|effect| effect.action == IoRegistrationAction::Rearm));
-        assert_ne!(effects[0].token, effects[1].token);
-        drop(retained);
+        let rearms: Vec<_> = effects
+            .iter()
+            .filter(|effect| effect.action == IoRegistrationAction::Rearm)
+            .collect();
+        let retires: Vec<_> = effects
+            .iter()
+            .filter(|effect| effect.action == IoRegistrationAction::Retire)
+            .collect();
+        assert_eq!(rearms.len(), 2);
+        assert_eq!(retires.len(), 2);
+        assert_ne!(rearms[0].token, rearms[1].token);
+        assert_ne!(retires[0].token, retires[1].token);
     }
 
     #[test]
