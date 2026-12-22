@@ -7,8 +7,8 @@ publish = false
 [dependencies]
 asupersync = { path = "../../../../..", default-features = false, features = [
     "tls-core",
-    "atp-cli",
-    "atp-local",
+    "atp-cli-core",
+    "cli",
     "atpd-daemon",
     "quic",
     "http3",

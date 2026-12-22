@@ -937,6 +937,12 @@ name = "atp_daemon_signal_shutdown"
 path = "tests/atp_daemon_signal_shutdown.rs"
 required-features = ["atp-cli", "atpd-daemon"]
 
+# Builds `atp` with the command in AGENTS.md and transfers with that binary.
+[[test]]
+name = "atp_files_e2e"
+path = "tests/atp_files_e2e.rs"
+required-features = ["atp-cli"]
+
 [[test]]
 name = "atp_dogfood_integration"
 path = "tests/atp_dogfood_integration.rs"

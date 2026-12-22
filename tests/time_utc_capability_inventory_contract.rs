@@ -4519,7 +4519,8 @@ fn validate_source_markers(inventory: &Value) -> Result<(), String> {
         "chrono = { version = \"0.4\", features = [\"serde\"], optional = true }",
         "tls-native-roots = [\"tls\", \"dep:rustls-native-certs\"]",
         "tls-webpki-roots = [\"tls\", \"dep:webpki-roots\"]",
-        "atp-cli = [\"dep:clap\", \"tls\", \"dep:rustls-native-certs\"]",
+        "atp-cli = [\"atp-cli-core\", \"tls\"]",
+        "atp-cli-core = [\"full-runtime\", \"dep:clap\", \"tls-core\", \"dep:rustls-native-certs\"]",
         "atpd-daemon = [\"cli\", \"dep:tracing-subscriber\"]",
     ] {
         if !manifest.contains(marker) {

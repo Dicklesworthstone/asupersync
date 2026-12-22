@@ -112,6 +112,11 @@ artifacts.
 
 ### Added
 
+- **Feature `atp-cli-core`, the ATP client stack without a crypto provider.**
+  It is for embedders that bring their own rustls `CryptoProvider` and must
+  keep `ring` out of their graph (GitHub #96). `atp-cli` is `atp-cli-core` plus
+  `tls`, with the same dependencies as in 0.7.0, so the `atp` binary always
+  links the ring provider that its QUIC and live transfers need.
 - **Redis Cluster routing with reusable bounded node pools.** The opt-in
   cluster client discovers and atomically refreshes complete slot maps,
   checks explicit command keys and hash tags, routes directly to primary

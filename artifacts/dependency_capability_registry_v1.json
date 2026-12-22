@@ -3415,6 +3415,17 @@
       ]
     },
     {
+      "feature_id": "atp-cli-core",
+      "capability_ids": [
+        "CAP-QUIC-HTTP3-ATP",
+        "CAP-TLS-X509"
+      ],
+      "support_class": "production-opt-in",
+      "platforms": [
+        "native"
+      ]
+    },
+    {
       "feature_id": "atpd-daemon",
       "capability_ids": [
         "CAP-CLI-ATPD",
