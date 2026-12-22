@@ -2671,14 +2671,18 @@ fn nats_cancelled_request_cleanup_defers_only_an_unmodified_supervised_transport
                 ));
             }
             assert!(state.subscriptions.lock().is_empty());
-            let can_defer = supervised && connected;
+            // Both direct and supervised transports keep a healthy connection
+            // open and queue the untouched SID when entry-checkpoint
+            // cancellation refuses UNSUB before any wire byte is written; an
+            // already-disconnected transport stays closed and queues nothing.
+            let can_defer = connected;
             assert_eq!(connection.connected, can_defer);
             assert_eq!(state.connected.load(Ordering::Acquire), can_defer);
             let expected_sids = if can_defer { vec![sid] } else { Vec::new() };
             assert_eq!(
                 state.dropped_sids.lock().as_slice(),
                 expected_sids.as_slice(),
-                "only a live supervisor can retire an untouched UNSUB"
+                "untouched entry-checkpoint refusal must queue UNSUB iff connected"
             );
             drop(subscription);
             assert_eq!(
@@ -6160,5 +6164,405 @@ mod bounded_request_subscription_tests {
             });
             server.join().expect("join ready receive peer");
         }
+    }
+
+    #[test]
+    fn bi2462_204_1_direct_cancelled_request_keeps_single_conn_flushes_unsub_and_counts_late_reply()
+    {
+        use crate::types::{Budget, RegionId, TaskId};
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::net::TcpListener;
+        use std::sync::mpsc as std_mpsc;
+
+        for use_budget_deadline in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+            let addr = listener.local_addr().expect("local addr");
+            let (first_pub_tx, first_pub_rx) = std_mpsc::channel::<(String, u64)>();
+            let (send_late_tx, send_late_rx) = std_mpsc::channel::<()>();
+            let (commands_tx, commands_rx) = std_mpsc::channel::<Vec<String>>();
+
+            // Scripted broker accepts ONLY ONE TCP connection: if publish tried
+            // to reconnect after cancellation, the test would fail immediately.
+            let broker = std::thread::spawn(move || {
+                let (stream, _) = listener.accept().expect("accept single connection");
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .expect("read timeout");
+                let mut writer = stream.try_clone().expect("clone tcp");
+                writer
+                    .write_all(b"INFO {\"server_id\":\"test\",\"version\":\"2.10\",\"max_payload\":1048576,\"headers\":true}\r\n")
+                    .expect("write INFO");
+                writer.flush().expect("flush INFO");
+
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                let mut commands = Vec::new();
+                let mut inboxes: HashMap<String, u64> = HashMap::new();
+                let mut first_pub_notified = false;
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            let trimmed = line.trim_end_matches(['\r', '\n']).to_string();
+                            if trimmed.starts_with("CONNECT ") {
+                                continue;
+                            }
+                            if trimmed == "PING" {
+                                writer.write_all(b"PONG\r\n").expect("write PONG");
+                                writer.flush().expect("flush PONG");
+                                continue;
+                            }
+                            commands.push(trimmed.clone());
+                            if let Some(rest) = trimmed.strip_prefix("SUB ") {
+                                let parts: Vec<&str> = rest.split_whitespace().collect();
+                                if parts.len() >= 2 {
+                                    let sid: u64 = parts.last().unwrap().parse().unwrap();
+                                    inboxes.insert(parts[0].to_string(), sid);
+                                }
+                            } else if let Some(rest) = trimmed.strip_prefix("PUB ") {
+                                let parts: Vec<&str> = rest.split_whitespace().collect();
+                                let bytes: usize = parts.last().unwrap().parse().unwrap();
+                                let mut payload = vec![0u8; bytes + 2];
+                                std::io::Read::read_exact(&mut reader, &mut payload)
+                                    .expect("read PUB payload");
+                                if parts.len() == 3 {
+                                    let subject = parts[0];
+                                    let reply_to = parts[1].to_string();
+                                    let sid = *inboxes.get(&reply_to).expect("reply inbox sub");
+                                    if subject == "svc.cancel" && !first_pub_notified {
+                                        first_pub_notified = true;
+                                        let _ = first_pub_tx.send((reply_to.clone(), sid));
+                                        let _ = send_late_rx.recv_timeout(Duration::from_secs(5));
+                                        let late = format!("MSG {reply_to} {sid} 4\r\nlate\r\n");
+                                        writer.write_all(late.as_bytes()).expect("write late MSG");
+                                        writer.flush().expect("flush late MSG");
+                                    } else if subject == "svc.ok" {
+                                        let ok = format!("MSG {reply_to} {sid} 2\r\nok\r\n");
+                                        writer.write_all(ok.as_bytes()).expect("write ok MSG");
+                                        writer.flush().expect("flush ok MSG");
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock
+                            || e.kind() == io::ErrorKind::TimedOut =>
+                        {
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let _ = commands_tx.send(commands);
+            });
+
+            let runtime = crate::runtime::RuntimeBuilder::new()
+                .worker_threads(2)
+                .build()
+                .expect("native runtime");
+            runtime.block_on(async move {
+                let runtime_cx = Cx::current().expect("runtime cx");
+                // Construct a driverless Cx (no spawn gateway) so
+                // `NatsClient::connect_with_config` takes `NatsClientMode::Direct`.
+                let live_cx = Cx::for_testing();
+                let config = NatsConfig {
+                    host: addr.ip().to_string(),
+                    port: addr.port(),
+                    auto_reconnect: false,
+                    request_timeout: Duration::from_secs(10),
+                    ..NatsConfig::default()
+                };
+                let mut client = NatsClient::connect_with_config(&live_cx, config)
+                    .await
+                    .expect("connect direct client");
+                assert!(
+                    matches!(client.mode, NatsClientMode::Direct(_)),
+                    "test must exercise NatsClientMode::Direct"
+                );
+
+                let req_cx = if use_budget_deadline {
+                    let now = runtime_cx
+                        .timer_driver()
+                        .map_or_else(crate::time::wall_now, |d| d.now());
+                    Cx::new_with_drivers(
+                        RegionId::new_for_test(0, 1),
+                        TaskId::new_for_test(1, 0),
+                        Budget::new().with_deadline(now + Duration::from_millis(40)),
+                        None,
+                        None,
+                        None,
+                        runtime_cx.timer_driver(),
+                        None,
+                    )
+                } else {
+                    Cx::for_testing()
+                };
+
+                let cancel_cx = req_cx.clone();
+                let (err, cancelled_sid) = if !use_budget_deadline {
+                    let cancel_handle = std::thread::spawn(move || {
+                        let (_, sid) = first_pub_rx
+                            .recv_timeout(Duration::from_secs(3))
+                            .expect("broker received first PUB");
+                        cancel_cx.cancel_with(crate::types::CancelKind::User, Some("cancel req"));
+                        sid
+                    });
+                    let err = client
+                        .request(&req_cx, "svc.cancel", b"ping")
+                        .await
+                        .expect_err("cancelled request must fail");
+                    assert!(
+                        matches!(err, NatsError::Cancelled),
+                        "expected Cancelled, got {err:?}"
+                    );
+                    (err, cancel_handle.join().expect("cancel thread"))
+                } else {
+                    let err = client
+                        .request(&req_cx, "svc.cancel", b"ping")
+                        .await
+                        .expect_err("deadline request must fail");
+                    let (_, sid) = first_pub_rx
+                        .recv_timeout(Duration::from_secs(3))
+                        .expect("broker received first PUB");
+                    assert!(
+                        matches!(err, NatsError::Cancelled) || err.is_timeout(),
+                        "expected Cancelled/Timeout, got {err:?}"
+                    );
+                    (err, sid)
+                };
+                let _ = err;
+
+                // Release late reply on the retired SID. Publish flushes the
+                // deferred UNSUB strictly before PUB on the same socket, and
+                // the subsequent request reads the socket, discards + counts
+                // the late reply on the retired SID, and still delivers `ok`.
+                let _ = send_late_tx.send(());
+                std::thread::sleep(Duration::from_millis(25));
+                client
+                    .publish(&live_cx, "after.cancel", b"hello")
+                    .await
+                    .expect("publish must succeed on the same healthy connection");
+
+                let reply = client
+                    .request(&live_cx, "svc.ok", b"check")
+                    .await
+                    .expect("subsequent request must succeed on same connection");
+                assert_eq!(reply.payload, b"ok");
+                assert!(
+                    client.unmatched_messages() >= 1,
+                    "late reply on retired SID must be dropped and counted, got {}",
+                    client.unmatched_messages()
+                );
+                client.close(&live_cx).await.expect("close direct client");
+
+                let commands = commands_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("broker command log");
+                let unsub_cmd = format!("UNSUB {cancelled_sid}");
+                let unsub_pos = commands
+                    .iter()
+                    .position(|c| c == &unsub_cmd)
+                    .unwrap_or_else(|| panic!("broker must see {unsub_cmd}; saw {commands:?}"));
+                let pub_pos = commands
+                    .iter()
+                    .position(|c| c.starts_with("PUB after.cancel "))
+                    .unwrap_or_else(|| {
+                        panic!("broker must see PUB after.cancel; saw {commands:?}")
+                    });
+                assert!(
+                    unsub_pos < pub_pos,
+                    "deferred {unsub_cmd} must be flushed strictly before next PUB: {commands:?}"
+                );
+            });
+            broker.join().expect("broker thread");
+            drop(runtime);
+        }
+    }
+
+    #[test]
+    fn bi2462_204_1_direct_queue_bound_closes_when_full_and_1000_cancelled_requests_stay_bounded() {
+        // Part A: Queue-full fail-closed bound check on NatsConnection directly.
+        {
+            let (mut connection, subscription) = subscription_event_fixture(9999);
+            let state = Arc::clone(&connection.state);
+            state.supervised.store(false, Ordering::Release);
+            state.connected.store(true, Ordering::Release);
+            connection.connected = true;
+            {
+                let mut dropped = state.dropped_sids.lock();
+                for i in 1..=MAX_QUEUED_DROPPED_SIDS {
+                    dropped.push(i as u64);
+                }
+            }
+            let owner = Cx::for_testing();
+            owner.cancel_with(crate::types::CancelKind::User, Some("queue full"));
+            let sid = subscription.sid();
+            let deadline = timeout_now(&owner) + Duration::from_secs(60);
+            {
+                let mut cleanup =
+                    std::pin::pin!(connection.cleanup_request_subscription(&owner, sid, deadline));
+                let mut task_cx = std::task::Context::from_waker(Waker::noop());
+                assert!(matches!(cleanup.as_mut().poll(&mut task_cx), Poll::Ready(())));
+            }
+            assert!(
+                !connection.connected,
+                "full deferred UNSUB queue must fail closed"
+            );
+            assert!(!state.connected.load(Ordering::Acquire));
+            assert!(state.dropped_sids.lock().is_empty());
+            drop(subscription);
+        }
+
+        // Part B: 1,000 consecutive cancelled requests on a single direct TCP
+        // connection stay bounded (`dropped_sids.len() <= 1`) and healthy.
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::net::TcpListener;
+        use std::sync::mpsc as std_mpsc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let (pub_seen_tx, pub_seen_rx) = std_mpsc::channel::<()>();
+
+        let broker = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept single connection");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .expect("read timeout");
+            let mut writer = stream.try_clone().expect("clone tcp");
+            writer
+                .write_all(
+                    b"INFO {\"server_id\":\"test\",\"version\":\"2.10\",\"max_payload\":1048576}\r\n",
+                )
+                .expect("write INFO");
+            writer.flush().expect("flush INFO");
+
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            let mut inboxes: HashMap<String, u64> = HashMap::new();
+            let mut unsub_count = 0usize;
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        let trimmed = line.trim_end_matches(['\r', '\n']);
+                        if trimmed.starts_with("CONNECT ") {
+                            continue;
+                        }
+                        if trimmed == "PING" {
+                            writer.write_all(b"PONG\r\n").expect("write PONG");
+                            writer.flush().expect("flush PONG");
+                            continue;
+                        }
+                        if let Some(rest) = trimmed.strip_prefix("SUB ") {
+                            let parts: Vec<&str> = rest.split_whitespace().collect();
+                            if parts.len() >= 2 {
+                                let sid: u64 = parts.last().unwrap().parse().unwrap();
+                                inboxes.insert(parts[0].to_string(), sid);
+                            }
+                        } else if trimmed.starts_with("UNSUB ") {
+                            unsub_count += 1;
+                        } else if let Some(rest) = trimmed.strip_prefix("PUB ") {
+                            let parts: Vec<&str> = rest.split_whitespace().collect();
+                            let bytes: usize = parts.last().unwrap().parse().unwrap();
+                            let mut payload = vec![0u8; bytes + 2];
+                            std::io::Read::read_exact(&mut reader, &mut payload)
+                                .expect("read PUB payload");
+                            if parts.len() == 3 {
+                                if parts[0] == "svc.cancel" {
+                                    let _ = pub_seen_tx.send(());
+                                } else if parts[0] == "svc.final" {
+                                    let reply_to = parts[1];
+                                    let sid = *inboxes.get(reply_to).expect("final inbox");
+                                    let ok = format!("MSG {reply_to} {sid} 4\r\ndone\r\n");
+                                    writer.write_all(ok.as_bytes()).expect("write done");
+                                    writer.flush().expect("flush done");
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            unsub_count
+        });
+
+        let runtime = crate::runtime::RuntimeBuilder::new()
+            .worker_threads(2)
+            .build()
+            .expect("native runtime");
+        runtime.block_on(async move {
+            let live_cx = Cx::for_testing();
+            let config = NatsConfig {
+                host: addr.ip().to_string(),
+                port: addr.port(),
+                auto_reconnect: false,
+                request_timeout: Duration::from_secs(10),
+                ..NatsConfig::default()
+            };
+            let mut client = NatsClient::connect_with_config(&live_cx, config)
+                .await
+                .expect("connect direct client");
+            assert!(
+                matches!(client.mode, NatsClientMode::Direct(_)),
+                "test must exercise NatsClientMode::Direct"
+            );
+            let mut max_queue = 0usize;
+            for i in 0..1_000 {
+                let req_cx = Cx::for_testing();
+                let cancel_cx = req_cx.clone();
+                let res = {
+                    let mut fut = std::pin::pin!(client.request(&req_cx, "svc.cancel", b"x"));
+                    std::future::poll_fn(|task_cx| {
+                        if pub_seen_rx.try_recv().is_ok() {
+                            cancel_cx
+                                .cancel_with(crate::types::CancelKind::User, Some("loop cancel"));
+                        }
+                        match fut.as_mut().poll(task_cx) {
+                            Poll::Ready(res) => Poll::Ready(res),
+                            Poll::Pending => {
+                                if pub_seen_rx.recv_timeout(Duration::from_secs(5)).is_ok() {
+                                    cancel_cx.cancel_with(
+                                        crate::types::CancelKind::User,
+                                        Some("loop cancel"),
+                                    );
+                                    fut.as_mut().poll(task_cx)
+                                } else {
+                                    task_cx.waker().wake_by_ref();
+                                    Poll::Pending
+                                }
+                            }
+                        }
+                    })
+                    .await
+                };
+                assert!(
+                    matches!(res, Err(NatsError::Cancelled)),
+                    "iteration {i} must return Cancelled, got {res:?}"
+                );
+                let qlen = client.state.dropped_sids.lock().len();
+                max_queue = max_queue.max(qlen);
+                assert!(
+                    qlen <= MAX_QUEUED_DROPPED_SIDS,
+                    "deferred UNSUB queue exceeded bound: {qlen}"
+                );
+            }
+            assert!(
+                max_queue <= 1,
+                "each next request must flush prior UNSUB (max={max_queue})"
+            );
+            let reply = client
+                .request(&live_cx, "svc.final", b"ok")
+                .await
+                .expect("client must still work after 1,000 cancelled requests");
+            assert_eq!(reply.payload, b"done");
+            client.close(&live_cx).await.expect("close client");
+        });
+        let unsubs = broker.join().expect("broker join");
+        assert!(
+            unsubs >= 1_000,
+            "broker must receive all >=1000 UNSUBs, got {unsubs}"
+        );
+        drop(runtime);
     }
 }
