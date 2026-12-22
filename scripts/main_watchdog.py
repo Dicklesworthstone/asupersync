@@ -115,6 +115,12 @@ CFG_TOKEN_RE = re.compile(r'\s*(?:([A-Za-z_][A-Za-z0-9_]*)|("[^"]*")|([(),=]))')
 MOD_DECL_RE = re.compile(r"^(?:pub(?:\([^)\n]*\))?[ \t]+)?mod[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]*;", re.MULTILINE)
 INCLUDE_RE = re.compile(r'\binclude!\(\s*"([^"]+)"\s*\)')
 ENV_GATE_RE = re.compile(r'"REAL_[A-Z0-9_]+"')
+# `env!` alone: a test that looks the variable up at run time reports a missing binary itself.
+STARTED_BINARY_RE = re.compile(r'\benv!\(\s*"CARGO_BIN_EXE_([A-Za-z0-9_\-]+)"')
+TEST_ATTR_RE = re.compile(r"^\s*#\[(?:\w+::)*test\b", re.MULTILINE)
+IGNORE_ATTR_RE = re.compile(r"^\s*#\[ignore\b", re.MULTILINE)
+MORE_TESTS_RE = re.compile(r"^\s*(?:pub\s+)?mod\s+\w+\s*;|\binclude!|^\s*\w+!\s*[({]", re.MULTILINE)
+COMMENT_LINE_RE = re.compile(r"^\s*(?://.*)?$")
 PATH_ATTR_RE = re.compile(r'^path\s*=\s*"([^"]+)"$')
 # A cfg requirement lists the alternative feature sets that make a predicate hold in a
 # watchdog build (Linux RCH worker, default features on). TRUE holds as is; NEVER has no
@@ -161,7 +167,8 @@ RUNNING_TARGET_RE = re.compile(
 )
 RUNNING_UNITTESTS_RE = re.compile(r"^\s*Running unittests (\S+)")
 DOC_TESTS_RE = re.compile(r"^\s*Doc-tests (\S+)")
-LIBTEST_BLOCK_RE = re.compile(r"^running \d+ tests?$")
+LIBTEST_BLOCK_RE = re.compile(r"^running (\d+) tests?$")
+IGNORED_TEST_RE = re.compile(r"^test (.+?) \.\.\. ignored(?:,.*)?$")
 # cargo names each failed test binary: "error: test failed, to rerun pass `-p asupersync
 # --test x`", and under --no-fail-fast a closing "N targets failed:" list of the same form.
 CARGO_FAILED_TARGET_RE = re.compile(
@@ -465,6 +472,14 @@ def file_cfg_features(source: str, defaults: frozenset[str] = frozenset()) -> tu
     return (sorted(chosen), True) if chosen is not None else ([], False)
 
 
+def default_features(manifest: dict[str, Any]) -> frozenset[str]:
+    """Every feature a default build has. `default` names a few that turn on others:
+    `service-protocols` alone brings `full-runtime` and the five sets behind it, so the
+    literal list calls default-on tests gated (bi2462.184)."""
+    features = manifest.get("features", {})
+    return feature_closure(features, set(features.get("default", [])))
+
+
 def test_registration_census(root: Path) -> dict[str, Any]:
     """Top-level integration tests gated on non-default features, checked against Cargo.toml.
 
@@ -473,10 +488,17 @@ def test_registration_census(root: Path) -> dict[str, Any]:
     it explicitly and refuse `--test <name>` without them. An entry must list every feature
     the gate needs; a missing one builds the empty crate again. An `any(...)` gate cannot be
     written as `required-features`, so it is reported as exempt, as is a cfg that never holds
-    on the Linux fleet or is not understood.
+    on the Linux fleet or is not understood. Such a file still passes empty, so a lane that
+    names it is green only when it ran a test (classify_lane_output).
+
+    `binary_not_built` lists the tests that start a binary of this package although neither
+    their entry nor any cfg in them names the features that binary needs. Cargo compiles
+    such a test and leaves the binary out: the test fails, or starts an old build of it.
     """
     manifest = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
-    defaults = frozenset(manifest.get("features", {}).get("default", []))
+    features = manifest.get("features", {})
+    defaults = default_features(manifest)
+    binaries = {entry["name"]: feature_closure(features, set(entry.get("required-features", []))) for entry in manifest.get("bin", [])}
     registered = {
         entry.get("path", f"tests/{entry['name']}.rs"): set(entry.get("required-features", []))
         for entry in manifest.get("test", [])
@@ -484,9 +506,16 @@ def test_registration_census(root: Path) -> dict[str, Any]:
     unregistered: list[dict[str, Any]] = []
     missing: list[dict[str, Any]] = []
     exempt: list[dict[str, str]] = []
+    binary_not_built: list[dict[str, Any]] = []
     for file in sorted((root / "tests").glob("*.rs")):
         path = f"tests/{file.name}"
-        req = inner_cfg_requirement(file.read_text(encoding="utf-8", errors="replace"), defaults)
+        source = file.read_text(encoding="utf-8", errors="replace")
+        if started := sorted(set(STARTED_BINARY_RE.findall(source))):
+            built = feature_closure(features, set(defaults) | registered.get(path, set()) | cfg_feature_mentions(source))
+            for binary in started:
+                if lacking := binaries.get(binary, frozenset()) - built:
+                    binary_not_built.append({"path": path, "binary": binary, "features": sorted(lacking)})
+        req = inner_cfg_requirement(source, defaults)
         if req == TRUE:
             continue
         if req is None:
@@ -505,7 +534,7 @@ def test_registration_census(root: Path) -> dict[str, Any]:
             unregistered.append({"path": path, "features": sorted(needed)})
         elif not needed <= registered[path]:
             missing.append({"path": path, "features": sorted(needed - registered[path])})
-    return {"unregistered": unregistered, "missing_features": missing, "exempt": exempt}
+    return {"unregistered": unregistered, "missing_features": missing, "exempt": exempt, "binary_not_built": binary_not_built}
 
 
 def _attrs_before(text: str, pos: int) -> list[str]:
@@ -663,12 +692,58 @@ def classify_node_suites(clean: str, result: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def libtest_blocks(lines: list[str]) -> list[dict[str, Any]]:
+    """The counts of each `running N tests` block, in print order. `finished` is False when
+    the output ends (or the next block starts) before the block's `test result:` line."""
+    blocks: list[dict[str, Any]] = []
+    for line in lines:
+        stripped = line.strip()
+        if started := LIBTEST_BLOCK_RE.match(stripped):
+            blocks.append({"selected": int(started.group(1)), "passed": 0, "failed": 0, "ignored": 0, "filtered": 0, "finished": False})
+        elif blocks and (tr := TEST_RESULT_RE.match(stripped)):
+            blocks[-1].update(
+                passed=int(tr.group(2)), failed=int(tr.group(3)), ignored=int(tr.group(4)), filtered=int(tr.group(6)), finished=True
+            )
+    return blocks
+
+
+def target_counts(headers: list[str], blocks: list[dict[str, Any]]) -> dict[str, dict[str, Any]] | None:
+    """The counts of each target, or None when the log does not say whose block is whose.
+
+    The k-th block belongs to the k-th header. One lone target owns every block: rustdoc
+    prints two under one `Doc-tests` header. Several binaries that share a name (`lib` is
+    the unit tests of any library or binary) are added up.
+    """
+    if len(blocks) == len(headers):
+        owners = headers
+    elif len(set(headers)) == 1:
+        owners = headers[:1] * len(blocks)
+    else:
+        return None
+    counts: dict[str, dict[str, Any]] = {}
+    for owner, block in zip(owners, blocks):
+        total = counts.setdefault(owner, {**dict.fromkeys(("selected", "passed", "failed", "ignored", "filtered"), 0), "finished": True})
+        for key in ("selected", "passed", "failed", "ignored", "filtered"):
+            total[key] += block[key]
+        total["finished"] = total["finished"] and block["finished"]
+    return counts
+
+
+def ran_to_the_end(outcome: dict[str, Any]) -> bool:
+    """The lane says something about its commit: green, red, or complete with a target that
+    ran no test. The last is not green, but the same commit gives the same answer on every
+    run, so it must not hold the batch or the rotation back as an undecided lane does."""
+    return outcome["verdict"] in (VERDICT_GREEN, VERDICT_RED) or bool(outcome.get("not_run"))
+
+
 def classify_lane_output(text: str, client_exit: int, lane: dict[str, Any]) -> dict[str, Any]:
     """Fail-closed verdict for one lane log.
 
     `lane["kind"]` is "build" (check/clippy), "test", or "node" (classify_node_suites).
     Test lanes carry `expected_targets` (integration target names) and may set
-    `lib_filters`.
+    `lib_filters`. A test lane is green only when each expected target passed a test:
+    `targets` holds the counts of every target, and `not_run` names the expected ones
+    that ran none.
     """
     clean = ANSI_RE.sub("", text)
     lines = clean.splitlines()
@@ -686,6 +761,9 @@ def classify_lane_output(text: str, client_exit: int, lane: dict[str, Any]) -> d
         "targets_seen": [],
         "unexercised_filters": [],
         "targets_executed": [],
+        "targets": {},
+        "not_run": [],
+        "ignored_tests": [],
         "env_gated_targets": list(lane.get("env_gated_targets", [])),
     }
     if lane["kind"] == "node":
@@ -772,15 +850,18 @@ def classify_lane_output(text: str, client_exit: int, lane: dict[str, Any]) -> d
             headers.append("lib")
         elif DOC_TESTS_RE.match(line):
             headers.append("doc")
-    aligned = sum(1 for line in lines if LIBTEST_BLOCK_RE.match(line.strip())) == len(headers)
-    # When blocks and headers do not pair up, only cargo's own list of failed binaries
-    # names a target, and only when it names exactly one.
+    blocks = libtest_blocks(lines)
+    aligned = len(blocks) == len(headers)
+    per_target = target_counts(headers, blocks)
+    # When blocks and headers do not pair up, a target is named only if it ran alone, or by
+    # cargo's own list of failed binaries, and then only when that names exactly one.
     cargo_failed = sorted({m.group(1) or m.group(2) for m in CARGO_FAILED_TARGET_RE.finditer(clean)})
-    fallback = cargo_failed[0] if len(cargo_failed) == 1 else "?"
+    alone = {*headers, *cargo_failed}
+    fallback = alone.pop() if len(alone) == 1 else cargo_failed[0] if len(cargo_failed) == 1 else "?"
     seen: list[str] = headers
     failed_tests: list[str] = []
     lib_tests: list[str] = []
-    executed_targets: set[str] = set()
+    ignored_tests: set[str] = set()
     block = -1
     for line in lines:
         stripped = line.strip()
@@ -792,12 +873,23 @@ def classify_lane_output(text: str, client_exit: int, lane: dict[str, Any]) -> d
             failed_tests.append(f"{current}::{failed.group(1)}")
         if current == "lib" and (executed := EXECUTED_TEST_RE.match(stripped)):
             lib_tests.append(executed.group(1))
-        if (tr := TEST_RESULT_RE.match(stripped)) and int(tr.group(2)) + int(tr.group(3)) > 0:
-            executed_targets.add(current)
+        if ignored := IGNORED_TEST_RE.match(stripped):
+            ignored_tests.add(f"{current}::{ignored.group(1)}")
     # A binary that died without a FAILED line (killed, aborted) is still named by cargo.
     named = {key.split("::", 1)[0] for key in failed_tests}
     failed_tests += [f"{name}::(test binary failed)" for name in cargo_failed if name not in named]
-    result["targets_executed"] = sorted(executed_targets - {"?"})
+    result["ignored_tests"] = sorted(ignored_tests)
+    expected = lane.get("expected_targets", [])
+    # An unpaired log still proves every target when no block is empty or cut off.
+    all_blocks_passed = len(blocks) >= len(headers) and all(b["finished"] and b["passed"] for b in blocks)
+    if per_target is not None:
+        result["targets"] = per_target
+        result["targets_executed"] = sorted(t for t, c in per_target.items() if c["passed"] + c["failed"])
+        result["not_run"] = sorted({t for t in expected if (c := per_target.get(t)) and c["finished"] and not c["passed"] + c["failed"]})
+    elif all_blocks_passed:
+        result["targets_executed"] = sorted(set(headers))
+    elif any(b["passed"] + b["failed"] for b in blocks):
+        result["targets_executed"] = sorted({fallback} - {"?"})
     counts = result["counts"]
     for line in lines:
         tr = TEST_RESULT_RE.match(line.strip())
@@ -812,7 +904,7 @@ def classify_lane_output(text: str, client_exit: int, lane: dict[str, Any]) -> d
     # test here; the lane still vouches only for what it ran.
     result["unexercised_filters"] = [f for f in lane.get("lib_filters", []) if not any(f in name for name in lib_tests)]
     if (compiler_killed or worker_fault) and not failed_tests and not counts["failed"]:
-        result["reason"] = killed_reason if compiler_killed else fault_reason
+        result.update(reason=killed_reason if compiler_killed else fault_reason, not_run=[])
         return result
     if failing or counts["failed"] or failed_tests or remote_exit != 0:
         result.update(
@@ -822,17 +914,34 @@ def classify_lane_output(text: str, client_exit: int, lane: dict[str, Any]) -> d
             reason="test or compile failure",
         )
         return result
-    missing = [t for t in lane.get("expected_targets", []) if t not in seen]
+    # From here on nothing failed, but only a lane whose every expected target passed a test
+    # is green. One empty target among green ones used to pass with them (bi2462.184).
+    missing = [t for t in expected if t not in seen]
+    cut_off = sorted(t for t in expected if per_target and (c := per_target.get(t)) and not c["finished"])
+    undecided = ""
     if missing:
-        result["reason"] = "expected targets did not run: " + ", ".join(missing)
+        undecided = "expected targets did not run: " + ", ".join(missing)
+    elif lane.get("lib_filters") and "lib" not in seen:
+        undecided = "lib unit tests did not run"
+    elif cut_off:
+        undecided = "the output ends before the test summary of: " + ", ".join(cut_off)
+    elif expected and per_target is None and not all_blocks_passed:
+        undecided = (
+            f"{len(headers)} test binaries but {len(blocks)} result blocks, one of them empty or cut off: "
+            "the log does not say which target ran no test"
+        )
+    if undecided:
+        result.update(reason=undecided, not_run=[])
         return result
-    if lane.get("lib_filters") and "lib" not in seen:
-        result["reason"] = "lib unit tests did not run"
+    if result["not_run"]:
+        result["reason"] = "zero tests passed (filtered, gated, or empty target): " + ", ".join(
+            f"{t} ({per_target[t]['selected']} selected, {per_target[t]['ignored']} ignored)" for t in result["not_run"]
+        )
         return result
     if counts["results"] == 0 or counts["passed"] == 0:
         result["reason"] = "zero tests passed (filtered, gated, or empty target)"
         return result
-    result.update(verdict=VERDICT_GREEN, reason="all expected targets ran, 0 failed")
+    result.update(verdict=VERDICT_GREEN, reason="every expected target passed a test, 0 failed")
     return result
 
 
@@ -1012,8 +1121,8 @@ def probe(
         # Reading that as clear would blame whichever commit made it compile
         # (asupersync-bi2462.147.15).
         return "undecided", outcome
-    if outcome["verdict"] in (VERDICT_GREEN, VERDICT_RED):
-        return "clear", outcome  # green, or red only for other targets
+    if ran_to_the_end(outcome):
+        return "clear", outcome  # green, red only for other targets, or no such test here yet
     return "undecided", outcome
 
 
@@ -1254,8 +1363,18 @@ def heal_candidates(lane: dict[str, Any], lane_known: dict[str, Any], failing: s
         return sorted(set(lane_known) - failing)
     if any(target_of(key) in (None, "?") for key in failing):
         return []  # a failure no target owns could be any known red's: none is healed
-    seen = set(outcome.get("targets_seen") or [])
-    return sorted(t for t in lane_known if t not in failing and target_of(t) in seen)
+    executed = set(outcome.get("targets_executed") or [])
+    # A test that is now ignored did not pass; it was switched off.
+    unproven = failing | set(outcome.get("ignored_tests") or [])
+    filters = lane.get("lib_filters") or []
+
+    def selected(key: str) -> bool:
+        # A lib lane runs only the modules its filters name: a green run of `net` says
+        # nothing about a known red in `sync`.
+        test = key.split("::", 1)[-1]
+        return target_of(key) != "lib" or not filters or "(" in test or any(f in test for f in filters)
+
+    return sorted(t for t in lane_known if t not in unproven and target_of(t) in executed and selected(t))
 
 
 def run_engine(
@@ -1296,7 +1415,7 @@ def run_engine(
                 k: outcome[k]
                 for k in (
                     "verdict", "reason", "remote_exit", "client_exit", "worker", "failing_targets", "first_error", "counts",
-                    "targets_seen", "unexercised_filters", "targets_executed", "env_gated_targets",
+                    "targets_seen", "unexercised_filters", "targets_executed", "targets", "not_run", "env_gated_targets",
                 )
             },
         }
@@ -1391,7 +1510,7 @@ def run_engine(
                         }
                         for group in groups
                     ]
-        elif outcome["verdict"] == VERDICT_GREEN and lane_known:
+        elif ran_to_the_end(outcome) and lane_known:
             healed = heal_candidates(lane, lane_known, set(), outcome)
             record_heals(lane, lane_known, healed, head, outcome, receipt, notes, heals)
         if not lane_known:
@@ -1404,8 +1523,9 @@ def run_engine(
         heal["close"] = heal["bead"] is not None and heal["bead"] not in still_tracked
     if all_green:
         state["last_green"] = head
-    if all(r["verdict"] in (VERDICT_GREEN, VERDICT_RED) for r in receipts):
-        state["last_covered"] = head  # decisive for every lane (green or attributed red)
+    if all(ran_to_the_end(r) for r in receipts):
+        # Decisive for every lane: green, attributed red, or a named target with no test to run.
+        state["last_covered"] = head
     # A preflight refusal is a property of this head's tree, so the next plan must
     # move the head (select_batch); any other outcome releases that.
     if any(r.get("reason") == DEPENDENCY_PREFLIGHT_REASON for r in receipts):
@@ -1579,11 +1699,21 @@ def touches_rustdoc(paths: list[str]) -> bool:
     return any(path == "README.md" or (path.startswith("src/") and path.endswith(".rs")) for path in paths)
 
 
+def nothing_to_run(source: str) -> str | None:
+    """Why a test file has no test for a plain `cargo test`, or None when it may have one."""
+    if all(COMMENT_LINE_RE.match(line) for line in source.splitlines()):
+        return "it holds no code"
+    tests = len(TEST_ATTR_RE.findall(source))
+    if tests and len(IGNORE_ATTR_RE.findall(source)) >= tests and not MORE_TESTS_RE.search(source):
+        return "every test in it is ignored: run it with `-- --ignored`"
+    return None
+
+
 def targeted_tests(head: str, paths: list[str]) -> dict[str, Any]:
     """Map changed paths to integration targets grouped by feature set, lib filters, unmapped
     paths, the features gating the touched `src/` modules, and touched workspace member crates."""
     manifest = manifest_at(head)
-    defaults = frozenset(manifest.get("features", {}).get("default", []))
+    defaults = default_features(manifest)
     registry = cargo_test_registry(head)
     members = workspace_members(head, manifest)
     groups: dict[str, set[str]] = {}
@@ -1652,9 +1782,13 @@ def targeted_tests(head: str, paths: list[str]) -> dict[str, Any]:
             if not targets:
                 unmapped.append(f"{path} (no owning test target found)")
         for name, features in targets:
-            groups.setdefault(",".join(features), set()).add(name)
             root = next((p for p, e in registry.items() if e["name"] == name), f"tests/{name}.rs")
-            if ENV_GATE_RE.search(git("show", f"{head}:{root}", check=False)):
+            source = git("show", f"{head}:{root}", check=False)
+            if reason := nothing_to_run(source):
+                unmapped.append(f"{root} ({reason})")
+                continue
+            groups.setdefault(",".join(features), set()).add(name)
+            if ENV_GATE_RE.search(source):
                 env_gated.add(name)
     if touches_test_registration(paths) and f"tests/{REGISTRATION_CONTRACT}.rs" in existing:
         groups.setdefault("", set()).add(REGISTRATION_CONTRACT)
@@ -2380,10 +2514,11 @@ def rotation_fold(
 ) -> dict[str, list[str]]:
     """Fold one rotation run into the per-target results.
 
-    A target is red when a failing key names it and green when it ran with no
+    A target is red when a failing key names it and green when it ran a test with no
     failing key. A target the run proved nothing about (the build stopped first,
-    or the lane was not decisive) keeps its previous result. Returns the targets
-    that are newly red and those that healed.
+    or the lane was not decisive) keeps its previous result. So does one that ran no
+    test, and since nothing would ever replace that result, `not_run_sha` marks it.
+    Returns the targets that are newly red, those that healed and those not run.
     """
     red_keys: dict[str, list[str]] = {}
     unattributed = False
@@ -2393,17 +2528,24 @@ def rotation_fold(
             red_keys.setdefault(target, []).append(key)
         else:
             unattributed = True
-    decisive = outcome["verdict"] in (VERDICT_GREEN, VERDICT_RED)
+    decisive = ran_to_the_end(outcome)
     # A failure no picked target owns could be any of them: nothing is green this run.
-    ran = set() if unattributed else set(outcome.get("targets_seen") or []) | set(outcome.get("targets_executed") or [])
+    ran = set() if unattributed else set(outcome.get("targets_executed") or [])
     new_red: list[str] = []
     healed: list[str] = []
+    not_run: list[str] = []
     for name in picked:
         previous = results.get(name, {})
         if name in red_keys:
             verdict = "red"
+        elif set(previous.get("failing", [])) & set(outcome.get("ignored_tests", [])):
+            continue  # its red test was switched off, not repaired
         elif decisive and name in ran:
             verdict = "green"
+        elif name in outcome.get("not_run", []):
+            not_run.append(name)
+            results[name] = {**previous, "not_run_sha": head, "not_run_at": now}
+            continue
         else:
             continue
         entry: dict[str, Any] = {"verdict": verdict, "sha": head, "at": now}
@@ -2417,7 +2559,7 @@ def rotation_fold(
             healed.append(name)
             entry["healed_bead"] = previous.get("bead")
         results[name] = entry
-    return {"new_red": new_red, "healed": healed}
+    return {"new_red": new_red, "healed": healed, "not_run": not_run}
 
 
 def rotation_payload(lane: dict[str, Any], head: str, outcome: dict[str, Any], new_red: list[str], results: dict[str, Any]) -> dict[str, Any]:
@@ -2508,8 +2650,8 @@ def rotation_probe(case: dict[str, Any]) -> dict[str, Any]:
         picked, cursor = rotation_pick(names, rotation["cursor"], case["count"])
         lane = {"id": ROTATION_LANE, "kind": "test", "expected_targets": picked, "display_command": "rotation"}
         outcome = classify_lane_output(step["log"], step.get("client_exit", 0), lane)
-        fold = {"new_red": [], "healed": []}
-        if outcome["verdict"] in (VERDICT_GREEN, VERDICT_RED):
+        fold = {"new_red": [], "healed": [], "not_run": []}
+        if ran_to_the_end(outcome):
             fold = rotation_fold(rotation["results"], picked, outcome, step["sha"], "2026-01-01T00:00:00+00:00")
             rotation["cursor"] = cursor
 
@@ -2529,7 +2671,7 @@ def rotation_probe(case: dict[str, Any]) -> dict[str, Any]:
                 **fold,
                 "filed": filed,
                 "pending": len(rotation.get("pending", [])),
-                "results": {name: [r["verdict"], r.get("bead")] for name, r in sorted(rotation["results"].items())},
+                "results": {name: [r.get("verdict"), r.get("bead")] for name, r in sorted(rotation["results"].items())},
             }
         )
     return {"names": names, "rounds": rounds, "filings": filings}
@@ -3104,8 +3246,8 @@ def rotate(args: argparse.Namespace, now: dt.datetime) -> int:
     runner = rch_runner(str(args.state_dir / "target"), args.admission_attempts, args.admission_sleep, args.state_dir / "logs")
     text, code = runner(lane, head)
     outcome = classify_lane_output(text, code, lane)
-    fold: dict[str, list[str]] = {"new_red": [], "healed": []}
-    if outcome["verdict"] in (VERDICT_GREEN, VERDICT_RED):
+    fold: dict[str, list[str]] = {"new_red": [], "healed": [], "not_run": []}
+    if ran_to_the_end(outcome):
         fold = rotation_fold(rotation["results"], picked, outcome, head, now.isoformat())
         rotation["cursor"] = cursor
     filed: list[str] = []
@@ -3121,7 +3263,7 @@ def rotate(args: argparse.Namespace, now: dt.datetime) -> int:
         "of": total,
         "filed_beads": filed,
         **fold,
-        **{k: outcome[k] for k in ("verdict", "reason", "worker", "failing_targets", "first_error", "counts", "targets_seen")},
+        **{k: outcome[k] for k in ("verdict", "reason", "worker", "failing_targets", "first_error", "counts", "targets_seen", "targets")},
     }
     with open(args.state_dir / "rotation.jsonl", "a", encoding="utf-8") as handle:
         handle.write(json.dumps(receipt, sort_keys=True) + "\n")
@@ -3129,6 +3271,47 @@ def rotate(args: argparse.Namespace, now: dt.datetime) -> int:
     json.dump(receipt, sys.stdout, indent=2, sort_keys=True)
     sys.stdout.write("\n")
     return 1 if fold["new_red"] else 0
+
+
+def tests_ran(text: str, client_exit: int, targets: list[str], filters: list[str], ignored: dict[str, int]) -> dict[str, Any]:
+    """Did the one cargo command behind this log run what the calling gate names?
+
+    Stricter than a watchdog lane: a target passes only with every selected test passed,
+    exactly the declared number of tests ignored, and none filtered out unless the caller
+    declares the name filters it passed to libtest. `lib` names unit tests, `doc` doctests.
+    """
+    lane = {"kind": "test", "expected_targets": targets, "lib_filters": filters if "lib" in targets else []}
+    outcome = classify_lane_output(text, client_exit, lane)
+    green = outcome["verdict"] == VERDICT_GREEN
+    reason = outcome["reason"] + (f": {outcome['first_error']}" if outcome["first_error"] else "")
+    if green and client_exit != 0:
+        green, reason = False, f"the remote command passed but the caller saw exit {client_exit}"
+    rows = []
+    for name in targets:
+        counts = outcome["targets"].get(name)
+        row = {"target": name, **{key: (counts or {}).get(key, 0) for key in ("selected", "passed", "failed", "ignored", "filtered")}}
+        # Beside a target that failed or ran nothing, one that did its part is not blamed.
+        if not green and not (counts and counts["finished"] and row["passed"] and not row["failed"]):
+            row["reason"] = reason
+        elif counts is None:
+            row["reason"] = "the log does not say which result block belongs to this target"
+        elif row["ignored"] != ignored.get(name, 0):
+            row["reason"] = f"{row['ignored']} tests ignored, {ignored.get(name, 0)} declared"
+        elif row["filtered"] and not filters:
+            row["reason"] = f"{row['filtered']} tests filtered out, no filter declared"
+        # One filter selected every test that ran; of several, one may have matched nothing.
+        elif len(filters) > 1 and (empty := outcome["unexercised_filters"]):
+            row["reason"] = "no test matches the filter " + ", ".join(empty)
+        row["verdict"] = "fail" if "reason" in row else "pass"
+        rows.append(row)
+    passed = green and all(row["verdict"] == "pass" for row in rows)
+    return {
+        "verdict": "pass" if passed else "fail",
+        "reason": reason if not green else "; ".join(f"{row['target']}: {row['reason']}" for row in rows if "reason" in row),
+        "worker": outcome["worker"],
+        "remote_exit": outcome["remote_exit"],
+        "targets": rows,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -3181,6 +3364,12 @@ def main(argv: list[str]) -> int:
     )
     o.add_argument("--admission-attempts", type=int, default=40)
     o.add_argument("--admission-sleep", type=int, default=90)
+    t = sub.add_parser("tests-ran", help="for gate scripts: exit 0 only if the log of one remote cargo command shows every named target passing tests")
+    t.add_argument("--log", type=Path, required=True)
+    t.add_argument("--exit-code", type=int, required=True, help="exit code of the command that wrote the log")
+    t.add_argument("--target", action="append", required=True, help="test target that must run; `lib` for unit tests, `doc` for doctests")
+    t.add_argument("--filter", action="append", default=[], help="a name filter the command passed to libtest")
+    t.add_argument("--ignored", action="append", default=[], metavar="TARGET=N", help="declare that N tests of the target are ignored")
     args = parser.parse_args(argv)
     now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
 
@@ -3243,6 +3432,7 @@ def main(argv: list[str]) -> int:
                 ).items()
             },
             "lib_filter_for": [lib_filter_for(p) for p in probes.get("lib_filter_for", [])],
+            "nothing_to_run": [nothing_to_run(source) for source in probes.get("nothing_to_run", [])],
             "touches_test_registration": [
                 touches_test_registration(paths) for paths in probes.get("touches_test_registration", [])
             ],
@@ -3313,6 +3503,19 @@ def main(argv: list[str]) -> int:
         json.dump(test_registration_census(args.root), sys.stdout, indent=2, sort_keys=True)
         sys.stdout.write("\n")
         return 0
+
+    if args.mode == "tests-ran":
+        try:
+            declared = {name: int(count) for name, _, count in (entry.partition("=") for entry in args.ignored)}
+            text = args.log.read_text(encoding="utf-8", errors="replace")
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        if len(args.filter) > 1 and "lib" not in args.target:
+            parser.error("several filters can be checked for `lib` only")
+        report = tests_ran(text, args.exit_code, args.target, args.filter, declared)
+        json.dump(report, sys.stdout, sort_keys=True)
+        sys.stdout.write("\n")
+        return 0 if report["verdict"] == "pass" else 1
 
     if args.mode == "rotate":
         return rotate(args, now)

@@ -1721,6 +1721,11 @@ fn severity_debug_clone_copy() {
 /// a file changes its count and fails the census until it is classified.
 const THREAD_SPAWN_CENSUS: &[(&str, usize, &str)] = &[
     (
+        "atp/remote_transfer_service.rs",
+        3,
+        "listener thread held, joined by wait/Drop; it joins its scoped connection threads",
+    ),
+    (
         "bin/asupersync.rs",
         2,
         "signal threads held, closed and joined",

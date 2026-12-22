@@ -14,6 +14,10 @@ import sys
 from typing import Dict, List, Any
 
 # ATP Proof Lane Definitions
+#
+# `guarantees` goes into the proof report. An entry that starts with "not proven" names
+# something a lane is meant to show while its tests run no ATP code for it; the work is
+# asupersync-bi2462.234. lanes/run_lane.sh holds the commands that really run.
 PROOF_LANES = {
     # Fast Smoke Lanes (< 10 minutes total)
     "compile": {
@@ -62,8 +66,8 @@ PROOF_LANES = {
         "timeout": "20m",
         "platforms": ["linux", "macos", "windows"],
         "commands": [
-            "cargo test atp::quic::conformance",
-            "cargo test --test atp_conformance_suite"
+            "cargo test --test atp_e2e_proof_suite conformance",
+            "cargo test --test atp_native_quic_endpoint_contract"
         ],
         "artifacts": [
             "conformance-results.json",
@@ -74,8 +78,10 @@ PROOF_LANES = {
         "smoke": False,
         "full": True,
         "release": True,
-        "guarantees": ["QUIC protocol compliance", "frame codec correctness"],
-        "features": ["quic-conformance"],
+        "guarantees": [
+            "QUIC frames and transport parameters survive encoding and decoding",
+            "not proven: version negotiation, flow control, packet number spaces"
+        ],
     },
 
     "atp_fuzz": {
@@ -84,8 +90,7 @@ PROOF_LANES = {
         "timeout": "30m",
         "platforms": ["linux"],
         "commands": [
-            "cargo test atp::quic::fuzz_harness",
-            "scripts/ci/run_fuzz_suite.sh --duration 1800" # 30 min
+            "cargo test --test atp_e2e_proof_suite fuzz"
         ],
         "artifacts": [
             "fuzz-results.json",
@@ -96,8 +101,7 @@ PROOF_LANES = {
         "smoke": False,
         "full": True,
         "release": True,
-        "guarantees": ["protocol robustness", "no parser crashes"],
-        "features": ["fuzz-testing"],
+        "guarantees": ["not proven: no parser crashes (fuzzes a parser of its own)"],
     },
 
     "atp_e2e": {
@@ -106,8 +110,9 @@ PROOF_LANES = {
         "timeout": "45m",
         "platforms": ["linux", "macos"],
         "commands": [
-            "cargo test atp::e2e_proof_suite",
-            "scripts/ci/run_e2e_scenarios.sh"
+            "cargo test --test atp_e2e_proof_suite",
+            "cargo test --test atp_object_journal_e2e_proof_suite",
+            "cargo test --features cli --test audit106_atp_relay_mailbox_swarm"
         ],
         "artifacts": [
             "e2e-results.json",
@@ -120,11 +125,11 @@ PROOF_LANES = {
         "full": True,
         "release": True,
         "guarantees": [
-            "crash-safe recovery",
-            "no obligation leaks",
-            "object transfer integrity"
+            "a relay, mailbox or swarm transfer between processes arrives intact, also after a kill",
+            "the relay stores and sees no content, file name or digest",
+            "not proven: crash-safe recovery of a direct transfer (the crashes are simulated)",
+            "not proven: no obligation leaks (the tracker is the test's own)"
         ],
-        "features": ["crash-injection", "forensics"],
     },
 
     "atp_packet_lab": {
@@ -133,8 +138,7 @@ PROOF_LANES = {
         "timeout": "25m",
         "platforms": ["linux"],
         "commands": [
-            "cargo test atp::quic::packet_lab",
-            "scripts/ci/run_network_scenarios.sh"
+            "cargo test --test atp_e2e_proof_suite packet_lab"
         ],
         "artifacts": [
             "packet-lab-results.json",
@@ -145,8 +149,7 @@ PROOF_LANES = {
         "smoke": False,
         "full": True,
         "release": True,
-        "guarantees": ["network resilience", "loss recovery correctness"],
-        "features": ["packet-simulation"],
+        "guarantees": ["not proven: loss recovery (prints statistics of a simulated network)"],
     },
 
     "dependency_audit": {
@@ -180,8 +183,7 @@ PROOF_LANES = {
         "timeout": "15m",
         "platforms": ["linux", "macos", "windows"],
         "commands": [
-            "cargo test platform_capabilities",
-            "scripts/ci/test_platform_features.sh"
+            "cargo test --test atp_cross_platform_capability"
         ],
         "artifacts": [
             "platform-report.json",
@@ -191,8 +193,7 @@ PROOF_LANES = {
         "smoke": False,
         "full": True,
         "release": True,
-        "guarantees": ["cross-platform compatibility", "feature detection"],
-        "features": ["platform-specific"],
+        "guarantees": ["platform capabilities are detected and reported"],
     },
 
     # Release Proof Lanes (extended/stress testing)
@@ -201,10 +202,7 @@ PROOF_LANES = {
         "description": "Extended stress and load testing",
         "timeout": "90m",
         "platforms": ["linux"],
-        "commands": [
-            "scripts/ci/run_stress_tests.sh",
-            "scripts/ci/run_load_tests.sh"
-        ],
+        "commands": [],
         "artifacts": [
             "stress-test-results.json",
             "performance-metrics.json",
@@ -214,8 +212,7 @@ PROOF_LANES = {
         "smoke": False,
         "full": False,
         "release": True,
-        "guarantees": ["performance under load", "memory stability"],
-        "features": ["stress-testing"],
+        "guarantees": ["not proven: behaviour under load (run_lane.sh has no such lane)"],
     },
 
     "atp_security": {
@@ -224,8 +221,7 @@ PROOF_LANES = {
         "timeout": "60m",
         "platforms": ["linux"],
         "commands": [
-            "cargo test atp_security_tests",
-            "scripts/ci/run_security_audit.sh"
+            "cargo test atp_security_tests"
         ],
         "artifacts": [
             "security-report.json",
@@ -235,8 +231,7 @@ PROOF_LANES = {
         "smoke": False,
         "full": False,
         "release": True,
-        "guarantees": ["security properties", "no known vulnerabilities"],
-        "features": ["security-testing"],
+        "guarantees": ["not proven: security properties (the test filter matches no test)"],
     },
 
     "atp_benchmarks": {
@@ -245,8 +240,7 @@ PROOF_LANES = {
         "timeout": "45m",
         "platforms": ["linux"],
         "commands": [
-            "cargo bench --features criterion-benches --bench atp_benchmarks",
-            "scripts/ci/run_comparison_benchmarks.sh"
+            "cargo bench --features benchmark-adapters,criterion-benches --bench atp_lab_benchmarks -- --test"
         ],
         "artifacts": [
             "benchmark-results.json",
@@ -257,8 +251,10 @@ PROOF_LANES = {
         "smoke": False,
         "full": False,
         "release": True,
-        "guarantees": ["performance baseline", "no regressions"],
-        "features": ["benchmarking"],
+        "guarantees": [
+            "the benchmarks run",
+            "not proven: no regressions (`--test` measures nothing)"
+        ],
     },
 }
 

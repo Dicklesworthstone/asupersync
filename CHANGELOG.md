@@ -286,6 +286,44 @@ artifacts.
 
 ### Fixed
 
+- **Browser Edition enforces network grants on every operation.**
+  `openWebSocket` and `openWebTransport` connected to any origin without asking
+  for a grant, and `fetchRequest` followed a redirect to a server that was not
+  granted. Now `openWebSocket` needs the runtime's `webSocketAuthority`,
+  `openWebTransport` needs the new `webTransportAuthority`, and a redirect ends
+  the fetch with an error. The low-level exports of `@asupersync/browser-core`
+  check the same grants, and the ABI version is 1.1. **Callers of these two
+  operations must add a grant**, or they get `capability_denied`. The Next and
+  React adapters and the shared-worker fallback used to drop some grants and now
+  pass on all of them. WebKit itself still follows a redirected WebSocket
+  handshake. The rebuilt WASM module uses wasm-bindgen 0.2.130 and needs a
+  browser with WebAssembly reference types. Affects 0.7.0; the npm packages have
+  not been published.
+- **`scope.fetchRequest()` delivers its response and can be cancelled.**
+  Its handle had only `toJSON()`: the response was lost, and the request could not
+  be stopped once the headers had arrived, not even by closing the scope. The
+  handle now has `join()`, which returns status, headers and body, and `cancel()`,
+  which aborts the request at once. Closing the scope, unmounting the React
+  provider and closing the Next adapter abort it too. It now shares the limits of
+  `scope.fetch()`: 64 active requests per runtime and 16 MiB per response, and
+  its request body may have 16 MiB. A larger response ends with an error instead
+  of being downloaded. In `@asupersync/browser-core`, `taskCancel()` and the new
+  `FetchHandle.cancel()` abort a fetch that is still waiting for its response.
+- **A page can run for days without collecting events and socket messages.**
+  The WASM module kept a record of every boundary call, about 7 MB for 95,000
+  tasks, and every unread message of a socket from `openWebSocket`. The event
+  log now keeps the newest 4,096 events; in Rust,
+  `WasmBoundaryEventLog::dropped()` counts the others. A socket with more than
+  4,096 unread messages or 64 MiB of them is closed, and its reader gets the
+  messages before the limit and then a failure that names it.
+- **The operator snapshot shows tasks that are being cancelled.**
+  `browser_operator_snapshot()` reported them as active until they had ended.
+  They now count as `cancelled` and `cleanup_pending`.
+- **Two browser runtimes can start at the same time.**
+  `init()` of `@asupersync/browser-core` loaded the WASM module twice when called
+  again before the first call had finished. The second instance replaced the
+  first, and the runtime that was ready first failed with `invalid_handle`.
+  Affects 0.7.0.
 - **`createBrowserRuntime()` works in a dedicated worker without options.**
   `@asupersync/browser` checked the worker's own global object for support but
   then chose the execution lane from the caller's missing `globalObject`. So

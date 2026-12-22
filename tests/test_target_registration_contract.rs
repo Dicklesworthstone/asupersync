@@ -43,6 +43,11 @@ fn every_feature_gated_integration_test_is_registered_with_its_features() {
         json!([]),
         "a registered entry lacks a feature its gate needs, so default builds compile it empty: {report:#}"
     );
+    assert_eq!(
+        report["binary_not_built"],
+        json!([]),
+        "a test starts a binary its features do not build, so it fails or runs an old build: {report:#}"
+    );
 }
 
 fn planted_root() -> PathBuf {
@@ -55,7 +60,9 @@ fn planted_root() -> PathBuf {
     std::fs::write(
         root.join("Cargo.toml"),
         "[package]\nname = \"planted\"\nversion = \"0.0.0\"\n\n\
-         [features]\ndefault = [\"base\"]\nbase = []\ntls = []\nextra = []\n\n\
+         [features]\ndefault = [\"base\"]\nbase = [\"implied\"]\nimplied = []\ntls = []\nextra = []\n\n\
+         [[bin]]\nname = \"tool\"\npath = \"tool.rs\"\nrequired-features = [\"tls\"]\n\n\
+         [[test]]\nname = \"starts_built\"\npath = \"tests/starts_built.rs\"\nrequired-features = [\"tls\"]\n\n\
          [[test]]\nname = \"under\"\npath = \"tests/under.rs\"\nrequired-features = [\"tls\"]\n\n\
          [[test]]\nname = \"complete\"\npath = \"tests/complete.rs\"\nrequired-features = [\"tls\", \"extra\"]\n",
     )
@@ -63,6 +70,16 @@ fn planted_root() -> PathBuf {
     for (name, source) in [
         ("plain.rs", "// no crate cfg\n"),
         ("default_only.rs", "#![cfg(feature = \"base\")]\n"),
+        // On by default through `base`, which `default` alone does not say.
+        ("implied_default.rs", "#![cfg(feature = \"implied\")]\n"),
+        (
+            "starts_built.rs",
+            "const TOOL: &str = env!(\"CARGO_BIN_EXE_tool\");\n",
+        ),
+        (
+            "starts_missing.rs",
+            "const TOOL: &str = env!(\"CARGO_BIN_EXE_tool\");\n",
+        ),
         ("planted.rs", "#![cfg(feature = \"tls\")]\n"),
         (
             "under.rs",
@@ -85,6 +102,8 @@ fn planted_root() -> PathBuf {
 /// Negative control: an unregistered gated file and an entry missing one of
 /// its features are both reported. A default-only gate and a complete entry
 /// are not, and an `any(...)` gate is exempt rather than silently accepted.
+/// A test that starts a binary its features do not build is reported too
+/// (asupersync-bi2462.184).
 #[test]
 fn the_census_reports_an_unregistered_and_an_underregistered_file() {
     let report = census(&planted_root());
@@ -101,6 +120,11 @@ fn the_census_reports_an_unregistered_and_an_underregistered_file() {
     assert_eq!(
         report["exempt"],
         json!([{"path": "tests/either.rs", "reason": "alternative feature sets (any): not expressible"}]),
+        "{report:#}"
+    );
+    assert_eq!(
+        report["binary_not_built"],
+        json!([{"path": "tests/starts_missing.rs", "binary": "tool", "features": ["tls"]}]),
         "{report:#}"
     );
 }

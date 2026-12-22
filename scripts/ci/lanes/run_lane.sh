@@ -225,6 +225,7 @@ case "$LANE_ID" in
         echo "Running ATP E2E proof suite..." | tee -a "$LANE_LOG"
         run_required "timeout '$TIMEOUT' cargo test --test atp_e2e_proof_suite --no-fail-fast -- --nocapture 2>&1 | tee -a '$LANE_LOG'"
         run_required "timeout '$TIMEOUT' cargo test --test atp_object_journal_e2e_proof_suite -- --nocapture 2>&1 | tee -a '$LANE_LOG'"
+        run_required "timeout '$TIMEOUT' cargo test --features cli --test audit106_atp_relay_mailbox_swarm -- --nocapture 2>&1 | tee -a '$LANE_LOG'"
 
         # Run E2E scenarios (optional if scripts exist)
         if [[ -f "scripts/ci/run_e2e_scenarios.sh" ]]; then

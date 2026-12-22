@@ -13,6 +13,11 @@
 #
 # Exit 0 = all checks passed, non-zero = at least one failed.
 #
+# A test lane passes only if the target it names passed at least one test, with none
+# failed, ignored or filtered beyond what the lane declares
+# (scripts/main_watchdog.py tests-ran, br-asupersync-bi2462.184). The manifest carries
+# those counts, and `not_attempted` names the checks a failed prerequisite left out.
+#
 # Cross-references:
 #   CI workflow: .github/workflows/ci.yml (proof-checks job)
 #   TLA+ model: formal/tla/Asupersync.tla
@@ -44,6 +49,9 @@ FAILED=0
 TOTAL=0
 PASSED=0
 RESULTS=()
+ATTEMPTED=()
+TEST_REPORT=""    # set by count_tests: one JSON object with the counts of the current lane
+TOOL_MISSING=77   # exit code of an optional check whose tool is not installed
 START_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 
 validate_remote_rch_binary() {
@@ -78,6 +86,8 @@ run_check() {
     logfile="$ARTIFACTS_DIR/$(echo "$name" | tr ' ' '_' | tr '[:upper:]' '[:lower:]').log"
     local status="pass"
     local start_s=$SECONDS
+    TEST_REPORT=""
+    ATTEMPTED+=("$name")
 
     echo "=== [$TOTAL] $name ==="
     if "$@" > "$logfile" 2>&1; then
@@ -94,28 +104,37 @@ run_check() {
     echo "  (${elapsed}s)"
     echo
 
-    RESULTS+=("{\"name\":\"$name\",\"category\":\"$category\",\"status\":\"$status\",\"elapsed_s\":$elapsed,\"log\":\"$(basename "$logfile")\"}")
+    RESULTS+=("{\"name\":\"$name\",\"category\":\"$category\",\"status\":\"$status\",\"elapsed_s\":$elapsed,\"log\":\"$(basename "$logfile")\"${TEST_REPORT:+,\"tests\":$TEST_REPORT}}")
 }
 
+# Optional means that the tool may be missing (exit $TOOL_MISSING), which is a skip. Any
+# other nonzero exit is a failed check like all others.
 run_check_optional() {
     local name="$1"
     local category="$2"
+    local exit_code=0
     shift 2
     TOTAL=$((TOTAL + 1))
+    ATTEMPTED+=("$name")
 
     local logfile
     logfile="$ARTIFACTS_DIR/$(echo "$name" | tr ' ' '_' | tr '[:upper:]' '[:lower:]').log"
-    local status="skip"
+    local status="pass"
     local start_s=$SECONDS
 
     echo "=== [$TOTAL] $name (optional) ==="
-    if "$@" > "$logfile" 2>&1; then
+    "$@" > "$logfile" 2>&1 || exit_code=$?
+    if (( exit_code == 0 )); then
         echo "  PASS"
-        status="pass"
         PASSED=$((PASSED + 1))
+    elif (( exit_code == TOOL_MISSING )); then
+        echo "  SKIPPED: the tool is not installed, nothing was checked (see $logfile)"
+        status="skip"
     else
-        echo "  SKIPPED or FAIL (non-blocking)"
-        # Don't increment FAILED — optional checks don't block
+        echo "  FAIL (see $logfile)"
+        status="fail"
+        FAILED=$((FAILED + 1))
+        tail -10 "$logfile" | sed 's/^/  | /'
     fi
     local elapsed=$((SECONDS - start_s))
     echo "  (${elapsed}s)"
@@ -143,6 +162,48 @@ run_cargo() {
     return "$status"
 }
 
+# Did the cargo command behind OUTPUT run TARGET, and pass all of it? Cargo exits 0 for a
+# filter that matches nothing and for a target whose code is compiled out. Prints the
+# counts and leaves them in TEST_REPORT for the manifest.
+# usage: count_tests TARGET FILTER EXIT_CODE OUTPUT     (FILTER is empty if none was passed)
+count_tests() {
+    local target="$1" filter="$2" exit_code="$3" output="$4"
+    local verdict=0
+    local -a declared=(--exit-code "$exit_code" --target "$target")
+
+    if [[ -n $filter ]]; then declared+=(--filter "$filter"); fi
+    TEST_REPORT=$(printf '%s\n' "$output" \
+        | python3 "$SCRIPT_DIR/main_watchdog.py" tests-ran --log /dev/stdin "${declared[@]}") || verdict=$?
+    printf 'TESTS_RAN %s\n' "${TEST_REPORT:-no report}"
+    return "$verdict"
+}
+
+# usage: run_test_lane TARGET FILTER CARGO_TEST_ARGS...
+run_test_lane() {
+    local target="$1" filter="$2" output=""
+    local status=0
+    shift 2
+
+    set +e
+    output=$(run_cargo test "$@")
+    status=$?
+    set -e
+
+    printf '%s\n' "$output"
+    count_tests "$target" "$filter" "$status" "$output" || return 1
+    return "$status"
+}
+
+# run_model_check.sh exits 0 when TLC is not installed. Only its result file tells that
+# apart from a passed check, so anything but an explicit "pass" is not a pass.
+run_tla_model_check() {
+    local result=formal/tla/output/result.json
+
+    bash scripts/run_model_check.sh --ci || return 1
+    if grep -Fq '"status": "skipped"' "$result"; then return "$TOOL_MISSING"; fi
+    grep -Fq '"status": "pass"' "$result"
+}
+
 run_native_parked_task_cancellation() {
     local output=""
     local status=0
@@ -160,6 +221,9 @@ run_native_parked_task_cancellation() {
     set -e
 
     printf '%s\n' "$output"
+    # In addition to the checks below: the counts of a red run belong in the manifest too.
+    local counted=0
+    count_tests runtime_abort_vs_cancel_semantics_audit "" "$status" "$output" || counted=$?
     if [[ $status -ne 0 ]]; then
         return "$status"
     fi
@@ -229,6 +293,7 @@ run_native_parked_task_cancellation() {
             return 88
         fi
     done
+    return "$counted"
 }
 
 run_v044_downstream_cancel_compatibility() {
@@ -300,46 +365,46 @@ fi
 # ---- Category: Rust Proof Tests ----
 
 run_check "Certificate verification" "rust-proofs" \
-    run_cargo test --lib plan::certificate --all-features -- --nocapture
+    run_test_lane lib plan::certificate --lib plan::certificate --all-features -- --nocapture
 
 run_check "Obligation formal checks" "rust-proofs" \
-    run_cargo test --lib obligation --all-features -- --nocapture
+    run_test_lane lib obligation --lib obligation --all-features -- --nocapture
 
 run_check "Lab oracle invariant checks" "rust-proofs" \
-    run_cargo test --lib lab::oracle --all-features -- --nocapture
+    run_test_lane lib lab::oracle --lib lab::oracle --all-features -- --nocapture
 
 run_check "Cancellation protocol tests" "rust-proofs" \
-    run_cargo test --lib types::cancel --all-features -- --nocapture
+    run_test_lane lib types::cancel --lib types::cancel --all-features -- --nocapture
 
 run_check "Combinator algebraic laws" "rust-proofs" \
-    run_cargo test --lib combinator::laws --all-features -- --nocapture
+    run_test_lane lib combinator::laws --lib combinator::laws --all-features -- --nocapture
 
 run_check "TLA+ export smoke test" "rust-proofs" \
-    run_cargo test --lib trace::tla_export --all-features -- --nocapture
+    run_test_lane lib trace::tla_export --lib trace::tla_export --all-features -- --nocapture
 
 run_check "Trace canonicalization" "rust-proofs" \
-    run_cargo test --lib trace::canonicalize --all-features -- --nocapture
+    run_test_lane lib trace::canonicalize --lib trace::canonicalize --all-features -- --nocapture
 
 # ---- Category: Integration Proof Tests ----
 
 run_check "Lease semantics and liveness" "integration-proofs" \
-    run_cargo test --test lease_semantics -- --nocapture
+    run_test_lane lease_semantics "" --test lease_semantics -- --nocapture
 
 run_check "Close quiescence regression" "integration-proofs" \
-    run_cargo test --test close_quiescence_regression -- --nocapture
+    run_test_lane close_quiescence_regression "" --test close_quiescence_regression -- --nocapture
 
 run_check "Refinement conformance" "integration-proofs" \
-    run_cargo test --test refinement_conformance -- --nocapture
+    run_test_lane refinement_conformance "" --test refinement_conformance -- --nocapture
 
-# ---- Category: DPOR (optional, may not be present) ----
+# ---- Category: DPOR ----
 
-run_check_optional "DPOR exploration" "dpor" \
-    run_cargo test --test dpor_exploration --all-features -- --nocapture
+run_check "DPOR exploration" "dpor" \
+    run_test_lane dpor_exploration "" --test dpor_exploration --all-features -- --nocapture
 
 # ---- Category: TLA+ Model Checking (optional, requires TLC) ----
 
 run_check_optional "TLA+ bounded model check" "tla-model" \
-    bash scripts/run_model_check.sh --ci
+    run_tla_model_check
 
 # ---- Category: Lean Proof Build (optional, requires lake) ----
 
@@ -348,6 +413,7 @@ if command -v lake &>/dev/null; then
         lake --dir formal/lean build
 else
     TOTAL=$((TOTAL + 1))
+    ATTEMPTED+=("Lean proof build")
     echo "=== [skip] Lean proof build (lake not installed) ==="
     echo "  Install elan/lean4 to enable: curl -sSf https://raw.githubusercontent.com/leanprover/elan/main/elan-init.sh | sh"
     echo
@@ -372,6 +438,13 @@ for i in "${!RESULTS[@]}"; do
 done
 RESULTS_JSON+="]"
 
+# A failed prerequisite ends the suite early. Name what it left out, from the calls above.
+ATTEMPTED_LINES=$(printf '%s\n' "${ATTEMPTED[@]}")
+NOT_ATTEMPTED_JSON=""
+while IFS= read -r name; do
+    grep -Fxq -- "$name" <<<"$ATTEMPTED_LINES" || NOT_ATTEMPTED_JSON+="${NOT_ATTEMPTED_JSON:+,}\"$name\""
+done < <(sed -nE 's/^[[:space:]]*run_check(_optional)? "([^"]+)".*/\2/p' "$SCRIPT_DIR/run_proof_checks.sh")
+
 MANIFEST=$(cat <<ENDJSON
 {
     "version": "1.0.0",
@@ -385,6 +458,7 @@ MANIFEST=$(cat <<ENDJSON
     "failed": $FAILED,
     "skipped": $((TOTAL - PASSED - FAILED)),
     "status": "$([ "$FAILED" -eq 0 ] && echo "pass" || echo "fail")",
+    "not_attempted": [$NOT_ATTEMPTED_JSON],
     "checks": $RESULTS_JSON
 }
 ENDJSON
@@ -393,7 +467,8 @@ ENDJSON
 echo "$MANIFEST" > "$ARTIFACTS_DIR/manifest.json"
 
 echo "========================================"
-echo "Results: $PASSED/$TOTAL passed, $FAILED failed"
+echo "Results: $PASSED/$TOTAL passed, $FAILED failed, $((TOTAL - PASSED - FAILED)) skipped"
+if [[ -n $NOT_ATTEMPTED_JSON ]]; then echo "Not attempted: $NOT_ATTEMPTED_JSON"; fi
 echo "Manifest: $ARTIFACTS_DIR/manifest.json"
 
 if $JSON_MODE; then

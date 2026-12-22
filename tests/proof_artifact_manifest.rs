@@ -16,13 +16,15 @@
 //!     "failed": u32,
 //!     "skipped": u32,
 //!     "status": "pass" | "fail",
+//!     "not_attempted": [string],  // checks a failed prerequisite left out
 //!     "checks": [
 //!       {
 //!         "name": string,
 //!         "category": string,
 //!         "status": "pass" | "fail" | "skip",
 //!         "elapsed_s": u32,
-//!         "log": string
+//!         "log": string,
+//!         "tests": object         // cargo test lanes: `main_watchdog.py tests-ran`
 //!       }
 //!     ]
 //!   }
@@ -108,6 +110,238 @@ printf 'TOTAL:%s\n' "$TOTAL"
         } else {
             "FAILURES:1"
         }));
+    }
+}
+
+/// Prints the planted log of the target or unit-test filter a lane asks for.
+#[cfg(unix)]
+const STAND_IN_RCH: &str = r#"#!/bin/sh
+args="$*"
+case "$args" in
+    *v044_cancel_compat_consumer*) name=v044 ;;
+    *"--test "*) name=${args#*--test }; name=${name%% *} ;;
+    *) name=${args#*--lib }; name=${name%% *} ;;
+esac
+cat "$PLANTED/$name.log"
+exit "$(cat "$PLANTED/$name.exit")"
+"#;
+
+/// What one cargo test command prints: `tests` with their result words.
+#[cfg(unix)]
+fn planted_test_log(target: &str, tests: &[(&str, &str)], filtered: usize) -> (String, i32) {
+    let count = |word: &str| tests.iter().filter(|(_, result)| *result == word).count();
+    let failed = count("FAILED");
+    let exit = if failed == 0 { 0 } else { 101 };
+    let rows: String = tests
+        .iter()
+        .map(|(name, result)| format!("test {name} ... {result}\n"))
+        .collect();
+    let log = format!(
+        "     Running tests/{target}.rs (target/debug/deps/{target}-0abc)\nrunning {} tests\n{rows}\ntest result: {}. {} passed; {failed} failed; {} ignored; 0 measured; {filtered} filtered out; finished in 0.01s\n  Remote command finished: exit={exit} in 10ms\n",
+        tests.len(),
+        if failed == 0 { "ok" } else { "FAILED" },
+        count("ok"),
+        count("ignored"),
+    );
+    (log, exit)
+}
+
+/// The whole runner against planted cargo logs. Cargo exits 0 for a target that is compiled
+/// out, for a filter that matches nothing and for ignored tests, so the exit code alone read
+/// all of these as passed, and a red DPOR run or a violated TLA+ invariant counted as skipped
+/// (asupersync-bi2462.184). This is no evidence for any Rust lane.
+#[cfg(unix)]
+#[test]
+fn proof_runner_fails_a_lane_whose_target_ran_no_test() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    // (case, the target it plants, its tests, exit code of TLC, failing checks, skipped checks)
+    type Case<'a> = (
+        &'a str,
+        &'a str,
+        &'a [(&'a str, &'a str)],
+        Option<i32>,
+        &'a [&'a str],
+        &'a [&'a str],
+    );
+    const NATIVE: &str = "runtime_abort_vs_cancel_semantics_audit";
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let runner = include_str!("../scripts/run_proof_checks.sh");
+    let sentinels: Vec<(&str, &str)> = runner
+        .split_once("for required_test in \\\n")
+        .expect("sentinel list")
+        .1
+        .split_once("\n    do\n")
+        .expect("end of the sentinel list")
+        .0
+        .lines()
+        .map(|line| (line.trim().trim_end_matches(" \\"), "ok"))
+        .collect();
+    let lanes: Vec<&str> = runner
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("run_test_lane "))
+        .map(|call| {
+            let mut words = call.split(' ');
+            let target = words.next().expect("lane names its target");
+            if target == "lib" {
+                words.next().expect("unit test lane names its filter")
+            } else {
+                target
+            }
+        })
+        .collect();
+    assert_eq!(lanes.len(), 11, "every cargo test lane counts its tests");
+
+    let passed = [("one", "ok"), ("two", "ok")];
+    let red = [("one", "ok"), ("two", "FAILED")];
+    let ignored = [("one", "ok"), ("two", "ignored")];
+    let cases: [Case<'_>; 7] = [
+        ("control", "lease_semantics", &passed, Some(0), &[], &[]),
+        (
+            "empty_target",
+            "lease_semantics",
+            &[],
+            Some(0),
+            &["Lease semantics and liveness"],
+            &[],
+        ),
+        (
+            "empty_filter",
+            "lab::oracle",
+            &[],
+            Some(0),
+            &["Lab oracle invariant checks"],
+            &[],
+        ),
+        (
+            "ignored_test",
+            "refinement_conformance",
+            &ignored,
+            Some(0),
+            &["Refinement conformance"],
+            &[],
+        ),
+        (
+            "red_dpor",
+            "dpor_exploration",
+            &red,
+            Some(0),
+            &["DPOR exploration"],
+            &[],
+        ),
+        (
+            "tla_violation",
+            "lease_semantics",
+            &passed,
+            Some(12),
+            &["TLA+ bounded model check"],
+            &[],
+        ),
+        (
+            "no_tlc",
+            "lease_semantics",
+            &passed,
+            None,
+            &[],
+            &["TLA+ bounded model check"],
+        ),
+    ];
+    let root = tempfile::tempdir().expect("temporary directory");
+    for (case, planted, tests, tlc, failing, skipped) in cases {
+        let dir = root.path().join(case);
+        let bin = dir.join("bin");
+        let logs = dir.join("planted");
+        for path in [&bin, &logs, &dir.join("scripts"), &dir.join("formal/tla")] {
+            std::fs::create_dir_all(path).expect("create case directory");
+        }
+        for file in [
+            "scripts/run_proof_checks.sh",
+            "scripts/main_watchdog.py",
+            "scripts/run_model_check.sh",
+            "scripts/count_matches.sh",
+            "scripts/rch_ci_fallback.sh",
+        ] {
+            std::fs::copy(repo.join(file), dir.join(file)).expect("copy script");
+        }
+        let executable = |name: &str, body: &str| {
+            let path = bin.join(name);
+            std::fs::write(&path, body).expect("write stand-in");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                .expect("make stand-in executable");
+        };
+        executable("rch", STAND_IN_RCH);
+        executable("lake", "#!/bin/sh\nexit 0\n");
+        if let Some(exit) = tlc {
+            executable(
+                "tlc",
+                &format!("#!/bin/sh\necho '7 distinct states found'\nexit {exit}\n"),
+            );
+        }
+        let plant = |name: &str, (log, exit): (String, i32)| {
+            std::fs::write(logs.join(format!("{name}.log")), log).expect("write planted log");
+            std::fs::write(logs.join(format!("{name}.exit")), exit.to_string())
+                .expect("write planted exit code");
+        };
+        plant(
+            "v044",
+            (
+                "V044_CANCEL_COMPAT_NEGATIVE_RED\nV044_CANCEL_COMPAT_POSITIVE_GREEN\nV044_CANCEL_COMPAT_CASES=3\n"
+                    .to_owned(),
+                0,
+            ),
+        );
+        plant(NATIVE, planted_test_log(NATIVE, &sentinels, 0));
+        for lane in &lanes {
+            let tests = if *lane == planted { tests } else { &passed[..] };
+            let (mut log, exit) =
+                planted_test_log(lane, tests, if lane.contains("::") { 900 } else { 0 });
+            if lane.contains("::") || *lane == "obligation" {
+                log = log.replace(&format!("tests/{lane}.rs"), "unittests src/lib.rs");
+            }
+            plant(lane, (log, exit));
+        }
+
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").expect("PATH is set")
+        );
+        let output = std::process::Command::new("bash")
+            .arg(dir.join("scripts/run_proof_checks.sh"))
+            .args(["--artifacts-dir", "out"])
+            .env("PATH", path)
+            .env("HOME", &dir)
+            .env("PLANTED", &logs)
+            .env("RCH_BIN", bin.join("rch"))
+            .env_remove("TLA_TOOLS_JAR")
+            .output()
+            .expect("run the proof runner");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let manifest: Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join("out/manifest.json"))
+                .unwrap_or_else(|err| panic!("{case}: {err}: {output:?}")),
+        )
+        .expect("manifest is JSON");
+        assert_eq!(validate_manifest(&manifest), Vec::<String>::new(), "{case}");
+        let checks = manifest["checks"].as_array().expect("checks");
+        let with_status = |status: &str| -> Vec<&str> {
+            checks
+                .iter()
+                .filter(|check| check["status"] == status)
+                .filter_map(|check| check["name"].as_str())
+                .collect()
+        };
+        assert_eq!(with_status("fail"), failing, "{case}: {stdout}");
+        assert_eq!(with_status("skip"), skipped, "{case}: {stdout}");
+        assert_eq!(
+            output.status.code(),
+            Some(i32::try_from(failing.len()).expect("small count")),
+            "{case}: {stdout}"
+        );
+        assert_eq!(manifest["not_attempted"], serde_json::json!([]), "{case}");
+        let counted = checks.iter().filter(|check| check.get("tests").is_some());
+        assert_eq!(counted.count(), 12, "{case}: {manifest:#}");
     }
 }
 

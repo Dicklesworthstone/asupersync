@@ -931,6 +931,16 @@ name = "atp_cli_quic_loopback"
 path = "tests/atp_cli_quic_loopback.rs"
 required-features = ["atp-cli", "tls"]
 
+[[test]]
+name = "atp_cli_ssh_stdio"
+path = "tests/atp_cli_ssh_stdio.rs"
+required-features = ["atp-cli"]
+
+[[test]]
+name = "atp_cli_ssh_tunnel"
+path = "tests/atp_cli_ssh_tunnel.rs"
+required-features = ["atp-cli"]
+
 # Runs both the `atp` and the `atpd` binary (br-asupersync-vlf155).
 [[test]]
 name = "atp_daemon_signal_shutdown"
@@ -1048,6 +1058,32 @@ name = "atpd_sender_journal"
 path = "tests/atpd_sender_journal.rs"
 required-features = ["atp-cli", "tls"]
 
+# audit106 to audit109 start the `asupersync` binary, which only `cli` builds.
+[[test]]
+name = "audit106_atp_relay_mailbox_swarm"
+path = "tests/audit106_atp_relay_mailbox_swarm.rs"
+required-features = ["cli"]
+
+[[test]]
+name = "audit107_atp_cli_durable_state"
+path = "tests/audit107_atp_cli_durable_state.rs"
+required-features = ["cli"]
+
+[[test]]
+name = "audit108_atp_dir_sync_mirror_watch_bench"
+path = "tests/audit108_atp_dir_sync_mirror_watch_bench.rs"
+required-features = ["cli"]
+
+[[test]]
+name = "audit109_atp_peer_discovery_share_pair_seed"
+path = "tests/audit109_atp_peer_discovery_share_pair_seed.rs"
+required-features = ["cli"]
+
+[[test]]
+name = "audit116_atp_live_adapters"
+path = "tests/audit116_atp_live_adapters.rs"
+required-features = ["http3", "tls"]
+
 [[test]]
 name = "cancel_lane_fairness_bounds"
 path = "tests/cancel_lane_fairness_bounds.rs"
@@ -1062,6 +1098,13 @@ required-features = ["cli"]
 name = "compression_zstd"
 path = "tests/compression_zstd.rs"
 required-features = ["zstd"]
+
+# Its tests sit in a module behind the feature, as do those of
+# grpc_tls_h2_preface_conformance, sqlite_unicode_injection_audit and tls_conformance.
+[[test]]
+name = "conformance_io_uring_buffer_pool"
+path = "tests/conformance_io_uring_buffer_pool.rs"
+required-features = ["io-uring"]
 
 [[test]]
 name = "conformance_mysql_ssl_negotiation"
@@ -1224,6 +1267,11 @@ path = "tests/fabric_stream_lab_integration.rs"
 required-features = ["messaging-fabric"]
 
 [[test]]
+name = "global_names_native"
+path = "tests/global_names_native.rs"
+required-features = ["test-internals", "tls"]
+
+[[test]]
 name = "golden_cli_output_formats"
 path = "tests/golden_cli_output_formats.rs"
 required-features = ["cli"]
@@ -1237,6 +1285,11 @@ required-features = ["cli"]
 name = "grpc_codec_gzip_prost_conformance"
 path = "tests/grpc_codec_gzip_prost_conformance.rs"
 required-features = ["compression"]
+
+[[test]]
+name = "grpc_tls_h2_preface_conformance"
+path = "tests/grpc_tls_h2_preface_conformance.rs"
+required-features = ["tls"]
 
 [[test]]
 name = "h2_connection_idle_timeout"
@@ -1259,9 +1312,24 @@ path = "tests/http1_listener_shutdown.rs"
 required-features = ["test-internals"]
 
 [[test]]
+name = "http1_owned_streaming_tls"
+path = "tests/http1_owned_streaming_tls.rs"
+required-features = ["tls"]
+
+[[test]]
+name = "http1_owned_tls"
+path = "tests/http1_owned_tls.rs"
+required-features = ["tls"]
+
+[[test]]
 name = "http2_client_native"
 path = "tests/http2_client_native.rs"
 required-features = ["test-internals"]
+
+[[test]]
+name = "http2_listener_connect"
+path = "tests/http2_listener_connect.rs"
+required-features = ["http2-streaming"]
 
 [[test]]
 name = "http2_listener_streaming"
@@ -1414,8 +1482,18 @@ path = "tests/otlp_async_fanout_native.rs"
 required-features = ["metrics", "test-internals"]
 
 [[test]]
+name = "otlp_managed_native"
+path = "tests/otlp_managed_native.rs"
+required-features = ["metrics", "test-internals"]
+
+[[test]]
 name = "otlp_queued_native"
 path = "tests/otlp_queued_native.rs"
+required-features = ["metrics", "test-internals"]
+
+[[test]]
+name = "otlp_queued_traces"
+path = "tests/otlp_queued_traces.rs"
 required-features = ["metrics", "test-internals"]
 
 [[test]]
@@ -1487,6 +1565,11 @@ required-features = ["postgres"]
 [[test]]
 name = "postgres_real_server"
 path = "tests/postgres_real_server.rs"
+required-features = ["postgres"]
+
+[[test]]
+name = "postgres_string_binary_codec"
+path = "tests/postgres_string_binary_codec.rs"
 required-features = ["postgres"]
 
 [[test]]
@@ -1615,6 +1698,11 @@ path = "tests/remote_transport_lifecycle_contract.rs"
 required-features = ["test-internals"]
 
 [[test]]
+name = "remote_typed_native"
+path = "tests/remote_typed_native.rs"
+required-features = ["test-internals", "tls"]
+
+[[test]]
 name = "repro_spawn_hang"
 path = "tests/repro_spawn_hang.rs"
 required-features = ["test-internals"]
@@ -1670,6 +1758,11 @@ path = "tests/sqlite_savepoint_nesting_3deep.rs"
 required-features = ["sqlite"]
 
 [[test]]
+name = "sqlite_unicode_injection_audit"
+path = "tests/sqlite_unicode_injection_audit.rs"
+required-features = ["sqlite"]
+
+[[test]]
 name = "sqlite_wal_checkpoint_audit"
 path = "tests/sqlite_wal_checkpoint_audit.rs"
 required-features = ["sqlite"]
@@ -1717,6 +1810,16 @@ required-features = ["cli"]
 [[test]]
 name = "tls_certificates"
 path = "tests/tls_certificates.rs"
+required-features = ["tls"]
+
+[[test]]
+name = "tls_conformance"
+path = "tests/tls_conformance.rs"
+required-features = ["tls"]
+
+[[test]]
+name = "tls_early_data_server_enforcement"
+path = "tests/tls_early_data_server_enforcement.rs"
 required-features = ["tls"]
 
 [[test]]

@@ -942,6 +942,356 @@ fn a_lib_filter_that_ran_no_test_is_reported_not_hidden() {
     assert_eq!(lib["unexercised_filters"], json!(["database::postgres"]));
 }
 
+fn target_header(target: &str) -> String {
+    if target == "lib" {
+        return "     Running unittests src/lib.rs (target/debug/deps/asupersync-abc)\n".to_owned();
+    }
+    format!("     Running tests/{target}.rs (target/debug/deps/{target}-abc)\n")
+}
+
+/// The block one test binary prints, without cargo's header.
+fn libtest_block(passed: usize, ignored: usize, filtered: usize) -> String {
+    format!(
+        "running {} tests\ntest result: ok. {passed} passed; 0 failed; {ignored} ignored; 0 measured; {filtered} filtered out; finished in 0.01s\n",
+        passed + ignored
+    )
+}
+
+const REMOTE_OK: &str = "  Remote command finished: exit=0 in 1000ms\n";
+
+/// Cargo exits 0 for a target whose code is compiled out, whose tests are all ignored or
+/// filtered out, and for output that stops early. The lane was still green when a target
+/// beside it passed a test (asupersync-bi2462.184).
+#[test]
+fn a_target_that_ran_no_test_is_not_covered_by_a_green_neighbour() {
+    let alpha = target_header("alpha_native") + &libtest_block(2, 0, 0);
+    let beta = target_header("beta_native");
+    let cases = [
+        (
+            "both-ran",
+            alpha.clone() + &beta + &libtest_block(3, 1, 0),
+            "green",
+            json!([]),
+            "every expected target passed a test",
+        ),
+        (
+            "compiled-out",
+            alpha.clone() + &beta + &libtest_block(0, 0, 0),
+            "no-evidence",
+            json!(["beta_native"]),
+            "beta_native (0 selected, 0 ignored)",
+        ),
+        (
+            "all-ignored",
+            alpha.clone() + &beta + &libtest_block(0, 4, 0),
+            "no-evidence",
+            json!(["beta_native"]),
+            "beta_native (4 selected, 4 ignored)",
+        ),
+        (
+            "all-filtered",
+            alpha.clone() + &beta + &libtest_block(0, 0, 7),
+            "no-evidence",
+            json!(["beta_native"]),
+            "beta_native (0 selected, 0 ignored)",
+        ),
+        (
+            "cut-off",
+            alpha.clone() + &beta + "running 3 tests\ntest one ... ok\n",
+            "no-evidence",
+            json!([]),
+            "the output ends before the test summary of: beta_native",
+        ),
+        // RCH delivers cargo's stderr after the tests' stdout.
+        (
+            "headers-last",
+            libtest_block(2, 0, 0)
+                + &libtest_block(0, 0, 0)
+                + &target_header("alpha_native")
+                + &beta,
+            "no-evidence",
+            json!(["beta_native"]),
+            "beta_native (0 selected, 0 ignored)",
+        ),
+        // A test that starts a test binary adds a block: three for two binaries.
+        (
+            "one-block-too-many",
+            alpha + &libtest_block(1, 0, 0) + &beta + &libtest_block(0, 0, 0),
+            "no-evidence",
+            json!([]),
+            "the log does not say which target ran no test",
+        ),
+    ];
+    for (name, log, verdict, not_run, reason) in cases {
+        let lane = json!({
+            "id": "targeted-tests[default]", "kind": "test", "argv": ["cargo", "test"],
+            "expected_targets": ["alpha_native", "beta_native"],
+        });
+        let result = evaluate(&json!({
+            "plan": {"commits": [commit(1, "dev@example.com", "x")], "lanes": [lane]},
+            "lane_logs": {"targeted-tests[default]": {sha(1): {"log": log + REMOTE_OK}}},
+        }));
+        let row = receipt(&result, "targeted-tests[default]");
+        assert_eq!(row["verdict"], verdict, "{name}: {row:#}");
+        assert_eq!(row["not_run"], not_run, "{name}: {row:#}");
+        assert!(
+            row["reason"].as_str().is_some_and(|r| r.contains(reason)),
+            "{name}: {row:#}"
+        );
+        let last_green = result["state"].get("last_green").and_then(Value::as_str);
+        assert_eq!(
+            last_green,
+            (verdict == "green").then(|| sha(1)).as_deref(),
+            "{name}: {result:#}"
+        );
+    }
+}
+
+/// A red stays open until a run executes that very test: not while its target is empty, not
+/// once it is `#[ignore]`d, and not through unit tests a lane's filter left out.
+#[test]
+fn a_red_is_healed_only_by_a_run_of_its_own_test() {
+    let healed = |targets: Value, filters: Value, red: &str, log: String| {
+        let lane = json!({
+            "id": "targeted", "kind": "test", "argv": ["cargo", "test"],
+            "expected_targets": targets, "lib_filters": filters,
+        });
+        let result = evaluate(&json!({
+            "plan": {"commits": [commit(1, "dev@example.com", "x")], "lanes": [lane]},
+            "state": {"known_reds": {"targeted": {red: {"bead": "asupersync-known1"}}}},
+            "lane_logs": {"targeted": {sha(1): {"log": log + REMOTE_OK}}},
+        }));
+        let healed = receipt(&result, "targeted")["healed"]
+            .as_array()
+            .is_some_and(|keys| keys.iter().any(|key| key == red));
+        let still_known = result["state"]["known_reds"]["targeted"].get(red).is_some();
+        assert_ne!(healed, still_known, "{red}: {result:#}");
+        healed
+    };
+    let alpha = target_header("alpha_native") + &libtest_block(2, 0, 0);
+    let ignored = target_header("alpha_native")
+        + "running 2 tests\ntest pins ... ignored, flaky\ntest other ... ok\ntest result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.01s\n";
+    let net_only = target_header("lib")
+        + "running 1 test\ntest net::tests::pins ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 900 filtered out; finished in 0.01s\n";
+
+    let one = json!(["alpha_native"]);
+    assert!(healed(
+        one.clone(),
+        json!([]),
+        "alpha_native::pins",
+        alpha.clone()
+    ));
+    assert!(!healed(one, json!([]), "alpha_native::pins", ignored));
+    assert!(!healed(
+        json!(["alpha_native", "beta_native"]),
+        json!([]),
+        "beta_native::pins",
+        alpha + &target_header("beta_native") + &libtest_block(0, 0, 0)
+    ));
+    assert!(healed(
+        json!([]),
+        json!(["net"]),
+        "lib::net::tests::pins",
+        net_only.clone()
+    ));
+    assert!(!healed(
+        json!([]),
+        json!(["net"]),
+        "lib::sync::tests::pins",
+        net_only
+    ));
+}
+
+/// The rotation recorded a target green when all its tests were ignored, and healed a red
+/// by switching its test off.
+#[test]
+fn rotation_records_no_result_for_a_target_that_ran_no_test() {
+    let red = target_header("alpha")
+        + "running 1 test\ntest pins ... FAILED\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n";
+    let switched_off = target_header("alpha")
+        + "running 2 tests\ntest pins ... ignored\ntest other ... ok\ntest result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.01s\n";
+    let beta_ignored = target_header("beta") + &libtest_block(0, 2, 0);
+    let probed = evaluate(&json!({
+        "plan": {"commits": [commit(1, "dev@example.com", "x")], "lanes": []},
+        "lane_logs": {},
+        "probes": {"rotation": [{
+            "root_paths": ["tests/alpha.rs", "tests/beta.rs"],
+            "registry": {},
+            "count": 2,
+            "runs": [
+                {"sha": "a1", "log": red + &beta_ignored + "  Remote command finished: exit=101 in 1ms\n",
+                 "client_exit": 101, "file_as": "asupersync-rot1"},
+                {"sha": "a2", "log": switched_off + &beta_ignored + REMOTE_OK},
+            ],
+        }]},
+    }));
+    let rounds = &probed["probe_results"]["rotation"][0]["rounds"];
+    assert_eq!(rounds[0]["new_red"], json!(["alpha"]), "{probed:#}");
+    assert_eq!(rounds[1]["healed"], json!([]), "{probed:#}");
+    for round in 0..2 {
+        assert_eq!(
+            rounds[round]["results"]["alpha"],
+            json!(["red", "asupersync-rot1"]),
+            "{probed:#}"
+        );
+        assert!(
+            rounds[round]["results"]["beta"]
+                .as_array()
+                .is_none_or(|result| result[0].is_null()),
+            "{probed:#}"
+        );
+    }
+}
+
+/// `tests-ran` is what a gate script asks about the log of the one command it ran
+/// (`scripts/run_proof_checks.sh`). Its exit code decides, its JSON line names the target.
+#[test]
+fn a_gate_script_passes_only_when_every_named_target_ran_all_its_tests() {
+    let alpha = |passed, ignored, filtered| {
+        target_header("alpha_native") + &libtest_block(passed, ignored, filtered) + REMOTE_OK
+    };
+    let lib = target_header("lib") + &libtest_block(5, 0, 900) + REMOTE_OK;
+    let no_target =
+        "error: no test target named `alpha_native`\n  Remote command finished: exit=101 in 1ms\n";
+    let named = ["--target", "alpha_native"];
+    let cases: [(&str, String, &str, Vec<&str>, Option<&str>); 11] = [
+        ("ran", alpha(3, 0, 0), "0", named.to_vec(), None),
+        (
+            "empty",
+            alpha(0, 0, 0),
+            "0",
+            named.to_vec(),
+            Some("zero tests passed"),
+        ),
+        (
+            "missing",
+            no_target.to_owned(),
+            "101",
+            named.to_vec(),
+            Some("no target `alpha_native`"),
+        ),
+        (
+            "undeclared-ignore",
+            alpha(3, 1, 0),
+            "0",
+            named.to_vec(),
+            Some("1 tests ignored, 0 declared"),
+        ),
+        (
+            "declared-ignore",
+            alpha(3, 1, 0),
+            "0",
+            [&named[..], &["--ignored", "alpha_native=1"]].concat(),
+            None,
+        ),
+        (
+            "stale-declaration",
+            alpha(4, 0, 0),
+            "0",
+            [&named[..], &["--ignored", "alpha_native=1"]].concat(),
+            Some("0 tests ignored, 1 declared"),
+        ),
+        (
+            "undeclared-filter",
+            alpha(3, 0, 2),
+            "0",
+            named.to_vec(),
+            Some("2 tests filtered out"),
+        ),
+        (
+            "filtered-lib",
+            lib.clone(),
+            "0",
+            vec!["--target", "lib", "--filter", "net"],
+            None,
+        ),
+        (
+            "caller-failed",
+            alpha(3, 0, 0),
+            "1",
+            named.to_vec(),
+            Some("the caller saw exit 1"),
+        ),
+        (
+            "second-target-missing",
+            alpha(3, 0, 0),
+            "0",
+            vec!["--target", "alpha_native", "--target", "beta_native"],
+            Some("beta_native"),
+        ),
+        (
+            "local-fallback",
+            lib.replace(REMOTE_OK, "[RCH] local (no worker)\n"),
+            "0",
+            vec!["--target", "lib", "--filter", "net"],
+            Some(""),
+        ),
+    ];
+    for (name, log, exit, args, complaint) in cases {
+        let path = std::env::temp_dir().join(format!(
+            "main_watchdog_tests_ran_{}_{name}.log",
+            std::process::id()
+        ));
+        std::fs::write(&path, log).expect("write the planted log");
+        let output = Command::new("python3")
+            .args([
+                "scripts/main_watchdog.py",
+                "tests-ran",
+                "--exit-code",
+                exit,
+                "--log",
+            ])
+            .arg(&path)
+            .args(args)
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .output()
+            .expect("python3 must run the watchdog");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|err| {
+            panic!("{name}: {err}: {}", String::from_utf8_lossy(&output.stderr))
+        });
+        assert_eq!(
+            output.status.success(),
+            complaint.is_none(),
+            "{name}: {report:#}"
+        );
+        assert_eq!(
+            report["verdict"],
+            if complaint.is_none() { "pass" } else { "fail" },
+            "{name}: {report:#}"
+        );
+        assert!(
+            report["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains(complaint.unwrap_or_default())),
+            "{name}: {report:#}"
+        );
+    }
+}
+
+/// A changed test file without a test for a plain `cargo test` is reported as unmapped, not
+/// run as a target that can never be green.
+#[test]
+fn the_planner_names_test_files_that_have_nothing_to_run() {
+    let probed = evaluate(&json!({
+        "plan": {"commits": [commit(1, "dev@example.com", "x")], "lanes": []},
+        "lane_logs": {},
+        "probes": {"nothing_to_run": [
+            "//! Moved to `db_pool.rs`.\n\n",
+            "#[test]\n#[ignore = \"needs a server\"]\nfn a() {}\n\n#[tokio::test]\n#[ignore]\nasync fn b() {}\n",
+            "#[test]\n#[ignore]\nfn a() {}\n\n#[test]\nfn b() {}\n",
+            "mod cases;\n",
+        ]},
+    }));
+    let reasons = &probed["probe_results"]["nothing_to_run"];
+    assert_eq!(reasons[0], "it holds no code", "{reasons:#}");
+    assert!(
+        reasons[1].as_str().is_some_and(|r| r.contains("ignored")),
+        "{reasons:#}"
+    );
+    assert_eq!(reasons[2], Value::Null, "{reasons:#}");
+    assert_eq!(reasons[3], Value::Null, "{reasons:#}");
+}
+
 /// A quick rch transport failure (RCH-E1xx, no remote result) is retried; on 10-12 a
 /// 20 s SSH timeout on hz4 left a run's check-features lane without evidence, which kept
 /// the whole batch uncovered. A long timeout, a remote result, an admission refusal (its
