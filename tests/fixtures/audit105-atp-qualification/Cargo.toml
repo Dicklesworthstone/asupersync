@@ -1,0 +1,14 @@
+[workspace]
+
+[package]
+name = "audit105-atp-qualification"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+asupersync = { path = "../../..", features = ["tls"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls-pki-types = "1"
+sha2 = "0.10"
+socket2 = "0.6"

@@ -39,11 +39,18 @@ pub(super) async fn send(
     let consumed = limit
         .checked_sub(link.conn.stream_send_credit_remaining(stream))
         .ok_or_else(|| QuicTransportError::Control("invalid control stream credit".to_string()))?;
+    let delta_window = link
+        .source_stream_send_window
+        .unwrap_or(delta::STREAM_WINDOW_BYTES);
     let bounded_limit = consumed
-        .checked_add(delta::STREAM_WINDOW_BYTES)
-        .ok_or_else(|| QuicTransportError::Control("changed-chunk window overflow".to_string()))?;
-    // The v1 offer fixes the window. The receiver installs the same window at
-    // this manifest boundary; subsequent reads advertise MAX_STREAM_DATA.
+        .checked_add(delta_window)
+        .ok_or_else(|| QuicTransportError::Control("changed-chunk window overflow".to_string()))?
+        .min(limit);
+    let active_window = bounded_limit
+        .saturating_sub(consumed)
+        .max(delta::STREAM_WINDOW_BYTES.min(delta_window));
+    // Honor the negotiated window (falling back to the v1 256 KiB floor) while
+    // never exceeding the peer's advertised MAX_STREAM_DATA limit.
     link.conn
         .set_fresh_stream_send_limit(cx, stream, bounded_limit)
         .map_err(|error| {
@@ -54,9 +61,7 @@ pub(super) async fn send(
             }
         })?;
     let previous_stream = link.paced_source_stream.replace(stream);
-    let previous_window = link
-        .source_stream_send_window
-        .replace(delta::STREAM_WINDOW_BYTES);
+    let previous_window = link.source_stream_send_window.replace(active_window);
     let pacing = link.source_stream_pacing_decision(config);
     pacing.trace_epoch(cx, 0);
     link.data_plane_pacer.configure_source_stream(&pacing);

@@ -3777,9 +3777,15 @@ async fn donate_path_with_limiter(
             pacer.pacing().rate_bytes_per_sec(),
         );
         let block_bytes = read_source_range(&entry_path, block_start, block_len).await?;
+        let mut repair_encoder = None;
 
         for emission in block.iter_symbol_emissions(schedule.donor_index) {
-            let symbol = encode_bonded_donor_emission(emission, &block_bytes, &config)?;
+            let symbol = encode_bonded_donor_emission_with_cache(
+                emission,
+                &block_bytes,
+                &config,
+                &mut repair_encoder,
+            )?;
             match emission.symbol_kind() {
                 SymbolKind::Source => source_symbols_sent = source_symbols_sent.saturating_add(1),
                 SymbolKind::Repair => repair_symbols_sent = repair_symbols_sent.saturating_add(1),
@@ -11746,10 +11752,21 @@ fn bonded_donor_entry_path(root_dir: &Path, rel_path: &str) -> Result<PathBuf, R
     }
 }
 
+#[cfg(test)]
 fn encode_bonded_donor_emission(
     emission: BondedDonorSymbolEmission,
     block_bytes: &[u8],
     config: &RqConfig,
+) -> Result<Symbol, RqError> {
+    let mut repair_encoder = None;
+    encode_bonded_donor_emission_with_cache(emission, block_bytes, config, &mut repair_encoder)
+}
+
+fn encode_bonded_donor_emission_with_cache(
+    emission: BondedDonorSymbolEmission,
+    block_bytes: &[u8],
+    config: &RqConfig,
+    repair_encoder: &mut Option<crate::encoding::SingleBlockRepairEncoder>,
 ) -> Result<Symbol, RqError> {
     let k = u32::from(emission.geometry.source_symbols);
     let symbol = if emission.esi < k {
@@ -11766,39 +11783,32 @@ fn encode_bonded_donor_emission(
             usize::from(config.symbol_size.max(1)),
         )?
     } else {
-        let first_repair = usize::try_from(emission.esi - k).map_err(|_| {
-            RqError::Coding(format!(
-                "bonded donor repair ESI does not fit usize: {}",
-                emission.esi
-            ))
-        })?;
-        let mut pipeline = EncodingPipeline::new(
-            crate::config::EncodingConfig {
-                repair_overhead: config.repair_overhead,
-                max_block_size: config.max_block_size,
-                symbol_size: config.symbol_size,
-                encoding_parallelism: 1,
-                decoding_parallelism: 1,
-            },
-            SymbolPool::new(PoolConfig::default()),
-        );
-        let mut encoded = pipeline.encode_single_block_repair_range(
-            emission.geometry.object_id,
-            emission.geometry.source_block_number,
-            block_bytes,
-            first_repair,
-            1,
-        );
-        let encoded = encoded
-            .next()
-            .ok_or_else(|| {
-                RqError::Coding(format!(
-                    "bonded donor encoder produced no repair symbol for esi {}",
-                    emission.esi
-                ))
-            })?
-            .map_err(|err| RqError::Coding(err.to_string()))?;
-        encoded.symbol().clone()
+        let encoder = match repair_encoder {
+            Some(encoder) => encoder,
+            None => {
+                let pipeline = EncodingPipeline::new(
+                    crate::config::EncodingConfig {
+                        repair_overhead: config.repair_overhead,
+                        max_block_size: config.max_block_size,
+                        symbol_size: config.symbol_size,
+                        encoding_parallelism: 1,
+                        decoding_parallelism: 1,
+                    },
+                    SymbolPool::new(PoolConfig::default()),
+                );
+                let built = pipeline
+                    .single_block_repair_encoder(
+                        emission.geometry.object_id,
+                        emission.geometry.source_block_number,
+                        block_bytes,
+                    )
+                    .map_err(|err| RqError::Coding(err.to_string()))?;
+                repair_encoder.insert(built)
+            }
+        };
+        encoder
+            .emit_repair(emission.esi)
+            .map_err(|err| RqError::Coding(err.to_string()))?
     };
 
     if symbol.id() != emission.symbol_id() || symbol.kind() != emission.symbol_kind() {

@@ -3348,8 +3348,14 @@ async fn donate_bonded_control_path_with_limiter(
                 max: u64::try_from(usize::MAX).unwrap_or(u64::MAX),
             })?;
         let block_bytes = read_source_range(&entry_path, block_start, block_len).await?;
+        let mut repair_encoder = None;
         for emission in block.iter_symbol_emissions(schedule.donor_index) {
-            let symbol = encode_bonded_donor_emission(emission, &block_bytes, &config)?;
+            let symbol = encode_bonded_donor_emission_with_cache(
+                emission,
+                &block_bytes,
+                &config,
+                &mut repair_encoder,
+            )?;
             let before = symbols_sent;
             send_bonded_control_datagram(
                 cx,
@@ -3606,8 +3612,14 @@ async fn bonded_donor_execute_need_more_on(
             block.source_esis.len(),
             block.repair_windows
         );
+        let mut repair_encoder = None;
         for emission in emissions {
-            let symbol = encode_bonded_donor_emission(emission, &block_bytes, config)?;
+            let symbol = encode_bonded_donor_emission_with_cache(
+                emission,
+                &block_bytes,
+                config,
+                &mut repair_encoder,
+            )?;
             if let Some(control) = control.as_deref_mut() {
                 send_bonded_control_datagram(
                     cx,

@@ -12518,11 +12518,10 @@ async fn run_receiver_session_inner(
             }
         };
         if request_mode == super::DeltaWireMode::DeltaChunks {
-            link.conn.configure_stream_recv_window(
-                cx,
-                control.stream,
-                super::delta_chunks::STREAM_WINDOW_BYTES,
-            )?;
+            let delta_window =
+                source_stream_recv_window.unwrap_or(super::delta_chunks::STREAM_WINDOW_BYTES);
+            link.conn
+                .configure_stream_recv_window(cx, control.stream, delta_window)?;
         }
         let request_frame = super::json_frame(FrameType::ObjectRequest, &request)?;
         control.send(cx, &mut link.conn, &request_frame)?;
