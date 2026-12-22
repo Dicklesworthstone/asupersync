@@ -20,6 +20,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
+source "${SCRIPT_DIR}/count_matches.sh"
 OUTPUT_DIR="${PROJECT_ROOT}/target/e2e-results/distributed"
 TIMESTAMP="$(date +%Y%m%d_%H%M%S)"
 RUN_STARTED_TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -169,10 +170,10 @@ fi
 echo ""
 echo ">>> [5/5] Collecting artifacts..."
 
-E2E_PASSED=$(grep -c "^test .* ok$" "$LOG_FILE" 2>/dev/null || echo "0")
-E2E_FAILED=$(grep -c "^test .* FAILED$" "$LOG_FILE" 2>/dev/null || echo "0")
-INV_PASSED=$(grep -c "^test .* ok$" "$INVARIANT_LOG" 2>/dev/null || echo "0")
-INV_FAILED=$(grep -c "^test .* FAILED$" "$INVARIANT_LOG" 2>/dev/null || echo "0")
+E2E_PASSED="$(count_matches "^test .* ok$" "$LOG_FILE")"
+E2E_FAILED="$(count_matches "^test .* FAILED$" "$LOG_FILE")"
+INV_PASSED="$(count_matches "^test .* ok$" "$INVARIANT_LOG")"
+INV_FAILED="$(count_matches "^test .* FAILED$" "$INVARIANT_LOG")"
 
 TOTAL_PASSED=$((E2E_PASSED + INV_PASSED))
 TOTAL_FAILED=$((E2E_FAILED + INV_FAILED))
@@ -211,6 +212,8 @@ cat > "${SUMMARY_FILE}" << ENDJSON
     "e2e": { "passed": ${E2E_PASSED}, "failed": ${E2E_FAILED}, "exit_code": ${TEST_RESULT} },
     "invariants": { "passed": ${INV_PASSED}, "failed": ${INV_FAILED}, "exit_code": ${INVARIANT_RESULT} }
   },
+  "tests_passed": ${TOTAL_PASSED},
+  "tests_failed": ${TOTAL_FAILED},
   "total_passed": ${TOTAL_PASSED},
   "total_failed": ${TOTAL_FAILED},
   "pattern_failures": ${PATTERN_FAILURES},

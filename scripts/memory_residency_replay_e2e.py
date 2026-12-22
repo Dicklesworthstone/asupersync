@@ -189,6 +189,8 @@ def emit_artifacts(contract: dict[str, Any], output_root: Path, run_id: str, gen
         "operator_report": str(operator_report_file),
         "scenario_count": len(events),
         "failed_count": len(errors),
+        "tests_passed": 0 if errors else len(events),
+        "tests_failed": len(errors),
         "proof_lane_command": contract["proof_lane"]["command"],
         "copy_paste_rch_command": contract["failure_contract"]["copy_paste_rch_command"],
         "no_claim_boundaries": contract["no_claim_boundaries"],

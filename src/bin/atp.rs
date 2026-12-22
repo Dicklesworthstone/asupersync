@@ -12,9 +12,8 @@
 //!   sockets with a reliable TCP control plane
 //!   (`asupersync::net::atp::transport_rq`). Built to saturate a lossy,
 //!   high-latency path and tolerate packet loss without head-of-line blocking.
-//! - `--transport quic`: ATP over QUIC/TLS-1.3. `atp-cli` bundles `tls-core`
-//!   and native roots without forcing `ring`; enable `tls-ring` (or `tls`)
-//!   for host CLI builds with the built-in ring crypto provider.
+//! - `--transport quic`: ATP over QUIC/TLS-1.3. `atp-cli` bundles `tls` with
+//!   the ring crypto provider, and native roots.
 //! - `--transport auto`: sender-side selection that tries authenticated,
 //!   encrypted QUIC and records failed attempts in the JSON report. Unencrypted
 //!   RQ/TCP join the ladder only with the explicit
@@ -35,6 +34,11 @@
 // The shared live command includes scope-owned checkpoint/recovery futures,
 // with the same trait-proof depth as the standalone atpd-live executable.
 #![recursion_limit = "256"]
+
+// Without a linked provider the build would succeed and every QUIC and live
+// transfer would fail at run time.
+#[cfg(not(feature = "tls-ring"))]
+compile_error!("the `atp` binary needs a linked TLS crypto provider: build it with `atp-cli`");
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -1785,21 +1789,7 @@ fn format_quic_tls_config_error(
     role: &str,
     err: &asupersync::net::quic_native::tls::QuicTlsError,
 ) -> String {
-    match err {
-        asupersync::net::quic_native::tls::QuicTlsError::CryptoProviderFailure {
-            code:
-                "client_crypto_provider_unavailable"
-                | "server_crypto_provider_unavailable"
-                | "crypto_provider_unavailable",
-            ..
-        } => format!(
-            "build QUIC {role} TLS config: no rustls crypto provider available — this `atp` binary \
-             was built with `tls-core` without a linked crypto provider; rebuild with \
-             `--features atp-cli,tls-ring` (or `--features atp-cli,tls`) for host CLI QUIC/TLS, \
-             or supply/install a rustls CryptoProvider via `tls-core` ({err:?})"
-        ),
-        _ => format!("build QUIC {role} TLS config: {err:?}"),
-    }
+    format!("build QUIC {role} TLS config: {err:?}")
 }
 
 #[cfg(feature = "tls")]
@@ -14682,7 +14672,7 @@ YuX2YYZ2gAU6aNU/up/PediXcN5u\n\
         assert_eq!(default_server_name("receiver.example"), "receiver.example");
     }
 
-    #[cfg(feature = "tls-ring")]
+    #[cfg(feature = "tls")]
     #[test]
     fn quic_cli_client_config_builds_with_pinned_leaf_ca_pem() {
         use asupersync::net::quic_native::handshake_driver::ATP_QUIC_ALPN;
@@ -14696,7 +14686,7 @@ YuX2YYZ2gAU6aNU/up/PediXcN5u\n\
         assert_eq!(config.alpn_protocols, vec![ATP_QUIC_ALPN.to_vec()]);
     }
 
-    #[cfg(feature = "tls-ring")]
+    #[cfg(feature = "tls")]
     #[test]
     fn quic_cli_client_config_accepts_unpinned_trust_roots() {
         use asupersync::net::quic_native::handshake_driver::ATP_QUIC_ALPN;
@@ -14708,7 +14698,7 @@ YuX2YYZ2gAU6aNU/up/PediXcN5u\n\
         assert_eq!(config.alpn_protocols, vec![ATP_QUIC_ALPN.to_vec()]);
     }
 
-    #[cfg(feature = "tls-ring")]
+    #[cfg(feature = "tls")]
     #[test]
     fn quic_cli_native_roots_tolerate_malformed_entries_but_require_one_valid_anchor() {
         use asupersync::net::quic_native::handshake_driver::ATP_QUIC_ALPN;
@@ -14734,38 +14724,14 @@ YuX2YYZ2gAU6aNU/up/PediXcN5u\n\
         ));
     }
 
-    #[cfg(all(feature = "tls", not(feature = "tls-ring")))]
-    #[test]
-    fn quic_cli_client_config_fails_closed_when_no_provider_is_linked_or_installed() {
-        use asupersync::net::quic_native::handshake_driver::ATP_QUIC_ALPN;
-        use asupersync::net::quic_native::tls::QuicTlsError;
-
-        let cert = parse_quic_pinned_leaf_cert();
-        let error = quic_cli_client_config(vec![cert], Vec::new(), vec![ATP_QUIC_ALPN.to_vec()])
-            .expect_err("tls-core atp-cli build without a provider must fail closed");
-        assert!(matches!(
-            error,
-            QuicTlsError::CryptoProviderFailure {
-                code: "client_crypto_provider_unavailable",
-                ..
-            }
-        ));
-        let formatted = format_quic_tls_config_error("client", &error);
-        assert!(
-            formatted.contains("--features atp-cli,tls-ring")
-                && formatted.contains("CryptoProvider"),
-            "missing-provider message must be actionable: {formatted}"
-        );
-    }
-
     #[cfg(feature = "tls")]
     #[test]
-    fn format_quic_tls_config_error_explains_missing_provider_recovery() {
+    fn format_quic_tls_config_error_names_the_role_and_the_cause() {
         use asupersync::net::quic_native::tls::QuicTlsError;
 
         for (role, code) in [
-            ("client", "client_crypto_provider_unavailable"),
-            ("server", "server_crypto_provider_unavailable"),
+            ("client", "client_no_valid_native_roots"),
+            ("server", "server_single_cert"),
         ] {
             let err = QuicTlsError::CryptoProviderFailure {
                 provider: "rustls-quic-handshake",
@@ -14773,14 +14739,7 @@ YuX2YYZ2gAU6aNU/up/PediXcN5u\n\
             };
             let msg = format_quic_tls_config_error(role, &err);
             assert!(msg.contains(role), "missing role in: {msg}");
-            assert!(
-                msg.contains("--features atp-cli,tls-ring"),
-                "missing rebuild guidance in: {msg}"
-            );
-            assert!(
-                msg.contains("CryptoProvider"),
-                "missing tls-core guidance in: {msg}"
-            );
+            assert!(msg.contains(code), "missing cause in: {msg}");
         }
     }
 

@@ -407,6 +407,19 @@ Trace/replay artifacts follow one explicit lifecycle contract for local and CI w
     - `WASM_FAULT_MATRIX_MODE=reduced` (default gate profile)
     - `WASM_FAULT_MATRIX_MODE=full` (expanded network-fault matrix)
 
+When a suite passes:
+- It exits 0, and its `summary.json` has `"status": "passed"` and a
+  `tests_passed` number above 0. A filter that matches no test is a failure.
+- Only a summary written by this run counts. An older one is reported as
+  `summary_of_an_earlier_run` and the run exits 2.
+- A suite script that is missing or not executable is a failure, not a skip.
+- Some registered suites are too long for a run without `--suite`. `--list`
+  names them with the reason; `--suite <suite>` runs them. `--verify-matrix`
+  fails when a registered suite is in neither list.
+- Shell scripts count log lines with `count_matches` from
+  `scripts/count_matches.sh`. `grep -c ... || echo 0` prints two numbers when
+  nothing matches, which breaks the summary of a green run.
+
 CI privacy constraints (release blocking):
 - CI redaction modes are restricted to `metadata_only` or `strict`
 - `none` is local-only and treated as policy violation in CI

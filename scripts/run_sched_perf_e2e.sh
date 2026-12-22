@@ -258,13 +258,21 @@ try:
         rows = [json.loads(l) for l in f if l.strip()]
 except FileNotFoundError:
     pass
+ended = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 doc = {
     "schema_version": schema,
     "suite_id": suite,
     "scenario_id": scenario,
+    "seed": "unused",
     "started_ts": started,
-    "finished_ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "ended_ts": ended,
+    "finished_ts": ended,
+    "status": verdict,
     "verdict": verdict,
+    "repro_command": repro,
+    "artifact_path": summary,
+    "tests_passed": sum(1 for row in rows if row["status"] == "passed"),
+    "tests_failed": sum(1 for row in rows if row["status"] == "failed"),
     "stages": rows,
     "repro": repro,
     "bead": "asupersync-sched-hot-path-perf-bt4y5f.8",
@@ -274,5 +282,6 @@ with open(summary, "w", encoding="utf-8") as f:
     f.write("\n")
 PY
 jq -e '.verdict' "$SUMMARY" >/dev/null || { log "summary.json failed jq validation"; exit 9; }
+echo "Summary: $SUMMARY"
 log "sched-perf e2e $VERDICT → $SUMMARY"
 [ "$VERDICT" = "passed" ]

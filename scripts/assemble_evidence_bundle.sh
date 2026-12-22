@@ -26,6 +26,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+source "$SCRIPT_DIR/count_matches.sh"
 BUNDLE_DIR="$PROJECT_ROOT/target/evidence-bundle"
 VERIFICATION_DIR="$PROJECT_ROOT/target/semantic-verification"
 JSON_OUTPUT=false
@@ -393,7 +394,7 @@ else
 fi
 
 # Check 2: DOC-GAP annotations in source
-DOC_GAP_COUNT=$(grep -rn 'DOC-GAP\|rule\.\|inv\.' "$PROJECT_ROOT/src/" --include='*.rs' 2>/dev/null | grep -c 'rule-id\|DOC-GAP\|inv\.\|rule\.' || echo 0)
+DOC_GAP_COUNT="$({ grep -rn 'DOC-GAP\|rule\.\|inv\.' "$PROJECT_ROOT/src/" --include='*.rs' 2>/dev/null || true; } | count_matches 'rule-id\|DOC-GAP\|inv\.\|rule\.')"
 if [ "$DOC_GAP_COUNT" -ge 7 ]; then
   gate_check G4 "doc_gap_annotations" "PASS"
 else

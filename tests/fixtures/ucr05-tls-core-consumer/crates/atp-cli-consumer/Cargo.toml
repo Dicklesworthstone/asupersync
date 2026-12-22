@@ -5,4 +5,4 @@ edition = "2024"
 publish = false
 
 [dependencies]
-asupersync = { path = "../../../../..", default-features = false, features = ["atp-cli"] }
+asupersync = { path = "../../../../..", default-features = false, features = ["atp-cli-core"] }

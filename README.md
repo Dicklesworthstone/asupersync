@@ -2986,6 +2986,7 @@ Asupersync is feature-light by default; the lab runtime is available without fla
 | `http2-streaming` | Live HTTP/2 request ingress with bounded body queues and consumption-based receive credit | No |
 | `compression` | HTTP response compression (gzip, deflate, Brotli) | No |
 | `atp-cli` | The standalone `atp` file-transfer binary (bundles `tls`) | No |
+| `atp-cli-core` | The library side of `atp-cli` without a crypto provider, for embedders that bring their own (`tls-core`); does not build the binary | No |
 | `atpd-daemon` | The unpublished `atpd` ATP daemon binary (`cli`) | No |
 | `tailscale-path-provider` | ATP Tailscale candidate-provider integration points; no Tailscale dependency | No |
 | `messaging-fabric` | Reserved name for the native FABRIC messaging lane; its module wiring is not fully gated yet | No |

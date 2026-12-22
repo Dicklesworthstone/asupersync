@@ -62,6 +62,7 @@
   "sparse_feature_profiles": [
     {"profile_id":"default-nightly","feature_id":"default","default_features":true,"requested_features":[],"command_template_id":"nightly-default-lib-check","outcome":"RERUN_REQUIRED"},
     {"profile_id":"sparse-atp-cli","feature_id":"atp-cli","default_features":false,"requested_features":["atp-cli"],"command_template_id":"nightly-sparse-lib-check","outcome":"RERUN_REQUIRED"},
+    {"profile_id":"sparse-atp-cli-core","feature_id":"atp-cli-core","default_features":false,"requested_features":["atp-cli-core"],"command_template_id":"nightly-sparse-lib-check","outcome":"RERUN_REQUIRED"},
     {"profile_id":"sparse-atpd-daemon","feature_id":"atpd-daemon","default_features":false,"requested_features":["atpd-daemon"],"command_template_id":"nightly-sparse-lib-check","outcome":"RERUN_REQUIRED"},
     {"profile_id":"sparse-benchmark-adapters","feature_id":"benchmark-adapters","default_features":false,"requested_features":["benchmark-adapters"],"command_template_id":"nightly-sparse-lib-check","outcome":"RERUN_REQUIRED"},
     {"profile_id":"sparse-browser-io","feature_id":"browser-io","default_features":false,"requested_features":["browser-io"],"command_template_id":"nightly-sparse-lib-check","outcome":"RERUN_REQUIRED"},

@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+source scripts/count_matches.sh
+
 echo "═══════════════════════════════════════════════════════════════"
 echo "          Cancel Attribution Test Suite                        "
 echo "═══════════════════════════════════════════════════════════════"
@@ -102,7 +105,12 @@ run_test() {
             echo "  ✗ ${name}: RCH LOCAL FALLBACK" >> "$SUMMARY_TEXT_FILE"
             return 86
         fi
-        local passed=$(grep -c "test .* ok" "$log_file" || true)
+        local passed
+        passed="$(count_matches "^test .* ok$" "$log_file")"
+        if [[ "$passed" -eq 0 ]]; then
+            echo "  ✗ ${name}: FAILED (no test matches ${pattern})" >> "$SUMMARY_TEXT_FILE"
+            return 1
+        fi
         echo "  ✓ ${name}: PASSED ($passed tests)" >> "$SUMMARY_TEXT_FILE"
         return 0
     else
@@ -110,7 +118,8 @@ run_test() {
             echo "  ✗ ${name}: RCH LOCAL FALLBACK" >> "$SUMMARY_TEXT_FILE"
             return 86
         fi
-        local failed=$(grep -c "test .* FAILED" "$log_file" || true)
+        local failed
+        failed="$(count_matches "^test .* FAILED$" "$log_file")"
         echo "  ✗ ${name}: FAILED ($failed failures)" >> "$SUMMARY_TEXT_FILE"
         return 1
     fi
@@ -120,36 +129,36 @@ FAILURES=0
 
 echo ""
 echo "▶ Running CancelReason construction tests..."
-run_test "cancel_reason_construction" "cancel_reason_basic_construction" || ((FAILURES++))
-run_test "cancel_reason_builder" "cancel_reason_builder_methods" || ((FAILURES++))
+run_test "cancel_reason_construction" "cancel_reason_basic_construction" || ((++FAILURES))
+run_test "cancel_reason_builder" "cancel_reason_builder_methods" || ((++FAILURES))
 
 echo ""
 echo "▶ Running cause chain tests..."
-run_test "cause_chain_construction" "cancel_reason_cause_chain_construction" || ((FAILURES++))
-run_test "root_cause" "cancel_reason_root_cause" || ((FAILURES++))
-run_test "any_cause_is" "cancel_reason_any_cause_is" || ((FAILURES++))
+run_test "cause_chain_construction" "cancel_reason_cause_chain_construction" || ((++FAILURES))
+run_test "root_cause" "cancel_reason_root_cause" || ((++FAILURES))
+run_test "any_cause_is" "cancel_reason_any_cause_is" || ((++FAILURES))
 
 echo ""
 echo "▶ Running CancelKind tests..."
-run_test "cancel_kind_variants" "cancel_kind_all_variants_constructible" || ((FAILURES++))
-run_test "cancel_kind_eq_hash" "cancel_kind_eq_and_hash" || ((FAILURES++))
+run_test "cancel_kind_variants" "cancel_kind_all_variants_constructible" || ((++FAILURES))
+run_test "cancel_kind_eq_hash" "cancel_kind_eq_and_hash" || ((++FAILURES))
 
 echo ""
 echo "▶ Running Cx API tests..."
-run_test "cx_cancel_with" "cx_cancel_with_stores_reason" || ((FAILURES++))
-run_test "cx_cancel_with_no_msg" "cx_cancel_with_no_message" || ((FAILURES++))
-run_test "cx_cancel_chain" "cx_cancel_chain_api" || ((FAILURES++))
-run_test "cx_root_cancel_cause" "cx_root_cancel_cause_api" || ((FAILURES++))
-run_test "cx_cancelled_by" "cx_cancelled_by_api" || ((FAILURES++))
-run_test "cx_any_cause_is" "cx_any_cause_is_api" || ((FAILURES++))
-run_test "cx_cancel_fast" "cx_cancel_fast_api" || ((FAILURES++))
+run_test "cx_cancel_with" "cx_cancel_with_stores_reason" || ((++FAILURES))
+run_test "cx_cancel_with_no_msg" "cx_cancel_with_no_message" || ((++FAILURES))
+run_test "cx_cancel_chain" "cx_cancel_chain_api" || ((++FAILURES))
+run_test "cx_root_cancel_cause" "cx_root_cancel_cause_api" || ((++FAILURES))
+run_test "cx_cancelled_by" "cx_cancelled_by_api" || ((++FAILURES))
+run_test "cx_any_cause_is" "cx_any_cause_is_api" || ((++FAILURES))
+run_test "cx_cancel_fast" "cx_cancel_fast_api" || ((++FAILURES))
 
 echo ""
 echo "▶ Running E2E tests..."
-run_test "e2e_debugging_workflow" "e2e_debugging_workflow" || ((FAILURES++))
-run_test "e2e_metrics_collection" "e2e_metrics_collection" || ((FAILURES++))
-run_test "e2e_severity_handling" "e2e_severity_based_handling" || ((FAILURES++))
-run_test "integration_handler_usage" "integration_realistic_handler_usage" || ((FAILURES++))
+run_test "e2e_debugging_workflow" "e2e_debugging_workflow" || ((++FAILURES))
+run_test "e2e_metrics_collection" "e2e_metrics_collection" || ((++FAILURES))
+run_test "e2e_severity_handling" "e2e_severity_based_handling" || ((++FAILURES))
+run_test "integration_handler_usage" "integration_realistic_handler_usage" || ((++FAILURES))
 
 echo ""
 echo "═══════════════════════════════════════════════════════════════"

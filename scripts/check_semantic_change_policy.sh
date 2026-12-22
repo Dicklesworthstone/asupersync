@@ -21,6 +21,8 @@
 
 set -uo pipefail
 
+source "$(dirname "${BASH_SOURCE[0]}")/count_matches.sh"
+
 BASE_REF="${1:-main}"
 FAIL_COUNT=0
 WARN_COUNT=0
@@ -186,7 +188,7 @@ fi
 
 if $VMATRIX_CHANGED; then
     # Verify all 47 rule IDs still appear
-    VMATRIX_RULES="$(grep -cP '`(rule|inv|def|prog|comb|law)\.' docs/semantic_verification_matrix.md 2>/dev/null || echo 0)"
+    VMATRIX_RULES="$(count_matches -E '`(rule|inv|def|prog|comb|law)\.' docs/semantic_verification_matrix.md)"
     if [ "$VMATRIX_RULES" -lt 47 ]; then
         log_fail "Verification matrix has fewer than 47 rule entries ($VMATRIX_RULES found)"
     else

@@ -6,6 +6,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
+source "${SCRIPT_DIR}/count_matches.sh"
 VALIDATION_LOG="${PROJECT_ROOT}/artifacts/atp_governance_validation_$(date +%Y%m%d_%H%M%S).log"
 
 # Color codes
@@ -133,8 +134,9 @@ validate_proof_lane_manifest() {
     fi
 
     # Check for executable commands
-    local commands_with_rch=$(grep -c "rch exec" "$manifest_file" || echo "0")
-    local commands_with_scripts=$(grep -c "scripts/" "$manifest_file" || echo "0")
+    local commands_with_rch commands_with_scripts
+    commands_with_rch="$(count_matches "rch exec" "$manifest_file")"
+    commands_with_scripts="$(count_matches "scripts/" "$manifest_file")"
     local total_commands=$((commands_with_rch + commands_with_scripts))
 
     if [[ $total_commands -gt 10 ]]; then

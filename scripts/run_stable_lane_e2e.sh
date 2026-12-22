@@ -16,6 +16,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
+source "${SCRIPT_DIR}/count_matches.sh"
 TIMESTAMP="$(date +%Y%m%d_%H%M%S)"
 GENERATED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 RUN_ID="${STABLE_RUST_LANE_RUN_ID:-${TIMESTAMP}}"
@@ -204,6 +205,7 @@ if [[ "$overall_status" == "passed" ]]; then
 fi
 
 ended_at="$(utc_now)"
+unit_log="${OUTPUT_DIR}/${STAGE_IDS[3]}.log"
 
 cat > "$SUMMARY_JSON" <<EOF_SUMMARY
 {
@@ -221,6 +223,8 @@ cat > "$SUMMARY_JSON" <<EOF_SUMMARY
   "toolchain": "${STABLE_TOOLCHAIN}",
   "feature_subset": "--no-default-features --features proc-macros; default features (check)",
   "failed_stage": "${failed_stage}",
+  "tests_passed": $(count_matches "^test .* ok$" "$unit_log"),
+  "tests_failed": $(count_matches "^test .* FAILED$" "$unit_log"),
   "events_ndjson": "${EVENTS_NDJSON}"
 }
 EOF_SUMMARY

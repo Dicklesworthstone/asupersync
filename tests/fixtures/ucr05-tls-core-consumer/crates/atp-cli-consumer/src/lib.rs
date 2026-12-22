@@ -1,14 +1,14 @@
-//! Standalone native consumer enabling `asupersync/atp-cli` without `tls-ring`.
+//! Standalone native consumer enabling `asupersync/atp-cli-core` without `tls-ring`.
 //!
-//! Proves that enabling `atp-cli` in the same dependency graph as `tls-core`
-//! no longer pulls `ring` into the build closure and fails closed until a
+//! Proves that enabling `atp-cli-core` in the same dependency graph as
+//! `tls-core` keeps `ring` out of the build closure and fails closed until a
 //! caller injects or installs a rustls `CryptoProvider`.
 
 #![forbid(unsafe_code)]
 
 use asupersync::tls::{TlsError, resolve_crypto_provider};
 
-/// Verify that `atp-cli` links no built-in crypto provider when `tls-ring` is absent.
+/// Verify that `atp-cli-core` links no built-in crypto provider when `tls-ring` is absent.
 pub fn assert_ring_free_before_default_provider() -> Result<(), String> {
     match resolve_crypto_provider(None) {
         Err(TlsError::Configuration(message))
@@ -19,7 +19,7 @@ pub fn assert_ring_free_before_default_provider() -> Result<(), String> {
             Ok(())
         }
         other => Err(format!(
-            "atp-cli consumer unexpectedly resolved a linked crypto provider without tls-ring: {other:?}"
+            "atp-cli-core consumer unexpectedly resolved a linked crypto provider without tls-ring: {other:?}"
         )),
     }
 }
