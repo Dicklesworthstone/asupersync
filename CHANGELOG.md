@@ -17,6 +17,18 @@ artifacts.
 
 ## Version Timeline
 
+- **Unreleased (post-v0.7.0)**:
+  - **Database error classification & retry semantics (`asupersync-bi2462.225`)**:
+    PostgreSQL operator-intervention shutdown codes `57P01` (`admin_shutdown`),
+    `57P02` (`crash_shutdown`), and `57P03` (`cannot_connect_now`) — explicitly
+    excluding `57014` (`query_canceled`) — and MySQL error `1053`
+    (`ER_SERVER_SHUTDOWN`) now return `true` for both `is_connection_error()`
+    and `is_transient()`. Callers' retry loops checking `is_transient()` /
+    `is_retryable()` will now retry these shutdown errors; transaction retry
+    helpers (`with_pg_transaction_retry*`) now retry PostgreSQL deadlocks
+    (`40P01`) alongside serialization failures (`40001`) under
+    `TransactionReplaySafety`, while continuing never to replay unknown-outcome
+    connection errors.
 - **v0.7.0 Release (2026-11-21)**: 415+ commits since `v0.6.2`. Adds scoped
   native gRPC unary requests, callable gRPC reflection, HTTP/3 owned duplex
   CONNECT tunnels, ATP v2 graph/manifest commitments, browser-core

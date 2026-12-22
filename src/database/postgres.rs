@@ -223,23 +223,31 @@ impl PgError {
 
     /// Returns `true` if this is a connection-level error.
     ///
-    /// Includes I/O errors, connection closed, TLS failures, and
-    /// SQLSTATE class `08` (connection exception).
+    /// Includes I/O errors, connection closed, TLS failures,
+    /// SQLSTATE class `08` (connection exception), and PostgreSQL shutdown
+    /// codes `57P01` (`admin_shutdown`), `57P02` (`crash_shutdown`), and
+    /// `57P03` (`cannot_connect_now`). Does not match `57014` (`query_canceled`).
     #[must_use]
     pub fn is_connection_error(&self) -> bool {
         matches!(
             self,
             Self::Io(_) | Self::ConnectionClosed | Self::TlsRequired | Self::Tls(_)
         ) || self.sqlstate_class() == Some(*b"08")
+            || matches!(self.code(), Some("57P01" | "57P02" | "57P03"))
     }
 
     /// Returns `true` if this error is transient and may succeed on retry.
     ///
     /// Transient errors include serialization failures, deadlocks,
-    /// connection exceptions (class `08`), and insufficient resources (class `53`).
+    /// connection exceptions (class `08`), insufficient resources (class `53`),
+    /// and PostgreSQL shutdown codes `57P01`, `57P02`, and `57P03` (excluding
+    /// `57014` `query_canceled`).
     #[must_use]
     pub fn is_transient(&self) -> bool {
         if matches!(self, Self::Io(_) | Self::ConnectionClosed) {
+            return true;
+        }
+        if matches!(self.code(), Some("57P01" | "57P02" | "57P03")) {
             return true;
         }
         matches!(
@@ -4156,6 +4164,10 @@ struct PgConnectionInner {
     /// first runs `DISCARD ALL`, so the previous borrower's session state
     /// cannot reach the next one.
     pending_session_reset: bool,
+    /// Timestamp of the last completed server exchange (connect, query,
+    /// reset, or sync ping), used by [`PgConnectionManager::is_valid`] to
+    /// decide when an idle connection exceeds the ping threshold.
+    last_exchange_at: crate::types::Time,
 }
 
 /// The socket a host names when it is an absolute path: libpq's
@@ -5752,6 +5764,7 @@ impl PgConnection {
                 statement_timeout_uncertain: false,
                 statement_timeout_set_in_block: false,
                 pending_session_reset: false,
+                last_exchange_at: cx.now(),
             },
         };
 
@@ -9222,6 +9235,7 @@ impl PgConnection {
                         let body = std::mem::take(&mut frame.body);
                         frame.header_read = 0;
                         frame.body_read = 0;
+                        inner.last_exchange_at = cx.now();
                         return Poll::Ready(Ok((msg_type, body)));
                     }
                     &mut frame.body[frame.body_read..]
@@ -11229,8 +11243,7 @@ impl Drop for PgTransaction<'_> {
         // An acknowledged idle session owes no new rollback. Preserve any
         // existing debt and independent discard reason, and keep uncertain
         // exchanges quarantined even when their last known status was idle.
-        if !self.finished
-            && (self.conn.inner.closed || self.conn.inner.transaction_status != b'I')
+        if !self.finished && (self.conn.inner.closed || self.conn.inner.transaction_status != b'I')
         {
             self.poison_for_rollback();
         }
@@ -11356,12 +11369,247 @@ mod hex {
 /// the structurally-correct shape per the documented contract at
 /// `pool.rs::ConnectionManager::release_check` and the asupersync
 /// "no obligation leaks" invariant.
+const DEFAULT_PG_IDLE_PING_THRESHOLD: std::time::Duration = std::time::Duration::from_secs(30);
+const DEFAULT_PG_IDLE_PING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+impl PgConnection {
+    /// Non-blocking check of an idle PostgreSQL socket for EOF, socket error,
+    /// or unsolicited fatal server `ErrorResponse`. Preserves asynchronous
+    /// notices (`N`), notifications (`A`), and `ParameterStatus` (`S`).
+    async fn probe_idle_socket(&mut self, cx: &Cx) -> bool {
+        const MAX_IDLE_FRAMES: usize = 64;
+        std::future::poll_fn(|task_cx| {
+            if cx.checkpoint().is_err() {
+                return Poll::Ready(false);
+            }
+            for _ in 0..MAX_IDLE_FRAMES {
+                let maybe_frame = {
+                    let inner = &mut self.inner;
+                    let frame = &mut inner.backend_frame;
+                    let reading_header = frame.header_read < frame.header.len();
+                    let target = if reading_header {
+                        &mut frame.header[frame.header_read..]
+                    } else {
+                        let body_len = match backend_message_body_len(i32::from_be_bytes([
+                            frame.header[1],
+                            frame.header[2],
+                            frame.header[3],
+                            frame.header[4],
+                        ])) {
+                            Ok(len) => len,
+                            Err(_) => return Poll::Ready(false),
+                        };
+                        if body_len > MAX_BACKEND_MESSAGE_LEN as usize - 4 {
+                            return Poll::Ready(false);
+                        }
+                        frame.body.resize(body_len, 0);
+                        if frame.body_read == body_len {
+                            let msg_type = frame.header[0];
+                            let body = std::mem::take(&mut frame.body);
+                            frame.header_read = 0;
+                            frame.body_read = 0;
+                            inner.last_exchange_at = cx.now();
+                            return Poll::Ready(
+                                // Will be handled via loop below — unreachable here
+                                // because we only reach resize when header just finished
+                                // or body_read < body_len.
+                                self.handle_idle_frame(msg_type, &body),
+                            );
+                        }
+                        &mut frame.body[frame.body_read..]
+                    };
+                    let mut read_buf = ReadBuf::new(target);
+                    match Pin::new(&mut inner.stream).poll_read(task_cx, &mut read_buf) {
+                        Poll::Pending => {
+                            // If a fatal ErrorResponse header is already buffered, discard now.
+                            if frame.header_read > 0 && frame.header[0] == b'E' {
+                                inner.closed = true;
+                                let _ = inner.stream.shutdown(std::net::Shutdown::Both);
+                                return Poll::Ready(false);
+                            }
+                            return Poll::Ready(true);
+                        }
+                        Poll::Ready(Err(_)) => {
+                            inner.closed = true;
+                            let _ = inner.stream.shutdown(std::net::Shutdown::Both);
+                            return Poll::Ready(false);
+                        }
+                        Poll::Ready(Ok(())) => {
+                            let read = read_buf.filled().len();
+                            if read == 0 {
+                                inner.closed = true;
+                                let _ = inner.stream.shutdown(std::net::Shutdown::Both);
+                                return Poll::Ready(false);
+                            }
+                            if reading_header {
+                                frame.header_read += read;
+                                if frame.header_read == frame.header.len() {
+                                    let body_len =
+                                        match backend_message_body_len(i32::from_be_bytes([
+                                            frame.header[1],
+                                            frame.header[2],
+                                            frame.header[3],
+                                            frame.header[4],
+                                        ])) {
+                                            Ok(len) => len,
+                                            Err(_) => {
+                                                inner.closed = true;
+                                                let _ =
+                                                    inner.stream.shutdown(std::net::Shutdown::Both);
+                                                return Poll::Ready(false);
+                                            }
+                                        };
+                                    if body_len == 0 {
+                                        let msg_type = frame.header[0];
+                                        frame.header_read = 0;
+                                        frame.body_read = 0;
+                                        inner.last_exchange_at = cx.now();
+                                        Some((msg_type, Vec::new()))
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                frame.body_read += read;
+                                if frame.body_read == frame.body.len() {
+                                    let msg_type = frame.header[0];
+                                    let body = std::mem::take(&mut frame.body);
+                                    frame.header_read = 0;
+                                    frame.body_read = 0;
+                                    inner.last_exchange_at = cx.now();
+                                    Some((msg_type, body))
+                                } else {
+                                    None
+                                }
+                            }
+                        }
+                    }
+                };
+                if let Some((msg_type, body)) = maybe_frame {
+                    if !self.handle_idle_frame(msg_type, &body) {
+                        return Poll::Ready(false);
+                    }
+                }
+            }
+            Poll::Ready(true)
+        })
+        .await
+    }
+
+    fn handle_idle_frame(&mut self, msg_type: u8, body: &[u8]) -> bool {
+        if msg_type == b'E' {
+            self.inner.closed = true;
+            let _ = self.inner.stream.shutdown(std::net::Shutdown::Both);
+            return false;
+        }
+        match self.handle_async_backend_message(msg_type, body) {
+            Ok(true) => true,
+            Ok(false) | Err(_) => {
+                self.inner.closed = true;
+                let _ = self.inner.stream.shutdown(std::net::Shutdown::Both);
+                false
+            }
+        }
+    }
+
+    /// Sends a PostgreSQL `Sync` (`['S', 0, 0, 0, 4]`) and waits for
+    /// `ReadyForQuery` (`'Z'`) under `timeout`. Any error, timeout, or
+    /// mid-ping cancellation poisons and shuts down the connection so the
+    /// pool discards it.
+    async fn sync_ping(&mut self, cx: &Cx, timeout: std::time::Duration) -> bool {
+        if cx.checkpoint().is_err() {
+            return false;
+        }
+        let deadline = cx.now() + timeout;
+        let mut sleeper = std::pin::pin!(cx.sleep_until_on_clock(deadline));
+        self.inner.closed = true;
+
+        let outcome: Result<(), PgError> = {
+            let mut ping_fut = std::pin::pin!(async {
+                const SYNC_MSG: [u8; 5] = [b'S', 0, 0, 0, 4];
+                self.write_all_cancellable(cx, &SYNC_MSG).await?;
+                loop {
+                    let (msg_type, data) = self
+                        .read_message_buffered(
+                            cx,
+                            MAX_BACKEND_MESSAGE_LEN as usize - 4,
+                            "sync ping",
+                        )
+                        .await?;
+                    match msg_type {
+                        b'Z' => {
+                            if data.len() != 1 {
+                                return Err(PgError::Protocol(
+                                    "invalid ReadyForQuery length".to_string(),
+                                ));
+                            }
+                            self.inner.transaction_status = data[0];
+                            if data[0] != b'I' {
+                                return Err(PgError::Protocol(format!(
+                                    "idle connection reported non-idle transaction status: {}",
+                                    data[0] as char
+                                )));
+                            }
+                            self.inner.closed = false;
+                            self.inner.last_exchange_at = cx.now();
+                            return Ok(());
+                        }
+                        b'E' => {
+                            return match self.parse_error_response(&data) {
+                                Ok(err) | Err(err) => Err(err),
+                            };
+                        }
+                        _ => match self.handle_async_backend_message(msg_type, &data) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                return Err(unexpected_backend_message("sync ping", msg_type));
+                            }
+                            Err(err) => return Err(err),
+                        },
+                    }
+                }
+            });
+
+            std::future::poll_fn(|task_cx| {
+                if cx.checkpoint().is_err() {
+                    return Poll::Ready(Err(cancelled_error(cx)));
+                }
+                if let Poll::Ready(res) = ping_fut.as_mut().poll(task_cx) {
+                    return Poll::Ready(res);
+                }
+                if sleeper.as_mut().poll_deadline(task_cx).is_ready() {
+                    return Poll::Ready(Err(PgError::Io(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "idle connection sync ping timed out",
+                    ))));
+                }
+                Poll::Pending
+            })
+            .await
+        };
+
+        if outcome.is_err() {
+            self.inner.closed = true;
+            let _ = self.inner.stream.shutdown(std::net::Shutdown::Both);
+            false
+        } else {
+            true
+        }
+    }
+}
+
 pub struct PgConnectionManager {
     /// Options used to mint each new connection.
     options: PgConnectOptions,
     tls_options: PgTlsOptions,
     /// Whether a returned connection runs `DISCARD ALL` before its next use.
     reset_session_on_return: bool,
+    /// Idle age after which `is_valid` issues a PostgreSQL `Sync` round trip.
+    idle_ping_threshold: std::time::Duration,
+    /// Upper bound on an idle `Sync` ping before discarding the connection.
+    ping_timeout: std::time::Duration,
 }
 
 impl fmt::Debug for PgConnectionManager {
@@ -11370,6 +11618,8 @@ impl fmt::Debug for PgConnectionManager {
             .field("options", &self.options)
             .field("tls_options", &self.tls_options)
             .field("reset_session_on_return", &self.reset_session_on_return)
+            .field("idle_ping_threshold", &self.idle_ping_threshold)
+            .field("ping_timeout", &self.ping_timeout)
             .finish()
     }
 }
@@ -11382,7 +11632,28 @@ impl PgConnectionManager {
             options,
             tls_options: PgTlsOptions::default(),
             reset_session_on_return: false,
+            idle_ping_threshold: DEFAULT_PG_IDLE_PING_THRESHOLD,
+            ping_timeout: DEFAULT_PG_IDLE_PING_TIMEOUT,
         }
+    }
+
+    /// Set the idle duration after which checkout validation sends a
+    /// PostgreSQL `Sync` ping (default: 30 seconds).
+    ///
+    /// At every idle age, validation still performs a zero-round-trip
+    /// non-blocking socket check for EOF, errors, or unsolicited fatal
+    /// `ErrorResponse` frames while keeping notices and notifications.
+    #[must_use]
+    pub fn idle_ping_threshold(mut self, threshold: std::time::Duration) -> Self {
+        self.idle_ping_threshold = threshold;
+        self
+    }
+
+    /// Set the timeout applied to idle `Sync` validation pings (default: 5 seconds).
+    #[must_use]
+    pub fn ping_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.ping_timeout = timeout;
+        self
     }
 
     /// Reset each connection's server session between pool borrowers.
@@ -11461,21 +11732,85 @@ impl crate::database::pool::AsyncConnectionManager for PgConnectionManager {
     }
 
     async fn is_valid(&self, cx: &Cx, conn: &mut Self::Connection) -> bool {
-        // A connection is valid for reuse iff it is open, not in a
-        // transaction, not flagged for discard, and not unhealthy. The
-        // is_valid hook may run async queries (e.g. SELECT 1) but for
-        // the cheap check here we use the locally-tracked flags; the
-        // pool's separate health-check path is responsible for
-        // periodic SELECT 1 probes.
-        let usable = !conn.inner.closed
+        let idle_age = std::time::Duration::from_nanos(
+            cx.now()
+                .as_nanos()
+                .saturating_sub(conn.inner.last_exchange_at.as_nanos()),
+        );
+        let idle_age_ms = idle_age.as_millis().to_string();
+
+        let usable = cx.checkpoint().is_ok()
+            && !conn.inner.closed
             && !conn.in_transaction()
             && !conn.needs_discard()
             && !conn.is_unhealthy()
             && conn.transport_matches_ssl_mode(self.options.ssl_mode);
+        if !usable {
+            cx.trace_with_fields(
+                "database.pool.is_valid",
+                &[
+                    ("backend", "postgres"),
+                    ("idle_age_ms", &idle_age_ms),
+                    ("probe_result", "local_unusable"),
+                ],
+            );
+            return false;
+        }
+
+        // Check (a): zero-wait non-blocking socket read to catch server
+        // restarts (EOF), resets, or unsolicited fatal ErrorResponse frames
+        // at any idle age while keeping notices and notifications.
+        if !conn.probe_idle_socket(cx).await {
+            cx.trace_with_fields(
+                "database.pool.is_valid",
+                &[
+                    ("backend", "postgres"),
+                    ("idle_age_ms", &idle_age_ms),
+                    ("probe_result", "socket_dead"),
+                ],
+            );
+            return false;
+        }
+
         // A connection returned without reset_and_return still owes its
-        // session reset. Run it at checkout, so a failed reset discards the
-        // connection instead of failing the borrower's first request.
-        usable && (!conn.inner.pending_session_reset || Self::reset_now(cx, conn).await)
+        // session reset (which already performs a server round trip).
+        if conn.inner.pending_session_reset {
+            let ok = Self::reset_now(cx, conn).await;
+            cx.trace_with_fields(
+                "database.pool.is_valid",
+                &[
+                    ("backend", "postgres"),
+                    ("idle_age_ms", &idle_age_ms),
+                    ("probe_result", if ok { "reset_ok" } else { "reset_failed" }),
+                ],
+            );
+            return ok;
+        }
+
+        // Check (b): for connections idle past the threshold, run a bounded
+        // protocol-level `Sync` ping to detect silent firewall blackholes.
+        if idle_age >= self.idle_ping_threshold {
+            let ok = conn.sync_ping(cx, self.ping_timeout).await;
+            cx.trace_with_fields(
+                "database.pool.is_valid",
+                &[
+                    ("backend", "postgres"),
+                    ("idle_age_ms", &idle_age_ms),
+                    ("probe_result", if ok { "ping_ok" } else { "ping_failed" }),
+                ],
+            );
+            return ok;
+        }
+
+        cx.trace_with_fields(
+            "database.pool.is_valid",
+            &[
+                ("backend", "postgres"),
+                ("idle_age_ms", &idle_age_ms),
+                ("probe_result", "alive_fast"),
+            ],
+        );
+        true
     }
 
     /// Runs the `DISCARD ALL` that `release_check` scheduled, before the
@@ -11588,6 +11923,7 @@ fn fuzz_test_connection_with_peer() -> (PgConnection, std::net::TcpStream) {
                 statement_timeout_uncertain: false,
                 statement_timeout_set_in_block: false,
                 pending_session_reset: false,
+                last_exchange_at: crate::time::wall_now(),
             },
         },
         peer_stream,

@@ -173,13 +173,14 @@ impl MySqlError {
     /// Returns `true` if this is a connection-level error.
     ///
     /// Includes I/O errors, connection closed, and MySQL errors
-    /// 2006 (server gone) and 2013 (lost connection during query).
+    /// 1053 (server shutdown in progress), 2006 (server gone), and
+    /// 2013 (lost connection during query).
     #[must_use]
     pub fn is_connection_error(&self) -> bool {
         matches!(
             self,
             Self::Io(_) | Self::ConnectionClosed | Self::TlsRequired
-        ) || matches!(self.server_code(), Some(2006 | 2013))
+        ) || matches!(self.server_code(), Some(1053 | 2006 | 2013))
     }
 
     /// Returns detailed error information for server-side logging and debugging.
@@ -201,14 +202,18 @@ impl MySqlError {
 
     /// Returns `true` if this error is transient and may succeed on retry.
     ///
-    /// Transient errors: deadlock (1213), lock wait timeout (1205), server
-    /// gone (2006), lost connection (2013), idle disconnect (4031), and I/O.
+    /// Transient errors: server shutdown (1053), deadlock (1213), lock wait
+    /// timeout (1205), server gone (2006), lost connection (2013), idle
+    /// disconnect (4031), and I/O.
     #[must_use]
     pub fn is_transient(&self) -> bool {
         if matches!(self, Self::Io(_) | Self::ConnectionClosed) {
             return true;
         }
-        matches!(self.server_code(), Some(1205 | 1213 | 2006 | 2013 | 4031))
+        matches!(
+            self.server_code(),
+            Some(1053 | 1205 | 1213 | 2006 | 2013 | 4031)
+        )
     }
 
     /// Returns `true` if this error is safe to retry automatically.
@@ -958,7 +963,11 @@ impl MySqlRowStream<'_> {
         {
             self.connection.wire_cancel_in_drain(cx).await;
         } else {
-            let _ = self.connection.inner.stream.shutdown(std::net::Shutdown::Both);
+            let _ = self
+                .connection
+                .inner
+                .stream
+                .shutdown(std::net::Shutdown::Both);
         }
         self.connection
             .inner
@@ -1483,7 +1492,8 @@ impl MySqlConnection {
         cx: &Cx,
         sql: &str,
     ) -> Outcome<MySqlRowStream<'a>, MySqlError> {
-        self.query_stream_with_transaction_state(cx, sql, None).await
+        self.query_stream_with_transaction_state(cx, sql, None)
+            .await
     }
 
     async fn query_stream_with_transaction_state<'a>(
@@ -2627,7 +2637,9 @@ enum MySqlTransactionControl {
     Idle,
     /// A plain START inherits the session's access mode. An explicit mode
     /// must be reflected in the server's read-only transaction status bit.
-    Active { read_only: Option<bool> },
+    Active {
+        read_only: Option<bool>,
+    },
 }
 
 /// The TLS connector travels with its stream so reconnecting for KILL QUERY
@@ -2856,6 +2868,10 @@ struct MySqlConnectionInner {
     /// pool does not hand a connection whose mode has since changed (for
     /// example by `SET autocommit = 0`) to the next borrower.
     connect_autocommit: bool,
+    /// Timestamp of the last completed server exchange, used by
+    /// [`MySqlConnectionManager::is_valid`] to decide when an idle connection
+    /// exceeds the `COM_PING` threshold.
+    last_exchange_at: crate::types::Time,
 }
 
 impl Drop for MySqlConnectionInner {
@@ -3669,6 +3685,7 @@ impl MySqlConnection {
                 max_execution_time_unsupported: false,
                 max_execution_time_uncertain: false,
                 connect_autocommit: true,
+                last_exchange_at: cx.now(),
             },
             // Stash options so cancel_in_flight_query can reopen a fresh
             // connection to issue KILL QUERY <connection_id>
@@ -4031,6 +4048,7 @@ impl MySqlConnection {
     /// parse. A statement answered with OK (START TRANSACTION, or DML under
     /// autocommit=0) changes whether a transaction is open, and the pool
     /// checks that before reusing the connection.
+    #[allow(dead_code)]
     fn ok_flags(packet: &[u8], current: u16) -> u16 {
         Self::parse_ok_packet(packet).map_or(current, |ok| ok.status_flags)
     }
@@ -5664,9 +5682,7 @@ impl MySqlConnection {
         const MORE_RESULTS: u16 = 0x0008;
         const IN_TRANS_READONLY: u16 = 0x2000;
         let valid_state = match control {
-            MySqlTransactionControl::Idle => {
-                ok.status_flags & (IN_TRANS | IN_TRANS_READONLY) == 0
-            }
+            MySqlTransactionControl::Idle => ok.status_flags & (IN_TRANS | IN_TRANS_READONLY) == 0,
             MySqlTransactionControl::Active { read_only } => {
                 ok.status_flags & IN_TRANS != 0
                     && read_only.is_none_or(|expected| {
@@ -5968,13 +5984,9 @@ impl MySqlConnection {
         if let Err(error) = self.validate_sql_security(sql) {
             return Outcome::Err(error);
         }
-        self.execute_sql_exchange_impl(
-            cx,
-            sql,
-            Some(MySqlTransactionControl::Active { read_only }),
-        )
-        .await
-        .map(|_| ())
+        self.execute_sql_exchange_impl(cx, sql, Some(MySqlTransactionControl::Active { read_only }))
+            .await
+            .map(|_| ())
     }
 
     async fn execute_sql_exchange_impl(
@@ -6006,10 +6018,7 @@ impl MySqlConnection {
             self.apply_statement_timeout(cx).await
         };
         let result = match apply_outcome {
-            Outcome::Ok(()) => {
-                self.execute_unchecked_inner_impl(cx, sql, control)
-                    .await
-            }
+            Outcome::Ok(()) => self.execute_unchecked_inner_impl(cx, sql, control).await,
             Outcome::Err(err) => Outcome::Err(err),
             Outcome::Cancelled(reason) => Outcome::Cancelled(reason),
             Outcome::Panicked(payload) => Outcome::Panicked(payload),
@@ -6043,8 +6052,7 @@ impl MySqlConnection {
         sql: &str,
         control: Option<MySqlTransactionControl>,
     ) -> Outcome<MySqlExecResult, MySqlError> {
-        let starting_transaction =
-            matches!(control, Some(MySqlTransactionControl::Active { .. }));
+        let starting_transaction = matches!(control, Some(MySqlTransactionControl::Active { .. }));
         if cx.checkpoint().is_err() {
             return Outcome::Cancelled(
                 cx.cancel_reason()
@@ -7537,12 +7545,8 @@ impl MySqlConnection {
         // A session's completion_type can make a bare ROLLBACK start another
         // transaction or disconnect. Recovery owns the entire boundary and
         // must leave this connection idle before admitting the caller's SQL.
-        self.raw_query_expect_idle_ok(
-            cx,
-            "ROLLBACK AND NO CHAIN NO RELEASE",
-            "implicit ROLLBACK",
-        )
-        .await?;
+        self.raw_query_expect_idle_ok(cx, "ROLLBACK AND NO CHAIN NO RELEASE", "implicit ROLLBACK")
+            .await?;
         // The abandoned transaction may have been opened by
         // `begin_with_isolation`; put the session level back before the
         // connection is reused. Keep both debts until all acknowledgements
@@ -7710,6 +7714,7 @@ impl MySqlConnection {
             expected_seq = expected_seq.wrapping_add(1);
 
             if len < MAX_PACKET_SIZE {
+                self.inner.last_exchange_at = cx.map_or_else(crate::time::wall_now, Cx::now);
                 return Ok((data, last_seq));
             }
         }
@@ -8682,6 +8687,68 @@ pub fn bench_prepared_cache_repeated_workload(
     }
 }
 
+const DEFAULT_MYSQL_IDLE_PING_THRESHOLD: std::time::Duration = std::time::Duration::from_secs(30);
+const DEFAULT_MYSQL_IDLE_PING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+impl MySqlConnection {
+    /// Non-blocking check of an idle MySQL socket for EOF, socket error, or
+    /// unsolicited server packet (e.g. error 4031 idle timeout or 1053
+    /// shutdown). MySQL sends no asynchronous notices on an idle connection,
+    /// so any ready byte or EOF means the connection must be discarded.
+    async fn probe_idle_socket(&mut self, cx: &Cx) -> bool {
+        std::future::poll_fn(|task_cx| {
+            if cx.checkpoint().is_err() {
+                return Poll::Ready(false);
+            }
+            let mut probe = [0u8; 1];
+            let mut read_buf = ReadBuf::new(&mut probe);
+            match Pin::new(&mut self.inner.stream).poll_read(task_cx, &mut read_buf) {
+                Poll::Pending => Poll::Ready(true),
+                Poll::Ready(Ok(()) | Err(_)) => {
+                    self.inner.closed = true;
+                    let _ = self.inner.stream.shutdown(std::net::Shutdown::Both);
+                    Poll::Ready(false)
+                }
+            }
+        })
+        .await
+    }
+
+    /// Runs `COM_PING` bounded by `timeout`. Any error, timeout, or mid-ping
+    /// cancellation leaves the connection closed and shut down so the pool
+    /// discards it.
+    async fn ping_with_timeout(&mut self, cx: &Cx, timeout: std::time::Duration) -> bool {
+        use std::future::Future;
+
+        if cx.checkpoint().is_err() {
+            return false;
+        }
+        let deadline = cx.now() + timeout;
+        let mut sleeper = std::pin::pin!(cx.sleep_until_on_clock(deadline));
+        let ok = {
+            let mut ping_fut = std::pin::pin!(self.ping_inner(cx));
+            std::future::poll_fn(|task_cx| {
+                if cx.checkpoint().is_err() {
+                    return Poll::Ready(false);
+                }
+                if let Poll::Ready(outcome) = ping_fut.as_mut().poll(task_cx) {
+                    return Poll::Ready(matches!(outcome, Outcome::Ok(())));
+                }
+                if sleeper.as_mut().poll_deadline(task_cx).is_ready() {
+                    return Poll::Ready(false);
+                }
+                Poll::Pending
+            })
+            .await
+        };
+        if !ok {
+            self.inner.closed = true;
+            let _ = self.inner.stream.shutdown(std::net::Shutdown::Both);
+        }
+        ok
+    }
+}
+
 /// Pool manager for MySQL connections.
 ///
 /// This manager treats each checkout as a distinct logical session for
@@ -8693,6 +8760,8 @@ pub fn bench_prepared_cache_repeated_workload(
 pub struct MySqlConnectionManager {
     options: MySqlConnectOptions,
     reset_session_on_return: bool,
+    idle_ping_threshold: std::time::Duration,
+    ping_timeout: std::time::Duration,
 }
 
 impl fmt::Debug for MySqlConnectionManager {
@@ -8700,6 +8769,8 @@ impl fmt::Debug for MySqlConnectionManager {
         f.debug_struct("MySqlConnectionManager")
             .field("options", &self.options)
             .field("reset_session_on_return", &self.reset_session_on_return)
+            .field("idle_ping_threshold", &self.idle_ping_threshold)
+            .field("ping_timeout", &self.ping_timeout)
             .finish()
     }
 }
@@ -8711,7 +8782,24 @@ impl MySqlConnectionManager {
         Self {
             options,
             reset_session_on_return: false,
+            idle_ping_threshold: DEFAULT_MYSQL_IDLE_PING_THRESHOLD,
+            ping_timeout: DEFAULT_MYSQL_IDLE_PING_TIMEOUT,
         }
+    }
+
+    /// Set the idle duration after which checkout validation sends `COM_PING`
+    /// (default: 30 seconds).
+    #[must_use]
+    pub fn idle_ping_threshold(mut self, threshold: std::time::Duration) -> Self {
+        self.idle_ping_threshold = threshold;
+        self
+    }
+
+    /// Set the timeout applied to idle `COM_PING` validation probes (default: 5 seconds).
+    #[must_use]
+    pub fn ping_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.ping_timeout = timeout;
+        self
     }
 
     /// Isolate the server session between borrowers of a pooled connection.
@@ -8770,14 +8858,81 @@ impl crate::database::pool::AsyncConnectionManager for MySqlConnectionManager {
     }
 
     async fn is_valid(&self, cx: &Cx, conn: &mut Self::Connection) -> bool {
-        if conn.inner.closed
+        let idle_age = std::time::Duration::from_nanos(
+            cx.now()
+                .as_nanos()
+                .saturating_sub(conn.inner.last_exchange_at.as_nanos()),
+        );
+        let idle_age_ms = idle_age.as_millis().to_string();
+
+        if cx.checkpoint().is_err()
+            || conn.inner.closed
             || conn.in_transaction()
             || conn.inner.needs_rollback
             || conn.autocommit_changed()
         {
+            cx.trace_with_fields(
+                "database.pool.is_valid",
+                &[
+                    ("backend", "mysql"),
+                    ("idle_age_ms", &idle_age_ms),
+                    ("probe_result", "local_unusable"),
+                ],
+            );
             return false;
         }
-        conn.reset_pooled_session(cx).await.is_ok()
+
+        // Check (a): zero-wait non-blocking read to catch EOF, resets, or
+        // unsolicited server ERR packets (e.g. 4031 / 1053) at any idle age.
+        if !conn.probe_idle_socket(cx).await {
+            cx.trace_with_fields(
+                "database.pool.is_valid",
+                &[
+                    ("backend", "mysql"),
+                    ("idle_age_ms", &idle_age_ms),
+                    ("probe_result", "socket_dead"),
+                ],
+            );
+            return false;
+        }
+
+        if conn.pool_reset.as_ref().is_some_and(|reset| reset.pending) {
+            let ok = conn.reset_pooled_session(cx).await.is_ok();
+            cx.trace_with_fields(
+                "database.pool.is_valid",
+                &[
+                    ("backend", "mysql"),
+                    ("idle_age_ms", &idle_age_ms),
+                    ("probe_result", if ok { "reset_ok" } else { "reset_failed" }),
+                ],
+            );
+            return ok;
+        }
+
+        // Check (b): past the idle threshold, run a bounded `COM_PING` to
+        // catch silent firewall blackholes.
+        if idle_age >= self.idle_ping_threshold {
+            let ok = conn.ping_with_timeout(cx, self.ping_timeout).await;
+            cx.trace_with_fields(
+                "database.pool.is_valid",
+                &[
+                    ("backend", "mysql"),
+                    ("idle_age_ms", &idle_age_ms),
+                    ("probe_result", if ok { "ping_ok" } else { "ping_failed" }),
+                ],
+            );
+            return ok;
+        }
+
+        cx.trace_with_fields(
+            "database.pool.is_valid",
+            &[
+                ("backend", "mysql"),
+                ("idle_age_ms", &idle_age_ms),
+                ("probe_result", "alive_fast"),
+            ],
+        );
+        true
     }
 
     async fn reset_on_return(&self, cx: &Cx, conn: &mut Self::Connection) -> bool {
@@ -9000,9 +9155,7 @@ impl MySqlTransaction<'_> {
             trace_database_transaction(cx, "mysql", "rollback", "already_finished");
             return Outcome::Err(MySqlError::TransactionFinished);
         }
-        if !self.conn.inner.closed
-            && !self.conn.inner.needs_rollback
-            && !self.conn.in_transaction()
+        if !self.conn.inner.closed && !self.conn.inner.needs_rollback && !self.conn.in_transaction()
         {
             trace_database_transaction(cx, "mysql", "rollback", "server_ended");
             // There is no live transaction to drain. Still acknowledge an
@@ -9017,10 +9170,8 @@ impl MySqlTransaction<'_> {
         }
         trace_database_transaction(cx, "mysql", "rollback", "start");
         let cleanup_grace = self.conn.transaction_cleanup_grace();
-        let result = crate::database::transaction::run_transaction_cleanup(
-            cx,
-            cleanup_grace,
-            async {
+        let result =
+            crate::database::transaction::run_transaction_cleanup(cx, cleanup_grace, async {
                 let result = self
                     .conn
                     .execute_idle_session_control(cx, "ROLLBACK AND NO CHAIN NO RELEASE")
@@ -9035,9 +9186,8 @@ impl MySqlTransaction<'_> {
                     self.conn.restore_session_isolation(cx).await;
                 }
                 result
-            },
-        )
-        .await;
+            })
+            .await;
         let result = result.unwrap_or_else(|| {
             // The inner future has been dropped before retiring its socket.
             // Poll-budget masking alone cannot wake an unanswered exchange.

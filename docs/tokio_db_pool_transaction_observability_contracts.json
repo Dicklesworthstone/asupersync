@@ -141,7 +141,7 @@
         "policy_fields": ["max_retries", "base_delay", "max_delay"],
         "delay_formula": "min(base_delay * 2^attempt, max_delay)",
         "retry_eligibility": {
-          "postgresql": "SQLSTATE 40001",
+          "postgresql": "SQLSTATE 40001, SQLSTATE 40P01",
           "mysql": "Error 1213, Error 1205",
           "sqlite": "SQLITE_BUSY"
         },

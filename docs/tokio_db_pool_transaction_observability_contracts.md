@@ -156,7 +156,7 @@ A shared `RetryPolicy` MUST be available for transaction retries:
 Delay formula: `min(base_delay * 2^attempt, max_delay)`
 
 Retry eligibility:
-- **PostgreSQL**: SQLSTATE `40001` (serialization failure)
+- **PostgreSQL**: SQLSTATE `40001` (serialization failure), `40P01` (deadlock detected)
 - **MySQL**: Error 1213 (deadlock), Error 1205 (lock wait timeout)
 - **SQLite**: `SQLITE_BUSY` (database locked)
 

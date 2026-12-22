@@ -102,8 +102,8 @@
         "domain": "error_classification",
         "method": "is_transient",
         "transient_conditions": {
-          "postgresql": ["SQLSTATE 40001", "SQLSTATE 40P01", "SQLSTATE 08xxx", "SQLSTATE 53xxx"],
-          "mysql": ["Error 1213", "Error 1205", "Error 2006", "Error 2013"],
+          "postgresql": ["SQLSTATE 40001", "SQLSTATE 40P01", "SQLSTATE 08xxx", "SQLSTATE 53xxx", "SQLSTATE 57P01", "SQLSTATE 57P02", "SQLSTATE 57P03"],
+          "mysql": ["Error 1053", "Error 1213", "Error 1205", "Error 2006", "Error 2013", "Error 4031"],
           "sqlite": ["SQLITE_BUSY", "SQLITE_LOCKED", "transient_io"],
           "kafka": ["QueueFull", "broker_unavailable"],
           "jetstream": ["timeout", "temporary_server_error"],

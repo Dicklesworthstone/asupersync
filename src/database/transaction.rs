@@ -221,6 +221,48 @@ impl RetryPolicy {
         // Safe: max_delay.as_millis() fits in u64 for any reasonable duration
         Duration::from_millis(capped.min(u128::from(u64::MAX)) as u64)
     }
+
+    /// Compute jittered delay for the given attempt using a deterministic RNG.
+    ///
+    /// Adds multiplicative jitter in `[0, jitter]` (clamped to `[0.0, 1.0]`) on
+    /// top of [`delay_for`](Self::delay_for) so concurrent deadlock or
+    /// serialization victims do not collide again on retry. A `jitter` of
+    /// `<= 0.0` (or non-finite) returns the exact unjittered `delay_for`.
+    #[must_use]
+    pub fn delay_for_with_rng(
+        &self,
+        attempt: u32,
+        jitter: f64,
+        rng: &mut crate::util::DetRng,
+    ) -> Duration {
+        let base = self.delay_for(attempt);
+        if base.is_zero() || !jitter.is_finite() || jitter <= 0.0 {
+            return base;
+        }
+        let clamped_jitter = jitter.min(1.0);
+        let rand_val = rng.next_u64();
+        let normalized = if rand_val == u64::MAX {
+            1.0
+        } else {
+            rand_val as f64 / (u64::MAX as f64)
+        };
+        let extra = (base.as_nanos() as f64) * normalized * clamped_jitter;
+        if !extra.is_finite() || extra <= 0.0 {
+            return base;
+        }
+        let extra_nanos = extra.min(u64::MAX as f64) as u64;
+        base.saturating_add(Duration::from_nanos(extra_nanos))
+    }
+
+    /// Compute jittered delay for the given attempt seeded from `cx.entropy()`.
+    ///
+    /// Deterministic under Lab virtual entropy (`DetEntropy`) and random in
+    /// production (`OsEntropy`).
+    #[must_use]
+    pub fn delay_for_with_jitter(&self, attempt: u32, jitter: f64, cx: &Cx) -> Duration {
+        let mut rng = crate::util::DetRng::new(cx.entropy().next_u64());
+        self.delay_for_with_rng(attempt, jitter, &mut rng)
+    }
 }
 
 impl Default for RetryPolicy {
@@ -403,6 +445,31 @@ async fn retry_after_error(
     is_retryable: bool,
     attempt: &mut u32,
 ) -> Result<bool, CancelReason> {
+    retry_after_error_with_jitter(
+        cx,
+        policy,
+        replay_safety,
+        body_started,
+        is_retryable,
+        attempt,
+        0.0,
+        None,
+    )
+    .await
+}
+
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
+#[allow(clippy::too_many_arguments)]
+async fn retry_after_error_with_jitter(
+    cx: &Cx,
+    policy: &RetryPolicy,
+    replay_safety: TransactionReplaySafety,
+    body_started: bool,
+    is_retryable: bool,
+    attempt: &mut u32,
+    jitter: f64,
+    rng: Option<&mut crate::util::DetRng>,
+) -> Result<bool, CancelReason> {
     if !is_retryable
         || (body_started && replay_safety == TransactionReplaySafety::ReplayUnsafe)
         || *attempt >= policy.max_retries
@@ -410,7 +477,10 @@ async fn retry_after_error(
         return Ok(false);
     }
 
-    let delay = policy.delay_for(*attempt);
+    let delay = match rng {
+        Some(rng) if jitter > 0.0 => policy.delay_for_with_rng(*attempt, jitter, rng),
+        _ => policy.delay_for(*attempt),
+    };
     *attempt += 1;
     wait_retry_delay(cx, delay).await?;
     Ok(true)
@@ -457,7 +527,8 @@ where
 mod pg {
     use super::{
         Cx, Future, Outcome, RetryPolicy, ScopedTransactionFuture, TransactionFuture,
-        TransactionReplaySafety, retry_after_error, validate_savepoint_name,
+        TransactionReplaySafety, retry_after_error, retry_after_error_with_jitter,
+        validate_savepoint_name,
     };
     use crate::database::postgres::{PgConnection, PgError, PgTransaction};
     use std::{
@@ -706,8 +777,10 @@ mod pg {
             })
             .await;
 
-            let is_retryable =
-                matches!(&result, Outcome::Err(err) if err.is_serialization_failure());
+            let is_retryable = matches!(
+                &result,
+                Outcome::Err(err) if err.is_serialization_failure() || err.is_deadlock()
+            );
             match retry_after_error(
                 cx,
                 policy,
@@ -725,8 +798,61 @@ mod pg {
         }
     }
 
+    /// Run a PostgreSQL transaction with retry on serialization failures
+    /// (`40001`) and deadlocks (`40P01`) using opt-in `Cx`-entropy jitter.
+    ///
+    /// Adds multiplicative jitter in `[0.0, 1.0]` to backoff delays so
+    /// concurrent deadlock victims do not collide again.
+    pub async fn with_pg_transaction_retry_with_jitter<T, F, MkFut>(
+        conn: &mut PgConnection,
+        cx: &Cx,
+        policy: &RetryPolicy,
+        jitter: f64,
+        replay_safety: TransactionReplaySafety,
+        mut f: F,
+    ) -> Outcome<T, PgError>
+    where
+        T: Send,
+        F: FnMut(&mut PgTransaction<'_>, &Cx) -> MkFut + Send,
+        MkFut: Future<Output = Outcome<T, PgError>> + Send,
+    {
+        let body_started = AtomicBool::new(false);
+        let mut attempt = 0u32;
+        let mut rng = crate::util::DetRng::new(cx.entropy().next_u64());
+
+        loop {
+            body_started.store(false, Ordering::Relaxed);
+            let result = with_pg_transaction(conn, cx, |tx, tx_cx| {
+                body_started.store(true, Ordering::Relaxed);
+                f(tx, tx_cx)
+            })
+            .await;
+
+            let is_retryable = matches!(
+                &result,
+                Outcome::Err(err) if err.is_serialization_failure() || err.is_deadlock()
+            );
+            match retry_after_error_with_jitter(
+                cx,
+                policy,
+                replay_safety,
+                body_started.load(Ordering::Relaxed),
+                is_retryable,
+                &mut attempt,
+                jitter,
+                Some(&mut rng),
+            )
+            .await
+            {
+                Ok(true) => {}
+                Ok(false) => return result,
+                Err(reason) => return Outcome::Cancelled(reason),
+            }
+        }
+    }
+
     /// Run a borrowing callback with retry on PostgreSQL serialization
-    /// failures (SQLSTATE `40001`).
+    /// failures (SQLSTATE `40001`) and deadlocks (SQLSTATE `40P01`).
     ///
     /// Return [`TransactionFuture::new`] around each attempt's `async move`
     /// block. Each attempt receives a fresh transaction. Failed attempts
@@ -774,8 +900,10 @@ mod pg {
                 Outcome::Panicked(p) => Outcome::Panicked(p),
             };
 
-            let is_retryable =
-                matches!(&result, Outcome::Err(err) if err.is_serialization_failure());
+            let is_retryable = matches!(
+                &result,
+                Outcome::Err(err) if err.is_serialization_failure() || err.is_deadlock()
+            );
             match retry_after_error(
                 cx,
                 policy,
@@ -783,6 +911,63 @@ mod pg {
                 body_started,
                 is_retryable,
                 &mut attempt,
+            )
+            .await
+            {
+                Ok(true) => {}
+                Ok(false) => return result,
+                Err(reason) => return Outcome::Cancelled(reason),
+            }
+        }
+    }
+
+    /// Like [`with_pg_transaction_retry_borrowed`], with opt-in `Cx`-entropy
+    /// backoff jitter (in `[0.0, 1.0]`).
+    pub async fn with_pg_transaction_retry_borrowed_with_jitter<'env, T, F>(
+        conn: &mut PgConnection,
+        cx: &Cx,
+        policy: &RetryPolicy,
+        jitter: f64,
+        replay_safety: TransactionReplaySafety,
+        mut f: F,
+    ) -> Outcome<T, PgError>
+    where
+        T: Send + 'env,
+        F: for<'a, 'tx> FnMut(
+                &'a mut PgTransaction<'tx>,
+                &'a Cx,
+            ) -> TransactionFuture<'env, 'a, T, PgError>
+            + Send
+            + 'env,
+    {
+        let mut attempt = 0u32;
+        let mut rng = crate::util::DetRng::new(cx.entropy().next_u64());
+        loop {
+            let mut body_started = false;
+            let result = match conn.begin(cx).await {
+                Outcome::Ok(mut tx) => {
+                    body_started = true;
+                    let result = f(&mut tx, cx).await;
+                    finish_transaction(tx, cx, result).await
+                }
+                Outcome::Err(e) => Outcome::Err(e),
+                Outcome::Cancelled(r) => Outcome::Cancelled(r),
+                Outcome::Panicked(p) => Outcome::Panicked(p),
+            };
+
+            let is_retryable = matches!(
+                &result,
+                Outcome::Err(err) if err.is_serialization_failure() || err.is_deadlock()
+            );
+            match retry_after_error_with_jitter(
+                cx,
+                policy,
+                replay_safety,
+                body_started,
+                is_retryable,
+                &mut attempt,
+                jitter,
+                Some(&mut rng),
             )
             .await
             {
@@ -830,8 +1015,10 @@ mod pg {
                 f(tx, tx_cx, state)
             })
             .await;
-            let is_retryable =
-                matches!(&result, Outcome::Err(err) if err.is_serialization_failure());
+            let is_retryable = matches!(
+                &result,
+                Outcome::Err(err) if err.is_serialization_failure() || err.is_deadlock()
+            );
             match retry_after_error(
                 cx,
                 policy,
@@ -967,7 +1154,8 @@ mod pg {
 #[cfg(feature = "postgres")]
 pub use pg::{
     PgSavepoint, with_pg_transaction, with_pg_transaction_borrowed, with_pg_transaction_retry,
-    with_pg_transaction_retry_borrowed, with_pg_transaction_retry_with_state,
+    with_pg_transaction_retry_borrowed, with_pg_transaction_retry_borrowed_with_jitter,
+    with_pg_transaction_retry_with_jitter, with_pg_transaction_retry_with_state,
     with_pg_transaction_with_state,
 };
 

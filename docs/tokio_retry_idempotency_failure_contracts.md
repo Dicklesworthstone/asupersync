@@ -101,8 +101,8 @@ Transient errors are those that may succeed if retried with the same input.
 
 | Backend | Transient Conditions |
 |---------|---------------------|
-| PostgreSQL | SQLSTATE 40001, 40P01, 08xxx (connection), 53xxx (resource) |
-| MySQL | Error 1213 (deadlock), 1205 (lock wait), 2006/2013 (connection lost) |
+| PostgreSQL | SQLSTATE 40001, 40P01, 08xxx (connection), 53xxx (resource), 57P01/57P02/57P03 (shutdown; excludes 57014 query_canceled) |
+| MySQL | Error 1053 (server shutdown), 1213 (deadlock), 1205 (lock wait), 2006/2013 (connection lost), 4031 (idle disconnect) |
 | SQLite | SQLITE_BUSY, SQLITE_LOCKED, I/O error (transient media) |
 | Kafka | QueueFull, broker unavailable |
 | JetStream | Timeout, temporary server error |

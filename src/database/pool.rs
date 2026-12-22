@@ -417,6 +417,9 @@ pub struct DbPool<M: ConnectionManager> {
     /// (the configured hard ceiling). A shrink never force-closes live
     /// connections — it only blocks new creates until the pool drains.
     live_max_size: AtomicUsize,
+    /// Seeded deterministic RNG used to apply jitter to synchronous retry
+    /// backoff delays.
+    retry_rng: Mutex<crate::util::DetRng>,
 }
 
 #[derive(Default)]
@@ -701,6 +704,7 @@ impl<M: ConnectionManager> DbPool<M> {
     /// Create a new connection pool with the given manager and configuration.
     pub fn new(manager: M, config: DbPoolConfig) -> Self {
         let live_max_size = AtomicUsize::new(config.max_size);
+        let default_seed = crate::util::EntropySource::next_u64(&crate::util::OsEntropy);
         Self {
             manager: Arc::new(manager),
             config,
@@ -715,7 +719,16 @@ impl<M: ConnectionManager> DbPool<M> {
             }),
             stats: PoolStatCounters::default(),
             live_max_size,
+            retry_rng: Mutex::new(crate::util::DetRng::new(default_seed)),
         }
+    }
+
+    /// Seed the blocking pool's retry-backoff jitter RNG for deterministic
+    /// reproducible retry schedules.
+    #[must_use]
+    pub fn with_retry_jitter_seed(self, seed: u64) -> Self {
+        *self.retry_rng.lock() = crate::util::DetRng::new(seed);
+        self
     }
 
     /// Create a pool with default configuration.
@@ -1216,8 +1229,11 @@ impl<M: ConnectionManager> DbPool<M> {
                     }
                     let remaining = Duration::from_nanos(remaining_nanos);
 
-                    // Calculate backoff delay (no jitter in synchronous context).
-                    let delay = calculate_delay(policy, attempt, None);
+                    // Calculate backoff delay with seeded jitter.
+                    let delay = {
+                        let mut rng = self.retry_rng.lock();
+                        calculate_delay(policy, attempt, Some(&mut rng))
+                    };
                     if !self.sleep_retry_backoff(delay.min(remaining)) {
                         return Err(DbPoolError::Closed);
                     }
@@ -1359,8 +1375,11 @@ impl<M: ConnectionManager> DbPool<M> {
                     }
                     let remaining = Duration::from_nanos(remaining_nanos);
 
-                    // Calculate backoff delay (no jitter in synchronous context)
-                    let backoff_delay = calculate_delay(policy, attempt, None);
+                    // Calculate backoff delay with seeded jitter.
+                    let backoff_delay = {
+                        let mut rng = self.retry_rng.lock();
+                        calculate_delay(policy, attempt, Some(&mut rng))
+                    };
 
                     // Also enforce minimum per-client delay
                     let client_delay =
@@ -3314,6 +3333,7 @@ impl<M: AsyncConnectionManager> AsyncDbPool<M> {
     ) -> Outcome<AsyncPooledConnection<'_, M>, DbPoolError<M::Error>> {
         let acquisition = async {
             let mut attempt = 0u32;
+            let mut rng = crate::util::DetRng::new(cx.entropy().next_u64());
             loop {
                 if cx.checkpoint().is_err() {
                     return Err(AsyncAcquireFailure::cancelled(cx));
@@ -3330,7 +3350,7 @@ impl<M: AsyncConnectionManager> AsyncDbPool<M> {
                 }
 
                 let backoff_deadline =
-                    deadline.min(cx.now() + calculate_delay(policy, attempt, None));
+                    deadline.min(cx.now() + calculate_delay(policy, attempt, Some(&mut rng)));
                 // Even an immediate-retry policy must let a native owner or
                 // virtual clock advance instead of exhausting every attempt
                 // in one poll while its manager keeps failing synchronously.
@@ -3367,6 +3387,7 @@ impl<M: AsyncConnectionManager> AsyncDbPool<M> {
         let _activity = AsyncPoolActivity::new(self);
         let deadline = crate::time::wall_now() + self.config.connection_timeout;
         let mut attempt = 0u32;
+        let mut rng = crate::util::DetRng::new(cx.entropy().next_u64());
 
         loop {
             attempt += 1;
@@ -3402,7 +3423,7 @@ impl<M: AsyncConnectionManager> AsyncDbPool<M> {
                         return Err(DbPoolError::Timeout.into());
                     }
 
-                    let delay = calculate_delay(policy, attempt, None);
+                    let delay = calculate_delay(policy, attempt, Some(&mut rng));
                     if !self.sleep_retry_backoff(cx, delay.min(remaining)).await {
                         if self.is_closed() {
                             return Err(DbPoolError::Closed.into());
