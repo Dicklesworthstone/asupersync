@@ -4585,11 +4585,12 @@ export function detectBrowserExecutionLadder(
   } = {},
 ): BrowserExecutionLadderDiagnostics {
   const preferredLane = options.preferredLane ?? null;
-  const runtimeSupport = detectBrowserRuntimeSupport(options.globalObject);
+  const globalObject = options.globalObject ?? defaultGlobalObject();
+  const runtimeSupport = detectBrowserRuntimeSupport(globalObject);
   return buildBrowserExecutionLadder(
     runtimeSupport,
     preferredLane,
-    options.globalObject,
+    globalObject,
     options.healthPolicy,
     options.healthScopeKey,
     options.now,

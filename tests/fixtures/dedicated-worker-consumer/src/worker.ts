@@ -395,9 +395,7 @@ async function exerciseIndexedDbBlockedUpgrade(
   }
 }
 
-async function exerciseFetchAuthority(
-  globalObject: Record<string, unknown>,
-): Promise<Record<string, unknown>> {
+async function exerciseFetchAuthority(): Promise<Record<string, unknown>> {
   const originalFetch = self.fetch;
   const hostCalls: Array<{
     credentials: RequestCredentials | undefined;
@@ -423,9 +421,7 @@ async function exerciseFetchAuthority(
   });
 
   try {
-    defaultSelection = await createBrowserRuntimeSelection({
-      globalObject,
-    });
+    defaultSelection = await createBrowserRuntimeSelection();
     if (!defaultSelection.runtime) {
       throw new Error("default-deny fetch runtime was unavailable");
     }
@@ -441,7 +437,6 @@ async function exerciseFetchAuthority(
     const hostCallsAfterDefaultDeny = hostCalls.length;
 
     grantedSelection = await createBrowserRuntimeSelection({
-      globalObject,
       fetchAuthority: {
         allowedOrigins: ["HTTPS://API.EXAMPLE.COM:443/config-path-is-ignored"],
         allowedMethods: ["GET"],
@@ -556,13 +551,11 @@ async function bootstrap(): Promise<void> {
     maxConsecutiveFailures: 2,
     cooldownMs: 60_000,
   } as const;
-  const support = detectBrowserRuntimeSupport(workerGlobalObject);
-  const storageSupport = detectBrowserStorageSupport("indexeddb", workerGlobalObject);
-  const runtimeSelectionBaseline = await createBrowserRuntimeSelection({
-    globalObject: workerGlobalObject,
-  });
+  // No explicit globalObject: these are the calls an application writes in its worker.
+  const support = detectBrowserRuntimeSupport();
+  const storageSupport = detectBrowserStorageSupport("indexeddb");
+  const runtimeSelectionBaseline = await createBrowserRuntimeSelection();
   const scopeSelectionBaseline = await createBrowserScopeSelection({
-    globalObject: workerGlobalObject,
     label: WORKER_SCOPE_LABEL,
   });
   if (scopeSelectionBaseline.runtime && scopeSelectionBaseline.scope) {
@@ -570,12 +563,10 @@ async function bootstrap(): Promise<void> {
     scopeHandle = scopeSelectionBaseline.scope;
   }
   const scopeSelectionPreferredMainThread = await createBrowserScopeSelection({
-    globalObject: workerGlobalObject,
     label: "dedicated-worker-preferred-main-thread",
     preferredLane: BROWSER_MAIN_THREAD_DIRECT_RUNTIME_LANE,
   });
   const laneHealthRetrying = reportBrowserLaneUnhealthy({
-    globalObject: workerGlobalObject,
     laneId: BROWSER_DEDICATED_WORKER_DIRECT_RUNTIME_LANE,
     trigger: "worker_crash",
     message: WORKER_LANE_HEALTH_RETRYING_MARKER,
@@ -583,13 +574,11 @@ async function bootstrap(): Promise<void> {
     healthPolicy: laneHealthPolicy,
   });
   const executionLadderRetrying = detectBrowserExecutionLadder({
-    globalObject: workerGlobalObject,
     preferredLane: BROWSER_DEDICATED_WORKER_DIRECT_RUNTIME_LANE,
     healthScopeKey: WORKER_LANE_HEALTH_SCOPE_KEY,
     healthPolicy: laneHealthPolicy,
   });
   const laneHealthDemotion = reportBrowserLaneUnhealthy({
-    globalObject: workerGlobalObject,
     laneId: BROWSER_DEDICATED_WORKER_DIRECT_RUNTIME_LANE,
     trigger: "worker_bootstrap_timeout",
     message: WORKER_LANE_HEALTH_DEMOTION_MARKER,
@@ -597,7 +586,6 @@ async function bootstrap(): Promise<void> {
     healthPolicy: laneHealthPolicy,
   });
   const runtimeSelectionDemoted = await createBrowserRuntimeSelection({
-    globalObject: workerGlobalObject,
     preferredLane: BROWSER_DEDICATED_WORKER_DIRECT_RUNTIME_LANE,
     healthScopeKey: WORKER_LANE_HEALTH_SCOPE_KEY,
     healthPolicy: laneHealthPolicy,
@@ -615,18 +603,16 @@ async function bootstrap(): Promise<void> {
   );
   const runtimeSelectionPrerequisiteLoss = prerequisiteLossSimulation.value;
   const laneHealthReset = resetBrowserLaneHealth({
-    globalObject: workerGlobalObject,
     laneId: BROWSER_DEDICATED_WORKER_DIRECT_RUNTIME_LANE,
     healthScopeKey: WORKER_LANE_HEALTH_SCOPE_KEY,
     healthPolicy: laneHealthPolicy,
   });
   const runtimeSelectionRecovered = await createBrowserRuntimeSelection({
-    globalObject: workerGlobalObject,
     preferredLane: BROWSER_DEDICATED_WORKER_DIRECT_RUNTIME_LANE,
     healthScopeKey: WORKER_LANE_HEALTH_SCOPE_KEY,
     healthPolicy: laneHealthPolicy,
   });
-  const fetchAuthorityExercise = await exerciseFetchAuthority(workerGlobalObject);
+  const fetchAuthorityExercise = await exerciseFetchAuthority();
 
   closeRuntimeSelection(runtimeSelectionBaseline);
   closeScopeSelection(scopeSelectionPreferredMainThread);
@@ -674,9 +660,11 @@ async function bootstrap(): Promise<void> {
     });
 
     let indexedDbAccessesDuringIllFormedValidation = 0;
+    // Creating a store looks for indexedDB to decide support; the trap is for the operations.
+    let trapIndexedDbAccess = false;
     const noIoGlobalObject = new Proxy(workerGlobalObject, {
       get(target, property) {
-        if (property === "indexedDB") {
+        if (trapIndexedDbAccess && property === "indexedDB") {
           indexedDbAccessesDuringIllFormedValidation += 1;
           throw new Error("ill-formed storage input must reject before IndexedDB access");
         }
@@ -696,6 +684,7 @@ async function bootstrap(): Promise<void> {
       namespace: `${WORKER_ARTIFACT_NAMESPACE}_no_io`,
       globalObject: noIoGlobalObject,
     });
+    trapIndexedDbAccess = true;
     const noIoIllFormedKey = String.fromCharCode(0xd800);
     const noIoIllFormedNamespace = String.fromCharCode(0xdc00);
     const noIoIllFormedArtifactId = String.fromCharCode(0xd801);
