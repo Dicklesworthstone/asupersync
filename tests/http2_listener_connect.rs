@@ -10,7 +10,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use asupersync::bytes::{Buf, Bytes, BytesCursor};
 use asupersync::channel::oneshot;
@@ -43,6 +43,14 @@ where
     F: Fn(Cx) -> Fut + Copy + Send + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
+    native_with_workers(move |owner, _workers| scenario(owner));
+}
+
+fn native_with_workers<F, Fut>(scenario: F)
+where
+    F: Fn(Cx, usize) -> Fut + Copy + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
     let (send, receive) = mpsc::channel();
     let worker = std::thread::spawn(move || {
         let result = catch_unwind(AssertUnwindSafe(|| {
@@ -55,7 +63,7 @@ where
                 let runtime = builder.build().unwrap();
                 runtime.block_on(async {
                     let root = Cx::current().unwrap();
-                    let mut task = root.spawn(scenario).unwrap();
+                    let mut task = root.spawn(move |cx| scenario(cx, workers)).unwrap();
                     task.join(&root).await.unwrap();
                 });
                 let report = runtime.shutdown_drained(WATCHDOG);
@@ -175,7 +183,12 @@ impl Peer {
     }
 
     async fn receive(&mut self) -> Option<ReceivedFrame> {
-        let frame = self.wire.next().await.expect("live peer transport").unwrap();
+        let frame = self
+            .wire
+            .next()
+            .await
+            .expect("live peer transport")
+            .unwrap();
         let event = self.connection.process_frame(frame).unwrap();
         self.flush().await;
         event
@@ -287,7 +300,11 @@ impl Peer {
                         return;
                     }
                 }
-                Some(ReceivedFrame::Data { stream_id, end_stream, .. }) => {
+                Some(ReceivedFrame::Data {
+                    stream_id,
+                    end_stream,
+                    ..
+                }) => {
                     assert_eq!(stream_id, stream);
                     assert!(seen);
                     if end_stream {
@@ -317,13 +334,20 @@ impl Peer {
 }
 
 fn header<'a>(headers: &'a [Header], name: &str) -> Option<&'a str> {
-    headers.iter().find(|h| h.name == name).map(|h| h.value.as_str())
+    headers
+        .iter()
+        .find(|h| h.name == name)
+        .map(|h| h.value.as_str())
 }
 
 fn survivor(request: &StreamingServerRequest) -> Option<Http2ProducedResponse> {
     if request.head.method != Method::Connect {
         assert!(request.connect_authority().is_none());
-        Some(Http2ProducedResponse::buffered(Response::new(200, "OK", Vec::new())))
+        Some(Http2ProducedResponse::buffered(Response::new(
+            200,
+            "OK",
+            Vec::new(),
+        )))
     } else {
         None
     }
@@ -361,29 +385,46 @@ fn ordinary_connect_is_default_off_and_separate_from_extended_connect() {
             if extended {
                 settings = settings.with_extended_connect(NonZeroU64::new(100).unwrap());
             }
-            exercise(owner.clone(), handler, settings, move |mut peer, _| async move {
-                let stream = peer.tunnel(TARGET, Vec::new(), false).await;
-                peer.reset(stream, ErrorCode::ProtocolError, false).await;
-                assert_eq!(calls.load(Ordering::SeqCst), 0);
-                peer.survivor().await;
-                peer
-            }).await;
+            exercise(
+                owner.clone(),
+                handler,
+                settings,
+                move |mut peer, _| async move {
+                    let stream = peer.tunnel(TARGET, Vec::new(), false).await;
+                    peer.reset(stream, ErrorCode::ProtocolError, false).await;
+                    assert_eq!(calls.load(Ordering::SeqCst), 0);
+                    peer.survivor().await;
+                    peer
+                },
+            )
+            .await;
         }
 
-        exercise(owner, |request| async move {
-            survivor(&request).expect("ordinary tunnel opt-in must not enable extended CONNECT")
-        }, config(Some(100)), |mut peer, _| async move {
-            let stream = peer.open(vec![
-                Header::new(":method", "CONNECT"),
-                Header::new(":protocol", "websocket"),
-                Header::new(":scheme", "http"),
-                Header::new(":authority", "proxy.example"),
-                Header::new(":path", "/socket"),
-            ], false).await;
-            peer.reset(stream, ErrorCode::ProtocolError, false).await;
-            peer.survivor().await;
-            peer
-        }).await;
+        exercise(
+            owner,
+            |request| async move {
+                survivor(&request).expect("ordinary tunnel opt-in must not enable extended CONNECT")
+            },
+            config(Some(100)),
+            |mut peer, _| async move {
+                let stream = peer
+                    .open(
+                        vec![
+                            Header::new(":method", "CONNECT"),
+                            Header::new(":protocol", "websocket"),
+                            Header::new(":scheme", "http"),
+                            Header::new(":authority", "proxy.example"),
+                            Header::new(":path", "/socket"),
+                        ],
+                        false,
+                    )
+                    .await;
+                peer.reset(stream, ErrorCode::ProtocolError, false).await;
+                peer.survivor().await;
+                peer
+            },
+        )
+        .await;
     });
 }
 
@@ -392,36 +433,55 @@ fn malformed_destinations_host_conflicts_and_http_framing_never_reach_handler() 
     native(|owner| async move {
         let calls = Arc::new(AtomicUsize::new(0));
         let handler_calls = Arc::clone(&calls);
-        exercise(owner, move |request| {
-            let calls = Arc::clone(&handler_calls);
-            async move {
-                if let Some(response) = survivor(&request) { return response; }
-                calls.fetch_add(1, Ordering::SeqCst);
-                Http2ProducedResponse::buffered(Response::new(403, "Forbidden", Vec::new()))
-            }
-        }, config(Some(100)), move |mut peer, control| async move {
-            for target in ["missing-port.example", "host:0", "host:65536", "127.1:443",
-                "0177.0.0.1:443", "0x7f000001:443", "user@host:443", "host:443/path",
-                "[::1]", "[::1%lo]:443", "::1:443", "-host:443"] {
-                let stream = peer.tunnel(target, Vec::new(), false).await;
-                peer.reset(stream, ErrorCode::ProtocolError, false).await;
-            }
-            for fields in [
-                vec![Header::new("host", "other.example:443")],
-                vec![Header::new("host", TARGET), Header::new("host", TARGET)],
-                vec![Header::new("content-length", "0")],
-                vec![Header::new("te", "trailers")],
-                vec![Header::new("trailer", "x-end")],
-                vec![Header::new("transfer-encoding", "chunked")],
-            ] {
-                let stream = peer.tunnel(TARGET, fields, false).await;
-                peer.reset(stream, ErrorCode::ProtocolError, false).await;
-            }
-            assert_eq!(calls.load(Ordering::SeqCst), 0);
-            assert_eq!(control.in_flight.load(Ordering::SeqCst), 0);
-            peer.survivor().await;
-            peer
-        }).await;
+        exercise(
+            owner,
+            move |request| {
+                let calls = Arc::clone(&handler_calls);
+                async move {
+                    if let Some(response) = survivor(&request) {
+                        return response;
+                    }
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Http2ProducedResponse::buffered(Response::new(403, "Forbidden", Vec::new()))
+                }
+            },
+            config(Some(100)),
+            move |mut peer, control| async move {
+                for target in [
+                    "missing-port.example",
+                    "host:0",
+                    "host:65536",
+                    "127.1:443",
+                    "0177.0.0.1:443",
+                    "0x7f000001:443",
+                    "user@host:443",
+                    "host:443/path",
+                    "[::1]",
+                    "[::1%lo]:443",
+                    "::1:443",
+                    "-host:443",
+                ] {
+                    let stream = peer.tunnel(target, Vec::new(), false).await;
+                    peer.reset(stream, ErrorCode::ProtocolError, false).await;
+                }
+                for fields in [
+                    vec![Header::new("host", "other.example:443")],
+                    vec![Header::new("host", TARGET), Header::new("host", TARGET)],
+                    vec![Header::new("content-length", "0")],
+                    vec![Header::new("te", "trailers")],
+                    vec![Header::new("trailer", "x-end")],
+                    vec![Header::new("transfer-encoding", "chunked")],
+                ] {
+                    let stream = peer.tunnel(TARGET, fields, false).await;
+                    peer.reset(stream, ErrorCode::ProtocolError, false).await;
+                }
+                assert_eq!(calls.load(Ordering::SeqCst), 0);
+                assert_eq!(control.in_flight.load(Ordering::SeqCst), 0);
+                peer.survivor().await;
+                peer
+            },
+        )
+        .await;
     });
 }
 
@@ -429,41 +489,59 @@ fn malformed_destinations_host_conflicts_and_http_framing_never_reach_handler() 
 fn validated_target_bypasses_service_host_policy_and_echoes_across_flow_windows() {
     native(|owner| async move {
         const TOTAL: usize = 4 * 65_535 + 37;
-        exercise(owner, |mut request| async move {
-            if let Some(response) = survivor(&request) { return response; }
-            assert_eq!(request.connect_authority(), Some(TARGET));
-            assert!(request.extended_connect_protocol().is_none());
-            assert_eq!(request.head.uri, TARGET);
-            // Application mutation cannot alter the driver's admitted tunnel.
-            request.head.uri = "/application-local-name".to_owned();
-            assert_eq!(request.connect_authority(), Some(TARGET));
-            let mut body = request.body;
-            Http2ProducedResponse::streaming(
-                Response::new(200, "OK", Vec::new()),
-                NonZeroUsize::new(1).unwrap(),
-                NonZeroUsize::new(FRAME_BYTES).unwrap(),
-                move |cx, mut sender| async move {
-                    while let Some(frame) = next_input(&mut body).await {
-                        match frame.map_err(|_| HttpError::BodyChannelClosed)? {
-                            BodyFrame::Data(data) => sender.send_chunk(&cx, data.chunk()).await?,
-                            BodyFrame::Trailers(_) => return Err(HttpError::TrailersNotAllowed),
+        exercise(
+            owner,
+            |mut request| async move {
+                if let Some(response) = survivor(&request) {
+                    return response;
+                }
+                assert_eq!(request.connect_authority(), Some(TARGET));
+                assert!(request.extended_connect_protocol().is_none());
+                assert_eq!(request.head.uri, TARGET);
+                // Application mutation cannot alter the driver's admitted tunnel.
+                request.head.uri = "/application-local-name".to_owned();
+                assert_eq!(request.connect_authority(), Some(TARGET));
+                let mut body = request.body;
+                Http2ProducedResponse::streaming(
+                    Response::new(200, "OK", Vec::new()),
+                    NonZeroUsize::new(1).unwrap(),
+                    NonZeroUsize::new(FRAME_BYTES).unwrap(),
+                    move |cx, mut sender| async move {
+                        while let Some(frame) = next_input(&mut body).await {
+                            match frame.map_err(|_| HttpError::BodyChannelClosed)? {
+                                BodyFrame::Data(data) => {
+                                    sender.send_chunk(&cx, data.chunk()).await?
+                                }
+                                BodyFrame::Trailers(_) => {
+                                    return Err(HttpError::TrailersNotAllowed);
+                                }
+                            }
                         }
-                    }
-                    assert_eq!(sender.total_bytes(), TOTAL as u64);
-                    sender.finish(&cx)?;
-                    Ok(sender)
-                },
-            )
-        }, config(Some(TOTAL as u64)), |mut peer, control| async move {
-            let stream = peer.tunnel(TARGET, vec![Header::new("host", "DESTINATION.EXAMPLE:443")], false).await;
-            peer.head(stream, "200").await;
-            let input = vec![b'x'; TOTAL];
-            peer.data(stream, Bytes::from(input.clone()), true).await;
-            peer.output(stream, &input).await;
-            retired(&control.in_flight).await;
-            peer.survivor().await;
-            peer
-        }).await;
+                        assert_eq!(sender.total_bytes(), TOTAL as u64);
+                        sender.finish(&cx)?;
+                        Ok(sender)
+                    },
+                )
+            },
+            config(Some(TOTAL as u64)),
+            |mut peer, control| async move {
+                let stream = peer
+                    .tunnel(
+                        TARGET,
+                        vec![Header::new("host", "DESTINATION.EXAMPLE:443")],
+                        false,
+                    )
+                    .await;
+                peer.head(stream, "200").await;
+                let input = vec![b'x'; TOTAL];
+                peer.data(stream, Bytes::from(input.clone()), true).await;
+                peer.output(stream, &input).await;
+                retired(&control.in_flight).await;
+                peer.survivor().await;
+                peer
+            },
+        )
+        .await;
     });
 }
 
@@ -479,65 +557,90 @@ fn output_half_close_keeps_input_and_admission_until_request_owner_completes() {
         let mut settings = config(Some(128));
         settings.connection_request_body_buffer_bytes =
             NonZeroUsize::new(2 * 65_535 + FRAME_BYTES).unwrap();
-        exercise(owner, move |request| {
-            let started = Arc::clone(&started);
-            let drained = Arc::clone(&drained);
-            let released = Arc::clone(&released);
-            async move {
-                if let Some(response) = survivor(&request) { return response; }
-                let started = started.lock().unwrap().take().unwrap();
-                let drained = drained.lock().unwrap().take().unwrap();
-                let mut released = released.lock().unwrap().take().unwrap();
-                let mut body = request.body;
-                Http2ProducedResponse::streaming(
-                    Response::new(205, "Reset Content", Vec::new()),
-                    NonZeroUsize::new(1).unwrap(),
-                    NonZeroUsize::new(FRAME_BYTES).unwrap(),
-                    move |cx, mut sender| async move {
-                        started.send_blocking(cx.clone()).unwrap();
-                        sender.send_chunk(&cx, b"finished output").await?;
-                        sender.finish(&cx)?;
-                        let mut bytes = Vec::new();
-                        while let Some(frame) = next_input(&mut body).await {
-                            match frame.map_err(|_| HttpError::BodyChannelClosed)? {
-                                BodyFrame::Data(data) => bytes.extend_from_slice(data.chunk()),
-                                BodyFrame::Trailers(_) => return Err(HttpError::TrailersNotAllowed),
+        exercise(
+            owner,
+            move |request| {
+                let started = Arc::clone(&started);
+                let drained = Arc::clone(&drained);
+                let released = Arc::clone(&released);
+                async move {
+                    if let Some(response) = survivor(&request) {
+                        return response;
+                    }
+                    let started = started.lock().unwrap().take().unwrap();
+                    let drained = drained.lock().unwrap().take().unwrap();
+                    let mut released = released.lock().unwrap().take().unwrap();
+                    let mut body = request.body;
+                    Http2ProducedResponse::streaming(
+                        Response::new(205, "Reset Content", Vec::new()),
+                        NonZeroUsize::new(1).unwrap(),
+                        NonZeroUsize::new(FRAME_BYTES).unwrap(),
+                        move |cx, mut sender| async move {
+                            started.send_blocking(cx.clone()).unwrap();
+                            sender.send_chunk(&cx, b"finished output").await?;
+                            sender.finish(&cx)?;
+                            let mut bytes = Vec::new();
+                            while let Some(frame) = next_input(&mut body).await {
+                                match frame.map_err(|_| HttpError::BodyChannelClosed)? {
+                                    BodyFrame::Data(data) => bytes.extend_from_slice(data.chunk()),
+                                    BodyFrame::Trailers(_) => {
+                                        return Err(HttpError::TrailersNotAllowed);
+                                    }
+                                }
                             }
-                        }
-                        assert_eq!(bytes, b"late input");
-                        drained.send_blocking(()).unwrap();
-                        released.recv(&cx).await.map_err(|_| HttpError::BodyCancelled)?;
-                        Ok(sender)
-                    },
-                )
-            }
-        }, settings, move |mut peer, control| async move {
-            let stream = peer.tunnel(TARGET, Vec::new(), false).await;
-            peer.head(stream, "205").await;
-            peer.output(stream, b"finished output").await;
-            let request_cx = starting.recv(&control.owner).await.unwrap();
-            assert_ne!(request_cx.region_id(), control.server.region_id());
-            assert!(request_cx.checkpoint().is_ok());
-            assert_eq!(control.in_flight.load(Ordering::SeqCst), 1);
-            peer.data(stream, Bytes::from_static(b"late input"), true).await;
-            draining.recv(&control.owner).await.unwrap();
-            let refused = peer.tunnel(TARGET, Vec::new(), true).await;
-            peer.reset(refused, ErrorCode::RefusedStream, false).await;
-            assert_eq!(control.in_flight.load(Ordering::SeqCst), 1);
-            release.send_blocking(()).unwrap();
-            retired(&control.in_flight).await;
-            peer.survivor().await;
-            peer
-        }).await;
+                            assert_eq!(bytes, b"late input");
+                            drained.send_blocking(()).unwrap();
+                            released
+                                .recv(&cx)
+                                .await
+                                .map_err(|_| HttpError::BodyCancelled)?;
+                            Ok(sender)
+                        },
+                    )
+                }
+            },
+            settings,
+            move |mut peer, control| async move {
+                let stream = peer.tunnel(TARGET, Vec::new(), false).await;
+                peer.head(stream, "205").await;
+                peer.output(stream, b"finished output").await;
+                let request_cx = starting.recv(&control.owner).await.unwrap();
+                assert_ne!(request_cx.region_id(), control.server.region_id());
+                assert!(request_cx.checkpoint().is_ok());
+                assert_eq!(control.in_flight.load(Ordering::SeqCst), 1);
+                peer.data(stream, Bytes::from_static(b"late input"), true)
+                    .await;
+                draining.recv(&control.owner).await.unwrap();
+                let refused = peer.tunnel(TARGET, Vec::new(), true).await;
+                peer.reset(refused, ErrorCode::RefusedStream, false).await;
+                assert_eq!(control.in_flight.load(Ordering::SeqCst), 1);
+                release.send_blocking(()).unwrap();
+                retired(&control.in_flight).await;
+                peer.survivor().await;
+                peer
+            },
+        )
+        .await;
     });
 }
 
-#[test]
-fn both_lifetime_data_limits_and_tunnel_trailer_refusals_are_enforced() {
-    native(|owner| async move {
-        for action in ["input-limit", "input-trailers", "output-limit", "output-trailers"] {
-            exercise(owner.clone(), move |request| async move {
-                if let Some(response) = survivor(&request) { return response; }
+fn run_tunnel_refusal_case(action: &'static str) {
+    let expected_code = match action {
+        "input-limit" => ErrorCode::EnhanceYourCalm,
+        "input-trailers" => ErrorCode::ProtocolError,
+        "output-limit" | "output-trailers" => ErrorCode::Cancel,
+        other => panic!("unknown refusal case: {other}"),
+    };
+    native_with_workers(move |owner, workers| async move {
+        let started = Instant::now();
+        let stream_seen = Arc::new(AtomicUsize::new(0));
+        let stream_for_workflow = Arc::clone(&stream_seen);
+        exercise(
+            owner,
+            move |request| async move {
+                if let Some(response) = survivor(&request) {
+                    return response;
+                }
                 let mut body = request.body;
                 Http2ProducedResponse::streaming(
                     Response::new(200, "OK", Vec::new()),
@@ -546,40 +649,180 @@ fn both_lifetime_data_limits_and_tunnel_trailer_refusals_are_enforced() {
                     move |cx, mut sender| async move {
                         if action == "output-limit" {
                             let error = sender.send_chunk(&cx, b"ninebytes").await.unwrap_err();
-                            assert!(matches!(error, HttpError::BodyTooLargeDetailed { actual: 9, limit: 8 }));
+                            assert!(matches!(
+                                error,
+                                HttpError::BodyTooLargeDetailed {
+                                    actual: 9,
+                                    limit: 8
+                                }
+                            ));
                             assert_eq!(sender.total_bytes(), 0);
                             return Err(error);
                         }
                         if action == "output-trailers" {
-                            let error = sender.send_trailers(&cx, HeaderMap::new()).await.unwrap_err();
+                            let error = sender
+                                .send_trailers(&cx, HeaderMap::new())
+                                .await
+                                .unwrap_err();
                             assert!(matches!(error, HttpError::TrailersNotAllowed));
                             return Err(error);
                         }
                         while let Some(frame) = next_input(&mut body).await {
-                            if frame.is_err() { return Err(HttpError::BodyChannelClosed); }
+                            if frame.is_err() {
+                                return Err(HttpError::BodyChannelClosed);
+                            }
                         }
                         panic!("over-limit or trailer-bearing tunnel input cannot end cleanly")
                     },
                 )
-            }, config(Some(8)), move |mut peer, control| async move {
+            },
+            config(Some(8)),
+            move |mut peer, control| async move {
                 let stream = peer.tunnel(TARGET, Vec::new(), false).await;
+                stream_for_workflow.store(stream as usize, Ordering::SeqCst);
                 if action == "input-limit" {
                     peer.head(stream, "200").await;
-                    peer.data(stream, Bytes::from_static(b"ninebytes"), true).await;
-                    peer.reset(stream, ErrorCode::EnhanceYourCalm, false).await;
+                    peer.data(stream, Bytes::from_static(b"ninebytes"), true)
+                        .await;
+                    peer.reset(stream, expected_code, false).await;
                 } else if action == "input-trailers" {
                     peer.head(stream, "200").await;
-                    peer.connection.send_headers(stream, vec![Header::new("x-end", "true")], true).unwrap();
+                    peer.connection
+                        .send_headers(stream, vec![Header::new("x-end", "true")], true)
+                        .unwrap();
                     peer.flush().await;
-                    peer.reset(stream, ErrorCode::ProtocolError, false).await;
+                    peer.reset(stream, expected_code, false).await;
                 } else {
-                    peer.reset(stream, ErrorCode::Cancel, true).await;
+                    peer.reset(stream, expected_code, true).await;
                 }
+                eprintln!(
+                    "bi2462.202 step=reset_seen case={action} workers={workers} stream={stream} reset={expected_code:?} in_flight={} elapsed_ms={}",
+                    control.in_flight.load(Ordering::SeqCst),
+                    started.elapsed().as_millis()
+                );
                 retired(&control.in_flight).await;
+                eprintln!(
+                    "bi2462.202 step=in_flight_zero case={action} workers={workers} stream={stream} reset={expected_code:?} in_flight={} elapsed_ms={}",
+                    control.in_flight.load(Ordering::SeqCst),
+                    started.elapsed().as_millis()
+                );
+                peer.survivor().await;
+                eprintln!(
+                    "bi2462.202 step=survivor_answered case={action} workers={workers} stream={stream} reset={expected_code:?} in_flight={} elapsed_ms={}",
+                    control.in_flight.load(Ordering::SeqCst),
+                    started.elapsed().as_millis()
+                );
+                peer
+            },
+        )
+        .await;
+        let elapsed = started.elapsed();
+        eprintln!(
+            "bi2462.202 step=drain_finished case={action} workers={workers} stream={} reset={expected_code:?} in_flight=0 elapsed_ms={}",
+            stream_seen.load(Ordering::SeqCst),
+            elapsed.as_millis()
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "case={action} workers={workers} took {elapsed:?} (>= 5s budget)"
+        );
+    });
+}
+
+#[test]
+fn tunnel_refusal_input_limit_is_enforced() {
+    run_tunnel_refusal_case("input-limit");
+}
+
+#[test]
+fn tunnel_refusal_input_trailers_is_enforced() {
+    run_tunnel_refusal_case("input-trailers");
+}
+
+#[test]
+fn tunnel_refusal_output_limit_is_enforced() {
+    run_tunnel_refusal_case("output-limit");
+}
+
+#[test]
+fn tunnel_refusal_output_trailers_is_enforced() {
+    run_tunnel_refusal_case("output-trailers");
+}
+
+#[test]
+fn extended_connect_input_limit_refusal_retires_owner() {
+    native_with_workers(|owner, workers| async move {
+        let started = Instant::now();
+        let settings = config(None).with_extended_connect(NonZeroU64::new(8).unwrap());
+        let stream_seen = Arc::new(AtomicUsize::new(0));
+        let stream_for_workflow = Arc::clone(&stream_seen);
+        exercise(
+            owner,
+            move |request| async move {
+                if let Some(response) = survivor(&request) {
+                    return response;
+                }
+                assert_eq!(request.extended_connect_protocol(), Some("websocket"));
+                let mut body = request.body;
+                Http2ProducedResponse::streaming(
+                    Response::new(200, "OK", Vec::new()),
+                    NonZeroUsize::new(1).unwrap(),
+                    NonZeroUsize::new(FRAME_BYTES).unwrap(),
+                    move |_cx, _sender| async move {
+                        while let Some(frame) = next_input(&mut body).await {
+                            if frame.is_err() {
+                                return Err(HttpError::BodyChannelClosed);
+                            }
+                        }
+                        panic!("over-limit extended CONNECT tunnel input cannot end cleanly")
+                    },
+                )
+            },
+            settings,
+            move |mut peer, control| async move {
+                let stream = peer
+                    .open(
+                        vec![
+                            Header::new(":method", "CONNECT"),
+                            Header::new(":protocol", "websocket"),
+                            Header::new(":scheme", "http"),
+                            Header::new(":authority", "proxy.example"),
+                            Header::new(":path", "/ws"),
+                        ],
+                        false,
+                    )
+                    .await;
+                stream_for_workflow.store(stream as usize, Ordering::SeqCst);
+                peer.head(stream, "200").await;
+                peer.data(stream, Bytes::from_static(b"ninebytes"), true)
+                    .await;
+                peer.reset(stream, ErrorCode::EnhanceYourCalm, false).await;
+                eprintln!(
+                    "bi2462.202 step=reset_seen case=extended-input-limit workers={workers} stream={stream} reset=EnhanceYourCalm in_flight={} elapsed_ms={}",
+                    control.in_flight.load(Ordering::SeqCst),
+                    started.elapsed().as_millis()
+                );
+                retired(&control.in_flight).await;
+                eprintln!(
+                    "bi2462.202 step=in_flight_zero case=extended-input-limit workers={workers} stream={stream} reset=EnhanceYourCalm in_flight={} elapsed_ms={}",
+                    control.in_flight.load(Ordering::SeqCst),
+                    started.elapsed().as_millis()
+                );
                 peer.survivor().await;
                 peer
-            }).await;
-        }
+            },
+        )
+        .await;
+        let elapsed = started.elapsed();
+        eprintln!(
+            "bi2462.202 step=drain_finished case=extended-input-limit workers={workers} stream={} reset=EnhanceYourCalm in_flight=0 elapsed_ms={}",
+            stream_seen.load(Ordering::SeqCst),
+            elapsed.as_millis()
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "extended-input-limit workers={workers} took {elapsed:?} (>= 5s budget)"
+        );
     });
 }
 
@@ -594,27 +837,42 @@ fn buffered_refusals_finish_without_input_eof_but_cannot_accept_tunnels() {
                 settings = settings.with_request_body_policy(|head| {
                     if head.method == Method::Connect {
                         Err(Response::new(200, "OK", b"unowned tunnel".to_vec()))
-                    } else { Ok(None) }
+                    } else {
+                        Ok(None)
+                    }
                 });
             }
-            exercise(owner.clone(), move |request| {
-                let calls = Arc::clone(&handler_calls);
-                async move {
-                    if let Some(response) = survivor(&request) { return response; }
-                    calls.fetch_add(1, Ordering::SeqCst);
-                    Http2ProducedResponse::buffered(Response::new(status, "Response", b"buffered decision".to_vec()))
-                }
-            }, settings, move |mut peer, control| async move {
-                // A real tunnel opener waits for acceptance with input open.
-                // Refusal cannot wait for that peer to send its input EOF.
-                let stream = peer.tunnel(TARGET, Vec::new(), false).await;
-                peer.buffered(stream, if status == 403 { "403" } else { "500" }).await;
-                peer.reset(stream, ErrorCode::NoError, false).await;
-                retired(&control.in_flight).await;
-                assert_eq!(calls.load(Ordering::SeqCst), usize::from(!policy));
-                peer.survivor().await;
-                peer
-            }).await;
+            exercise(
+                owner.clone(),
+                move |request| {
+                    let calls = Arc::clone(&handler_calls);
+                    async move {
+                        if let Some(response) = survivor(&request) {
+                            return response;
+                        }
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        Http2ProducedResponse::buffered(Response::new(
+                            status,
+                            "Response",
+                            b"buffered decision".to_vec(),
+                        ))
+                    }
+                },
+                settings,
+                move |mut peer, control| async move {
+                    // A real tunnel opener waits for acceptance with input open.
+                    // Refusal cannot wait for that peer to send its input EOF.
+                    let stream = peer.tunnel(TARGET, Vec::new(), false).await;
+                    peer.buffered(stream, if status == 403 { "403" } else { "500" })
+                        .await;
+                    peer.reset(stream, ErrorCode::NoError, false).await;
+                    retired(&control.in_flight).await;
+                    assert_eq!(calls.load(Ordering::SeqCst), usize::from(!policy));
+                    peer.survivor().await;
+                    peer
+                },
+            )
+            .await;
         }
     });
 }
@@ -635,49 +893,64 @@ fn reset_explicit_cancellation_and_service_shutdown_retire_tunnel_owners() {
             let started = Arc::new(Mutex::new(Some(started)));
             let dropped = Arc::new(AtomicBool::new(false));
             let handler_dropped = Arc::clone(&dropped);
-            exercise(owner.clone(), move |request| {
-                let started = Arc::clone(&started);
-                let dropped = Arc::clone(&handler_dropped);
-                async move {
-                    if let Some(response) = survivor(&request) { return response; }
-                    let started = started.lock().unwrap().take().unwrap();
-                    let mut body = request.body;
-                    Http2ProducedResponse::streaming(
-                        Response::new(200, "OK", Vec::new()),
-                        NonZeroUsize::new(1).unwrap(),
-                        NonZeroUsize::new(FRAME_BYTES).unwrap(),
-                        move |cx, _sender| async move {
-                            let _dropped = Dropped(dropped);
-                            started.send_blocking(cx.clone()).unwrap();
-                            while let Some(frame) = next_input(&mut body).await {
-                                if frame.is_err() { return Err(HttpError::BodyCancelled); }
-                            }
-                            Err(HttpError::BodyChannelClosed)
-                        },
-                    )
-                }
-            }, config(Some(100)), move |mut peer, control| async move {
-                let stream = peer.tunnel(TARGET, Vec::new(), false).await;
-                peer.head(stream, "200").await;
-                let request_cx = starting.recv(&control.owner).await.unwrap();
-                assert_ne!(request_cx.region_id(), control.server.region_id());
-                assert_eq!(control.in_flight.load(Ordering::SeqCst), 1);
-                match cause {
-                    0 => {
-                        peer.connection.reset_stream(stream, ErrorCode::Cancel);
-                        peer.flush().await;
+            exercise(
+                owner.clone(),
+                move |request| {
+                    let started = Arc::clone(&started);
+                    let dropped = Arc::clone(&handler_dropped);
+                    async move {
+                        if let Some(response) = survivor(&request) {
+                            return response;
+                        }
+                        let started = started.lock().unwrap().take().unwrap();
+                        let mut body = request.body;
+                        Http2ProducedResponse::streaming(
+                            Response::new(200, "OK", Vec::new()),
+                            NonZeroUsize::new(1).unwrap(),
+                            NonZeroUsize::new(FRAME_BYTES).unwrap(),
+                            move |cx, _sender| async move {
+                                let _dropped = Dropped(dropped);
+                                started.send_blocking(cx.clone()).unwrap();
+                                while let Some(frame) = next_input(&mut body).await {
+                                    if frame.is_err() {
+                                        return Err(HttpError::BodyCancelled);
+                                    }
+                                }
+                                Err(HttpError::BodyChannelClosed)
+                            },
+                        )
                     }
-                    1 => request_cx.cancel_with(CancelKind::User, Some("explicit tunnel cancellation")),
-                    _ => control.server.cancel_with(CancelKind::User, Some("stop tunnel service")),
-                }
-                if cause != 2 {
-                    if cause == 1 { peer.reset(stream, ErrorCode::Cancel, false).await; }
-                    retired(&control.in_flight).await;
-                    assert!(request_cx.checkpoint().is_err());
-                    peer.survivor().await;
-                }
-                peer
-            }).await;
+                },
+                config(Some(100)),
+                move |mut peer, control| async move {
+                    let stream = peer.tunnel(TARGET, Vec::new(), false).await;
+                    peer.head(stream, "200").await;
+                    let request_cx = starting.recv(&control.owner).await.unwrap();
+                    assert_ne!(request_cx.region_id(), control.server.region_id());
+                    assert_eq!(control.in_flight.load(Ordering::SeqCst), 1);
+                    match cause {
+                        0 => {
+                            peer.connection.reset_stream(stream, ErrorCode::Cancel);
+                            peer.flush().await;
+                        }
+                        1 => request_cx
+                            .cancel_with(CancelKind::User, Some("explicit tunnel cancellation")),
+                        _ => control
+                            .server
+                            .cancel_with(CancelKind::User, Some("stop tunnel service")),
+                    }
+                    if cause != 2 {
+                        if cause == 1 {
+                            peer.reset(stream, ErrorCode::Cancel, false).await;
+                        }
+                        retired(&control.in_flight).await;
+                        assert!(request_cx.checkpoint().is_err());
+                        peer.survivor().await;
+                    }
+                    peer
+                },
+            )
+            .await;
             assert!(dropped.load(Ordering::SeqCst));
         }
     });

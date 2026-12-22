@@ -3651,13 +3651,45 @@ async fn dispatch_owned_h2_response<F, Fut>(
             }
         }
     };
-    // The request Cx may be cancelled. Cleanup publication belongs to its
-    // coordinator and happens only after the retirement barrier above.
-    if let Ok(permit) = resp_tx.reserve(cx).await {
+    // The request or coordinator Cx may already be cancelled. Cleanup
+    // publication happens only after the retirement barrier above and must not
+    // be dropped before releasing `ActiveProducedBody` / `InFlightRequestGuard`.
+    if let Ok(permit) = reserve_funnel_cleanup(resp_tx, cx).await {
         if (signal.phase() as u8) < ShutdownPhase::ForceClosing as u8 {
             let _ = permit.try_send(item);
         }
     }
+}
+
+/// Reserve a funnel slot for terminal request-cleanup publication after a
+/// request retirement barrier has completed.
+///
+/// The coordinator `Cx` may already be cancelled (for example by explicit
+/// service-owner region closure or a streaming input refusal), in which case
+/// ordinary `tx.reserve(cx)` would drop `FunnelItem::ProducedDone` /
+/// `StreamingDone` and strand `ActiveProducedBody` + `InFlightRequestGuard`.
+/// `try_reserve` succeeds immediately without checking cancellation when
+/// capacity is open; under backpressure, polling `tx.reserve(cx)` under
+/// `cx.masked_poll` waits until capacity opens or the connection funnel closes.
+async fn reserve_funnel_cleanup<'a>(
+    tx: &'a mpsc::Sender<FunnelItem>,
+    cx: &'a Cx,
+) -> Result<mpsc::SendPermit<'a, FunnelItem>, mpsc::SendError<()>> {
+    match tx.try_reserve() {
+        Ok(permit) => return Ok(permit),
+        Err(mpsc::SendError::Disconnected(())) => {
+            return Err(mpsc::SendError::Disconnected(()));
+        }
+        Err(mpsc::SendError::Full(()) | mpsc::SendError::Cancelled(())) => {}
+    }
+    let mut wake_guard = cx.masked_poll_guard();
+    let mut reserve = std::pin::pin!(tx.reserve(cx));
+    std::future::poll_fn(|task_cx| {
+        let (polled, suppressed) = cx.masked_poll(true, || reserve.as_mut().poll(task_cx));
+        wake_guard.set_suppressed(suppressed);
+        polled
+    })
+    .await
 }
 
 /// Dispatch one complete request to the handler on its own task.
@@ -3966,7 +3998,7 @@ where
                     race_force_close(&producer_signal, run).await,
                     &producer_cx,
                 );
-                if let Ok(permit) = resp_tx.reserve(&cx).await {
+                if let Ok(permit) = reserve_funnel_cleanup(&resp_tx, &cx).await {
                     permit.send(FunnelItem::ProducedDone { stream_id, outcome });
                 }
                 drop(producer_guard);

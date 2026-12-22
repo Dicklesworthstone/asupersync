@@ -346,12 +346,13 @@ impl LiveRequest {
         self.pending_trailers = None;
         if let Some(BodySource { cx, writer, .. }) = &mut self.source {
             // Publish the exact body cause before cancellation wakes readers.
+            // Keep the coordinator itself uncancelled so its retirement barrier
+            // and terminal cleanup publication complete without aborting.
             writer.fail(error.clone());
             cx.cancel_with(kind, Some("HTTP/2 live request body failed"));
-        }
-        // A coordinator can still be waiting for request admission and have
-        // no published BodySource. Its task handle must be cancelled too.
-        if let Some(coordinator) = &self.coordinator {
+        } else if let Some(coordinator) = &self.coordinator {
+            // A coordinator can still be waiting for request admission and have
+            // no published BodySource. Its task handle must be cancelled too.
             coordinator.cancel(kind);
         }
     }
@@ -594,7 +595,7 @@ impl StreamingRequests {
         // application/admission policy decides whether to accept the target.
         if !connect_tunnel
             && let Err(rejection) =
-            validate_host_header(&head.headers, head.version, &config.listener.allowed_hosts)
+                validate_host_header(&head.headers, head.version, &config.listener.allowed_hosts)
         {
             self.reject(
                 conn,
@@ -789,8 +790,8 @@ impl StreamingRequests {
                                 )
                             }
                             H2DispatchResponse::Produced(plan) => {
-                                let ordinary_tunnel = connect_tunnel
-                                    && (200..300).contains(&plan.response.status);
+                                let ordinary_tunnel =
+                                    connect_tunnel && (200..300).contains(&plan.response.status);
                                 let validation = if ordinary_tunnel {
                                     validate_h2_produced_connect_response(&plan.response)
                                 } else if suppress_response_body {
@@ -918,9 +919,11 @@ impl StreamingRequests {
                     suppress_response_body,
                 }
             };
-            // Cleanup publication uses the coordinator Cx; the cancelled request
-            // Cx must not prevent its owner from reporting that close completed.
-            if let Ok(permit) = response_sender.reserve(&cx).await {
+            // Cleanup publication happens only after the request retirement
+            // barrier above; a cancelled request or coordinator Cx must not
+            // drop terminal cleanup and strand `ActiveProducedBody` / in-flight
+            // credit.
+            if let Ok(permit) = reserve_funnel_cleanup(&response_sender, &cx).await {
                 let posted = permit.try_send(item).is_ok();
                 posted_by_coordinator.store(posted, Ordering::Release);
             }
