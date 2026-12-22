@@ -264,7 +264,7 @@ impl PendingAuthenticatedAccept {
             // client, so a matching dst_cid is not authority to feed it into
             // this pending server handshake. Client-side routing still uses
             // dst_cid in connection_manager.
-            ProtectedHeaderPrefix::Retry(_) => false,
+            ProtectedHeaderPrefix::Retry(_) | ProtectedHeaderPrefix::VersionNegotiation(_) => false,
             ProtectedHeaderPrefix::Short { dst_cid, .. } => dst_cid == local_cid,
         })
     }
@@ -413,9 +413,12 @@ impl PendingAuthenticatedAccept {
         let Ok(header) = ProtectedHeaderPrefix::decode(&packet.data, length) else {
             return Ok(());
         };
-        if matches!(header, ProtectedHeaderPrefix::Retry(_)) {
+        if matches!(
+            header,
+            ProtectedHeaderPrefix::Retry(_) | ProtectedHeaderPrefix::VersionNegotiation(_)
+        ) {
             // Defensive role check for direct callers as well as owns_packet.
-            // Retry supplies neither authenticated input credit nor TLS work.
+            // Retry and Version Negotiation supply neither authenticated input credit nor TLS work.
             return Ok(());
         }
         if let ProtectedHeaderPrefix::Short { .. } = header {
@@ -1353,6 +1356,42 @@ impl ManagedQuicEndpoint {
         });
     }
 
+    /// Answer an unsupported-version long-header datagram with a stateless
+    /// RFC 9000 §6 Version Negotiation packet advertising QUIC v1 (`1`).
+    #[cfg(feature = "tls")]
+    fn queue_version_negotiation(
+        &mut self,
+        client_scid: ConnectionId,
+        client_dcid: ConnectionId,
+        peer: SocketAddr,
+    ) {
+        if self.pending_outgoing.len()
+            >= self
+                .config
+                .packet_batch_size
+                .saturating_add(RETRY_QUEUE_SLACK)
+        {
+            return;
+        }
+        let mut data = Vec::with_capacity(16 + client_scid.len() + client_dcid.len());
+        crate::net::quic_core::encode_version_negotiation(
+            client_scid,
+            client_dcid,
+            &[1],
+            &mut data,
+        );
+        self.pending_outgoing.push_back(RoutedOutgoingPacket {
+            connection_id: client_dcid,
+            packet: OutgoingPacket {
+                dst_addr: peer,
+                data,
+                send_time: None,
+            },
+            final_handshake_flight: false,
+            ack_eliciting: false,
+        });
+    }
+
     /// Permanently stop authenticated admission while established peers drain.
     ///
     /// Clears the automatic policy and resolves every pending handshake as
@@ -1601,8 +1640,18 @@ impl ManagedQuicEndpoint {
             return Ok(false);
         }
         self.prune_authenticated_initial_routes();
-        if header.version != 1
-            || header.dst_cid.len() < 8
+        if header.version != 1 {
+            // RFC 9000 §6: reply statelessly with Version Negotiation for any
+            // unsupported non-zero version carrying a valid >=1200-byte Initial.
+            if header.version != 0
+                && packet.data.len() >= ACCEPT_MIN_INITIAL_BYTES
+                && packet.data.len() <= self.config.udp_config.max_packet_size
+            {
+                self.queue_version_negotiation(header.src_cid, header.dst_cid, packet.src_addr);
+            }
+            return Ok(true);
+        }
+        if header.dst_cid.len() < 8
             || packet.data.len() < ACCEPT_MIN_INITIAL_BYTES
             || packet.data.len() > self.config.udp_config.max_packet_size
             || self

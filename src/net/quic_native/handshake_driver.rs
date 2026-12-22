@@ -835,6 +835,23 @@ impl QuicHandshakeDriver {
         ))
     }
 
+    /// Start a standards-compliant QUIC v1 client handshake that automatically
+    /// encodes RFC 9000 §18.2 `initial_source_connection_id` (`0x0f`) matching
+    /// `local_cid` into `parameters`.
+    pub fn client_for_connection_id(
+        config: Arc<ClientConfig>,
+        server_name: ServerName<'static>,
+        parameters: TransportParameters,
+        local_cid: ConnectionId,
+    ) -> Result<Self, QuicTlsError> {
+        let mut encoded = Vec::new();
+        parameters
+            .with_initial_source_connection_id(local_cid)
+            .encode(&mut encoded)
+            .map_err(|_| handshake_failure("transport_parameters_encode"))?;
+        Self::client(config, server_name, encoded)
+    }
+
     /// Start a server handshake, advertising `transport_params`.
     pub fn server(
         config: Arc<ServerConfig>,
@@ -1124,10 +1141,17 @@ impl QuicHandshakeDriver {
                 Ok(ProtectedHeaderPrefix::Retry(_)) if offset == 0 => {
                     return Err(handshake_failure("unexpected_long_packet_type"));
                 }
+                Ok(ProtectedHeaderPrefix::VersionNegotiation(_)) if offset == 0 => {
+                    return Err(handshake_failure("version_negotiation_mismatch"));
+                }
                 Err(_) if offset == 0 => return Err(handshake_failure("packet_header_decode")),
                 // A malformed trailer after an authenticated packet is dropped,
                 // not fatal: the authenticated part already advanced TLS.
-                Ok(ProtectedHeaderPrefix::Retry(_) | ProtectedHeaderPrefix::Short { .. })
+                Ok(
+                    ProtectedHeaderPrefix::Retry(_)
+                    | ProtectedHeaderPrefix::VersionNegotiation(_)
+                    | ProtectedHeaderPrefix::Short { .. },
+                )
                 | Err(_) => break,
             };
             let packet_len = match prefix.packet_len(rest.len()) {
@@ -2184,6 +2208,20 @@ pub async fn client_handshake_over_udp_with_early_data(
                 Ok(prefix) => prefix,
                 Err(_) => continue,
             };
+            if let ProtectedHeaderPrefix::VersionNegotiation(ref vn) = prefix {
+                // RFC 9000 §6.2: accept a Version Negotiation packet only before
+                // any server packet has been processed, when both CIDs echo our
+                // Initial, and when QUIC v1 (0x0000_0001) is NOT offered.
+                if accepted_retry.is_none()
+                    && driver.peer_connection_id.is_none()
+                    && vn.dst_cid == client_scid
+                    && vn.src_cid == dcid
+                    && !vn.supported_versions.contains(&1)
+                {
+                    return Err(handshake_failure("version_negotiation_mismatch"));
+                }
+                continue;
+            }
             if let ProtectedHeaderPrefix::Retry(_) = prefix {
                 if accepted_retry.is_some() || driver.peer_connection_id.is_some() {
                     continue;

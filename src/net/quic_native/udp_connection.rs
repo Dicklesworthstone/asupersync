@@ -435,6 +435,14 @@ impl NativeQuicUdpConnection {
         if cx.checkpoint().is_err() {
             return Err(NativeQuicUdpConnectionError::Cancelled);
         }
+        if let Ok(local_params) = TransportParameters::decode(driver.local_transport_parameters())
+            && let Some(advertised_scid) = local_params.initial_source_connection_id()
+            && advertised_scid != local_cid
+        {
+            return Err(NativeQuicUdpConnectionError::TransportParameters(
+                "local initial_source_connection_id does not match client local_cid".into(),
+            ));
+        }
         let mut endpoint = endpoint;
         let early_one_rtt_packets = match client_handshake_over_udp_with_early_data(
             cx,
@@ -1272,7 +1280,8 @@ impl NativeQuicUdpConnection {
                 progress.receive_timed_out = true;
                 return Ok(progress);
             }
-            if packet.src_addr != self.peer_addr {
+            let address_changed = packet.src_addr != self.peer_addr;
+            if address_changed && packet.data.first().is_none_or(|byte| byte & 0x80 != 0) {
                 progress.packets_dropped = progress.packets_dropped.saturating_add(1);
                 self.refuse_foreign_initial(cx, &packet).await;
                 continue;
@@ -1281,6 +1290,10 @@ impl NativeQuicUdpConnection {
                 self.connection.inner().state(),
                 QuicConnectionState::Draining | QuicConnectionState::Closed
             ) {
+                if address_changed {
+                    progress.packets_dropped = progress.packets_dropped.saturating_add(1);
+                    continue;
+                }
                 // Never retransmit retained handshake/application data after
                 // closing. Only matching peer traffic can arm a cached close,
                 // at most once per base PTO, until the drain deadline expires.
@@ -1350,6 +1363,9 @@ impl NativeQuicUdpConnection {
                 progress.packets_dropped = progress.packets_dropped.saturating_add(1);
                 continue;
             }
+            let prev_highest_pn = self
+                .protection
+                .highest_accepted_packet_number(PacketProtectionSpace::OneRtt);
             let unprotected = match unprotect_1rtt_packet_with_connection(
                 cx,
                 self.local_cid,
@@ -1364,9 +1380,10 @@ impl NativeQuicUdpConnection {
                     return Err(NativeQuicUdpConnectionError::Cancelled);
                 }
                 Err(_err) => {
-                    if self
-                        .protection
-                        .integrity_limit_reached(PacketProtectionSpace::OneRtt)
+                    if !address_changed
+                        && self
+                            .protection
+                            .integrity_limit_reached(PacketProtectionSpace::OneRtt)
                     {
                         return Err(NativeQuicUdpConnectionError::Packet(
                             "1-RTT AEAD integrity limit reached".to_string(),
@@ -1423,6 +1440,11 @@ impl NativeQuicUdpConnection {
                     return Err(NativeQuicUdpConnectionError::Cancelled);
                 }
                 return Err(error.into());
+            }
+            if address_changed
+                && prev_highest_pn.is_none_or(|prev| header.packet_number > prev)
+            {
+                self.peer_addr = packet.src_addr;
             }
             self.last_activity = self.last_activity.max(packet.receive_time);
             self.sent_since_receive = false;
@@ -1684,18 +1706,20 @@ fn bind_transport_parameters(
     config.max_local_uni = config
         .max_local_uni
         .min(peer.initial_max_streams_uni.unwrap_or(0));
-    config.connection_send_limit = config
-        .connection_send_limit
-        .min(peer.initial_max_data.unwrap_or(0));
+    // RFC 9000 §4.1: the sender's initial stream and connection send limits
+    // are owned by the peer's advertised transport parameters. Clamping them
+    // below what the peer advertised deadlocks against standards-based peers
+    // (such as quinn) that wait until their advertised window is partially
+    // consumed before issuing MAX_DATA / MAX_STREAM_DATA updates.
+    config.connection_send_limit = peer.initial_max_data.unwrap_or(0);
     config.connection_recv_limit = config
         .connection_recv_limit
         .min(local.initial_max_data.unwrap_or(0));
 
-    let send_cap = config.send_window;
     let send_windows = StreamWindows {
-        local_bidi: send_cap.min(peer.initial_max_stream_data_bidi_remote.unwrap_or(0)),
-        remote_bidi: send_cap.min(peer.initial_max_stream_data_bidi_local.unwrap_or(0)),
-        uni: send_cap.min(peer.initial_max_stream_data_uni.unwrap_or(0)),
+        local_bidi: peer.initial_max_stream_data_bidi_remote.unwrap_or(0),
+        remote_bidi: peer.initial_max_stream_data_bidi_local.unwrap_or(0),
+        uni: peer.initial_max_stream_data_uni.unwrap_or(0),
     };
     let recv_cap = config.recv_window;
     let recv_windows = StreamWindows {

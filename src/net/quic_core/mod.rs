@@ -299,6 +299,36 @@ impl ProtectedLongHeaderPrefix {
     }
 }
 
+/// RFC 9000 §17.2.1 Version Negotiation packet header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VersionNegotiationHeader {
+    /// Destination connection ID (echoes client SCID).
+    pub dst_cid: ConnectionId,
+    /// Source connection ID (echoes client DCID).
+    pub src_cid: ConnectionId,
+    /// List of QUIC versions supported by the server.
+    pub supported_versions: Vec<u32>,
+}
+
+/// Encode a stateless RFC 9000 §17.2.1 Version Negotiation packet.
+pub fn encode_version_negotiation(
+    dst_cid: ConnectionId,
+    src_cid: ConnectionId,
+    supported_versions: &[u32],
+    out: &mut Vec<u8>,
+) {
+    // Form bit = 1, fixed bit = 1 (RFC 9000 §17.2.1 allows arbitrary unused bits).
+    out.push(0xc0);
+    out.extend_from_slice(&0u32.to_be_bytes());
+    out.push(dst_cid.len() as u8);
+    out.extend_from_slice(dst_cid.as_bytes());
+    out.push(src_cid.len() as u8);
+    out.extend_from_slice(src_cid.as_bytes());
+    for version in supported_versions {
+        out.extend_from_slice(&version.to_be_bytes());
+    }
+}
+
 /// The part of a still-protected QUIC packet header that a receiver may read
 /// before removing header protection (RFC 9001 §5.4).
 ///
@@ -312,6 +342,8 @@ pub enum ProtectedHeaderPrefix {
     Long(ProtectedLongHeaderPrefix),
     /// Retry packet (carries no header protection; fully decoded).
     Retry(RetryHeader),
+    /// Version Negotiation packet (RFC 9000 §17.2.1; version == 0, unprotected).
+    VersionNegotiation(VersionNegotiationHeader),
     /// 1-RTT short-header packet.
     Short {
         /// Destination connection ID.
@@ -345,16 +377,17 @@ impl ProtectedHeaderPrefix {
         match self {
             Self::Long(prefix) => prefix.dst_cid,
             Self::Retry(header) => header.dst_cid,
+            Self::VersionNegotiation(header) => header.dst_cid,
             Self::Short { dst_cid, .. } => *dst_cid,
         }
     }
 
-    /// Offset of the packet-number field, or `None` for Retry packets.
+    /// Offset of the packet-number field, or `None` for Retry/Version Negotiation packets.
     #[must_use]
     pub fn packet_number_offset(&self) -> Option<usize> {
         match self {
             Self::Long(prefix) => Some(prefix.packet_number_offset),
-            Self::Retry(_) => None,
+            Self::Retry(_) | Self::VersionNegotiation(_) => None,
             Self::Short {
                 packet_number_offset,
                 ..
@@ -366,12 +399,12 @@ impl ProtectedHeaderPrefix {
     ///
     /// Long-header packets end where their Length field says, which is what
     /// lets coalesced packets (RFC 9000 §12.2) be separated before any key is
-    /// touched. Short-header and Retry packets extend to the end of the
-    /// datagram.
+    /// touched. Short-header, Retry, and Version Negotiation packets extend to
+    /// the end of the datagram.
     pub fn packet_len(&self, datagram_len: usize) -> Result<usize, QuicCoreError> {
         match self {
             Self::Long(prefix) => prefix.packet_len(datagram_len),
-            Self::Retry(_) | Self::Short { .. } => Ok(datagram_len),
+            Self::Retry(_) | Self::VersionNegotiation(_) | Self::Short { .. } => Ok(datagram_len),
         }
     }
 }
@@ -505,6 +538,28 @@ pub struct TransportParameters {
 }
 
 impl TransportParameters {
+    /// Set RFC 9000 §18.2 `initial_source_connection_id` (`0x0f`), replacing
+    /// any prior `0x0f` entry so standards-based peers can authenticate the
+    /// endpoint's initial Source Connection ID.
+    #[must_use]
+    pub fn with_initial_source_connection_id(mut self, cid: ConnectionId) -> Self {
+        self.unknown.retain(|param| param.id != 0x0f);
+        self.unknown.push(UnknownTransportParameter {
+            id: 0x0f,
+            value: cid.as_bytes().to_vec(),
+        });
+        self
+    }
+
+    /// Return the RFC 9000 §18.2 `initial_source_connection_id` (`0x0f`) if present.
+    #[must_use]
+    pub fn initial_source_connection_id(&self) -> Option<ConnectionId> {
+        self.unknown
+            .iter()
+            .find(|param| param.id == 0x0f)
+            .and_then(|param| ConnectionId::new(&param.value).ok())
+    }
+
     /// Encode transport parameters to TLV bytes.
     ///
     /// Values that RFC 9000 §18.2 makes invalid (and that [`Self::decode`]
@@ -797,6 +852,11 @@ fn decode_long_header(input: &[u8]) -> Result<(PacketHeader, usize), QuicCoreErr
         ProtectedHeaderPrefix::Retry(header) => {
             return Ok((PacketHeader::Retry(header), input.len()));
         }
+        ProtectedHeaderPrefix::VersionNegotiation(_) => {
+            return Err(QuicCoreError::InvalidHeader(
+                "version negotiation packets have no PacketHeader representation",
+            ));
+        }
         ProtectedHeaderPrefix::Long(prefix) => prefix,
         ProtectedHeaderPrefix::Short { .. } => {
             unreachable!("long-header prefix decoder never yields a short header")
@@ -841,6 +901,44 @@ fn decode_long_header_prefix(input: &[u8]) -> Result<ProtectedHeaderPrefix, Quic
         return Err(QuicCoreError::UnexpectedEof);
     }
     let first = input[0];
+    let version = u32::from_be_bytes([input[1], input[2], input[3], input[4]]);
+    if version == 0 {
+        // RFC 9000 §17.2.1: Version Negotiation packets have version 0, an
+        // unused fixed bit, DCID, SCID, and a non-empty list of 32-bit versions.
+        let mut pos = 5usize;
+        let dcid_len = input[pos] as usize;
+        pos += 1;
+        let dst_cid = read_cid(input, &mut pos, dcid_len)?;
+        if pos >= input.len() {
+            return Err(QuicCoreError::UnexpectedEof);
+        }
+        let scid_len = input[pos] as usize;
+        pos += 1;
+        let src_cid = read_cid(input, &mut pos, scid_len)?;
+        let rem = input.len().saturating_sub(pos);
+        if rem == 0 || rem % 4 != 0 {
+            return Err(QuicCoreError::InvalidHeader(
+                "version negotiation payload must be a non-empty list of 32-bit versions",
+            ));
+        }
+        let mut supported_versions = Vec::with_capacity(rem / 4);
+        while pos < input.len() {
+            supported_versions.push(u32::from_be_bytes([
+                input[pos],
+                input[pos + 1],
+                input[pos + 2],
+                input[pos + 3],
+            ]));
+            pos += 4;
+        }
+        return Ok(ProtectedHeaderPrefix::VersionNegotiation(
+            VersionNegotiationHeader {
+                dst_cid,
+                src_cid,
+                supported_versions,
+            },
+        ));
+    }
     if first & 0x40 == 0 {
         return Err(QuicCoreError::InvalidHeader("long header fixed bit unset"));
     }
@@ -856,9 +954,7 @@ fn decode_long_header_prefix(input: &[u8]) -> Result<ProtectedHeaderPrefix, Quic
     // They are not reserved bits and are not covered by header protection,
     // so no value there may reject the packet.
 
-    let mut pos = 1usize;
-    let version = u32::from_be_bytes([input[pos], input[pos + 1], input[pos + 2], input[pos + 3]]);
-    pos += 4;
+    let mut pos = 5usize;
 
     let dcid_len = input[pos] as usize;
     pos += 1;
