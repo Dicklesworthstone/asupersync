@@ -65,6 +65,16 @@ fn main() {
                 .map(|raw| raw.to_ascii_lowercase().replace('_', "-"))
         })
         .collect();
+    // Full native builds need the reactor even with defaults off. A Cargo
+    // feature edge here would also enable native-runtime on wasm32, where
+    // an explicit request for that feature must remain a compile error.
+    if env::var_os("CARGO_FEATURE_FULL_PLATFORM").is_some()
+        && env::var_os("CARGO_FEATURE_NATIVE_RUNTIME").is_none()
+        && env::var("CARGO_CFG_TARGET_ARCH").is_ok_and(|arch| arch != "wasm32")
+    {
+        println!("cargo:rustc-cfg=feature=\"native-runtime\"");
+        enabled_features.push("native-runtime".to_owned());
+    }
     enabled_features.sort();
     enabled_features.dedup();
     println!(

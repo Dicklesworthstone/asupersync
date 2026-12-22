@@ -200,7 +200,12 @@ full-serialization = [
     "dep:prost",
 ]
 full-platform = [
-    "native-runtime",
+    # Browser builds also select this bundle. Only the dependency tables
+    # are target-specific; build.rs sets the native-runtime cfg on native targets.
+    "dep:polling",
+    "dep:socket2",
+    "dep:libc",
+    "dep:windows-sys",
     "dep:nix",
     "dep:signal-hook",
     "dep:sysinfo",
