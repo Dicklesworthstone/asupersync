@@ -269,6 +269,13 @@ artifacts.
 
 ### Fixed
 
+- **`createBrowserRuntime()` works in a dedicated worker without options.**
+  `@asupersync/browser` checked the worker's own global object for support but
+  then chose the execution lane from the caller's missing `globalObject`. So
+  every dedicated worker was refused as an unsupported runtime, unless the
+  caller passed `globalObject: globalThis`. The same call now runs in dedicated
+  and nested workers, and shared and service workers report their own role with
+  their refusal. Affects 0.7.0.
 - **Split WebSocket writes finish whatever waker polls them.**
   A write, close or scheduled ping on a split WebSocket with a heartbeat
   registered the task's waker in a loop that ended only when a clone of the

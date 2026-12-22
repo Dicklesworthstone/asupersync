@@ -15,7 +15,10 @@ console.log(JSON.stringify({ scenario: "bounded-request-expansion", sha256: Obje
   scope: "actual mapping/record code; native streams/fetch; explicit handle/terminal/limit doubles" }));
 const context = createContext({ ReadableStream, ReadableStreamDefaultReader, AbortController, TextDecoder, Uint8Array });
 const modules = Object.fromEntries(names.map(n => [n, new SourceTextModule(stripTypeScriptTypes(sources[n], { mode: "transform" }), { context })]));
-const limits = new SyntheticModule(["BROWSER_FETCH_LIMITS"], function () { this.setExport("BROWSER_FETCH_LIMITS", { maxChunkBytes: 1_048_576 }); }, { context });
+const limits = new SyntheticModule(["BROWSER_FETCH_LIMITS", "browserFetchFailedInTransport"], function () {
+  this.setExport("BROWSER_FETCH_LIMITS", { maxChunkBytes: 1_048_576 });
+  this.setExport("browserFetchFailedInTransport", () => false);
+}, { context });
 for (const module of Object.values(modules)) if (module.status === "unlinked") await module.link(name => {
   if (name === "./fetch.js") return limits;
   const result = modules[name.replace("./", "").replace(".js", "")]; assert.ok(result, name); return result;

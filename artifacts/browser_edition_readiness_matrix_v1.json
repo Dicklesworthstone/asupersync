@@ -531,6 +531,11 @@
           "path": "tests/fixtures/dedicated-worker-consumer/"
         },
         {
+          "lane_id": "browser_default_global_engines",
+          "kind": "script",
+          "path": "scripts/test_engines_browser_default_global.mjs"
+        },
+        {
           "lane_id": "wasm_browser_feasibility_matrix",
           "kind": "contract_test",
           "path": "tests/wasm_browser_feasibility_matrix.rs"
