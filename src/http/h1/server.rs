@@ -3502,6 +3502,7 @@ where
         config.incoming_body_frame_capacity,
         config.incoming_body_queued_bytes,
     );
+    let body_is_empty = streaming.body_kind.is_empty();
     let consumer = writer.consumer_observer();
     let mut request = StreamingServerRequest::new(streaming.head, body);
     request.peer_addr = streaming.peer_addr;
@@ -3515,9 +3516,10 @@ where
             let (mut input, mut output) = crate::io::split_owned(&mut *io);
             let handler = async {
                 let produced = handler.await;
-                Some(if consumer.dropped() {
-                    // Preserve the existing drain-before-response policy when
-                    // the handler abandoned its incoming body.
+                Some(if body_is_empty || consumer.dropped() {
+                    // Preserve the existing drain-before-response and caller
+                    // `defer_completion` policy when the request has no body
+                    // or the handler abandoned its incoming body.
                     ProducedFlowProgress::Waiting(produced)
                 } else {
                     // Even legacy serving defers the successful final bytes
