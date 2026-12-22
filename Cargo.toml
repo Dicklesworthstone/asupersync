@@ -200,7 +200,12 @@ full-serialization = [
     "dep:prost",
 ]
 full-platform = [
-    "native-runtime",
+    # Browser builds also select this bundle. Only the dependency tables
+    # are target-specific; build.rs sets the native-runtime cfg on native targets.
+    "dep:polling",
+    "dep:socket2",
+    "dep:libc",
+    "dep:windows-sys",
     "dep:nix",
     "dep:signal-hook",
     "dep:sysinfo",
@@ -260,8 +265,8 @@ desktop-runtime-profile = ["runtime-core", "native-runtime", "process", "service
 # Canonical wasm browser profiles (FP-BR-* in the wasm build plan).
 # runtime-core is part of every profile so a consumer can select only the
 # profile under default-features = false. Native OS dependencies stay excluded
-# on wasm32 via target-gated dependency tables even when full-platform reaches
-# the native-runtime marker transitively.
+# on wasm32 via target-gated dependency tables and build.rs emits the
+# native-runtime cfg only on non-wasm32 targets.
 wasm-browser-dev = ["wasm-runtime", "browser-io", "runtime-core"]
 wasm-browser-prod = ["wasm-runtime", "browser-io", "runtime-core"]
 wasm-browser-deterministic = ["wasm-runtime", "deterministic-mode", "browser-trace", "runtime-core"]

@@ -216,6 +216,59 @@ fn wasm_browser_profiles_include_runtime_core_and_forbid_native_runtime() {
 }
 
 #[test]
+fn wasm_browser_profiles_exclude_forbidden_features_transitively() {
+    let source = std::fs::read_to_string(repo_root().join("src/lib.rs")).unwrap();
+    let forbidden: Vec<_> = source
+        .lines()
+        .zip(source.lines().skip(1))
+        .filter(|(_, next)| next.starts_with("compile_error!"))
+        .filter_map(|(guard, _)| {
+            guard
+                .strip_prefix("#[cfg(all(target_arch = \"wasm32\", feature = \"")?
+                .strip_suffix("\"))]")
+        })
+        .collect();
+    assert!(forbidden.contains(&"native-runtime"));
+
+    // Ask Cargo to resolve the full graph, including nested, multiline bundles.
+    for profile in WASM_PROFILES {
+        let output = Command::new(cargo_bin())
+            .current_dir(repo_root())
+            .args([
+                "tree",
+                "--locked",
+                "--offline",
+                "-p",
+                "asupersync",
+                "--target=wasm32-unknown-unknown",
+                "--no-default-features",
+                "--features",
+                profile,
+                "--edges=normal",
+                "--depth=0",
+                "--prefix=none",
+                "--format={f}",
+            ])
+            .output()
+            .expect("failed to resolve wasm features");
+        assert!(
+            output.status.success(),
+            "{profile}: {}",
+            render_output(&output)
+        );
+        let features = String::from_utf8(output.stdout).unwrap();
+        let enabled: Vec<_> = features.trim().split(',').collect();
+        assert!(
+            enabled.contains(profile),
+            "{profile} missing from {features}"
+        );
+        for feature in &forbidden {
+            assert!(!enabled.contains(feature), "{profile} enables {feature}");
+        }
+    }
+}
+
+#[test]
 fn canonical_wasm_profiles_match_browser_matrix() {
     let mut profiles = WASM_PROFILES.to_vec();
     profiles.sort_unstable();

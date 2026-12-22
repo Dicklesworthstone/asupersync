@@ -90,10 +90,12 @@ thread_local! {
 ///
 /// The worker owns an Arc for this entire scope, so its address cannot be
 /// reused. The pointer is compared only; it is never dereferenced.
+#[cfg_attr(not(feature = "native-runtime"), allow(dead_code))]
 struct BlockingWorkerIdentity {
     previous: *const BlockingPoolInner,
 }
 
+#[cfg_attr(not(feature = "native-runtime"), allow(dead_code))]
 impl BlockingWorkerIdentity {
     fn enter(inner: &Arc<BlockingPoolInner>) -> Self {
         let previous = CURRENT_BLOCKING_POOL.with(|current| current.replace(Arc::as_ptr(inner)));
@@ -138,6 +140,7 @@ fn drain_thread_handles(handles: &mut Vec<ThreadJoinHandle<()>>) -> Vec<ThreadJo
     std::mem::take(handles)
 }
 
+#[cfg_attr(not(feature = "native-runtime"), allow(dead_code))]
 fn drain_finished_thread_handles(
     handles: &mut Vec<ThreadJoinHandle<()>>,
 ) -> Vec<ThreadJoinHandle<()>> {
@@ -179,6 +182,7 @@ pub(crate) fn discard_panic_payload(payload: Box<dyn std::any::Any + Send>) -> b
     }
 }
 
+#[cfg_attr(not(feature = "native-runtime"), allow(dead_code))]
 fn run_worker_hook(hook: Option<&(dyn Fn() + Send + Sync)>) {
     if let Some(hook) = hook
         && let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(hook))
@@ -323,6 +327,7 @@ impl BlockingPoolAffinityState {
         Ok(())
     }
 
+    #[cfg_attr(not(feature = "native-runtime"), allow(dead_code))]
     fn pop_local(&self, cohort: usize) -> Option<(BlockingTask, BlockingTaskDequeueKind)> {
         self.cohort_queues.get(cohort).and_then(|queue| {
             queue.pop().map(|task| {
@@ -333,6 +338,7 @@ impl BlockingPoolAffinityState {
         })
     }
 
+    #[cfg_attr(not(feature = "native-runtime"), allow(dead_code))]
     fn record_spill_dispatch(&self) {
         self.spill_dispatches.fetch_add(1, Ordering::Relaxed);
     }
@@ -351,6 +357,7 @@ impl BlockingPoolAffinityState {
     /// locality *preference*, not a hard partition, so stealing as a last resort
     /// preserves locality (own cohort and global are tried first) while keeping
     /// the pool work-conserving and deadlock-free.
+    #[cfg_attr(not(feature = "native-runtime"), allow(dead_code))]
     fn steal_foreign_cohort(
         &self,
         own_cohort: usize,
@@ -385,6 +392,7 @@ impl BlockingPoolAffinityState {
     }
 }
 
+#[cfg_attr(not(feature = "native-runtime"), allow(dead_code))]
 struct BlockingPoolInner {
     /// Minimum number of threads to keep alive.
     min_threads: usize,
@@ -447,6 +455,7 @@ struct BlockingPoolInner {
     thread_handles: Mutex<Vec<ThreadJoinHandle<()>>>,
 }
 
+#[cfg_attr(not(feature = "native-runtime"), allow(dead_code))]
 struct BlockingPoolAffinityState {
     cohort_count: usize,
     local_queue_soft_limit: usize,
@@ -459,6 +468,7 @@ struct BlockingPoolAffinityState {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "native-runtime"), allow(dead_code))]
 enum BlockingTaskDequeueKind {
     Global,
     Local,
@@ -1480,6 +1490,7 @@ fn blocking_pool_advisory_pool_sizing_decision(
     )
 }
 
+#[cfg_attr(not(feature = "native-runtime"), allow(dead_code))]
 fn pop_next_blocking_task(
     inner: &BlockingPoolInner,
     assigned_cohort: Option<usize>,
@@ -1645,6 +1656,7 @@ impl StrandedBlockingTasks {
 /// worker remains, queued work stays available to it. If this was the last
 /// claim, every queue is detached and its handles are completed as cancelled
 /// after the mutex is released.
+#[cfg_attr(not(feature = "native-runtime"), allow(dead_code))]
 fn rollback_failed_worker_spawn_locked(inner: &BlockingPoolInner) -> Option<StrandedBlockingTasks> {
     let claimed_workers = inner.active_threads.fetch_sub(1, Ordering::AcqRel);
     debug_assert!(claimed_workers > 0, "failed spawn must own a worker claim");
@@ -1918,6 +1930,7 @@ fn maybe_spawn_thread_on_inner(inner: &Arc<BlockingPoolInner>) {
 /// Atomically claims one idle-retirement slot without dropping below min_threads.
 ///
 /// Returns true only for the single worker allowed to retire at the current floor.
+#[cfg_attr(not(feature = "native-runtime"), allow(dead_code))]
 fn try_claim_idle_retirement(inner: &BlockingPoolInner) -> bool {
     let mut current = inner.active_threads.load(Ordering::Relaxed);
     loop {
@@ -1944,10 +1957,12 @@ fn try_claim_idle_retirement(inner: &BlockingPoolInner) -> bool {
 /// cohort that no live worker serves would therefore wait for as long as the
 /// live workers stay busy (br-asupersync-mopkmt M3). These turns bound that
 /// wait while leaving locality the rule.
+#[cfg_attr(not(feature = "native-runtime"), allow(dead_code))]
 const FOREIGN_COHORT_TURN_INTERVAL: usize = 16;
 
 /// The worker loop for blocking pool threads.
 #[allow(clippy::significant_drop_tightening)] // Condvar wait pattern intentionally holds and rechecks under mutex.
+#[cfg_attr(not(feature = "native-runtime"), allow(dead_code))]
 fn blocking_worker_loop(inner: &BlockingPoolInner, assigned_cohort: Option<usize>) -> bool {
     let mut idle_since: Option<Instant> = None;
     let mut cohort_dispatch_streak = 0usize;
@@ -2178,6 +2193,7 @@ impl BlockingPoolAffinityState {
     /// Takes a task from the first other cohort with work, starting at
     /// `*cursor`, and moves `*cursor` past that cohort, so successive turns
     /// visit every cohort instead of always draining the lowest-numbered one.
+    #[cfg_attr(not(feature = "native-runtime"), allow(dead_code))]
     fn steal_foreign_cohort_after(
         &self,
         own_cohort: usize,

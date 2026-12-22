@@ -120,6 +120,7 @@ use crate::runtime::task_handle::TaskHandle;
 /// scheduler shutdown flag while its worker is on loan. The shutdown hooks
 /// notify the thread directly; this bounds the wait for a shutdown signal
 /// that bypasses them.
+#[cfg_attr(not(feature = "native-runtime"), allow(dead_code))]
 const BACKGROUND_WAIT_SLICE: Duration = Duration::from_millis(100);
 
 /// Park slice of the degraded root loop after a shutdown signal, when no
@@ -183,6 +184,7 @@ enum WorkerSlot {
     /// This caller asked the background thread to yield the worker.
     Requested(ThreadId),
     /// The background thread stopped and left the worker for this caller.
+    #[cfg_attr(not(feature = "native-runtime"), allow(dead_code))]
     Offered(ThreadId, ErasedWorker),
     /// A `block_on` caller is driving the worker.
     Loaned,
@@ -436,6 +438,7 @@ impl CurrentThreadDriver {
     /// a `block_on` caller asks for it, offers it (unless this thread still
     /// owns live local tasks, which must be polled here), waits for it to
     /// come back, and repeats; exits once the scheduler shutdown flag is set.
+    #[cfg_attr(not(feature = "native-runtime"), allow(dead_code))]
     pub fn run_background(&self, worker: ThreeLaneWorker, on_start: impl FnOnce()) {
         // Cover the startup hook as well as dispatch: a dead background
         // thread can never answer a loan request. Install its identity first
@@ -767,6 +770,7 @@ impl CurrentThreadDriver {
 }
 
 /// Close the loan protocol even when a worker hook or dispatch unwinds.
+#[cfg_attr(not(feature = "native-runtime"), allow(dead_code))]
 struct BackgroundExit<'a>(&'a CurrentThreadDriver);
 
 impl Drop for BackgroundExit<'_> {

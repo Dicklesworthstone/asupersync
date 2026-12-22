@@ -81,6 +81,7 @@ impl DeadlineCompletionState {
 }
 
 #[derive(Debug)]
+#[cfg_attr(not(feature = "native-runtime"), allow(dead_code))]
 struct DeadlineCompletion {
     task_id: TaskId,
     task_type: Option<String>,
@@ -111,6 +112,7 @@ pub(crate) struct DeadlineCompletionQueue {
     callback_panics: AtomicU64,
 }
 
+#[cfg_attr(not(feature = "native-runtime"), allow(dead_code))]
 impl DeadlineCompletionQueue {
     pub(crate) fn new() -> Self {
         Self::with_capacity(MAX_QUEUED_DEADLINE_COMPLETIONS)
@@ -463,6 +465,7 @@ impl DeadlineTaskSnapshot {
         }
     }
 
+    #[cfg_attr(not(feature = "native-runtime"), allow(dead_code))]
     pub(crate) fn for_native_monitor(
         task: &TaskRecord,
         completions: &DeadlineCompletionQueue,
@@ -551,12 +554,14 @@ impl DeadlineMonitor {
         self.metrics_provider = Some(provider);
     }
 
+    #[cfg_attr(not(feature = "native-runtime"), allow(dead_code))]
     pub(crate) fn attach_native_completions(&mut self, queue: Arc<DeadlineCompletionQueue>) {
         self.native_completions = Some(queue);
     }
 
     /// Consume a bounded batch without holding either queue or runtime locks.
     /// Closing atomically seals the queue and takes every accepted observation.
+    #[cfg_attr(not(feature = "native-runtime"), allow(dead_code))]
     pub(crate) fn drain_native_completions(&mut self, close: bool) {
         let Some(queue) = self.native_completions.clone() else {
             return;
