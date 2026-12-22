@@ -66,3 +66,4 @@ missing_panics_doc = "allow"
 [dev-dependencies]
 asupersync = { version = "0.7.0", path = "..", features = ["test-internals"] }
 futures-lite = "2"
+hyper = { version = "1", features = ["http2", "client"] }

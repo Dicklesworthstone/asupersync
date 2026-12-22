@@ -89,9 +89,23 @@ pub enum CancellationMode {
     /// Returns `Err(AdapterError::CancellationIgnored)`.
     Strict,
 
-    /// Use a timeout as a cancellation mechanism. If cancellation is requested
-    /// and the future doesn't complete within the fallback timeout, it is
-    /// dropped.
+    /// Use a clock-backed timeout as a cancellation grace window.
+    ///
+    /// When configured through an [`AdapterConfig`] entry point
+    /// ([`cancel::CancelAware::with_config`],
+    /// [`runtime::with_tokio_context_with_config`], or
+    /// [`tower_bridge::FromTower::with_config`]), once cancellation is
+    /// observed while the wrapped future is pending, the adapter continues
+    /// polling it on wake until either it finishes (`CancelResult::Completed`)
+    /// or [`AdapterConfig::fallback_timeout`] elapses on the caller's `Cx`
+    /// clock (falling back to wall clock when no timer driver is attached).
+    /// If `fallback_timeout` is `None`, no grace window is granted and the
+    /// pending future is dropped immediately on cancellation.
+    ///
+    /// Note: the legacy [`cancel::CancelAware::new`] and
+    /// [`cancel::CancelAware::with_signal`] constructors accept no
+    /// [`AdapterConfig`] and retain their v0.7.x one-extra-poll fallback
+    /// budget for backwards compatibility.
     TimeoutFallback,
 }
 
@@ -101,11 +115,20 @@ pub struct AdapterConfig {
     /// How to handle cancellation for wrapped futures.
     pub cancellation_mode: CancellationMode,
 
-    /// Fallback timeout duration for `CancellationMode::TimeoutFallback`.
+    /// Fallback timeout duration for [`CancellationMode::TimeoutFallback`].
+    ///
+    /// When `Some(duration)`, cancellation starts a clock-backed grace window
+    /// of length `duration` (timed with `asupersync::time::TimeoutFuture`,
+    /// which waits for its deadline even under a cancelled `Cx`).
+    /// When `None`, no grace window is granted: a pending future is dropped
+    /// immediately upon cancellation.
     pub fallback_timeout: Option<std::time::Duration>,
 
-    /// Minimum remaining poll budget before the adapter refuses to proceed.
-    /// Prevents starting expensive operations with insufficient budget.
+    /// Minimum remaining poll budget (`cx.budget().poll_quota`) required before
+    /// an [`AdapterConfig`]-aware entry point starts work. Calls attempted
+    /// below this threshold fail closed with
+    /// [`AdapterError::InsufficientBudget`] without invoking the wrapped
+    /// future or service.
     pub min_budget_for_call: u64,
 }
 

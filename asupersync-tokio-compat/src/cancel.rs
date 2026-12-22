@@ -10,12 +10,45 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 
+use asupersync::time::TimeoutFuture;
+use asupersync::types::Time;
 use pin_project_lite::pin_project;
 
-use crate::CancellationMode;
+use crate::{AdapterConfig, CancellationMode};
 
 const DEFAULT_TIMEOUT_FALLBACK_POLLS: u8 = 1;
+
+#[derive(Debug, Clone, Copy)]
+enum FallbackStrategy {
+    /// Legacy v0.7.x poll-budget fallback retained by [`CancelAware::new`] and
+    /// [`CancelAware::with_signal`], which take no [`AdapterConfig`].
+    PollBudget { polls_remaining: u8 },
+    /// Clock-backed fallback used by [`CancelAware::with_config`] and
+    /// [`CancelAware::with_config_and_signal`]. `None` grants no grace window
+    /// (cancel immediately on pending once cancellation is observed).
+    Deadline { duration: Option<Duration> },
+}
+
+#[derive(Debug)]
+struct ActiveFallback {
+    timer: TimeoutFuture<std::future::Pending<()>>,
+    started_at: Time,
+}
+
+fn current_clock_time() -> Time {
+    // `asupersync::time::wall_now()` routes through `Cx::current().timer_driver()`
+    // when an ambient `Cx` with a timer driver (production or Lab virtual clock)
+    // is installed, and falls back to the process wall clock sharing the same
+    // epoch as the global fallback timer driver otherwise.
+    asupersync::time::wall_now()
+}
+
+fn elapsed_since(started_at: Time) -> Duration {
+    let now = current_clock_time();
+    Duration::from_nanos(now.as_nanos().saturating_sub(started_at.as_nanos()))
+}
 
 #[derive(Debug, Default)]
 struct SignalState {
@@ -140,18 +173,36 @@ pin_project! {
     /// - **`BestEffort`**: A ready result wins; a pending future is cancelled.
     /// - **`Strict`**: A result ready when cancellation is observed is returned
     ///   as `CancelResult::CancellationIgnored`; a pending future is cancelled.
-    /// - **`TimeoutFallback`**: Grants one additional pending poll, self-waking
-    ///   for the final poll. This is a poll budget, not a wall-clock timeout.
+    /// - **`TimeoutFallback`**:
+    ///   - Constructed with [`CancelAware::with_config`] or
+    ///     [`CancelAware::with_config_and_signal`]: once cancellation is
+    ///     observed while pending, arms an `asupersync::time::TimeoutFuture`
+    ///     for [`AdapterConfig::fallback_timeout`] on the active `Cx` clock
+    ///     (falling back to wall clock when no timer driver is attached). The
+    ///     inner future is polled on wake until it finishes
+    ///     (`CancelResult::Completed`) or the deadline elapses
+    ///     (`CancelResult::Cancelled`, with [`CancelAware::timed_out`] set).
+    ///     `fallback_timeout: None` grants no grace window and cancels
+    ///     immediately on pending.
+    ///   - Constructed with legacy [`CancelAware::new`] or
+    ///     [`CancelAware::with_signal`]: grants one additional pending poll,
+    ///     self-waking for the final poll (poll budget retained for v0.7.x
+    ///     compatibility).
     ///
-    /// The inner future is dropped in place before any terminal result is
-    /// returned. This does not drain separately spawned work owned elsewhere.
+    /// The inner future and any active fallback timer are dropped in place
+    /// before any terminal result is returned. This does not drain separately
+    /// spawned work owned elsewhere.
     pub struct CancelAware<F> {
         #[pin]
         future: Option<F>,
         cancel_signal: CancelSignal,
         registration: Option<Arc<CancelWaiter>>,
         mode: CancellationMode,
-        timeout_fallback_polls_remaining: u8,
+        fallback_strategy: FallbackStrategy,
+        active_fallback: Option<ActiveFallback>,
+        polls_used: u64,
+        fallback_timed_out: bool,
+        fallback_elapsed: Option<Duration>,
     }
 }
 
@@ -171,11 +222,19 @@ pub enum CancelResult<T> {
 
 impl<F: Future> CancelAware<F> {
     /// Create a new cancel-aware wrapper around a future.
+    ///
+    /// Note: for [`CancellationMode::TimeoutFallback`] with a real clock
+    /// timeout, prefer [`CancelAware::with_config`]. This constructor retains
+    /// its v0.7.x one-extra-poll fallback behavior.
     pub fn new(future: F, mode: CancellationMode) -> Self {
         Self::with_signal(future, mode, CancelSignal::new())
     }
 
     /// Create a cancel-aware wrapper with an externally owned signal.
+    ///
+    /// Note: for [`CancellationMode::TimeoutFallback`] with a real clock
+    /// timeout, prefer [`CancelAware::with_config_and_signal`]. This
+    /// constructor retains its v0.7.x one-extra-poll fallback behavior.
     pub const fn with_signal(
         future: F,
         mode: CancellationMode,
@@ -186,7 +245,45 @@ impl<F: Future> CancelAware<F> {
             cancel_signal,
             registration: None,
             mode,
-            timeout_fallback_polls_remaining: DEFAULT_TIMEOUT_FALLBACK_POLLS,
+            fallback_strategy: FallbackStrategy::PollBudget {
+                polls_remaining: DEFAULT_TIMEOUT_FALLBACK_POLLS,
+            },
+            active_fallback: None,
+            polls_used: 0,
+            fallback_timed_out: false,
+            fallback_elapsed: None,
+        }
+    }
+
+    /// Create a cancel-aware wrapper driven by an [`AdapterConfig`].
+    ///
+    /// In [`CancellationMode::TimeoutFallback`], this uses a clock-backed
+    /// `asupersync::time::TimeoutFuture` for `config.fallback_timeout` rather
+    /// than a fixed poll count. If `config.fallback_timeout` is `None`, no
+    /// grace window is granted and pending work cancels immediately.
+    pub fn with_config(future: F, config: &AdapterConfig) -> Self {
+        Self::with_config_and_signal(future, config, CancelSignal::new())
+    }
+
+    /// Create a cancel-aware wrapper driven by an [`AdapterConfig`] and an
+    /// externally owned [`CancelSignal`].
+    pub const fn with_config_and_signal(
+        future: F,
+        config: &AdapterConfig,
+        cancel_signal: CancelSignal,
+    ) -> Self {
+        Self {
+            future: Some(future),
+            cancel_signal,
+            registration: None,
+            mode: config.cancellation_mode,
+            fallback_strategy: FallbackStrategy::Deadline {
+                duration: config.fallback_timeout,
+            },
+            active_fallback: None,
+            polls_used: 0,
+            fallback_timed_out: false,
+            fallback_elapsed: None,
         }
     }
 
@@ -194,6 +291,32 @@ impl<F: Future> CancelAware<F> {
     #[must_use]
     pub fn cancel_signal(&self) -> CancelSignal {
         self.cancel_signal.clone()
+    }
+
+    /// Return the configured [`CancellationMode`].
+    #[must_use]
+    pub const fn mode(&self) -> CancellationMode {
+        self.mode
+    }
+
+    /// Return the number of times the wrapped future has been polled so far.
+    #[must_use]
+    pub const fn polls_used(&self) -> u64 {
+        self.polls_used
+    }
+
+    /// Return `true` if this wrapper terminated because a clock-backed
+    /// `TimeoutFallback` deadline expired.
+    #[must_use]
+    pub const fn timed_out(&self) -> bool {
+        self.fallback_timed_out
+    }
+
+    /// Return the elapsed time spent in a clock-backed `TimeoutFallback`
+    /// window, once a fallback window has been entered and completed.
+    #[must_use]
+    pub const fn fallback_elapsed(&self) -> Option<Duration> {
+        self.fallback_elapsed
     }
 
     /// Signal that cancellation has been requested.
@@ -215,6 +338,7 @@ impl<F: Future> Future for CancelAware<F> {
             "polled after completion"
         );
         this.cancel_signal.register(this.registration, cx.waker());
+        *this.polls_used = this.polls_used.saturating_add(1);
         let result = this
             .future
             .as_mut()
@@ -224,6 +348,9 @@ impl<F: Future> Future for CancelAware<F> {
         let cancelled = this.cancel_signal.is_cancel_requested();
         let output = match result {
             Poll::Ready(output) => {
+                if let Some(active) = this.active_fallback.take() {
+                    *this.fallback_elapsed = Some(elapsed_since(active.started_at));
+                }
                 if cancelled && *this.mode == CancellationMode::Strict {
                     CancelResult::CancellationIgnored(output)
                 } else {
@@ -232,18 +359,59 @@ impl<F: Future> Future for CancelAware<F> {
             }
             Poll::Pending if !cancelled => return Poll::Pending,
             Poll::Pending => {
-                if *this.mode == CancellationMode::TimeoutFallback
-                    && *this.timeout_fallback_polls_remaining != 0
-                {
-                    *this.timeout_fallback_polls_remaining -= 1;
-                    cx.waker().wake_by_ref();
-                    return Poll::Pending;
+                if *this.mode == CancellationMode::TimeoutFallback {
+                    match this.fallback_strategy {
+                        FallbackStrategy::PollBudget { polls_remaining } => {
+                            if *polls_remaining != 0 {
+                                *polls_remaining -= 1;
+                                cx.waker().wake_by_ref();
+                                return Poll::Pending;
+                            }
+                        }
+                        FallbackStrategy::Deadline { duration: None } => {
+                            // `fallback_timeout: None` grants no grace window.
+                        }
+                        FallbackStrategy::Deadline {
+                            duration: Some(duration),
+                        } => {
+                            if duration.is_zero() {
+                                *this.fallback_timed_out = true;
+                                *this.fallback_elapsed = Some(Duration::ZERO);
+                            } else {
+                                let active = this.active_fallback.get_or_insert_with(|| {
+                                    let started_at = current_clock_time();
+                                    // Use `TimeoutFuture` (not `Sleep`): `Sleep::poll`
+                                    // short-circuits under a cancelled `Cx`, whereas
+                                    // `TimeoutFuture` polls its deadline unconditionally.
+                                    let timer = TimeoutFuture::after(
+                                        started_at,
+                                        *duration,
+                                        std::future::pending::<()>(),
+                                    );
+                                    ActiveFallback { timer, started_at }
+                                });
+                                match Pin::new(&mut active.timer).poll(cx) {
+                                    Poll::Pending => return Poll::Pending,
+                                    Poll::Ready(Err(_elapsed)) => {
+                                        let started_at = active.started_at;
+                                        *this.active_fallback = None;
+                                        *this.fallback_timed_out = true;
+                                        *this.fallback_elapsed = Some(elapsed_since(started_at));
+                                    }
+                                    Poll::Ready(Ok(())) => {
+                                        unreachable!("std::future::pending() never resolves")
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 CancelResult::Cancelled
             }
         };
-        // Retire the task Waker and run the pinned future's destructor before
-        // reporting completion, even if the caller retains the wrapper.
+        // Retire the task Waker, fallback timer, and pinned inner future
+        // before reporting completion, even if the caller retains the wrapper.
+        *this.active_fallback = None;
         *this.registration = None;
         this.future.set(None);
         Poll::Ready(output)

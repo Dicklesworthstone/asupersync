@@ -15,7 +15,8 @@
 //! | Type | Direction | Use Case |
 //! |------|-----------|----------|
 //! | [`FromTower<S>`] | tower→asupersync | Wrap a tower middleware stack for use in asupersync |
-//! | [`IntoTower<S>`] | asupersync→tower | Expose an asupersync service to tower middleware |
+//! | [`IntoTower<S>`] | asupersync→tower (`!Send` future) | Expose an `AsupersyncService` on single-threaded / local executors |
+//! | [`IntoTowerSend<S>`] | asupersync→tower (`Send` future) | Expose a [`SendAsupersyncService`] or closure to multi-threaded hyper/axum/tonic |
 //!
 //! # Example
 //!
@@ -32,18 +33,22 @@
 //! ```
 
 use asupersync::sync::{Mutex, OwnedMutexGuard};
+use pin_project_lite::pin_project;
 use std::future::Future;
 use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
+use crate::cancel::{CancelAware, CancelResult};
+use crate::{AdapterConfig, AdapterError, CancellationMode};
+
 /// Wraps a `tower::Service` for use as an Asupersync-style service.
 ///
 /// The bridge handles:
 /// - Readiness polling before each call
 /// - Cx propagation via `Cx::set_current` during the response future
-/// - Cancellation awareness via poll-time `is_cancel_requested` checks
+/// - Cancellation awareness via [`CancelAware`] and [`AdapterConfig`]
 ///
 /// # Type Parameters
 ///
@@ -51,16 +56,34 @@ use std::task::{Context, Poll};
 /// - `Request`: The request type accepted by the tower service
 pub struct FromTower<S, Request = ()> {
     inner: Arc<Mutex<S>>,
+    config: AdapterConfig,
     _marker: PhantomData<fn(Request)>,
 }
 
 impl<S, Request> FromTower<S, Request> {
-    /// Wrap a tower service for use in asupersync.
+    /// Wrap a tower service for use in asupersync with default v0.7.x behavior
+    /// (`BestEffort` cancellation and no minimum poll-budget gate).
     pub fn new(service: S) -> Self {
+        Self::with_config(service, AdapterConfig::new().with_min_budget(0))
+    }
+
+    /// Wrap a tower service with an explicit [`AdapterConfig`].
+    ///
+    /// Configures [`AdapterConfig::cancellation_mode`],
+    /// [`AdapterConfig::fallback_timeout`] (clock-backed via `TimeoutFuture`),
+    /// and [`AdapterConfig::min_budget_for_call`].
+    pub fn with_config(service: S, config: AdapterConfig) -> Self {
         Self {
             inner: Arc::new(Mutex::new(service)),
+            config,
             _marker: PhantomData,
         }
+    }
+
+    /// Return the adapter configuration bound to this bridge.
+    #[must_use]
+    pub const fn config(&self) -> &AdapterConfig {
+        &self.config
     }
 
     /// Consume the bridge and return the inner tower service.
@@ -83,25 +106,48 @@ where
     S::Error: Send,
     Request: Send,
 {
-    /// Call the tower service within the given Cx context.
+    /// Call the tower service within the given `Cx` context, returning full
+    /// [`AdapterError`] diagnostics for budget, timeout, and strict-mode
+    /// outcomes.
     ///
-    /// 1. Polls the service to readiness
-    /// 2. Dispatches the request
-    /// 3. Awaits the response future with cancellation awareness
+    /// 1. Checks `config.min_budget_for_call` against `cx.budget().poll_quota`
+    /// 2. Polls the service to readiness
+    /// 3. Dispatches the request
+    /// 4. Awaits the response future with `CancelAware::with_config` and
+    ///    cancellation-waker subscription on `cx.cancelled()`
     ///
     /// # Errors
     ///
-    /// Returns `BridgeError::Readiness` if `poll_ready` fails, or
-    /// `BridgeError::Service` if the call itself fails.
+    /// - [`AdapterError::InsufficientBudget`] if `cx.budget().poll_quota` is
+    ///   below `config.min_budget_for_call`.
+    /// - [`AdapterError::Cancelled`] if cancelled before completion (outside a
+    ///   `TimeoutFallback` timeout).
+    /// - [`AdapterError::Timeout`] if a `TimeoutFallback` deadline expired.
+    /// - [`AdapterError::CancellationIgnored`] if the service produced a
+    ///   result after cancellation in [`CancellationMode::Strict`] mode.
+    /// - [`AdapterError::Service`] wrapping [`BridgeError::Readiness`] or
+    ///   [`BridgeError::Service`] when the underlying tower service fails.
     ///
     /// # Panics
     ///
     /// Panics if the internal mutex is poisoned.
-    pub async fn call(
+    pub async fn call_with_adapter_error(
         &self,
         cx: &asupersync::Cx,
         request: Request,
-    ) -> Result<S::Response, BridgeError<S::Error>> {
+    ) -> Result<S::Response, AdapterError<BridgeError<S::Error>>> {
+        let remaining = u64::from(cx.budget().poll_quota);
+        if remaining < self.config.min_budget_for_call {
+            return Err(AdapterError::InsufficientBudget {
+                remaining,
+                required: self.config.min_budget_for_call,
+            });
+        }
+
+        if cx.is_cancel_requested() {
+            return Err(AdapterError::Cancelled);
+        }
+
         // Phase 1: Poll readiness and dispatch.
         // Tower's contract requires call() after a successful poll_ready(), both
         // under the same &mut self. We hold an async mutex lock across the
@@ -110,13 +156,20 @@ where
         let mut request = Some(request);
         let mut svc = OwnedMutexGuard::lock(Arc::clone(&self.inner), cx)
             .await
-            .map_err(|_| BridgeError::Cancelled)?;
+            .map_err(|_| AdapterError::Cancelled)?;
 
+        let mut readiness_cancel = Some(cx.cancelled());
         let response_future = std::future::poll_fn(|task_cx| {
             let _cx_guard = asupersync::Cx::set_current(Some(cx.clone()));
 
+            if let Some(cancel_fut) = readiness_cancel.as_mut()
+                && Pin::new(cancel_fut).poll(task_cx).is_ready()
+            {
+                readiness_cancel = None;
+                return Poll::Ready(Err(AdapterError::Cancelled));
+            }
             if cx.is_cancel_requested() {
-                return Poll::Ready(Err(BridgeError::Cancelled));
+                return Poll::Ready(Err(AdapterError::Cancelled));
             }
 
             match svc.poll_ready(task_cx) {
@@ -126,47 +179,111 @@ where
                     let req = request.take().expect("request already consumed");
                     Poll::Ready(Ok(svc.call(req)))
                 }
-                Poll::Ready(Err(e)) => Poll::Ready(Err(BridgeError::Readiness(e))),
-                Poll::Pending => Poll::Pending,
-            }
-        })
-        .await?;
-        drop(svc);
-
-        // Phase 2: Await the response future with Cx installed on each poll,
-        // and support cancellation.
-        if cx.is_cancel_requested() {
-            return Err(BridgeError::Cancelled);
-        }
-
-        let mut response_future = std::pin::pin!(crate::cancel::CancelAware::new(
-            response_future,
-            crate::CancellationMode::BestEffort,
-        ));
-
-        std::future::poll_fn(move |task_cx| {
-            let _cx_guard = asupersync::Cx::set_current(Some(cx.clone()));
-
-            if cx.is_cancel_requested() {
-                response_future.as_mut().request_cancel();
-            }
-
-            match response_future.as_mut().poll(task_cx) {
-                Poll::Ready(
-                    crate::cancel::CancelResult::Completed(Ok(response))
-                    | crate::cancel::CancelResult::CancellationIgnored(Ok(response)),
-                ) => Poll::Ready(Ok(response)),
-                Poll::Ready(
-                    crate::cancel::CancelResult::Completed(Err(err))
-                    | crate::cancel::CancelResult::CancellationIgnored(Err(err)),
-                ) => Poll::Ready(Err(BridgeError::Service(err))),
-                Poll::Ready(crate::cancel::CancelResult::Cancelled) => {
-                    Poll::Ready(Err(BridgeError::Cancelled))
+                Poll::Ready(Err(e)) => {
+                    Poll::Ready(Err(AdapterError::Service(BridgeError::Readiness(e))))
                 }
                 Poll::Pending => Poll::Pending,
             }
         })
+        .await?;
+        drop(readiness_cancel);
+        drop(svc);
+
+        // Phase 2: Await the response future with Cx installed on each poll
+        // and cancellation-waker subscription via `cx.cancelled()`.
+        let mode = self.config.cancellation_mode;
+        let mut response_cancel = Some(cx.cancelled());
+        let mut cancellation_observed = false;
+        let mut response_future =
+            std::pin::pin!(CancelAware::with_config(response_future, &self.config));
+
+        std::future::poll_fn(move |task_cx| {
+            let _cx_guard = asupersync::Cx::set_current(Some(cx.clone()));
+
+            if !cancellation_observed
+                && let Some(cancel_fut) = response_cancel.as_mut()
+                && Pin::new(cancel_fut).poll(task_cx).is_ready()
+            {
+                cancellation_observed = true;
+                response_cancel = None;
+            }
+            if cancellation_observed || cx.is_cancel_requested() {
+                cancellation_observed = true;
+                response_cancel = None;
+                response_future.as_mut().request_cancel();
+            }
+
+            match response_future.as_mut().poll(task_cx) {
+                Poll::Ready(CancelResult::Completed(res)) => {
+                    let cancelled_now = cancellation_observed || cx.is_cancel_requested();
+                    if cancelled_now && mode == CancellationMode::Strict {
+                        Poll::Ready(Err(AdapterError::CancellationIgnored))
+                    } else {
+                        match res {
+                            Ok(response) => Poll::Ready(Ok(response)),
+                            Err(err) => {
+                                Poll::Ready(Err(AdapterError::Service(BridgeError::Service(err))))
+                            }
+                        }
+                    }
+                }
+                Poll::Ready(CancelResult::CancellationIgnored(_)) => {
+                    Poll::Ready(Err(AdapterError::CancellationIgnored))
+                }
+                Poll::Ready(CancelResult::Cancelled) => {
+                    if response_future.as_ref().get_ref().timed_out() {
+                        Poll::Ready(Err(AdapterError::Timeout))
+                    } else {
+                        Poll::Ready(Err(AdapterError::Cancelled))
+                    }
+                }
+                Poll::Pending => {
+                    if !cancellation_observed && cx.is_cancel_requested() {
+                        cancellation_observed = true;
+                        response_cancel = None;
+                        response_future.as_mut().request_cancel();
+                    }
+                    Poll::Pending
+                }
+            }
+        })
         .await
+    }
+
+    /// Call the tower service within the given Cx context.
+    ///
+    /// 1. Checks `config.min_budget_for_call` (if configured via [`Self::with_config`])
+    /// 2. Polls the service to readiness
+    /// 3. Dispatches the request
+    /// 4. Awaits the response future with cancellation awareness
+    ///
+    /// # Errors
+    ///
+    /// Returns `BridgeError::Readiness` if `poll_ready` fails,
+    /// `BridgeError::Service` if the call itself fails, or
+    /// `BridgeError::Cancelled` if cancelled, timed out, rejected for
+    /// insufficient poll budget, or flagged as `CancellationIgnored` in
+    /// `Strict` mode. Call [`Self::call_with_adapter_error`] to inspect those
+    /// adapter-level variants directly.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned.
+    pub async fn call(
+        &self,
+        cx: &asupersync::Cx,
+        request: Request,
+    ) -> Result<S::Response, BridgeError<S::Error>> {
+        match self.call_with_adapter_error(cx, request).await {
+            Ok(response) => Ok(response),
+            Err(AdapterError::Service(bridge_err)) => Err(bridge_err),
+            Err(
+                AdapterError::Cancelled
+                | AdapterError::Timeout
+                | AdapterError::InsufficientBudget { .. }
+                | AdapterError::CancellationIgnored,
+            ) => Err(BridgeError::Cancelled),
+        }
     }
 }
 
@@ -174,6 +291,7 @@ impl<S: std::fmt::Debug, Request> std::fmt::Debug for FromTower<S, Request> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FromTower")
             .field("inner", &self.inner)
+            .field("config", &self.config)
             .finish()
     }
 }
@@ -183,6 +301,18 @@ impl<S: std::fmt::Debug, Request> std::fmt::Debug for FromTower<S, Request> {
 /// The adapter obtains `Cx` from `Cx::current()` (thread-local). This means
 /// the caller must ensure `Cx::set_current` has been called before invoking
 /// the service. Typically this is done by the hyper/server bridge.
+///
+/// # `!Send` Future Limitation
+///
+/// `<IntoTower<S, Request> as tower::Service<Request>>::Future` is **`!Send`**
+/// because [`asupersync::service::AsupersyncService::call`] is an `async fn`
+/// in a trait whose return future cannot be bounded by `+ Send` on stable
+/// Rust. As a result, `IntoTower` cannot be used with multi-threaded `hyper`,
+/// `axum`, or `tonic` runtimes that require `Service::Future: Send`.
+///
+/// For multi-threaded executors (or threads without an ambient `Cx`), use
+/// [`IntoTowerSend`] with a [`SendAsupersyncService`] implementation or
+/// closure via [`IntoTowerSend::from_fn`].
 ///
 /// # Type Parameters
 ///
@@ -205,7 +335,7 @@ impl<S: Clone, Request> Clone for IntoTower<S, Request> {
 
 impl<S, Request> IntoTower<S, Request> {
     /// Wrap an asupersync service as a `tower::Service`.
-    pub fn new(service: S) -> Self {
+    pub const fn new(service: S) -> Self {
         Self {
             inner: service,
             _marker: PhantomData,
@@ -236,8 +366,7 @@ where
     type Response = S::Response;
     type Error = BridgeError<S::Error>;
     // Note: The future is NOT Send because `async fn in trait` doesn't guarantee
-    // Send futures. Callers needing Send must wrap the service in a Send-safe
-    // adapter or use concrete service types with Send futures.
+    // Send futures. Callers needing Send should use `IntoTowerSend`.
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>>>>;
 
     fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
@@ -253,6 +382,198 @@ where
         Box::pin(async move {
             let cx = cx_opt.ok_or(BridgeError::NoCxAvailable)?;
             svc.call(&cx, request).await.map_err(BridgeError::Service)
+        })
+    }
+}
+
+/// An Asupersync service whose response future is guaranteed `Send + 'static`.
+///
+/// Unlike [`asupersync::service::AsupersyncService`], which uses `async fn` in
+/// a trait without a `Send` bound on the returned future, this trait commits
+/// to a `Send` future so [`IntoTowerSend`] can serve multi-threaded `hyper`,
+/// `axum`, and `tonic` stacks.
+pub trait SendAsupersyncService<Request>: Send + Sync {
+    /// Response type returned by the service.
+    type Response: Send + 'static;
+    /// Error type returned by the service.
+    type Error: Send + 'static;
+    /// `Send` future resolving to the service result.
+    type Future: Future<Output = Result<Self::Response, Self::Error>> + Send + 'static;
+
+    /// Dispatch a request with an explicit Asupersync [`Cx`](asupersync::Cx).
+    fn call(&self, cx: asupersync::Cx, request: Request) -> Self::Future;
+}
+
+/// Closure wrapper implementing [`SendAsupersyncService`].
+#[derive(Clone)]
+pub struct SendServiceFn<F> {
+    f: F,
+}
+
+impl<F> std::fmt::Debug for SendServiceFn<F> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SendServiceFn").finish_non_exhaustive()
+    }
+}
+
+impl<F, Request, Fut, Response, Error> SendAsupersyncService<Request> for SendServiceFn<F>
+where
+    F: Fn(asupersync::Cx, Request) -> Fut + Send + Sync,
+    Fut: Future<Output = Result<Response, Error>> + Send + 'static,
+    Response: Send + 'static,
+    Error: Send + 'static,
+{
+    type Response = Response;
+    type Error = Error;
+    type Future = Fut;
+
+    fn call(&self, cx: asupersync::Cx, request: Request) -> Self::Future {
+        (self.f)(cx, request)
+    }
+}
+
+pin_project! {
+    struct CarriedCxFuture<F> {
+        cx: asupersync::Cx,
+        #[pin]
+        future: Option<F>,
+    }
+
+    impl<F> PinnedDrop for CarriedCxFuture<F> {
+        fn drop(this: Pin<&mut Self>) {
+            let mut this = this.project();
+            let _guard = asupersync::Cx::set_current(Some(this.cx.clone()));
+            this.future.set(None);
+        }
+    }
+}
+
+impl<F, T, E> Future for CarriedCxFuture<F>
+where
+    F: Future<Output = Result<T, E>>,
+{
+    type Output = Result<T, BridgeError<E>>;
+
+    fn poll(self: Pin<&mut Self>, task_cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut this = self.project();
+        let _guard = asupersync::Cx::set_current(Some(this.cx.clone()));
+        let poll = this
+            .future
+            .as_mut()
+            .as_pin_mut()
+            .expect("CarriedCxFuture polled after completion")
+            .poll(task_cx);
+        match poll {
+            Poll::Ready(res) => {
+                this.future.set(None);
+                Poll::Ready(res.map_err(BridgeError::Service))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+/// Wraps a [`SendAsupersyncService`] (or closure via [`IntoTowerSend::from_fn`])
+/// as a `tower::Service` with a **`Send` response future** and an explicitly
+/// carried [`Cx`](asupersync::Cx).
+///
+/// Unlike [`IntoTower`], `IntoTowerSend`:
+/// - Produces a `Pin<Box<dyn Future<...> + Send>>` suitable for multi-threaded
+///   `hyper`, `axum`, and `tonic` workers.
+/// - Carries its [`Cx`](asupersync::Cx) explicitly rather than reading
+///   thread-local `Cx::current()`, and installs it via
+///   [`Cx::set_current`](asupersync::Cx::set_current) during service
+///   invocation, every poll, and drop. This works even when polled on a
+///   foreign OS thread with no ambient `Cx`.
+pub struct IntoTowerSend<S, Request = ()> {
+    inner: S,
+    cx: asupersync::Cx,
+    _marker: PhantomData<fn(Request)>,
+}
+
+impl<S: Clone, Request> Clone for IntoTowerSend<S, Request> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            cx: self.cx.clone(),
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<S, Request> IntoTowerSend<S, Request> {
+    /// Wrap a [`SendAsupersyncService`] as a `Send`-safe `tower::Service`,
+    /// carrying `cx` across worker threads.
+    pub const fn new(service: S, cx: asupersync::Cx) -> Self {
+        Self {
+            inner: service,
+            cx,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Return the [`Cx`](asupersync::Cx) carried by this adapter.
+    #[must_use]
+    pub const fn cx(&self) -> &asupersync::Cx {
+        &self.cx
+    }
+
+    /// Consume the bridge and return the inner service.
+    pub fn into_inner(self) -> S {
+        self.inner
+    }
+}
+
+impl<F, Request> IntoTowerSend<SendServiceFn<F>, Request> {
+    /// Wrap a `Send + Sync` async closure `Fn(Cx, Request) -> Fut` as a
+    /// `Send`-safe `tower::Service` carrying `cx`.
+    pub const fn from_fn<Fut, Response, Error>(cx: asupersync::Cx, f: F) -> Self
+    where
+        F: Fn(asupersync::Cx, Request) -> Fut + Send + Sync + Clone + 'static,
+        Fut: Future<Output = Result<Response, Error>> + Send + 'static,
+        Response: Send + 'static,
+        Error: Send + 'static,
+    {
+        Self {
+            inner: SendServiceFn { f },
+            cx,
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<S: std::fmt::Debug, Request> std::fmt::Debug for IntoTowerSend<S, Request> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IntoTowerSend")
+            .field("inner", &self.inner)
+            .field("region_id", &self.cx.region_id())
+            .finish()
+    }
+}
+
+impl<S, Request> tower::Service<Request> for IntoTowerSend<S, Request>
+where
+    S: SendAsupersyncService<Request> + Clone + 'static,
+    Request: Send + 'static,
+{
+    type Response = S::Response;
+    type Error = BridgeError<S::Error>;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, request: Request) -> Self::Future {
+        let svc = self.inner.clone();
+        let cx = self.cx.clone();
+        let fut = {
+            let _guard = asupersync::Cx::set_current(Some(cx.clone()));
+            svc.call(cx.clone(), request)
+        };
+        Box::pin(CarriedCxFuture {
+            cx,
+            future: Some(fut),
         })
     }
 }

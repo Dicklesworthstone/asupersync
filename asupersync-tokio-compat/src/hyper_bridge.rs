@@ -14,11 +14,14 @@
 //! ```ignore
 //! use asupersync_tokio_compat::hyper_bridge::{AsupersyncExecutor, AsupersyncTimer};
 //!
-//! let executor = AsupersyncExecutor::new();
+//! let handle = runtime.handle();
+//! let executor = AsupersyncExecutor::with_spawn_fn(move |fut| {
+//!     let _ = handle.spawn(fut);
+//! });
 //! let timer = AsupersyncTimer::new();
 //!
 //! // Use with hyper's connection builder
-//! let builder = hyper::server::conn::http1::Builder::new()
+//! let builder = hyper::server::conn::http2::Builder::new(executor)
 //!     .timer(timer);
 //! ```
 
@@ -52,13 +55,14 @@ type SpawnFn = dyn Fn(BoxedTask) + Send + Sync;
 #[derive(Clone)]
 pub struct AsupersyncExecutor {
     spawn_fn: Arc<SpawnFn>,
+    has_spawn_fn: bool,
 }
 
 impl std::fmt::Debug for AsupersyncExecutor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AsupersyncExecutor")
-            .field("has_spawn_fn", &true)
-            .finish()
+            .field("has_spawn_fn", &self.has_spawn_fn)
+            .finish_non_exhaustive()
     }
 }
 
@@ -73,14 +77,17 @@ impl AsupersyncExecutor {
     {
         Self {
             spawn_fn: Arc::new(spawn_fn),
+            has_spawn_fn: true,
         }
     }
 
-    /// Create a no-op executor that logs spawned futures without running them.
+    /// Create a no-op executor that intentionally discards spawned futures
+    /// without running them.
     ///
-    /// This is useful for testing adapter wiring without a full runtime.
-    /// In production, use [`with_spawn_fn`](Self::with_spawn_fn) to wire
-    /// into the Asupersync region.
+    /// This is useful only for compile-time trait validation and unit tests
+    /// that explicitly want spawned futures discarded. In production, use
+    /// [`with_spawn_fn`](Self::with_spawn_fn) to wire into an Asupersync
+    /// region.
     #[must_use]
     pub fn noop() -> Self {
         Self {
@@ -88,13 +95,30 @@ impl AsupersyncExecutor {
                 // Intentionally drops the future. Used for compile-time trait
                 // validation and tests that don't need actual execution.
             }),
+            has_spawn_fn: false,
         }
     }
 }
 
 impl Default for AsupersyncExecutor {
+    /// Returns an unwired executor whose [`hyper::rt::Executor::execute`]
+    /// panics immediately instead of silently dropping futures.
+    ///
+    /// Construct a working executor with [`AsupersyncExecutor::with_spawn_fn`],
+    /// or call [`AsupersyncExecutor::noop`] explicitly in tests that intend to
+    /// discard spawned futures.
     fn default() -> Self {
-        Self::noop()
+        Self {
+            spawn_fn: Arc::new(|_| {
+                // ubs:ignore - intentional fail-loud default executor panic naming `with_spawn_fn`
+                panic!(
+                    "AsupersyncExecutor::default() has no spawn callback wired and cannot execute futures; \
+                     construct it with AsupersyncExecutor::with_spawn_fn(...) to spawn into an Asupersync region \
+                     (or call AsupersyncExecutor::noop() explicitly in tests that discard tasks)"
+                );
+            }),
+            has_spawn_fn: false,
+        }
     }
 }
 

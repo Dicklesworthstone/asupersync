@@ -8,6 +8,7 @@
 //! Tokio runtime context must remain behind an independently owned Tokio
 //! runtime boundary.
 
+use std::convert::Infallible;
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -17,8 +18,8 @@ use asupersync::cx::Cancelled;
 use asupersync::types::RegionId;
 use pin_project_lite::pin_project;
 
-use crate::CancellationMode;
 use crate::cancel::{CancelAware, CancelResult};
+use crate::{AdapterConfig, AdapterError, CancellationMode};
 
 /// A scoped carrier for an Asupersync [`Cx`].
 ///
@@ -190,6 +191,169 @@ where
         runtime,
         cancellation: Some(cx.cancelled()),
         future: Some(CancelAware::new(future, CancellationMode::BestEffort)),
+    }
+    .await
+}
+
+pin_project! {
+    struct ConfiguredContextBridge<'a, F> {
+        runtime: AsupersyncRuntime,
+        mode: CancellationMode,
+        cancellation: Option<Cancelled<'a>>,
+        cancellation_observed: bool,
+        #[pin]
+        future: Option<CancelAware<F>>,
+    }
+
+    impl<F> PinnedDrop for ConfiguredContextBridge<'_, F> {
+        fn drop(this: Pin<&mut Self>) {
+            let this = this.project();
+            let runtime = this.runtime;
+            let cancellation = this.cancellation;
+            let mut future = this.future;
+            runtime.enter(|| {
+                drop(cancellation.take());
+                future.set(None);
+            });
+        }
+    }
+}
+
+impl<F: Future> Future for ConfiguredContextBridge<'_, F> {
+    type Output = Result<CancelResult<F::Output>, AdapterError<Infallible>>;
+
+    fn poll(self: Pin<&mut Self>, task: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.project();
+        let runtime = this.runtime;
+        let mode = *this.mode;
+        let cancellation = this.cancellation;
+        let cancellation_observed = this.cancellation_observed;
+        let mut future = this.future;
+        runtime.enter(|| {
+            if !*cancellation_observed
+                && let Some(cancel_fut) = cancellation.as_mut()
+                && Pin::new(cancel_fut).poll(task).is_ready()
+            {
+                *cancellation_observed = true;
+                drop(cancellation.take());
+            }
+            let result = {
+                let mut inner = future
+                    .as_mut()
+                    .as_pin_mut()
+                    .expect("configured context bridge has an active inner future");
+                if *cancellation_observed {
+                    inner.as_mut().request_cancel();
+                }
+                inner.poll(task)
+            };
+            match result {
+                Poll::Ready(result) => {
+                    let timed_out = future
+                        .as_ref()
+                        .get_ref()
+                        .as_ref()
+                        .is_some_and(CancelAware::timed_out);
+                    future.set(None);
+                    drop(cancellation.take());
+                    let cancelled_now =
+                        *cancellation_observed || runtime.cx().is_cancel_requested();
+                    match result {
+                        CancelResult::Completed(value) => {
+                            if cancelled_now && mode == CancellationMode::Strict {
+                                Poll::Ready(Ok(CancelResult::CancellationIgnored(value)))
+                            } else {
+                                Poll::Ready(Ok(CancelResult::Completed(value)))
+                            }
+                        }
+                        CancelResult::CancellationIgnored(value) => {
+                            Poll::Ready(Ok(CancelResult::CancellationIgnored(value)))
+                        }
+                        CancelResult::Cancelled => {
+                            if timed_out {
+                                Poll::Ready(Err(AdapterError::Timeout))
+                            } else {
+                                Poll::Ready(Ok(CancelResult::Cancelled))
+                            }
+                        }
+                    }
+                }
+                Poll::Pending => {
+                    if !*cancellation_observed && runtime.cx().is_cancel_requested() {
+                        *cancellation_observed = true;
+                        drop(cancellation.take());
+                        future
+                            .as_mut()
+                            .as_pin_mut()
+                            .expect("pending configured bridge has an active inner future")
+                            .request_cancel();
+                    }
+                    Poll::Pending
+                }
+            }
+        })
+    }
+}
+
+/// Run an async future factory with `Cx` installed on every poll and on drop,
+/// obeying an explicit [`AdapterConfig`].
+///
+/// Unlike [`with_tokio_context`], which collapses post-cancellation completion
+/// to `None` and hard-codes [`CancellationMode::BestEffort`], this variant:
+///
+/// - Enforces [`AdapterConfig::min_budget_for_call`] against
+///   `cx.budget().poll_quota`, returning [`AdapterError::InsufficientBudget`]
+///   without invoking `f` if the remaining poll quota is too small.
+/// - Returns `Ok(CancelResult::Cancelled)` without invoking `f` if `cx` is
+///   already cancelled before the call starts.
+/// - Honours [`AdapterConfig::cancellation_mode`] and
+///   [`AdapterConfig::fallback_timeout`] with a real clock-backed
+///   `TimeoutFuture` on `cx`'s timer driver (or wall clock if none is
+///   attached).
+/// - Preserves `Ok(CancelResult::Completed(value))` when the future completes
+///   within a [`CancellationMode::TimeoutFallback`] grace window (or under
+///   [`CancellationMode::BestEffort`]), so callers learn when side effects
+///   finished despite cancellation.
+/// - Returns `Ok(CancelResult::CancellationIgnored(value))` when the future
+///   completes after cancellation in [`CancellationMode::Strict`] mode.
+/// - Returns `Err(AdapterError::Timeout)` when a clock-backed
+///   [`CancellationMode::TimeoutFallback`] deadline elapses before completion.
+///
+/// # Errors
+///
+/// Returns [`AdapterError::InsufficientBudget`] when `cx.budget().poll_quota`
+/// is below `config.min_budget_for_call`, or [`AdapterError::Timeout`] when
+/// [`CancellationMode::TimeoutFallback`] expires before the wrapped future
+/// finishes.
+pub async fn with_tokio_context_with_config<F, Fut, T>(
+    cx: &Cx,
+    config: &AdapterConfig,
+    f: F,
+) -> Result<CancelResult<T>, AdapterError<Infallible>>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = T>,
+{
+    let remaining = u64::from(cx.budget().poll_quota);
+    if remaining < config.min_budget_for_call {
+        return Err(AdapterError::InsufficientBudget {
+            remaining,
+            required: config.min_budget_for_call,
+        });
+    }
+
+    if cx.is_cancel_requested() {
+        return Ok(CancelResult::Cancelled);
+    }
+
+    let runtime = AsupersyncRuntime::new(cx);
+    let future = runtime.enter(f);
+    ConfiguredContextBridge {
+        runtime,
+        mode: config.cancellation_mode,
+        cancellation: Some(cx.cancelled()),
+        cancellation_observed: false,
+        future: Some(CancelAware::with_config(future, config)),
     }
     .await
 }
