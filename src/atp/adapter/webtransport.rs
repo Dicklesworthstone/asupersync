@@ -4,8 +4,9 @@
 //! ATP's verification, stream semantics, and proof generation capabilities.
 
 use super::{
-    AdapterClock, AdapterNegotiation, AdapterType, FeatureSupport, PerformanceCaveat,
-    SessionIdAllocator, SessionStats, saturating_elapsed_since, update_average_duration,
+    AdapterByteAccounting, AdapterClock, AdapterNegotiation, AdapterType, ExecutionProvenance,
+    FeatureSupport, PerformanceCaveat, SessionIdAllocator, SessionStats, saturating_elapsed_since,
+    update_average_duration,
 };
 use crate::atp::object::ObjectId;
 use crate::error::{Error, ErrorKind, Result};
@@ -131,7 +132,7 @@ pub struct WebTransportAdapter {
     stats: WebTransportStats,
 }
 
-/// WebTransport session state.
+/// WebTransport session state (deterministic in-memory model).
 #[derive(Debug, Clone)]
 pub struct WebTransportSession {
     /// Session identifier
@@ -148,6 +149,44 @@ pub struct WebTransportSession {
     pub session_stats: SessionStats,
     /// Created timestamp
     pub created_at: SystemTime,
+}
+
+impl WebTransportSession {
+    /// Explicit provenance for this deterministic in-memory model session.
+    #[must_use]
+    pub const fn provenance(&self) -> ExecutionProvenance {
+        ExecutionProvenance::SimulatedModel
+    }
+
+    /// Separated byte accounting for this in-memory model session.
+    ///
+    /// Outbound stream frames and datagrams stay strictly in `queued_bytes`;
+    /// none are reported as wire-written, peer-acknowledged, or verified.
+    #[must_use]
+    pub fn byte_accounting(&self) -> AdapterByteAccounting {
+        let stream_queued: u64 = self
+            .active_streams
+            .values()
+            .flat_map(|s| s.outbound_frames.iter())
+            .map(|frame| frame.len() as u64)
+            .sum();
+        let datagram_queued: u64 = self
+            .outbound_datagrams
+            .iter()
+            .map(|dgram| dgram.len() as u64)
+            .sum();
+        AdapterByteAccounting {
+            queued_bytes: stream_queued.saturating_add(datagram_queued),
+            accepted_bytes: 0,
+            written_bytes: 0,
+            acknowledged_bytes: 0,
+            verified_bytes: 0,
+            wire_overhead_bytes: 0,
+            model_estimated_overhead_ratio: Some(
+                WebTransportAdapter::MODEL_ESTIMATED_OVERHEAD_RATIO,
+            ),
+        }
+    }
 }
 
 /// WebTransport connection state.
@@ -236,6 +275,21 @@ pub struct WebTransportStats {
 }
 
 impl WebTransportAdapter {
+    /// Deterministic model overhead ratio estimate for WebTransport over HTTP/3.
+    pub const MODEL_ESTIMATED_OVERHEAD_RATIO: f64 = 0.08;
+
+    /// Explicit provenance: this adapter is the deterministic in-memory model.
+    #[must_use]
+    pub const fn provenance(&self) -> ExecutionProvenance {
+        ExecutionProvenance::SimulatedModel
+    }
+
+    /// Deterministic model overhead estimate, kept separate from live measurements.
+    #[must_use]
+    pub const fn model_estimated_overhead_ratio(&self) -> f64 {
+        Self::MODEL_ESTIMATED_OVERHEAD_RATIO
+    }
+
     /// Create new WebTransport adapter with configuration.
     pub fn new(config: WebTransportConfig) -> Self {
         Self::with_clock(config, SystemTime::now)
@@ -295,6 +349,7 @@ impl WebTransportAdapter {
         )));
 
         Ok(AdapterNegotiation {
+            provenance: ExecutionProvenance::SimulatedModel,
             selected_adapter: AdapterType::WebTransport,
             feature_parity: self.get_feature_parity(),
             downgrade_reasons: Vec::new(),

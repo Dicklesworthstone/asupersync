@@ -76,10 +76,11 @@ pub mod verify;
 pub mod writer;
 
 pub use adapter::{
-    AdapterConfig, AdapterManager, AdapterMetadata, AdapterNegotiation, AdapterParity,
-    AdapterSession, AdapterSpecificConfig, AdapterType, CaveatReporting, CertValidationMode,
-    DowngradePolicy, DowngradeReason, FeatureSupport, PerformanceCaveat, RequiredFeature,
-    SessionStats, TransportPath,
+    AdapterByteAccounting, AdapterConfig, AdapterManager, AdapterMetadata, AdapterNegotiation,
+    AdapterParity, AdapterSession, AdapterSpecificConfig, AdapterType, CaveatReporting,
+    CertValidationMode, DowngradePolicy, DowngradeReason, ExecutionProvenance, FeatureSupport,
+    ObservedProviderCapabilities, OverheadComparison, PerformanceCaveat, RequiredFeature,
+    RouteAvailability, RouteEligibilityDecision, SessionStats, TransportPath,
 };
 pub use autotune::{
     ATP_AUTOTUNE_APPLICATION_RECEIPT_SCHEMA_VERSION, ATP_AUTOTUNE_DECISION_RECEIPT_SCHEMA_VERSION,

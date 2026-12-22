@@ -4,8 +4,9 @@
 //! of performance. Includes head-of-line blocking warnings and diagnostic caveats.
 
 use super::{
-    AdapterClock, AdapterNegotiation, AdapterType, FeatureSupport, PerformanceCaveat,
-    SessionIdAllocator, saturating_elapsed_since, update_average_duration,
+    AdapterByteAccounting, AdapterClock, AdapterNegotiation, AdapterType, ExecutionProvenance,
+    FeatureSupport, PerformanceCaveat, SessionIdAllocator, saturating_elapsed_since,
+    update_average_duration,
 };
 use crate::atp::object::ObjectId;
 use crate::error::{Error, ErrorKind, Result};
@@ -163,7 +164,7 @@ pub struct TcpTlsAdapter {
     stats: TcpTlsStats,
 }
 
-/// TCP/TLS connection state.
+/// TCP/TLS connection state (deterministic in-memory model).
 #[derive(Debug, Clone)]
 pub struct TcpTlsConnection {
     /// Connection identifier
@@ -184,6 +185,36 @@ pub struct TcpTlsConnection {
     pub created_at: SystemTime,
     /// Last activity timestamp
     pub last_activity: SystemTime,
+}
+
+impl TcpTlsConnection {
+    /// Explicit provenance for this deterministic in-memory model connection.
+    #[must_use]
+    pub const fn provenance(&self) -> ExecutionProvenance {
+        ExecutionProvenance::SimulatedModel
+    }
+
+    /// Separated byte accounting for this in-memory model connection.
+    ///
+    /// Outbound frames stay strictly in `queued_bytes`; no bytes are claimed as
+    /// wire-written, peer-acknowledged, or digest-verified.
+    #[must_use]
+    pub fn byte_accounting(&self) -> AdapterByteAccounting {
+        let queued_bytes: u64 = self
+            .outbound_frames
+            .iter()
+            .map(|frame| frame.len() as u64)
+            .sum();
+        AdapterByteAccounting {
+            queued_bytes,
+            accepted_bytes: 0,
+            written_bytes: 0,
+            acknowledged_bytes: 0,
+            verified_bytes: 0,
+            wire_overhead_bytes: 0,
+            model_estimated_overhead_ratio: Some(TcpTlsAdapter::MODEL_ESTIMATED_OVERHEAD_RATIO),
+        }
+    }
 }
 
 /// TCP/TLS connection state.
@@ -310,6 +341,21 @@ pub enum WarningValue {
 }
 
 impl TcpTlsAdapter {
+    /// Deterministic model overhead ratio estimate for TCP/TLS framing.
+    pub const MODEL_ESTIMATED_OVERHEAD_RATIO: f64 = 0.05;
+
+    /// Explicit provenance: this adapter is the deterministic in-memory model.
+    #[must_use]
+    pub const fn provenance(&self) -> ExecutionProvenance {
+        ExecutionProvenance::SimulatedModel
+    }
+
+    /// Deterministic model overhead estimate, kept separate from live measurements.
+    #[must_use]
+    pub const fn model_estimated_overhead_ratio(&self) -> f64 {
+        Self::MODEL_ESTIMATED_OVERHEAD_RATIO
+    }
+
     /// Create new TCP/TLS adapter with configuration.
     pub fn new(config: TcpTlsConfig) -> Self {
         Self::with_clock(config, SystemTime::now)
@@ -348,6 +394,7 @@ impl TcpTlsAdapter {
         ];
 
         Ok(AdapterNegotiation {
+            provenance: ExecutionProvenance::SimulatedModel,
             selected_adapter: AdapterType::TcpTlsFallback,
             feature_parity: self.get_feature_parity(),
             downgrade_reasons: Vec::new(),

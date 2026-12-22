@@ -6,7 +6,10 @@
 
 #![allow(dead_code)]
 
-use super::{AdapterClock, SessionIdAllocator, saturating_elapsed_since, update_average_duration};
+use super::{
+    AdapterByteAccounting, AdapterClock, ExecutionProvenance, SessionIdAllocator,
+    saturating_elapsed_since, update_average_duration,
+};
 use crate::Cx;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque, hash_map::Entry};
@@ -114,6 +117,29 @@ impl MasqueTunnel {
     /// Queued inbound UDP datagrams awaiting receive.
     pub fn inbound_datagrams(&self) -> &VecDeque<Vec<u8>> {
         &self.inbound_datagrams
+    }
+
+    /// Explicit provenance for this deterministic in-memory model tunnel.
+    #[must_use]
+    pub const fn provenance(&self) -> ExecutionProvenance {
+        ExecutionProvenance::SimulatedModel
+    }
+
+    /// Separated byte accounting for this in-memory model tunnel.
+    ///
+    /// Locally queued CONNECT-UDP frames stay strictly in `queued_bytes` and
+    /// never claim wire transmission, proxy forwarding, or peer verification.
+    #[must_use]
+    pub fn byte_accounting(&self) -> AdapterByteAccounting {
+        AdapterByteAccounting {
+            queued_bytes: self.bytes_sent,
+            accepted_bytes: 0,
+            written_bytes: 0,
+            acknowledged_bytes: 0,
+            verified_bytes: 0,
+            wire_overhead_bytes: 0,
+            model_estimated_overhead_ratio: Some(self.overhead_ratio),
+        }
     }
 }
 
@@ -242,6 +268,21 @@ pub enum MasqueError {
 }
 
 impl MasqueAdapter {
+    /// Deterministic model overhead ratio estimate for MASQUE CONNECT-UDP.
+    pub const MODEL_ESTIMATED_OVERHEAD_RATIO: f64 = 0.15;
+
+    /// Explicit provenance: this adapter is the deterministic in-memory model.
+    #[must_use]
+    pub const fn provenance(&self) -> ExecutionProvenance {
+        ExecutionProvenance::SimulatedModel
+    }
+
+    /// Deterministic model overhead estimate, kept separate from live measurements.
+    #[must_use]
+    pub const fn model_estimated_overhead_ratio(&self) -> f64 {
+        Self::MODEL_ESTIMATED_OVERHEAD_RATIO
+    }
+
     /// Create new MASQUE adapter with configuration.
     pub fn new(config: MasqueConfig) -> Self {
         Self::with_clock(config, SystemTime::now)

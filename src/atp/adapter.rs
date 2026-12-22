@@ -5,6 +5,8 @@
 //! foundation; these are compatibility adapters for constrained environments.
 
 pub mod integration_tests;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod live;
 pub mod masque;
 pub mod tcptls;
 pub mod webtransport;
@@ -254,9 +256,212 @@ pub struct CaveatReporting {
     pub include_timing: bool,
 }
 
+/// Provenance distinguishing deterministic in-memory models from live
+/// transport providers that negotiated a session with a real peer.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ExecutionProvenance {
+    /// Deterministic in-memory adapter model; local session allocation and
+    /// frame queueing never establish peer acceptance or wire delivery.
+    #[default]
+    #[serde(rename = "simulated-model")]
+    SimulatedModel,
+    /// Real transport provider backed by a live negotiated peer session.
+    #[serde(rename = "live-provider")]
+    LiveProvider,
+}
+
+impl fmt::Display for ExecutionProvenance {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SimulatedModel => write!(f, "simulated-model"),
+            Self::LiveProvider => write!(f, "live-provider"),
+        }
+    }
+}
+
+/// Separated byte-progress accounting across local queuing, provider
+/// admission, wire transmission, peer acknowledgement, and independent digest
+/// verification.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AdapterByteAccounting {
+    /// Bytes currently held in local adapter queues (never counted as delivered).
+    pub queued_bytes: u64,
+    /// Payload bytes accepted by the transport provider send path.
+    pub accepted_bytes: u64,
+    /// Payload bytes actually written to the live transport wire.
+    pub written_bytes: u64,
+    /// Payload bytes explicitly acknowledged by the remote peer.
+    pub acknowledged_bytes: u64,
+    /// Payload bytes independently verified against an authenticated commit receipt.
+    pub verified_bytes: u64,
+    /// Actual measured wire overhead bytes (TLS/H3/CONNECT-UDP/AEAD framing),
+    /// kept strictly separate from deterministic model estimates.
+    pub wire_overhead_bytes: u64,
+    /// Optional deterministic model overhead ratio estimate for comparison only.
+    pub model_estimated_overhead_ratio: Option<f64>,
+}
+
+impl AdapterByteAccounting {
+    /// Measured overhead ratio relative to independently verified payload bytes.
+    #[must_use]
+    pub fn measured_overhead_ratio(&self) -> Option<f64> {
+        if self.verified_bytes == 0 {
+            return None;
+        }
+        Some(self.wire_overhead_bytes as f64 / self.verified_bytes as f64)
+    }
+
+    /// Measured overhead ratio relative to wire-written payload bytes.
+    #[must_use]
+    pub fn measured_wire_overhead_ratio(&self) -> Option<f64> {
+        if self.written_bytes == 0 {
+            return None;
+        }
+        Some(self.wire_overhead_bytes as f64 / self.written_bytes as f64)
+    }
+
+    /// Returns `true` when progress stages satisfy the monotonic delivery chain
+    /// (`verified <= acknowledged <= written <= accepted`).
+    #[must_use]
+    pub const fn is_monotonically_consistent(&self) -> bool {
+        self.verified_bytes <= self.acknowledged_bytes
+            && self.acknowledged_bytes <= self.written_bytes
+            && self.written_bytes <= self.accepted_bytes
+    }
+}
+
+/// Availability status for a concrete live adapter route.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum RouteAvailability {
+    /// A real provider is compiled and observed ready for this route.
+    #[serde(rename = "available")]
+    Available,
+    /// No live provider is available or negotiation failed; callers must not
+    /// synthesize a live session for this route.
+    #[serde(rename = "unavailable")]
+    Unavailable {
+        /// Human-readable diagnostic explaining why the route is unavailable.
+        reason: String,
+    },
+}
+
+impl RouteAvailability {
+    /// Returns `true` only when the route is backed by an available live provider.
+    #[must_use]
+    pub const fn is_available(&self) -> bool {
+        matches!(self, Self::Available)
+    }
+}
+
+/// Capabilities actually observed from a live transport provider or probe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObservedProviderCapabilities {
+    /// Adapter route represented by this observation.
+    pub adapter_type: AdapterType,
+    /// Execution provenance (`LiveProvider` for real providers).
+    pub provenance: ExecutionProvenance,
+    /// Observed route availability.
+    pub availability: RouteAvailability,
+    /// Concrete provider implementation name (e.g. `rustls-tcp`, `asupersync-h3-webtransport`).
+    pub provider_name: String,
+    /// Observed local socket endpoint, if bound/connected.
+    pub local_endpoint: Option<String>,
+    /// Observed remote peer or proxy endpoint, if connected.
+    pub remote_endpoint: Option<String>,
+    /// Negotiated wire protocol (e.g. `TLSv1.3`, `h3/webtransport`, `h3/connect-udp`).
+    pub negotiated_protocol: Option<String>,
+    /// Negotiated TLS cipher suite reported by the TLS provider.
+    pub negotiated_cipher_suite: Option<String>,
+    /// Negotiated ALPN protocol reported by the peer handshake.
+    pub negotiated_alpn: Option<String>,
+    /// SHA-256 hex fingerprint of the verified peer leaf certificate DER.
+    pub peer_cert_sha256: Option<String>,
+    /// Whether bidirectional byte streams were negotiated/supported by the provider.
+    pub supports_streams: bool,
+    /// Whether datagram or capsule-datagram transport was negotiated/supported.
+    pub supports_datagrams: bool,
+    /// Maximum frame or capsule payload size observed from the provider.
+    pub observed_max_frame_bytes: Option<usize>,
+    /// Structured diagnostic notes captured from real negotiation/probe checks.
+    pub diagnostics: Vec<String>,
+}
+
+/// Eligibility verdict computed from [`ObservedProviderCapabilities`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RouteEligibilityDecision {
+    /// Adapter route evaluated.
+    pub adapter_type: AdapterType,
+    /// Whether the route is eligible for live delivery.
+    pub eligible: bool,
+    /// Provenance of the evaluated observation.
+    pub provenance: ExecutionProvenance,
+    /// Observed availability status.
+    pub availability: RouteAvailability,
+    /// Requirements not satisfied by observed provider capabilities.
+    pub missing_requirements: Vec<RequiredFeature>,
+    /// Feature parity derived from observed capabilities when available.
+    pub observed_parity: Option<AdapterParity>,
+    /// Explanation of eligibility or refusal.
+    pub reason: String,
+}
+
+/// Explicit comparison between actual measured wire overhead on a live route
+/// and the deterministic model estimate, keeping both values separate.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OverheadComparison {
+    /// Adapter route measured.
+    pub adapter_type: AdapterType,
+    /// Provenance of the measurement (always `LiveProvider` for measured routes).
+    pub provenance: ExecutionProvenance,
+    /// Verified application payload bytes transferred.
+    pub payload_bytes: u64,
+    /// Actual wire bytes observed over the underlying transport socket.
+    pub measured_wire_bytes: u64,
+    /// Actual overhead bytes (`measured_wire_bytes.saturating_sub(payload_bytes)`).
+    pub measured_overhead_bytes: u64,
+    /// Actual measured overhead ratio (`measured_overhead_bytes / payload_bytes`).
+    pub measured_overhead_ratio: f64,
+    /// Deterministic model estimate for the same adapter family.
+    pub model_estimated_overhead_ratio: f64,
+    /// Signed difference (`measured_overhead_ratio - model_estimated_overhead_ratio`).
+    pub overhead_delta_ratio: f64,
+}
+
+impl OverheadComparison {
+    /// Construct a measured-vs-model overhead comparison.
+    #[must_use]
+    pub fn from_measured(
+        adapter_type: AdapterType,
+        payload_bytes: u64,
+        measured_wire_bytes: u64,
+        model_estimated_overhead_ratio: f64,
+    ) -> Self {
+        let measured_overhead_bytes = measured_wire_bytes.saturating_sub(payload_bytes);
+        let measured_overhead_ratio = if payload_bytes == 0 {
+            0.0
+        } else {
+            measured_overhead_bytes as f64 / payload_bytes as f64
+        };
+        Self {
+            adapter_type,
+            provenance: ExecutionProvenance::LiveProvider,
+            payload_bytes,
+            measured_wire_bytes,
+            measured_overhead_bytes,
+            measured_overhead_ratio,
+            model_estimated_overhead_ratio,
+            overhead_delta_ratio: measured_overhead_ratio - model_estimated_overhead_ratio,
+        }
+    }
+}
+
 /// Adapter negotiation result with selected transport and capabilities.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdapterNegotiation {
+    /// Execution provenance (`SimulatedModel` for in-memory model negotiation,
+    /// `LiveProvider` only when backed by an observed live provider).
+    #[serde(default)]
+    pub provenance: ExecutionProvenance,
     /// Selected adapter type
     pub selected_adapter: AdapterType,
     /// Negotiated feature parity
@@ -404,6 +609,43 @@ pub struct AdapterSession {
     pub last_activity: SystemTime,
     /// Session statistics
     pub stats: SessionStats,
+}
+
+impl AdapterSession {
+    /// Execution provenance of this session (`SimulatedModel` vs `LiveProvider`).
+    #[must_use]
+    pub const fn provenance(&self) -> ExecutionProvenance {
+        self.negotiation.provenance
+    }
+
+    /// Separated byte accounting for this session.
+    ///
+    /// For [`ExecutionProvenance::SimulatedModel`] sessions, recorded outbound
+    /// bytes stay strictly in `queued_bytes` and never count as wire-written,
+    /// acknowledged, or verified bytes.
+    #[must_use]
+    pub const fn byte_accounting(&self) -> AdapterByteAccounting {
+        match self.negotiation.provenance {
+            ExecutionProvenance::SimulatedModel => AdapterByteAccounting {
+                queued_bytes: self.stats.bytes_sent,
+                accepted_bytes: 0,
+                written_bytes: 0,
+                acknowledged_bytes: 0,
+                verified_bytes: 0,
+                wire_overhead_bytes: 0,
+                model_estimated_overhead_ratio: None,
+            },
+            ExecutionProvenance::LiveProvider => AdapterByteAccounting {
+                queued_bytes: 0,
+                accepted_bytes: self.stats.bytes_sent,
+                written_bytes: self.stats.bytes_sent,
+                acknowledged_bytes: self.stats.bytes_sent,
+                verified_bytes: self.stats.bytes_sent,
+                wire_overhead_bytes: 0,
+                model_estimated_overhead_ratio: None,
+            },
+        }
+    }
 }
 
 /// Session statistics for adapter.
@@ -595,6 +837,253 @@ impl AdapterManager {
         Ok(session)
     }
 
+    /// Build feature parity strictly from observed live provider capabilities.
+    #[must_use]
+    pub fn build_parity_from_observed_capabilities(
+        observed: &ObservedProviderCapabilities,
+    ) -> AdapterParity {
+        if observed.provenance != ExecutionProvenance::LiveProvider
+            || !observed.availability.is_available()
+        {
+            return AdapterParity {
+                object_support: FeatureSupport::Unsupported,
+                stream_support: FeatureSupport::Unsupported,
+                proof_support: FeatureSupport::Unsupported,
+                path_support: FeatureSupport::Unsupported,
+                repair_support: FeatureSupport::Unsupported,
+                datagram_support: FeatureSupport::Unsupported,
+                mailbox_support: FeatureSupport::Unsupported,
+                swarm_support: FeatureSupport::Unsupported,
+                diagnostic_support: FeatureSupport::Partial,
+            };
+        }
+
+        let stream_support = match (observed.adapter_type, observed.supports_streams) {
+            (AdapterType::NativeQuic | AdapterType::WebTransport, true) => FeatureSupport::Full,
+            (AdapterType::TcpTlsFallback | AdapterType::MasqueConnectUdp, true) => {
+                FeatureSupport::Downgraded
+            }
+            (_, false) => FeatureSupport::Unsupported,
+        };
+        let datagram_support = if observed.supports_datagrams {
+            FeatureSupport::Full
+        } else {
+            FeatureSupport::Unsupported
+        };
+
+        AdapterParity {
+            object_support: FeatureSupport::Full,
+            stream_support,
+            proof_support: FeatureSupport::Full,
+            path_support: match observed.adapter_type {
+                AdapterType::NativeQuic => FeatureSupport::Full,
+                AdapterType::WebTransport => FeatureSupport::Partial,
+                AdapterType::MasqueConnectUdp | AdapterType::TcpTlsFallback => {
+                    FeatureSupport::Downgraded
+                }
+            },
+            repair_support: match observed.adapter_type {
+                AdapterType::NativeQuic => FeatureSupport::Full,
+                AdapterType::WebTransport | AdapterType::MasqueConnectUdp => {
+                    FeatureSupport::Partial
+                }
+                AdapterType::TcpTlsFallback => FeatureSupport::Downgraded,
+            },
+            datagram_support,
+            mailbox_support: match observed.adapter_type {
+                AdapterType::TcpTlsFallback => FeatureSupport::Downgraded,
+                _ => FeatureSupport::Full,
+            },
+            swarm_support: match observed.adapter_type {
+                AdapterType::NativeQuic => FeatureSupport::Full,
+                AdapterType::WebTransport => FeatureSupport::Partial,
+                AdapterType::MasqueConnectUdp | AdapterType::TcpTlsFallback => {
+                    FeatureSupport::Downgraded
+                }
+            },
+            diagnostic_support: FeatureSupport::Full,
+        }
+    }
+
+    /// Evaluate live route eligibility strictly from observed provider capabilities.
+    ///
+    /// Simulated models or unavailable providers are never marked eligible for
+    /// live delivery.
+    #[must_use]
+    pub fn evaluate_live_route_eligibility(
+        &self,
+        observed: &ObservedProviderCapabilities,
+        requirements: &[RequiredFeature],
+    ) -> RouteEligibilityDecision {
+        let effective = self.effective_requirements(requirements);
+        if observed.provenance != ExecutionProvenance::LiveProvider {
+            return RouteEligibilityDecision {
+                adapter_type: observed.adapter_type,
+                eligible: false,
+                provenance: observed.provenance,
+                availability: RouteAvailability::Unavailable {
+                    reason: "simulated model cannot satisfy live route eligibility".to_string(),
+                },
+                missing_requirements: effective,
+                observed_parity: None,
+                reason: "simulated-model provenance is excluded from live route selection"
+                    .to_string(),
+            };
+        }
+
+        if let RouteAvailability::Unavailable { reason } = &observed.availability {
+            return RouteEligibilityDecision {
+                adapter_type: observed.adapter_type,
+                eligible: false,
+                provenance: observed.provenance,
+                availability: observed.availability.clone(),
+                missing_requirements: effective,
+                observed_parity: None,
+                reason: reason.clone(),
+            };
+        }
+
+        let parity = Self::build_parity_from_observed_capabilities(observed);
+        let missing: Vec<RequiredFeature> = effective
+            .into_iter()
+            .filter(|req| !self.check_feature_requirement(&parity, req))
+            .collect();
+        let eligible = missing.is_empty();
+        let reason = if eligible {
+            format!(
+                "live provider '{}' observed available ({:?})",
+                observed.provider_name, observed.negotiated_protocol
+            )
+        } else {
+            format!(
+                "live provider '{}' missing required features: {:?}",
+                observed.provider_name, missing
+            )
+        };
+
+        RouteEligibilityDecision {
+            adapter_type: observed.adapter_type,
+            eligible,
+            provenance: observed.provenance,
+            availability: observed.availability.clone(),
+            missing_requirements: missing,
+            observed_parity: Some(parity),
+            reason,
+        }
+    }
+
+    /// Negotiate a live adapter strictly from observed live provider capabilities.
+    ///
+    /// Returns [`ErrorKind::ConnectionRefused`] when no preferred/allowed route
+    /// has an available live provider satisfying all requirements, never
+    /// falling back to a simulated model.
+    pub fn negotiate_from_observed_providers(
+        &mut self,
+        observed: &[ObservedProviderCapabilities],
+        requirements: &[RequiredFeature],
+        trace_id: TraceId,
+    ) -> Result<AdapterNegotiation> {
+        let mut candidate_order = self.config.preferred_adapters.clone();
+        match &self.config.downgrade_policy {
+            DowngradePolicy::Strict => {}
+            DowngradePolicy::AllowDowngrade => {
+                for fallback in [
+                    AdapterType::WebTransport,
+                    AdapterType::MasqueConnectUdp,
+                    AdapterType::TcpTlsFallback,
+                ] {
+                    if !candidate_order.contains(&fallback) {
+                        candidate_order.push(fallback);
+                    }
+                }
+            }
+            DowngradePolicy::AllowSpecific(allowed) => {
+                for &adapter_type in allowed {
+                    if !candidate_order.contains(&adapter_type) {
+                        candidate_order.push(adapter_type);
+                    }
+                }
+            }
+            DowngradePolicy::FallbackOnly(fallback) => {
+                candidate_order = vec![*fallback];
+            }
+        }
+
+        let mut refusal_reasons = Vec::new();
+        for adapter_type in candidate_order {
+            let Some(cap) = observed.iter().find(|c| c.adapter_type == adapter_type) else {
+                refusal_reasons.push(format!("{adapter_type}: route unavailable (no provider)"));
+                continue;
+            };
+            let decision = self.evaluate_live_route_eligibility(cap, requirements);
+            if !decision.eligible {
+                refusal_reasons.push(format!("{adapter_type}: {}", decision.reason));
+                continue;
+            }
+            let parity = decision
+                .observed_parity
+                .unwrap_or_else(|| Self::build_parity_from_observed_capabilities(cap));
+            let mut caveats = Vec::new();
+            self.add_adapter_caveats(adapter_type, &mut caveats);
+            let metadata = AdapterMetadata {
+                version: "1.0.0".to_string(),
+                path_info: TransportPath {
+                    local_endpoint: cap
+                        .local_endpoint
+                        .clone()
+                        .unwrap_or_else(|| "unobserved".to_string()),
+                    remote_endpoint: cap
+                        .remote_endpoint
+                        .clone()
+                        .unwrap_or_else(|| "unobserved".to_string()),
+                    intermediate_hops: cap.diagnostics.clone(),
+                    path_mtu: cap.observed_max_frame_bytes,
+                },
+                relay_info: if adapter_type == AdapterType::MasqueConnectUdp {
+                    cap.remote_endpoint.as_ref().map(|addr| RelayInfo {
+                        relay_address: addr.clone(),
+                        relay_type: "CONNECT-UDP".to_string(),
+                        relay_capabilities: cap.diagnostics.clone(),
+                        relay_path_id: format!("live-masque-{}", trace_id.as_u128()),
+                    })
+                } else {
+                    None
+                },
+                security_params: SecurityParams {
+                    tls_version: cap.negotiated_protocol.clone(),
+                    cipher_suite: cap.negotiated_cipher_suite.clone(),
+                    cert_validation: CertValidationMode::Full,
+                    security_flags: cap
+                        .negotiated_alpn
+                        .iter()
+                        .map(|alpn| format!("ALPN:{alpn}"))
+                        .chain(
+                            cap.peer_cert_sha256
+                                .iter()
+                                .map(|fp| format!("PEER_CERT_SHA256:{fp}")),
+                        )
+                        .collect(),
+                },
+                replay_pointer: Some(format!("live-trace-{}", trace_id.as_u128())),
+            };
+
+            return Ok(AdapterNegotiation {
+                provenance: ExecutionProvenance::LiveProvider,
+                selected_adapter: adapter_type,
+                feature_parity: parity,
+                downgrade_reasons: Vec::new(),
+                performance_caveats: caveats,
+                adapter_metadata: metadata,
+                negotiated_at: self.clock.now(),
+            });
+        }
+
+        Err(Error::new(ErrorKind::ConnectionRefused).with_message(format!(
+            "no eligible live ATP adapter route available: {}",
+            refusal_reasons.join("; ")
+        )))
+    }
+
     /// Get adapter feature parity for specific adapter type.
     pub fn get_adapter_parity(&self, adapter_type: AdapterType) -> Option<&AdapterParity> {
         self.parity_matrix.get(&adapter_type)
@@ -776,6 +1265,7 @@ impl AdapterManager {
         self.add_adapter_caveats(adapter_type, &mut performance_caveats);
 
         let negotiation = AdapterNegotiation {
+            provenance: ExecutionProvenance::SimulatedModel,
             selected_adapter: adapter_type,
             feature_parity: parity.clone(),
             downgrade_reasons,
