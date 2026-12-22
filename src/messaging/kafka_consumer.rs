@@ -19,11 +19,12 @@
 use crate::cx::Cx;
 use crate::messaging::kafka::{
     KafkaError, KafkaSaslConfig, KafkaSecurityConfig, KafkaTlsConfig, RedactedProperties,
-    is_loopback_bootstrap_server,
+    validate_kafka_transport_security,
 };
 #[cfg(feature = "kafka")]
 use crate::messaging::kafka::{
-    apply_security_config, redacted_config_message, refuse_when_blocking_forbidden,
+    apply_extra_properties, apply_security_config, redacted_config_message,
+    refuse_when_blocking_forbidden,
 };
 #[cfg(all(not(feature = "kafka"), any(test, feature = "test-internals")))]
 use crate::messaging::kafka::{
@@ -483,16 +484,12 @@ impl ConsumerConfig {
             ));
         }
         self.security.validate()?;
-        if !self.allow_insecure_transport_for_testing && !self.security.is_remote_secure() {
-            for server in &self.bootstrap_servers {
-                if !is_loopback_bootstrap_server(server) {
-                    return Err(KafkaError::Config(format!(
-                        "remote Kafka bootstrap server '{server}' is rejected by default: \
-                         configure TLS or SASL_SSL SCRAM security for non-loopback brokers"
-                    )));
-                }
-            }
-        }
+        validate_kafka_transport_security(
+            &self.bootstrap_servers,
+            &self.security,
+            &self.extra_properties,
+            self.allow_insecure_transport_for_testing,
+        )?;
         Ok(())
     }
 }
@@ -1356,11 +1353,7 @@ fn duration_to_millis(duration: Duration) -> u64 {
 #[cfg(feature = "kafka")]
 fn build_consumer_config(config: &ConsumerConfig) -> rdkafka::ClientConfig {
     let mut client = rdkafka::ClientConfig::new();
-    // Raw passthrough first: the typed setters below override any key they
-    // own, so typed fields win on conflict (documented on `with_property`).
-    for (key, value) in &config.extra_properties {
-        client.set(key.as_str(), value.as_str());
-    }
+    apply_extra_properties(&mut client, &config.extra_properties);
     client.set("bootstrap.servers", config.bootstrap_servers.join(","));
     apply_security_config(&mut client, &config.security);
     client.set("group.id", &config.group_id);

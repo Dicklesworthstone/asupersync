@@ -705,16 +705,33 @@ impl<'a> SendHeaders<'a> {
 }
 
 #[cfg(feature = "kafka")]
+pub(crate) fn apply_extra_properties(
+    client: &mut ClientConfig,
+    extra_properties: &[(String, String)],
+) {
+    // Raw passthrough first: normalize keys to lowercase and skip librdkafka
+    // alias keys (`metadata.broker.list`, `sasl.mechanism`) so the canonical
+    // typed setters that follow always overwrite deterministically regardless
+    // of rdkafka's internal HashMap iteration order.
+    for (key, value) in extra_properties {
+        let normalized = key.trim().to_ascii_lowercase();
+        if matches!(
+            normalized.as_str(),
+            "metadata.broker.list" | "sasl.mechanism"
+        ) {
+            continue;
+        }
+        client.set(normalized.as_str(), value.as_str());
+    }
+}
+
+#[cfg(feature = "kafka")]
 fn build_client_config(
     config: &ProducerConfig,
     transactional: Option<&TransactionalConfig>,
 ) -> ClientConfig {
     let mut client = ClientConfig::new();
-    // Raw passthrough first: the typed setters below override any key they
-    // own, so typed fields win on conflict (documented on `with_property`).
-    for (key, value) in &config.extra_properties {
-        client.set(key.as_str(), value.as_str());
-    }
+    apply_extra_properties(&mut client, &config.extra_properties);
     client.set("bootstrap.servers", config.bootstrap_servers.join(","));
     apply_security_config(&mut client, &config.security);
     if let Some(client_id) = &config.client_id {
@@ -1245,16 +1262,49 @@ impl KafkaFeatureRequirement {
     }
 }
 
-fn bootstrap_server_host(endpoint: &str) -> &str {
-    if let Some(rest) = endpoint.strip_prefix('[') {
-        return rest.split_once(']').map_or(endpoint, |(host, _)| host);
+fn split_bootstrap_endpoint_scheme(endpoint: &str) -> (Option<&str>, &str) {
+    let trimmed = endpoint.trim();
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        (Some(scheme.trim()), rest.trim())
+    } else {
+        (None, trimmed)
     }
-
-    endpoint.rsplit_once(':').map_or(endpoint, |(host, _)| host)
 }
 
-pub(crate) fn is_loopback_bootstrap_server(endpoint: &str) -> bool {
+fn bootstrap_server_host(endpoint: &str) -> &str {
+    let (_, rest) = split_bootstrap_endpoint_scheme(endpoint);
+    if rest.is_empty() || rest.contains(',') {
+        return "";
+    }
+    if let Some(bracketed) = rest.strip_prefix('[') {
+        let Some((host, suffix)) = bracketed.split_once(']') else {
+            return "";
+        };
+        if suffix.is_empty()
+            || suffix
+                .strip_prefix(':')
+                .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return host;
+        }
+        return "";
+    }
+
+    if let Some((host, port)) = rest.rsplit_once(':')
+        && !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+    {
+        return host;
+    }
+
+    rest
+}
+
+fn is_single_loopback_endpoint(endpoint: &str) -> bool {
     let host = bootstrap_server_host(endpoint).trim();
+    if host.is_empty() {
+        return false;
+    }
     if host.eq_ignore_ascii_case("localhost") {
         return true;
     }
@@ -1282,6 +1332,139 @@ pub(crate) fn is_loopback_bootstrap_server(endpoint: &str) -> bool {
     } else {
         false
     }
+}
+
+pub(crate) fn is_loopback_bootstrap_server(endpoint: &str) -> bool {
+    let mut saw_any = false;
+    for segment in endpoint.split(',') {
+        saw_any = true;
+        if !is_single_loopback_endpoint(segment) {
+            return false;
+        }
+    }
+    saw_any
+}
+
+pub(crate) fn validate_kafka_transport_security(
+    bootstrap_servers: &[String],
+    security: &KafkaSecurityConfig,
+    extra_properties: &[(String, String)],
+    allow_insecure_transport_for_testing: bool,
+) -> Result<(), KafkaError> {
+    if bootstrap_servers.is_empty() {
+        return Err(KafkaError::Config(
+            "bootstrap_servers cannot be empty".to_string(),
+        ));
+    }
+
+    let mut saw_endpoint = false;
+    for raw_entry in bootstrap_servers {
+        for segment in raw_entry.split(',') {
+            let trimmed = segment.trim();
+            if trimmed.is_empty() {
+                return Err(KafkaError::Config(format!(
+                    "bootstrap_servers entry '{raw_entry}' contains an empty broker endpoint"
+                )));
+            }
+            saw_endpoint = true;
+            let (scheme, _) = split_bootstrap_endpoint_scheme(trimmed);
+            let is_loopback = is_loopback_bootstrap_server(trimmed);
+            if !allow_insecure_transport_for_testing {
+                if let Some(scheme) = scheme
+                    && (scheme.eq_ignore_ascii_case("plaintext")
+                        || scheme.eq_ignore_ascii_case("sasl_plaintext"))
+                    && !is_loopback
+                {
+                    return Err(KafkaError::Config(format!(
+                        "remote Kafka bootstrap server '{trimmed}' uses plaintext protocol \
+                         scheme '{scheme}', which is rejected by default: configure TLS or \
+                         SASL_SSL SCRAM security for non-loopback brokers"
+                    )));
+                }
+                if !security.is_remote_secure() && !is_loopback {
+                    return Err(KafkaError::Config(format!(
+                        "remote Kafka bootstrap server '{trimmed}' is rejected by default: \
+                         configure TLS or SASL_SSL SCRAM security for non-loopback brokers"
+                    )));
+                }
+            }
+        }
+    }
+
+    if !saw_endpoint {
+        return Err(KafkaError::Config(
+            "bootstrap_servers cannot be empty".to_string(),
+        ));
+    }
+
+    for (raw_key, raw_value) in extra_properties {
+        let key = raw_key.trim().to_ascii_lowercase();
+        let value = raw_value.trim();
+
+        match key.as_str() {
+            "metadata.broker.list" => {
+                return Err(KafkaError::Config(
+                    "raw Kafka property 'metadata.broker.list' is rejected: configure broker \
+                     endpoints through typed bootstrap_servers"
+                        .to_string(),
+                ));
+            }
+            "enable.ssl.certificate.verification"
+                if !allow_insecure_transport_for_testing && !value.eq_ignore_ascii_case("true") =>
+            {
+                return Err(KafkaError::Config(
+                    "raw Kafka property 'enable.ssl.certificate.verification' cannot disable \
+                     TLS certificate verification"
+                        .to_string(),
+                ));
+            }
+            "ssl.endpoint.identification.algorithm"
+                if !allow_insecure_transport_for_testing
+                    && !value.eq_ignore_ascii_case("https") =>
+            {
+                return Err(KafkaError::Config(
+                    "raw Kafka property 'ssl.endpoint.identification.algorithm' must remain \
+                     'https'"
+                        .to_string(),
+                ));
+            }
+            "security.protocol" if !allow_insecure_transport_for_testing => {
+                let proto = value.to_ascii_lowercase();
+                let weakens = match security {
+                    KafkaSecurityConfig::SaslSsl(_) => proto != "sasl_ssl",
+                    KafkaSecurityConfig::Tls(_) => !matches!(proto.as_str(), "ssl" | "sasl_ssl"),
+                    KafkaSecurityConfig::Plaintext => proto == "sasl_plaintext",
+                };
+                if weakens {
+                    return Err(KafkaError::Config(
+                        "raw Kafka property 'security.protocol' cannot weaken configured \
+                         transport security"
+                            .to_string(),
+                    ));
+                }
+            }
+            "sasl.mechanism" | "sasl.mechanisms" if !allow_insecure_transport_for_testing => {
+                let mech = value.to_ascii_uppercase();
+                let weakens = match security {
+                    KafkaSecurityConfig::SaslSsl(sasl) => {
+                        mech != sasl.mechanism.as_librdkafka_str()
+                    }
+                    KafkaSecurityConfig::Plaintext | KafkaSecurityConfig::Tls(_) => {
+                        !matches!(mech.as_str(), "SCRAM-SHA-256" | "SCRAM-SHA-512")
+                    }
+                };
+                if weakens {
+                    return Err(KafkaError::Config(format!(
+                        "raw Kafka property '{key}' cannot specify a weaker or conflicting SASL \
+                         mechanism"
+                    )));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(())
 }
 
 /// TLS settings for Kafka clients.
@@ -1357,8 +1540,7 @@ pub enum KafkaSaslMechanism {
 }
 
 impl KafkaSaslMechanism {
-    #[cfg(feature = "kafka")]
-    fn as_librdkafka_str(self) -> &'static str {
+    const fn as_librdkafka_str(self) -> &'static str {
         match self {
             Self::ScramSha256 => "SCRAM-SHA-256",
             Self::ScramSha512 => "SCRAM-SHA-512",
@@ -1909,16 +2091,12 @@ impl ProducerConfig {
             ));
         }
         self.security.validate()?;
-        if !self.allow_insecure_transport_for_testing && !self.security.is_remote_secure() {
-            for server in &self.bootstrap_servers {
-                if !is_loopback_bootstrap_server(server) {
-                    return Err(KafkaError::Config(format!(
-                        "remote Kafka bootstrap server '{server}' is rejected by default: \
-                         configure TLS or SASL_SSL SCRAM security for non-loopback brokers"
-                    )));
-                }
-            }
-        }
+        validate_kafka_transport_security(
+            &self.bootstrap_servers,
+            &self.security,
+            &self.extra_properties,
+            self.allow_insecure_transport_for_testing,
+        )?;
         Ok(())
     }
 }
@@ -3764,6 +3942,27 @@ pub struct KafkaClient {
 }
 
 #[cfg(feature = "kafka")]
+fn build_kafka_client_consumer_config(config: &ProducerConfig, group_id: &str) -> ClientConfig {
+    let mut consumer_config = ClientConfig::new();
+    apply_extra_properties(&mut consumer_config, &config.extra_properties);
+    consumer_config.set("bootstrap.servers", config.bootstrap_servers.join(","));
+    apply_security_config(&mut consumer_config, &config.security);
+    consumer_config.set("group.id", group_id);
+    if let Some(client_id) = &config.client_id {
+        consumer_config.set("client.id", client_id);
+    }
+    consumer_config.set("enable.partition.eof", "false");
+    consumer_config.set("session.timeout.ms", "6000");
+    // br-asupersync-2i2e21: default is manual-commit / at-least-once.
+    // The polling driver stores the offset at poll time when this is
+    // on, which silently turns at-least-once into at-most-once.
+    // Callers that want auto-commit must build a consumer through
+    // `ConsumerConfig::enable_auto_commit(true)` deliberately.
+    consumer_config.set("enable.auto.commit", "false");
+    consumer_config
+}
+
+#[cfg(feature = "kafka")]
 fn create_kafka_client_consumer(
     config: &ClientConfig,
 ) -> Result<BaseConsumer<KafkaContext>, KafkaError> {
@@ -3817,21 +4016,8 @@ impl KafkaClient {
         }
 
         // Create consumer config based on producer config
-        let mut consumer_config = ClientConfig::new();
-        consumer_config.set("bootstrap.servers", self.config.bootstrap_servers.join(","));
-        apply_security_config(&mut consumer_config, &self.config.security);
-        consumer_config.set("group.id", &group_id);
-        if let Some(client_id) = &self.config.client_id {
-            consumer_config.set("client.id", client_id);
-        }
-        consumer_config.set("enable.partition.eof", "false");
-        consumer_config.set("session.timeout.ms", "6000");
-        // br-asupersync-2i2e21: default is manual-commit / at-least-once.
-        // The polling driver stores the offset at poll time when this is
-        // on, which silently turns at-least-once into at-most-once.
-        // Callers that want auto-commit must build a consumer through
-        // `ConsumerConfig::enable_auto_commit(true)` deliberately.
-        consumer_config.set("enable.auto.commit", "false");
+        self.config.validate()?;
+        let consumer_config = build_kafka_client_consumer_config(&self.config, &group_id);
 
         // Create BaseConsumer
         let rdkafka_consumer = create_kafka_client_consumer(&consumer_config)?;
