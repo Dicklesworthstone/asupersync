@@ -856,6 +856,11 @@ struct AtpRelayArgs {
 #[derive(Subcommand, Debug)]
 enum AtpRelayCommand {
     /// Start a live durable relay/mailbox intermediary process
+    ///
+    /// The relay stores sealed files and sees neither content nor file name nor digest. It does
+    /// see who sends to whom, when, and how much. Requests carry a proof of the peer's token, but
+    /// they can be recorded and repeated, and answers are not authenticated. So it listens on
+    /// loopback addresses only; other machines connect through an SSH tunnel (`ssh -L`).
     Serve(AtpRemoteServeArgs),
     /// Negotiate transfer mode and AEAD protection against a remote endpoint
     Negotiate(AtpRemoteNegotiateArgs),
@@ -909,7 +914,7 @@ enum AtpSwarmCommand {
 
 #[derive(Args, Debug)]
 struct AtpRemoteServeArgs {
-    /// Listen address (e.g. 127.0.0.1:0)
+    /// Loopback address to listen on (e.g. 127.0.0.1:0)
     #[arg(long = "listen", default_value = "127.0.0.1:0")]
     listen: String,
 
@@ -925,17 +930,25 @@ struct AtpRemoteServeArgs {
     #[arg(long = "accounts")]
     accounts: PathBuf,
 
-    /// Maximum total ciphertext bytes stored across active transfers
+    /// Maximum bytes on disk for all transfers, with manifests and the records of ended ones
     #[arg(long = "max-total-bytes", default_value_t = 64 * 1024 * 1024)]
     max_total_bytes: u64,
 
-    /// Maximum ciphertext bytes stored for any single recipient
+    /// Maximum bytes on disk for the active transfers to any single recipient
     #[arg(long = "max-recipient-bytes", default_value_t = 32 * 1024 * 1024)]
     max_recipient_bytes: u64,
+
+    /// Maximum bytes on disk for the transfers of any single sender
+    #[arg(long = "max-sender-bytes", default_value_t = 32 * 1024 * 1024)]
+    max_sender_bytes: u64,
 
     /// Maximum concurrent active transfers
     #[arg(long = "max-active", default_value_t = 256)]
     max_active: usize,
+
+    /// Maximum concurrent active transfers of any single sender
+    #[arg(long = "max-sender-active", default_value_t = 64)]
+    max_sender_active: usize,
 
     /// Maximum allowed transfer TTL in milliseconds
     #[arg(long = "max-ttl-ms", default_value_t = 86_400_000)]
@@ -1047,7 +1060,7 @@ struct AtpRemoteCancelArgs {
 
 #[derive(Args, Debug)]
 struct AtpSwarmDonorArgs {
-    /// Listen address (e.g. 127.0.0.1:0)
+    /// Loopback address to listen on (e.g. 127.0.0.1:0)
     #[arg(long = "listen", default_value = "127.0.0.1:0")]
     listen: String,
 
@@ -6973,6 +6986,7 @@ fn map_remote_transfer_error(
         RemoteTransferError::InvalidModeEvidence { .. } => {
             ("atp_invalid_mode_evidence", ExitCode::USER_ERROR)
         }
+        RemoteTransferError::DataDirInUse { .. } => ("atp_data_dir_in_use", ExitCode::USER_ERROR),
         RemoteTransferError::Io { .. } => ("atp_remote_io_error", ExitCode::RUNTIME_ERROR),
     };
     CliError::new(code, err.to_string()).exit_code(exit)
@@ -7004,6 +7018,8 @@ fn atp_remote_serve(args: &AtpRemoteServeArgs) -> Result<(), CliError> {
         max_total_bytes: args.max_total_bytes,
         max_active_transfers: args.max_active,
         max_per_recipient_bytes: args.max_recipient_bytes,
+        max_per_sender_bytes: args.max_sender_bytes,
+        max_active_per_sender: args.max_sender_active,
         max_ttl_ms: args.max_ttl_ms,
     };
     let service = LiveRelayMailboxService::start(
@@ -7022,9 +7038,7 @@ fn atp_remote_serve(args: &AtpRemoteServeArgs) -> Result<(), CliError> {
     });
     println!("{ready}");
     let _ = std::io::stdout().flush();
-    loop {
-        std::thread::sleep(std::time::Duration::from_secs(60));
-    }
+    Err(map_remote_transfer_error(service.wait()))
 }
 
 fn atp_relay(args: &AtpRelayArgs, output: &mut Output) -> Result<(), CliError> {
@@ -7370,9 +7384,7 @@ fn atp_swarm(args: &AtpSwarmArgs, output: &mut Output) -> Result<(), CliError> {
             });
             println!("{ready}");
             let _ = std::io::stdout().flush();
-            loop {
-                std::thread::sleep(std::time::Duration::from_secs(60));
-            }
+            Err(map_remote_transfer_error(service.wait()))
         }
         AtpSwarmCommand::Get(get) => {
             let client = RemoteTransferClient::new(
