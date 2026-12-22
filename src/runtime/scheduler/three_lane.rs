@@ -3220,6 +3220,7 @@ impl ThreeLaneScheduler {
                 adaptive_batch_state: AdaptiveBatchRuntimeState::default(),
                 steal_locality_counters: StealLocalityCounters::default(),
                 scheduler_evidence: scheduler_evidence.clone(),
+                hot_scratch: WorkerHotScratch::new(),
             });
         }
 
@@ -4749,6 +4750,58 @@ pub struct ThreeLaneWorker {
     stranded_local_tasks: std::collections::BTreeSet<TaskId>,
     /// Where each task poll is reported (`MetricsProvider::scheduler_tick`).
     scheduler_ticks: SchedulerTicks,
+    /// Per-worker reusable pools and drain buffers (zero locks, zero `unsafe`).
+    hot_scratch: WorkerHotScratch,
+}
+
+struct WorkerHotScratch {
+    /// Uniquely-owned `Arc<ThreeLaneWaker>` pool reused via `Arc::get_mut`
+    /// only when strong_count == 1 && weak_count == 0 (ABA-free, zero allocs).
+    waker_pool: Vec<Arc<ThreeLaneWaker>>,
+    /// Static idle sentinels parked inside pooled wakers so completed tasks'
+    /// `TaskWakeState` and `CxCancellationState` drop to refcount 1 immediately.
+    idle_wake_state: Arc<crate::record::task::TaskWakeState>,
+    idle_cancellation: Arc<CxCancellationState>,
+    /// Cleaned `TaskRecord`s waiting to be flushed into `TaskTable`'s pool
+    /// under the next already-acquired `TaskTable` lock. Wrapped in `Mutex`
+    /// only so `ThreeLaneWorker` remains `Sync`; accessed via zero-cost
+    /// `Mutex::get_mut()` under `&mut self`.
+    recycled_records: Mutex<Vec<crate::record::task::TaskRecord>>,
+    /// Reusable drain buffer for `drain_spawn_admissions`. Wrapped in `Mutex`
+    /// only so `ThreeLaneWorker` remains `Sync` (since `SpawnRequest: Send + !Sync`);
+    /// accessed via zero-cost `Mutex::get_mut()` under `&mut self`.
+    spawn_drain_buf: Mutex<Vec<crate::runtime::spawn_mailbox::SpawnRequest>>,
+}
+
+impl WorkerHotScratch {
+    const WAKER_POOL_CAP: usize = 64;
+    const RECYCLED_RECORDS_CAP: usize = 16;
+
+    fn new() -> Self {
+        Self {
+            waker_pool: Vec::new(),
+            idle_wake_state: Arc::new(crate::record::task::TaskWakeState::new()),
+            idle_cancellation: Arc::new(CxCancellationState::new(false)),
+            recycled_records: Mutex::new(Vec::new()),
+            spawn_drain_buf: Mutex::new(Vec::new()),
+        }
+    }
+
+    #[inline]
+    fn flush_recycled_into_table(&mut self, tt: &mut TaskTable) {
+        let records = self.recycled_records.get_mut();
+        for record in records.drain(..) {
+            tt.recycle_detached_record(record, None);
+        }
+    }
+}
+
+impl std::fmt::Debug for WorkerHotScratch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkerHotScratch")
+            .field("waker_pool_len", &self.waker_pool.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Worker-local counters for preferred-vs-remote steal outcomes.
@@ -5835,17 +5888,36 @@ impl PolledCompletionArtifacts {
     /// Dispatches completion effects after every runtime lock is released:
     /// detached-record destruction, finalizer publication, then the observer
     /// and cancellation wakes (which may run foreign callbacks).
+    #[allow(dead_code)]
     fn dispatch_post_lock(self, worker: &ThreeLaneWorker) {
         // Open the task's retirement barrier before retiring the record, so a
         // consumer that received the terminal result early can now surface
         // completion — the record has committed terminal. Post-lock, because
         // `open_and_wake` may run a foreign consumer waker (br-asupersync-yhueis).
         ThreeLaneWorker::open_retirement_barrier(self.retirement_cx_inner.as_ref());
-        ThreeLaneWorker::retire_detached_task_record(self.detached_record);
+        worker.retire_and_recycle_detached_task_record(self.detached_record);
         worker.finish_ready_finalizer_publication(self.finalizer_publication);
         self.obligation_observers.dispatch();
         self.completion_observer.dispatch();
         self.cancel_wakes.dispatch();
+    }
+
+    /// Mutable-worker hot path: opens the retirement barrier, publishes
+    /// finalizers, and dispatches observers/wakes while the caller keeps any
+    /// LIFO execution guard active, then hands back `detached_record` so the
+    /// worker can clean and buffer it into `hot_scratch.recycled_records`
+    /// without taking a third `TaskTable` lock.
+    fn dispatch_post_lock_returning_record(
+        self,
+        worker: &ThreeLaneWorker,
+    ) -> Option<crate::record::task::TaskRecord> {
+        ThreeLaneWorker::open_retirement_barrier(self.retirement_cx_inner.as_ref());
+        let detached = ThreeLaneWorker::clean_detached_task_record(self.detached_record);
+        worker.finish_ready_finalizer_publication(self.finalizer_publication);
+        self.obligation_observers.dispatch();
+        self.completion_observer.dispatch();
+        self.cancel_wakes.dispatch();
+        detached
     }
 }
 
@@ -5874,7 +5946,7 @@ impl UnwindCompletionArtifacts {
         worker.finish_ready_finalizer_publication(self.finalizer_publication);
         self.obligation_observers.dispatch();
         self.cancel_waker_retirements.retire();
-        ThreeLaneWorker::retire_detached_task_record(self.detached_record);
+        worker.retire_and_recycle_detached_task_record(self.detached_record);
     }
 }
 
@@ -7547,44 +7619,62 @@ impl ThreeLaneWorker {
         if mailbox.handle_cancels_are_empty() {
             return;
         }
-        let mut requests = Vec::with_capacity(HANDLE_CANCEL_BATCH);
-        if mailbox.dequeue_handle_cancels_into(HANDLE_CANCEL_BATCH, &mut requests) == 0 {
+        let mut requests =
+            SmallVec::<[crate::runtime::spawn_mailbox::HandleCancelRequest; HANDLE_CANCEL_BATCH]>::new();
+        if mailbox.dequeue_handle_cancels_into_smallvec(HANDLE_CANCEL_BATCH, &mut requests) == 0 {
             return;
         }
 
-        let requests = crate::runtime::spawn_mailbox::coalesce_handle_cancel_requests(requests);
+        crate::runtime::spawn_mailbox::coalesce_handle_cancel_requests_in_place(&mut requests);
         let (tasks, delegated, immediate_wakes, immediate_admitted_slots) = if self
             .task_table
             .is_some()
         {
             let (tasks, delegated, mut immediate_wakes, immediate_admitted_slots, new_requests) =
                 self.with_task_table(|tt| {
-                    let mut tasks = Vec::with_capacity(requests.len());
-                    let mut delegated = Vec::new();
-                    let mut immediate_wakes = Vec::new();
-                    let mut immediate_admitted_slots = Vec::new();
-                    let mut new_requests = Vec::new();
+                    let mut tasks = SmallVec::<
+                        [(
+                            TaskId,
+                            u8,
+                            crate::types::task_context::CancelWakeEffects,
+                            Option<Arc<crate::runtime::spawn_mailbox::AdmittedTaskSlot>>,
+                        ); HANDLE_CANCEL_BATCH],
+                    >::new();
+                    let mut delegated = SmallVec::<
+                        [(
+                            TaskId,
+                            u8,
+                            crate::types::task_context::CancelWakeEffects,
+                            Option<Arc<crate::runtime::spawn_mailbox::AdmittedTaskSlot>>,
+                        ); 4],
+                    >::new();
+                    let mut immediate_wakes =
+                        SmallVec::<[crate::types::task_context::CancelWakeEffects; 4]>::new();
+                    let mut immediate_admitted_slots =
+                        SmallVec::<[Arc<crate::runtime::spawn_mailbox::AdmittedTaskSlot>; 4]>::new(
+                        );
+                    let mut new_requests =
+                        SmallVec::<[(TaskId, RegionId, Time); HANDLE_CANCEL_BATCH]>::new();
                     for request in requests {
                         let task_id = request.task_id;
                         let reason = request.reason;
                         let admitted_slot = request.admitted_slot;
                         let Some((effects, region_id, spawned_at)) =
                             tt.update_task(task_id, |record| {
-                                let effects = record.request_cancel_for_handle(&reason);
+                                let effects = record.request_cancel_for_handle_owned(reason);
                                 (effects, record.owner, record.created_at)
                             })
                         else {
                             continue;
                         };
                         let (update, task_wakes) = effects.into_parts();
-                        if update.newly_cancelled {
+                        if cfg!(any(test, debug_assertions)) && update.newly_cancelled {
                             new_requests.push((task_id, region_id, spawned_at));
                         }
                         match update.route {
                             Some(route) if route.delegated_initial => delegated.push((
                                 task_id,
                                 route.priority,
-                                reason,
                                 task_wakes,
                                 admitted_slot,
                             )),
@@ -7607,20 +7697,20 @@ impl ThreeLaneWorker {
                         new_requests,
                     )
                 });
-            if !new_requests.is_empty() {
-                let new_requests = new_requests
-                    .into_iter()
-                    .map(|(task_id, region_id, spawned_at)| {
-                        let task_still_live =
-                            self.with_task_table_ref(|tt| tt.task(task_id).is_some());
-                        (task_id, region_id, spawned_at, !task_still_live)
-                    })
-                    .collect::<Vec<_>>();
+            if cfg!(any(test, debug_assertions)) && !new_requests.is_empty() {
+                let mut checked =
+                    SmallVec::<[(TaskId, RegionId, Time, bool); HANDLE_CANCEL_BATCH]>::new();
+                self.with_task_table_ref(|tt| {
+                    for (task_id, region_id, spawned_at) in new_requests {
+                        let task_still_live = tt.task(task_id).is_some();
+                        checked.push((task_id, region_id, spawned_at, !task_still_live));
+                    }
+                });
                 let state = self
                     .state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                for (task_id, region_id, spawned_at, allow_retired_noop) in new_requests {
+                for (task_id, region_id, spawned_at, allow_retired_noop) in checked {
                     if let Some(validation_result) = state.external_handle_cancel_request_violation(
                         task_id,
                         region_id,
@@ -7642,10 +7732,26 @@ impl ThreeLaneWorker {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut tasks = Vec::with_capacity(requests.len());
-            let mut delegated = Vec::new();
-            let mut immediate_wakes = Vec::new();
-            let mut immediate_admitted_slots = Vec::new();
+            let mut tasks = SmallVec::<
+                [(
+                    TaskId,
+                    u8,
+                    crate::types::task_context::CancelWakeEffects,
+                    Option<Arc<crate::runtime::spawn_mailbox::AdmittedTaskSlot>>,
+                ); HANDLE_CANCEL_BATCH],
+            >::new();
+            let mut delegated = SmallVec::<
+                [(
+                    TaskId,
+                    u8,
+                    crate::types::task_context::CancelWakeEffects,
+                    Option<Arc<crate::runtime::spawn_mailbox::AdmittedTaskSlot>>,
+                ); 4],
+            >::new();
+            let mut immediate_wakes =
+                SmallVec::<[crate::types::task_context::CancelWakeEffects; 4]>::new();
+            let mut immediate_admitted_slots =
+                SmallVec::<[Arc<crate::runtime::spawn_mailbox::AdmittedTaskSlot>; 4]>::new();
             for request in requests {
                 let task_id = request.task_id;
                 let reason = request.reason;
@@ -7655,7 +7761,7 @@ impl ThreeLaneWorker {
                 let (route, task_wakes) = effects.into_parts();
                 match route {
                     Some(route) if route.delegated_initial => {
-                        delegated.push((task_id, route.priority, reason, task_wakes, admitted_slot))
+                        delegated.push((task_id, route.priority, task_wakes, admitted_slot))
                     }
                     Some(route) => {
                         tasks.push((task_id, route.priority, task_wakes, admitted_slot));
@@ -7674,7 +7780,7 @@ impl ThreeLaneWorker {
 
         let mut wakes_to_dispatch = immediate_wakes;
         let mut spawn_effects_to_dispatch =
-            Vec::with_capacity(immediate_admitted_slots.len() + tasks.len() + delegated.len());
+            SmallVec::<[crate::runtime::state::TaskSpawnEffects; HANDLE_CANCEL_BATCH]>::new();
         for admitted_slot in immediate_admitted_slots {
             if let Some(effects) = admitted_slot.take_spawn_effects_if_lane_published() {
                 spawn_effects_to_dispatch.push(effects);
@@ -7709,7 +7815,7 @@ impl ThreeLaneWorker {
         // reason, inserts that lane without waking, and transitions to Published.
         // An already-awake worker may pop the queue entry, but it cannot remove
         // or poll the task until this record critical section completes.
-        for (task_id, requested_priority, reason, mut task_wakes, admitted_slot) in delegated {
+        for (task_id, requested_priority, mut task_wakes, admitted_slot) in delegated {
             task_wakes.stamp_drains();
             let mut lane_error = None;
             let effects = if self.task_table.is_some() {
@@ -7788,7 +7894,6 @@ impl ThreeLaneWorker {
                     );
                 });
             }
-            drop(reason);
             task_wakes.suppress();
             // The failed delegated attempt left the authoritative registry
             // pending for retry/no-op resolution. Retire only its duplicate
@@ -7937,7 +8042,7 @@ impl ThreeLaneWorker {
         #[cfg(target_arch = "wasm32")]
         const SPAWN_ADMISSION_BATCH: usize = 32;
         #[cfg(not(target_arch = "wasm32"))]
-        const SPAWN_ADMISSION_BATCH: usize = 1;
+        const SPAWN_ADMISSION_BATCH: usize = 8;
         const OBLIGATION_POST_BATCH: usize = 64;
 
         // Obligation posts (br-asupersync-bi2462.13) are applied here, next
@@ -7990,11 +8095,12 @@ impl ThreeLaneWorker {
             return 0;
         }
         let mailbox = Arc::clone(mailbox);
-        let mut requests = Vec::with_capacity(SPAWN_ADMISSION_BATCH);
-        if mailbox.dequeue_batch_into(SPAWN_ADMISSION_BATCH, &mut requests) == 0 {
+        let drain_buf = self.hot_scratch.spawn_drain_buf.get_mut();
+        drain_buf.clear();
+        if mailbox.dequeue_batch_into(SPAWN_ADMISSION_BATCH, drain_buf) == 0 {
             return 0;
         }
-        let count = requests.len();
+        let count = drain_buf.len();
 
         let mut admitted: SmallVec<
             [(
@@ -8027,7 +8133,11 @@ impl ThreeLaneWorker {
                     )
                 },
             );
-            for request in requests {
+            if !self.hot_scratch.recycled_records.get_mut().is_empty() {
+                self.hot_scratch
+                    .flush_recycled_into_table(admission_tasks.resolve(&mut state.tasks));
+            }
+            for request in self.hot_scratch.spawn_drain_buf.get_mut().drain(..) {
                 match state.admit_spawn_request_in(
                     request.into_parts(),
                     &mut admission_tasks,
@@ -8119,13 +8229,15 @@ impl ThreeLaneWorker {
         }
         let count = requests.len();
 
-        let mut admitted: Vec<(
-            TaskId,
-            u8,
-            crate::runtime::stored_task::LocalStoredTask,
-            crate::runtime::spawn_mailbox::AdmissionPublication,
-            crate::runtime::state::TaskSpawnEffects,
-        )> = Vec::with_capacity(requests.len());
+        let mut admitted: SmallVec<
+            [(
+                TaskId,
+                u8,
+                crate::runtime::stored_task::LocalStoredTask,
+                crate::runtime::spawn_mailbox::AdmissionPublication,
+                crate::runtime::state::TaskSpawnEffects,
+            ); LOCAL_SPAWN_ADMISSION_BATCH],
+        > = SmallVec::new();
         let mut denied: SmallVec<
             [(
                 crate::runtime::spawn_mailbox::LocalSpawnRequest,
@@ -8147,6 +8259,10 @@ impl ThreeLaneWorker {
                     )
                 },
             );
+            if !self.hot_scratch.recycled_records.get_mut().is_empty() {
+                self.hot_scratch
+                    .flush_recycled_into_table(admission_tasks.resolve(&mut state.tasks));
+            }
             for request in requests {
                 match state.admit_local_spawn_request_in(
                     request,
@@ -10136,8 +10252,17 @@ impl ThreeLaneWorker {
 
         let mut budget_charge_event = None;
         let (stored, wake_state, priority, task_cx, cx_inner, cached_waker, cached_cancel_waker) = {
-            // Fast path: single lock for global tasks (remove stored future + read record).
+            // Fast path: single lock for global tasks (flush any locally
+            // buffered recycled records + remove stored future + read record).
+            let mut recycled_batch = if !self.hot_scratch.recycled_records.get_mut().is_empty() {
+                std::mem::take(self.hot_scratch.recycled_records.get_mut())
+            } else {
+                Vec::new()
+            };
             let merged = self.with_task_table(|tt| {
+                for rec in recycled_batch.drain(..) {
+                    tt.recycle_detached_record(rec, None);
+                }
                 let global_stored = tt.remove_stored_future(task_id)?;
                 tt.update_task(task_id, |record| {
                     record.start_running();
@@ -10176,6 +10301,9 @@ impl ThreeLaneWorker {
                     )
                 })
             });
+            if recycled_batch.capacity() > 0 {
+                *self.hot_scratch.recycled_records.get_mut() = recycled_batch;
+            }
 
             if let Some(result) = merged {
                 result
@@ -10269,15 +10397,22 @@ impl ThreeLaneWorker {
         });
 
         // Reuse cached waker (wakers are now dynamic, so priority check is not needed for correctness,
-        // but we still store it in the record).
-        let waker = if let Some((w, _)) = cached_waker {
-            w
+        // but we still store it in the record). For non-local tasks without
+        // schedule capture, recycle `Arc<ThreeLaneWaker>` from this worker's
+        // local pool via `Arc::get_mut` (zero allocs, zero locks, zero ABA).
+        #[cfg(feature = "full-runtime")]
+        let eager_cancel_capture = self.schedule_capture.get().is_some();
+        #[cfg(not(feature = "full-runtime"))]
+        let eager_cancel_capture = false;
+
+        let (waker, mut pooled_waker_arc) = if let Some((w, _)) = cached_waker {
+            (w, None)
         } else {
             let inner = cx_inner.as_ref().expect("cx_inner missing");
             let cancellation = inner.read().cancellation_state();
             let weak_inner = Arc::downgrade(inner);
-            let waker = if is_local {
-                Waker::from(Arc::new(ThreeLaneLocalWaker {
+            if is_local {
+                let waker = Waker::from(Arc::new(ThreeLaneLocalWaker {
                     task_id,
                     priority,
                     wake_state: Arc::clone(&wake_state),
@@ -10288,9 +10423,47 @@ impl ThreeLaneWorker {
                     cx_inner: weak_inner,
                     scheduler_evidence: self.scheduler_evidence.clone(),
                     coordinator: Arc::clone(&self.coordinator),
-                }))
+                }));
+                #[cfg(feature = "full-runtime")]
+                let waker = self.capture_waker(waker, task_id, capture_region);
+                (waker, None)
+            } else if !eager_cancel_capture {
+                let arc = if let Some(mut recycled) = self.hot_scratch.waker_pool.pop() {
+                    if let Some(slot) = Arc::get_mut(&mut recycled) {
+                        slot.task_id = task_id;
+                        slot.wake_state = Arc::clone(&wake_state);
+                        slot.priority = priority;
+                        slot.cancellation = cancellation;
+                        slot.cx_inner = weak_inner;
+                        recycled
+                    } else {
+                        Arc::new(ThreeLaneWaker {
+                            task_id,
+                            wake_state: Arc::clone(&wake_state),
+                            global: Arc::clone(&self.global),
+                            coordinator: Arc::clone(&self.coordinator),
+                            priority,
+                            cancellation,
+                            cx_inner: weak_inner,
+                            scheduler_evidence: self.scheduler_evidence.clone(),
+                        })
+                    }
+                } else {
+                    Arc::new(ThreeLaneWaker {
+                        task_id,
+                        wake_state: Arc::clone(&wake_state),
+                        global: Arc::clone(&self.global),
+                        coordinator: Arc::clone(&self.coordinator),
+                        priority,
+                        cancellation,
+                        cx_inner: weak_inner,
+                        scheduler_evidence: self.scheduler_evidence.clone(),
+                    })
+                };
+                let waker = Waker::from(Arc::clone(&arc));
+                (waker, Some(arc))
             } else {
-                Waker::from(Arc::new(ThreeLaneWaker {
+                let waker = Waker::from(Arc::new(ThreeLaneWaker {
                     task_id,
                     wake_state: Arc::clone(&wake_state),
                     global: Arc::clone(&self.global),
@@ -10299,23 +10472,27 @@ impl ThreeLaneWorker {
                     cancellation,
                     cx_inner: weak_inner,
                     scheduler_evidence: self.scheduler_evidence.clone(),
-                }))
-            };
-            #[cfg(feature = "full-runtime")]
-            let waker = self.capture_waker(waker, task_id, capture_region);
-            waker
+                }));
+                #[cfg(feature = "full-runtime")]
+                let waker = self.capture_waker(waker, task_id, capture_region);
+                (waker, None)
+            }
         };
-        // Create/reuse cancel waker.
-        // Fast path: when cached with matching priority, skip cx_inner entirely
-        // (cx_inner may be None because we skipped the Arc clone above).
-        let cancel_waker_for_cache = if cached_cancel_waker
+        // Defer allocating and registering the cancel-lane waker until the task
+        // actually returns `Poll::Pending` (unless already cached or schedule
+        // capture needs `native_cancel_capture` wired eagerly before poll).
+        // Single-poll tasks therefore avoid two Arc allocations and an RwLock
+        // write on `CxInner`.
+        let cancel_requested_before_poll = task_cx
+            .as_ref()
+            .is_some_and(crate::cx::Cx::is_cancel_requested);
+
+        let mut cancel_waker_for_cache = if cached_cancel_waker
             .as_ref()
             .is_some_and(|(_, p)| *p == priority)
         {
-            // Cancel waker cached with correct priority. No cx_inner needed.
             cached_cancel_waker.map(|(w, _)| (w, priority))
-        } else {
-            // Cache miss: build new cancel waker. cx_inner was cloned above.
+        } else if eager_cancel_capture {
             cx_inner.as_ref().map(|inner| {
                 let w = if is_local {
                     Waker::from(Arc::new(ThreeLaneLocalCancelWaker {
@@ -10342,8 +10519,6 @@ impl ThreeLaneWorker {
                 };
                 #[cfg(feature = "full-runtime")]
                 let w = self.capture_waker(w, task_id, capture_region);
-                // New waker: prepare and retire ownership outside CxInner's
-                // lock because custom Waker callbacks may reenter this task.
                 let mut incoming_waker = Some(Arc::new(
                     crate::types::task_context::CancelWaker::new(w.clone()),
                 ));
@@ -10354,8 +10529,6 @@ impl ThreeLaneWorker {
                         && guard.native_cancel_capture.is_none()
                         && let Some(capture) = self.schedule_capture.get()
                     {
-                        // This is the authoritative task-record inner, not a
-                        // derived fiber/request context with the same TaskId.
                         guard.native_cancel_capture = Some(capture.trace_handle());
                     }
                     if guard.cancel_waker_registry_closed {
@@ -10374,7 +10547,13 @@ impl ThreeLaneWorker {
                 drop(incoming_waker);
                 (w, priority)
             })
+        } else {
+            None
         };
+        // Keep a lightweight atomic cancel-flag handle before moving `task_cx`
+        // into the thread-local guard so `Poll::Pending` self-wakes can test
+        // cancellation lock-free without re-locking `TaskTable` or `CxInner`.
+        let fast_cancel_check = task_cx.as_ref().map(|cx| Arc::clone(&cx.cancellation));
         // Install the task context BEFORE creating TaskExecutionGuard so
         // that during panic unwind, TaskExecutionGuard::drop runs first
         // (while Cx is still installed), then _cx_guard is dropped.  This
@@ -10424,6 +10603,8 @@ impl ThreeLaneWorker {
 
         let mut credit_adaptive_epoch = true;
         let mut panicked = false;
+        let mut completed_detached_record: Option<crate::record::task::TaskRecord> = None;
+        let mut waker_to_recycle: Option<Arc<ThreeLaneWaker>> = None;
         match poll_result {
             Ok(Poll::Ready(outcome)) => {
                 if matches!(outcome, crate::types::Outcome::Panicked(_)) {
@@ -10451,9 +10632,89 @@ impl ThreeLaneWorker {
                 );
                 guard.completed = true;
                 wake_state.clear();
-                artifacts.dispatch_post_lock(self);
+                // Release local waker references BEFORE cleaning/recycling the
+                // detached record so both `ThreeLaneWaker` and `TaskRecord.wake_state`
+                // can reuse in place via `Arc::get_mut`.
+                drop(waker);
+                drop(cancel_waker_for_cache);
+                waker_to_recycle = pooled_waker_arc.take();
+                if let Some(arc) = waker_to_recycle.as_mut()
+                    && let Some(slot) = Arc::get_mut(arc)
+                {
+                    slot.wake_state = Arc::clone(&self.hot_scratch.idle_wake_state);
+                    slot.cancellation = Arc::clone(&self.hot_scratch.idle_cancellation);
+                    slot.cx_inner = Weak::new();
+                }
+                drop(wake_state);
+                completed_detached_record = artifacts.dispatch_post_lock_returning_record(self);
             }
             Ok(Poll::Pending) => {
+                // Keep the `Waker` alive in `record.cached_waker`; drop our
+                // extra pool handle so the future's cached waker remains clean.
+                drop(pooled_waker_arc);
+                // Install deferred cancel-lane waker now that the task actually
+                // parked, before `finish_poll()`, and observe any concurrent
+                // cancellation that arrived during this poll atomically under
+                // `CxInner`'s write lock.
+                if cancel_waker_for_cache.is_none() {
+                    if let Some(inner) = cx_inner.as_ref() {
+                        let w = if is_local {
+                            Waker::from(Arc::new(ThreeLaneLocalCancelWaker {
+                                task_id,
+                                default_priority: priority,
+                                wake_state: Arc::clone(&wake_state),
+                                local: Arc::clone(&self.local),
+                                local_ready: Arc::clone(&self.local_ready),
+                                parker: self.parker.clone(),
+                                cx_inner: Arc::downgrade(inner),
+                                scheduler_evidence: self.scheduler_evidence.clone(),
+                                coordinator: Arc::clone(&self.coordinator),
+                            }))
+                        } else {
+                            Waker::from(Arc::new(CancelLaneWaker {
+                                task_id,
+                                default_priority: priority,
+                                wake_state: Arc::clone(&wake_state),
+                                global: Arc::clone(&self.global),
+                                coordinator: Arc::clone(&self.coordinator),
+                                cx_inner: Arc::downgrade(inner),
+                                scheduler_evidence: self.scheduler_evidence.clone(),
+                            }))
+                        };
+                        #[cfg(feature = "full-runtime")]
+                        let w = self.capture_waker(w, task_id, capture_region);
+                        let mut incoming_waker = Some(Arc::new(
+                            crate::types::task_context::CancelWaker::new(w.clone()),
+                        ));
+                        let (retired_waker, arrived_during_poll) = {
+                            let mut inner_guard = inner.write();
+                            let retired = if inner_guard.cancel_waker_registry_closed {
+                                None
+                            } else if !inner_guard
+                                .cancel_waker
+                                .as_ref()
+                                .is_some_and(|existing| existing.will_wake(&w))
+                            {
+                                std::mem::replace(
+                                    &mut inner_guard.cancel_waker,
+                                    incoming_waker.take(),
+                                )
+                            } else {
+                                None
+                            };
+                            let arrived = !cancel_requested_before_poll
+                                && inner_guard.cancel_requested
+                                && inner_guard.mask_depth == 0;
+                            (retired, arrived)
+                        };
+                        drop(retired_waker);
+                        drop(incoming_waker);
+                        if arrived_during_poll {
+                            let _ = wake_state.notify();
+                        }
+                        cancel_waker_for_cache = Some((w, priority));
+                    }
+                }
                 #[cfg(feature = "full-runtime")]
                 if let (Some(capture), Some(region)) = (self.schedule_capture.get(), capture_region)
                 {
@@ -10505,28 +10766,30 @@ impl ThreeLaneWorker {
                     if self.schedule_capture.get().is_some() {
                         self.capture_cancel_ack(task_id, receipt, ack_now);
                     }
-                    let state = self
-                        .state
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if self.task_table.is_some() {
-                        if let Some(validation_result) = state
-                            .external_checkpoint_cancel_materialization_violation(
-                                task_id, receipt, false,
-                            )
+                    if cfg!(any(test, debug_assertions)) {
+                        let state = self
+                            .state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if self.task_table.is_some() {
+                            if let Some(validation_result) = state
+                                .external_checkpoint_cancel_materialization_violation(
+                                    task_id, receipt, false,
+                                )
+                            {
+                                cancel_wakes.push_cancel_protocol_violation(
+                                    "external-shard checkpoint cancellation materialization",
+                                    validation_result,
+                                );
+                            }
+                        } else if let Some(validation_result) =
+                            state.checkpoint_cancel_materialization_violation(task_id, receipt)
                         {
                             cancel_wakes.push_cancel_protocol_violation(
-                                "external-shard checkpoint cancellation materialization",
+                                "checkpoint cancellation materialization",
                                 validation_result,
                             );
                         }
-                    } else if let Some(validation_result) =
-                        state.checkpoint_cancel_materialization_violation(task_id, receipt)
-                    {
-                        cancel_wakes.push_cancel_protocol_violation(
-                            "checkpoint cancellation materialization",
-                            validation_result,
-                        );
                     }
                 }
                 let needs_cancel_poll = cancel_ack
@@ -10538,19 +10801,27 @@ impl ThreeLaneWorker {
                 if wake_state.finish_poll() || needs_cancel_poll {
                     let mut cancel_priority = acknowledged_priority.unwrap_or(priority);
                     let mut schedule_cancel = acknowledged_priority.is_some();
-                    // cx_inner may be None if we skipped the Arc clone (both wakers
-                    // were cached). Re-load from task table on this rare path.
-                    let cx_inner_for_finish = if cx_inner.is_some() {
-                        cx_inner
-                    } else {
-                        self.with_task_table(|tt| tt.task(task_id).and_then(|r| r.cx_inner.clone()))
-                    };
-                    if !schedule_cancel && let Some(inner) = cx_inner_for_finish.as_ref() {
-                        let guard = inner.read();
-                        if guard.cancel_requested {
-                            schedule_cancel = true;
-                            if let Some(reason) = guard.cancel_reason.as_ref() {
-                                cancel_priority = reason.cleanup_budget().priority;
+                    // Check the lock-free atomic cancellation flag before ever
+                    // touching `TaskTable` or `CxInner`'s RwLock on a self-wake.
+                    let may_be_cancelling = !schedule_cancel
+                        && fast_cancel_check
+                            .as_ref()
+                            .map_or(true, |flag| flag.load(Ordering::Acquire));
+                    if may_be_cancelling {
+                        let cx_inner_for_finish = if cx_inner.is_some() {
+                            cx_inner
+                        } else {
+                            self.with_task_table(|tt| {
+                                tt.task(task_id).and_then(|r| r.cx_inner.clone())
+                            })
+                        };
+                        if let Some(inner) = cx_inner_for_finish.as_ref() {
+                            let guard = inner.read();
+                            if guard.cancel_requested {
+                                schedule_cancel = true;
+                                if let Some(reason) = guard.cancel_reason.as_ref() {
+                                    cancel_priority = reason.cleanup_budget().priority;
+                                }
                             }
                         }
                     }
@@ -10628,6 +10899,16 @@ impl ThreeLaneWorker {
             }
         }
         drop(guard);
+        drop(_executing);
+        if let Some(mut arc) = waker_to_recycle
+            && Arc::get_mut(&mut arc).is_some()
+            && self.hot_scratch.waker_pool.len() < WorkerHotScratch::WAKER_POOL_CAP
+        {
+            self.hot_scratch.waker_pool.push(arc);
+        }
+        if let Some(record) = completed_detached_record {
+            self.buffer_cleaned_task_record(record);
+        }
         // The poll is reported once the execution guard has been released.
         if let Some(nanos) = poll_nanos {
             self.scheduler_ticks.record(nanos);
@@ -11250,6 +11531,74 @@ impl ThreeLaneWorker {
             // context values. It is already absent from every runtime table;
             // contain a hostile destructor at this lock-free retirement boundary.
             std::mem::forget(payload);
+        }
+    }
+
+    fn clean_detached_task_record(
+        record: Option<crate::record::task::TaskRecord>,
+    ) -> Option<crate::record::task::TaskRecord> {
+        let mut record = record?;
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            record.cx = None;
+            record.cx_inner = None;
+            record.waiters.clear();
+            record.cached_waker = None;
+            record.cached_cancel_waker = None;
+            record
+        })) {
+            Ok(cleaned) => Some(cleaned),
+            Err(payload) => {
+                std::mem::forget(payload);
+                None
+            }
+        }
+    }
+
+    fn buffer_cleaned_task_record(&mut self, record: crate::record::task::TaskRecord) {
+        if self.task_table.is_none() {
+            return;
+        }
+        let records = self.hot_scratch.recycled_records.get_mut();
+        records.push(record);
+        if records.len() >= WorkerHotScratch::RECYCLED_RECORDS_CAP {
+            let mut batch = std::mem::take(records);
+            self.with_task_table(|tt| {
+                for rec in batch.drain(..) {
+                    tt.recycle_detached_record(rec, None);
+                }
+            });
+            *self.hot_scratch.recycled_records.get_mut() = batch;
+        }
+    }
+
+    fn retire_and_recycle_detached_task_record(
+        &self,
+        record: Option<crate::record::task::TaskRecord>,
+    ) {
+        let Some(mut record) = record else {
+            return;
+        };
+        // Strip and drop user-owned fields (Cx, CxInner, foreign RawWakers)
+        // outside all locks inside an unwind boundary so hostile destructors
+        // remain contained, then return the clean TaskRecord (and its uniquely
+        // owned Arc<TaskWakeState>) to the sharded TaskTable recycle pool.
+        let cleaned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            record.cx = None;
+            record.cx_inner = None;
+            record.waiters.clear();
+            record.cached_waker = None;
+            record.cached_cancel_waker = None;
+            record
+        }));
+        match cleaned {
+            Ok(record) => {
+                if self.task_table.is_some() {
+                    self.with_task_table(|tt| tt.recycle_detached_record(record, None));
+                }
+            }
+            Err(payload) => {
+                std::mem::forget(payload);
+            }
         }
     }
 

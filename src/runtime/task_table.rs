@@ -691,6 +691,24 @@ impl TaskTable {
         self.remove_and_recycle_at(task_id.arena_index(), trace_now);
     }
 
+    /// Recycles a previously detached [`TaskRecord`] whose user-owned fields
+    /// have already been retired outside runtime locks.
+    #[inline]
+    pub(crate) fn recycle_detached_record(
+        &mut self,
+        record: TaskRecord,
+        trace_now: Option<crate::types::Time>,
+    ) {
+        if self
+            .task_record_pool
+            .put_recycled_with(record, |record| record.reset_at(trace_now))
+        {
+            self.task_record_pool_stats.recycled += 1;
+        } else {
+            self.task_record_pool_stats.recycle_drops += 1;
+        }
+    }
+
     /// Stores a spawned task's future for later polling.
     #[inline]
     pub fn store_spawned_task(&mut self, task_id: TaskId, stored: StoredTask) {

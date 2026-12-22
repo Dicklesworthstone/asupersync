@@ -628,7 +628,10 @@ pub fn channel<T>(capacity: usize) -> (Sender<T>, Receiver<T>) {
     let sender = Sender {
         shared: Arc::clone(&shared),
     };
-    let receiver = Receiver { shared };
+    let receiver = Receiver {
+        shared,
+        cached_waker: None,
+    };
 
     (sender, receiver)
 }
@@ -767,6 +770,19 @@ impl<T> Sender<T> {
     /// still are (br-asupersync-issue65-criticisms-kpmoy5.1.16).
     #[inline]
     pub async fn send(&self, cx: &Cx, value: T) -> Result<(), SendError<T>> {
+        if cx.checkpoint().is_err() {
+            cx.trace("mpsc::send cancelled");
+            self.shared.inner.lock().record_cancellation();
+            return Err(SendError::Cancelled(value));
+        }
+        // Single-lock fast path when the channel has capacity and no queued
+        // senders are waiting, avoiding TransientReserve + double locking.
+        let value = match self.try_send(value) {
+            Ok(()) => return Ok(()),
+            Err(SendError::Disconnected(value)) => return Err(SendError::Disconnected(value)),
+            Err(SendError::Cancelled(value)) => return Err(SendError::Cancelled(value)),
+            Err(SendError::Full(value)) => value,
+        };
         let result = TransientReserve {
             inner: self.reserve(cx),
         }
@@ -1780,6 +1796,10 @@ impl<T> Drop for SendPermit<'_, T> {
 /// The receiving side of an MPSC channel.
 pub struct Receiver<T> {
     shared: Arc<ChannelShared<T>>,
+    /// Cached Arc-owned waker registration reused across repeated `recv` polls
+    /// by the same task so parking does not heap-allocate or unlock/relock on
+    /// every message.
+    cached_waker: Option<Arc<RegisteredWaker>>,
 }
 
 impl<T: std::fmt::Debug> std::fmt::Debug for Receiver<T> {
@@ -1993,14 +2013,31 @@ impl<T> Receiver<T> {
                 return Poll::Pending;
             }
 
+            // Reuse the receiver's cached Arc-owned registration when it still
+            // matches the polling waker: Arc::clone invokes no foreign RawWaker
+            // callback and avoids unlocking, allocating, and re-locking.
+            if let Some(cached) = self
+                .cached_waker
+                .as_ref()
+                .filter(|waker| waker.will_wake(task_cx.waker()))
+            {
+                let retired_waker = inner.recv_waker.replace(Arc::clone(cached));
+                drop(inner);
+                drop(retired_waker);
+                drop(prepared_waker);
+                return Poll::Pending;
+            }
+
             let Some(prepared) = prepared_waker.as_ref() else {
                 // Clone only on the pending changed/absent slow path, without
                 // the channel lock. The next iteration rechecks persistent
                 // state and the wake epoch so no event during the gap is lost.
                 let wake_epoch = inner.recv_wake_epoch;
                 drop(inner);
+                let registration = RegisteredWaker::new(task_cx.waker());
+                self.cached_waker = Some(Arc::clone(&registration));
                 prepared_waker = Some(PreparedReceiverWaker {
-                    registration: RegisteredWaker::new(task_cx.waker()),
+                    registration,
                     wake_epoch,
                 });
                 continue;
@@ -2098,11 +2135,25 @@ impl<T> Receiver<T> {
                 return Poll::Pending;
             }
 
+            if let Some(cached) = self
+                .cached_waker
+                .as_ref()
+                .filter(|waker| waker.will_wake(task_cx.waker()))
+            {
+                let retired_waker = inner.recv_waker.replace(Arc::clone(cached));
+                drop(inner);
+                drop(retired_waker);
+                drop(prepared_waker);
+                return Poll::Pending;
+            }
+
             let Some(prepared) = prepared_waker.as_ref() else {
                 let wake_epoch = inner.recv_wake_epoch;
                 drop(inner);
+                let registration = RegisteredWaker::new(task_cx.waker());
+                self.cached_waker = Some(Arc::clone(&registration));
                 prepared_waker = Some(PreparedReceiverWaker {
-                    registration: RegisteredWaker::new(task_cx.waker()),
+                    registration,
                     wake_epoch,
                 });
                 continue;

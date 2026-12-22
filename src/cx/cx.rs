@@ -215,14 +215,278 @@ impl DefaultHttpClientSlot {
     }
 }
 
+/// Inline Lamport clock stored directly inside `CxHandles` to avoid a per-task
+/// `Arc<LamportClock>` heap allocation on the default Lamport mode.
+#[derive(Debug)]
+pub(crate) enum TaskLogicalClock {
+    InlineLamport {
+        clock: crate::trace::distributed::LamportClock,
+        promoted: std::sync::OnceLock<LogicalClockHandle>,
+    },
+    Shared(LogicalClockHandle),
+}
+
+impl Clone for TaskLogicalClock {
+    fn clone(&self) -> Self {
+        match self {
+            Self::InlineLamport { clock, promoted } => {
+                if let Some(handle) = promoted.get() {
+                    Self::Shared(handle.clone())
+                } else {
+                    Self::InlineLamport {
+                        clock: crate::trace::distributed::LamportClock::with_start(
+                            clock.now().raw(),
+                        ),
+                        promoted: std::sync::OnceLock::new(),
+                    }
+                }
+            }
+            Self::Shared(handle) => Self::Shared(handle.clone()),
+        }
+    }
+}
+
+impl TaskLogicalClock {
+    #[inline]
+    pub(crate) fn inline_lamport() -> Self {
+        Self::InlineLamport {
+            clock: crate::trace::distributed::LamportClock::new(),
+            promoted: std::sync::OnceLock::new(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn shared(handle: LogicalClockHandle) -> Self {
+        Self::Shared(handle)
+    }
+
+    #[inline]
+    fn now(&self) -> LogicalTime {
+        match self {
+            Self::InlineLamport { clock, promoted } => {
+                if let Some(handle) = promoted.get() {
+                    handle.now()
+                } else {
+                    LogicalTime::Lamport(clock.now())
+                }
+            }
+            Self::Shared(handle) => handle.now(),
+        }
+    }
+
+    #[inline]
+    fn tick(&self) -> LogicalTime {
+        match self {
+            Self::InlineLamport { clock, promoted } => {
+                if let Some(handle) = promoted.get() {
+                    handle.tick()
+                } else {
+                    LogicalTime::Lamport(clock.tick())
+                }
+            }
+            Self::Shared(handle) => handle.tick(),
+        }
+    }
+
+    #[inline]
+    fn tick_at(&self, now: Time) -> LogicalTime {
+        match self {
+            Self::InlineLamport { clock, promoted } => {
+                if let Some(handle) = promoted.get() {
+                    handle.tick_at(now)
+                } else {
+                    LogicalTime::Lamport(clock.tick())
+                }
+            }
+            Self::Shared(handle) => handle.tick_at(now),
+        }
+    }
+
+    #[inline]
+    fn receive(&self, sender_time: &LogicalTime) -> LogicalTime {
+        match self {
+            Self::InlineLamport { clock, promoted } => {
+                if let Some(handle) = promoted.get() {
+                    handle.receive(sender_time)
+                } else if let LogicalTime::Lamport(time) = sender_time {
+                    LogicalTime::Lamport(clock.receive(*time))
+                } else {
+                    LogicalTime::Lamport(clock.tick())
+                }
+            }
+            Self::Shared(handle) => handle.receive(sender_time),
+        }
+    }
+
+    #[inline]
+    fn to_handle(&self) -> LogicalClockHandle {
+        match self {
+            Self::InlineLamport { clock, promoted } => promoted
+                .get_or_init(|| {
+                    LogicalClockHandle::Lamport(Arc::new(
+                        crate::trace::distributed::LamportClock::with_start(clock.now().raw()),
+                    ))
+                })
+                .clone(),
+            Self::Shared(handle) => handle.clone(),
+        }
+    }
+}
+
+/// Inline lazy observability container stored inside `CxHandles`.
+///
+/// Unconfigured tasks avoid allocating a separate `Arc<RwLock<ObservabilityState>>`
+/// and avoid global `SpanId` atomic increments or write locks during spawn.
+#[derive(Debug)]
+struct LazyObservability {
+    region: RegionId,
+    task: TaskId,
+    initial_trace: Option<TraceBufferHandle>,
+    initial_loser_drain_history: Option<LoserDrainHistoryHandle>,
+    state: std::sync::OnceLock<crate::sync::pl::RwLock<ObservabilityState>>,
+}
+
+impl Clone for LazyObservability {
+    fn clone(&self) -> Self {
+        let state = std::sync::OnceLock::new();
+        if let Some(existing) = self.state.get() {
+            let _ = state.set(crate::sync::pl::RwLock::new(existing.read().clone()));
+        }
+        Self {
+            region: self.region,
+            task: self.task,
+            initial_trace: self.initial_trace.clone(),
+            initial_loser_drain_history: self.initial_loser_drain_history.clone(),
+            state,
+        }
+    }
+}
+
+impl LazyObservability {
+    #[inline]
+    fn new(
+        region: RegionId,
+        task: TaskId,
+        configured: Option<ObservabilityState>,
+        initial_trace: Option<TraceBufferHandle>,
+        initial_loser_drain_history: Option<LoserDrainHistoryHandle>,
+    ) -> Self {
+        let state = std::sync::OnceLock::new();
+        if let Some(mut obs) = configured {
+            if obs.trace.is_none() {
+                obs.trace.clone_from(&initial_trace);
+            }
+            if obs.loser_drain_history.is_none() {
+                obs.loser_drain_history
+                    .clone_from(&initial_loser_drain_history);
+            }
+            let _ = state.set(crate::sync::pl::RwLock::new(obs));
+        }
+        Self {
+            region,
+            task,
+            initial_trace,
+            initial_loser_drain_history,
+            state,
+        }
+    }
+
+    #[inline]
+    fn from_state(region: RegionId, task: TaskId, obs: ObservabilityState) -> Self {
+        let initial_trace = obs.trace.clone();
+        let initial_loser_drain_history = obs.loser_drain_history.clone();
+        let state = std::sync::OnceLock::new();
+        let _ = state.set(crate::sync::pl::RwLock::new(obs));
+        Self {
+            region,
+            task,
+            initial_trace,
+            initial_loser_drain_history,
+            state,
+        }
+    }
+
+    #[inline]
+    fn get_or_init(&self) -> &crate::sync::pl::RwLock<ObservabilityState> {
+        self.state.get_or_init(|| {
+            let mut obs = ObservabilityState::new(self.region, self.task);
+            obs.trace.clone_from(&self.initial_trace);
+            obs.loser_drain_history
+                .clone_from(&self.initial_loser_drain_history);
+            crate::sync::pl::RwLock::new(obs)
+        })
+    }
+
+    #[inline]
+    fn has_materialized_state(&self) -> bool {
+        self.state.get().is_some()
+    }
+
+    #[inline]
+    fn trace_buffer(&self) -> Option<TraceBufferHandle> {
+        if let Some(obs) = self.state.get() {
+            obs.read().trace.clone()
+        } else {
+            self.initial_trace.clone()
+        }
+    }
+
+    #[inline]
+    fn loser_drain_history(&self) -> Option<LoserDrainHistoryHandle> {
+        if let Some(obs) = self.state.get() {
+            obs.read().loser_drain_history.clone()
+        } else {
+            self.initial_loser_drain_history.clone()
+        }
+    }
+
+    #[inline]
+    fn log_collector(&self) -> Option<LogCollector> {
+        self.state
+            .get()
+            .and_then(|obs| obs.read().collector.clone())
+    }
+}
+
+/// Parameters for single-shot runtime task `Cx` construction without chained
+/// `Arc::make_mut` or `RwLock::write` calls.
+pub(crate) struct RuntimeTaskCxParams {
+    pub(crate) region: RegionId,
+    pub(crate) task: TaskId,
+    pub(crate) budget: Budget,
+    pub(crate) cleanup_task: bool,
+    pub(crate) runtime_mask: cap::CapMask,
+    pub(crate) runnable_publication: crate::types::task_context::RunnablePublication,
+    pub(crate) retirement_barrier: Option<Arc<crate::runtime::task_handle::RetirementBarrier>>,
+    pub(crate) caller_owned_poll_quota: bool,
+    pub(crate) spawn_fallback_region: Option<RegionId>,
+    pub(crate) spawn_fallback_permitted: bool,
+    pub(crate) observability: Option<ObservabilityState>,
+    pub(crate) trace: Option<TraceBufferHandle>,
+    pub(crate) loser_drain_history: Option<LoserDrainHistoryHandle>,
+    pub(crate) io_driver: Option<IoDriverHandle>,
+    pub(crate) timer_driver: Option<TimerDriverHandle>,
+    pub(crate) blocking_pool: Option<BlockingPoolHandle>,
+    pub(crate) entropy: Arc<dyn EntropySource>,
+    pub(crate) logical_clock: TaskLogicalClock,
+    pub(crate) task_causality_runtime: Option<u64>,
+    pub(crate) pressure: Option<Arc<SystemPressure>>,
+    pub(crate) spawn_gateway: Option<Arc<crate::runtime::spawn_mailbox::SpawnGateway>>,
+    pub(crate) pending_spawns: Option<Arc<crate::record::region::PendingSpawnCounter>>,
+    pub(crate) obligation_gateway: Option<Arc<crate::runtime::obligation_mailbox::ObligationGateway>>,
+    pub(crate) obligation_admission: Option<crate::record::region::LazyObligationAdmission>,
+    pub(crate) pending_obligation_posts: Option<Arc<crate::record::region::PendingSpawnCounter>>,
+}
+
 #[derive(Debug, Clone)]
 struct CxHandles {
+    observability: LazyObservability,
     io_driver: Option<IoDriverHandle>,
     io_cap: Option<Arc<dyn crate::io::IoCap>>,
     timer_driver: Option<TimerDriverHandle>,
     blocking_pool: Option<BlockingPoolHandle>,
     entropy: Arc<dyn EntropySource>,
-    logical_clock: LogicalClockHandle,
+    logical_clock: TaskLogicalClock,
     /// Runtime identity for the opt-in lab task-causality producer. Kept out
     /// of clock component names so identical lab workloads remain replayable.
     task_causality_runtime: Option<u64>,
@@ -248,7 +512,7 @@ struct CxHandles {
     /// Lets `Cx::try_register_obligation` mint a runtime-tracked obligation
     /// without the RuntimeState lock. `None` for a Cx built without a runtime.
     obligation_gateway: Option<Arc<crate::runtime::obligation_mailbox::ObligationGateway>>,
-    obligation_admission: Option<Arc<crate::record::region::ObligationAdmissionHandle>>,
+    obligation_admission: Option<crate::record::region::LazyObligationAdmission>,
     /// Explicit provenance survives intentionally stripped gateway handles.
     runtime_obligation_context: bool,
     /// Weak, request-only provenance for registering an external caller.
@@ -523,8 +787,7 @@ pub struct Cx<Caps = cap::All> {
     /// Public queries additionally inspect the 0.4.3 lock-backed flag so
     /// direct legacy field mutation remains observable with its original
     /// semantics.
-    cancellation: Arc<CxCancellationState>,
-    observability: Arc<crate::sync::pl::RwLock<ObservabilityState>>,
+    pub(crate) cancellation: Arc<CxCancellationState>,
     handles: Arc<CxHandles>,
     /// br-asupersync-5ckssb: runtime capability mask. Mirrors the
     /// type-level `Caps` parameter for cx instances obtained the
@@ -546,15 +809,14 @@ pub struct Cx<Caps = cap::All> {
 }
 
 // Manual Clone impl to avoid requiring `Caps: Clone` (Caps is just a phantom marker type).
-// Four Arc increments: inner, stable cancellation envelope, observability, and handles
-// (rather than ~15 before handle aggregation).
+// Three Arc increments: inner, stable cancellation envelope, and handles
+// (observability lives lazily inside handles).
 impl<Caps> Clone for Cx<Caps> {
     #[inline]
     fn clone(&self) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
             cancellation: Arc::clone(&self.cancellation),
-            observability: Arc::clone(&self.observability),
             handles: Arc::clone(&self.handles),
             runtime_mask: self.runtime_mask,
             _caps: PhantomData,
@@ -1356,16 +1618,14 @@ impl<Caps> Cx<Caps> {
         Self {
             inner,
             cancellation,
-            observability: Arc::new(crate::sync::pl::RwLock::new(ObservabilityState::new(
-                region, task,
-            ))),
             handles: Arc::new(CxHandles {
+                observability: LazyObservability::new(region, task, None, None, None),
                 io_driver: None,
                 io_cap: None,
                 timer_driver: None,
                 blocking_pool: None,
                 entropy: Arc::new(OsEntropy),
-                logical_clock: LogicalClockHandle::default(),
+                logical_clock: TaskLogicalClock::inline_lamport(),
                 task_causality_runtime: None,
                 #[cfg(feature = "full-runtime")]
                 remote_cap: None,
@@ -1489,9 +1749,6 @@ impl<Caps> Cx<Caps> {
             region, task, budget,
         )));
         let cancellation = inner.read().cancellation_state();
-        let observability_state =
-            observability.unwrap_or_else(|| ObservabilityState::new(region, task));
-        let observability = Arc::new(crate::sync::pl::RwLock::new(observability_state));
         let entropy = entropy.unwrap_or_else(|| Arc::new(OsEntropy));
 
         debug!(
@@ -1508,14 +1765,14 @@ impl<Caps> Cx<Caps> {
         Self {
             inner,
             cancellation,
-            observability,
             handles: Arc::new(CxHandles {
+                observability: LazyObservability::new(region, task, observability, None, None),
                 io_driver,
                 io_cap,
                 timer_driver,
                 blocking_pool: None,
                 entropy,
-                logical_clock,
+                logical_clock: TaskLogicalClock::shared(logical_clock),
                 task_causality_runtime: None,
                 #[cfg(feature = "full-runtime")]
                 remote_cap: None,
@@ -1634,10 +1891,77 @@ impl<Caps> Cx<Caps> {
         self
     }
 
+    /// Single-shot runtime task `Cx` constructor that populates `CxInner` and
+    /// `CxHandles` directly without chained `Arc::make_mut` or `RwLock::write`
+    /// calls.
+    #[must_use]
+    pub(crate) fn new_runtime_task(params: RuntimeTaskCxParams) -> Self {
+        let mut inner_val = CxInner::new(params.region, params.task, params.budget);
+        let cancellation = inner_val.cancellation_state();
+        inner_val.cancel_gateway.clone_from(&params.spawn_gateway);
+        inner_val.budget_deadline_exempt = params.cleanup_task;
+        inner_val.runnable_publication = params.runnable_publication;
+        inner_val.retirement_barrier = params.retirement_barrier;
+        inner_val.caller_owned_poll_quota = params.caller_owned_poll_quota;
+        inner_val.spawn_fallback_region = params.spawn_fallback_region;
+        let inner = Arc::new(crate::sync::pl::RwLock::new(inner_val));
+
+        let cx = Self {
+            inner,
+            cancellation,
+            handles: Arc::new(CxHandles {
+                observability: LazyObservability::new(
+                    params.region,
+                    params.task,
+                    params.observability,
+                    params.trace,
+                    params.loser_drain_history,
+                ),
+                io_driver: params.io_driver,
+                io_cap: None,
+                timer_driver: params.timer_driver,
+                blocking_pool: params.blocking_pool,
+                entropy: params.entropy,
+                logical_clock: params.logical_clock,
+                task_causality_runtime: params.task_causality_runtime,
+                #[cfg(feature = "full-runtime")]
+                remote_cap: None,
+                registry: None,
+                pressure: params.pressure,
+                #[cfg(feature = "full-runtime")]
+                evidence_sink: None,
+                #[cfg(feature = "full-runtime")]
+                macaroon: None,
+                spawn_gateway: params.spawn_gateway,
+                pending_spawns: params.pending_spawns,
+                spawn_fallback_permitted: params.spawn_fallback_permitted,
+                obligation_gateway: params.obligation_gateway,
+                obligation_admission: params.obligation_admission,
+                runtime_obligation_context: true,
+                #[cfg(any(not(feature = "slim-runtime-profile"), feature = "service-protocols"))]
+                request_runtime: None,
+                pending_obligation_posts: params.pending_obligation_posts,
+                #[cfg(all(
+                    feature = "full-runtime",
+                    any(not(feature = "slim-runtime-profile"), feature = "service-protocols")
+                ))]
+                default_http_client: DefaultHttpClientSlot::default(),
+                #[cfg(feature = "messaging-fabric")]
+                fabric_capabilities: Arc::new(FabricCapabilityRegistry::default()),
+            }),
+            runtime_mask: params.runtime_mask,
+            _caps: PhantomData,
+        };
+        if !params.cleanup_task && params.budget.deadline.is_some() {
+            cx.arm_budget_deadline();
+        }
+        cx
+    }
+
     /// Attaches a logical clock handle to this context.
     #[must_use]
     pub(crate) fn with_logical_clock(mut self, clock: LogicalClockHandle) -> Self {
-        Arc::make_mut(&mut self.handles).logical_clock = clock;
+        Arc::make_mut(&mut self.handles).logical_clock = TaskLogicalClock::shared(clock);
         self
     }
 
@@ -1678,7 +2002,6 @@ impl<Caps> Cx<Caps> {
         Cx {
             inner: self.inner.clone(),
             cancellation: self.cancellation.clone(),
-            observability: self.observability.clone(),
             handles: self.handles.clone(),
             // br-asupersync-5ckssb: preserve the runtime mask across
             // retype. Narrowing the type-level Caps does NOT widen
@@ -1985,11 +2308,13 @@ impl<Caps> Cx<Caps> {
     }
 
     #[must_use]
+    #[allow(dead_code)]
     pub(crate) fn with_obligation_admission(
         mut self,
         admission: Option<Arc<crate::record::region::ObligationAdmissionHandle>>,
     ) -> Self {
-        Arc::make_mut(&mut self.handles).obligation_admission = admission;
+        Arc::make_mut(&mut self.handles).obligation_admission =
+            admission.map(crate::record::region::LazyObligationAdmission::from_handle);
         self
     }
 
@@ -2011,10 +2336,12 @@ impl<Caps> Cx<Caps> {
         holder: TaskId,
         region: RegionId,
     ) -> Option<Result<(), crate::runtime::obligation_mailbox::ObligationAdmissionError>> {
-        self.handles
-            .obligation_admission
-            .as_ref()
-            .map(|handle| handle.reserve_direct(holder, region))
+        self.handles.obligation_admission.as_ref().map(|lazy| {
+            let Some(handle) = lazy.materialize() else {
+                return Err(crate::runtime::obligation_mailbox::ObligationAdmissionError::HolderNotLive);
+            };
+            handle.reserve_direct(holder, region)
+        })
     }
 
     /// Synchronously admit an obligation before returning its owned token.
@@ -2048,6 +2375,7 @@ impl<Caps> Cx<Caps> {
             .handles
             .obligation_admission
             .as_ref()
+            .and_then(|lazy| lazy.materialize())
             .ok_or(ObligationAdmissionError::HolderNotLive)?;
         gateway
             .register_checked(kind, holder, self.region_id(), admission)
@@ -2073,6 +2401,7 @@ impl<Caps> Cx<Caps> {
             .handles
             .obligation_admission
             .as_ref()
+            .and_then(|lazy| lazy.materialize())
             .ok_or(Error::HolderNotLive)?;
         Ok((gateway, admission))
     }
@@ -2451,7 +2780,7 @@ impl<Caps> Cx<Caps> {
     #[inline]
     #[must_use]
     pub(crate) fn logical_clock_handle(&self) -> LogicalClockHandle {
-        self.handles.logical_clock.clone()
+        self.handles.logical_clock.to_handle()
     }
 
     /// Records a local logical event and returns the updated time.
@@ -3858,7 +4187,7 @@ impl<Caps> Cx<Caps> {
     /// The ID propagates to all log entries and child spans created
     /// from this context, enabling end-to-end request tracing.
     pub fn set_request_id(&self, id: impl Into<String>) {
-        let mut obs = self.observability.write();
+        let mut obs = self.handles.observability.get_or_init().write();
         obs.context = obs.context.clone().with_custom("request_id", id);
     }
 
@@ -3866,6 +4195,9 @@ impl<Caps> Cx<Caps> {
     #[inline]
     #[must_use]
     pub fn request_id(&self) -> Option<String> {
+        if !self.handles.observability.has_materialized_state() {
+            return None;
+        }
         self.diagnostic_context()
             .custom("request_id")
             .map(String::from)
@@ -3877,7 +4209,10 @@ impl<Caps> Cx<Caps> {
     }
 
     fn log_if_collector(&self, build_entry: impl FnOnce() -> LogEntry) {
-        let obs = self.observability.read();
+        let Some(obs_lock) = self.handles.observability.state.get() else {
+            return;
+        };
+        let obs = obs_lock.read();
         let Some(collector) = obs.collector.clone() else {
             return;
         };
@@ -3905,18 +4240,23 @@ impl<Caps> Cx<Caps> {
     /// Returns a snapshot of the current diagnostic context.
     #[must_use]
     pub fn diagnostic_context(&self) -> DiagnosticContext {
-        self.observability.read().context.clone()
+        self.handles
+            .observability
+            .get_or_init()
+            .read()
+            .context
+            .clone()
     }
 
     /// Replaces the current diagnostic context.
     pub fn set_diagnostic_context(&self, ctx: DiagnosticContext) {
-        let mut obs = self.observability.write();
+        let mut obs = self.handles.observability.get_or_init().write();
         obs.context = ctx;
     }
 
     /// Attaches a log collector to this context.
     pub fn set_log_collector(&self, collector: LogCollector) {
-        let mut obs = self.observability.write();
+        let mut obs = self.handles.observability.get_or_init().write();
         obs.collector = Some(collector);
     }
 
@@ -3924,18 +4264,18 @@ impl<Caps> Cx<Caps> {
     #[inline]
     #[must_use]
     pub fn log_collector(&self) -> Option<LogCollector> {
-        self.observability.read().collector.clone()
+        self.handles.observability.log_collector()
     }
 
     /// Attaches a trace buffer to this context.
     pub fn set_trace_buffer(&self, trace: TraceBufferHandle) {
-        let mut obs = self.observability.write();
+        let mut obs = self.handles.observability.get_or_init().write();
         obs.trace = Some(trace);
     }
 
     /// Attaches the shared loser-drain history recorder to this context.
     pub(crate) fn set_loser_drain_history_handle(&self, history: LoserDrainHistoryHandle) {
-        let mut obs = self.observability.write();
+        let mut obs = self.handles.observability.get_or_init().write();
         obs.loser_drain_history = Some(history);
     }
 
@@ -3943,19 +4283,19 @@ impl<Caps> Cx<Caps> {
     #[inline]
     #[must_use]
     pub fn trace_buffer(&self) -> Option<TraceBufferHandle> {
-        self.observability.read().trace.clone()
+        self.handles.observability.trace_buffer()
     }
 
     #[inline]
     #[must_use]
     #[allow(dead_code)]
     pub(crate) fn loser_drain_history_handle(&self) -> Option<LoserDrainHistoryHandle> {
-        self.observability.read().loser_drain_history.clone()
+        self.handles.observability.loser_drain_history()
     }
 
     /// Derives an observability state for a child task.
     pub(crate) fn child_observability(&self, region: RegionId, task: TaskId) -> ObservabilityState {
-        let obs = self.observability.read();
+        let obs = self.handles.observability.get_or_init().read();
         obs.derive_child(region, task)
     }
 
@@ -4608,7 +4948,6 @@ impl<Caps> Cx<Caps> {
         Self {
             inner,
             cancellation,
-            observability: Arc::clone(&self.observability),
             handles: Arc::clone(&self.handles),
             runtime_mask: self.runtime_mask,
             _caps: PhantomData,
@@ -4629,12 +4968,16 @@ impl<Caps> Cx<Caps> {
         let mut request = self.derive_cancel_scope();
         let region = request.region_id();
         let task = request.task_id();
-        request.observability = Arc::new(crate::sync::pl::RwLock::new(
+        let derived_obs = LazyObservability::from_state(
+            region,
+            task,
             self.child_observability(region, task),
-        ));
+        );
         // User entropy forks are contained by child_entropy and run without
         // holding either context's lock.
-        Arc::make_mut(&mut request.handles).entropy = self.child_entropy(task);
+        let handles = Arc::make_mut(&mut request.handles);
+        handles.observability = derived_obs;
+        handles.entropy = self.child_entropy(task);
         request
     }
 
@@ -7044,15 +7387,142 @@ where
         Fut::Output: Send + 'static,
         Observer: crate::runtime::task_handle::SpawnTerminalObserver<Fut::Output>,
     {
-        use crate::runtime::spawn_mailbox::{AdmittedTaskSlot, SpawnFactoryFn, SpawnRequest};
+        use crate::runtime::spawn_mailbox::{AdmittableTask, AdmittedTaskSlot, SpawnRequest};
         use crate::runtime::task_handle::JoinError;
+
+        struct CxAdmittableTask<F, Fut, Caps: 'static, Observer>
+        where
+            F: FnOnce(Cx<Caps>) -> Fut + Send + 'static,
+            Fut: Future + Send + 'static,
+            Fut::Output: Send + 'static,
+            Observer: crate::runtime::task_handle::SpawnTerminalObserver<Fut::Output>,
+        {
+            f: F,
+            parent: Cx<Caps>,
+            capability_budget: crate::types::CapabilityBudget,
+            completion_policy: crate::runtime::task_handle::SpawnCompletionPolicy,
+            observer: Observer,
+            result_tx: crate::runtime::task_handle::TaskResultSender<Fut::Output>,
+            barrier: Arc<crate::runtime::task_handle::RetirementBarrier>,
+        }
+
+        impl<F, Fut, Caps: 'static, Observer> AdmittableTask for CxAdmittableTask<F, Fut, Caps, Observer>
+        where
+            F: FnOnce(Cx<Caps>) -> Fut + Send + 'static,
+            Fut: Future + Send + 'static,
+            Fut::Output: Send + 'static,
+            Observer: crate::runtime::task_handle::SpawnTerminalObserver<Fut::Output>,
+        {
+            fn into_stored_task(
+                self: Box<Self>,
+                admission_cx: Cx,
+                task_id: TaskId,
+            ) -> crate::runtime::StoredTask {
+                let Self {
+                    f,
+                    parent,
+                    capability_budget,
+                    completion_policy,
+                    observer,
+                    result_tx,
+                    barrier,
+                } = *self;
+                crate::runtime::StoredTask::new_with_id(
+                    async move {
+                        let task_id = admission_cx.task_id();
+                        let polled = (crate::cx::scope::CatchUnwind {
+                            inner: async move {
+                                let child: Cx<Caps> = admission_cx
+                                    .overlay_parent_inheritance::<_, Caps>(
+                                        &parent,
+                                        task_id,
+                                        capability_budget,
+                                    );
+                                // `admit_spawn_record_in` already installs the
+                                // shared retirement barrier directly into
+                                // `CxInner` before publication; only take the
+                                // write lock if an unusual harness omitted it.
+                                let completion_cx = child.retype::<cap::All>();
+                                if completion_cx.inner.read().retirement_barrier.is_none() {
+                                    completion_cx.install_retirement_barrier(barrier);
+                                }
+                                crate::runtime::task_handle::observe_spawn_completion(
+                                    f(child),
+                                    completion_cx,
+                                    completion_policy,
+                                )
+                                .await
+                            },
+                        })
+                        .await;
+                        let classified = match polled {
+                            Ok(observed) => observer.classify(observed),
+                            Err(payload) => Err(payload),
+                        };
+                        match classified {
+                            Ok(result) => {
+                                observer.on_terminal(task_id, &result);
+                                crate::runtime::task_handle::publish_terminal_result(
+                                    result_tx, result,
+                                );
+                                crate::types::Outcome::Ok(())
+                            }
+                            Err(payload) => {
+                                let panic_payload = observer.panic_payload(payload);
+                                let result = Err(JoinError::Panicked(panic_payload.clone()));
+                                observer.on_terminal(task_id, &result);
+                                crate::runtime::task_handle::publish_terminal_result(
+                                    result_tx, result,
+                                );
+                                crate::types::Outcome::Panicked(panic_payload)
+                            }
+                        }
+                    },
+                    task_id,
+                )
+            }
+
+            fn resolve_cancelled(self: Box<Self>, reason: CancelReason) {
+                let Self {
+                    f,
+                    parent,
+                    observer,
+                    result_tx,
+                    barrier,
+                    ..
+                } = *self;
+                // Contain user-capture destructors separately so a panicking
+                // Drop cannot prevent resolving the handle or opening the
+                // retirement barrier.
+                if let Err(payload) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(f)))
+                {
+                    std::mem::forget(payload);
+                }
+                if let Err(payload) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(observer)))
+                {
+                    std::mem::forget(payload);
+                }
+                if let Err(payload) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(parent)))
+                {
+                    std::mem::forget(payload);
+                }
+                crate::runtime::task_handle::publish_terminal_result(
+                    result_tx,
+                    Err(JoinError::Cancelled(reason)),
+                );
+                barrier.open_and_wake();
+            }
+        }
 
         let provisional = gateway.mailbox().allocate_task_id();
         // Retirement barrier shared by this task's join handle (via the slot),
-        // its `CxInner` (installed on first poll below), and the scheduler
-        // (which opens it after the record commits terminal). Keeps a joined
-        // owner from observing completion — and closing its region — before the
-        // record is committed (br-asupersync-yhueis).
+        // its `CxInner` (installed by admission before publication), and the
+        // scheduler (which opens it after the record commits terminal). Keeps
+        // a joined owner from observing completion — and closing its region —
+        // before the record is committed (br-asupersync-yhueis).
         let barrier = crate::runtime::task_handle::RetirementBarrier::pending();
         let mut admitted_slot = AdmittedTaskSlot::new_with_cancel_gateway(Arc::clone(gateway))
             .with_runtime_mask(self.runtime_mask)
@@ -7069,103 +7539,19 @@ where
         let (result_tx, handle) = crate::runtime::task_handle::pending_task_handle_channel::<
             Fut::Output,
         >(provisional, Arc::clone(&admitted_slot));
-        // The sender is claimed by exactly one of: task completion (inside
-        // the factory-built future) or a denial slot. `Mutex<Option<..>>`
-        // gives take-once semantics across those mutually exclusive paths.
-        let shared_tx = Arc::new(std::sync::Mutex::new(Some(result_tx)));
 
-        // Parent snapshot for capability inheritance (cheap Arc clones).
-        let parent = self.clone();
-        let factory_tx = Arc::clone(&shared_tx);
-        let factory_barrier = Arc::clone(&barrier);
-        let factory: SpawnFactoryFn = Box::new(move |admission_cx: Cx| {
-            Box::pin(async move {
-                // Retain the admitted identity even if inheritance or factory
-                // construction panics before the user future starts.
-                let task_id = admission_cx.task_id();
-                let polled = (crate::cx::scope::CatchUnwind {
-                    inner: async move {
-                        let child: Cx<Caps> = admission_cx.overlay_parent_inheritance::<_, Caps>(
-                            &parent,
-                            task_id,
-                            capability_budget,
-                        );
-                        // Install the shared retirement barrier into this task's
-                        // CxInner so the scheduler can open it after the record
-                        // commits terminal (br-asupersync-yhueis).
-                        child.install_retirement_barrier(std::sync::Arc::clone(&factory_barrier));
-                        let completion_cx = child.retype::<cap::All>();
-                        crate::runtime::task_handle::observe_spawn_completion(
-                            f(child),
-                            completion_cx,
-                            completion_policy,
-                        )
-                        .await
-                    },
-                })
-                .await;
-                // Ordinary spawns use the original direct classification.
-                // An opted-in typed owner can also contain a destructor panic
-                // from a value suppressed by cancellation, before observing it.
-                let classified = match polled {
-                    Ok(observed) => observer.classify(observed),
-                    Err(payload) => Err(payload),
-                };
-                match classified {
-                    Ok(result) => {
-                        // User policy runs only after the result is immutable,
-                        // outside both runtime and result-sender locks. A policy
-                        // cancel request therefore cannot rewrite this value.
-                        observer.on_terminal(task_id, &result);
-                        if let Some(tx) = take_spawn_result_sender(&factory_tx) {
-                            crate::runtime::task_handle::publish_terminal_result(tx, result);
-                        }
-                        crate::types::Outcome::Ok(())
-                    }
-                    Err(payload) => {
-                        let panic_payload = observer.panic_payload(payload);
-                        let result = Err(JoinError::Panicked(panic_payload.clone()));
-                        observer.on_terminal(task_id, &result);
-                        if let Some(tx) = take_spawn_result_sender(&factory_tx) {
-                            crate::runtime::task_handle::publish_terminal_result(tx, result);
-                        }
-                        crate::types::Outcome::Panicked(panic_payload)
-                    }
-                }
-            })
+        let admittable = Box::new(CxAdmittableTask {
+            f,
+            parent: self.clone(),
+            capability_budget,
+            completion_policy,
+            observer,
+            result_tx,
+            barrier,
         });
-
-        let cancel_tx = Arc::clone(&shared_tx);
-        let error_tx = Arc::clone(&shared_tx);
-        // A denied task is never minted into a record, so the scheduler never
-        // opens its retirement barrier. Open it when the denial publishes its
-        // terminal Err, or a handle gating on that value would wait forever
-        // (br-asupersync-yhueis, admission-denial hazard).
-        let cancel_barrier = Arc::clone(&barrier);
-        let error_barrier = Arc::clone(&barrier);
-        let request = SpawnRequest::new_with_factory(provisional, region, budget, factory)
+        let request = SpawnRequest::new_admittable(provisional, region, budget, admittable)
             .with_admitted_slot(Arc::clone(&admitted_slot))
-            .with_pending_reservation(pending.reserve())
-            .with_unadmitted_cancel(Box::new(move |reason| {
-                if let Some(tx) = take_spawn_result_sender(&cancel_tx) {
-                    crate::runtime::task_handle::publish_terminal_result(
-                        tx,
-                        Err(JoinError::Cancelled(reason)),
-                    );
-                    cancel_barrier.open_and_wake();
-                }
-            }))
-            .with_admission_error_slot(Box::new(move |error| {
-                if let Some(tx) = take_spawn_result_sender(&error_tx) {
-                    let mut reason = crate::types::CancelReason::user("spawn admission failed");
-                    reason.message = Some(error.to_string());
-                    crate::runtime::task_handle::publish_terminal_result(
-                        tx,
-                        Err(JoinError::Cancelled(reason)),
-                    );
-                    error_barrier.open_and_wake();
-                }
-            }));
+            .with_pending_reservation(pending.reserve());
 
         (request, handle)
     }
@@ -7275,10 +7661,12 @@ where
 {
     /// Records the fallback [`Self::spawn_fallback_for`] returns; admission
     /// sets it when it admits a task into a sealed region.
+    #[allow(dead_code)]
     pub(crate) fn set_spawn_fallback_region(&self, region: Option<RegionId>) {
         self.inner.write().spawn_fallback_region = region;
     }
 
+    #[allow(dead_code)]
     pub(crate) fn set_spawn_fallback_permitted(&mut self, permitted: bool) {
         Arc::make_mut(&mut self.handles).spawn_fallback_permitted = permitted;
     }
@@ -7315,7 +7703,10 @@ where
         capability_budget: crate::types::CapabilityBudget,
     ) -> Cx<Out> {
         let region = self.region_id();
-        *self.observability.write() = parent.child_observability(region, task_id);
+        if parent.handles.observability.has_materialized_state() {
+            *self.handles.observability.get_or_init().write() =
+                parent.child_observability(region, task_id);
+        }
         // A user fork that panicked at admission was deferred (DeferredFork):
         // retry it now, on the task and before its code runs, where the panic
         // reaches the join handle. source_id draws no randomness.

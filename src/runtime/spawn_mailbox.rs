@@ -343,9 +343,10 @@ pub struct AdmittedTaskSlot {
     /// record fall back to an open barrier and deliver immediately.
     retirement_barrier: OnceLock<Arc<crate::runtime::task_handle::RetirementBarrier>>,
     /// Strongest cancellation requested while canonical identity publication
-    /// is still pending. The cache is initialized per slot, so unrelated
-    /// spawn producers never serialize through process-global state.
-    pending_cancel_reason: OnceLock<PendingCancelReason>,
+    /// is still pending. Stored inline in the `Arc<AdmittedTaskSlot>` so
+    /// unrelated spawn producers never serialize through global state and
+    /// ordinary spawns pay zero extra heap allocation.
+    pending_cancel_reason: RwLock<Option<CancelReason>>,
     /// Set by race-branch producers: admission mints a sealed child region of
     /// the requested region and admits the task into it, so the branch's own
     /// spawns stay inside a subtree the race can cancel and drain
@@ -394,7 +395,7 @@ impl AdmittedTaskSlot {
             runtime_mask: crate::cx::cap::CapMask::all(),
             caller_owned_poll_quota: false,
             retirement_barrier: OnceLock::new(),
-            pending_cancel_reason: OnceLock::new(),
+            pending_cancel_reason: RwLock::new(None),
             branch_region: None,
             spawn_fallback: None,
             spawn_effects: Mutex::new(SpawnEffectHandoff::new()),
@@ -413,7 +414,7 @@ impl AdmittedTaskSlot {
             runtime_mask: crate::cx::cap::CapMask::all(),
             caller_owned_poll_quota: false,
             retirement_barrier: OnceLock::new(),
-            pending_cancel_reason: OnceLock::new(),
+            pending_cancel_reason: RwLock::new(None),
             branch_region: None,
             spawn_fallback: None,
             spawn_effects: Mutex::new(SpawnEffectHandoff::new()),
@@ -543,26 +544,23 @@ impl AdmittedTaskSlot {
         self.cancel_gateway.as_ref().and_then(Weak::upgrade)
     }
 
-    /// Returns this slot's shared strongest-reason cache.
-    ///
-    /// Initialization may synchronize callers racing on the same admission
-    /// slot, but independent spawn producers touch disjoint `OnceLock`s.
-    pub(crate) fn pending_cancel_reason(&self) -> PendingCancelReason {
-        Arc::clone(
-            self.pending_cancel_reason
-                .get_or_init(|| Arc::new(RwLock::new(None))),
-        )
+    /// Borrows this slot's inline strongest-reason cache without allocating.
+    #[inline]
+    pub(crate) fn pending_cancel_reason_lock(&self) -> &RwLock<Option<CancelReason>> {
+        &self.pending_cancel_reason
     }
 
-    /// Returns the cache for a newly constructed pending handle.
-    ///
-    /// Normal producer handles are built before enqueue and share the slot
-    /// cache with admission. A handle constructed after runnable publication
-    /// keeps independent caller-side attribution because no publisher remains
-    /// to replay the slot cache.
-    pub(crate) fn pending_handle_cancel_reason(&self) -> PendingCancelReason {
+    /// Returns this slot's shared strongest-reason cache handle (test helper).
+    #[cfg(test)]
+    pub(crate) fn pending_cancel_reason(self: &Arc<Self>) -> PendingCancelReason {
+        PendingCancelReason::Slot(Arc::clone(self))
+    }
+
+    /// Returns the cache for a newly constructed pending handle (test helper).
+    #[cfg(test)]
+    pub(crate) fn pending_handle_cancel_reason(self: &Arc<Self>) -> PendingCancelReason {
         if self.get().is_some_and(AdmittedTask::is_published) {
-            Arc::new(RwLock::new(None))
+            PendingCancelReason::Standalone(Arc::new(RwLock::new(None)))
         } else {
             self.pending_cancel_reason()
         }
@@ -657,7 +655,7 @@ impl fmt::Debug for AdmittedTaskSlot {
             .field("has_cancel_gateway", &self.cancel_gateway.is_some())
             .field(
                 "has_pending_cancel_reason",
-                &self.pending_cancel_reason.get().is_some(),
+                &self.pending_cancel_reason.read().is_some(),
             )
             .field("spawn_effect_handoff", &{
                 let slot = self.spawn_effects.lock();
@@ -673,7 +671,37 @@ impl Default for AdmittedTaskSlot {
     }
 }
 
-pub(crate) type PendingCancelReason = Arc<RwLock<Option<CancelReason>>>;
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub(crate) enum PendingCancelReason {
+    Slot(Arc<AdmittedTaskSlot>),
+    Standalone(Arc<RwLock<Option<CancelReason>>>),
+}
+
+#[cfg(test)]
+impl PendingCancelReason {
+    pub(crate) fn read(&self) -> crate::sync::pl::RwLockReadGuard<'_, Option<CancelReason>> {
+        match self {
+            Self::Slot(slot) => slot.pending_cancel_reason_lock().read(),
+            Self::Standalone(lock) => lock.read(),
+        }
+    }
+
+    pub(crate) fn write(&self) -> crate::sync::pl::RwLockWriteGuard<'_, Option<CancelReason>> {
+        match self {
+            Self::Slot(slot) => slot.pending_cancel_reason_lock().write(),
+            Self::Standalone(lock) => lock.write(),
+        }
+    }
+
+    pub(crate) fn same_cache(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Slot(a), Self::Slot(b)) => Arc::ptr_eq(a, b),
+            (Self::Standalone(a), Self::Standalone(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
 
 /// One-shot handoff from canonical identity admission to runnable-lane
 /// publication. Cached handle aborts are replayed and the effective Cx
@@ -684,7 +712,6 @@ pub(crate) type PendingCancelReason = Arc<RwLock<Option<CancelReason>>>;
 pub struct AdmissionPublication {
     cx_inner: std::sync::Weak<crate::sync::pl::RwLock<crate::types::task_context::CxInner>>,
     slot: Option<Arc<AdmittedTaskSlot>>,
-    requested: Option<PendingCancelReason>,
 }
 
 impl AdmissionPublication {
@@ -692,12 +719,7 @@ impl AdmissionPublication {
         cx_inner: std::sync::Weak<crate::sync::pl::RwLock<crate::types::task_context::CxInner>>,
         slot: Option<Arc<AdmittedTaskSlot>>,
     ) -> Self {
-        let requested = slot.as_ref().map(|slot| slot.pending_cancel_reason());
-        Self {
-            cx_inner,
-            slot,
-            requested,
-        }
+        Self { cx_inner, slot }
     }
 
     /// Publishes the canonical task and snapshots any cancellation that raced
@@ -748,27 +770,30 @@ impl AdmissionPublication {
         let slot = self.slot.take();
         let admitted = slot.as_ref().and_then(|slot| slot.get());
 
-        let cancel_wakes = if let Some(requested) = self.requested.take() {
+        let cancel_wakes = if let Some(slot_ref) = slot.as_ref() {
             // This lock is the abort/publication linearization point. Handle
             // aborts either cache before this guard, or observe `published`
             // after it and apply their own reason directly.
-            let cached = requested.write();
+            let cached = slot_ref.pending_cancel_reason_lock().write();
             let managed_command = cached.as_ref().and_then(|reason| {
                 let admitted = admitted?;
-                let slot = slot.as_ref()?;
-                let gateway = slot.cancel_gateway()?;
-                Some((admitted.task_id, gateway, reason.clone(), Arc::clone(slot)))
+                let gateway = slot_ref.cancel_gateway()?;
+                Some((admitted.task_id, gateway, reason))
             });
-            if let Some((task_id, gateway, reason, admitted_slot)) = managed_command {
-                let effective_reason = self.cx_inner.upgrade().map_or(reason.clone(), |inner| {
-                    crate::runtime::task_handle::prepare_admitted_handle_cancel_state(
-                        &inner, &reason,
-                    )
-                });
+            if let Some((task_id, gateway, reason)) = managed_command {
+                let effective_reason = self.cx_inner.upgrade().map_or_else(
+                    || reason.clone(),
+                    |inner| {
+                        crate::runtime::task_handle::prepare_admitted_handle_cancel_state(
+                            &inner, reason,
+                        )
+                    },
+                );
                 if let Some(effects) = spawn_effects.take() {
-                    admitted_slot.install_spawn_effects(effects);
+                    slot_ref.install_spawn_effects(effects);
                 }
-                let observer_slot = Arc::clone(&admitted_slot);
+                let admitted_slot = Arc::clone(slot_ref);
+                let observer_slot = Arc::clone(slot_ref);
                 let enqueued = gateway.enqueue_handle_cancel_with_admitted_slot_without_notify(
                     task_id,
                     effective_reason,
@@ -806,9 +831,7 @@ impl AdmissionPublication {
                 if let Some(admitted) = admitted {
                     admitted.mark_published();
                 }
-                if let Some(slot) = slot.as_ref() {
-                    slot.mark_spawn_lane_published();
-                }
+                slot_ref.mark_spawn_lane_published();
                 drop(cached);
                 wakes
             }
@@ -823,12 +846,6 @@ impl AdmissionPublication {
                 publish_lane(None);
                 crate::types::task_context::CancelWakeEffects::empty()
             };
-            if let Some(admitted) = admitted {
-                admitted.mark_published();
-            }
-            if let Some(slot) = slot.as_ref() {
-                slot.mark_spawn_lane_published();
-            }
             wakes
         };
         (cancel_wakes, spawn_effects)
@@ -838,17 +855,17 @@ impl AdmissionPublication {
 /// Returns the shared cache only when this request never published an
 /// identity. A duplicate request can carry the winner's populated slot; its
 /// denial must not inherit the winner's cancellation attribution.
-fn unadmitted_cancel_reason(slot: &Arc<AdmittedTaskSlot>) -> Option<PendingCancelReason> {
+fn unadmitted_cancel_reason(slot: &Arc<AdmittedTaskSlot>) -> Option<&RwLock<Option<CancelReason>>> {
     if slot.get().is_some() {
         None
     } else {
-        Some(slot.pending_cancel_reason())
+        Some(slot.pending_cancel_reason_lock())
     }
 }
 
 fn strengthen_with_requested_reason(
     mut reason: CancelReason,
-    requested: Option<&PendingCancelReason>,
+    requested: Option<&RwLock<Option<CancelReason>>>,
 ) -> CancelReason {
     if let Some(requested) = requested.and_then(|slot| slot.read().clone()) {
         reason.strengthen(&requested);
@@ -858,7 +875,7 @@ fn strengthen_with_requested_reason(
 
 fn requested_admission_failure_reason(
     error: &SpawnError,
-    requested: Option<&PendingCancelReason>,
+    requested: Option<&RwLock<Option<CancelReason>>>,
 ) -> Option<CancelReason> {
     let requested = requested.and_then(|slot| slot.read().clone())?;
     let mut reason = CancelReason::user("spawn admission failed");
@@ -867,21 +884,89 @@ fn requested_admission_failure_reason(
     Some(reason)
 }
 
+/// Type-erased join-state cancel/release lease backed directly by the existing
+/// `Arc<Mutex<JoinState<T>>>`, avoiding an extra `Box<dyn FnOnce>` per
+/// `RuntimeHandle::spawn` request.
+pub(crate) trait JoinCancelTarget: Send + Sync {
+    fn cancel_unadmitted(&self, reason: CancelReason);
+    fn release_producer_lease(&self);
+}
+
+/// RAII lease for the mailbox-side cancel producer of a `RuntimeHandle::spawn`
+/// request. Releases the producer count automatically when admitted or dropped.
+pub(crate) struct JoinCancelLease {
+    target: Arc<dyn JoinCancelTarget>,
+    active: bool,
+}
+
+impl JoinCancelLease {
+    #[inline]
+    pub(crate) fn new(target: Arc<dyn JoinCancelTarget>) -> Self {
+        Self {
+            target,
+            active: true,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn cancel(mut self, reason: CancelReason) {
+        if self.active {
+            self.active = false;
+            self.target.cancel_unadmitted(reason);
+        }
+    }
+}
+
+impl Drop for JoinCancelLease {
+    #[inline]
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            self.target.release_producer_lease();
+        }
+    }
+}
+
+/// Combined factory + denial payload for mailbox-admitted spawns (`Cx::spawn*`).
+///
+/// Collapses the factory closure, `LazyFactoryTask` wrapper, `shared_tx`
+/// `Arc<Mutex>`, `on_unadmitted_cancel`, and `on_admission_error` boxes into a
+/// single heap allocation per spawn while keeping factory invocation at first
+/// poll (outside `RuntimeState` locks) and panic-contained denial cleanup.
+pub(crate) trait AdmittableTask: Send {
+    fn into_stored_task(self: Box<Self>, cx: crate::cx::Cx, task_id: TaskId) -> StoredTask;
+    fn resolve_cancelled(self: Box<Self>, reason: CancelReason);
+}
+
 /// What a [`SpawnRequest`] carries to admission.
+#[allow(private_interfaces)]
 pub enum SpawnPayload {
     /// A pre-erased future, wrapped by the producer (A1 path; the producer
     /// already had everything it needed — e.g. `RuntimeInner::spawn`).
     Task(StoredTask),
+    /// A pre-erased future paired with an inline `JoinCancelLease` (no extra
+    /// `Box<dyn FnOnce>` allocation for unadmitted cancellation).
+    #[doc(hidden)]
+    JoinTask {
+        task: StoredTask,
+        cancel_lease: JoinCancelLease,
+    },
     /// A factory awaiting the admission-built child `Cx` (A2 path; the
     /// factory-receives-its-own-Cx discipline with the canonical task id).
     Factory(SpawnFactoryFn),
+    /// Crate-internal unified admittable task owning both its lazy factory and
+    /// denial completion path in a single allocation.
+    #[doc(hidden)]
+    Admittable(Box<dyn AdmittableTask>),
 }
 
 impl fmt::Debug for SpawnPayload {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Task(_) => f.write_str("SpawnPayload::Task"),
+            Self::JoinTask { .. } => f.write_str("SpawnPayload::JoinTask"),
             Self::Factory(_) => f.write_str("SpawnPayload::Factory"),
+            Self::Admittable(_) => f.write_str("SpawnPayload::Admittable"),
         }
     }
 }
@@ -1050,7 +1135,7 @@ impl LocalSpawnRequest {
         contain_denied_cleanup(move || drop(on_admission_error));
         let requested = admitted_slot.as_ref().and_then(unadmitted_cancel_reason);
         if let Some(slot) = on_unadmitted_cancel {
-            let reason = strengthen_with_requested_reason(reason, requested.as_ref());
+            let reason = strengthen_with_requested_reason(reason, requested);
             contain_denied_cleanup(move || slot(reason));
         }
         if let Some(barrier) = admitted_slot
@@ -1079,7 +1164,7 @@ impl LocalSpawnRequest {
         } = self;
         contain_denied_cleanup(move || drop(factory));
         let requested = admitted_slot.as_ref().and_then(unadmitted_cancel_reason);
-        let requested_failure = requested_admission_failure_reason(&error, requested.as_ref());
+        let requested_failure = requested_admission_failure_reason(&error, requested);
         match (requested_failure, on_unadmitted_cancel, on_admission_error) {
             (Some(reason), Some(slot), discarded) => {
                 contain_denied_cleanup(move || drop(discarded));
@@ -1413,6 +1498,36 @@ impl SpawnRequest {
         Self::with_payload(task_id, region, budget, SpawnPayload::Factory(factory))
     }
 
+    /// Creates a pre-erased spawn request with an inline join-cancel lease
+    /// (zero extra `Box` allocation).
+    #[must_use]
+    pub(crate) fn new_join_task(
+        task_id: TaskId,
+        region: RegionId,
+        budget: Budget,
+        task: StoredTask,
+        cancel_lease: JoinCancelLease,
+    ) -> Self {
+        Self::with_payload(
+            task_id,
+            region,
+            budget,
+            SpawnPayload::JoinTask { task, cancel_lease },
+        )
+    }
+
+    /// Creates a unified admittable spawn request carrying both its lazy
+    /// factory and denial completion in one allocation.
+    #[must_use]
+    pub(crate) fn new_admittable(
+        task_id: TaskId,
+        region: RegionId,
+        budget: Budget,
+        task: Box<dyn AdmittableTask>,
+    ) -> Self {
+        Self::with_payload(task_id, region, budget, SpawnPayload::Admittable(task))
+    }
+
     fn with_payload(
         task_id: TaskId,
         region: RegionId,
@@ -1556,12 +1671,27 @@ impl SpawnRequestParts {
             admitted_slot,
             ..
         } = self;
-        contain_denied_cleanup(move || drop(payload));
         contain_denied_cleanup(move || drop(on_admission_error));
         let requested = admitted_slot.as_ref().and_then(unadmitted_cancel_reason);
-        if let Some(slot) = on_unadmitted_cancel {
-            let reason = strengthen_with_requested_reason(reason, requested.as_ref());
-            contain_denied_cleanup(move || slot(reason));
+        match payload {
+            SpawnPayload::Admittable(task) => {
+                contain_denied_cleanup(move || drop(on_unadmitted_cancel));
+                let reason = strengthen_with_requested_reason(reason, requested);
+                contain_denied_cleanup(move || task.resolve_cancelled(reason));
+            }
+            SpawnPayload::JoinTask { task, cancel_lease } => {
+                contain_denied_cleanup(move || drop(task));
+                contain_denied_cleanup(move || drop(on_unadmitted_cancel));
+                let reason = strengthen_with_requested_reason(reason, requested);
+                contain_denied_cleanup(move || cancel_lease.cancel(reason));
+            }
+            other => {
+                contain_denied_cleanup(move || drop(other));
+                if let Some(slot) = on_unadmitted_cancel {
+                    let reason = strengthen_with_requested_reason(reason, requested);
+                    contain_denied_cleanup(move || slot(reason));
+                }
+            }
         }
         if let Some(barrier) = admitted_slot
             .as_deref()
@@ -1588,22 +1718,44 @@ impl SpawnRequestParts {
             admitted_slot,
             ..
         } = self;
-        contain_denied_cleanup(move || drop(payload));
         let requested = admitted_slot.as_ref().and_then(unadmitted_cancel_reason);
-        let requested_failure = requested_admission_failure_reason(&error, requested.as_ref());
-        match (requested_failure, on_unadmitted_cancel, on_admission_error) {
-            (Some(reason), Some(slot), discarded) => {
-                contain_denied_cleanup(move || drop(discarded));
-                contain_denied_cleanup(move || slot(reason));
+        let requested_failure = requested_admission_failure_reason(&error, requested);
+        match payload {
+            SpawnPayload::Admittable(task) => {
+                contain_denied_cleanup(move || drop(on_unadmitted_cancel));
+                contain_denied_cleanup(move || drop(on_admission_error));
+                let reason = requested_failure.unwrap_or_else(|| {
+                    let mut reason = CancelReason::user("spawn admission failed");
+                    reason.message = Some(error.to_string());
+                    reason
+                });
+                contain_denied_cleanup(move || task.resolve_cancelled(reason));
             }
-            (_, discarded, Some(slot)) => {
-                contain_denied_cleanup(move || drop(discarded));
-                contain_denied_cleanup(move || slot(error));
+            SpawnPayload::JoinTask { task, cancel_lease } => {
+                contain_denied_cleanup(move || drop(task));
+                contain_denied_cleanup(move || drop(on_unadmitted_cancel));
+                contain_denied_cleanup(move || drop(on_admission_error));
+                let reason = requested_failure
+                    .unwrap_or_else(|| CancelReason::user("spawn admission failed"));
+                contain_denied_cleanup(move || cancel_lease.cancel(reason));
             }
-            (None, Some(slot), None) => contain_denied_cleanup(move || {
-                slot(CancelReason::user("spawn admission failed"));
-            }),
-            (_, None, None) => {}
+            other => {
+                contain_denied_cleanup(move || drop(other));
+                match (requested_failure, on_unadmitted_cancel, on_admission_error) {
+                    (Some(reason), Some(slot), discarded) => {
+                        contain_denied_cleanup(move || drop(discarded));
+                        contain_denied_cleanup(move || slot(reason));
+                    }
+                    (_, discarded, Some(slot)) => {
+                        contain_denied_cleanup(move || drop(discarded));
+                        contain_denied_cleanup(move || slot(error));
+                    }
+                    (None, Some(slot), None) => contain_denied_cleanup(move || {
+                        slot(CancelReason::user("spawn admission failed"));
+                    }),
+                    (_, None, None) => {}
+                }
+            }
         }
         if let Some(barrier) = admitted_slot
             .as_deref()
@@ -1660,8 +1812,42 @@ impl fmt::Debug for HandleCancelRequest {
     }
 }
 
+/// Coalesces a drained command batch in place by canonical task identity while
+/// preserving the first-seen task order and strongest cancellation reason.
+pub(crate) fn coalesce_handle_cancel_requests_in_place<
+    A: smallvec::Array<Item = HandleCancelRequest>,
+>(
+    requests: &mut smallvec::SmallVec<A>,
+) {
+    let mut write_idx = 0usize;
+    let len = requests.len();
+    for read_idx in 0..len {
+        let task_id = requests[read_idx].task_id;
+        if let Some(existing_idx) = requests[..write_idx]
+            .iter()
+            .position(|existing| existing.task_id == task_id)
+        {
+            // Borrow disjoint indices via split_at_mut (safe, zero allocations).
+            let (left, right) = requests.split_at_mut(read_idx);
+            let existing = &mut left[existing_idx];
+            let incoming = &mut right[0];
+            existing.reason.strengthen(&incoming.reason);
+            if existing.admitted_slot.is_none() {
+                existing.admitted_slot = incoming.admitted_slot.take();
+            }
+        } else {
+            if write_idx != read_idx {
+                requests.swap(write_idx, read_idx);
+            }
+            write_idx += 1;
+        }
+    }
+    requests.truncate(write_idx);
+}
+
 /// Coalesces a drained command batch by canonical task identity while
 /// preserving the first-seen task order and strongest cancellation reason.
+#[allow(dead_code)]
 pub(crate) fn coalesce_handle_cancel_requests(
     requests: Vec<HandleCancelRequest>,
 ) -> Vec<HandleCancelRequest> {
@@ -2425,12 +2611,31 @@ impl SpawnMailbox {
         });
     }
 
+    #[allow(dead_code)]
     pub(crate) fn dequeue_handle_cancels_into(
         &self,
         max: usize,
         out: &mut Vec<HandleCancelRequest>,
     ) -> usize {
         self.handle_cancels.pop_batch_into(max, out)
+    }
+
+    pub(crate) fn dequeue_handle_cancels_into_smallvec<
+        A: smallvec::Array<Item = HandleCancelRequest>,
+    >(
+        &self,
+        max: usize,
+        out: &mut smallvec::SmallVec<A>,
+    ) -> usize {
+        let mut count = 0usize;
+        while count < max {
+            let Some(item) = self.handle_cancels.pop() else {
+                break;
+            };
+            out.push(item);
+            count += 1;
+        }
+        count
     }
 
     #[must_use]

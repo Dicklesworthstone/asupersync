@@ -1421,7 +1421,7 @@ impl AdmissionTaskTarget<'_> {
     /// table only in the `Embedded` arm so callers can keep using `self`
     /// around each table operation.
     #[inline]
-    fn resolve<'s>(&'s mut self, embedded: &'s mut TaskTable) -> &'s mut TaskTable {
+    pub(crate) fn resolve<'s>(&'s mut self, embedded: &'s mut TaskTable) -> &'s mut TaskTable {
         match self {
             Self::Embedded => embedded,
             Self::External(guard) => &mut *guard,
@@ -6053,6 +6053,22 @@ impl RuntimeState {
         )
     }
 
+    /// Creates the task record, region admission, capability context, and spawn
+    /// effects without allocating a [`TaskHandle`](crate::runtime::TaskHandle)
+    /// result channel (for callers that supply their own join state, such as
+    /// `RuntimeHandle::spawn` and `RuntimeHandle::spawn_with_cx`).
+    pub(crate) fn create_task_record_in(
+        &mut self,
+        caller_cx: &crate::cx::Cx,
+        region: RegionId,
+        budget: Budget,
+        cleanup_task: bool,
+        tasks: &mut AdmissionTaskTarget<'_>,
+        regions: &AdmissionRegionTarget<'_>,
+    ) -> Result<(TaskId, crate::cx::Cx, TaskSpawnEffects), SpawnError> {
+        self.create_task_record_mode_in(caller_cx, region, budget, cleanup_task, tasks, regions, true)
+    }
+
     #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     fn create_task_infrastructure_mode_in<T>(
         &mut self,
@@ -6076,6 +6092,35 @@ impl RuntimeState {
     where
         T: Send + 'static,
     {
+        let (task_id, cx, spawn_effects) = self.create_task_record_mode_in(
+            caller_cx,
+            region,
+            budget,
+            cleanup_task,
+            tasks,
+            regions,
+            publish_spawn,
+        )?;
+        let cx_weak = std::sync::Arc::downgrade(&cx.inner);
+
+        // Create the inseparable terminal-publication capability and handle.
+        let (result_tx, handle) =
+            crate::runtime::task_handle::task_handle_channel::<T>(task_id, cx_weak);
+
+        Ok((task_id, handle, cx, result_tx, spawn_effects))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_task_record_mode_in(
+        &mut self,
+        caller_cx: &crate::cx::Cx,
+        region: RegionId,
+        budget: Budget,
+        cleanup_task: bool,
+        tasks: &mut AdmissionTaskTarget<'_>,
+        regions: &AdmissionRegionTarget<'_>,
+        publish_spawn: bool,
+    ) -> Result<(TaskId, crate::cx::Cx, TaskSpawnEffects), SpawnError> {
         // Create the TaskRecord. A native completion's finalizer inherits
         // the timestamp sampled before entering the runtime-state lock.
         let now = self.current_runtime_time();
@@ -6184,58 +6229,54 @@ impl RuntimeState {
             return Err(SpawnError::RegionNotFound(region));
         }
 
-        // Create the task's capability context
+        // Create the task's capability context in a single shot (no chained
+        // Arc::make_mut or RwLock::write calls, lazy observability/obligation
+        // handles, inline Lamport clock on default mode).
         let entropy = crate::util::entropy::fork_contained(&self.entropy_source, task_id);
         let observability = self
             .observability
             .as_ref()
             .map(|obs| obs.for_task(region, task_id));
         let parent_causality = caller_cx.task_causality_snapshot();
-        let logical_clock = self.build_task_logical_clock(task_id, parent_causality.as_ref());
-        let cx = crate::cx::Cx::new_with_drivers_and_clock(
-            region,
-            task_id,
-            budget,
-            observability,
-            self.io_driver_handle(),
-            None,
-            self.timer_driver_handle(),
-            Some(entropy),
-            logical_clock,
-        )
-        .with_task_causality_runtime(self.task_causality_runtime())
-        .with_blocking_pool_handle(self.blocking_pool_handle())
-        .with_spawn_gateway(self.spawn_gateway.clone())
-        .with_pending_spawn_counter(
-            regions
-                .resolve_ref(&self.regions)
-                .get(region.arena_index())
-                .map(crate::record::RegionRecord::pending_spawn_handle),
-        )
-        .with_obligation_gateway(
-            self.obligation_gateway.clone(),
-            regions
-                .resolve_ref(&self.regions)
-                .get(region.arena_index())
-                .map(crate::record::RegionRecord::pending_obligation_post_handle),
-        );
-        let cx = self.with_task_pressure(cx);
-        let cx = cx.with_obligation_admission(
-            regions
-                .resolve_ref(&self.regions)
-                .get(region.arena_index())
-                .map(|record| record.obligation_admission_handle_for_task(task_id, cleanup_task)),
-        );
-        cx.set_trace_buffer(self.trace_handle());
-        cx.set_loser_drain_history_handle(self.loser_drain_history_handle());
-        // Cleanup (async finalizer) tasks keep their masked legacy deadline
-        // handling; only work tasks get the deadline timer.
-        if cleanup_task {
-            cx.inner.write().budget_deadline_exempt = true;
+        let logical_clock = if !self.task_causality
+            && matches!(self.logical_clock_mode, LogicalClockMode::Lamport)
+        {
+            crate::cx::cx::TaskLogicalClock::inline_lamport()
         } else {
-            cx.arm_budget_deadline();
-        }
-        let cx_weak = std::sync::Arc::downgrade(&cx.inner);
+            crate::cx::cx::TaskLogicalClock::shared(
+                self.build_task_logical_clock(task_id, parent_causality.as_ref()),
+            )
+        };
+        let region_ref = regions.resolve_ref(&self.regions).get(region.arena_index());
+        let cx = crate::cx::Cx::new_runtime_task(crate::cx::cx::RuntimeTaskCxParams {
+            region,
+            task: task_id,
+            budget,
+            cleanup_task,
+            runtime_mask: crate::cx::cap::CapMask::all(),
+            runnable_publication: crate::types::task_context::RunnablePublication::Published,
+            retirement_barrier: None,
+            caller_owned_poll_quota: false,
+            spawn_fallback_region: None,
+            spawn_fallback_permitted: true,
+            observability,
+            trace: Some(self.trace_handle()),
+            loser_drain_history: Some(self.loser_drain_history_handle()),
+            io_driver: self.io_driver_handle(),
+            timer_driver: self.timer_driver_handle(),
+            blocking_pool: self.blocking_pool_handle(),
+            entropy,
+            logical_clock,
+            task_causality_runtime: self.task_causality_runtime(),
+            pressure: self.task_pressure.clone(),
+            spawn_gateway: self.spawn_gateway.clone(),
+            pending_spawns: region_ref.map(crate::record::RegionRecord::pending_spawn_handle),
+            obligation_gateway: self.obligation_gateway.clone(),
+            obligation_admission: region_ref
+                .map(|record| record.lazy_obligation_admission_for_task(task_id, cleanup_task)),
+            pending_obligation_posts: region_ref
+                .map(crate::record::RegionRecord::pending_obligation_post_handle),
+        });
 
         // Link the shared state to the TaskRecord in the minting table.
         tasks
@@ -6265,11 +6306,7 @@ impl RuntimeState {
             TaskSpawnEffects::unregistered()
         };
 
-        // Create the inseparable terminal-publication capability and handle.
-        let (result_tx, handle) =
-            crate::runtime::task_handle::task_handle_channel::<T>(task_id, cx_weak);
-
-        Ok((task_id, handle, cx, result_tx, spawn_effects))
+        Ok((task_id, cx, spawn_effects))
     }
 
     /// Creates a task and stores its future for polling.
@@ -6723,81 +6760,56 @@ impl RuntimeState {
             .observability
             .as_ref()
             .map(|obs| obs.for_task(region, task_id));
-        let logical_clock = self.build_task_logical_clock(
-            task_id,
-            inherited
-                .as_ref()
-                .and_then(|handles| handles.task_causality()),
-        );
-        let cx = crate::cx::Cx::new_with_drivers_and_clock(
+        let logical_clock = if !self.task_causality
+            && matches!(self.logical_clock_mode, LogicalClockMode::Lamport)
+        {
+            crate::cx::cx::TaskLogicalClock::inline_lamport()
+        } else {
+            crate::cx::cx::TaskLogicalClock::shared(self.build_task_logical_clock(
+                task_id,
+                inherited
+                    .as_ref()
+                    .and_then(|handles| handles.task_causality()),
+            ))
+        };
+        let region_ref = regions.resolve_ref(&self.regions).get(region.arena_index());
+        let mut cx = crate::cx::Cx::new_runtime_task(crate::cx::cx::RuntimeTaskCxParams {
             region,
-            task_id,
+            task: task_id,
             budget,
+            cleanup_task: false,
+            runtime_mask,
+            runnable_publication: crate::types::task_context::RunnablePublication::Unpublished,
+            retirement_barrier: retirement_barrier.clone(),
+            caller_owned_poll_quota: slot.is_some_and(AdmittedTaskSlot::caller_owned_poll_quota),
+            spawn_fallback_region: spawn_fallback,
+            spawn_fallback_permitted,
             observability,
-            self.io_driver_handle(),
-            None,
-            self.timer_driver_handle(),
-            Some(entropy),
+            trace: Some(self.trace_handle()),
+            loser_drain_history: Some(self.loser_drain_history_handle()),
+            io_driver: self.io_driver_handle(),
+            timer_driver: self.timer_driver_handle(),
+            blocking_pool: self.blocking_pool_handle(),
+            entropy,
             logical_clock,
-        )
-        .with_task_causality_runtime(self.task_causality_runtime())
-        .with_blocking_pool_handle(self.blocking_pool_handle())
-        .with_spawn_gateway(self.spawn_gateway.clone())
-        .with_pending_spawn_counter(
-            regions
-                .resolve_ref(&self.regions)
-                .get(region.arena_index())
-                .map(crate::record::RegionRecord::pending_spawn_handle),
-        )
-        .with_obligation_gateway(
-            self.obligation_gateway.clone(),
-            regions
-                .resolve_ref(&self.regions)
-                .get(region.arena_index())
+            task_causality_runtime: self.task_causality_runtime(),
+            pressure: self.task_pressure.clone(),
+            spawn_gateway: self.spawn_gateway.clone(),
+            pending_spawns: region_ref.map(crate::record::RegionRecord::pending_spawn_handle),
+            obligation_gateway: self.obligation_gateway.clone(),
+            obligation_admission: region_ref
+                .map(|record| record.lazy_obligation_admission(task_id)),
+            pending_obligation_posts: region_ref
                 .map(crate::record::RegionRecord::pending_obligation_post_handle),
-        );
-        let cx = self.with_task_pressure(cx);
-        // Mailbox admission is visible in RuntimeState before its caller can
-        // publish the first scheduler lane. Cancellation mutates this Cx while
-        // the gate is false but delegates lane/Waker publication to the
-        // AdmissionPublication handoff.
-        let mut cx = cx.with_obligation_admission(
-            regions
-                .resolve_ref(&self.regions)
-                .get(region.arena_index())
-                .map(|record| record.obligation_admission_handle(task_id)),
-        );
+        });
         if let Some(inherited) = inherited {
             cx.adopt_inherited_handles(inherited);
         }
-        // A sealed region's task can keep its context past the region; its
-        // spawns then go to the fallback (br-asupersync-k27oxe).
-        if spawn_fallback.is_some() {
-            cx.set_spawn_fallback_region(spawn_fallback);
-        }
-        cx.set_spawn_fallback_permitted(spawn_fallback_permitted);
-        // The scheduler must install the inherited authority for the entire
-        // task lifetime, including factory construction and panic cleanup.
-        cx.runtime_mask = runtime_mask;
         if let Some(barrier) = &retirement_barrier {
             // Admission can retire before the lazy factory ever runs. Attach
             // its clock now so even that terminal join witnesses retirement.
             barrier.attach_task_causality(&cx);
         }
-        {
-            // This context is still private to admission. Install the join
-            // barrier before publishing it in the task record: retirement may
-            // precede the lazy factory's first poll (br-asupersync-yhueis).
-            let mut inner = cx.inner.write();
-            inner.runnable_publication =
-                crate::types::task_context::RunnablePublication::Unpublished;
-            inner.retirement_barrier = retirement_barrier;
-            inner.caller_owned_poll_quota =
-                slot.is_some_and(AdmittedTaskSlot::caller_owned_poll_quota);
-        }
-        cx.set_trace_buffer(self.trace_handle());
-        cx.set_loser_drain_history_handle(self.loser_drain_history_handle());
-        cx.arm_budget_deadline();
         tasks
             .resolve(&mut self.tasks)
             .update_task(task_id, |record| {
@@ -7317,11 +7329,24 @@ impl RuntimeState {
                 task.set_task_id(task_id);
                 task
             }
+            crate::runtime::spawn_mailbox::SpawnPayload::JoinTask {
+                mut task,
+                cancel_lease,
+            } => {
+                task.set_task_id(task_id);
+                // Admitted successfully: the stored task now owns completion,
+                // so release the unadmitted-cancel producer lease.
+                drop(cancel_lease);
+                task
+            }
             crate::runtime::spawn_mailbox::SpawnPayload::Factory(factory) => {
                 StoredTask::new_with_id(
                     crate::runtime::spawn_mailbox::LazyFactoryTask::new(factory, cx.clone()),
                     task_id,
                 )
+            }
+            crate::runtime::spawn_mailbox::SpawnPayload::Admittable(task) => {
+                task.into_stored_task(cx.clone(), task_id)
             }
         };
         tasks
@@ -13891,6 +13916,7 @@ impl RuntimeState {
     }
 
     /// `cx` with the runtime's task pressure handle, when sampling runs.
+    #[allow(dead_code)]
     fn with_task_pressure(&self, cx: crate::cx::Cx) -> crate::cx::Cx {
         match &self.task_pressure {
             Some(pressure) => cx.with_pressure(Arc::clone(pressure)),

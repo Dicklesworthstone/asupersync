@@ -8679,47 +8679,36 @@ impl RuntimeInner {
     {
         self.check_unscoped_spawn_authority()?;
         let spawn_guard = self.spawn_liveness_guard()?;
-        let join_state = Arc::new(Mutex::new(JoinState::new()));
-        let task_producer = JoinProducer::new(Arc::clone(&join_state));
-
-        let wrapped = async move {
-            // Ensure panics in the spawned task don't take down a worker thread. If the join
-            // handle is awaited, we re-raise the original panic payload on the awaiter. The
-            // task record still gets the Panicked outcome (metrics, capture, region close).
-            let result = CatchUnwind { inner: future }.await;
-            let outcome = handle_spawn_outcome(&result);
-            task_producer.complete(result);
-            outcome
-        };
-
         // Mailbox admission mode (br-asupersync-dx-core-api-v2-u1z5hn.1.3):
         // reserve the root region's pending-spawn credit, then enqueue the
         // erased request without touching the RuntimeState lock. Scheduler
         // workers admit at dispatch time; cancel-before-admission resolves
-        // the join handle through the cancel slot (this JoinHandle models
-        // cancellation as a panic payload on the awaiter, matching the
-        // existing dropped-before-completion semantics).
+        // the join handle through the inline JoinCancelLease (backed directly
+        // by the existing `Arc<Mutex<JoinState<T>>>`, avoiding an extra Box).
         if let Some(mailbox) = &self.spawn_mailbox {
+            let join_state = Arc::new(Mutex::new(JoinState::with_producers(2)));
+            let task_producer = JoinProducer::from_reserved(Arc::clone(&join_state));
+            let cancel_lease = crate::runtime::spawn_mailbox::JoinCancelLease::new(
+                Arc::clone(&join_state) as Arc<dyn crate::runtime::spawn_mailbox::JoinCancelTarget>,
+            );
+            let wrapped = async move {
+                let result = CatchUnwind { inner: future }.await;
+                let outcome = handle_spawn_outcome(&result);
+                task_producer.complete(result);
+                outcome
+            };
             let reservation = self
                 .root_pending_spawns
                 .as_ref()
                 .map(|counter| counter.reserve());
-            let cancel_producer = JoinProducer::new(Arc::clone(&join_state));
             let provisional = mailbox.allocate_task_id();
-            let mut request = crate::runtime::spawn_mailbox::SpawnRequest::new(
+            let mut request = crate::runtime::spawn_mailbox::SpawnRequest::new_join_task(
                 provisional,
                 self.root_region,
                 Budget::new(),
                 crate::runtime::stored_task::StoredTask::new_with_id(wrapped, provisional),
-            )
-            .with_unadmitted_cancel(Box::new(move |reason| {
-                // Keep admission cancellation distinct from generic runtime
-                // shutdown for the checked join path. The callback owns its
-                // own producer lease so dropping the stored task first cannot
-                // race a less-specific shutdown result ahead of this reason.
-                // Legacy joins still receive their established panic payload.
-                cancel_producer.cancel(reason);
-            }));
+                cancel_lease,
+            );
             if let Some(reservation) = reservation {
                 request = request.with_pending_reservation(reservation);
             }
@@ -8732,6 +8721,18 @@ impl RuntimeInner {
             drop(spawn_guard);
             return Ok(JoinHandle::new(join_state));
         }
+
+        let join_state = Arc::new(Mutex::new(JoinState::with_producers(1)));
+        let task_producer = JoinProducer::from_reserved(Arc::clone(&join_state));
+        let wrapped = async move {
+            // Ensure panics in the spawned task don't take down a worker thread. If the join
+            // handle is awaited, we re-raise the original panic payload on the awaiter. The
+            // task record still gets the Panicked outcome (metrics, capture, region close).
+            let result = CatchUnwind { inner: future }.await;
+            let outcome = handle_spawn_outcome(&result);
+            task_producer.complete(result);
+            outcome
+        };
 
         let dispatch_table = self.scheduler.dispatch_task_table();
         let (task_id, spawn_effects) = {
@@ -8755,15 +8756,14 @@ impl RuntimeInner {
             // state-task wrapper would record Ok for the panic `wrapped`
             // already caught; its TaskHandle here was always discarded.
             let system_cx = crate::runtime::RuntimeState::unread_caller_cx();
-            let (task_id, _handle, _cx, _result_tx, spawn_effects) = guard
-                .create_task_infrastructure_in::<()>(
-                    system_cx,
-                    self.root_region,
-                    Budget::new(),
-                    false,
-                    &mut target,
-                    &crate::runtime::state::AdmissionRegionTarget::Embedded,
-                )?;
+            let (task_id, _cx, spawn_effects) = guard.create_task_record_in(
+                system_cx,
+                self.root_region,
+                Budget::new(),
+                false,
+                &mut target,
+                &crate::runtime::state::AdmissionRegionTarget::Embedded,
+            )?;
             guard.store_spawned_task_in(
                 &mut target,
                 task_id,
@@ -8813,15 +8813,14 @@ impl RuntimeInner {
             );
 
             let system_cx = crate::runtime::RuntimeState::unread_caller_cx();
-            let (task_id, _handle, cx, _result_tx, spawn_effects) = guard
-                .create_task_infrastructure_in::<()>(
-                    system_cx,
-                    self.root_region,
-                    Budget::new(),
-                    false,
-                    &mut target,
-                    &crate::runtime::state::AdmissionRegionTarget::Embedded,
-                )?;
+            let (task_id, cx, spawn_effects) = guard.create_task_record_in(
+                system_cx,
+                self.root_region,
+                Budget::new(),
+                false,
+                &mut target,
+                &crate::runtime::state::AdmissionRegionTarget::Embedded,
+            )?;
 
             let wrapped = async move {
                 // Both factory construction and future polling are inside the
@@ -9127,16 +9126,63 @@ struct JoinState<T> {
 
 impl<T> JoinState<T> {
     fn new() -> Self {
+        Self::with_producers(0)
+    }
+
+    fn with_producers(producers: usize) -> Self {
         Self {
             result: None,
             cancel_reason: None,
             waker: None,
-            producers: 0,
+            producers,
         }
     }
 
     fn is_terminal(&self) -> bool {
         self.result.is_some() || self.cancel_reason.is_some()
+    }
+}
+
+impl<T: Send + 'static> crate::runtime::spawn_mailbox::JoinCancelTarget for Mutex<JoinState<T>> {
+    fn cancel_unadmitted(&self, reason: crate::types::CancelReason) {
+        let waker = {
+            let mut guard = lock_state(self);
+            let published = guard.result.is_none() && guard.cancel_reason.is_none();
+            if published {
+                let legacy_payload = format!("spawn cancelled before admission: {reason}");
+                guard.cancel_reason = Some(reason);
+                guard.result = Some(Err(Box::new(legacy_payload)));
+            }
+            debug_assert!(guard.producers > 0, "join producer count underflow");
+            guard.producers = guard
+                .producers
+                .checked_sub(1)
+                .expect("runtime join producer count underflow");
+            if published { guard.waker.take() } else { None }
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    fn release_producer_lease(&self) {
+        let waker = {
+            let mut guard = lock_state(self);
+            debug_assert!(guard.producers > 0, "join producer count underflow");
+            guard.producers = guard
+                .producers
+                .checked_sub(1)
+                .expect("runtime join producer count underflow");
+            if guard.producers == 0 && guard.result.is_none() && guard.cancel_reason.is_none() {
+                guard.cancel_reason = Some(crate::types::CancelReason::shutdown());
+                guard.waker.take()
+            } else {
+                None
+            }
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
     }
 }
 
@@ -9309,6 +9355,14 @@ struct JoinProducer<T> {
 }
 
 impl<T> JoinProducer<T> {
+    fn from_reserved(state: Arc<Mutex<JoinState<T>>>) -> Self {
+        Self {
+            state,
+            active: true,
+        }
+    }
+
+    #[allow(dead_code)]
     fn new(state: Arc<Mutex<JoinState<T>>>) -> Self {
         {
             let mut guard = lock_state(&state);

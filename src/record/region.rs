@@ -625,6 +625,144 @@ pub(crate) struct ObligationAdmissionRetention {
     _inner: Arc<RwLock<RegionInner>>,
 }
 
+/// Shared region-level admission target owned once per [`RegionRecord`] so
+/// tasks do not eagerly allocate a per-task `Arc<ObligationAdmissionHandle>` or
+/// perform two `Arc::downgrade`s unless they actually create an obligation.
+#[derive(Debug)]
+pub(crate) struct RegionObligationTarget {
+    state: Weak<AtomicRegionState>,
+    inner: Weak<RwLock<RegionInner>>,
+    region: RegionId,
+}
+
+impl RegionObligationTarget {
+    fn new(
+        state: &Arc<AtomicRegionState>,
+        inner: &Arc<RwLock<RegionInner>>,
+        region: RegionId,
+    ) -> Self {
+        Self {
+            state: Arc::downgrade(state),
+            inner: Arc::downgrade(inner),
+            region,
+        }
+    }
+
+    fn make_handle(&self, holder: TaskId, cleanup_task: bool) -> ObligationAdmissionHandle {
+        ObligationAdmissionHandle {
+            state: self.state.clone(),
+            inner: self.inner.clone(),
+            holder,
+            region: self.region,
+            live: AtomicBool::new(true),
+            cleanup_task,
+        }
+    }
+}
+
+/// Inline per-task obligation admission state stored inside `CxHandles`.
+///
+/// Tasks that never reserve an obligation avoid both the per-task
+/// `Arc<ObligationAdmissionHandle>` allocation and the region write-lock
+/// acquisition during task retirement. Tasks that do reserve an obligation
+/// materialize an `Arc<ObligationAdmissionHandle>` lazily and synchronize
+/// revocation with `SeqCst` store/load ordering.
+#[derive(Debug)]
+pub(crate) struct LazyObligationAdmission {
+    target: Option<Arc<RegionObligationTarget>>,
+    holder: TaskId,
+    cleanup_task: bool,
+    live: AtomicBool,
+    materialized: std::sync::OnceLock<Arc<ObligationAdmissionHandle>>,
+}
+
+impl Clone for LazyObligationAdmission {
+    fn clone(&self) -> Self {
+        let materialized = std::sync::OnceLock::new();
+        if let Some(handle) = self.materialized.get() {
+            let _ = materialized.set(Arc::clone(handle));
+        }
+        Self {
+            target: self.target.clone(),
+            holder: self.holder,
+            cleanup_task: self.cleanup_task,
+            live: AtomicBool::new(self.live.load(Ordering::Acquire)),
+            materialized,
+        }
+    }
+}
+
+impl LazyObligationAdmission {
+    #[inline]
+    pub(crate) fn new(
+        target: Arc<RegionObligationTarget>,
+        holder: TaskId,
+        cleanup_task: bool,
+    ) -> Self {
+        Self {
+            target: Some(target),
+            holder,
+            cleanup_task,
+            live: AtomicBool::new(true),
+            materialized: std::sync::OnceLock::new(),
+        }
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn from_handle(handle: Arc<ObligationAdmissionHandle>) -> Self {
+        let holder = handle.holder();
+        let cleanup_task = handle.cleanup_task;
+        let live = handle.is_live();
+        let materialized = std::sync::OnceLock::new();
+        let _ = materialized.set(handle);
+        Self {
+            target: None,
+            holder,
+            cleanup_task,
+            live: AtomicBool::new(live),
+            materialized,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn revoke(&self) {
+        self.live.store(false, Ordering::SeqCst);
+        if let Some(handle) = self.materialized.get() {
+            handle.revoke();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_live(&self) -> bool {
+        if !self.live.load(Ordering::Acquire) {
+            return false;
+        }
+        self.materialized
+            .get()
+            .is_none_or(|handle| handle.is_live())
+    }
+
+    #[inline]
+    pub(crate) fn materialize(&self) -> Option<&Arc<ObligationAdmissionHandle>> {
+        if !self.live.load(Ordering::SeqCst) {
+            return None;
+        }
+        let handle = self.materialized.get_or_init(|| {
+            let target = self
+                .target
+                .as_ref()
+                .expect("unmaterialized LazyObligationAdmission carries a RegionObligationTarget");
+            Arc::new(target.make_handle(self.holder, self.cleanup_task))
+        });
+        if !self.live.load(Ordering::SeqCst) {
+            handle.revoke();
+            return None;
+        }
+        Some(handle)
+    }
+}
+
 /// A task-generation capability over the region's actual admission lock.
 /// Weak references avoid retaining region heaps/finalizers through a task Cx.
 #[derive(Debug)]
@@ -1022,6 +1160,9 @@ pub struct RegionRecord {
     /// The same increment-before-visibility shape as `pending_spawns`, so
     /// drain gating sees a reservation between its post and its application.
     pending_obligation_posts: Arc<PendingSpawnCounter>,
+    /// Shared target reused by every task's lazy obligation-admission state in
+    /// this region.
+    obligation_target: Arc<RegionObligationTarget>,
     /// A sealed region closes itself, without cancelling anything, once it
     /// has no tasks, children, pending spawns or pending obligation posts.
     /// Its own tasks may still spawn into it while it is open. Race branches
@@ -1121,6 +1262,26 @@ impl RegionRecord {
             "region created"
         );
 
+        let state = Arc::new(AtomicRegionState::new(RegionState::Open));
+        let inner = Arc::new(RwLock::new(RegionInner {
+            budget,
+            capability_budget,
+            children: Membership::default(),
+            tasks: TaskMembership::default(),
+            cancel_reason: None,
+            close_outcome: None,
+            cleanup_outcome: None,
+            descendant_panic: None,
+            limits: RegionLimits::UNLIMITED,
+            pending_obligations: 0,
+            unapplied_obligations: 0,
+            obligation_handles_live: true,
+            heap: RegionHeap::new(),
+            heap_retirement: None,
+            heap_retirement_started: false,
+        }));
+        let obligation_target = Arc::new(RegionObligationTarget::new(&state, &inner, id));
+
         Self {
             id,
             parent,
@@ -1131,28 +1292,13 @@ impl RegionRecord {
             })),
             close_receipt: Arc::new(crate::sync::pl::Mutex::new(None)),
             shutdown_budget: Arc::new(RwLock::new(None)),
-            state: Arc::new(AtomicRegionState::new(RegionState::Open)),
+            state,
             finalizers: RwLock::new(FinalizerStack::new()),
-            inner: Arc::new(RwLock::new(RegionInner {
-                budget,
-                capability_budget,
-                children: Membership::default(),
-                tasks: TaskMembership::default(),
-                cancel_reason: None,
-                close_outcome: None,
-                cleanup_outcome: None,
-                descendant_panic: None,
-                limits: RegionLimits::UNLIMITED,
-                pending_obligations: 0,
-                unapplied_obligations: 0,
-                obligation_handles_live: true,
-                heap: RegionHeap::new(),
-                heap_retirement: None,
-                heap_retirement_started: false,
-            })),
+            inner,
             double_resolve_count: AtomicU64::new(0),
             pending_spawns: Arc::new(PendingSpawnCounter::new()),
             pending_obligation_posts: Arc::new(PendingSpawnCounter::new()),
+            obligation_target,
             sealed: AtomicBool::new(false),
             spawn_fallback: std::sync::OnceLock::new(),
             spawn_fallback_permitted: AtomicBool::new(true),
@@ -1277,6 +1423,7 @@ impl RegionRecord {
         inspect(inner.pending_obligations, inner.unapplied_obligations)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn obligation_admission_handle(
         &self,
         holder: TaskId,
@@ -1284,19 +1431,30 @@ impl RegionRecord {
         self.obligation_admission_handle_for_task(holder, false)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn obligation_admission_handle_for_task(
         &self,
         holder: TaskId,
         cleanup_task: bool,
     ) -> Arc<ObligationAdmissionHandle> {
-        Arc::new(ObligationAdmissionHandle {
-            state: Arc::downgrade(&self.state),
-            inner: Arc::downgrade(&self.inner),
-            holder,
-            region: self.id,
-            live: AtomicBool::new(true),
-            cleanup_task,
-        })
+        Arc::new(self.obligation_target.make_handle(holder, cleanup_task))
+    }
+
+    #[inline]
+    pub(crate) fn lazy_obligation_admission(
+        &self,
+        holder: TaskId,
+    ) -> LazyObligationAdmission {
+        self.lazy_obligation_admission_for_task(holder, false)
+    }
+
+    #[inline]
+    pub(crate) fn lazy_obligation_admission_for_task(
+        &self,
+        holder: TaskId,
+        cleanup_task: bool,
+    ) -> LazyObligationAdmission {
+        LazyObligationAdmission::new(Arc::clone(&self.obligation_target), holder, cleanup_task)
     }
 
     pub(crate) fn revoke_obligation_handles(&self) {

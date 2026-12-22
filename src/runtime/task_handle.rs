@@ -77,14 +77,22 @@ impl RetirementBarrier {
 
     /// A task with no record to retire (admission denial / standalone handle):
     /// terminal results surface immediately.
+    ///
+    /// Already-open barriers are immutable across `is_open`, `observe_*`,
+    /// `register_and_is_open`, and `clear_waker`, so all callers share a
+    /// single static allocation.
     pub(crate) fn open_now() -> Arc<Self> {
-        Arc::new(Self {
-            open: AtomicBool::new(true),
-            shutdown: AtomicBool::new(false),
-            closed_error: OnceLock::new(),
-            waker: Mutex::new(None),
-            causality: OnceLock::new(),
-        })
+        static SHARED_OPEN: std::sync::LazyLock<Arc<RetirementBarrier>> =
+            std::sync::LazyLock::new(|| {
+                Arc::new(RetirementBarrier {
+                    open: AtomicBool::new(true),
+                    shutdown: AtomicBool::new(false),
+                    closed_error: OnceLock::new(),
+                    waker: Mutex::new(None),
+                    causality: OnceLock::new(),
+                })
+            });
+        Arc::clone(&SHARED_OPEN)
     }
 
     /// Installs the admitted task's clock before its context is published.
@@ -657,6 +665,15 @@ pub(crate) fn publish_terminal_result<T>(
 /// assert_eq!(result, 42);
 /// ```
 #[derive(Debug)]
+enum HandleCancelReason {
+    /// Shares the inline `RwLock<Option<CancelReason>>` inside `self.admitted`
+    /// without allocating a separate `Arc<RwLock<_>>`.
+    AdmittedSlot,
+    /// Standalone or post-publication handle with its own inline cache.
+    Local(RwLock<Option<CancelReason>>),
+}
+
+#[derive(Debug)]
 pub struct TaskHandle<T> {
     /// The ID of the spawned task.
     task_id: TaskId,
@@ -671,7 +688,7 @@ pub struct TaskHandle<T> {
     admitted: Option<Arc<crate::runtime::spawn_mailbox::AdmittedTaskSlot>>,
     /// Strongest cancellation reason requested through this handle. This
     /// outlives the task context so a closed join channel retains attribution.
-    requested_cancel_reason: Arc<RwLock<Option<CancelReason>>>,
+    requested_cancel_reason: HandleCancelReason,
     /// Whether this handle already consumed a terminal join result.
     terminal_consumed: bool,
     /// Retirement barrier gating terminal-result visibility until the scheduler
@@ -731,10 +748,6 @@ fn apply_or_defer_cancel_reason(
         *cached = Some(reason.clone());
         true
     };
-    let strongest_requested = cached
-        .as_ref()
-        .expect("a cancellation cache contains its strongest reason")
-        .clone();
 
     let (task_id, inner, slot_gateway, admitted_slot) = if let Some(slot) = admitted {
         let Some(admitted) = slot.get().filter(|task| task.is_published()) else {
@@ -757,6 +770,10 @@ fn apply_or_defer_cancel_reason(
         };
         (fallback_task_id, inner, None, None)
     };
+    let strongest_requested = cached
+        .as_ref()
+        .expect("a cancellation cache contains its strongest reason")
+        .clone();
 
     // Checkpoints observe cancellation immediately, but the caller/Drop stack
     // must never snapshot or invoke Wakers. The runtime-owned command consumer
@@ -935,7 +952,7 @@ impl<T> TaskHandle<T> {
             receiver,
             inner,
             admitted: None,
-            requested_cancel_reason: Arc::new(RwLock::new(None)),
+            requested_cancel_reason: HandleCancelReason::Local(RwLock::new(None)),
             terminal_consumed: false,
             // Standalone public constructor: no runtime record to retire, so
             // the barrier is open and terminal results surface immediately.
@@ -955,7 +972,14 @@ impl<T> TaskHandle<T> {
         receiver: oneshot::Receiver<Result<T, JoinError>>,
         admitted: std::sync::Arc<crate::runtime::spawn_mailbox::AdmittedTaskSlot>,
     ) -> Self {
-        let requested_cancel_reason = admitted.pending_handle_cancel_reason();
+        let requested_cancel_reason = if admitted
+            .get()
+            .is_some_and(crate::runtime::spawn_mailbox::AdmittedTask::is_published)
+        {
+            HandleCancelReason::Local(RwLock::new(None))
+        } else {
+            HandleCancelReason::AdmittedSlot
+        };
         // Record-backed mailbox handles dynamically resolve the canonical
         // retirement barrier from `self.admitted` (populated either up front
         // via `with_retirement_barrier` or at admission via
@@ -974,6 +998,18 @@ impl<T> TaskHandle<T> {
             requested_cancel_reason,
             terminal_consumed: false,
             barrier,
+        }
+    }
+
+    #[inline]
+    fn requested_cancel_reason_lock(&self) -> &RwLock<Option<CancelReason>> {
+        match &self.requested_cancel_reason {
+            HandleCancelReason::AdmittedSlot => self
+                .admitted
+                .as_deref()
+                .expect("AdmittedSlot handle always retains its admission slot")
+                .pending_cancel_reason_lock(),
+            HandleCancelReason::Local(lock) => lock,
         }
     }
 
@@ -1074,7 +1110,7 @@ impl<T> TaskHandle<T> {
             receiver,
             inner,
             admitted: None,
-            requested_cancel_reason: Arc::new(RwLock::new(None)),
+            requested_cancel_reason: HandleCancelReason::Local(RwLock::new(None)),
             terminal_consumed: false,
             barrier,
         }
@@ -1117,6 +1153,14 @@ impl<T> TaskHandle<T> {
             .live_inner()
             .map_or_else(Weak::new, |arc| std::sync::Arc::downgrade(&arc));
         let barrier = std::sync::Arc::clone(self.active_barrier());
+        let requested_cancel_reason = match &self.requested_cancel_reason {
+            HandleCancelReason::AdmittedSlot => self
+                .admitted
+                .as_deref()
+                .expect("AdmittedSlot handle always retains its admission slot")
+                .pending_cancel_reason_lock(),
+            HandleCancelReason::Local(lock) => lock,
+        };
         let receiver = &mut self.receiver;
         let terminal_state = &mut self.terminal_consumed;
         JoinFuture {
@@ -1124,7 +1168,7 @@ impl<T> TaskHandle<T> {
             fallback_task_id: self.task_id,
             cx_inner,
             admitted: self.admitted.as_ref(),
-            requested_cancel_reason: self.requested_cancel_reason.as_ref(),
+            requested_cancel_reason,
             terminal_state,
             barrier,
             observer: cx,
@@ -1197,6 +1241,14 @@ impl<T> TaskHandle<T> {
             .live_inner()
             .map_or_else(Weak::new, |arc| std::sync::Arc::downgrade(&arc));
         let barrier = std::sync::Arc::clone(self.active_barrier());
+        let requested_cancel_reason = match &self.requested_cancel_reason {
+            HandleCancelReason::AdmittedSlot => self
+                .admitted
+                .as_deref()
+                .expect("AdmittedSlot handle always retains its admission slot")
+                .pending_cancel_reason_lock(),
+            HandleCancelReason::Local(lock) => lock,
+        };
         let receiver = &mut self.receiver;
         let terminal_state = &mut self.terminal_consumed;
         JoinFuture {
@@ -1204,7 +1256,7 @@ impl<T> TaskHandle<T> {
             fallback_task_id: self.task_id,
             cx_inner,
             admitted: self.admitted.as_ref(),
-            requested_cancel_reason: self.requested_cancel_reason.as_ref(),
+            requested_cancel_reason,
             terminal_state,
             barrier,
             observer: cx,
@@ -1240,7 +1292,7 @@ impl<T> TaskHandle<T> {
         match self.receiver.try_recv() {
             Ok(result) => {
                 self.terminal_consumed = true;
-                strengthen_cancelled_result(result, &self.requested_cancel_reason).map(Some)
+                strengthen_cancelled_result(result, self.requested_cancel_reason_lock()).map(Some)
             }
             Err(oneshot::TryRecvError::Empty) => Ok(None),
             Err(oneshot::TryRecvError::Closed) => {
@@ -1312,7 +1364,7 @@ impl<T> TaskHandle<T> {
                 self.terminal_consumed = true;
                 std::task::Poll::Ready(strengthen_cancelled_result(
                     result,
-                    &self.requested_cancel_reason,
+                    self.requested_cancel_reason_lock(),
                 ))
             }
             std::task::Poll::Ready(Err(oneshot::RecvError::Closed)) => {
@@ -1376,7 +1428,7 @@ impl<T> TaskHandle<T> {
             self.task_id,
             self.admitted.as_ref(),
             &self.inner,
-            &self.requested_cancel_reason,
+            self.requested_cancel_reason_lock(),
             &reason,
         );
     }
@@ -1386,7 +1438,7 @@ impl<T> TaskHandle<T> {
         let reason = self
             .live_inner()
             .and_then(|inner| inner.read().cancel_reason.clone())
-            .or_else(|| self.requested_cancel_reason.read().clone())
+            .or_else(|| self.requested_cancel_reason_lock().read().clone())
             .unwrap_or_else(|| CancelReason::user("join channel closed"));
         self.active_barrier().strengthen_shutdown_reason(reason)
     }

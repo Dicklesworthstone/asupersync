@@ -1,0 +1,11 @@
+[workspace]
+
+[package]
+name = "asupersync-audit101-runtime-comparator"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+asupersync = { path = "../../.." }
+tokio = { version = "=1.55.0", features = ["rt", "rt-multi-thread", "sync", "time"] }

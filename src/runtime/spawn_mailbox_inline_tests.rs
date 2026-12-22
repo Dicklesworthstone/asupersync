@@ -1092,7 +1092,7 @@ fn pending_cancel_reason_is_shared_within_and_isolated_between_slots() {
     assert!(
         reasons
             .iter()
-            .all(|reason| Arc::ptr_eq(reason, &reasons[0])),
+            .all(|reason| reason.same_cache(&reasons[0])),
         "same-slot initialization must converge on one reason cache"
     );
 
@@ -1107,7 +1107,7 @@ fn pending_cancel_reason_is_shared_within_and_isolated_between_slots() {
 
     let independent = Arc::new(AdmittedTaskSlot::new()).pending_cancel_reason();
     assert!(
-        !Arc::ptr_eq(&reasons[0], &independent),
+        !reasons[0].same_cache(&independent),
         "independent spawn slots must never share cancellation state"
     );
     assert!(independent.read().is_none());
@@ -1119,7 +1119,7 @@ fn pending_cancel_reason_is_shared_within_and_isolated_between_slots() {
     .expect("test identity publishes");
     let late_handle_reason = slot.pending_handle_cancel_reason();
     assert!(
-        !Arc::ptr_eq(&reasons[0], &late_handle_reason),
+        !reasons[0].same_cache(&late_handle_reason),
         "a handle built after runnable publication keeps independent attribution"
     );
     assert!(late_handle_reason.read().is_none());

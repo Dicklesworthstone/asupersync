@@ -1086,8 +1086,17 @@ impl TaskRecord {
         &mut self,
         reason: &CancelReason,
     ) -> CancellationEffects<HandleCancelUpdate> {
+        self.request_cancel_for_handle_owned(reason.clone())
+    }
+
+    /// Owned-reason counterpart to [`Self::request_cancel_for_handle`] that
+    /// avoids cloning `CancelReason` (and its `Option<String>` message).
+    pub(crate) fn request_cancel_for_handle_owned(
+        &mut self,
+        reason: CancelReason,
+    ) -> CancellationEffects<HandleCancelUpdate> {
         let budget = reason.cleanup_budget();
-        let effects = self.request_cancel_with_budget_and_publication(reason.clone(), budget);
+        let effects = self.request_cancel_with_budget_and_publication(reason, budget);
         let cleanup_priority = self.cleanup_budget().map(|budget| budget.priority);
         let ((newly_cancelled, changed, publication), wakes) = effects.into_parts();
         let route = cleanup_priority.and_then(|priority| {
