@@ -228,21 +228,7 @@ pub(crate) enum TaskLogicalClock {
 
 impl Clone for TaskLogicalClock {
     fn clone(&self) -> Self {
-        match self {
-            Self::InlineLamport { clock, promoted } => {
-                if let Some(handle) = promoted.get() {
-                    Self::Shared(handle.clone())
-                } else {
-                    Self::InlineLamport {
-                        clock: crate::trace::distributed::LamportClock::with_start(
-                            clock.now().raw(),
-                        ),
-                        promoted: std::sync::OnceLock::new(),
-                    }
-                }
-            }
-            Self::Shared(handle) => Self::Shared(handle.clone()),
-        }
+        Self::Shared(self.to_handle())
     }
 }
 
@@ -266,8 +252,10 @@ impl TaskLogicalClock {
             Self::InlineLamport { clock, promoted } => {
                 if let Some(handle) = promoted.get() {
                     handle.now()
+                } else if let Some(time) = clock.try_now_inline() {
+                    LogicalTime::Lamport(time)
                 } else {
-                    LogicalTime::Lamport(clock.now())
+                    self.to_handle().now()
                 }
             }
             Self::Shared(handle) => handle.now(),
@@ -280,8 +268,10 @@ impl TaskLogicalClock {
             Self::InlineLamport { clock, promoted } => {
                 if let Some(handle) = promoted.get() {
                     handle.tick()
+                } else if let Some(time) = clock.try_tick_inline() {
+                    LogicalTime::Lamport(time)
                 } else {
-                    LogicalTime::Lamport(clock.tick())
+                    self.to_handle().tick()
                 }
             }
             Self::Shared(handle) => handle.tick(),
@@ -294,8 +284,10 @@ impl TaskLogicalClock {
             Self::InlineLamport { clock, promoted } => {
                 if let Some(handle) = promoted.get() {
                     handle.tick_at(now)
+                } else if let Some(time) = clock.try_tick_inline() {
+                    LogicalTime::Lamport(time)
                 } else {
-                    LogicalTime::Lamport(clock.tick())
+                    self.to_handle().tick_at(now)
                 }
             }
             Self::Shared(handle) => handle.tick_at(now),
@@ -309,9 +301,15 @@ impl TaskLogicalClock {
                 if let Some(handle) = promoted.get() {
                     handle.receive(sender_time)
                 } else if let LogicalTime::Lamport(time) = sender_time {
-                    LogicalTime::Lamport(clock.receive(*time))
+                    if let Some(merged) = clock.try_receive_inline(*time) {
+                        LogicalTime::Lamport(merged)
+                    } else {
+                        self.to_handle().receive(sender_time)
+                    }
+                } else if let Some(ticked) = clock.try_tick_inline() {
+                    LogicalTime::Lamport(ticked)
                 } else {
-                    LogicalTime::Lamport(clock.tick())
+                    self.to_handle().receive(sender_time)
                 }
             }
             Self::Shared(handle) => handle.receive(sender_time),
@@ -323,8 +321,9 @@ impl TaskLogicalClock {
         match self {
             Self::InlineLamport { clock, promoted } => promoted
                 .get_or_init(|| {
+                    let final_raw = clock.take_and_seal_for_promotion();
                     LogicalClockHandle::Lamport(Arc::new(
-                        crate::trace::distributed::LamportClock::with_start(clock.now().raw()),
+                        crate::trace::distributed::LamportClock::with_start(final_raw),
                     ))
                 })
                 .clone(),
@@ -337,26 +336,40 @@ impl TaskLogicalClock {
 ///
 /// Unconfigured tasks avoid allocating a separate `Arc<RwLock<ObservabilityState>>`
 /// and avoid global `SpanId` atomic increments or write locks during spawn.
+/// When cloned via `Arc::make_mut`, the underlying `Arc<RwLock<ObservabilityState>>`
+/// is materialized once and shared across clones, preserving `ObservabilityState`
+/// sharing semantics while `derive_request_scope` continues to replace its copy.
 #[derive(Debug)]
 struct LazyObservability {
     region: RegionId,
     task: TaskId,
     initial_trace: Option<TraceBufferHandle>,
     initial_loser_drain_history: Option<LoserDrainHistoryHandle>,
-    state: std::sync::OnceLock<crate::sync::pl::RwLock<ObservabilityState>>,
+    span_id: std::sync::OnceLock<SpanId>,
+    parent_span_id: std::sync::OnceLock<SpanId>,
+    state: std::sync::OnceLock<Arc<crate::sync::pl::RwLock<ObservabilityState>>>,
 }
 
 impl Clone for LazyObservability {
     fn clone(&self) -> Self {
-        let state = std::sync::OnceLock::new();
-        if let Some(existing) = self.state.get() {
-            let _ = state.set(crate::sync::pl::RwLock::new(existing.read().clone()));
+        let shared = Arc::clone(self.get_or_init());
+        let span_id = std::sync::OnceLock::new();
+        if let Some(&id) = self.span_id.get() {
+            let _ = span_id.set(id);
         }
+        let parent_span_id = std::sync::OnceLock::new();
+        if let Some(&id) = self.parent_span_id.get() {
+            let _ = parent_span_id.set(id);
+        }
+        let state = std::sync::OnceLock::new();
+        let _ = state.set(shared);
         Self {
             region: self.region,
             task: self.task,
             initial_trace: self.initial_trace.clone(),
             initial_loser_drain_history: self.initial_loser_drain_history.clone(),
+            span_id,
+            parent_span_id,
             state,
         }
     }
@@ -371,8 +384,16 @@ impl LazyObservability {
         initial_trace: Option<TraceBufferHandle>,
         initial_loser_drain_history: Option<LoserDrainHistoryHandle>,
     ) -> Self {
+        let span_id = std::sync::OnceLock::new();
+        let parent_span_id = std::sync::OnceLock::new();
         let state = std::sync::OnceLock::new();
         if let Some(mut obs) = configured {
+            if let Some(id) = obs.context.span_id() {
+                let _ = span_id.set(id);
+            }
+            if let Some(pid) = obs.context.parent_span_id() {
+                let _ = parent_span_id.set(pid);
+            }
             if obs.trace.is_none() {
                 obs.trace.clone_from(&initial_trace);
             }
@@ -380,13 +401,15 @@ impl LazyObservability {
                 obs.loser_drain_history
                     .clone_from(&initial_loser_drain_history);
             }
-            let _ = state.set(crate::sync::pl::RwLock::new(obs));
+            let _ = state.set(Arc::new(crate::sync::pl::RwLock::new(obs)));
         }
         Self {
             region,
             task,
             initial_trace,
             initial_loser_drain_history,
+            span_id,
+            parent_span_id,
             state,
         }
     }
@@ -395,25 +418,56 @@ impl LazyObservability {
     fn from_state(region: RegionId, task: TaskId, obs: ObservabilityState) -> Self {
         let initial_trace = obs.trace.clone();
         let initial_loser_drain_history = obs.loser_drain_history.clone();
+        let span_id = std::sync::OnceLock::new();
+        if let Some(id) = obs.context.span_id() {
+            let _ = span_id.set(id);
+        }
+        let parent_span_id = std::sync::OnceLock::new();
+        if let Some(pid) = obs.context.parent_span_id() {
+            let _ = parent_span_id.set(pid);
+        }
         let state = std::sync::OnceLock::new();
-        let _ = state.set(crate::sync::pl::RwLock::new(obs));
+        let _ = state.set(Arc::new(crate::sync::pl::RwLock::new(obs)));
         Self {
             region,
             task,
             initial_trace,
             initial_loser_drain_history,
+            span_id,
+            parent_span_id,
             state,
         }
     }
 
     #[inline]
-    fn get_or_init(&self) -> &crate::sync::pl::RwLock<ObservabilityState> {
+    fn ensure_span_id(&self) -> SpanId {
+        if let Some(existing) = self.state.get()
+            && let Some(id) = existing.read().context.span_id()
+        {
+            return id;
+        }
+        *self.span_id.get_or_init(SpanId::new)
+    }
+
+    #[inline]
+    fn set_parent_span_id(&self, parent: SpanId) {
+        let _ = self.parent_span_id.set(parent);
+    }
+
+    #[inline]
+    fn get_or_init(&self) -> &Arc<crate::sync::pl::RwLock<ObservabilityState>> {
         self.state.get_or_init(|| {
-            let mut obs = ObservabilityState::new(self.region, self.task);
+            let span = *self.span_id.get_or_init(SpanId::new);
+            let mut obs = ObservabilityState::new_with_spans(
+                self.region,
+                self.task,
+                span,
+                self.parent_span_id.get().copied(),
+            );
             obs.trace.clone_from(&self.initial_trace);
             obs.loser_drain_history
                 .clone_from(&self.initial_loser_drain_history);
-            crate::sync::pl::RwLock::new(obs)
+            Arc::new(crate::sync::pl::RwLock::new(obs))
         })
     }
 
@@ -1039,11 +1093,19 @@ pub struct ObservabilityState {
 }
 
 impl ObservabilityState {
-    fn new(region: RegionId, task: TaskId) -> Self {
-        let context = DiagnosticContext::new()
+    fn new_with_spans(
+        region: RegionId,
+        task: TaskId,
+        span_id: SpanId,
+        parent_span_id: Option<SpanId>,
+    ) -> Self {
+        let mut context = DiagnosticContext::new()
             .with_task_id(task)
             .with_region_id(region)
-            .with_span_id(SpanId::new());
+            .with_span_id(span_id);
+        if let Some(parent) = parent_span_id {
+            context = context.with_parent_span_id(parent);
+        }
         Self {
             collector: None,
             context,
@@ -7706,6 +7768,12 @@ where
         if parent.handles.observability.has_materialized_state() {
             *self.handles.observability.get_or_init().write() =
                 parent.child_observability(region, task_id);
+        } else {
+            // Inherit the parent's span identity lazily without forcing the
+            // parent's full ObservabilityState to allocate on unconfigured tasks.
+            self.handles
+                .observability
+                .set_parent_span_id(parent.handles.observability.ensure_span_id());
         }
         // A user fork that panicked at admission was deferred (DeferredFork):
         // retry it now, on the task and before its code runs, where the panic

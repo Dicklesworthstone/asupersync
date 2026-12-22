@@ -1887,7 +1887,9 @@ mod managed_execution {
 
     pub(super) fn feature_enabled(feature: &AppFeatureFlagV1) -> bool {
         match feature {
-            AppFeatureFlagV1::NativeRuntime => cfg!(feature = "native-runtime"),
+            AppFeatureFlagV1::NativeRuntime => {
+                cfg!(all(feature = "native-runtime", not(target_arch = "wasm32")))
+            }
             AppFeatureFlagV1::WasmRuntime => cfg!(feature = "wasm-runtime"),
             AppFeatureFlagV1::BrowserIo => cfg!(feature = "browser-io"),
             AppFeatureFlagV1::BrowserTrace => cfg!(feature = "browser-trace"),

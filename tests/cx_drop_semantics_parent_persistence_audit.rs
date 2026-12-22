@@ -197,7 +197,8 @@ fn cx_inner_field_is_arc_rwlock_not_box_or_raw_pointer() {
     let body = &source[start..start + body_end];
 
     assert!(
-        body.contains("pub(crate) inner: Arc<parking_lot::RwLock<CxInner>>,"),
+        body.contains("pub(crate) inner: Arc<parking_lot::RwLock<CxInner>>,")
+            || body.contains("pub(crate) inner: Arc<crate::sync::pl::RwLock<CxInner>>,"),
         "REGRESSION: Cx.inner is no longer Arc<RwLock<CxInner>>. \
          Without the Arc, child drop could free CxInner \
          while a parent's reference still observes it — \
@@ -238,13 +239,12 @@ fn cx_clone_increments_all_three_arc_refcounts() {
 
     assert!(
         body.contains("inner: Arc::clone(&self.inner),")
-            && body.contains("observability: Arc::clone(&self.observability),")
-            && body.contains("handles: Arc::clone(&self.handles),"),
-        "REGRESSION: Cx::clone no longer Arc::clones one or \
-         more of the three Arc fields. A 'shallow clone' \
-         that copied the Arc pointer without incrementing \
-         the refcount would create a dangling reference \
-         when the original drops.",
+            && body.contains("handles: Arc::clone(&self.handles),")
+            && source.contains("state: std::sync::OnceLock<Arc<crate::sync::pl::RwLock<ObservabilityState>>>,"),
+        "REGRESSION: Cx::clone no longer Arc::clones inner/handles or \
+         LazyObservability no longer backs ObservabilityState with an Arc. \
+         A 'shallow clone' that copied pointers without incrementing \
+         refcounts would create dangling or diverged state across clones.",
     );
 }
 
@@ -460,9 +460,25 @@ fn no_unsafe_transmute_or_mem_forget_in_cx_drop_path() {
             "ManuallyDrop::new(",
         ];
         for pat in &suspect_unsafe {
+            let mut disallowed_lines = Vec::new();
+            for (idx, line) in source.lines().enumerate() {
+                if !line.contains(pat) {
+                    continue;
+                }
+                // Caught user-drop panic payloads (`Box<dyn Any + Send>`) are
+                // intentionally forgotten in `src/cx/cx.rs` to prevent a
+                // double-panic abort during containment; no other forget is allowed.
+                if *rel == "src/cx/cx.rs"
+                    && (*pat == "std::mem::forget(" || *pat == "mem::forget(")
+                    && line.trim() == "std::mem::forget(payload);"
+                {
+                    continue;
+                }
+                disallowed_lines.push(format!("line {}: {}", idx + 1, line.trim()));
+            }
             assert!(
-                !source.contains(pat),
-                "REGRESSION: {rel} now contains `{pat}` — a \
+                disallowed_lines.is_empty(),
+                "REGRESSION: {rel} contains disallowed `{pat}` at {disallowed_lines:?} — a \
                  path that could bypass Arc drop. The \
                  refcount-driven safety guarantee depends on \
                  normal Drop running. ManuallyDrop is the \

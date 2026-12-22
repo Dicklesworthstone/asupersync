@@ -1675,7 +1675,7 @@ fn handle_with_barrier(
         receiver: rx,
         inner,
         admitted: None,
-        requested_cancel_reason: std::sync::Arc::new(RwLock::new(None)),
+        requested_cancel_reason: HandleCancelReason::Local(RwLock::new(None)),
         terminal_consumed: false,
         barrier,
     }

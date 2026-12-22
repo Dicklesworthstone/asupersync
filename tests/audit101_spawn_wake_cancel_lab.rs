@@ -10,7 +10,8 @@ use asupersync::channel::mpsc;
 use asupersync::cx::Cx;
 use asupersync::lab::{LabConfig, LabRuntime};
 use asupersync::runtime::yield_now;
-use asupersync::types::{Budget, CancelReason};
+use asupersync::trace::distributed::LogicalTime;
+use asupersync::types::{Budget, CancelReason, SystemPressure};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -215,4 +216,111 @@ fn audit101_lab_replay_determinism_identical_across_runs() {
             "seed {seed}: deterministic lab replay diverged: {run1:?} vs {run2:?}"
         );
     }
+}
+
+#[test]
+fn bi2462_270_with_pressure_shares_clock_observability_and_obligation_admission() {
+    let mut lab = LabRuntime::new(LabConfig::new(270).max_steps(10_000));
+    let root = lab.state.create_root_region(Budget::INFINITE);
+    let verified = Arc::new(AtomicUsize::new(0));
+    let verified_bg = Arc::clone(&verified);
+
+    let (tid, _handle) = lab
+        .state
+        .create_task(root, Budget::INFINITE, async move {
+            let cx = Cx::current().expect("driver Cx::current");
+            // Force Arc::make_mut(&mut self.handles) BEFORE touching the
+            // lazy logical clock, observability state, or obligation admission.
+            let cx2 = cx.clone().with_pressure(Arc::new(SystemPressure::new()));
+
+            // 1. Inline Lamport clock must promote and share one Arc<LamportClock>
+            // across clones so ticks stay strictly monotonic instead of duplicating.
+            let raw = |t: LogicalTime| {
+                let LogicalTime::Lamport(lt) = t else {
+                    assert!(
+                        matches!(t, LogicalTime::Lamport(_)),
+                        "expected Lamport logical time, got {t:?}"
+                    );
+                    return 0;
+                };
+                lt.raw()
+            };
+            let t1 = raw(cx.logical_tick());
+            let t2 = raw(cx2.logical_tick());
+            let t3 = raw(cx.logical_tick());
+            assert!(
+                t1 < t2 && t2 < t3,
+                "cloned CxHandles split Lamport clock: t1={t1}, t2={t2}, t3={t3}"
+            );
+
+            // 2. Observability mutations on one handle must remain visible on its clone.
+            cx.set_request_id("req-shared-bi2462-270");
+            assert_eq!(
+                cx2.request_id().as_deref(),
+                Some("req-shared-bi2462-270"),
+                "cloned CxHandles split LazyObservability state"
+            );
+            assert_eq!(
+                cx.diagnostic_context().span_id(),
+                cx2.diagnostic_context().span_id(),
+                "cloned CxHandles diverged span_id"
+            );
+
+            // 3. Obligation admission must remain shared and cleanly tracked.
+            let (tx, mut rx) = mpsc::channel::<u64>(1);
+            let permit = tx.reserve(&cx2).await.expect("reserve via derived cx");
+            permit.send(42);
+            assert_eq!(rx.recv(&cx).await.expect("recv"), 42);
+
+            verified_bg.fetch_add(1, Ordering::Relaxed);
+        })
+        .expect("create task");
+
+    lab.scheduler.lock().schedule(tid, 0);
+    lab.run_until_quiescent();
+    assert_eq!(verified.load(Ordering::Relaxed), 1);
+    assert_eq!(lab.state.pending_obligation_count(), 0);
+    assert!(lab.check_invariants().is_empty());
+}
+
+#[test]
+fn bi2462_270_child_spawn_inherits_parent_span_id_from_untouched_parent() {
+    let mut lab = LabRuntime::new(LabConfig::new(2700).max_steps(10_000));
+    let root = lab.state.create_root_region(Budget::INFINITE);
+    let verified = Arc::new(AtomicUsize::new(0));
+    let verified_bg = Arc::clone(&verified);
+
+    let (tid, _handle) = lab
+        .state
+        .create_task(root, Budget::INFINITE, async move {
+            let cx = Cx::current().expect("driver Cx::current");
+            // Intentionally do NOT call cx.diagnostic_context() before spawning!
+            let mut child = cx
+                .spawn(move |child_cx| async move { child_cx.diagnostic_context() })
+                .expect("spawn child");
+            let child_diag = child.join(&cx).await.expect("join child");
+            let parent_diag = cx.diagnostic_context();
+            assert!(
+                parent_diag.span_id().is_some(),
+                "parent must have a span_id"
+            );
+            assert_eq!(
+                child_diag.parent_span_id(),
+                parent_diag.span_id(),
+                "child spawned from untouched parent lost parent_span_id linkage"
+            );
+            assert_ne!(
+                child_diag.span_id(),
+                parent_diag.span_id(),
+                "child must mint its own distinct span_id"
+            );
+            verified_bg.fetch_add(1, Ordering::Relaxed);
+        })
+        .expect("create task");
+
+    lab.scheduler.lock().schedule(tid, 0);
+    lab.run_until_quiescent();
+    assert_eq!(verified.load(Ordering::Relaxed), 1);
+    assert_eq!(lab.state.pending_obligation_count(), 0);
+    assert!(lab.check_invariants().is_empty());
 }

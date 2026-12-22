@@ -174,6 +174,79 @@ impl LamportClock {
             }
         }
     }
+
+    /// Sentinel stored in `counter` when an inline clock is promoted to a
+    /// shared `Arc<LamportClock>` so no concurrent inline tick/receive is lost.
+    const PROMOTED_SENTINEL: u64 = u64::MAX;
+
+    /// Reads the inline counter unless it has been sealed for promotion.
+    #[inline]
+    pub(crate) fn try_now_inline(&self) -> Option<LamportTime> {
+        let current = self.counter.load(Ordering::Acquire);
+        (current != Self::PROMOTED_SENTINEL).then_some(LamportTime(current))
+    }
+
+    /// Atomically ticks the inline counter unless it has been sealed for promotion.
+    #[inline]
+    pub(crate) fn try_tick_inline(&self) -> Option<LamportTime> {
+        let mut current = self.counter.load(Ordering::Acquire);
+        loop {
+            if current == Self::PROMOTED_SENTINEL {
+                return None;
+            }
+            let next = current
+                .checked_add(1)
+                .filter(|&v| v != Self::PROMOTED_SENTINEL)
+                .expect("Lamport clock overflowed while ticking");
+            match self.counter.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(LamportTime(next)),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    /// Atomically merges a received time unless the inline counter has been sealed.
+    #[inline]
+    pub(crate) fn try_receive_inline(&self, sender: LamportTime) -> Option<LamportTime> {
+        let mut current = self.counter.load(Ordering::Acquire);
+        loop {
+            if current == Self::PROMOTED_SENTINEL {
+                return None;
+            }
+            let next = current
+                .max(sender.raw())
+                .checked_add(1)
+                .filter(|&v| v != Self::PROMOTED_SENTINEL)
+                .expect("Lamport clock overflowed while merging a received time");
+            match self.counter.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(LamportTime(next)),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    /// Atomically seals this inline counter and returns its final logical value
+    /// for publication in a shared `Arc<LamportClock>`.
+    #[inline]
+    pub(crate) fn take_and_seal_for_promotion(&self) -> u64 {
+        let value = self.counter.swap(Self::PROMOTED_SENTINEL, Ordering::AcqRel);
+        debug_assert_ne!(
+            value,
+            Self::PROMOTED_SENTINEL,
+            "inline Lamport clock promoted more than once"
+        );
+        value
+    }
 }
 
 impl fmt::Debug for LamportClock {

@@ -135,9 +135,6 @@ compile_error!(
 ))]
 compile_error!("wasm32 builds must select exactly one canonical browser profile feature.");
 
-#[cfg(all(target_arch = "wasm32", feature = "native-runtime"))]
-compile_error!("feature `native-runtime` is forbidden on wasm32 browser builds.");
-
 #[cfg(all(
     target_arch = "wasm32",
     feature = "wasm-browser-minimal",

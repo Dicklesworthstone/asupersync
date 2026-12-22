@@ -50,43 +50,121 @@ fn run_cargo_check(args: &[&str], target_dir: &str) -> Output {
 }
 
 fn parse_feature_enables(manifest: &str, feature: &str) -> Vec<String> {
-    let mut in_features = false;
-    for line in manifest.lines() {
+    let enables = try_parse_feature_enables(manifest, feature);
+    assert!(
+        enables.is_some(),
+        "feature `{feature}` not found in [features]"
+    );
+    enables.unwrap_or_default()
+}
+
+fn feature_closure(manifest: &str, root: &str) -> std::collections::BTreeSet<String> {
+    let mut visited = std::collections::BTreeSet::new();
+    let mut stack = vec![root.to_string()];
+    while let Some(feat) = stack.pop() {
+        if !visited.insert(feat.clone()) {
+            continue;
+        }
+        if let Some(enables) = try_parse_feature_enables(manifest, &feat) {
+            for dep in enables {
+                if !dep.starts_with("dep:") && !dep.contains('/') {
+                    stack.push(dep);
+                }
+            }
+        }
+    }
+    visited
+}
+
+fn try_parse_feature_enables(manifest: &str, feature: &str) -> Option<Vec<String>> {
+    let features_section = manifest.split("[features]").nth(1)?;
+    let prefix = format!("{feature} =");
+    let mut lines = features_section.lines();
+    while let Some(line) = lines.next() {
         let trimmed = line.trim();
-        if trimmed.starts_with('[') {
-            in_features = trimmed == "[features]";
+        if trimmed.starts_with('[') && trimmed != "[features]" {
+            break;
+        }
+        if !trimmed.starts_with(&prefix) {
             continue;
         }
-        if !in_features || trimmed.is_empty() || trimmed.starts_with('#') {
+        let mut buf = trimmed[prefix.len()..].trim().to_string();
+        let start = buf.find('[')?;
+        while !buf[start..].contains(']') {
+            let next_line = lines.next()?;
+            let cleaned = next_line.split('#').next().unwrap_or("").trim();
+            buf.push(' ');
+            buf.push_str(cleaned);
+        }
+        let end = start + buf[start..].find(']')?;
+        let body = &buf[start + 1..end];
+        return Some(
+            body.split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(|item| item.trim_matches('"').to_string())
+                .collect(),
+        );
+    }
+    None
+}
+
+fn wasm32_compile_error_features(lib_rs: &str) -> Vec<String> {
+    // Extract every feature X guarded by:
+    //   #[cfg(all(target_arch = "wasm32", feature = "X"))]
+    //   compile_error!(...);
+    let mut forbidden = Vec::new();
+    let lines: Vec<&str> = lib_rs.lines().collect();
+    for i in 0..lines.len() {
+        let line = lines[i].trim();
+        if !line.starts_with("#[cfg(all(target_arch = \"wasm32\", feature = \"") {
             continue;
         }
-        let Some((name, rest)) = trimmed.split_once('=') else {
+        let Some(rest) = line.strip_prefix("#[cfg(all(target_arch = \"wasm32\", feature = \"")
+        else {
             continue;
         };
-        if name.trim() != feature {
+        let Some(end) = rest.find("\"))]").filter(|_| rest.ends_with("\"))]")) else {
             continue;
+        };
+        let feat = &rest[..end];
+        if lines
+            .get(i + 1)
+            .is_some_and(|next| next.trim().starts_with("compile_error!("))
+        {
+            forbidden.push(feat.to_string());
         }
-        let start = rest
-            .find('[')
-            .expect("feature enables must be a TOML array");
-        let end = rest[start..]
-            .find(']')
-            .expect("feature enable array must close on the same line");
-        let body = &rest[start + 1..start + end];
-        return body
-            .split(',')
-            .map(str::trim)
-            .filter(|item| !item.is_empty())
-            .map(|item| item.trim_matches('"').to_string())
-            .collect();
     }
-    panic!("feature `{feature}` not found in [features]");
+    forbidden
+}
+
+fn check_browser_profiles_transitive_closure(
+    manifest: &str,
+    lib_rs: &str,
+) -> Result<(), String> {
+    let forbidden = wasm32_compile_error_features(lib_rs);
+    if forbidden.is_empty() {
+        return Err("expected at least one wasm32 compile_error! feature guard in src/lib.rs".into());
+    }
+    for profile in WASM_PROFILES {
+        let closure = feature_closure(manifest, profile);
+        for feat in &forbidden {
+            if closure.contains(feat) {
+                return Err(format!(
+                    "{profile} transitively enables `{feat}`, which is forbidden on wasm32 by src/lib.rs"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[test]
 fn wasm_browser_profiles_include_runtime_core_and_forbid_native_runtime() {
     let manifest = std::fs::read_to_string(repo_root().join("Cargo.toml"))
         .expect("Cargo.toml must be readable");
+    let lib_rs = std::fs::read_to_string(repo_root().join("src/lib.rs"))
+        .expect("src/lib.rs must be readable");
     for profile in WASM_PROFILES {
         let enables = parse_feature_enables(&manifest, profile);
         assert!(
@@ -95,9 +173,30 @@ fn wasm_browser_profiles_include_runtime_core_and_forbid_native_runtime() {
         );
         assert!(
             !enables.iter().any(|name| name == "native-runtime"),
-            "{profile} must not enable native-runtime (forbidden on wasm32)"
+            "{profile} must not directly list native-runtime in its top-level browser profile feature list"
         );
     }
+    check_browser_profiles_transitive_closure(&manifest, &lib_rs)
+        .expect("browser profiles must not transitively enable any wasm32 compile_error! feature");
+
+    // Verify the closure actually traversed multi-line tables (`runtime-core` -> `full-runtime` -> `full-platform`).
+    let prod_closure = feature_closure(&manifest, "wasm-browser-prod");
+    assert!(
+        prod_closure.contains("full-platform"),
+        "expected multi-line closure traversal to reach full-platform from wasm-browser-prod"
+    );
+
+    // Negative control: a planted indirect edge (`full-platform` -> `io-uring`) must fail.
+    let poisoned = manifest.replacen(
+        "full-platform = [",
+        "full-platform = [\"io-uring\", ",
+        1,
+    );
+    assert!(
+        check_browser_profiles_transitive_closure(&poisoned, &lib_rs).is_err(),
+        "transitive closure check must reject a planted indirect edge to a wasm32-forbidden feature"
+    );
+
     let naive_prod = ["wasm-runtime", "browser-io"];
     let prod = parse_feature_enables(&manifest, "wasm-browser-prod");
     assert_ne!(
