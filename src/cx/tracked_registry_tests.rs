@@ -533,6 +533,41 @@ fn lease_transfer_refusals_preserve_ownership_and_cross_region_handoff_returns_q
     }
 }
 
+/// A lookup needs only the identity of the runtime, so the context of an ended
+/// task may still make one. It cannot receive a lease, and the refusal says
+/// which side of the transfer has ended (br-asupersync-bi2462.270).
+#[test]
+fn context_of_an_ended_task_looks_up_names_but_receives_no_lease() {
+    let (mut lab, owner, owner_handle) = fixture(1);
+    let (ended_id, mut ended_handle) = lab
+        .state
+        .create_task(owner.region_id(), Budget::INFINITE, async {})
+        .unwrap();
+    let ended = lab.state.task(ended_id).unwrap().cx.clone().unwrap();
+    let names = TrackedNameRegistry::new();
+    let mut lease = names.register(&owner, "service").unwrap();
+    flush(&mut lab);
+    lab.scheduler.lock().schedule(ended_id, 0);
+    let _steps = lab.run_until_idle();
+    assert!(ended_handle.try_join().unwrap().is_some());
+
+    let holder = Some(owner.task_id());
+    assert_eq!(names.whereis_cx(&ended, "service"), Ok(holder));
+    assert_eq!(
+        lease.try_transfer(&ended),
+        Err(TrackedNameError::Transfer(
+            ObligationTransferError::Destination(ObligationAdmissionError::HolderNotLive)
+        ))
+    );
+    assert_eq!(names.whereis_cx(&ended, "service"), Ok(holder));
+    assert_eq!(lease.holder(), owner.task_id());
+
+    lease.release().unwrap();
+    finish(lab, &owner, owner_handle, 1);
+    // The runtime is gone as well.
+    assert_eq!(names.whereis_cx(&ended, "service"), Ok(None));
+}
+
 #[test]
 fn lease_transfer_validates_name_incarnation_before_moving_runtime_credit() {
     for replace_name in [false, true] {

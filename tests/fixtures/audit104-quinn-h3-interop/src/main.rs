@@ -767,11 +767,17 @@ async fn case_quic_loss_and_reordering_proxy() -> Result<String, String> {
 }
 
 // ---------------------------------------------------------------------------
-// QUIC-5: Legitimate peer address change (NAT rebinding) + spoofed source drop
+// QUIC-5: Peer address change (NAT rebinding) + spoofed source drop.
+//
+// A valid packet does not prove that its source address can receive, so the
+// server must not send to the new port before a path validation (RFC 9000
+// §9.3). Until asupersync has one (asupersync-bi2462.274) the connection ends
+// at its idle timeout. With path validation, stream 2 has to complete here.
 // ---------------------------------------------------------------------------
-async fn case_quic_legitimate_address_change() -> Result<String, String> {
+async fn case_quic_address_change_ends_at_idle_timeout() -> Result<String, String> {
+    const IDLE: Duration = Duration::from_secs(2);
     let (addr_rx, stop, _served, srv_handle) =
-        spawn_asup_managed_echo_server(RetryPolicy::Never, None);
+        spawn_asup_managed_echo_server(RetryPolicy::Never, Some(2_000));
     let server_addr = addr_rx.await.map_err(|_| "srv bind failed".to_string())?;
 
     let proxy_front = Arc::new(
@@ -826,12 +832,16 @@ async fn case_quic_legitimate_address_change() -> Result<String, String> {
     let pf_a = Arc::clone(&proxy_front);
     let pa_r = Arc::clone(&proxy_leg_a);
     let slot_a = Arc::clone(&client_addr_slot);
+    let mig_a = Arc::clone(&migrated);
     let back_a = tokio::spawn(async move {
         let mut buf = vec![0u8; 4096];
         loop {
             let Ok((n, _)) = pa_r.recv_from(&mut buf).await else {
                 break;
             };
+            if mig_a.load(Ordering::Acquire) {
+                continue; // the NAT has forgotten the old port
+            }
             if let Some(cli) = *slot_a.lock().await {
                 let _ = pf_a.send_to(&buf[..n], cli).await;
             }
@@ -858,11 +868,7 @@ async fn case_quic_legitimate_address_change() -> Result<String, String> {
 
     let mut client_ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap())
         .map_err(|e| format!("quinn bind: {e}"))?;
-    client_ep.set_default_client_config(quinn_client_config(
-        QUIC_ALPN,
-        None,
-        Duration::from_secs(10),
-    ));
+    client_ep.set_default_client_config(quinn_client_config(QUIC_ALPN, None, IDLE));
     let conn = tokio::time::timeout(
         Duration::from_secs(5),
         client_ep
@@ -887,26 +893,30 @@ async fn case_quic_legitimate_address_change() -> Result<String, String> {
 
     // Inject forged/tampered 1-RTT packet carrying the same DCID from a 3rd foreign port!
     let mut forged = observed_1rtt_from_a.lock().await.clone();
-    if forged.len() > 24 {
-        let last = forged.len() - 1;
-        forged[last] ^= 0xff; // corrupt AEAD tag
-        let spoofer = StdUdpSocket::bind("127.0.0.1:0").unwrap();
-        let _ = spoofer.send_to(&forged, server_addr);
-        tokio::time::sleep(Duration::from_millis(50)).await;
+    if forged.len() <= 24 {
+        return Err("no 1-RTT packet was captured, so nothing could be forged".into());
     }
+    let last = forged.len() - 1;
+    forged[last] ^= 0xff; // corrupt AEAD tag
+    let spoofer = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+    spoofer.set_nonblocking(true).unwrap();
+    spoofer
+        .send_to(&forged, server_addr)
+        .map_err(|e| format!("spoofer send: {e}"))?;
+    tokio::time::sleep(Duration::from_millis(50)).await;
 
-    // Now switch the NAT mapping from port_a -> port_b (legitimate address change!)
+    // Now switch the NAT mapping from port_a -> port_b.
     migrated.store(true, Ordering::Release);
+    let changed_at = Instant::now();
 
-    // Stream 2 over the NEW source port B must succeed and receive server responses on port B!
-    let (mut s2, mut r2) = conn.open_bi().await.map_err(|e| format!("s2 open: {e}"))?;
-    s2.write_all(b"after-legitimate-nat-rebind").await.unwrap();
+    // Stream 2 leaves from the NEW source port B. Nothing may come back there.
+    let (mut s2, _r2) = conn.open_bi().await.map_err(|e| format!("s2 open: {e}"))?;
+    s2.write_all(b"after-nat-rebind").await.unwrap();
     s2.finish().unwrap();
-    let e2 = tokio::time::timeout(Duration::from_secs(5), r2.read_to_end(1024))
+    let ended = tokio::time::timeout(IDLE * 4, conn.closed())
         .await
-        .map_err(|_| "s2 timeout after address change".to_string())?
-        .map_err(|e| format!("s2 read after address change: {e}"))?;
-    conn.close(0u32.into(), b"done");
+        .map_err(|_| "the connection outlived its idle timeout".to_string())?;
+    let ended_after = changed_at.elapsed();
 
     fwd_task.abort();
     back_a.abort();
@@ -915,17 +925,31 @@ async fn case_quic_legitimate_address_change() -> Result<String, String> {
     if let Ok(poke) = StdUdpSocket::bind("127.0.0.1:0") {
         let _ = poke.send_to(b"poke", server_addr);
     }
-    let _ = srv_handle.await;
+    let (active, established) = srv_handle.await.map_err(|e| format!("srv join: {e}"))??;
 
-    let rx_b = back_b_packets.load(Ordering::Acquire);
-    if e2 != b"after-legitimate-nat-rebind" || rx_b == 0 {
+    let mut answer = [0u8; 2048];
+    if let Ok((n, _)) = spoofer.recv_from(&mut answer) {
         return Err(format!(
-            "migration failed: e2={:?} packets_to_new_port={rx_b}",
-            String::from_utf8_lossy(&e2)
+            "the server answered a forged packet with {n} bytes"
+        ));
+    }
+    let rx_b = back_b_packets.load(Ordering::Acquire);
+    if rx_b != 0 {
+        return Err(format!(
+            "the server sent {rx_b} packets to an unverified address"
+        ));
+    }
+    if !matches!(ended, quinn::ConnectionError::TimedOut) {
+        return Err(format!("expected the idle timeout, got {ended}"));
+    }
+    if active != 0 || established != 0 {
+        return Err(format!(
+            "the server kept the connection: active={active} established={established}"
         ));
     }
     Ok(format!(
-        "migrated_port={port_a}->{port_b} spoofed_rejected=true server_packets_to_new_port={rx_b}"
+        "port={port_a}->{port_b} server_packets_to_new_port={rx_b} answers_to_forged_packet=0 idle_timeout_after_ms={}",
+        ended_after.as_millis()
     ))
 }
 
@@ -1714,8 +1738,8 @@ async fn main() {
             case_quic_loss_and_reordering_proxy().await,
         ),
         (
-            "quinn_to_asup_legitimate_address_change_and_spoof_drop",
-            case_quic_legitimate_address_change().await,
+            "quinn_to_asup_address_change_ends_at_idle_timeout_and_spoof_drop",
+            case_quic_address_change_ends_at_idle_timeout().await,
         ),
         (
             "quinn_to_asup_idle_close_and_reconnect",

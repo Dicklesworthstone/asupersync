@@ -1056,16 +1056,32 @@ fn log_elapsed_ms(log: &MySqlTestLogger) -> u128 {
     log.start.elapsed().as_millis()
 }
 
-/// Each invocation creates a new caching_sha2 account and makes its very first
-/// login over verified TLS. There can be no warm server authentication cache
-/// entry for that account. This lane requires an isolated MySQL 8 server,
-/// CREATE USER privilege, and trusted roots via SSL_CERT_FILE or webpki roots.
-/// Run explicitly with mysql,tls,test-internals and --ignored; missing setup is
-/// a failure, never a silently successful skipped cold-auth receipt.
+/// The account has no entry in the server's authentication cache yet, so the
+/// login takes the full exchange of `caching_sha2_password`.
 #[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
 #[test]
 #[ignore = "requires isolated MySQL 8 with verified TLS and CREATE USER privilege"]
 fn mysql_real_first_login_caching_sha2_over_verified_tls() {
+    first_login_over_verified_tls("caching_sha2_password", "first_login_caching_sha2_tls");
+}
+
+/// A MySQL 8 server announces `caching_sha2_password` by default, so this
+/// account also takes the authentication switch to `sha256_password`.
+#[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
+#[test]
+#[ignore = "requires isolated MySQL 8 with verified TLS and CREATE USER privilege"]
+fn mysql_real_first_login_sha256_password_over_verified_tls() {
+    first_login_over_verified_tls("sha256_password", "first_login_sha256_password_tls");
+}
+
+/// Each invocation creates a new account for `auth_plugin` and makes its very
+/// first login over verified TLS. There can be no warm server authentication
+/// cache entry for that account. This lane requires an isolated MySQL 8 server,
+/// CREATE USER privilege, and trusted roots via SSL_CERT_FILE or webpki roots.
+/// Run explicitly with mysql,tls,test-internals and --ignored; missing setup is
+/// a failure, never a silently successful skipped cold-auth receipt.
+#[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
+fn first_login_over_verified_tls(auth_plugin: &'static str, test: &'static str) {
     use asupersync::database::mysql::SslMode;
     use asupersync::runtime::{RootDrainOutcome, RuntimeBuilder};
     use asupersync::security::SecretString;
@@ -1081,23 +1097,49 @@ fn mysql_real_first_login_caching_sha2_over_verified_tls() {
     let runtime = RuntimeBuilder::new().worker_threads(2).build().unwrap();
     let join = runtime.handle().spawn(async move {
         let cx = asupersync::Cx::current().unwrap();
-        let log = MySqlTestLogger::new("mysql_real", "first_login_caching_sha2_tls");
+        let log = MySqlTestLogger::new("mysql_real", test);
         let mut options = MySqlConnectOptions::parse(&cfg.url).unwrap();
         options.ssl_mode = SslMode::Required;
         options.connect_timeout = Some(Duration::from_secs(5));
-        let mut admin = unwrap_mysql(MySqlConnection::connect_with_options(&cx, options.clone()).await, "admin_tls_connect", &log);
+        let mut admin = unwrap_mysql(
+            MySqlConnection::connect_with_options(&cx, options.clone()).await,
+            "admin_tls_connect",
+            &log,
+        );
         assert!(admin.is_tls());
-        assert!(admin.server_version().starts_with("8."), "requires MySQL 8, got {}", admin.server_version());
-        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        assert!(
+            admin.server_version().starts_with("8."),
+            "requires MySQL 8, got {}",
+            admin.server_version()
+        );
+        let server_version = admin.server_version().to_string();
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let account = format!("asup_tls_{nonce:x}");
         let password = format!("Cold_{nonce:x}_112!");
-        let create = format!("CREATE USER '{account}'@'%' IDENTIFIED WITH caching_sha2_password BY '{password}' REQUIRE SSL");
+        let create = format!(
+            "CREATE USER '{account}'@'%' IDENTIFIED WITH {auth_plugin} BY '{password}' REQUIRE SSL"
+        );
         // MySQL 8 permits CREATE/DROP USER in its prepared protocol. Use it
         // because the legacy static-SQL heuristic rejects quoted literals.
-        let create_statement = unwrap_mysql(admin.prepare(&cx, &create).await, "prepare_create_account", &log);
+        let create_statement = unwrap_mysql(
+            admin.prepare(&cx, &create).await,
+            "prepare_create_account",
+            &log,
+        );
         let drop_account = format!("DROP USER '{account}'@'%'");
-        let drop_statement = unwrap_mysql(admin.prepare(&cx, &drop_account).await, "prepare_drop_account", &log);
-        unwrap_mysql(admin.execute_prepared(&cx, &create_statement, &[]).await, "create_uncached_account", &log);
+        let drop_statement = unwrap_mysql(
+            admin.prepare(&cx, &drop_account).await,
+            "prepare_drop_account",
+            &log,
+        );
+        unwrap_mysql(
+            admin.execute_prepared(&cx, &create_statement, &[]).await,
+            "create_uncached_account",
+            &log,
+        );
         options.user = account.clone();
         options.password = Some(SecretString::from_string(password));
         options.database = None;
@@ -1106,23 +1148,48 @@ fn mysql_real_first_login_caching_sha2_over_verified_tls() {
         let mut connection = match login {
             Outcome::Ok(connection) => connection,
             failed => {
-                unwrap_mysql(admin.execute_prepared(&cx, &drop_statement, &[]).await, "drop_account_after_failed_login", &log);
+                unwrap_mysql(
+                    admin.execute_prepared(&cx, &drop_statement, &[]).await,
+                    "drop_account_after_failed_login",
+                    &log,
+                );
                 panic!("first login failed: {failed:?}");
             }
         };
-        let tls_status = connection.query_static_sql(&cx, "SHOW SESSION STATUS LIKE 'Ssl_cipher'").await;
+        let tls_status = connection
+            .query_static_sql(&cx, "SHOW SESSION STATUS LIKE 'Ssl_cipher'")
+            .await;
         let ping = connection.ping(&cx).await;
         let close = connection.close().await;
         // Revoke the temporary account before asserting command outcomes, so a
         // failed query does not strand credentials in the isolated server.
-        unwrap_mysql(admin.execute_prepared(&cx, &drop_statement, &[]).await, "drop_uncached_account", &log);
+        unwrap_mysql(
+            admin.execute_prepared(&cx, &drop_statement, &[]).await,
+            "drop_uncached_account",
+            &log,
+        );
         let rows = unwrap_mysql(tls_status, "server_tls_cipher", &log);
         assert_eq!(rows.len(), 1);
-        assert!(!rows[0].get_str("Value").unwrap().is_empty(), "server must observe TLS");
+        assert!(
+            !rows[0].get_str("Value").unwrap().is_empty(),
+            "server must observe TLS"
+        );
         unwrap_mysql(ping, "cold_connection_ping", &log);
         close.unwrap();
         admin.close().await.unwrap();
-        log.line("cold_login", &[("account", account), ("cache_warming_connections", "0".to_string()), ("server_tls_cipher", rows[0].get_str("Value").unwrap().to_string())]);
+        log.line(
+            "cold_login",
+            &[
+                ("account", account),
+                ("auth_plugin", auth_plugin.to_string()),
+                ("server_version", server_version),
+                ("cache_warming_connections", "0".to_string()),
+                (
+                    "server_tls_cipher",
+                    rows[0].get_str("Value").unwrap().to_string(),
+                ),
+            ],
+        );
         log.end("pass");
     });
     runtime.block_on(join);
@@ -1264,6 +1331,118 @@ fn mysql_real_drop_kills_query_observed_in_processlist() {
     });
     runtime.block_on(observer_task);
     runtime.block_on(query_task);
+    assert_eq!(
+        runtime.shutdown_drained(Duration::from_secs(2)).outcome,
+        RootDrainOutcome::Quiescent
+    );
+}
+
+/// Read one row of a result that is far larger than the socket buffers, drop
+/// the stream, and require that the connection refuses every further command.
+/// The server is still sending at that point, so it must retire the query once
+/// the connection is gone.
+#[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
+#[test]
+#[ignore = "requires isolated MySQL 8 with verified TLS and processlist visibility"]
+fn mysql_real_abandoned_stream_poisons_connection_and_retires_query() {
+    use asupersync::database::mysql::SslMode;
+    use asupersync::runtime::{RootDrainOutcome, RuntimeBuilder};
+    use std::time::Duration;
+
+    // At least 200 x 200 rows of 1 KiB: about 40 MB.
+    const LARGE_RESULT: &str = "SELECT REPEAT('x', 1024) FROM \
+        (SELECT 1 FROM information_schema.columns LIMIT 200) a CROSS JOIN \
+        (SELECT 1 FROM information_schema.columns LIMIT 200) b";
+
+    let cfg = RealMySqlConfig::from_env();
+    assert!(cfg.enabled, "real MySQL lane unavailable: {:?}", cfg.reason);
+    let mut options = MySqlConnectOptions::parse(&cfg.url).unwrap();
+    options.ssl_mode = SslMode::Required;
+    options.connect_timeout = Some(Duration::from_secs(5));
+    let runtime = RuntimeBuilder::new().worker_threads(2).build().unwrap();
+    let join = runtime.handle().spawn(async move {
+        let cx = asupersync::Cx::current().unwrap();
+        let log = MySqlTestLogger::new("mysql_real", "abandoned_stream");
+        let mut observer = unwrap_mysql(
+            MySqlConnection::connect_with_options(&cx, options.clone()).await,
+            "observer_connect",
+            &log,
+        );
+        let statement = unwrap_mysql(
+            observer
+                .prepare(
+                    &cx,
+                    "SELECT COMMAND FROM information_schema.processlist WHERE ID = ?",
+                )
+                .await,
+            "prepare_processlist",
+            &log,
+        );
+        let mut connection = unwrap_mysql(
+            MySqlConnection::connect_with_options(&cx, options).await,
+            "stream_connect",
+            &log,
+        );
+        let thread_id = connection.connection_id();
+
+        let mut stream = unwrap_mysql(
+            connection.query_stream(&cx, LARGE_RESULT).await,
+            "query_stream",
+            &log,
+        );
+        let first = unwrap_mysql(stream.next(&cx).await, "first_row", &log);
+        assert!(first.is_some(), "the large result must have a first row");
+        let running = unwrap_mysql(
+            observer
+                .query_prepared(&cx, &statement, &[&thread_id])
+                .await,
+            "observe_running_query",
+            &log,
+        );
+        assert_eq!(running.len(), 1, "the server must list the connection");
+        assert_eq!(
+            running[0].get_str("COMMAND").unwrap(),
+            "Query",
+            "the server must still be sending when the stream is dropped"
+        );
+        drop(stream);
+
+        let reused = connection.ping(&cx).await;
+        assert!(
+            matches!(reused, Outcome::Err(MySqlError::ConnectionClosed)),
+            "unread rows must never answer the next command: {reused:?}"
+        );
+        let dropped = Instant::now();
+        drop(connection);
+        asupersync::time::timeout(cx.now(), Duration::from_secs(3), async {
+            loop {
+                let rows = unwrap_mysql(
+                    observer
+                        .query_prepared(&cx, &statement, &[&thread_id])
+                        .await,
+                    "observe_query_retirement",
+                    &log,
+                );
+                if rows.is_empty() {
+                    break;
+                }
+                asupersync::time::sleep(cx.now(), Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("abandoned stream remains in processlist after KILL bound");
+        log.line(
+            "server_query_retired",
+            &[
+                ("connection_id", thread_id.to_string()),
+                ("server_version", observer.server_version().to_string()),
+                ("elapsed_ms", dropped.elapsed().as_millis().to_string()),
+            ],
+        );
+        observer.close().await.unwrap();
+        log.end("pass");
+    });
+    runtime.block_on(join);
     assert_eq!(
         runtime.shutdown_drained(Duration::from_secs(2)).outcome,
         RootDrainOutcome::Quiescent

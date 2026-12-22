@@ -6705,7 +6705,7 @@ impl MySqlConnection {
         let Some(database) = self
             .options
             .as_ref()
-            .and_then(|options| options.database.as_ref())
+            .and_then(|target| target.options.database.as_ref())
             .filter(|database| !database.is_empty())
             .cloned()
         else {
@@ -6722,7 +6722,7 @@ impl MySqlConnection {
         let bound = self
             .options
             .as_ref()
-            .and_then(|options| options.connect_timeout)
+            .and_then(|target| target.options.connect_timeout)
             .unwrap_or(MYSQL_CONNECT_TIMEOUT);
         let result = match crate::time::timeout(
             cx.now(),

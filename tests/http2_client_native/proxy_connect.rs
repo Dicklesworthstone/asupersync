@@ -174,7 +174,6 @@ fn ordinary_connect_admission_survives_setup_and_releases_after_transport_retire
                     })
                     .unwrap()
                     .await
-                    .unwrap()
             }));
             let cancelled_owner = runtime.request_cx_with_budget(Budget::INFINITE);
             runtime.block_on(async {

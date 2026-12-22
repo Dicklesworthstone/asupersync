@@ -1245,3 +1245,189 @@ fn loom_standby_leaving_hands_on_the_release_it_covered() {
         );
     });
 }
+
+// ============================================================================
+// Lazy parts of a context (asupersync-bi2462.270)
+// ============================================================================
+//
+// A `Cx` creates two of its parts on first use: the obligation admission
+// (`LazyObligationAdmission`, src/record/region.rs) and the shared logical
+// clock (`TaskLogicalClock::to_handle`, src/cx/cx.rs). `ready` and `init` stand
+// for the `OnceLock`, which gives release/acquire order and no more.
+
+/// `fenced` is the pair of SeqCst fences in `revoke` and `materialize`.
+struct LazyAdmissionModel {
+    live: AtomicBool,
+    ready: AtomicBool,
+    init: Mutex<()>,
+    handle_live: AtomicBool,
+    fenced: bool,
+}
+
+impl LazyAdmissionModel {
+    fn new(fenced: bool) -> Self {
+        Self {
+            live: AtomicBool::new(true),
+            ready: AtomicBool::new(false),
+            init: Mutex::new(()),
+            handle_live: AtomicBool::new(false),
+            fenced,
+        }
+    }
+
+    fn fence(&self) {
+        if self.fenced {
+            loom::sync::atomic::fence(Ordering::SeqCst);
+        }
+    }
+
+    fn revoke(&self) {
+        self.live.store(false, Ordering::SeqCst);
+        self.fence();
+        if self.ready.load(Ordering::Acquire) {
+            self.handle_live.store(false, Ordering::Release);
+        }
+    }
+
+    /// Returns whether the handle that was given out still admits.
+    fn materialize(&self) -> bool {
+        if !self.ready.load(Ordering::Acquire) {
+            let _init = self.init.lock().unwrap();
+            if !self.ready.load(Ordering::Acquire) {
+                let live = self.live.load(Ordering::SeqCst);
+                self.handle_live.store(live, Ordering::Relaxed);
+                self.ready.store(true, Ordering::Release);
+            }
+        }
+        self.fence();
+        if !self.live.load(Ordering::SeqCst) && self.handle_live.load(Ordering::Acquire) {
+            self.handle_live.store(false, Ordering::Release);
+        }
+        self.handle_live.load(Ordering::Acquire)
+    }
+}
+
+fn first_use_races_revocation(fenced: bool) {
+    loom::model(move || {
+        let model = Arc::new(LazyAdmissionModel::new(fenced));
+        let user = {
+            let model = model.clone();
+            thread::spawn(move || {
+                model.materialize();
+            })
+        };
+        model.revoke();
+        user.join().unwrap();
+        assert!(
+            !model.handle_live.load(Ordering::Acquire),
+            "a handle outlived the revocation"
+        );
+        assert!(!model.materialize(), "a later copy revived the admission");
+    });
+}
+
+#[test]
+fn loom_lazy_admission_never_outlives_its_revocation() {
+    first_use_races_revocation(true);
+}
+
+#[test]
+#[should_panic(expected = "a handle outlived the revocation")]
+fn loom_lazy_admission_plant_without_fences_keeps_a_live_handle() {
+    first_use_races_revocation(false);
+}
+
+const CLOCK_SEALED: u32 = u32::MAX;
+
+/// `sealed`: promotion swaps the reserved value into the inline counter. The
+/// planted variant only copies the counter, as the code did before.
+struct LazyClockModel {
+    inline: AtomicU32,
+    ready: AtomicBool,
+    init: Mutex<()>,
+    shared: AtomicU32,
+    sealed: bool,
+}
+
+impl LazyClockModel {
+    fn new(sealed: bool) -> Self {
+        Self {
+            inline: AtomicU32::new(0),
+            ready: AtomicBool::new(false),
+            init: Mutex::new(()),
+            shared: AtomicU32::new(0),
+            sealed,
+        }
+    }
+
+    fn promote(&self) {
+        if self.ready.load(Ordering::Acquire) {
+            return;
+        }
+        let _init = self.init.lock().unwrap();
+        if !self.ready.load(Ordering::Acquire) {
+            let last = if self.sealed {
+                self.inline.swap(CLOCK_SEALED, Ordering::AcqRel)
+            } else {
+                self.inline.load(Ordering::Acquire)
+            };
+            self.shared.store(last, Ordering::Relaxed);
+            self.ready.store(true, Ordering::Release);
+        }
+    }
+
+    fn shared_tick(&self) -> u32 {
+        self.promote();
+        self.shared.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    fn tick(&self) -> u32 {
+        if self.ready.load(Ordering::Acquire) {
+            return self.shared_tick();
+        }
+        let mut current = self.inline.load(Ordering::Acquire);
+        loop {
+            if current == CLOCK_SEALED {
+                return self.shared_tick();
+            }
+            match self.inline.compare_exchange(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return current + 1,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+fn copy_races_ticks_of_the_original(sealed: bool) {
+    loom::model(move || {
+        let model = Arc::new(LazyClockModel::new(sealed));
+        let original = {
+            let model = model.clone();
+            thread::spawn(move || [model.tick(), model.tick()])
+        };
+        // A changed copy of the context shares the clock and then ticks it.
+        let copy = model.shared_tick();
+        let [first, second] = original.join().unwrap();
+        assert!(first < second, "the original's own times went backwards");
+        assert!(
+            copy != first && copy != second,
+            "a logical time occurred twice: {copy} beside {first} and {second}"
+        );
+    });
+}
+
+#[test]
+fn loom_lazy_clock_gives_out_no_time_twice() {
+    copy_races_ticks_of_the_original(true);
+}
+
+#[test]
+#[should_panic(expected = "a logical time occurred twice")]
+fn loom_lazy_clock_plant_without_the_seal_repeats_a_time() {
+    copy_races_ticks_of_the_original(false);
+}

@@ -452,6 +452,14 @@ impl LazyObservability {
     #[inline]
     fn set_parent_span_id(&self, parent: SpanId) {
         let _ = self.parent_span_id.set(parent);
+        // Diagnostics that admission has already created read the slot too
+        // early, so they get the identity here.
+        if let Some(state) = self.state.get() {
+            let mut state = state.write();
+            if state.context.parent_span_id().is_none() {
+                state.context = state.context.clone().with_parent_span_id(parent);
+            }
+        }
     }
 
     #[inline]
@@ -2398,12 +2406,10 @@ impl<Caps> Cx<Caps> {
         holder: TaskId,
         region: RegionId,
     ) -> Option<Result<(), crate::runtime::obligation_mailbox::ObligationAdmissionError>> {
-        self.handles.obligation_admission.as_ref().map(|lazy| {
-            let Some(handle) = lazy.materialize() else {
-                return Err(crate::runtime::obligation_mailbox::ObligationAdmissionError::HolderNotLive);
-            };
-            handle.reserve_direct(holder, region)
-        })
+        self.handles
+            .obligation_admission
+            .as_ref()
+            .map(|lazy| lazy.materialize().reserve_direct(holder, region))
     }
 
     /// Synchronously admit an obligation before returning its owned token.
@@ -2437,7 +2443,7 @@ impl<Caps> Cx<Caps> {
             .handles
             .obligation_admission
             .as_ref()
-            .and_then(|lazy| lazy.materialize())
+            .map(|lazy| lazy.materialize())
             .ok_or(ObligationAdmissionError::HolderNotLive)?;
         gateway
             .register_checked(kind, holder, self.region_id(), admission)
@@ -2463,9 +2469,20 @@ impl<Caps> Cx<Caps> {
             .handles
             .obligation_admission
             .as_ref()
-            .and_then(|lazy| lazy.materialize())
+            .map(|lazy| lazy.materialize())
             .ok_or(Error::HolderNotLive)?;
         Ok((gateway, admission))
+    }
+
+    /// The mailbox that identifies this context's runtime, whether or not its
+    /// task or the runtime still lives. `None` for a context without a runtime.
+    pub(crate) fn obligation_mailbox(
+        &self,
+    ) -> Option<&Arc<crate::runtime::obligation_mailbox::ObligationMailbox>> {
+        self.handles
+            .obligation_gateway
+            .as_ref()
+            .map(|gateway| gateway.mailbox())
     }
 
     /// Mint a runtime-tracked obligation of `kind` held by `holder` in this

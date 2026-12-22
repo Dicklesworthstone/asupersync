@@ -364,11 +364,11 @@
     }
   },
   "summary": {
-    "boundary_rows": 105,
-    "operation_count": 928,
+    "boundary_rows": 107,
+    "operation_count": 932,
     "operation_kind_counts": {
-      "allow_unsafe_code": 113,
-      "unsafe_block": 688,
+      "allow_unsafe_code": 115,
+      "unsafe_block": 690,
       "unsafe_fn": 104,
       "unsafe_impl": 23,
       "unsafe_trait": 0
@@ -392,7 +392,7 @@
       "simd-kernel": 1,
       "stream-test-boundary": 1,
       "sync-internal-cell": 6,
-      "test-or-lab-harness": 27
+      "test-or-lab-harness": 29
     }
   },
   "sites": [
@@ -2482,6 +2482,32 @@
           "kind": "unsafe_block",
           "line": 904,
           "pattern": "let (bytes, received_fds, truncated) = unsafe {"
+        }
+      ]
+    },
+    {
+      "site_id": "unsafe-src-net-websocket-split-inline-tests-rs",
+      "path": "src/net/websocket/split_inline_tests.rs",
+      "category": "test-or-lab-harness",
+      "scope": "item-boundary",
+      "feature_or_platform_gate": "cfg(test) private split WebSocket RawWaker whose clones never compare equal",
+      "why_safe_rust_is_insufficient": "Clones of a Waker built from Arc<impl Wake> share one data pointer, so Waker::will_wake is always true for them. The regression needs a waker whose clones compare unequal to it, which the will_wake contract allows, and only a RawWaker can produce one (br-asupersync-bi2462.203).",
+      "safety_invariant": "The RawWaker data pointer is a number without provenance that no callback dereferences. The callbacks own no resource: clone returns another number with the same static vtable; wake, wake_by_ref and drop do nothing. All of them may run on any thread.",
+      "expected_evidence": "Category-specific evidence is defined in docs/unsafe_boundary_ledger.md; the split WebSocket unit tests for wakers whose clones never compare equal cover send, Ping, Pong, Close and the scheduled Ping, while the unsafe-boundary-ledger-contract lane checks exact source/ledger locator alignment.",
+      "explicit_no_claims": [
+        "This test-only fixture does not prove arbitrary executor RawWaker implementations are internally correct.",
+        "The waker never wakes a task, so these tests do not prove wake delivery."
+      ],
+      "operation_locators": [
+        {
+          "kind": "allow_unsafe_code",
+          "line": 3544,
+          "pattern": "#[allow(unsafe_code)]"
+        },
+        {
+          "kind": "unsafe_block",
+          "line": 3548,
+          "pattern": "let waker = unsafe { Waker::from_raw(unequal_raw_waker()) };"
         }
       ]
     },
@@ -6034,6 +6060,32 @@
           "kind": "unsafe_block",
           "line": 465,
           "pattern": "unsafe { Waker::from_raw(raw) }"
+        }
+      ]
+    },
+    {
+      "site_id": "unsafe-tests-http-native-e2e-rs",
+      "path": "tests/http_native_e2e.rs",
+      "category": "test-or-lab-harness",
+      "scope": "item-boundary",
+      "feature_or_platform_gate": "native integration test; not(target_arch = \"wasm32\"), feature = \"full-runtime\"",
+      "why_safe_rust_is_insufficient": "Clones of a Waker built from Arc<impl Wake> share one data pointer, so Waker::will_wake is always true for them. The two-process WebSocket journey needs a waker that passes wakes on but whose clones compare unequal to it, as a combinator with its own waker table produces, and only a RawWaker can do that (br-asupersync-bi2462.203).",
+      "safety_invariant": "The RawWaker data pointer is a number without provenance that no callback dereferences. It names exactly one entry of a mutex-guarded table from creation until wake or drop removes that entry, so every callback may run on any thread and no waker is released twice.",
+      "expected_evidence": "Category-specific evidence is defined in docs/unsafe_boundary_ledger.md; the journey itself asserts that the table is empty after the runtime has ended, while the unsafe-boundary-ledger-contract lane checks exact source/ledger locator alignment.",
+      "explicit_no_claims": [
+        "This test-only fixture does not prove arbitrary executor RawWaker implementations are internally correct.",
+        "One loopback journey does not prove broad WebSocket, HTTP or runtime health."
+      ],
+      "operation_locators": [
+        {
+          "kind": "allow_unsafe_code",
+          "line": 83,
+          "pattern": "#[allow(unsafe_code)]"
+        },
+        {
+          "kind": "unsafe_block",
+          "line": 89,
+          "pattern": "let waker = unsafe { Waker::from_raw(relay) };"
         }
       ]
     },

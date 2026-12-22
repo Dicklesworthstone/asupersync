@@ -387,13 +387,14 @@ cli = [
 remote-service = ["cli", "tls"]
 # Enable the small standalone `atp` file-transfer binary.
 #
-# Bundles `tls-core` and native trust-root loading without forcing `ring` into
-# the dependency graph. Non-TLS transports (`tcp`, `rq`, `ssh`) and CLI
-# startup/planning work out of the box; for host CLI `--transport quic` using
-# the built-in ring provider, pass `--features atp-cli,tls-ring` (or
-# `--features atp-cli,tls`). Embedded `tls-core` callers supply their own
-# rustls `CryptoProvider`.
-atp-cli = ["full-runtime", "dep:clap", "tls-core", "dep:rustls-native-certs"]
+# Selects `tls`, so the binary links the ring crypto provider and every
+# transport works, QUIC and `atp live` included. Nobody can hand a provider to
+# a finished binary, so this feature must always link one.
+atp-cli = ["atp-cli-core", "tls"]
+# The dependencies of `atp-cli` without a crypto provider, for embedders that
+# bring their own rustls `CryptoProvider` and must keep `ring` out of their
+# graph (see `tls-core`). Library only: it does not build the `atp` binary.
+atp-cli-core = ["full-runtime", "dep:clap", "tls-core", "dep:rustls-native-certs"]
 # Local directory reconciliation and recovery in the standalone ATP binary.
 atp-local = ["atp-cli", "cli"]
 # Enable SQLite async wrapper with blocking pool integration.
@@ -1521,6 +1522,11 @@ required-features = ["http3", "tls"]
 name = "quic_h3_streaming_receive"
 path = "tests/quic_h3_streaming_receive.rs"
 required-features = ["http3"]
+
+[[test]]
+name = "quic_h3_wire_e2e"
+path = "tests/quic_h3_wire_e2e.rs"
+required-features = ["http3", "test-internals", "tls"]
 
 [[test]]
 name = "quic_native_delayed_path_loss"

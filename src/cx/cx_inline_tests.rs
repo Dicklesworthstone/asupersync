@@ -2845,6 +2845,25 @@ fn cx_rejects_empty_stream_capability_names() {
     assert_eq!(error, FabricCapabilityGrantError::EmptyStreamName);
 }
 
+/// Admission may create the child's diagnostics before the child takes over
+/// its parent's identity. That identity used to go only into the slot from
+/// which new diagnostics are filled (br-asupersync-bi2462.270).
+#[test]
+fn child_with_early_diagnostics_learns_its_untouched_parent() {
+    let parent = Cx::for_testing();
+    let child = Cx::for_testing();
+    assert_eq!(child.diagnostic_context().parent_span_id(), None);
+    assert!(child.handles.observability.has_materialized_state());
+    assert!(!parent.handles.observability.has_materialized_state());
+
+    let task = child.task_id();
+    let child: Cx = child.overlay_parent_inheritance(&parent, task, parent.capability_budget());
+
+    let parent_span = parent.diagnostic_context().span_id();
+    assert!(parent_span.is_some());
+    assert_eq!(child.diagnostic_context().parent_span_id(), parent_span);
+}
+
 // ========================================================================
 // Metamorphic Testing: Cx::trace ordering across scope boundaries
 // ========================================================================

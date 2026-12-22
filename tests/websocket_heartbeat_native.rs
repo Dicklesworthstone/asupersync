@@ -580,10 +580,16 @@ fn splitting_after_abandoned_ping_write_preserves_and_flushes_the_ping() {
             released
                 .recv_timeout(WATCHDOG)
                 .expect("owner split only after actual Pending Ping write");
+            // The Ping can only follow the bytes queued before it, so the time
+            // that the kernel needs for them counts against the allowance.
+            let started = Instant::now();
             let mut prefilled = vec![0_u8; filled];
             peer.read_exact(&mut prefilled).unwrap();
+            let drained = started.elapsed();
             assert!(prefilled.iter().all(|byte| *byte == b'x'));
-            let (opcode, payload) = receive_frame(&mut peer, true).expect("retained Ping frame");
+            let (opcode, payload) = receive_frame(&mut peer, true).unwrap_or_else(|| {
+                panic!("no retained Ping frame; {filled} queued bytes took {drained:?} to drain")
+            });
             assert_eq!(opcode, 9);
             assert_eq!(payload.len(), 16);
             send_frame(&mut peer, false, 10, &payload);
@@ -592,6 +598,7 @@ fn splitting_after_abandoned_ping_write_preserves_and_flushes_the_ping() {
                 receive_frame(&mut peer, true).is_none(),
                 "no duplicate Ping after resuming"
             );
+            drained
         });
         let runtime = native_runtime(workers);
         let handle = runtime.handle();
@@ -643,11 +650,13 @@ fn splitting_after_abandoned_ping_write_preserves_and_flushes_the_ping() {
             assert!(witness.writes.load(Ordering::Acquire) > 0);
             assert_eq!(witness.drops.load(Ordering::Acquire), 1);
         });
-        peer.join()
+        let drained = peer
+            .join()
             .expect("independent peer saw one complete Ping and EOF");
         assert_retired(&runtime);
         eprintln!(
-            "{{\"bead\":\"asupersync-bi2462.120\",\"scenario\":\"abandoned-ping-write-then-split\",\"workers\":{workers},\"filled_bytes\":{filled},\"pending_writes\":{},\"transport_drops\":1}}",
+            "{{\"bead\":\"asupersync-bi2462.120\",\"scenario\":\"abandoned-ping-write-then-split\",\"workers\":{workers},\"filled_bytes\":{filled},\"drain_ms\":{},\"pending_writes\":{},\"transport_drops\":1}}",
+            drained.as_millis(),
             witness.writes.load(Ordering::Acquire)
         );
     }

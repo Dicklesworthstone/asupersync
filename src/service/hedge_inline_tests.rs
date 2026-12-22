@@ -700,11 +700,15 @@ fn hedge_slot_release_wakes_live_waiter_past_completed_stale_waiter() {
         Pin::new(&mut stale).poll(&mut stale_cx),
         Poll::Ready(Ok(13))
     ));
-    assert_eq!(hedge.stats.slot_waiters.lock().len(), 2);
+    assert_eq!(
+        hedge.stats.slot_waiters.lock().len(),
+        1,
+        "a finished future waits for no slot"
+    );
 
     drop(holder);
     assert_eq!(live_wakes.wakes.load(Ordering::SeqCst), 1);
-    assert_eq!(stale_wakes.wakes.load(Ordering::SeqCst), 1);
+    assert_eq!(stale_wakes.wakes.load(Ordering::SeqCst), 0);
     assert!(hedge.stats.slot_waiters.lock().is_empty());
 
     assert!(Pin::new(&mut live).poll(&mut live_cx).is_pending());
@@ -773,6 +777,141 @@ fn hedge_selected_waiter_cancellation_does_not_strand_peer() {
     assert!(Pin::new(&mut live).poll(&mut live_cx).is_pending());
     assert_eq!(calls.load(Ordering::SeqCst), 5);
     assert_eq!(hedge.hedged_requests(), 2);
+}
+
+type TimedHedgeFuture = HedgeFuture<TimedService, u32>;
+
+/// A hedge whose only backup slot is taken by the first future, and a second
+/// future with the given primary that has to wait for the slot.
+fn hedge_with_a_taken_slot(
+    waiting_primary: TimedPlan,
+) -> (Hedge<TimedService>, TimedHedgeFuture, TimedHedgeFuture) {
+    set_test_time(0);
+    let mut hedge = Hedge::new(
+        TimedService::new(
+            vec![
+                TimedPlan::ok_at(u64::MAX, 11),
+                waiting_primary,
+                TimedPlan::ok_at(u64::MAX, 21),
+                TimedPlan::ok_at(u64::MAX, 22),
+            ],
+            Arc::new(AtomicUsize::new(0)),
+        ),
+        HedgeConfig::new(Duration::from_nanos(10))
+            .max_pending(1)
+            .with_time_getter(test_time),
+    );
+    let waker = noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    let mut call = |request| {
+        assert!(matches!(hedge.poll_ready(&mut cx), Poll::Ready(Ok(()))));
+        hedge.call(request)
+    };
+    let mut holder = call(1);
+    let waiting = call(2);
+    set_test_time(10);
+    assert!(Pin::new(&mut holder).poll(&mut cx).is_pending());
+    assert_eq!(hedge.hedged_requests(), 1, "the first future has the slot");
+    (hedge, holder, waiting)
+}
+
+#[test]
+fn hedge_waiting_future_keeps_one_slot_entry_for_all_its_wakers() {
+    let (hedge, holder, mut waiting) = hedge_with_a_taken_slot(TimedPlan::ok_at(u64::MAX, 12));
+    let mut earlier = Vec::new();
+    for _ in 0..100 {
+        let (wakes, waker) = counting_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(Pin::new(&mut waiting).poll(&mut cx).is_pending());
+        assert!(Pin::new(&mut waiting).poll(&mut cx).is_pending());
+        earlier.push(wakes);
+    }
+    let latest = earlier.pop().unwrap();
+    assert_eq!(hedge.stats.slot_waiters.lock().len(), 1);
+
+    drop(holder);
+    assert_eq!(latest.wakes.load(Ordering::SeqCst), 1);
+    assert!(
+        earlier
+            .iter()
+            .all(|waker| waker.wakes.load(Ordering::SeqCst) == 0),
+        "only the waker of the latest poll is owed a wake"
+    );
+    let waker = noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    assert!(Pin::new(&mut waiting).poll(&mut cx).is_pending());
+    assert_eq!(hedge.hedged_requests(), 2, "the freed slot starts a backup");
+}
+
+#[test]
+fn hedge_future_that_stops_waiting_leaves_no_slot_entry() {
+    let waker = noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    let entries = |hedge: &Hedge<TimedService>| hedge.stats.slot_waiters.lock().len();
+
+    // Dropped.
+    let (hedge, _holder, mut waiting) = hedge_with_a_taken_slot(TimedPlan::ok_at(u64::MAX, 12));
+    assert!(Pin::new(&mut waiting).poll(&mut cx).is_pending());
+    assert_eq!(entries(&hedge), 1);
+    drop(waiting);
+    assert_eq!(entries(&hedge), 0, "dropped");
+
+    // Ended by the primary's error.
+    let (hedge, _holder, mut waiting) = hedge_with_a_taken_slot(TimedPlan::err_at(20, "primary"));
+    assert!(Pin::new(&mut waiting).poll(&mut cx).is_pending());
+    assert_eq!(entries(&hedge), 1);
+    set_test_time(20);
+    assert!(matches!(
+        Pin::new(&mut waiting).poll(&mut cx),
+        Poll::Ready(Err(HedgeError::Inner("primary")))
+    ));
+    assert_eq!(entries(&hedge), 0, "failed");
+
+    // Got the slot while its entry was still listed: another future released
+    // the slot just before this one registered.
+    let (hedge, _holder, mut waiting) = hedge_with_a_taken_slot(TimedPlan::ok_at(u64::MAX, 12));
+    assert!(Pin::new(&mut waiting).poll(&mut cx).is_pending());
+    assert_eq!(entries(&hedge), 1);
+    hedge.stats.pending.store(0, Ordering::SeqCst);
+    assert!(Pin::new(&mut waiting).poll(&mut cx).is_pending());
+    assert_eq!(hedge.hedged_requests(), 2);
+    assert_eq!(entries(&hedge), 0, "has the slot");
+}
+
+/// Looks at the waiter list when the last clone of its waker is dropped.
+struct LooksAtTheListOnDrop {
+    stats: Arc<HedgeStats>,
+    blocked: Arc<AtomicUsize>,
+}
+
+impl Wake for LooksAtTheListOnDrop {
+    fn wake(self: Arc<Self>) {}
+}
+
+impl Drop for LooksAtTheListOnDrop {
+    fn drop(&mut self) {
+        if self.stats.slot_waiters.try_lock().is_none() {
+            self.blocked.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+#[test]
+fn hedge_drops_slot_wakers_outside_the_lock() {
+    let (hedge, _holder, mut waiting) = hedge_with_a_taken_slot(TimedPlan::ok_at(u64::MAX, 12));
+    let blocked = Arc::new(AtomicUsize::new(0));
+    for _ in 0..2 {
+        let waker = Waker::from(Arc::new(LooksAtTheListOnDrop {
+            stats: Arc::clone(&hedge.stats),
+            blocked: Arc::clone(&blocked),
+        }));
+        let mut cx = Context::from_waker(&waker);
+        assert!(Pin::new(&mut waiting).poll(&mut cx).is_pending());
+    }
+    // The second registration dropped the first waker, this drops the second.
+    drop(waiting);
+    assert_eq!(blocked.load(Ordering::SeqCst), 0);
+    assert!(hedge.stats.slot_waiters.lock().is_empty());
 }
 
 #[test]
@@ -1042,13 +1181,7 @@ fn hedge_does_not_repoll_completed_sleep_when_slot_held() {
         ready_countdown: Arc::new(AtomicUsize::new(2)),
         calls: Arc::clone(&calls),
     };
-    let stats = Arc::new(super::HedgeStats {
-        total: AtomicU64::new(0),
-        hedged: AtomicU64::new(0),
-        hedge_wins: AtomicU64::new(0),
-        pending: AtomicU64::new(0),
-        slot_waiters: parking_lot::Mutex::new(Vec::new()),
-    });
+    let stats = Hedge::new((), HedgeConfig::new(Duration::ZERO)).stats;
 
     // Primary future that never completes (stays Pending).
     let primary = TimedFuture {
@@ -1097,13 +1230,7 @@ fn hedge_future_second_poll_fails_closed() {
         None::<TimedService>,
         7_u32,
         &HedgeConfig::new(Duration::from_nanos(10)).with_time_getter(test_time),
-        Arc::new(super::HedgeStats {
-            total: AtomicU64::new(0),
-            hedged: AtomicU64::new(0),
-            hedge_wins: AtomicU64::new(0),
-            pending: AtomicU64::new(0),
-            slot_waiters: parking_lot::Mutex::new(Vec::new()),
-        }),
+        Hedge::new((), HedgeConfig::new(Duration::ZERO)).stats,
     );
 
     let first = Pin::new(&mut fut).poll(&mut cx);

@@ -12,6 +12,7 @@ use crate::combinator::PeakEwmaHedgeController;
 use crate::sync::atomic::{AtomicU64, Ordering};
 use crate::time::{Sleep, wall_now};
 use crate::types::Time;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -208,7 +209,10 @@ struct HedgeStats {
     /// future that loses the slot race must be re-woken when another future
     /// releases its slot — otherwise it parks only on its (slow) primary and its
     /// hedge is silently never dispatched even while a slot is available.
-    slot_waiters: parking_lot::Mutex<Vec<Waker>>,
+    /// Each future has at most one entry, under the number of its [`SlotWaiter`].
+    slot_waiters: parking_lot::Mutex<BTreeMap<u64, Waker>>,
+    /// The number of the next [`SlotWaiter`].
+    next_slot_waiter: AtomicU64,
 }
 
 impl HedgeStats {
@@ -237,17 +241,6 @@ impl HedgeStats {
         }
     }
 
-    /// Register a waker to be notified when a pending slot frees up. Deduped via
-    /// `Waker::will_wake` so repeated polls of the same future don't accumulate
-    /// duplicate entries.
-    fn register_slot_waiter(&self, waker: &Waker) {
-        let mut waiters = self.slot_waiters.lock();
-        if waiters.iter().any(|existing| existing.will_wake(waker)) {
-            return;
-        }
-        waiters.push(waker.clone());
-    }
-
     #[allow(deprecated)]
     fn release_pending_slot(&self) {
         let released = self
@@ -270,7 +263,7 @@ impl HedgeStats {
             let mut waiters = self.slot_waiters.lock();
             std::mem::take(&mut *waiters)
         };
-        for waker in waiters {
+        for waker in waiters.into_values() {
             waker.wake();
         }
     }
@@ -280,6 +273,52 @@ impl HedgeStats {
             self.hedge_wins.fetch_add(1, Ordering::Relaxed);
         }
         self.release_pending_slot();
+    }
+}
+
+/// One future's place among the wakers that wait for a pending slot. Dropping
+/// it withdraws the waker.
+///
+/// The number belongs to the future. Its wakers cannot name it, because
+/// `Waker::will_wake` may deny that two wakers wake the same task
+/// (asupersync-bi2462.297).
+struct SlotWaiter {
+    stats: Arc<HedgeStats>,
+    id: u64,
+}
+
+impl SlotWaiter {
+    fn new(stats: &Arc<HedgeStats>) -> Self {
+        Self {
+            stats: Arc::clone(stats),
+            id: stats.next_slot_waiter.fetch_add(1, Ordering::Relaxed),
+        }
+    }
+
+    /// Asks for a wake of `waker`, and no longer of an earlier one, when a
+    /// pending slot frees up.
+    fn register(&self, waker: &Waker) {
+        let known = self
+            .stats
+            .slot_waiters
+            .lock()
+            .get(&self.id)
+            .is_some_and(|known| known.will_wake(waker));
+        if known {
+            return;
+        }
+        // A custom waker may run any code when it is cloned or dropped, so
+        // neither happens under the lock.
+        let waker = waker.clone();
+        let replaced = self.stats.slot_waiters.lock().insert(self.id, waker);
+        drop(replaced);
+    }
+}
+
+impl Drop for SlotWaiter {
+    fn drop(&mut self) {
+        let withdrawn = self.stats.slot_waiters.lock().remove(&self.id);
+        drop(withdrawn);
     }
 }
 
@@ -295,7 +334,8 @@ impl<S> Hedge<S> {
                 hedged: AtomicU64::new(0),
                 hedge_wins: AtomicU64::new(0),
                 pending: AtomicU64::new(0),
-                slot_waiters: parking_lot::Mutex::new(Vec::new()),
+                slot_waiters: parking_lot::Mutex::new(BTreeMap::new()),
+                next_slot_waiter: AtomicU64::new(0),
             }),
             ready_observed: false,
         }
@@ -482,6 +522,9 @@ where
         max_pending: u32,
         stats: Arc<HedgeStats>,
         slot_held: bool,
+        /// Present while the future waits for a slot, so that every end of
+        /// this state withdraws its waker.
+        slot_waiter: Option<SlotWaiter>,
         delay_elapsed: bool,
         primary_error: Option<Box<S::Error>>,
         hedge_error: Option<Box<S::Error>>,
@@ -541,6 +584,7 @@ where
                 max_pending: config.max_pending,
                 stats,
                 slot_held: false,
+                slot_waiter: None,
                 delay_elapsed: false,
                 primary_error: None,
                 hedge_error: None,
@@ -599,6 +643,7 @@ where
                     max_pending,
                     stats,
                     slot_held,
+                    slot_waiter,
                     delay_elapsed,
                     primary_error,
                     hedge_error,
@@ -711,6 +756,7 @@ where
                             if !*slot_held {
                                 if stats.try_acquire_pending_slot(*max_pending) {
                                     *slot_held = true;
+                                    *slot_waiter = None;
                                     progressed = true;
                                 } else if primary.is_some() {
                                     // Park for a freed slot. Register BEFORE the
@@ -720,9 +766,12 @@ where
                                     // the future parks only on its slow primary
                                     // and its hedge never fires even once a slot
                                     // is freed by another hedge future.
-                                    stats.register_slot_waiter(cx.waker());
+                                    slot_waiter
+                                        .get_or_insert_with(|| SlotWaiter::new(stats))
+                                        .register(cx.waker());
                                     if stats.try_acquire_pending_slot(*max_pending) {
                                         *slot_held = true;
+                                        *slot_waiter = None;
                                         progressed = true;
                                     } else {
                                         return Poll::Pending;

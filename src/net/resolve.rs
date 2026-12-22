@@ -1,7 +1,8 @@
 //! Async DNS resolution helpers.
 //!
 //! Phase 0 offloads `ToSocketAddrs` to a dedicated thread per lookup to avoid
-//! blocking the async runtime.
+//! blocking the async runtime. A string that already is an address is parsed
+//! in the caller: it needs neither a thread nor the blocking pool.
 
 use crate::cx::Cx;
 use crate::runtime::SpawnError;
@@ -49,6 +50,9 @@ where
             return Ok(*first);
         }
     }
+    if let Some(literal) = literal_address(any_ref) {
+        return uncancelled(literal);
+    }
 
     spawn_blocking_resolve(move || {
         let mut addrs = resolve_socket_addrs(addr)?;
@@ -89,8 +93,52 @@ where
     if let Some(s) = any_ref.downcast_ref::<Vec<SocketAddr>>() {
         return Ok(s.clone());
     }
+    if let Some(literal) = literal_address(any_ref) {
+        return uncancelled(vec![literal]);
+    }
 
     spawn_blocking_resolve(move || resolve_socket_addrs(addr)).await
+}
+
+/// The address that a string already spells out (asupersync-bi2462.298).
+///
+/// `std` parses the same forms before it asks the system resolver, so reading
+/// one is no blocking work and needs no blocking pool. `None` means that only
+/// the resolver can answer, or refuse, the string.
+fn literal_address(addr: &dyn std::any::Any) -> Option<SocketAddr> {
+    let with_port = |host: &str, port: u16| {
+        let ip: std::net::IpAddr = host.parse().ok()?;
+        Some(SocketAddr::new(ip, port))
+    };
+    if let Some(s) = addr.downcast_ref::<&'static str>() {
+        return s.parse().ok();
+    }
+    if let Some(s) = addr.downcast_ref::<String>() {
+        return s.parse().ok();
+    }
+    if let Some((host, port)) = addr.downcast_ref::<(&'static str, u16)>() {
+        return with_port(host, *port);
+    }
+    if let Some((host, port)) = addr.downcast_ref::<(String, u16)>() {
+        return with_port(host, *port);
+    }
+    None
+}
+
+/// Refuses a caller that is already cancelled, as [`unless_cancelled`] does
+/// before it first polls a lookup.
+fn uncancelled<T>(resolved: T) -> io::Result<T> {
+    let cancelled =
+        Cx::current().is_some_and(|cx| cx.is_cancel_requested() && cx.checkpoint().is_err());
+    if cancelled {
+        Err(resolution_cancelled())
+    } else {
+        Ok(resolved)
+    }
+}
+
+fn resolution_cancelled() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "dns resolution cancelled")
 }
 
 async fn spawn_blocking_resolve<F, T>(f: F) -> io::Result<T>
@@ -146,10 +194,7 @@ async fn unless_cancelled<T>(
     let mut cancelled = std::pin::pin!(cx.cancelled());
     std::future::poll_fn(|task| {
         if cancelled.as_mut().poll(task).is_ready() && cx.checkpoint().is_err() {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "dns resolution cancelled",
-            )));
+            return Poll::Ready(Err(resolution_cancelled()));
         }
         resolution.as_mut().poll(task)
     })
