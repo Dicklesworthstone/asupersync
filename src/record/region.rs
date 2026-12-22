@@ -1187,6 +1187,13 @@ pub struct RegionRecord {
     /// time from it. The first cancel creates it, so a region that is never
     /// cancelled allocates nothing (br-asupersync-x9mmxl).
     cancel_reported_at: Option<Arc<AtomicU64>>,
+    /// Weak reference to the non-task spawning principal `Cx` minted for an
+    /// owned `ChildRegion`. Kept weak so the region never retains `CxInner`
+    /// after callers drop it, while allowing region cancellation/close to
+    /// notify enrolled observers (such as `ListenerCancellation` on
+    /// `run_in`/`run_produced_owned_in`) through the standard post-lock wake
+    /// path.
+    principal_cx: Option<Weak<RwLock<crate::types::CxInner>>>,
     /// Tracing span for region lifecycle (only active with tracing-integration feature).
     #[cfg(feature = "tracing-integration")]
     span: Span,
@@ -1306,8 +1313,23 @@ impl RegionRecord {
             spawn_fallback: std::sync::OnceLock::new(),
             spawn_fallback_permitted: AtomicBool::new(true),
             cancel_reported_at: None,
+            principal_cx: None,
             span,
         }
+    }
+
+    /// Associates the non-task spawning principal `Cx` of an owned child
+    /// region so region cancellation and close propagate to observers enrolled
+    /// on [`crate::cx::ChildRegion::cx`].
+    pub(crate) fn set_principal_cx(&mut self, cx: Weak<RwLock<crate::types::CxInner>>) {
+        self.principal_cx = Some(cx);
+    }
+
+    /// Upgrades this region's owned-child principal context if any caller
+    /// still holds a handle to it.
+    #[must_use]
+    pub(crate) fn principal_cx(&self) -> Option<Arc<RwLock<crate::types::CxInner>>> {
+        self.principal_cx.as_ref().and_then(Weak::upgrade)
     }
 
     /// Marks this region sealed: once it holds no live work it begins a

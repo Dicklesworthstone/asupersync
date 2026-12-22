@@ -3299,6 +3299,33 @@ async fn pump_writes_with_body_diagnostics(
     }
 }
 
+/// Drain the connection-internal response funnel even when the connection's own
+/// `task_cx` has been cancelled (for example when `Http2Listener::run_produced_owned_in`
+/// runs accepted connections inside a service region that begins closing).
+///
+/// Ordinary `resp_rx.recv(task_cx)` returns `Err(RecvError::Cancelled)` on the
+/// first checkpoint without inspecting queued items or registering a waker,
+/// which drops `FunnelItem::ProducedDone` on the floor and strands
+/// `ActiveProducedBody` + `InFlightRequestGuard` until drain escalation.
+async fn recv_funnel_item(
+    resp_rx: &mut mpsc::Receiver<FunnelItem>,
+    task_cx: &Cx,
+) -> Result<FunnelItem, mpsc::RecvError> {
+    match resp_rx.try_recv() {
+        Ok(item) => return Ok(item),
+        Err(mpsc::RecvError::Disconnected) => return Err(mpsc::RecvError::Disconnected),
+        Err(mpsc::RecvError::Empty | mpsc::RecvError::Cancelled) => {}
+    }
+    let mut wake_guard = task_cx.masked_poll_guard();
+    let mut recv = std::pin::pin!(resp_rx.recv(task_cx));
+    std::future::poll_fn(|cx| {
+        let (polled, suppressed) = task_cx.masked_poll(true, || recv.as_mut().poll(cx));
+        wake_guard.set_suppressed(suppressed);
+        polled
+    })
+    .await
+}
+
 /// Wait for the next driver event: incoming frame, completed handler
 /// response, or a shutdown-phase transition.
 async fn next_driver_event(
@@ -3325,7 +3352,7 @@ async fn next_driver_event(
     if watch_drain && signal.is_shutting_down() {
         return DriverEvent::DrainRequested;
     }
-    let mut recv_fut = std::pin::pin!(resp_rx.recv(task_cx));
+    let mut recv_fut = std::pin::pin!(recv_funnel_item(resp_rx, task_cx));
     let mut force_fut = std::pin::pin!(signal.wait_for_phase(ShutdownPhase::ForceClosing));
     let mut drain_fut = std::pin::pin!(signal.wait_for_phase(ShutdownPhase::Draining));
     // Fixed absolute deadline: the stage-1 -> stage-2 GOAWAY window must not

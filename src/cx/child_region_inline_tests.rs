@@ -2915,4 +2915,157 @@ mod resource_limit_tests {
         assert_eq!(lab.state.regions_len(), 1, "the closed parent minted no child");
         finish_lab(&mut lab, root, owner);
     }
+
+    #[test]
+    fn principal_cx_observes_direct_cancel_close_within_and_parent_cancel() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let runtime = RuntimeBuilder::current_thread()
+            .build()
+            .expect("current-thread runtime builds");
+        runtime.block_on(async {
+            let root_cx = Cx::current().expect("root task context");
+
+            // 1. Direct ChildRegion::cancel wakes an observer on child.cx()
+            //    without cancelling the parent task.
+            let direct = root_cx
+                .open_child_region(ChildRegionSpec::inherit())
+                .await
+                .expect("mint direct child");
+            let direct_cx = direct.cx().clone();
+            let direct_parked = Arc::new(AtomicBool::new(false));
+            let direct_parked_flag = Arc::clone(&direct_parked);
+            let mut direct_waiter = root_cx
+                .spawn(move |_task_cx| async move {
+                    let mut cancelled = std::pin::pin!(direct_cx.cancelled());
+                    std::future::poll_fn(|cx| {
+                        let res = cancelled.as_mut().poll(cx);
+                        if res.is_pending() {
+                            direct_parked_flag.store(true, Ordering::Release);
+                        }
+                        res
+                    })
+                    .await;
+                    direct_cx.cancel_reason()
+                })
+                .expect("spawn direct observer");
+            while !direct_parked.load(Ordering::Acquire) {
+                crate::runtime::yield_now().await;
+            }
+            let direct_reason = CancelReason::user("direct child cancel");
+            direct.cancel(direct_reason.clone()).unwrap();
+            let observed = crate::time::timeout(
+                root_cx.now(),
+                Duration::from_secs(3),
+                direct_waiter.join(&root_cx),
+            )
+            .await
+            .expect("direct cancel wakes principal observer")
+            .expect("observer completes");
+            assert_eq!(observed, Some(direct_reason));
+            assert!(!root_cx.is_cancel_requested());
+            direct.close().await.unwrap();
+
+            // 2. ChildRegion::close_within marks child.cx() cancelled and wakes
+            //    a parked observer even while a descendant straggler keeps the
+            //    region open past the close_within bound.
+            let closing = root_cx
+                .open_child_region(ChildRegionSpec::inherit())
+                .await
+                .expect("mint closing child");
+            let closing_cx = closing.cx().clone();
+            let release_straggler = Arc::new(AtomicBool::new(false));
+            let release_flag = Arc::clone(&release_straggler);
+            let _straggler = closing
+                .cx()
+                .spawn(move |_task_cx| async move {
+                    while !release_flag.load(Ordering::Acquire) {
+                        crate::runtime::yield_now().await;
+                    }
+                })
+                .expect("spawn straggler");
+            let closing_parked = Arc::new(AtomicBool::new(false));
+            let closing_parked_flag = Arc::clone(&closing_parked);
+            let mut closing_waiter = root_cx
+                .spawn(move |_task_cx| async move {
+                    let mut cancelled = std::pin::pin!(closing_cx.cancelled());
+                    std::future::poll_fn(|cx| {
+                        let res = cancelled.as_mut().poll(cx);
+                        if res.is_pending() {
+                            closing_parked_flag.store(true, Ordering::Release);
+                        }
+                        res
+                    })
+                    .await;
+                    closing_cx.is_cancel_requested()
+                })
+                .expect("spawn close observer");
+            while !closing_parked.load(Ordering::Acquire) {
+                crate::runtime::yield_now().await;
+            }
+            let report = closing.close_within(Duration::from_millis(20)).await.unwrap();
+            assert_eq!(report.outcome, ChildRegionCloseOutcome::TimedOut);
+            let saw_cancel = crate::time::timeout(
+                root_cx.now(),
+                Duration::from_secs(3),
+                closing_waiter.join(&root_cx),
+            )
+            .await
+            .expect("close_within wakes principal observer")
+            .expect("close observer completes");
+            assert!(saw_cancel);
+            release_straggler.store(true, Ordering::Release);
+
+            // 3. Ancestor region cancel propagates ParentCancelled to a nested
+            //    ChildRegion::cx() and wakes its observer.
+            let parent = root_cx
+                .open_child_region(ChildRegionSpec::inherit())
+                .await
+                .expect("mint parent child");
+            let grandchild = parent
+                .cx()
+                .open_child_region(ChildRegionSpec::inherit())
+                .await
+                .expect("mint grandchild");
+            let grandchild_cx = grandchild.cx().clone();
+            let gc_parked = Arc::new(AtomicBool::new(false));
+            let gc_parked_flag = Arc::clone(&gc_parked);
+            let mut gc_waiter = root_cx
+                .spawn(move |_task_cx| async move {
+                    let mut cancelled = std::pin::pin!(grandchild_cx.cancelled());
+                    std::future::poll_fn(|cx| {
+                        let res = cancelled.as_mut().poll(cx);
+                        if res.is_pending() {
+                            gc_parked_flag.store(true, Ordering::Release);
+                        }
+                        res
+                    })
+                    .await;
+                    grandchild_cx.cancel_reason().map(|r| r.kind)
+                })
+                .expect("spawn grandchild observer");
+            while !gc_parked.load(Ordering::Acquire) {
+                crate::runtime::yield_now().await;
+            }
+            parent
+                .cancel(CancelReason::user("parent subtree cancel"))
+                .unwrap();
+            let gc_kind = crate::time::timeout(
+                root_cx.now(),
+                Duration::from_secs(3),
+                gc_waiter.join(&root_cx),
+            )
+            .await
+            .expect("parent cancel wakes grandchild principal observer")
+            .expect("grandchild observer completes");
+            assert_eq!(gc_kind, Some(crate::types::CancelKind::ParentCancelled));
+            assert!(!root_cx.is_cancel_requested());
+            grandchild.close().await.unwrap();
+            parent.close().await.unwrap();
+        });
+        assert_eq!(
+            runtime.drain_root_region(Duration::from_secs(5)),
+            crate::runtime::RootDrainOutcome::Quiescent
+        );
+    }
 }

@@ -7282,6 +7282,9 @@ impl RuntimeState {
             applied.is_ok(),
             "an unspecified context accepts any admitted region envelope"
         );
+        if let Some(region) = self.region_mut(child_region) {
+            region.set_principal_cx(Arc::downgrade(&principal_cx.inner));
+        }
         let close_notify = self
             .region(child_region)
             .map(|region| region.close_notify.clone())
@@ -10271,6 +10274,7 @@ impl RuntimeState {
             let mut drain_stamp = None;
             let mut region_cancel_observed = false;
             let mut close_transition = None;
+            let mut principal_cx = None;
             if let Some(region) = regions
                 .resolve_mut(&mut self.regions)
                 .get_mut(rid.arena_index())
@@ -10278,6 +10282,7 @@ impl RuntimeState {
                 if region.state() != crate::record::region::RegionState::Closed {
                     drain_stamp = Some(region.cancel_report_stamp());
                     region_cancel_observed = true;
+                    principal_cx = region.principal_cx();
                 }
                 // Use the properly chained reason.
                 // Try to transition to Closing with the reason.
@@ -10294,7 +10299,30 @@ impl RuntimeState {
                     let new_state = region.state();
                     close_transition = Some((region.parent, old_state, new_state));
                 } else if region.state() != crate::record::region::RegionState::Closed {
-                    region.strengthen_cancel_reason(region_reason);
+                    region.strengthen_cancel_reason(region_reason.clone());
+                }
+            }
+            if let Some(inner) = principal_cx {
+                let principal_wakes = {
+                    let mut guard = inner.write();
+                    let newly_requested = !guard.is_cancel_requested();
+                    guard.set_cancel_requested(true);
+                    let reason_changed = if let Some(existing) = guard.cancel_reason.as_mut() {
+                        existing.strengthen(&region_reason)
+                    } else {
+                        guard.cancel_reason = Some(region_reason);
+                        true
+                    };
+                    if newly_requested || reason_changed || guard.cancel_wakers_pending {
+                        let snapshot = guard.cancel_waker_snapshot();
+                        guard.cancel_wakers_pending = false;
+                        snapshot
+                    } else {
+                        smallvec::SmallVec::new()
+                    }
+                };
+                if !principal_wakes.is_empty() {
+                    wakes.merge(CancelWakeEffects::new(principal_wakes));
                 }
             }
             if region_cancel_observed {
