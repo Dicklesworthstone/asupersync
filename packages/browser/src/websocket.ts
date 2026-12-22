@@ -575,7 +575,8 @@ export function prepareBrowserWebSocketAuthority(authority: BrowserWebSocketAuth
   return Object.freeze({ allowedOrigins: Object.freeze(allowedOrigins), allowedProtocols: Object.freeze(allowedProtocols),
     allowInsecure, maxConcurrentConnections });
 }
-function connectRequest(options: BrowserWebSocketConnectOptions, authority: BrowserWebSocketGrant["authority"]) {
+/** Decide whether a grant covers one new connection. Throws on a malformed request. */
+export function admitBrowserWebSocket(options: BrowserWebSocketConnectOptions, authority: BrowserWebSocketGrant["authority"]) {
   const url = socketUrl(options.url), suppliedProtocols = options.protocols ?? [];
   if (!Array.isArray(suppliedProtocols)) throw new TypeError("invalid WebSocket protocols");
   const count = suppliedProtocols.length, protocols: string[] = [];
@@ -1342,7 +1343,7 @@ export function createBrowserWebSocketManager(dependencies: {
         const found = dependencies.lookup?.(scopeKey);
         if (!found) return fail("WebSocket connection authority is unavailable", "capability_denied");
         grant = found;
-        const checkedRequest = connectRequest(options, grant.authority);
+        const checkedRequest = admitBrowserWebSocket(options, grant.authority);
         if (checkedRequest.outcome !== "ok") return checkedRequest;
         request = checkedRequest.value;
         prepared = prepare(dependencies.globalObject(), undefined, options, true);

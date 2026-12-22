@@ -727,7 +727,10 @@ function nextClientBrowserRuntimeOptions(
     healthScopeKey: options.healthScopeKey,
     now: options.now,
     fetchAuthority: options.fetchAuthority,
-  };
+    webSocketAuthority: options.webSocketAuthority,
+    webTransportAuthority: options.webTransportAuthority,
+    // Demands every option, so that a new one cannot be dropped here unnoticed.
+  } satisfies Record<keyof BrowserRuntimeOptions, unknown>;
 }
 
 export function createNextUnsupportedRuntimeError(

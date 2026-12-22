@@ -170,7 +170,9 @@ async function fixture(options = {}) {
   });
   await module.evaluate();
   const core = module.namespace;
-  const created = core.runtime_create();
+  const created = core.runtime_create({
+    webTransportAuthority: { allowedOrigins: ["https://transport.example.test"] },
+  });
   assert.equal(created.outcome, "ok");
   const runtime = created.value;
   const entered = core.scope_enter({ parent: runtime });
@@ -617,6 +619,34 @@ test("WT-RUNTIME: close nested active and retained sessions without duplicate jo
   hosts.forEach(assertHostClosed);
   assertReleased(core, session);
   assertReleased(core, opened.value);
+});
+
+test("WT-GRANT: only a granted origin reaches the host, and the grant ends with its runtime", async () => {
+  const { core, hosts, runtime, scope } = await fixture();
+  const child = core.scope_enter({ parent: scope }).value;
+  const denied = (owner, url) => {
+    const outcome = core.webtransport_open({ scope: owner, url });
+    assert.equal(outcome.outcome, "err", url);
+    assert.equal(outcome.failure.code, "capability_denied", url);
+  };
+  for (const owner of [scope, child]) {
+    denied(owner, "https://transport.example.test:8443/");
+    denied(owner, "https://other.example.test/");
+    denied(owner, "https://transport.example.test.evil.test/");
+  }
+  assert.equal(hosts.length, 1, "a refusal must not construct a session");
+  assert.equal(core.webtransport_open({ scope: child, url: "https://transport.example.test/child" }).outcome, "ok");
+  assert.equal(core.runtime_close(runtime).outcome, "ok");
+  denied(scope, "https://transport.example.test/late");
+
+  const bare = core.scope_enter({ parent: core.runtime_create().value }).value;
+  denied(bare, "https://transport.example.test/");
+  for (const origin of ["*", "https://*.example.test", "http://transport.example.test",
+    "https://transport.example.test/path", "https://user@transport.example.test", "", 7]) {
+    const refused = core.runtime_create({ webTransportAuthority: { allowedOrigins: [origin] } });
+    assert.equal(refused.outcome, "err", `${origin} is no exact origin`);
+  }
+  assert.equal(hosts.length, 2);
 });
 
 test("WT-SUBTREE: closing one scope preserves an unrelated sibling session", async () => {

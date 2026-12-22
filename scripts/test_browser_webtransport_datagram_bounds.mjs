@@ -104,7 +104,9 @@ async function fixture(t, options = {}) {
   });
   await module.evaluate();
   const core = module.namespace;
-  const runtime = core.runtime_create().value;
+  const runtime = core.runtime_create({
+    webTransportAuthority: { allowedOrigins: ["https://transport.example.test"] },
+  }).value;
   const scope = core.scope_enter({ parent: runtime }).value;
   const opened = core.webtransport_open({ scope, url: "https://transport.example.test/" });
   assert.equal(opened.outcome, "ok");

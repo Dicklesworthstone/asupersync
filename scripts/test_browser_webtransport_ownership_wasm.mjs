@@ -226,7 +226,10 @@ async function fixture(t, options = {}) {
   const sdk = entry.namespace;
   const raw = actualBindings.namespace;
   const snapshot = () => JSON.parse(raw.browser_operator_snapshot());
-  const runtime = ok(await sdk.createBrowserRuntime({ eagerInit: false }));
+  const runtime = ok(await sdk.createBrowserRuntime({
+    eagerInit: false,
+    webTransportAuthority: { allowedOrigins: ["https://transport.example.test"] },
+  }));
   const scope = ok(runtime.enterScope("WebTransport ownership"));
   t.after(async () => {
     await options.release?.();

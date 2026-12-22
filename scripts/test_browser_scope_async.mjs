@@ -10,7 +10,8 @@ import { readFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { createContext, SourceTextModule, runInContext } from "node:vm";
+import { setFlagsFromString } from "node:v8";
+import { createContext, SourceTextModule, runInContext, runInNewContext } from "node:vm";
 
 const files = [
   ["sdk", "packages/browser/src/index.ts", true],
@@ -95,7 +96,9 @@ async function loadSdk(closeInterceptor, joinInterceptor, spawnInterceptor, canc
   context.wasmBytes = wasmBytes;
   await runInContext("sdk.init({ module_or_path: wasmBytes })", context);
   const raw = modules.get("./asupersync.js").namespace;
-  return { sdk: entry.namespace, snapshot: () => JSON.parse(raw.browser_operator_snapshot()) };
+  // Already loaded, so this only returns the instance the SDK runs on.
+  const { memory } = await raw.default();
+  return { sdk: entry.namespace, memory, snapshot: () => JSON.parse(raw.browser_operator_snapshot()) };
 }
 
 const ok = value => ({ outcome: "ok", value });
@@ -2170,4 +2173,28 @@ test("task retry can retire a refused timer cleanup without repeating user work"
   assert.equal(calls, 1);
   assert.strictEqual(await task.completed, failure);
   unwrap(await scope.closeAsync());
+});
+
+test("100,000 finished tasks leave neither wasm memory nor JS heap behind", async (t) => {
+  setFlagsFromString("--expose-gc");
+  const collectGarbage = runInNewContext("gc");
+  const { runtime, snapshot, memory } = await fixture(t);
+  const scope = unwrap(runtime.enterScope("many-tasks"));
+  const measureAfter = (count) => {
+    for (let done = 0; done < count; done += 1) {
+      unwrap(unwrap(scope.spawnTask({ label: "one of many" })).join(ok(undefined)));
+    }
+    collectGarbage();
+    return { wasm: memory.buffer.byteLength, js: process.memoryUsage().heapUsed };
+  };
+  const first = measureAfter(5_000);
+  const last = measureAfter(95_000);
+  const grown = { wasm: last.wasm - first.wasm, js: last.js - first.js };
+  const { tasks, pressure } = snapshot();
+  t.diagnostic(JSON.stringify({ first, last, grown, kept_events: pressure.sample_count }));
+  assert.equal(tasks.total, 0);
+  assert.ok(grown.wasm <= 1_048_576, `wasm memory grew by ${grown.wasm} bytes`);
+  assert.ok(grown.js <= 1_048_576, `the JS heap grew by ${grown.js} bytes`);
+  // WasmBoundaryEventLog::CAPACITY in src/types/wasm_abi.rs.
+  assert.ok(pressure.sample_count <= 4096, `${pressure.sample_count} boundary events kept`);
 });

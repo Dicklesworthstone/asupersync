@@ -17,6 +17,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
+import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -69,6 +70,44 @@ for (const name of ["index.js", "asupersync.js", "webtransport-streams.js"]) {
 }
 serve("/core/asupersync_bg.wasm", "packages/browser-core/asupersync_bg.wasm", "application/wasm");
 
+/**
+ * Serve both framework adapters and React itself, from the project that
+ * ASUPERSYNC_REACT_TEST_ROOT=/path/to/project names; it has `react` and `react-dom`
+ * installed. React ships CommonJS only, so each file is wrapped in a module that
+ * names its neighbours.
+ */
+export function serveFrameworks() {
+  serve("/next/index.js", "packages/next/src/index.ts");
+  serve("/react/index.js", "packages/react/src/index.ts");
+  const requireReact = createRequire(process.env.ASUPERSYNC_REACT_TEST_ROOT
+    ? `${process.env.ASUPERSYNC_REACT_TEST_ROOT}/package.json`
+    : new URL("../packages/react/package.json", import.meta.url));
+  const serveCommonJs = (name, file, neighbours, load = requireReact) => {
+    const source = readFileSync(`${dirname(load.resolve(`${name}/package.json`))}/cjs/${file}`, "utf8");
+    const exported = name === "react" ? Object.keys(requireReact("react")) : [];
+    serveText(`/vendor/${file.replace(".development", "")}`, `
+${neighbours.map((neighbour, index) => `import n${index} from "/vendor/${neighbour}.js";`).join("\n")}
+const module = { exports: {} }, process = { env: { NODE_ENV: "development" } };
+const require = (name) => ({ ${neighbours.map((neighbour, index) => `"${neighbour}": n${index}`).join(", ")} })[name];
+((exports) => {${source}
+})(module.exports);
+export default module.exports;
+export const { ${exported.join(", ")} } = module.exports;`);
+  };
+  serveCommonJs("react", "react.development.js", []);
+  serveCommonJs("react-dom", "react-dom.development.js", ["react"]);
+  serveCommonJs("scheduler", "scheduler.development.js", [], createRequire(requireReact.resolve("react-dom/package.json")));
+  serveCommonJs("react-dom", "react-dom-client.development.js", ["react", "react-dom", "scheduler"]);
+}
+
+export const pause = (milliseconds) => new Promise((resolve) => { setTimeout(resolve, milliseconds); });
+
+/** Complete the server's half of a WebSocket handshake. */
+export function acceptWebSocket(request, socket) {
+  const accept = createHash("sha1").update(`${request.headers["sec-websocket-key"]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
+  socket.write(`HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: ${accept}\r\n\r\n`);
+}
+
 /** Listen on a free loopback port and return the origin without a trailing slash. */
 export async function listen(server) {
   await new Promise((resolve, reject) => {
@@ -80,8 +119,9 @@ export async function listen(server) {
 
 /**
  * Run `runEngine(browser, engine, origin)` in every engine at once. It returns
- * its cells, `{ passed, ... }`. Prints one JSON line per cell and throws if a
- * cell failed or the number of cells is not `cellsPerEngine`.
+ * its cells, `{ passed, limit?, ... }`. A cell with `limit` shows something that the
+ * engine cannot do; it is counted apart from the passed cells. Prints one JSON line per
+ * cell and sets exit code 1 if a cell failed or their number is not `cellsPerEngine`.
  */
 export async function runSuite({ scenario_id, no_claim, cellsPerEngine }, runEngine) {
   const server = createServer((request, response) => {
@@ -106,8 +146,13 @@ export async function runSuite({ scenario_id, no_claim, cellsPerEngine }, runEng
     }))).flat();
     for (const cell of cells) console.log(JSON.stringify(cell));
     const failed = cells.filter((cell) => !cell.passed);
-    console.log(JSON.stringify({ cells: cells.length, passed: cells.length - failed.length, failed: failed.length }));
-    assert.equal(cells.length, engines.length * cellsPerEngine, "every cell ran");
-    assert.deepEqual(failed.map((cell) => `${cell.engine}/${cell.cell}`), []);
+    const expected = engines.length * cellsPerEngine;
+    const limits = cells.filter((cell) => cell.passed && cell.limit).length;
+    console.log(JSON.stringify({
+      cells: cells.length, expected, passed: cells.length - failed.length - limits,
+      engine_limits: limits, failed: failed.length,
+    }));
+    // Not a throw: an uncaught error can end the process before a pipe has taken every line.
+    if (cells.length !== expected || failed.length > 0) process.exitCode = 1;
   } finally { server.close(); }
 }

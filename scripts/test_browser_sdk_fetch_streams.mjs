@@ -309,7 +309,10 @@ async function fixture(t, options = {}) {
   await modules.fetchEvents.link(link);
   await modules.fetchEvents.evaluate();
   const sdk = modules.sdk.namespace;
-  const runtime = unwrap(await sdk.createBrowserRuntime({ fetchAuthority: authority }));
+  const runtime = unwrap(await sdk.createBrowserRuntime({
+    fetchAuthority: authority,
+    webTransportAuthority: { allowedOrigins: ["https://transport.example.test"] },
+  }));
   const scope = unwrap(runtime.enterScope("fetch-stream-regression"));
   t.after(async () => {
     controls.taskCancel = unitJson;
@@ -613,17 +616,161 @@ test("SDK-FETCH-HTTP-ERROR: HTTP failure status remains a readable response", { 
   unwrap(await handle.closed);
 });
 
-test("SDK-FETCH-RAW-COMPAT: legacy fetchRequest retains its raw ABI path and return kind", { timeout: 5000 }, async (t) => {
-  const { sdk, scope, calls } = await fixture(t);
+test("SDK-FETCH-REQUEST-JOIN: fetchRequest delivers status, headers and the whole body", { timeout: 5000 }, async (t) => {
+  const { sdk, scope, calls, liveTasks } = await fixture(t);
   const handle = unwrap(scope.fetchRequest({ url: requestUrl, method: "POST", body: new Uint8Array([1, 2]) }));
   assert.ok(handle instanceof sdk.FetchHandle);
+  assert.ok(handle.core instanceof sdk.CoreFetchHandle);
   assert.equal(handle.toJSON().kind, "fetch_request");
-  assert.equal(calls.rawFetch.length, 1);
-  assert.equal(calls.rawFetch[0].url, requestUrl);
-  assert.deepEqual(calls.rawFetch[0].body, [1, 2]);
-  handleMatches(calls.rawFetch[0].scope, scope);
-  assert.equal(calls.network.length, 0);
-  assert.equal(calls.spawn.length, 0);
+  assert.equal(handle.toJSON().slot, calls.issuedTasks[0].slot, "the handle names its ledger task");
+  await turn();
+  assert.equal(calls.rawFetch.length, 0, "the raw fetch ABI returns no response and would send a second request");
+  assert.equal(calls.network.length, 1);
+  assert.equal(calls.network[0].init.method, "POST");
+  assert.equal(calls.network[0].init.redirect, "error");
+  assert.deepEqual(Array.from(calls.network[0].init.body), [1, 2]);
+  const joined = handle.join();
+  assert.equal(handle.join(), joined, "every caller gets the same result");
+  const body = calls.network[0].respond(responseBody(), {
+    status: 404, statusText: "Not Found", headers: { "x-result": "joined" },
+  });
+  body.input.enqueue(new Uint8Array([3, 4]));
+  body.input.enqueue(new Uint8Array([5]));
+  body.input.close();
+  const response = unwrap(await joined);
+  assert.equal(response.status, 404, "an HTTP error status is an ordinary response");
+  assert.equal(response.statusText, "Not Found");
+  assert.equal(response.url, requestUrl);
+  assert.ok(response.headers.some(([name, value]) => name === "x-result" && value === "joined"));
+  assert.deepEqual(Array.from(response.body), [3, 4, 5]);
+  assert.equal(liveTasks.size, 0);
+  assert.equal(calls.join.length, 1);
+  assert.equal(calls.join[0].outcome.outcome, "ok");
+  unwrap(await handle.cancel("the request has already ended"));
+  assert.equal(calls.cancel.length, 0);
+});
+
+test("SDK-FETCH-REQUEST-UNREAD: a fetchRequest that nobody joins still ends and frees its slot", { timeout: 5000 }, async (t) => {
+  const { sdk, scope, calls, liveTasks } = await fixture(t);
+  const count = sdk.BROWSER_FETCH_LIMITS.maxRequestsPerRuntime + 6;
+  for (let index = 0; index < count; index += 1) {
+    unwrap(scope.fetchRequest({ url: requestUrl, method: "GET" }));
+    await turn();
+    const body = calls.network[index].respond();
+    body.input.enqueue(new Uint8Array([index]));
+    body.input.close();
+    for (let wait = 0; wait < 5 && liveTasks.size > 0; wait += 1) await turn();
+    assert.equal(liveTasks.size, 0, `request ${index} kept its task`);
+  }
+  assert.equal(calls.join.length, count);
+});
+
+test("SDK-FETCH-REQUEST-CANCEL: cancel aborts the host request at once and joins as cancelled", { timeout: 5000 }, async (t) => {
+  const { scope, calls, liveTasks } = await fixture(t);
+  const beforeHeaders = unwrap(scope.fetchRequest({ url: requestUrl, method: "GET" }));
+  const duringBody = unwrap(scope.fetchRequest({ url: requestUrl, method: "GET" }));
+  await turn();
+  const body = calls.network[1].respond();
+  body.input.enqueue(new Uint8Array([1]));
+  await turn();
+  for (const [index, handle] of [beforeHeaders, duringBody].entries()) {
+    const cancelling = handle.cancel("the user left the page");
+    assert.equal(calls.network[index].init.signal.aborted, true);
+    const stopped = cancellation(await cancelling);
+    assert.equal(stopped.kind, "fetch_cancel");
+    assert.equal(stopped.message, "the user left the page");
+    assert.deepEqual(cancellation(await handle.join()), stopped);
+  }
+  assert.equal(body.readable.locked, false);
+  assert.equal(calls.cancel.length, 2);
+  assert.equal(liveTasks.size, 0);
+  failure(await beforeHeaders.cancel(7), "compatibility_rejected");
+});
+
+test("SDK-FETCH-REQUEST-OWNER: closing the scope ends a fetchRequest and its join", { timeout: 5000 }, async (t) => {
+  for (const close of ["closeAsync", "close"]) {
+    // Like the real core, let a synchronous close release an owner with live tasks.
+    const { scope, calls, liveTasks } = await fixture(t, { acceptLiveOwnerClose: true });
+    const handle = unwrap(scope.fetchRequest({ url: requestUrl, method: "GET" }));
+    await turn();
+    const closed = scope[close]();
+    assert.equal(calls.network[0].init.signal.aborted, true, close);
+    unwrap(await closed);
+    cancellation(await handle.join());
+    assert.equal(liveTasks.size, 0, close);
+  }
+});
+
+test("SDK-FETCH-REQUEST-LIMITS: request and response bodies of fetchRequest are bounded", { timeout: 5000 }, async (t) => {
+  const { sdk, scope, calls, liveTasks } = await fixture(t);
+  const mebibyte = 1_048_576;
+  const post = (body) => scope.fetchRequest({ url: requestUrl, method: "POST", body });
+  // The former raw path had no limit of its own; bodies above the 1 MiB of scope.fetch() stay valid.
+  for (const [body, length] of [[new Uint8Array(2 * mebibyte), 2 * mebibyte], [[7, 8, 9], 3], [null, 0]]) {
+    const handle = unwrap(post(body));
+    await turn();
+    const request = calls.network.at(-1);
+    assert.equal(request.init.body?.byteLength ?? 0, length);
+    request.respond(null, { status: 204, statusText: "No Content" });
+    assert.equal(unwrap(await handle.join()).body.byteLength, 0);
+  }
+  const admitted = calls.network.length;
+  failure(post(new Uint8Array(sdk.BROWSER_FETCH_LIMITS.maxUploadBytes + 1)));
+  failure(post([1, 256]));
+  failure(scope.fetchRequest({ url: requestUrl, method: "GET", body: [1] }));
+  assert.equal(calls.network.length, admitted, "a refused body reaches no server");
+
+  const handle = unwrap(scope.fetchRequest({ url: requestUrl, method: "GET" }));
+  await turn();
+  const body = calls.network.at(-1).respond();
+  const chunk = new Uint8Array(mebibyte);
+  for (let sent = 0; sent <= sdk.BROWSER_FETCH_LIMITS.maxResponseBytes; sent += mebibyte) body.input.enqueue(chunk);
+  assert.match(failure(await handle.join()).message, /exceed/);
+  assert.equal(calls.network.at(-1).init.signal.aborted, true, "the rest of the response is not downloaded");
+  assert.equal(liveTasks.size, 0);
+});
+
+test("SDK-FETCH-REQUEST-FOREIGN: a wrapped core handle has no response to join", { timeout: 5000 }, async (t) => {
+  const { sdk } = await fixture(t);
+  const handle = new sdk.FetchHandle(new sdk.CoreFetchHandle({
+    kind: "fetch_request", slot: 9, generation: 1, owner_token: "42",
+  }));
+  assert.equal(handle.toJSON().kind, "fetch_request");
+  failure(await handle.join(), "compatibility_rejected");
+  failure(await handle.cancel(), "compatibility_rejected");
+});
+
+test("SDK-FETCH-REQUEST-LOCAL-HTTP: a server delivers a large response and sees a cancelled one disconnect", { timeout: 5000 }, async (t) => {
+  const payload = new Uint8Array(3 * 1_048_576 + 5).map((_, index) => index % 251);
+  const disconnected = deferred();
+  const server = createServer((request, response) => {
+    if (request.url === "/large") { response.end(payload); return; }
+    response.once("close", () => disconnected.resolve(response.writableFinished));
+    response.writeHead(200);
+    response.write("never finished");
+  });
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  });
+  const origin = "http://127.0.0.1:" + server.address().port;
+  const { scope, liveTasks } = await fixture(t, {
+    actualFetch: fetch,
+    authority: { allowedOrigins: [origin], allowedMethods: ["GET"], allowCredentials: false, maxHeaderCount: 0 },
+  });
+  const large = unwrap(await unwrap(scope.fetchRequest({ url: origin + "/large", method: "GET" })).join());
+  assert.equal(large.status, 200);
+  assert.ok(Buffer.from(large.body).equals(Buffer.from(payload)));
+  const endless = unwrap(scope.fetchRequest({ url: origin + "/endless", method: "GET" }));
+  await new Promise((resolve) => server.once("request", resolve));
+  cancellation(await endless.cancel("stop the download"));
+  assert.equal(await disconnected.promise, false, "the server must see the connection end early");
+  cancellation(await endless.join());
+  assert.equal(liveTasks.size, 0);
 });
 
 test("SDK-FETCH-DEFAULT-DENY: an empty runtime grant has no implicit fetch authority", { timeout: 5000 }, async (t) => {

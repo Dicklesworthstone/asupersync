@@ -1,7 +1,7 @@
 /** Scope-owned browser fetch with explicit authority and bounded streamed bytes. */
 import {
   Outcome as Outcomes, RegionHandle as CoreRegionHandle, taskCancel, taskJoin, taskSpawn,
-  type AbiVersion, type FetchAuthority, type FetchMethod, type HandleRef,
+  type AbiVersion, type FetchAuthority, type FetchMethod, type FetchRequest, type HandleRef,
   type Outcome, type RegionHandleRef, type TaskHandle,
   type WasmValue,
 } from "@asupersync/browser-core";
@@ -67,6 +67,18 @@ export interface BrowserFetchResponse {
   readonly statusText: string;
   readonly url: string;
   readonly headers: readonly (readonly [string, string])[];
+}
+
+/** A response that was read to its end, as RegionHandle.fetchRequest() delivers it. */
+export interface BrowserFetchResult extends BrowserFetchResponse {
+  readonly body: Uint8Array;
+}
+
+/** Internal state behind a FetchHandle: its ledger task, its result and its cancellation. */
+export interface BrowserFetchRequest {
+  readonly task: HandleRef;
+  readonly result: Promise<Outcome<BrowserFetchResult>>;
+  cancel(reason?: string): Promise<Outcome<void>>;
 }
 
 export type BrowserFetchRead = { done: true } | { done: false; value: Uint8Array };
@@ -298,7 +310,7 @@ interface Prepared {
   signal?: AbortSignal;
 }
 
-function prepare(options: BrowserFetchOptions, grant: FetchAuthority): Prepared {
+function prepare(options: BrowserFetchOptions, grant: FetchAuthority, maxRequestBytes: number): Prepared {
   if (!options || typeof options !== "object") throw new TypeError("fetch options must be an object");
   const { url: suppliedUrl, method: suppliedMethod = "GET", credentials = false,
     headers: suppliedHeaders = [], body, maxResponseBytes = BROWSER_FETCH_LIMITS.maxResponseBytes,
@@ -355,7 +367,7 @@ function prepare(options: BrowserFetchOptions, grant: FetchAuthority): Prepared 
       upload = body;
     } else {
       const view = byteView(body);
-      if (view.byteLength > BROWSER_FETCH_LIMITS.maxRequestBytes) throw new RangeError("fetch request body exceeds limit");
+      if (view.byteLength > maxRequestBytes) throw new RangeError("fetch request body exceeds limit");
       copied = view.slice();
     }
   }
@@ -588,6 +600,43 @@ class OwnedFetchUpload {
   finishRequest(): Promise<void> {
     return this.cancel("fetch response ended the request upload", true);
   }
+}
+
+/** fetchRequest() also accepts its body as a plain array of byte values. */
+function requestBytes(body: FetchRequest["body"] | null): BrowserFetchOptions["body"] {
+  if (!Array.isArray(body)) return body ?? undefined;
+  if (!body.every(value => Number.isInteger(value) && value >= 0 && value <= 255)) {
+    throw failure("fetch request body must be Uint8Array, ArrayBuffer, ArrayBufferView, or byte[]");
+  }
+  return Uint8Array.from(body);
+}
+
+/**
+ * Read a response to its end, whether or not anyone waits for the result: an unread
+ * response would keep its task and its place in the runtime's budget. The operation
+ * bounds the size by maxResponseBytes.
+ */
+async function collect(stream: FetchStreamHandle): Promise<Outcome<BrowserFetchResult>> {
+  const chunks: Uint8Array[] = [];
+  let length = 0;
+  const head = await stream.response();
+  while (head.outcome === "ok") {
+    const read = await stream.read();
+    if (read.outcome !== "ok" || read.value.done) break;
+    chunks.push(read.value.value);
+    length += read.value.value.byteLength;
+  }
+  // A failed or cancelled read is reported here too, once the host cleanup has ended.
+  const closed = await stream.closed;
+  if (closed.outcome !== "ok") return closed;
+  if (head.outcome !== "ok") return head;
+  const body = new Uint8Array(length);
+  let offset = 0;
+  for (const chunk of chunks) {
+    body.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return Object.freeze(Outcomes.ok(Object.freeze({ ...head.value, body })));
 }
 
 export interface BrowserFetchGrant { rootKey: string; authority: FetchAuthority; }
@@ -1132,41 +1181,61 @@ export function createBrowserFetchManager(dependencies: {
     }
   }
 
+  /** The one admission path of scope.fetch() and scope.fetchRequest(). */
+  function admit(scope: CoreRegionHandle, options: BrowserFetchOptions, version: AbiVersion | null,
+    maxRequestBytes: number): Outcome<Operation> {
+    try {
+      const supplied = scope.toJSON();
+      const validated = new CoreRegionHandle({ kind: supplied.kind,
+        slot: supplied.slot, generation: supplied.generation, owner_token: supplied.owner_token } as RegionHandleRef).toJSON();
+      const snapshot: RegionHandleRef = Object.freeze({ ...validated, kind: "region" });
+      const consumerVersion = version === null ? null : Object.freeze({ major: version.major, minor: version.minor });
+      if (consumerVersion && (!Number.isInteger(consumerVersion.major) || consumerVersion.major < 0 || consumerVersion.major > 65_535
+          || !Number.isInteger(consumerVersion.minor) || consumerVersion.minor < 0 || consumerVersion.minor > 65_535)) {
+        throw new TypeError("fetch ABI version fields must be unsigned 16-bit integers");
+      }
+      const scopeKey = browserFetchHandleKey(snapshot);
+      const grant = dependencies.lookup(scopeKey);
+      if (!grant) return failure("fetch requires a scope with retained explicit runtime authority", "capability_denied");
+      if (dependencies.isClosing(scopeKey)) return failure("fetch owner is closing", "capability_denied");
+      const request = prepare(options, grant.authority, maxRequestBytes);
+      if (dependencies.lookup(scopeKey) !== grant) return failure("fetch owner closed during request preparation", "capability_denied");
+      if (dependencies.isClosing(scopeKey)) return failure("fetch owner is closing", "capability_denied");
+      const count = roots.get(grant.rootKey) ?? 0;
+      if (count >= BROWSER_FETCH_LIMITS.maxRequestsPerRuntime) return failure("fetch runtime admission capacity exhausted", "compatibility_rejected", true);
+      roots.set(grant.rootKey, count + 1);
+      let spawned: ReturnType<typeof taskSpawn>;
+      try {
+        spawned = taskSpawn({ scope: snapshot, label: "browser-fetch-stream", cancel_kind: "fetch_cancel" }, consumerVersion);
+      } catch (error) {
+        releaseCredit(grant.rootKey);
+        throw error;
+      }
+      if (spawned.outcome !== "ok") { releaseCredit(grant.rootKey); return spawned; }
+      const operation = new Operation(scopeKey, grant, spawned.value, consumerVersion, request);
+      active.set(operation.taskKey, operation);
+      // launch owns all post-spawn checks, including their failure cleanup.
+      void operation.launch();
+      return Outcomes.ok(operation);
+    } catch (error) { return asFailure(error); }
+  }
+
   return {
     start(scope: CoreRegionHandle, options: BrowserFetchOptions, version: AbiVersion | null): Outcome<FetchStreamHandle> {
+      const admitted = admit(scope, options, version, BROWSER_FETCH_LIMITS.maxRequestBytes);
+      return admitted.outcome === "ok" ? Outcomes.ok(admitted.value.handle()) : admitted;
+    },
+    /** A fetch whose response is read into memory at once instead of on demand. */
+    request(scope: CoreRegionHandle, options: Omit<FetchRequest, "scope">, version: AbiVersion | null): Outcome<BrowserFetchRequest> {
       try {
-        const supplied = scope.toJSON();
-        const validated = new CoreRegionHandle({ kind: supplied.kind,
-          slot: supplied.slot, generation: supplied.generation, owner_token: supplied.owner_token } as RegionHandleRef).toJSON();
-        const snapshot: RegionHandleRef = Object.freeze({ ...validated, kind: "region" });
-        const consumerVersion = version === null ? null : Object.freeze({ major: version.major, minor: version.minor });
-        if (consumerVersion && (!Number.isInteger(consumerVersion.major) || consumerVersion.major < 0 || consumerVersion.major > 65_535
-            || !Number.isInteger(consumerVersion.minor) || consumerVersion.minor < 0 || consumerVersion.minor > 65_535)) {
-          throw new TypeError("fetch ABI version fields must be unsigned 16-bit integers");
-        }
-        const scopeKey = browserFetchHandleKey(snapshot);
-        const grant = dependencies.lookup(scopeKey);
-        if (!grant) return failure("fetch requires a scope with retained explicit runtime authority", "capability_denied");
-        if (dependencies.isClosing(scopeKey)) return failure("fetch owner is closing", "capability_denied");
-        const request = prepare(options, grant.authority);
-        if (dependencies.lookup(scopeKey) !== grant) return failure("fetch owner closed during request preparation", "capability_denied");
-        if (dependencies.isClosing(scopeKey)) return failure("fetch owner is closing", "capability_denied");
-        const count = roots.get(grant.rootKey) ?? 0;
-        if (count >= BROWSER_FETCH_LIMITS.maxRequestsPerRuntime) return failure("fetch runtime admission capacity exhausted", "compatibility_rejected", true);
-        roots.set(grant.rootKey, count + 1);
-        let spawned: ReturnType<typeof taskSpawn>;
-        try {
-          spawned = taskSpawn({ scope: snapshot, label: "browser-fetch-stream", cancel_kind: "fetch_cancel" }, consumerVersion);
-        } catch (error) {
-          releaseCredit(grant.rootKey);
-          throw error;
-        }
-        if (spawned.outcome !== "ok") { releaseCredit(grant.rootKey); return spawned; }
-        const operation = new Operation(scopeKey, grant, spawned.value, consumerVersion, request);
-        active.set(operation.taskKey, operation);
-        // launch owns all post-spawn checks, including their failure cleanup.
-        void operation.launch();
-        return Outcomes.ok(operation.handle());
+        const { url, method, credentials, body } = options;
+        // Its bodies had no limit before they came here, so they keep the larger of the two.
+        const admitted = admit(scope, { url, method, credentials: credentials ?? false, body: requestBytes(body) },
+          version, BROWSER_FETCH_LIMITS.maxUploadBytes);
+        if (admitted.outcome !== "ok") return admitted;
+        const stream = admitted.value.handle();
+        return Outcomes.ok({ task: admitted.value.task.toJSON(), result: collect(stream).catch(asFailure),
+          cancel: stream.cancel });
       } catch (error) { return asFailure(error); }
     },
     closeScopes(scopeKeys: Set<string>, reason: string): void {

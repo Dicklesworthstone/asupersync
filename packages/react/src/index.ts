@@ -390,6 +390,8 @@ export function ReactRuntimeProvider({
   const now = runtimeOptions?.now;
   const preferredLane = runtimeOptions?.preferredLane ?? null;
   const wasmInput = runtimeOptions?.wasmInput;
+  const webSocketAuthority = runtimeOptions?.webSocketAuthority;
+  const webTransportAuthority = runtimeOptions?.webTransportAuthority;
   const [status, setStatus] = useState<ReactRuntimeStatus>("idle");
   const [runtime, setRuntime] = useState<BrowserRuntime | null>(null);
   const [error, setError] = useState<Error | null>(null);
@@ -420,7 +422,10 @@ export function ReactRuntimeProvider({
       },
       healthScopeKey,
       now,
-    } satisfies BrowserRuntimeOptions,
+      webSocketAuthority,
+      webTransportAuthority,
+      // Demands every option, so that a new one cannot be dropped here unnoticed.
+    } satisfies BrowserRuntimeOptions & Record<keyof BrowserRuntimeOptions, unknown>,
   }), [
     consumerVersionMajor,
     consumerVersionMinor,
@@ -434,6 +439,8 @@ export function ReactRuntimeProvider({
     preferredLane,
     reloadNonce,
     wasmInput,
+    webSocketAuthority,
+    webTransportAuthority,
   ]);
 
   const reload = useCallback(() => {

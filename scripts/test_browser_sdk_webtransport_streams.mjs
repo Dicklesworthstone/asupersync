@@ -251,7 +251,9 @@ async function fixture(t, options = {}) {
   });
   await sdkModule.evaluate();
   const sdk = sdkModule.namespace;
-  const runtime = unwrap(await sdk.createBrowserRuntime());
+  const runtime = unwrap(await sdk.createBrowserRuntime({
+    webTransportAuthority: { allowedOrigins: ["https://transport.example.test"] },
+  }));
   const scope = unwrap(runtime.enterScope("reliable-stream-regression"));
   t.after(async () => {
     runtime.close();
