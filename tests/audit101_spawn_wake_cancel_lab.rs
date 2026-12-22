@@ -10,6 +10,7 @@ use asupersync::channel::mpsc;
 use asupersync::cx::Cx;
 use asupersync::lab::{LabConfig, LabRuntime};
 use asupersync::runtime::yield_now;
+use asupersync::trace::TraceEvent;
 use asupersync::trace::distributed::LogicalTime;
 use asupersync::types::{Budget, CancelReason, SystemPressure};
 use std::sync::Arc;
@@ -17,7 +18,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Races spawned yielding tasks, pre- and post-poll cancellation, MPSC wakeups,
 /// obligations, and region close under a single deterministic Lab seed.
-fn run_spawn_wake_cancel_close_race(seed: u64) -> (u64, usize, usize, usize) {
+fn run_spawn_wake_cancel_close_race(seed: u64) -> (u64, usize, usize, usize, Vec<TraceEvent>) {
     let mut lab = LabRuntime::new(LabConfig::new(seed).max_steps(50_000));
     let root = lab.state.create_root_region(Budget::INFINITE);
 
@@ -34,35 +35,43 @@ fn run_spawn_wake_cancel_close_race(seed: u64) -> (u64, usize, usize, usize) {
         .create_task(root, Budget::INFINITE, async move {
             let cx = Cx::current().expect("driver Cx::current");
 
-            // 1. Bounded MPSC ping-pong with cached Receiver waker + single-lock Sender fast path.
+            // 1. Bounded MPSC ping-pong exercising the single-lock Sender fast path
+            //    and post-bi2462.269 waker-free Receiver wake delivery.
             let (tx, mut rx) = mpsc::channel::<u64>(2);
             let msg_counter = Arc::clone(&msg_clone);
             let comp_a = Arc::clone(&comp_clone);
             let dbl_a = Arc::clone(&dbl_clone);
+            let consumer_runs = Arc::new(AtomicUsize::new(0));
+            let consumer_runs_bg = Arc::clone(&consumer_runs);
             let mut consumer = cx
                 .spawn(move |child_cx| async move {
-                    let mut finished_once = false;
                     while let Ok(v) = rx.recv(&child_cx).await {
                         msg_counter.fetch_add(1, Ordering::Relaxed);
                         if v % 3 == 0 {
                             yield_now().await;
                         }
                     }
-                    if finished_once {
+                    if consumer_runs_bg.fetch_add(1, Ordering::AcqRel) > 0 {
                         dbl_a.fetch_add(1, Ordering::Relaxed);
                     }
-                    finished_once = true;
-                    let _ = finished_once;
                     comp_a.fetch_add(1, Ordering::Relaxed);
                 })
                 .expect("spawn consumer");
 
             // 2. Spawn burst of short-lived empty + yielding tasks, racing immediate abort vs join.
             let mut empty_handles = Vec::with_capacity(8);
+            let mut empty_runs = Vec::with_capacity(8);
             for i in 0..8usize {
                 let comp_i = Arc::clone(&comp_clone);
+                let dbl_i = Arc::clone(&dbl_clone);
+                let task_runs = Arc::new(AtomicUsize::new(0));
+                let task_runs_bg = Arc::clone(&task_runs);
+                empty_runs.push(task_runs);
                 let h = cx
                     .spawn(move |_child_cx| async move {
+                        if task_runs_bg.fetch_add(1, Ordering::AcqRel) > 0 {
+                            dbl_i.fetch_add(1, Ordering::Relaxed);
+                        }
                         comp_i.fetch_add(1, Ordering::Relaxed);
                         i
                     })
@@ -71,8 +80,13 @@ fn run_spawn_wake_cancel_close_race(seed: u64) -> (u64, usize, usize, usize) {
             }
 
             let mut cancel_handles = Vec::with_capacity(8);
+            let mut cancel_runs = Vec::with_capacity(8);
             for i in 0..8usize {
                 let comp_i = Arc::clone(&comp_clone);
+                let dbl_i = Arc::clone(&dbl_clone);
+                let task_runs = Arc::new(AtomicUsize::new(0));
+                let task_runs_bg = Arc::clone(&task_runs);
+                cancel_runs.push(task_runs);
                 let tx_i = tx.clone();
                 let h = cx
                     .spawn(move |child_cx| async move {
@@ -89,6 +103,9 @@ fn run_spawn_wake_cancel_close_race(seed: u64) -> (u64, usize, usize, usize) {
                                 if let Some(permit) = maybe_permit {
                                     permit.abort();
                                 }
+                                if task_runs_bg.fetch_add(1, Ordering::AcqRel) > 0 {
+                                    dbl_i.fetch_add(1, Ordering::Relaxed);
+                                }
                                 comp_i.fetch_add(1, Ordering::Relaxed);
                                 return 0usize;
                             }
@@ -96,6 +113,9 @@ fn run_spawn_wake_cancel_close_race(seed: u64) -> (u64, usize, usize, usize) {
                         }
                         if let Some(permit) = maybe_permit {
                             permit.send(1000 + i as u64);
+                        }
+                        if task_runs_bg.fetch_add(1, Ordering::AcqRel) > 0 {
+                            dbl_i.fetch_add(1, Ordering::Relaxed);
                         }
                         comp_i.fetch_add(1, Ordering::Relaxed);
                         1usize
@@ -129,11 +149,23 @@ fn run_spawn_wake_cancel_close_race(seed: u64) -> (u64, usize, usize, usize) {
                 if let Ok(val) = h.join(&cx).await {
                     assert_eq!(val, i, "empty task returned wrong value");
                 }
+                assert!(
+                    empty_runs[i].load(Ordering::Acquire) <= 1,
+                    "empty task {i} completed more than once"
+                );
             }
-            for mut h in cancel_handles {
+            for (i, mut h) in cancel_handles.into_iter().enumerate() {
                 let _ = h.join(&cx).await;
+                assert!(
+                    cancel_runs[i].load(Ordering::Acquire) <= 1,
+                    "cancellable task {i} completed more than once"
+                );
             }
             let _ = consumer.join(&cx).await;
+            assert!(
+                consumer_runs.load(Ordering::Acquire) <= 1,
+                "consumer task completed more than once"
+            );
         })
         .expect("create driver task");
 
@@ -177,20 +209,23 @@ fn run_spawn_wake_cancel_close_race(seed: u64) -> (u64, usize, usize, usize) {
         "seed {seed}: observed double completion"
     );
 
+    let trace = lab.trace().snapshot();
     (
         steps,
         completions.load(Ordering::Relaxed),
         messages_received.load(Ordering::Relaxed),
         violations.len(),
+        trace,
     )
 }
 
 #[test]
 fn audit101_lab_race_cancel_wake_close_across_32_seeds() {
     for seed in 0..32u64 {
-        let (steps, completions, msgs, violations) = run_spawn_wake_cancel_close_race(seed);
+        let (steps, completions, msgs, violations, trace) = run_spawn_wake_cancel_close_race(seed);
         assert_eq!(violations, 0, "seed {seed}: invariant violations");
         assert!(steps > 0, "seed {seed}: expected nonzero execution steps");
+        assert!(!trace.is_empty(), "seed {seed}: expected non-empty trace");
         // Non-cancelled seeds must deliver at least all 12 driver MPSC messages
         // (plus any committed SendPermits from non-aborted workers) with zero dropped wakes.
         if seed % 3 != 0 {
@@ -209,11 +244,22 @@ fn audit101_lab_race_cancel_wake_close_across_32_seeds() {
 #[test]
 fn audit101_lab_replay_determinism_identical_across_runs() {
     for seed in [0u64, 1, 7, 15, 21] {
-        let run1 = run_spawn_wake_cancel_close_race(seed);
-        let run2 = run_spawn_wake_cancel_close_race(seed);
+        let (s1, c1, m1, v1, trace1) = run_spawn_wake_cancel_close_race(seed);
+        let (s2, c2, m2, v2, trace2) = run_spawn_wake_cancel_close_race(seed);
         assert_eq!(
-            run1, run2,
-            "seed {seed}: deterministic lab replay diverged: {run1:?} vs {run2:?}"
+            (s1, c1, m1, v1),
+            (s2, c2, m2, v2),
+            "seed {seed}: deterministic lab replay counts diverged"
+        );
+        assert!(
+            !trace1.is_empty(),
+            "seed {seed}: trace replay must record real trace events"
+        );
+        assert_eq!(
+            trace1, trace2,
+            "seed {seed}: deterministic lab trace event sequence diverged (len {} vs {})",
+            trace1.len(),
+            trace2.len()
         );
     }
 }

@@ -310,4 +310,30 @@ fairness, release readiness, or broad workspace health. It changes no
 production or benchmark behavior, authorizes no unsafe code, and leaves the
 bead open until the missing measurements exist.
 
+## Consumer batch fairness decision (`asupersync-bi2462.271`, 2026-12-22)
+
+Global spawn admission retains `SPAWN_ADMISSION_BATCH = 8` on non-wasm targets
+(`src/runtime/scheduler/three_lane.rs`, `drain_spawn_admissions`), with a
+bounded sibling wakeup after publishing the admitted batch:
+
+- When `admitted_count > 1 && worker_count > 1`, the draining worker calls
+  `self.coordinator.wake_many((admitted_count - 1).min(worker_count - 1))`
+  so waiting sibling workers pick up the remaining tasks in the batch without
+  waiting for the draining worker's first poll to finish and without spending a
+  permit on the draining worker itself.
+- On 1-worker runtimes (`worker_count <= 1`), `wake_many` is skipped so batch
+  admission never escalates to `wake_all()`, never wakes the I/O reactor, and
+  never fires the host wake notifier.
+- Deterministic inline proof (`runtime::scheduler::three_lane::tests::bi2462_271_drain_spawn_admissions_wakes_waiting_sibling_workers`,
+  `bi2462_271_single_worker_batch_skips_wake_all_and_reactor_wake`): 8 queued
+  requests on 4 workers wake all 3 parked sibling waiters (`0/3` old-red ->
+  `3/3` new-green); 1-worker batch emits `0` `wake_all` calls, `0` reactor
+  wakes, and `0` host notifications.
+- Measured native multi-worker start delay (`tests/runtime_abort_vs_cancel_semantics_audit.rs`,
+  `bi2462_271_spawn_batch_wakes_idle_workers`, 8-task burst from outside the
+  runtime while task 0 holds its worker for 80 ms, Linux x86_64):
+  - `workers = 2`: `concurrent_started_40ms = 8`, `max_sibling_delay = 1.117 ms` (`256 us .. 1.117 ms`)
+  - `workers = 4`: `concurrent_started_40ms = 5`, `max_sibling_delay = 0.799 ms` (`101 us .. 0.799 ms`)
+  - `workers = 8`: `concurrent_started_40ms = 6`, `max_sibling_delay = 0.811 ms` (`154 us .. 0.811 ms`)
+
 <!-- END SCHEDULER JOIN BATCH INVENTORY -->

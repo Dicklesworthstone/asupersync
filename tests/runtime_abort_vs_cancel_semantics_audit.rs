@@ -3688,3 +3688,299 @@ fn native_nested_masks_preserve_checkpoint_deferral_and_unwind_restoration() {
         assert!(runtime.shutdown_timeout(Duration::from_secs(5)));
     }
 }
+
+struct PendingOnceNoWaker {
+    polled_once: bool,
+}
+
+impl std::future::Future for PendingOnceNoWaker {
+    type Output = ();
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
+        if !self.polled_once {
+            self.polled_once = true;
+            return std::task::Poll::Pending;
+        }
+        std::task::Poll::Ready(())
+    }
+}
+
+fn run_with_timeout<T: Send + 'static>(
+    timeout: Duration,
+    label: &'static str,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let out = f();
+        let _ = tx.send(out);
+    });
+    rx.recv_timeout(timeout)
+        .unwrap_or_else(|_| panic!("{label}: timed out after {timeout:?} (lost wake / hung task)"))
+}
+
+fn assert_abort_before_masked_first_poll_repolls(local: bool, use_commit_section: bool) {
+    let label = match (local, use_commit_section) {
+        (false, false) => "spawn + masked first poll",
+        (true, false) => "spawn_local + masked first poll",
+        (false, true) => "spawn + commit_section(1) first poll",
+        (true, true) => "spawn_local + commit_section(1) first poll",
+    };
+    run_with_timeout(Duration::from_secs(2), label, move || {
+        let runtime = RuntimeBuilder::current_thread()
+            .build()
+            .expect("build current-thread runtime");
+        runtime.block_on(runtime.handle().spawn(async move {
+            let cx: Cx = Cx::current().expect("runtime task installs a current Cx");
+            let saw_cancel_before_poll = Arc::new(AtomicBool::new(false));
+            let saw_cancel_bg = Arc::clone(&saw_cancel_before_poll);
+            let child_body = move |child_cx: Cx| async move {
+                saw_cancel_bg.store(child_cx.is_cancel_requested(), Ordering::Release);
+                assert!(
+                    child_cx.is_cancel_requested(),
+                    "{label}: abort must be published before child's first poll"
+                );
+                if use_commit_section {
+                    let res = asupersync::combinator::bracket::commit_section(
+                        &child_cx,
+                        1,
+                        async {
+                            assert!(child_cx.checkpoint().is_ok());
+                            PendingOnceNoWaker { polled_once: false }.await;
+                            child_cx.checkpoint()
+                        },
+                    )
+                    .await;
+                    assert!(
+                        res.is_err(),
+                        "{label}: commit_section(1) must observe cancellation after poll 1, got {res:?}"
+                    );
+                } else {
+                    child_cx.masked(|| {
+                        assert!(
+                            child_cx.checkpoint().is_ok(),
+                            "{label}: checkpoint inside mask must stay Ok"
+                        );
+                    });
+                    PendingOnceNoWaker { polled_once: false }.await;
+                    assert!(
+                        child_cx.checkpoint().is_err(),
+                        "{label}: post-mask checkpoint must observe cancellation"
+                    );
+                }
+                "cancelled"
+            };
+            let mut child = if local {
+                cx.spawn_local(child_body)
+            } else {
+                cx.spawn(child_body)
+            }
+            .expect("admit child");
+            child.abort();
+            let result = child.join(&cx).await;
+            assert!(
+                saw_cancel_before_poll.load(Ordering::Acquire),
+                "{label}: cancel was not visible before first poll"
+            );
+            assert!(
+                matches!(
+                    result,
+                    Err(JoinError::Cancelled(ref reason)) if reason.kind == CancelKind::User
+                ),
+                "{label}: expected Cancelled(User), got {result:?}"
+            );
+        }));
+        assert!(runtime.shutdown_timeout(Duration::from_secs(2)));
+    });
+}
+
+#[test]
+fn bi2462_271_abort_before_first_poll_masked_then_pending_repolls() {
+    for local in [false, true] {
+        for use_commit_section in [false, true] {
+            assert_abort_before_masked_first_poll_repolls(local, use_commit_section);
+        }
+    }
+}
+
+#[test]
+fn bi2462_271_stronger_cancel_during_masked_first_poll_is_observed() {
+    for local in [false, true] {
+        let label = if local {
+            "spawn_local + stronger cancel during masked first poll"
+        } else {
+            "spawn + stronger cancel during masked first poll"
+        };
+        run_with_timeout(Duration::from_secs(2), label, move || {
+            let runtime = RuntimeBuilder::current_thread()
+                .build()
+                .expect("build current-thread runtime");
+            runtime.block_on(runtime.handle().spawn(async move {
+                let cx: Cx = Cx::current().expect("runtime task installs a current Cx");
+                let child_body = move |child_cx: Cx| async move {
+                    assert!(
+                        child_cx.is_cancel_requested(),
+                        "{label}: initial abort must be published before first poll"
+                    );
+                    let cloned_cx = child_cx.clone();
+                    child_cx.masked(|| {
+                        assert!(child_cx.checkpoint().is_ok());
+                        cloned_cx.cancel_with(
+                            CancelKind::Shutdown,
+                            Some("stronger cancel during masked first poll"),
+                        );
+                    });
+                    PendingOnceNoWaker { polled_once: false }.await;
+                    assert!(child_cx.checkpoint().is_err());
+                    "cancelled"
+                };
+                let mut child = if local {
+                    cx.spawn_local(child_body)
+                } else {
+                    cx.spawn(child_body)
+                }
+                .expect("admit child");
+                child.abort();
+                let result = child.join(&cx).await;
+                assert!(
+                    matches!(
+                        result,
+                        Err(JoinError::Cancelled(ref reason))
+                            if reason.kind == CancelKind::Shutdown
+                    ),
+                    "{label}: expected strengthened Cancelled(Shutdown), got {result:?}"
+                );
+            }));
+            assert!(runtime.shutdown_timeout(Duration::from_secs(2)));
+        });
+    }
+}
+
+#[test]
+fn bi2462_271_abort_before_first_poll_commit_section_completes_oneshot_recv() {
+    run_with_timeout(
+        Duration::from_secs(3),
+        "commit_section(2) oneshot recv with pre-poll abort",
+        || {
+            let runtime = RuntimeBuilder::current_thread()
+                .build()
+                .expect("build current-thread runtime");
+            runtime.block_on(runtime.handle().spawn(async move {
+                let cx: Cx = Cx::current().expect("runtime task installs a current Cx");
+                let (tx, mut rx) = asupersync::channel::oneshot::channel::<u32>();
+                let section_outcome = Arc::new(std::sync::Mutex::new(None::<Result<u32, String>>));
+                let section_outcome_bg = Arc::clone(&section_outcome);
+
+                let mut child = cx
+                    .spawn(move |child_cx| async move {
+                        assert!(
+                            child_cx.is_cancel_requested(),
+                            "pre-poll abort must be visible before commit_section"
+                        );
+                        let res = asupersync::combinator::bracket::commit_section(
+                            &child_cx,
+                            2,
+                            async { rx.recv(&child_cx).await },
+                        )
+                        .await;
+                        *section_outcome_bg.lock().expect("lock outcome") =
+                            Some(res.map_err(|e| format!("{e:?}")));
+                        let _ = child_cx.checkpoint();
+                        "done"
+                    })
+                    .expect("admit child");
+
+                let mut sender = cx
+                    .spawn(move |sender_cx| async move {
+                        let now = sender_cx.timer_driver().map_or(
+                            asupersync::types::Time::ZERO,
+                            |driver| driver.now(),
+                        );
+                        asupersync::time::sleep(now, Duration::from_millis(50)).await;
+                        tx.send(&sender_cx, 42).expect("send oneshot value");
+                    })
+                    .expect("admit sender");
+
+                child.abort();
+                let join_result = child.join(&cx).await;
+                sender.join(&cx).await.expect("sender completes");
+                assert_eq!(
+                    *section_outcome.lock().expect("lock outcome"),
+                    Some(Ok(42)),
+                    "commit_section(2) must complete oneshot::recv without a spurious extra wake consuming its budget"
+                );
+                assert!(
+                    matches!(
+                        join_result,
+                        Err(JoinError::Cancelled(ref reason)) if reason.kind == CancelKind::User
+                    ),
+                    "join must still report pre-poll abort, got {join_result:?}"
+                );
+            }));
+            assert!(runtime.shutdown_timeout(Duration::from_secs(2)));
+        },
+    );
+}
+
+#[test]
+fn bi2462_271_spawn_batch_wakes_idle_workers() {
+    for workers in [2usize, 4, 8] {
+        let runtime = RuntimeBuilder::new()
+            .worker_threads(workers)
+            .build()
+            .expect("build multi-worker runtime");
+        let handle = runtime.handle();
+        let started_count = Arc::new(AtomicUsize::new(0));
+        let release_blocker = Arc::new(AtomicBool::new(false));
+        let mut joins = Vec::with_capacity(8);
+
+        let batch_t0 = Instant::now();
+        for idx in 0..8usize {
+            let started = Arc::clone(&started_count);
+            let release = Arc::clone(&release_blocker);
+            let join = handle.spawn(async move {
+                let delay = batch_t0.elapsed();
+                started.fetch_add(1, Ordering::AcqRel);
+                if idx == 0 {
+                    // Hold worker 0 busy briefly while verifying sibling
+                    // workers pick up the rest of the 8-task burst.
+                    let hold_until = Instant::now() + Duration::from_millis(80);
+                    while Instant::now() < hold_until && !release.load(Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                }
+                delay
+            });
+            joins.push(join);
+        }
+
+        // Wait up to 40ms for at least one sibling task beyond idx 0 to start
+        // concurrently while idx 0 is still holding its worker.
+        let deadline = Instant::now() + Duration::from_millis(40);
+        while started_count.load(Ordering::Acquire) < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let concurrent_started = started_count.load(Ordering::Acquire);
+        release_blocker.store(true, Ordering::Release);
+        let delays: Vec<Duration> = runtime.block_on(async move {
+            let mut out = Vec::with_capacity(joins.len());
+            for j in joins {
+                out.push(j.await);
+            }
+            out
+        });
+        let max_sibling_delay = delays[1..].iter().copied().max().unwrap_or_default();
+        assert!(
+            concurrent_started >= 2,
+            "workers={workers}: only {concurrent_started} task started within 40ms while idx=0 held worker (delays={delays:?})"
+        );
+        eprintln!(
+            "bi2462_271_batch_measure workers={workers} batch_size=8 concurrent_started_40ms={concurrent_started} max_sibling_delay={max_sibling_delay:?} delays={delays:?}"
+        );
+        drop(handle);
+        assert!(runtime.shutdown_timeout(Duration::from_secs(5)));
+    }
+}

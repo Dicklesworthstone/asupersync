@@ -832,5 +832,26 @@
     "no unsafe-code authorization",
     "no release readiness, broad runtime correctness, or broad workspace health claim",
     "no bead closure while required measurements remain absent"
-  ]
+  ],
+  "consumer_batch_fairness_decision_bi2462_271": {
+    "bead_id": "asupersync-bi2462.271",
+    "recorded_date_utc": "2026-12-22",
+    "decision": "KEEP_GLOBAL_BATCH_8_WITH_BOUNDED_SIBLING_WAKE_MANY",
+    "global_spawn_admission_batch_native": 8,
+    "wake_policy": "if admitted_count > 1 && worker_count > 1 { coordinator.wake_many((admitted_count - 1).min(worker_count - 1)); } else skip on 1-worker runtimes so wake_all/reactor/host notifier never fire",
+    "deterministic_inline_tests": [
+      "runtime::scheduler::three_lane::tests::bi2462_271_drain_spawn_admissions_wakes_waiting_sibling_workers",
+      "runtime::scheduler::three_lane::tests::bi2462_271_single_worker_batch_skips_wake_all_and_reactor_wake"
+    ],
+    "measured_native_start_delay_linux_x86_64": {
+      "test": "tests/runtime_abort_vs_cancel_semantics_audit.rs::bi2462_271_spawn_batch_wakes_idle_workers",
+      "burst_size": 8,
+      "first_task_hold_ms": 80,
+      "observations": [
+        {"workers": 2, "concurrent_started_40ms": 8, "max_sibling_delay_ms": 1.117},
+        {"workers": 4, "concurrent_started_40ms": 5, "max_sibling_delay_ms": 0.799},
+        {"workers": 8, "concurrent_started_40ms": 6, "max_sibling_delay_ms": 0.811}
+      ]
+    }
+  }
 }

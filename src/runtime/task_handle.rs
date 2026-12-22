@@ -637,6 +637,15 @@ pub(crate) fn publish_terminal_result<T>(
     let _ = sender.sender.send_blocking(result);
 }
 
+#[derive(Debug)]
+enum HandleCancelReason {
+    /// Shares the inline `RwLock<Option<CancelReason>>` inside `self.admitted`
+    /// without allocating a separate `Arc<RwLock<_>>`.
+    AdmittedSlot,
+    /// Standalone or post-publication handle with its own inline cache.
+    Local(RwLock<Option<CancelReason>>),
+}
+
 /// A handle to a spawned task that can be used to await its result.
 ///
 /// `TaskHandle<T>` is returned by `Cx::spawn`, `Cx::spawn_in`,
@@ -664,15 +673,6 @@ pub(crate) fn publish_terminal_result<T>(
 /// let result = handle.join(&cx).await?;
 /// assert_eq!(result, 42);
 /// ```
-#[derive(Debug)]
-enum HandleCancelReason {
-    /// Shares the inline `RwLock<Option<CancelReason>>` inside `self.admitted`
-    /// without allocating a separate `Arc<RwLock<_>>`.
-    AdmittedSlot,
-    /// Standalone or post-publication handle with its own inline cache.
-    Local(RwLock<Option<CancelReason>>),
-}
-
 #[derive(Debug)]
 pub struct TaskHandle<T> {
     /// The ID of the spawned task.

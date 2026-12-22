@@ -14254,3 +14254,183 @@ fn deferred_cancel_unlock_interrupts_native_reactor_even_if_host_notification_pa
             .has_outstanding_cancel_dispatches()
     );
 }
+
+#[test]
+fn bi2462_271_drain_spawn_admissions_wakes_waiting_sibling_workers() {
+    let state = Arc::new(ContendedMutex::new("runtime_state", RuntimeState::new()));
+    let region = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .create_root_region(Budget::INFINITE);
+
+    let mut scheduler = ThreeLaneScheduler::new(4, &state);
+    let mailbox = Arc::new(crate::runtime::spawn_mailbox::SpawnMailbox::new());
+    scheduler.attach_spawn_mailbox(Arc::clone(&mailbox));
+    let mut workers = scheduler.take_workers();
+    let mut worker0 = workers.remove(0);
+
+    // Park real waiter threads on every sibling worker's parker (slots 1, 2, 3)
+    // with no leftover permits so only wakes emitted by `drain_spawn_admissions`
+    // can wake them.
+    let (woke_tx, woke_rx) = std::sync::mpsc::channel();
+    let mut sibling_parkers = Vec::with_capacity(3);
+    let mut handles = Vec::with_capacity(3);
+    for slot in 1..4usize {
+        let parker = worker0.coordinator.parkers[slot].clone();
+        assert!(
+            !parker.notification_pending_for_test(),
+            "sibling slot {slot} must start with no pending permit"
+        );
+        let thread_parker = parker.clone();
+        let tx = woke_tx.clone();
+        handles.push(thread::spawn(move || {
+            thread_parker.park();
+            let _ = tx.send(slot);
+        }));
+        sibling_parkers.push((slot, parker));
+    }
+    drop(woke_tx);
+
+    let enter_deadline = Instant::now() + Duration::from_secs(2);
+    while sibling_parkers
+        .iter()
+        .any(|(_, p)| p.waiting_count_for_test() == 0)
+        && Instant::now() < enter_deadline
+    {
+        thread::yield_now();
+    }
+    let all_parked = sibling_parkers
+        .iter()
+        .all(|(_, p)| p.waiting_count_for_test() != 0);
+    if !all_parked {
+        for (_, p) in &sibling_parkers {
+            p.unpark();
+        }
+        for h in handles {
+            let _ = h.join();
+        }
+        panic!("sibling workers did not enter Parker wait state before deadline");
+    }
+
+    // Queue 8 spawn requests directly into the mailbox without firing producer
+    // wakes, then drain one batch on worker 0.
+    for _ in 0..8usize {
+        let provisional = mailbox.allocate_task_id();
+        mailbox.enqueue(
+            crate::runtime::spawn_mailbox::SpawnRequest::new(
+                provisional,
+                region,
+                Budget::INFINITE,
+                crate::runtime::stored_task::StoredTask::new_with_id(
+                    async { crate::types::Outcome::Ok(()) },
+                    provisional,
+                ),
+            ),
+            crate::types::Time::ZERO,
+        );
+    }
+
+    let drained = worker0.drain_spawn_admissions();
+    let mut woken_slots = Vec::new();
+    let wake_deadline = Instant::now() + Duration::from_millis(500);
+    while woken_slots.len() < sibling_parkers.len() {
+        let Some(remaining) = wake_deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        match woke_rx.recv_timeout(remaining) {
+            Ok(slot) => woken_slots.push(slot),
+            Err(_) => break,
+        }
+    }
+
+    // Always clean up any waiter threads that were NOT woken before asserting.
+    for (_, p) in &sibling_parkers {
+        p.unpark();
+    }
+    for h in handles {
+        h.join().expect("sibling waiter exits cleanly");
+    }
+
+    let mut ready_count = 0usize;
+    while worker0.global.pop_ready().is_some() {
+        ready_count += 1;
+    }
+
+    eprintln!(
+        "bi2462_271_inline_batch worker=0 workers=4 drained={drained} ready_count={ready_count} woken_siblings={woken_slots:?}"
+    );
+    assert_eq!(drained, 8, "expected one full batch of 8 admitted requests");
+    assert_eq!(ready_count, 8, "all 8 admitted tasks must be in global ready lane");
+    assert_eq!(
+        woken_slots.len(),
+        3,
+        "drain_spawn_admissions admitted {drained} tasks on 4 workers but woke only {} of 3 waiting siblings ({woken_slots:?})",
+        woken_slots.len()
+    );
+    assert!(
+        !worker0.parker.notification_pending_for_test(),
+        "draining worker 0 must not spend a sibling wake permit on itself"
+    );
+}
+
+#[test]
+fn bi2462_271_single_worker_batch_skips_wake_all_and_reactor_wake() {
+    use crate::runtime::reactor::LabReactor;
+
+    let reactor = Arc::new(LabReactor::new());
+    let state = Arc::new(ContendedMutex::new("runtime_state", RuntimeState::new()));
+    let region = {
+        let mut guard = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.set_io_driver(IoDriverHandle::new(reactor.clone()));
+        guard.create_root_region(Budget::INFINITE)
+    };
+
+    let mut scheduler = ThreeLaneScheduler::new(1, &state);
+    let mailbox = Arc::new(crate::runtime::spawn_mailbox::SpawnMailbox::new());
+    scheduler.attach_spawn_mailbox(Arc::clone(&mailbox));
+    let host_notifies = Arc::new(AtomicUsize::new(0));
+    let notify_counter = Arc::clone(&host_notifies);
+    scheduler.coordinator.set_wake_notifier(Arc::new(move || {
+        notify_counter.fetch_add(1, Ordering::AcqRel);
+    }));
+    let mut worker0 = scheduler.take_workers().remove(0);
+
+    for _ in 0..8usize {
+        let provisional = mailbox.allocate_task_id();
+        mailbox.enqueue(
+            crate::runtime::spawn_mailbox::SpawnRequest::new(
+                provisional,
+                region,
+                Budget::INFINITE,
+                crate::runtime::stored_task::StoredTask::new_with_id(
+                    async { crate::types::Outcome::Ok(()) },
+                    provisional,
+                ),
+            ),
+            crate::types::Time::ZERO,
+        );
+    }
+
+    reactor.check_and_clear_wake();
+    WAKE_ALL_CALLS_HERE.with(|calls| calls.set(0));
+    host_notifies.store(0, Ordering::Release);
+
+    let drained = worker0.drain_spawn_admissions();
+    assert_eq!(drained, 8);
+    assert_eq!(
+        WAKE_ALL_CALLS_HERE.with(std::cell::Cell::get),
+        0,
+        "1-worker drain_spawn_admissions must never escalate to wake_all"
+    );
+    assert!(
+        !reactor.check_and_clear_wake(),
+        "1-worker drain_spawn_admissions must not wake the I/O reactor"
+    );
+    assert_eq!(
+        host_notifies.load(Ordering::Acquire),
+        0,
+        "1-worker drain_spawn_admissions must not invoke the host wake notifier"
+    );
+}

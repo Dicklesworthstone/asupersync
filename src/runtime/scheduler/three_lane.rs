@@ -8162,6 +8162,7 @@ impl ThreeLaneWorker {
         // Publish every successfully admitted task before running any callback.
         // A cached cancellation Waker may reenter the scheduler and must see
         // the complete admission batch already visible in a runnable lane.
+        let admitted_count = admitted.len();
         let mut cancel_wakes = SmallVec::<
             [crate::types::task_context::CancelWakeEffects; SPAWN_ADMISSION_BATCH],
         >::new();
@@ -8181,6 +8182,26 @@ impl ThreeLaneWorker {
                 spawn_effects.push(effects);
             }
         }
+        // Wake sibling workers for the additional tasks published by this batch
+        // (asupersync-bi2462.271). Skip on 1-worker runtimes so we never
+        // escalate `wake_many` into `wake_all` (which wakes the reactor and
+        // host notifier on every batch), and cap wakes at `worker_count - 1` so
+        // the draining worker never spends a wake permit on itself.
+        let worker_count = self.coordinator.parkers.len();
+        let sibling_wakes = if admitted_count > 1 && worker_count > 1 {
+            let wakes = (admitted_count - 1).min(worker_count - 1);
+            self.coordinator.wake_many(wakes);
+            wakes
+        } else {
+            0
+        };
+        crate::tracing_compat::trace!(
+            worker = self.id,
+            batch_size = admitted_count,
+            workers = worker_count,
+            wakes = sibling_wakes,
+            "drained spawn admission batch"
+        );
         // Every task in the admitted batch is now executable. Spawn observers
         // may reenter admission and must see the whole batch already published.
         for effects in spawn_effects {
@@ -10493,7 +10514,7 @@ impl ThreeLaneWorker {
             .is_some_and(|(_, p)| *p == priority)
         {
             cached_cancel_waker.map(|(w, _)| (w, priority))
-        } else if eager_cancel_capture {
+        } else if eager_cancel_capture || cancel_requested_before_poll {
             cx_inner.as_ref().map(|inner| {
                 let w = if is_local {
                     Waker::from(Arc::new(ThreeLaneLocalCancelWaker {
@@ -10710,6 +10731,13 @@ impl ThreeLaneWorker {
                         };
                         drop(retired_waker);
                         drop(incoming_waker);
+                        crate::tracing_compat::trace!(
+                            worker = self.id,
+                            task = ?task_id,
+                            cancel_before_poll = cancel_requested_before_poll,
+                            cancel_arrived_during_poll = arrived_during_poll,
+                            "deferred cancel waker registered after Pending"
+                        );
                         if arrived_during_poll {
                             let _ = wake_state.notify();
                         }
