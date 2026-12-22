@@ -1552,6 +1552,10 @@ struct SubscriptionReplay {
     queue_group: Option<String>,
 }
 
+/// Hard upper bound on deferred UNSUB SIDs queued after entry-checkpoint
+/// cancellation before failing closed by shutting down the transport.
+const MAX_QUEUED_DROPPED_SIDS: usize = 512;
+
 /// Shared state between client and subscriptions.
 struct SharedState {
     subscriptions: Mutex<HashMap<u64, SubscriptionState>>,
@@ -1566,12 +1570,17 @@ struct SharedState {
     /// `PONG` frames parsed on the current connection, whichever read
     /// consumed them.
     pongs: AtomicU64,
-    /// Set once a supervisor owns the connection. Only a supervised client
-    /// unsubscribes dropped subscriptions.
+    /// Set once a supervisor owns the connection. Both direct and supervised
+    /// clients queue deferred UNSUBs for untouched cancellations; the
+    /// supervisor also retires dropped `Subscription` handles automatically.
     supervised: crate::sync::atomic::AtomicBool,
-    /// SIDs of subscriptions dropped without an unsubscribe, awaiting their
-    /// UNSUB. Lock order: `subscriptions`, then `dropped_sids`.
+    /// SIDs of subscriptions awaiting a deferred `UNSUB`. Lock order:
+    /// `subscriptions`, then `dropped_sids`.
     dropped_sids: Mutex<Vec<u64>>,
+    /// Inbound `MSG`/`HMSG` frames discarded because their SID had no active
+    /// local subscription (for example, late replies to a retired/cancelled
+    /// request inbox).
+    unmatched_messages: AtomicU64,
 }
 
 impl SharedState {
@@ -1586,6 +1595,7 @@ impl SharedState {
             pongs: AtomicU64::new(0),
             supervised: crate::sync::atomic::AtomicBool::new(false),
             dropped_sids: Mutex::new(Vec::new()),
+            unmatched_messages: AtomicU64::new(0),
         }
     }
 }
@@ -2658,6 +2668,17 @@ impl NatsConnection {
     }
 
     async fn cleanup_request_subscription(&mut self, cx: &Cx, sid: u64, deadline: Time) {
+        self.cleanup_request_subscription_with_policy(cx, sid, deadline, true)
+            .await;
+    }
+
+    async fn cleanup_request_subscription_with_policy(
+        &mut self,
+        cx: &Cx,
+        sid: u64,
+        deadline: Time,
+        allow_direct_defer: bool,
+    ) {
         // Retire the local inbox immediately. A started UNSUB write keeps
         // the original request budget; if cancellation prevents it from
         // starting, a live supervisor can take over remote cleanup below.
@@ -2682,23 +2703,68 @@ impl NatsConnection {
         if result.is_err() {
             // Cancellation can reject unsubscribe at its entry checkpoint,
             // before it marks the transport unusable or writes anything.
-            // The request owner has no remaining authority to send UNSUB,
-            // but a supervised connection still has a live cleanup owner.
-            // Queue that SID just as Subscription::drop would, because the
-            // local entry was already removed above. The supervisor flushes
-            // it before starting another command on this same connection.
-            if self.connected && self.state.supervised.load(Ordering::Acquire) {
-                self.state.dropped_sids.lock().push(sid);
+            // `self.connected` is still true in that case (and false once
+            // `unsubscribe` begins writing). When deferred cleanup is allowed
+            // (ordinary request/request_subscription paths or supervised mode),
+            // queue `sid` (within `MAX_QUEUED_DROPPED_SIDS`) so the next
+            // command flushes `UNSUB` before writing its own wire frame.
+            // Direct total-timeout pull retirement passes `allow_direct_defer =
+            // false` to keep its documented immediate close-on-interruption
+            // contract.
+            if allow_direct_defer || self.state.supervised.load(Ordering::Acquire) {
+                self.defer_dropped_sid_or_close(sid);
+            } else {
+                self.close_transport_fail_closed();
+            }
+        }
+    }
+
+    fn close_transport_fail_closed(&mut self) {
+        self.connected = false;
+        self.state.connected.store(false, Ordering::Release);
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+        self.stream = NatsStream::Closed;
+    }
+
+    fn defer_dropped_sid_or_close(&mut self, sid: u64) {
+        if self.connected {
+            let mut dropped = self.state.dropped_sids.lock();
+            if dropped.len() < MAX_QUEUED_DROPPED_SIDS {
+                if !dropped.contains(&sid) {
+                    dropped.push(sid);
+                }
                 return;
             }
-            // A pending/failed UNSUB may have written a prefix. Closing the
-            // transport retires the remote inbox and prevents the next command
-            // from completing that partial frame.
-            self.connected = false;
-            self.state.connected.store(false, Ordering::Release);
-            let _ = self.stream.shutdown(std::net::Shutdown::Both);
-            self.stream = NatsStream::Closed;
+            dropped.clear();
         }
+        // A pending/failed UNSUB may have written a prefix, or the deferred
+        // queue hit its bound. Closing the transport retires remote inboxes
+        // and prevents the next command from completing a partial frame.
+        self.close_transport_fail_closed();
+    }
+
+    /// Retire a local subscription and send `UNSUB`, or defer `UNSUB` to the
+    /// next command when cancelled before writing any bytes on a healthy
+    /// transport.
+    pub(crate) async fn retire_subscription_or_defer(
+        &mut self,
+        cx: &Cx,
+        sid: u64,
+    ) -> Result<(), NatsError> {
+        self.remove_local_subscription(sid);
+        let result = self.unsubscribe(cx, sid).await;
+        if result.is_err() {
+            self.defer_dropped_sid_or_close(sid);
+        }
+        result
+    }
+
+    /// Number of inbound messages discarded because their SID had no active
+    /// local subscription (for example, late replies after request cancellation).
+    #[must_use]
+    #[allow(dead_code)]
+    pub(crate) fn unmatched_messages(&self) -> u64 {
+        self.state.unmatched_messages.load(Ordering::Relaxed)
     }
 
     /// Commit a received request reply before best-effort subscription cleanup.
@@ -2773,17 +2839,49 @@ impl NatsConnection {
     /// Like every multi-part write, the connection stays marked unusable
     /// until the whole batch is flushed.
     async fn flush_dropped_subscriptions(&mut self, cx: &Cx) -> Result<(), NatsError> {
-        let sids = std::mem::take(&mut *self.state.dropped_sids.lock());
-        if sids.is_empty() || !self.connected {
+        self.flush_dropped_subscriptions_excluding(cx, None).await
+    }
+
+    async fn flush_dropped_subscriptions_excluding(
+        &mut self,
+        cx: &Cx,
+        exclude_sid: Option<u64>,
+    ) -> Result<(), NatsError> {
+        nats_checkpoint(cx)?;
+        if !self.connected {
+            return Ok(());
+        }
+        let sids = {
+            let mut dropped = self.state.dropped_sids.lock();
+            if dropped.is_empty() {
+                return Ok(());
+            }
+            let mut taken = std::mem::take(&mut *dropped);
+            if let Some(skip) = exclude_sid {
+                taken.retain(|&sid| sid != skip);
+            }
+            taken
+        };
+        if sids.is_empty() {
             return Ok(());
         }
         let mut cmd = String::new();
         for sid in sids {
-            cmd.push_str(&format!("UNSUB {sid}\r\n"));
+            use std::fmt::Write as _;
+            let _ = write!(cmd, "UNSUB {sid}\r\n");
         }
         self.connected = false;
-        nats_io(cx, self.stream.write_all(cmd.as_bytes())).await?;
-        nats_io(cx, self.stream.flush()).await?;
+        let write_res = async {
+            nats_io(cx, self.stream.write_all(cmd.as_bytes())).await?;
+            nats_io(cx, self.stream.flush()).await
+        }
+        .await;
+        if let Err(err) = write_res {
+            self.state.connected.store(false, Ordering::Release);
+            let _ = self.stream.shutdown(std::net::Shutdown::Both);
+            self.stream = NatsStream::Closed;
+            return Err(err);
+        }
         self.connected = true;
         Ok(())
     }
@@ -3051,6 +3149,7 @@ impl NatsConnection {
         // pre-dates the wire write, so failing the publish is safe — the
         // broker has not seen this PUB yet.
         self.handle_pending_messages(cx).await?;
+        self.flush_dropped_subscriptions(cx).await?;
 
         // Mark disconnected before the multi-part write so that if this
         // future is dropped mid-write, the connection is not reused in a
@@ -3093,6 +3192,8 @@ impl NatsConnection {
                 self.config.max_payload
             )));
         }
+
+        self.flush_dropped_subscriptions(cx).await?;
 
         // Mark disconnected before the multi-part write so that if this
         // future is dropped mid-write, the connection is not reused in a
@@ -3166,6 +3267,8 @@ impl NatsConnection {
         let header_block = encode_nats_headers(headers, max_header_bytes)?;
         let header_len = header_block.len();
         let total_len = header_len + payload.len();
+
+        self.flush_dropped_subscriptions(cx).await?;
 
         // Mark disconnected before the multi-part write so that if this
         // future is dropped mid-write, the connection is not reused in a
@@ -3427,6 +3530,7 @@ impl NatsConnection {
             return Err(NatsError::NotConnected);
         }
         validate_nats_subscription_pattern(subject, "subject")?;
+        self.flush_dropped_subscriptions(cx).await?;
 
         let sid = self.next_sid.fetch_add(1, Ordering::Relaxed);
         // Bounded: a message that arrives while the buffer is full is dropped.
@@ -3493,6 +3597,7 @@ impl NatsConnection {
         }
         validate_nats_subscription_pattern(subject, "subject")?;
         validate_nats_token(queue_group, "queue group")?;
+        self.flush_dropped_subscriptions(cx).await?;
 
         let sid = self.next_sid.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(capacity.max(1));
@@ -3550,6 +3655,9 @@ impl NatsConnection {
             return Err(NatsError::NotConnected);
         }
 
+        self.flush_dropped_subscriptions_excluding(cx, Some(sid))
+            .await?;
+
         // Send UNSUB command. Mark disconnected to prevent reuse on partial write.
         self.connected = false;
         let cmd = format!("UNSUB {sid}\r\n");
@@ -3567,6 +3675,8 @@ impl NatsConnection {
         if !self.connected {
             return Err(NatsError::NotConnected);
         }
+
+        self.flush_dropped_subscriptions(cx).await?;
 
         // Mark disconnected before write+read so that if this future is
         // dropped mid-exchange, the connection is not reused in a
@@ -3656,6 +3766,9 @@ impl NatsConnection {
             .get(&msg.sid)
             .map(|sub| (sub.sender.clone(), Arc::clone(&sub.loss)));
         let Some((sender, loss)) = delivery else {
+            self.state
+                .unmatched_messages
+                .fetch_add(1, Ordering::Relaxed);
             return;
         };
         // Both channel delivery and overflow notification can wake arbitrary
@@ -3679,6 +3792,8 @@ impl NatsConnection {
         if !self.connected {
             return Err(NatsError::NotConnected);
         }
+
+        self.flush_dropped_subscriptions(cx).await?;
 
         let mut processed_any = false;
         loop {
@@ -4296,6 +4411,17 @@ impl NatsSupervisor {
         deadline: Option<Arc<NatsRequestDeadline>>,
         build: impl FnOnce(Cx, oneshot::Sender<Result<T, NatsError>>) -> NatsSupervisorCommand,
     ) -> Result<T, NatsError> {
+        self.request_until_with_on_admitted(cx, deadline, build, || {})
+            .await
+    }
+
+    async fn request_until_with_on_admitted<T>(
+        &self,
+        cx: &Cx,
+        deadline: Option<Arc<NatsRequestDeadline>>,
+        build: impl FnOnce(Cx, oneshot::Sender<Result<T, NatsError>>) -> NatsSupervisorCommand,
+        on_admitted: impl FnOnce(),
+    ) -> Result<T, NatsError> {
         let (reply, mut response) = oneshot::channel();
         let mut send = std::pin::pin!(self.commands.send(cx, build(cx.clone(), reply)));
         let admission = nats_channel_wait(
@@ -4315,6 +4441,7 @@ impl NatsSupervisor {
         } else {
             admission.await?;
         }
+        on_admitted();
         let mut receive = std::pin::pin!(response.recv(cx));
         nats_channel_wait_until(
             cx,
@@ -4727,7 +4854,7 @@ impl NatsClient {
                     let sid = transaction.retirement.as_ref().expect("retirement lease").sid;
                     transaction
                         .connection
-                        .cleanup_request_subscription(cx, sid, deadline)
+                        .cleanup_request_subscription_with_policy(cx, sid, deadline, false)
                         .await;
                     transaction
                         .retirement
@@ -4849,15 +4976,50 @@ impl NatsClient {
         match &mut self.mode {
             NatsClientMode::Direct(connection) => connection.unsubscribe(cx, sid).await,
             NatsClientMode::Supervised(supervisor) => {
+                let state = Arc::clone(&self.state);
                 supervisor
-                    .request(cx, move |cx, reply| NatsSupervisorCommand::Unsubscribe {
+                    .request_until_with_on_admitted(
                         cx,
-                        sid,
-                        reply,
-                    })
+                        None,
+                        move |cx, reply| NatsSupervisorCommand::Unsubscribe { cx, sid, reply },
+                        move || {
+                            // Once the supervisor has admitted Unsubscribe (which never
+                            // skips on caller_gave_up), remove the local entry so
+                            // Subscription::drop does not also queue a duplicate UNSUB
+                            // if the caller's wait is interrupted before the reply.
+                            state.subscriptions.lock().remove(&sid);
+                        },
+                    )
                     .await
             }
         }
+    }
+
+    /// Retire a local subscription and send `UNSUB`, or defer `UNSUB` when
+    /// entry-checkpoint cancellation prevents writing on a healthy connection.
+    pub(crate) async fn retire_subscription_or_defer(
+        &mut self,
+        cx: &Cx,
+        sid: u64,
+    ) -> Result<(), NatsError> {
+        match &mut self.mode {
+            NatsClientMode::Direct(connection) => {
+                connection.retire_subscription_or_defer(cx, sid).await
+            }
+            // In supervised mode, Subscription::drop already queues `sid` into
+            // `dropped_sids` whenever `unsubscribe` fails before running;
+            // pushing here as well would duplicate `UNSUB` when a queued
+            // Unsubscribe command outlives a cancelled driver wait.
+            NatsClientMode::Supervised(_) => self.unsubscribe(cx, sid).await,
+        }
+    }
+
+    /// Count of inbound messages discarded because their SID had no active
+    /// local subscription (for example, late replies arriving after a
+    /// cancelled request retired its inbox).
+    #[must_use]
+    pub fn unmatched_messages(&self) -> u64 {
+        self.state.unmatched_messages.load(Ordering::Relaxed)
     }
 
     /// Send PING and wait for PONG.
@@ -5229,8 +5391,21 @@ async fn run_nats_supervisor(
             }
             Ok(Either::Right(Ok(command))) => {
                 // A subscription dropped while the supervisor waited is
-                // unsubscribed before the command writes anything.
-                if let Err(error) = connection.flush_dropped_subscriptions(supervisor_cx).await {
+                // unsubscribed before the command writes anything. Exclude the
+                // SID of an already-admitted Unsubscribe whose owner is still
+                // active so the wire never sees a duplicate UNSUB for it.
+                let exclude_sid = match &command {
+                    NatsSupervisorCommand::Unsubscribe { cx, sid, .. }
+                        if nats_checkpoint(cx).is_ok() =>
+                    {
+                        Some(*sid)
+                    }
+                    _ => None,
+                };
+                if let Err(error) = connection
+                    .flush_dropped_subscriptions_excluding(supervisor_cx, exclude_sid)
+                    .await
+                {
                     fail_process_waiters(&mut process_waiters);
                     if !recover_supervisor_connection(
                         supervisor_cx,
@@ -5604,7 +5779,11 @@ async fn handle_supervisor_command(
             .await;
         }
         NatsSupervisorCommand::Unsubscribe { cx, sid, reply } => {
-            let _ = reply.send_blocking(connection.unsubscribe(&cx, sid).await);
+            let result = connection.unsubscribe(&cx, sid).await;
+            if result.is_err() && connection.connected {
+                connection.defer_dropped_sid_or_close(sid);
+            }
+            let _ = reply.send_blocking(result);
         }
         NatsSupervisorCommand::Ping { cx, reply } => {
             // With a keepalive, a PONG that has not come within its stale

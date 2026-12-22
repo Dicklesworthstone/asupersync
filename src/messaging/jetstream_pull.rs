@@ -203,7 +203,10 @@ impl<'a> PullBatch<'a> {
                 .publish_request(cx, &subject, subscription.subject(), payload.as_bytes())
                 .await
             {
-                let _ = request.client().unsubscribe(cx, subscription.sid()).await;
+                let _ = request
+                    .client()
+                    .retire_subscription_or_defer(cx, subscription.sid())
+                    .await;
                 return Err(error.into());
             }
             subscription
@@ -415,7 +418,10 @@ impl<'a> PullBatch<'a> {
             let result = if self.incremental {
                 nats_io(cx, self.request.client().unsubscribe(&self.owner, sid)).await
             } else {
-                self.request.client().unsubscribe(&self.owner, sid).await
+                self.request
+                    .client()
+                    .retire_subscription_or_defer(&self.owner, sid)
+                    .await
             };
             if result.is_ok() || !self.incremental {
                 #[allow(unused_variables)]
