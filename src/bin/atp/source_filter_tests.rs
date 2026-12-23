@@ -83,7 +83,8 @@ fn selective_dry_run_counts_only_selected_bytes_for_every_transport() {
     fs::write(source.join("src/private.txt"), b"keep private").unwrap();
     fs::write(source.join("target/deep/large.bin"), vec![0_u8; 65_536]).unwrap();
     fs::write(source.join("skip.tmp"), b"discard").unwrap();
-    let key = "42".repeat(32);
+    // Distinct bytes: a key of one repeated byte fails the entropy check.
+    let key = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
     for transport in ["tcp", "rq", "quic", "auto"] {
         let mut argv = vec![
             "atp-send",
@@ -99,7 +100,7 @@ fn selective_dry_run_counts_only_selected_bytes_for_every_transport() {
             "--exclude=*",
         ];
         if transport == "rq" {
-            argv.extend(["--rq-auth-key-hex", key.as_str()]);
+            argv.extend(["--rq-auth-key-hex", key]);
         }
         let args = SendArgs::try_parse_from(argv).unwrap();
         run_send(args).unwrap_or_else(|error| panic!("{transport}: {error}"));
