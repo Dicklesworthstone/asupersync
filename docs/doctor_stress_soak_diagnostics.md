@@ -9,6 +9,10 @@ Define the deterministic soak and stress diagnostics surface for
 workload catalogs, checkpoint-based progress tracking, and failure
 output quality standards.
 
+`asupersync doctor stress-soak-smoke` runs no workload and measures nothing. It derives the
+checkpoint metrics below from the seed and evaluates them against the budgets. Its output says so:
+`data_source` is `fixture`, and human output starts with a line that says the same.
+
 ## Workload Catalog
 
 ### Pressure Classes

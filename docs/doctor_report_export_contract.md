@@ -14,10 +14,14 @@ asupersync --format json doctor report-export \
 
 `--fixture-id` is optional. When omitted, all advanced fixtures are exported.
 
+The command exports built-in examples and nothing else. It does not examine the workspace, so a
+healthy and a broken one get the same files. The output and the exported files say so.
+
 ## Output Schema (`doctor-report-export-v1`)
 
 Required top-level fields:
 
+- `data_source` (`fixture`; human output starts with a line that says the same)
 - `schema_version` (`doctor-report-export-v1`)
 - `core_schema_version` (`doctor-core-report-v1`)
 - `extension_schema_version` (`doctor-advanced-report-v1`)
@@ -42,6 +46,7 @@ Required `exports[*]` fields:
 For each fixture, the JSON/markdown backend renders a deterministic report
 containing:
 
+- data source (`data_source` = `fixture`, or the first list item of the markdown file)
 - summary (`status`, `overall_outcome`, finding totals)
 - findings with `evidence_refs` and `command_refs`
 - evidence links (`artifact_pointer`, `replay_pointer`, `franken_trace_id`)

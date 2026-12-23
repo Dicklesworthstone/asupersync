@@ -155,7 +155,10 @@ Track 4 guided remediation uses a staged preview -> apply -> verify flow:
    - staged approval checkpoints before mutation
    - rollback-point metadata and rollback instructions
    - operator guidance for accept/reject/recovery decisions
-2. `run_guided_remediation_session` executes one deterministic session:
+2. `run_guided_remediation_session` simulates one deterministic session. It changes no file,
+   creates no rollback point and runs no verification command; the statuses `applied` and
+   `verified` follow from the request alone. The apply, verify and summary events carry
+   `data_source` = `fixture`:
    - preview phase logs decision checkpoint and patch metadata without mutation
    - apply phase enforces checkpoint approval guardrails before mutation
    - verify phase records trust delta + unresolved risk flags

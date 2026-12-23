@@ -2544,6 +2544,108 @@ fn doctor_report_command_emits_checked_json_schema() {
     );
 }
 
+/// Runs `asupersync doctor COMMAND…` in this process and returns what it printed.
+fn doctor_output(format: OutputFormat, command: &[&str]) -> String {
+    let words = ["asupersync", "doctor"].iter().chain(command);
+    let cli = Cli::try_parse_from(words).expect("parse doctor command");
+    let Command::Doctor(args) = cli.command else {
+        panic!("expected a doctor command");
+    };
+    let capture = SharedWrite::default();
+    let mut output = Output::with_writer(format, capture.clone());
+    run_doctor(args, &mut output).unwrap_or_else(|err| panic!("{command:?}: {}", err.detail));
+    output.flush().expect("flush doctor output");
+    capture.contents()
+}
+
+#[test]
+fn doctor_commands_on_built_in_examples_say_so_first_in_every_format() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let out_dir = temp.path().to_str().expect("utf8 path");
+    for command in [
+        &["validate-fixture"][..],
+        &["report"],
+        &["report", "--fixture-id", "baseline_failure_path"],
+        &["report-export", "--out-dir", out_dir],
+        &["franken-export", "--out-dir", out_dir],
+        &[
+            "franken-export",
+            "--fixture-id",
+            "happy_path",
+            "--out-dir",
+            out_dir,
+        ],
+        &["evidence-timeline-smoke"],
+        &["scenario-coverage-pack-smoke"],
+        &["stress-soak-smoke"],
+        &["swarm-status"],
+    ] {
+        let human = doctor_output(OutputFormat::Human, command);
+        assert_eq!(human.lines().next(), Some(FIXTURE_NOTICE), "{command:?}");
+        let tsv = doctor_output(OutputFormat::Tsv, command);
+        assert_eq!(
+            tsv.lines().next(),
+            Some("data_source\tfixture"),
+            "{command:?}"
+        );
+        for format in [
+            OutputFormat::Json,
+            OutputFormat::JsonPretty,
+            OutputFormat::StreamJson,
+        ] {
+            let json: serde_json::Value =
+                serde_json::from_str(&doctor_output(format, command)).expect("parse doctor json");
+            assert_eq!(json["data_source"], "fixture", "{command:?} {format:?}");
+            assert!(
+                json.as_object().is_some_and(|fields| fields.len() > 1),
+                "{command:?} {format:?}: the example itself is missing"
+            );
+        }
+    }
+}
+
+#[test]
+fn franken_export_reads_what_doctor_report_prints_and_keeps_its_label() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let path = temp.path().join("report.json");
+    let export = |report: &str| {
+        fs::write(&path, report).expect("write report");
+        let json = doctor_output(
+            OutputFormat::Json,
+            &[
+                "franken-export",
+                "--report",
+                path.to_str().expect("utf8 path"),
+                "--out-dir",
+                temp.path().to_str().expect("utf8 path"),
+            ],
+        );
+        serde_json::from_str::<serde_json::Value>(&json).expect("parse export json")
+    };
+
+    let printed = doctor_output(
+        OutputFormat::Json,
+        &["report", "--fixture-id", "baseline_failure_path"],
+    );
+    let mut envelope: serde_json::Value = serde_json::from_str(&printed).expect("parse report");
+    let from_envelope = export(&printed);
+    assert_eq!(from_envelope["data_source"], "fixture");
+    assert_eq!(
+        from_envelope["exports"][0]["report_id"],
+        envelope["report"]["report_id"]
+    );
+
+    // A file from a version that printed no label yet.
+    let fields = envelope.as_object_mut().expect("report envelope");
+    assert_eq!(fields.remove("data_source"), Some("fixture".into()));
+    assert_eq!(export(&envelope.to_string())["data_source"], "fixture");
+
+    // The user's own report is not an example.
+    let bare = export(&envelope["report"].to_string());
+    assert_eq!(bare.get("data_source"), None);
+    assert_eq!(bare["exports"], from_envelope["exports"]);
+}
+
 #[test]
 fn doctor_validate_fixture_rejects_unknown_fixture_id() {
     let mut output = Output::with_writer(OutputFormat::Json, Vec::<u8>::new());
@@ -2951,6 +3053,7 @@ fn report_export_document_snapshot_is_stable() {
         @r###"
         {
           "schema_version": "doctor-report-export-v1",
+          "data_source": "fixture",
           "fixture_id": "advanced_failure_path",
           "report_id": "doctor-report-failure-v1",
           "core_contract_version": "doctor-core-report-v1",
@@ -3105,6 +3208,7 @@ fn report_export_markdown_snapshot_is_stable() {
         @r###"
         # Doctor Diagnostics Export: advanced_failure_path
 
+        - Data source: fixture (built-in example; nothing on this system was examined)
         - Schema: doctor-report-export-v1
         - Core contract: doctor-core-report-v1
         - Extension contract: doctor-advanced-report-v1

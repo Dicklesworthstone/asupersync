@@ -4116,7 +4116,7 @@ enum DoctorCommand {
     RecipeList(DoctorRecipeListArgs),
     /// Validate a built-in core diagnostics fixture by id
     ValidateFixture(DoctorValidateFixtureArgs),
-    /// Emit one checked core diagnostics report fixture
+    /// Print a built-in example of a core diagnostics report (does not examine the workspace)
     Report(DoctorReportArgs),
     /// Analyze runtime invariants over scanner output
     AnalyzeInvariants(DoctorAnalyzeInvariantsArgs),
@@ -4136,25 +4136,25 @@ enum DoctorCommand {
     ReportContract,
     /// Emit deterministic evidence-timeline explorer contract
     EvidenceTimelineContract,
-    /// Emit deterministic keyboard-flow transcript for timeline drill-down smoke flow
+    /// Print a built-in example of an evidence-timeline transcript (reads no evidence)
     EvidenceTimelineSmoke,
     /// Emit deterministic scenario-coverage packs contract for Track 3 e2e suites
     ScenarioCoveragePackContract,
-    /// Emit deterministic scenario-pack smoke report with transcript assertions
+    /// Print a built-in example of a scenario-pack report (runs no scenario)
     ScenarioCoveragePackSmoke(DoctorScenarioCoveragePackSmokeArgs),
     /// Emit deterministic stress/soak contract for long-duration diagnostics runs
     StressSoakContract,
-    /// Emit deterministic stress/soak smoke report with sustained-budget gates
+    /// Print a built-in example of a stress/soak report (measures nothing)
     StressSoakSmoke(DoctorStressSoakSmokeArgs),
-    /// Export advanced diagnostics reports to deterministic markdown/json artifacts
+    /// Export built-in example reports to markdown/json files (does not examine the workspace)
     ReportExport(DoctorReportExportArgs),
-    /// Export core diagnostics reports into FrankenSuite evidence/decision artifacts
+    /// Export a core diagnostics report, or built-in examples without --report, for FrankenSuite
     FrankenExport(DoctorFrankenExportArgs),
     /// Package doctor_asupersync CLI artifacts and deterministic config templates
     PackageCli(DoctorPackageCliArgs),
     /// Render a deterministic runtime task-console wire snapshot from JSON input
     TaskConsoleView(DoctorTaskConsoleViewArgs),
-    /// Emit ASW operator swarm-status cockpit snapshot
+    /// Print a built-in example of a swarm-status snapshot (reads no beads, git or mail)
     SwarmStatus,
 }
 
@@ -9288,7 +9288,7 @@ fn doctor_validate_fixture(
         rerun_commands: doctor_cli_rerun_commands(),
     };
     output
-        .write(&payload)
+        .write(&DoctorFixtureOutput::new(&payload))
         .map_err(output_write_error("doctor fixture validation report"))?;
     Ok(())
 }
@@ -9307,14 +9307,14 @@ fn doctor_report(args: &DoctorReportArgs, output: &mut Output) -> Result<(), Cli
     })?;
 
     let payload = DoctorCliReportOutput {
-        schema_version: "doctor-cli-report-v1".to_string(),
+        schema_version: DOCTOR_CLI_REPORT_SCHEMA_VERSION.to_string(),
         fixture_id,
         validation_status: "passed".to_string(),
         rerun_commands: doctor_cli_rerun_commands(),
         report,
     };
     output
-        .write(&payload)
+        .write(&DoctorFixtureOutput::new(&payload))
         .map_err(output_write_error("doctor diagnostics report"))?;
     Ok(())
 }
@@ -9467,10 +9467,9 @@ fn doctor_evidence_timeline_smoke(output: &mut Output) -> Result<(), CliError> {
             .exit_code(ExitCode::RUNTIME_ERROR)
         })?;
     let payload = DoctorEvidenceTimelineSmokeOutput { transcript };
-    output.write(&payload).map_err(|err| {
-        CliError::new("output_error", "Failed to write output").detail(err.to_string())
-    })?;
-    Ok(())
+    output
+        .write(&DoctorFixtureOutput::new(&payload))
+        .map_err(output_cli_error)
 }
 
 fn doctor_scenario_coverage_pack_contract(output: &mut Output) -> Result<(), CliError> {
@@ -9504,10 +9503,9 @@ fn doctor_scenario_coverage_pack_smoke(
             .exit_code(ExitCode::RUNTIME_ERROR)
         })?;
     let payload = DoctorScenarioCoveragePackSmokeOutput { report };
-    output.write(&payload).map_err(|err| {
-        CliError::new("output_error", "Failed to write output").detail(err.to_string())
-    })?;
-    Ok(())
+    output
+        .write(&DoctorFixtureOutput::new(&payload))
+        .map_err(output_cli_error)
 }
 
 fn doctor_stress_soak_contract_command(output: &mut Output) -> Result<(), CliError> {
@@ -9536,10 +9534,9 @@ fn doctor_stress_soak_smoke_command(
         .exit_code(ExitCode::RUNTIME_ERROR)
     })?;
     let payload = DoctorStressSoakSmokeOutput { report };
-    output.write(&payload).map_err(|err| {
-        CliError::new("output_error", "Failed to write output").detail(err.to_string())
-    })?;
-    Ok(())
+    output
+        .write(&DoctorFixtureOutput::new(&payload))
+        .map_err(output_cli_error)
 }
 
 fn doctor_swarm_status(output: &mut Output) -> Result<(), CliError> {
@@ -9553,10 +9550,9 @@ fn doctor_swarm_status(output: &mut Output) -> Result<(), CliError> {
             .detail(err)
             .exit_code(ExitCode::RUNTIME_ERROR)
         })?;
-    output.write(&snapshot).map_err(|err| {
-        CliError::new("output_error", "Failed to write output").detail(err.to_string())
-    })?;
-    Ok(())
+    output
+        .write(&DoctorFixtureOutput::new(&snapshot))
+        .map_err(output_cli_error)
 }
 
 fn doctor_task_console_view(
@@ -9635,6 +9631,50 @@ fn build_task_console_view_output(
     }
 }
 
+/// Value of `data_source` in a doctor result that describes a built-in example.
+const FIXTURE_DATA_SOURCE: &str = "fixture";
+
+/// What a reader of a built-in example has to know before anything else.
+const FIXTURE_NOTICE: &str =
+    "Data source: fixture (built-in example; nothing on this system was examined)";
+
+/// A doctor result that comes from a built-in example instead of the user's system.
+///
+/// Every output format says so first: human and TSV output in the first line, JSON output in
+/// the top-level field `data_source`.
+#[derive(Debug, serde::Serialize)]
+struct DoctorFixtureOutput<'a, T> {
+    data_source: &'static str,
+    #[serde(flatten)]
+    example: &'a T,
+}
+
+impl<'a, T> DoctorFixtureOutput<'a, T> {
+    const fn new(example: &'a T) -> Self {
+        Self {
+            data_source: FIXTURE_DATA_SOURCE,
+            example,
+        }
+    }
+}
+
+impl<T: Outputtable> Outputtable for DoctorFixtureOutput<'_, T> {
+    fn human_format(&self) -> String {
+        format!("{FIXTURE_NOTICE}\n{}", self.example.human_format())
+    }
+
+    fn human_summary(&self) -> String {
+        format!("{FIXTURE_NOTICE}\n{}", self.example.human_summary())
+    }
+
+    fn tsv_format(&self) -> String {
+        format!(
+            "data_source\t{FIXTURE_DATA_SOURCE}\n{}",
+            self.example.tsv_format()
+        )
+    }
+}
+
 #[derive(Debug, serde::Serialize, PartialEq, Eq)]
 struct DoctorReportExportOutput {
     schema_version: String,
@@ -9667,6 +9707,8 @@ struct DoctorReportExportArtifact {
 #[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
 struct DoctorReportExportDocument {
     schema_version: String,
+    /// The file is passed on without the command's output, so it carries the label itself.
+    data_source: &'static str,
     fixture_id: String,
     report_id: String,
     core_contract_version: String,
@@ -9884,6 +9926,8 @@ impl Outputtable for DoctorFixtureValidationOutput {
         lines.join("\n")
     }
 }
+
+const DOCTOR_CLI_REPORT_SCHEMA_VERSION: &str = "doctor-cli-report-v1";
 
 #[derive(Debug, serde::Serialize, PartialEq, Eq)]
 struct DoctorCliReportOutput {
@@ -10720,7 +10764,9 @@ fn doctor_report_export(
         exports,
         rerun_commands,
     };
-    output.write(&payload).map_err(output_cli_error)
+    output
+        .write(&DoctorFixtureOutput::new(&payload))
+        .map_err(output_cli_error)
 }
 
 fn normalize_requested_report_export_formats(
@@ -10940,6 +10986,7 @@ fn build_report_export_document(
 
     Ok(DoctorReportExportDocument {
         schema_version: "doctor-report-export-v1".to_string(),
+        data_source: FIXTURE_DATA_SOURCE,
         fixture_id: fixture.fixture_id.clone(),
         report_id: fixture.core_report.report_id.clone(),
         core_contract_version: bundle.core_contract.contract_version.clone(),
@@ -11000,6 +11047,7 @@ fn render_doctor_report_markdown(document: &DoctorReportExportDocument) -> Strin
     let mut out = String::new();
     let _ = writeln!(out, "# Doctor Diagnostics Export: {}", document.fixture_id);
     let _ = writeln!(out);
+    let _ = writeln!(out, "- {FIXTURE_NOTICE}");
     let _ = writeln!(out, "- Schema: {}", document.schema_version);
     let _ = writeln!(out, "- Core contract: {}", document.core_contract_version);
     let _ = writeln!(
@@ -11155,7 +11203,10 @@ fn doctor_franken_export(
     args: &DoctorFrankenExportArgs,
     output: &mut Output,
 ) -> Result<(), CliError> {
-    let reports = select_core_reports_for_export(args)?;
+    let CoreReportSelection {
+        from_fixture,
+        reports,
+    } = select_core_reports_for_export(args)?;
     fs::create_dir_all(&args.out_dir).map_err(|err| {
         CliError::new("doctor_export_error", "Failed to create export directory")
             .detail(err.to_string())
@@ -11196,7 +11247,12 @@ fn doctor_franken_export(
         exports,
         rerun_commands,
     };
-    output.write(&payload).map_err(output_cli_error)
+    let written = if from_fixture {
+        output.write(&DoctorFixtureOutput::new(&payload))
+    } else {
+        output.write(&payload)
+    };
+    written.map_err(output_cli_error)
 }
 
 fn doctor_package_cli(args: &DoctorPackageCliArgs, output: &mut Output) -> Result<(), CliError> {
@@ -11934,18 +11990,33 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex
 }
 
+/// The core reports to export, by file stem, and whether they are built-in examples.
+struct CoreReportSelection {
+    from_fixture: bool,
+    reports: Vec<(String, CoreDiagnosticsReport)>,
+}
+
 fn select_core_reports_for_export(
     args: &DoctorFrankenExportArgs,
-) -> Result<Vec<(String, CoreDiagnosticsReport)>, CliError> {
+) -> Result<CoreReportSelection, CliError> {
     if let Some(path) = &args.report {
-        let report = load_core_report(path)?;
-        return Ok(vec![(sanitize_export_stem(&report.report_id), report)]);
+        let LoadedCoreReport {
+            from_fixture,
+            report,
+        } = load_core_report(path)?;
+        return Ok(CoreReportSelection {
+            from_fixture,
+            reports: vec![(sanitize_export_stem(&report.report_id), report)],
+        });
     }
 
     let bundle = core_diagnostics_report_bundle();
     if let Some(fixture_id) = &args.fixture_id {
         if let Some(fixture) = bundle.fixtures.iter().find(|f| f.fixture_id == *fixture_id) {
-            return Ok(vec![(fixture.fixture_id.clone(), fixture.report.clone())]);
+            return Ok(CoreReportSelection {
+                from_fixture: true,
+                reports: vec![(fixture.fixture_id.clone(), fixture.report.clone())],
+            });
         }
         let mut available = bundle
             .fixtures
@@ -11961,16 +12032,35 @@ fn select_core_reports_for_export(
         );
     }
 
-    Ok(bundle
-        .fixtures
-        .into_iter()
-        .map(|fixture| (fixture.fixture_id, fixture.report))
-        .collect())
+    Ok(CoreReportSelection {
+        from_fixture: true,
+        reports: bundle
+            .fixtures
+            .into_iter()
+            .map(|fixture| (fixture.fixture_id, fixture.report))
+            .collect(),
+    })
 }
 
-fn load_core_report(path: &Path) -> Result<CoreDiagnosticsReport, CliError> {
+/// A core report read from a file, and whether the file says it holds a built-in example.
+#[derive(Debug)]
+struct LoadedCoreReport {
+    from_fixture: bool,
+    report: CoreDiagnosticsReport,
+}
+
+/// The parts of `doctor report` output ([`DoctorCliReportOutput`]) that an export needs.
+#[derive(serde::Deserialize)]
+struct DoctorCliReportFile {
+    /// Only built-in examples have one. It is also in files from versions without `data_source`.
+    fixture_id: Option<String>,
+    report: CoreDiagnosticsReport,
+}
+
+/// Reads a bare core report, or what `doctor report` printed.
+fn load_core_report(path: &Path) -> Result<LoadedCoreReport, CliError> {
     let raw = fs::read_to_string(path).map_err(|err| io_error(path, &err))?;
-    let report: CoreDiagnosticsReport = serde_json::from_str(&raw).map_err(|err| {
+    let parse_error = |err: serde_json::Error| {
         CliError::new(
             "doctor_export_error",
             "Failed to parse core diagnostics report JSON",
@@ -11978,9 +12068,23 @@ fn load_core_report(path: &Path) -> Result<CoreDiagnosticsReport, CliError> {
         .detail(err.to_string())
         .context("path", path.display().to_string())
         .exit_code(ExitCode::USER_ERROR)
-    })?;
-    validate_exportable_core_report(&report)?;
-    Ok(report)
+    };
+    let value: serde_json::Value = serde_json::from_str(&raw).map_err(parse_error)?;
+    // Parsed from the text again, because errors from a `Value` have no line and column.
+    let loaded = if value["schema_version"] == DOCTOR_CLI_REPORT_SCHEMA_VERSION {
+        let file: DoctorCliReportFile = serde_json::from_str(&raw).map_err(parse_error)?;
+        LoadedCoreReport {
+            from_fixture: file.fixture_id.is_some(),
+            report: file.report,
+        }
+    } else {
+        LoadedCoreReport {
+            from_fixture: false,
+            report: serde_json::from_str(&raw).map_err(parse_error)?,
+        }
+    };
+    validate_exportable_core_report(&loaded.report)?;
+    Ok(loaded)
 }
 
 fn validate_exportable_core_report(report: &CoreDiagnosticsReport) -> Result<(), CliError> {

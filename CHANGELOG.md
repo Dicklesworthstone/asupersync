@@ -458,6 +458,16 @@ artifacts.
   "not measured", and a test refuses new numbers without a result file. The
   adapters of `asupersync-tokio-compat` are tested with the real crate for hyper
   and tower only. No code changes.
+- **`asupersync doctor` says when it prints a built-in example.** Eight commands
+  answered with example data as if they had examined your system, some of it
+  "healthy": `report`, `report-export`, `franken-export` without `--report`,
+  `validate-fixture`, `swarm-status`, `stress-soak-smoke`,
+  `scenario-coverage-pack-smoke` and `evidence-timeline-smoke`. Their output now
+  starts with `Data source: fixture`, and their JSON has `data_source`:
+  `"fixture"`; the exported report files say so too. Exit codes are unchanged.
+  In the library, `run_guided_remediation_session` and `execute_screen_exchange`
+  mark their simulated results the same way. `doctor franken-export --report`
+  now also reads what `doctor report` prints.
 - **MySQL failed isolated begins finish cancellation cleanup or retire the session.**
   Compensating rollback and restoration of the previous session isolation now
   share the bounded cleanup driver. A cancelled operation cannot wait forever

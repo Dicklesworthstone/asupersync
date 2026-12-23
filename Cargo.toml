@@ -1207,6 +1207,11 @@ path = "tests/doctor_stress_soak_diagnostics.rs"
 required-features = ["cli"]
 
 [[test]]
+name = "doctor_two_workspaces"
+path = "tests/doctor_two_workspaces.rs"
+required-features = ["cli"]
+
+[[test]]
 name = "doctor_visual_regression_harness"
 path = "tests/doctor_visual_regression_harness.rs"
 required-features = ["cli"]

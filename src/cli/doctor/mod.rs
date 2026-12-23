@@ -6538,7 +6538,11 @@ fn rejection_log(
     }
 }
 
-/// Executes screen payload exchange and enforces required-field contracts.
+/// Checks a screen request against the contract and answers it with example data.
+///
+/// No engine runs: the outcome is the one named in the request, `confidence_score` is always
+/// `1.0` and `findings` is always empty. The response payload says so with
+/// `data_source` = `fixture`.
 ///
 /// # Errors
 ///
@@ -6596,6 +6600,7 @@ pub fn execute_screen_exchange(
     };
     let mut response_payload = BTreeMap::new();
     response_payload.insert("confidence_score".to_string(), "1.0".to_string());
+    response_payload.insert("data_source".to_string(), "fixture".to_string());
     response_payload.insert("findings".to_string(), "[]".to_string());
     response_payload.insert("outcome_class".to_string(), outcome_class.clone());
     response_payload.insert("state".to_string(), state);
@@ -9506,7 +9511,12 @@ pub fn build_guided_remediation_patch_plan(
     })
 }
 
-/// Executes deterministic guided remediation preview/apply/verify flow for one recipe.
+/// Simulates a guided remediation session (preview, apply, verify) for one recipe.
+///
+/// **Nothing is applied or verified.** The patch plan is computed from the recipe, but no file
+/// changes, no rollback point is created and no verification command runs. An `apply_status` of
+/// `applied`, a `verify_status` of `verified` and the trust score afterwards follow from the
+/// request alone. The apply, verify and summary events carry `data_source` = `fixture`.
 ///
 /// # Errors
 ///
@@ -9684,6 +9694,7 @@ pub fn run_guided_remediation_session(
     };
 
     let mut apply_fields = BTreeMap::new();
+    apply_fields.insert("data_source".to_string(), "fixture".to_string());
     apply_fields.insert(
         "artifact_pointer".to_string(),
         format!(
@@ -9744,6 +9755,7 @@ pub fn run_guided_remediation_session(
     )?;
 
     let mut verify_fields = BTreeMap::new();
+    verify_fields.insert("data_source".to_string(), "fixture".to_string());
     verify_fields.insert(
         "artifact_pointer".to_string(),
         format!(
@@ -9800,6 +9812,7 @@ pub fn run_guided_remediation_session(
     )?;
 
     let mut summary_fields = BTreeMap::new();
+    summary_fields.insert("data_source".to_string(), "fixture".to_string());
     summary_fields.insert(
         "artifact_pointer".to_string(),
         format!(
@@ -12250,7 +12263,9 @@ pub fn select_doctor_scenario_coverage_packs(
     Ok(selected)
 }
 
-/// Builds deterministic scenario-pack smoke report with transcript assertions.
+/// Builds an example scenario-pack report with transcript assertions.
+///
+/// No scenario runs: every run is `passed` and its final state is the one the pack expects.
 ///
 /// # Errors
 ///
@@ -12921,7 +12936,9 @@ pub fn validate_doctor_stress_soak_contract(
     Ok(())
 }
 
-/// Builds deterministic stress/soak smoke report with sustained budget evaluation.
+/// Builds an example stress/soak report and evaluates it against the sustained budgets.
+///
+/// Nothing is measured: latency, memory and error rate are derived from the seed.
 ///
 /// # Errors
 ///
@@ -14949,7 +14966,10 @@ pub fn build_agent_swarm_status_snapshot(
     })
 }
 
-/// Runs a deterministic ASW swarm-status smoke snapshot.
+/// Builds an example ASW swarm-status snapshot from built-in beads, mail, git and RCH data.
+///
+/// It reads nothing from this system. For a snapshot of real inputs, pass them to
+/// [`build_agent_swarm_status_snapshot`].
 ///
 /// # Errors
 ///
@@ -15684,7 +15704,9 @@ pub fn build_evidence_timeline_snapshot(
     })
 }
 
-/// Runs a deterministic keyboard-driven smoke workflow for timeline drill-down.
+/// Plays an example keyboard workflow for timeline drill-down on a built-in report.
+///
+/// It reads no evidence from this system.
 ///
 /// # Errors
 ///

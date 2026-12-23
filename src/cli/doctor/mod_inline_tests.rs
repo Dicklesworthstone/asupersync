@@ -914,6 +914,10 @@ fn screen_exchange_executes_success_cancelled_and_failed_paths() {
             envelope.response_payload.get("findings"),
             Some(&"[]".to_string())
         );
+        assert_eq!(
+            envelope.response_payload.get("data_source"),
+            Some(&"fixture".to_string())
+        );
     }
 }
 
@@ -2115,6 +2119,17 @@ fn guided_session_apply_success_bumps_trust_and_emits_four_events() {
         4,
         "must emit preview+apply+verify+summary"
     );
+    // The plan is computed from the recipe; everything after it is simulated and says so.
+    for event in &outcome.events {
+        let simulated = event.fields.get("mode").map(String::as_str) != Some("preview");
+        assert_eq!(
+            event.fields.get("data_source").map(String::as_str),
+            simulated.then_some("fixture"),
+            "{}: {:?}",
+            event.event_kind,
+            event.fields
+        );
+    }
 
     validate_structured_logging_event_stream(&logging_contract, &outcome.events)
         .expect("event stream valid");

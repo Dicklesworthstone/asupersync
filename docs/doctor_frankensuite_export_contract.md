@@ -19,7 +19,16 @@ asupersync --format json doctor franken-export \
   --out-dir target/e2e-results/doctor_frankensuite_export/artifacts
 ```
 
+`--report` takes a bare core report (`doctor-core-report-v1`) or the JSON that
+`asupersync doctor report` prints (`doctor-cli-report-v1`, with the core report in `report`).
+Without `--report` the command exports built-in examples.
+
 ## Output Schema (`doctor-frankensuite-export-v1`)
+
+`data_source` is `fixture`, and human output starts with a line that says the same, when the
+exported reports are built-in examples: without `--report`, or when the file holds the output of
+`doctor report` for a fixture. Otherwise the field is absent. The exported ledger and decision
+files have fixed schemas and carry no such field.
 
 Required top-level fields:
 

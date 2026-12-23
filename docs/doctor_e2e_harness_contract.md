@@ -153,6 +153,9 @@ Canonical CLI exports:
 - `asupersync doctor scenario-coverage-pack-contract --format json`
 - `asupersync doctor scenario-coverage-pack-smoke --selection-mode all --seed seed-4242 --format json`
 
+The smoke command runs no scenario. It prints a built-in example whose runs are always `passed`,
+and says so: `data_source` is `fixture`, and human output starts with a line that says the same.
+
 Minimum required packs (must always exist):
 
 1. `pack-cancellation`
