@@ -315,7 +315,9 @@ edition = "2024"
         report
             .warnings
             .iter()
-            .any(|warning| warning.contains("unterminated workspace array"))
+            .any(|warning| warning.starts_with("Cargo.toml:2:21: not valid TOML: ")),
+        "{:?}",
+        report.warnings
     );
 }
 
@@ -346,7 +348,7 @@ edition = "2024"
         report
             .warnings
             .iter()
-            .any(|warning| warning.contains("malformed package name"))
+            .any(|warning| warning.starts_with("crate_a/Cargo.toml:2:8: not valid TOML: "))
     );
 }
 
@@ -398,6 +400,133 @@ fn analyze_workspace_invariants_flags_missing_scan_complete_event() {
             .iter()
             .any(|line| line.contains("scan_complete"))
     );
+}
+
+/// Writes a package with one source file into `dir`. `more` is put in front of its manifest.
+fn write_package(dir: &Path, name: &str, more: &str) {
+    let manifest = format!("{more}[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n");
+    write_file(&dir.join("Cargo.toml"), &manifest);
+    write_file(&dir.join("src/lib.rs"), "use asupersync::Cx;\n");
+}
+
+#[test]
+fn scan_workspace_skips_hidden_source_files() {
+    let temp = tempdir().expect("temp dir");
+    let root = temp.path();
+    write_file(
+        &root.join("Cargo.toml"),
+        "[package]\nname = \"root_pkg\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(&root.join("src/lib.rs"), "use asupersync::Cx;\n");
+    write_file(&root.join("src/.old/lib.rs"), "use asupersync::channel;\n");
+    fs::write(root.join("src/._lib.rs"), b"\x00\x05\x16\x07\xff").expect("write side file");
+
+    let report = scan_workspace(root).expect("scan workspace");
+    assert_eq!(report.members.len(), 1);
+    assert_eq!(report.members[0].rust_file_count, 1);
+    assert_eq!(report.members[0].capability_surfaces, ["cx"]);
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+}
+
+#[test]
+fn scan_workspace_lists_a_root_package_exactly_once() {
+    let names = |workspace: &str, root_is_package: bool| {
+        let temp = tempdir().expect("temp dir");
+        let root = temp.path();
+        if root_is_package {
+            write_package(root, "root_pkg", workspace);
+        } else {
+            write_file(&root.join("Cargo.toml"), workspace);
+        }
+        write_package(&root.join("crate_a"), "crate_a", "");
+        let report = scan_workspace(root).expect("scan workspace");
+        assert_eq!(report.warnings, [""; 0], "{workspace}");
+        let members = report.members.into_iter();
+        members.map(|member| member.name).collect::<Vec<_>>()
+    };
+    for workspace in [
+        "[workspace]\nmembers = [\"crate_a\"]\n",
+        "[workspace]\nmembers = [\".\", \"crate_a\"]\n",
+        "[workspace] # all of it\nmembers=['crate_a', # the library\n]\n",
+        "workspace.members = [\"crate_a\"]\n",
+    ] {
+        assert_eq!(
+            names(workspace, true),
+            ["root_pkg", "crate_a"],
+            "{workspace}"
+        );
+    }
+    assert_eq!(names("", true), ["root_pkg"]);
+    for workspace in [
+        "[workspace]\nmembers = [\"crate_a\"]\n",
+        "[workspace]\nmembers=[\"crate_a\"]\n",
+    ] {
+        assert_eq!(names(workspace, false), ["crate_a"], "{workspace}");
+    }
+}
+
+#[test]
+fn scan_workspace_invents_no_member() {
+    for (manifest, warning) in [
+        (
+            "[workspace]\n",
+            "Cargo.toml has no [package] and no workspace members",
+        ),
+        (
+            "[workspace\nmembers = [\"crate_a\"]\n",
+            "Cargo.toml:1:11: not valid TOML: ",
+        ),
+    ] {
+        let temp = tempdir().expect("temp dir");
+        let root = temp.path();
+        write_file(&root.join("Cargo.toml"), manifest);
+        write_file(&root.join("src/lib.rs"), "use asupersync::Cx;\n");
+        write_package(&root.join("crate_a"), "crate_a", "");
+        let report = scan_workspace(root).expect("scan workspace");
+        assert_eq!(report.members, [], "{manifest}");
+        assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+        assert!(
+            report.warnings[0].starts_with(warning),
+            "{:?}",
+            report.warnings
+        );
+        assert!(report.human_format().contains(warning), "{manifest}");
+    }
+}
+
+#[test]
+fn scan_workspace_warns_about_values_of_the_wrong_type() {
+    let temp = tempdir().expect("temp dir");
+    let root = temp.path();
+    write_file(
+        &root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crate_a\", 7]\nexclude = \"crate_b\"\n",
+    );
+    write_file(&root.join("crate_a/Cargo.toml"), "[package]\nname = 7\n");
+    let report = scan_workspace(root).expect("scan workspace");
+    assert_eq!(report.members[0].name, "crate_a");
+    assert_eq!(
+        report.warnings,
+        [
+            "malformed workspace array for key `members`",
+            "malformed workspace array for key `exclude`",
+            "malformed package name field in Cargo.toml",
+        ]
+    );
+}
+
+#[test]
+fn source_analyzers_say_that_they_only_search_text() {
+    let report = make_single_member_workspace_report("use asupersync::Cx;\n");
+    for output in [
+        analyze_workspace_invariants(&report).human_format(),
+        analyze_workspace_lock_contention(&report).human_format(),
+    ] {
+        assert!(
+            output.contains("no finding does not mean no defect"),
+            "{output}"
+        );
+    }
 }
 
 #[test]
@@ -1759,6 +1888,418 @@ fn evidence_ingestion_e2e_replay_is_stable_across_repeated_runs() {
     assert_eq!(first, second);
     validate_evidence_ingestion_report(&first).expect("first report valid");
     validate_evidence_ingestion_report(&second).expect("second report valid");
+}
+
+/// A structured log artifact with `content`.
+fn log_artifact(artifact_id: &str, content: &serde_json::Value) -> RuntimeArtifact {
+    RuntimeArtifact {
+        artifact_id: artifact_id.to_string(),
+        artifact_type: "structured_log".to_string(),
+        source_path: format!("logs/{artifact_id}.json"),
+        replay_pointer: format!("replay {artifact_id}"),
+        content: content.to_string(),
+    }
+}
+
+/// Ingests one artifact and returns the families that `doctor explain` finds in it.
+fn explained_families(artifact: RuntimeArtifact) -> Vec<String> {
+    let report = ingest_runtime_artifacts("run-explain", &[artifact]);
+    validate_evidence_ingestion_report(&report).expect("ingestion report validates");
+    assert_eq!(report.rejected, []);
+    let analysis = analyze_doctor_evidence_report(&report);
+    validate_doctor_evidence_analysis_report(&analysis).expect("analysis validates");
+    let families = analysis.findings.into_iter();
+    families.map(|finding| finding.diagnostic_family).collect()
+}
+
+#[test]
+fn ingestion_reads_the_outcome_that_a_source_states() {
+    let outcome_of = |content: serde_json::Value| {
+        let report = ingest_runtime_artifacts("run-words", &[log_artifact("a", &content)]);
+        validate_evidence_ingestion_report(&report).expect("report validates");
+        assert_eq!(report.rejected, [], "{content}");
+        report.records[0].outcome_class.clone()
+    };
+    for (class, words) in [
+        (
+            "success",
+            &["success", "succeeded", "ok", "pass", "PASSED"][..],
+        ),
+        (
+            "failed",
+            &["failed", "Failure", "fail", "error", "panicked"],
+        ),
+        ("cancelled", &["cancelled", "canceled"]),
+        ("not_stated", &["", "unknown"]),
+    ] {
+        for word in words {
+            for field in ["outcome_class", "outcome"] {
+                assert_eq!(
+                    outcome_of(serde_json::json!({ field: word })),
+                    class,
+                    "{field} {word}"
+                );
+            }
+        }
+    }
+    assert_eq!(outcome_of(serde_json::json!({})), "not_stated");
+    assert_eq!(
+        outcome_of(serde_json::json!({ "outcome_class": null })),
+        "not_stated"
+    );
+    let both = serde_json::json!({ "outcome_class": null, "outcome": "ok" });
+    assert_eq!(outcome_of(both), "success");
+
+    for (content, reason) in [
+        (
+            serde_json::json!({ "outcome": "sucess" }),
+            "unknown outcome: \"sucess\"",
+        ),
+        (
+            serde_json::json!({ "outcome_class": 5 }),
+            "unknown outcome_class: 5",
+        ),
+        (
+            serde_json::json!({ "outcome_class": "odd", "outcome": "ok" }),
+            "unknown outcome_class: \"odd\"",
+        ),
+    ] {
+        let report = ingest_runtime_artifacts("run-words", &[log_artifact("a", &content)]);
+        assert_eq!(report.records, []);
+        assert_eq!(report.rejected[0].source_path, "logs/a.json");
+        assert_eq!(report.rejected[0].reason, reason);
+    }
+}
+
+#[test]
+fn a_report_with_an_unstated_outcome_says_so_in_its_version() {
+    let ingest = |content: serde_json::Value| {
+        ingest_runtime_artifacts("run-version", &[log_artifact("a", &content)])
+    };
+    let stated = ingest(serde_json::json!({ "outcome": "failed" }));
+    assert_eq!(stated.schema_version, "doctor-evidence-v1");
+    let mut unstated = ingest(serde_json::json!({ "summary": "worker started" }));
+    assert_eq!(unstated.schema_version, "doctor-evidence-v2");
+    validate_evidence_ingestion_report(&unstated).expect("version 2 has the class");
+    // Readers of version 1 rely on three classes.
+    unstated.schema_version = "doctor-evidence-v1".to_string();
+    let err = validate_evidence_ingestion_report(&unstated).expect_err("not in version 1");
+    assert!(err.contains("invalid outcome_class not_stated"), "{err}");
+
+    let contract = core_diagnostics_report_contract();
+    let mut fixtures = core_diagnostics_report_bundle().fixtures.into_iter();
+    let mut report = fixtures
+        .find(|fixture| fixture.fixture_id == "baseline_failure_path")
+        .expect("fixture exists")
+        .report;
+    report.evidence[0].outcome_class = "not_stated".to_string();
+    let err = validate_core_diagnostics_report(&report, &contract).expect_err("not in version 1");
+    assert!(
+        err.contains("unsupported outcome_class not_stated"),
+        "{err}"
+    );
+    report.schema_version = "doctor-core-report-v2".to_string();
+    validate_core_diagnostics_report(&report, &contract).expect("version 2 has the class");
+    report.summary.overall_outcome = "not_stated".to_string();
+    validate_core_diagnostics_report(&report, &contract).expect("version 2 has the class");
+    report.evidence[0].outcome_class = "odd".to_string();
+    validate_core_diagnostics_report(&report, &contract).expect_err("no such class");
+    report.schema_version = "doctor-core-report-v3".to_string();
+    validate_core_diagnostics_report(&report, &contract).expect_err("no such version");
+}
+
+#[test]
+fn explain_judges_the_outcome_before_the_words() {
+    let explain = |artifact_type: &str, outcome: Option<&str>, summary: &str| {
+        let mut content = serde_json::json!({ "summary": summary });
+        if let Some(outcome) = outcome {
+            content["outcome"] = outcome.into();
+        }
+        let mut artifact = log_artifact("a", &content);
+        artifact.artifact_type = artifact_type.to_string();
+        explained_families(artifact)
+    };
+    // What went wrong in a run: not after a success.
+    for (artifact_type, phrase, family) in [
+        ("structured_log", "obligation leak", "obligation_leak"),
+        (
+            "structured_log",
+            "region close timeout",
+            "region_close_timeout",
+        ),
+        ("structured_log", "futurelock", "futurelock"),
+        ("rch_receipt", "stuck_detector", "stale_rch_proof"),
+        (
+            "browser_package_readiness",
+            "host unsupported",
+            "browser_unsupported_host",
+        ),
+    ] {
+        let found = format!("{phrase} found in worker 3");
+        let denied = format!("done, no {phrase} found");
+        assert_eq!(
+            explain(artifact_type, Some("success"), &found),
+            [""; 0],
+            "{found}"
+        );
+        assert_eq!(
+            explain(artifact_type, Some("success"), &denied),
+            [""; 0],
+            "{denied}"
+        );
+        for outcome in [Some("failed"), Some("cancelled"), None] {
+            assert_eq!(
+                explain(artifact_type, outcome, &found),
+                [family],
+                "{outcome:?} {found}"
+            );
+        }
+        for outcome in [Some("cancelled"), None] {
+            assert_eq!(
+                explain(artifact_type, outcome, &denied),
+                [""; 0],
+                "{outcome:?} {denied}"
+            );
+        }
+        let failed = explain(artifact_type, Some("failed"), &denied);
+        assert_eq!(failed, ["unexplained_failure"], "{denied}");
+    }
+    // What a run is worth as a proof: also after a success.
+    for (phrase, family) in [
+        ("local fallback", "local_fallback_marker"),
+        ("docs claim stale", "stale_docs_claim"),
+        ("missing proof artifact", "missing_proof_artifact"),
+    ] {
+        for outcome in [Some("success"), Some("failed"), Some("cancelled"), None] {
+            assert_eq!(
+                explain("proof_status", outcome, phrase),
+                [family],
+                "{outcome:?} {phrase}"
+            );
+        }
+        let denied = format!("done without {phrase}");
+        assert_eq!(
+            explain("proof_status", Some("success"), &denied),
+            [""; 0],
+            "{denied}"
+        );
+    }
+    for outcome in [Some("success"), Some("cancelled"), None] {
+        assert_eq!(
+            explain("trace", outcome, "worker started"),
+            [""; 0],
+            "{outcome:?}"
+        );
+    }
+    assert_eq!(
+        explain("trace", Some("failed"), "exit 101"),
+        ["unexplained_failure"]
+    );
+}
+
+#[test]
+fn explain_takes_no_verdict_from_names() {
+    for outcome in ["success", "cancelled"] {
+        let mut artifact = log_artifact(
+            "a",
+            &serde_json::json!({
+                "outcome": outcome,
+                "summary": "all tasks drained",
+                "scenario_id": "futurelock regression",
+                "correlation_id": "obligation leak",
+            }),
+        );
+        artifact.source_path = "logs/local_fallback.json".to_string();
+        assert_eq!(explained_families(artifact), [""; 0], "{outcome}");
+    }
+}
+
+#[test]
+fn explain_reports_the_unexplained_failures_of_an_artifact_once() {
+    let mut scan = log_artifact("scan", &serde_json::Value::Null);
+    scan.artifact_type = "ubs_findings".to_string();
+    scan.content = "src/a.rs:1:1 unwrap\nsrc/b.rs:2:2 unwrap\n".to_string();
+    let mut quiet = log_artifact(
+        "secretive",
+        &serde_json::json!({ "outcome": "failed", "summary": "login with password=hunter2" }),
+    );
+    quiet.replay_pointer = "login --url /?token=hunter2".to_string();
+    let report = ingest_runtime_artifacts("run-unexplained", &[scan, quiet]);
+    let analysis = analyze_doctor_evidence_report(&report);
+    validate_doctor_evidence_analysis_report(&analysis).expect("analysis validates");
+
+    let [scan, quiet] = analysis.findings.as_slice() else {
+        panic!("one finding per artifact: {:?}", analysis.findings);
+    };
+    assert_eq!(scan.severity, "medium");
+    assert_eq!(scan.evidence_refs.len(), 2);
+    assert!(
+        scan.likely_cause.contains("2 line(s)"),
+        "{}",
+        scan.likely_cause
+    );
+    assert!(scan.likely_cause.contains("src/a.rs:1:1 unwrap"));
+    assert_eq!(quiet.severity, "high");
+    assert!(!format!("{quiet:?}").contains("hunter2"), "{quiet:?}");
+}
+
+/// One made-up secret for each format, put together here so that no file holds one.
+fn made_up_secrets() -> Vec<(&'static str, String)> {
+    let random = |length: usize| {
+        "aB3dE5gH7j"
+            .chars()
+            .cycle()
+            .take(length)
+            .collect::<String>()
+    };
+    let pem = |label: &str| format!("-----{} {label}-----\nMIIB\n-----END {label}-----", "BEGIN");
+    vec![
+        ("private key header", pem("PRIVATE KEY")),
+        ("private key header", pem("ENCRYPTED PRIVATE KEY")),
+        ("private key header", pem("EC PRIVATE KEY")),
+        ("private key header", pem("DSA PRIVATE KEY")),
+        ("private key header", pem("RSA PRIVATE KEY")),
+        ("private key header", pem("OPENSSH PRIVATE KEY")),
+        ("private key header", pem("PGP PRIVATE KEY BLOCK")),
+        (
+            "private key header",
+            format!("PuTTY-User-Key-File-{}: ssh-ed25519", 3),
+        ),
+        ("GitHub token", format!("ghp_{}", random(36))),
+        ("GitHub token", format!("ghs_{}", random(36))),
+        ("GitHub token", format!("github_pat_{}", random(82))),
+        ("GitLab token", format!("glpat-{}", random(20))),
+        ("npm token", format!("npm_{}", random(36))),
+        ("Slack token", format!("xoxb-123456789012-{}", random(24))),
+        ("Stripe key", format!("sk_live_{}", random(24))),
+        ("API key", format!("sk-{}", random(48))),
+        ("Google API key", format!("AIza{}", random(35))),
+        ("AWS access key ID", format!("AKIA{}", "ABCDEFGH23456789")),
+        (
+            "JSON web token",
+            format!("eyJ{}.eyJ{}.{}", random(20), random(30), random(43)),
+        ),
+        (
+            "authorization header",
+            format!("Authorization: Basic {}==", random(22)),
+        ),
+        (
+            "authorization header",
+            format!("\"authorization\":\"Bearer {}\"", random(30)),
+        ),
+    ]
+}
+
+#[test]
+fn no_private_key_or_access_token_gets_into_a_report() {
+    for (rule, secret) in made_up_secrets() {
+        let summary = format!("dumped config: {secret}.");
+        let plain = log_artifact(
+            "a",
+            &serde_json::json!({ "outcome": "ok", "note": summary }),
+        );
+        let mut lines = plain.clone();
+        lines.artifact_type = "ubs_findings".to_string();
+        lines.content = format!("src/a.rs:1:1 {summary}");
+        let mut escaped = plain.clone();
+        escaped.content = plain
+            .content
+            .replace('-', "\\u002d")
+            .replace('_', "\\u005f");
+        for artifact in [plain.clone(), lines, escaped] {
+            let report = ingest_runtime_artifacts("run-secret", &[artifact]);
+            validate_evidence_ingestion_report(&report).expect("report validates");
+            assert_eq!(report.records, [], "{rule}");
+            assert_eq!(report.rejected[0].source_path, "logs/a.json");
+            assert_eq!(
+                report.rejected[0].reason,
+                format!("artifact contains {rule}")
+            );
+            assert!(!format!("{report:?}").contains(&secret), "{rule}");
+        }
+
+        for field in 0..4 {
+            let mut artifact = log_artifact("a", &serde_json::json!({ "outcome": "ok" }));
+            let value = [
+                &mut artifact.artifact_id,
+                &mut artifact.artifact_type,
+                &mut artifact.source_path,
+                &mut artifact.replay_pointer,
+            ]
+            .into_iter()
+            .nth(field)
+            .expect("four fields");
+            *value = format!("x {secret}");
+            let report = ingest_runtime_artifacts("run-secret", &[artifact]);
+            validate_evidence_ingestion_report(&report).expect("report validates");
+            assert_eq!(report.records, [], "{rule} in field {field}");
+            let reason = format!("artifact metadata contains {rule}");
+            assert_eq!(report.rejected[0].reason, reason);
+            assert!(
+                !format!("{report:?}").contains(&secret),
+                "{rule} in field {field}"
+            );
+        }
+
+        let artifact = log_artifact("a", &serde_json::json!({ "outcome": "ok" }));
+        let mut bundle = doctor_evidence_bundle("run-secret", "secrets_v1", vec![artifact]);
+        bundle.generated_by = secret.clone();
+        let err = validate_doctor_evidence_bundle(&bundle).expect_err("secret in the bundle");
+        assert_eq!(
+            err,
+            format!("DoctorEvidenceBundle generated_by contains {rule}")
+        );
+    }
+}
+
+#[test]
+fn text_about_keys_is_not_a_secret() {
+    for text in [
+        "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----",
+        "-----BEGIN PUBLIC KEY-----\nMIIB\n-----END PUBLIC KEY-----",
+        "the private key was rotated; begin private key rotation again in May",
+        "Authorization: Basic auth is disabled",
+        "\"authorization\":\"Bearer [REDACTED]\"",
+        "ghp_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx is a placeholder",
+        "sk-learn-pipeline-with-gridsearch-and-a-long-name-2026",
+        "task-aB3dE5gH7jaB3dE5gH7jaB3dE5gH7jaB3dE5gH7j",
+        "commit b50f558b18736339068e8720dcb6f72ce2bb5d1b",
+        "cargo test npm_package_names -- --nocapture",
+    ] {
+        let artifact = log_artifact(
+            "a",
+            &serde_json::json!({ "outcome": "ok", "summary": text }),
+        );
+        let report = ingest_runtime_artifacts("run-text", &[artifact]);
+        assert_eq!(report.rejected, [], "{text}");
+        assert_eq!(report.records[0].summary, text);
+    }
+}
+
+#[test]
+fn a_second_artifact_with_the_same_id_is_refused_by_name() {
+    let first = log_artifact(
+        "a",
+        &serde_json::json!({ "outcome": "failed", "summary": "one" }),
+    );
+    let mut copy = first.clone();
+    copy.source_path = "logs/b.json".to_string();
+    let mut other = first.clone();
+    other.source_path = "logs/c.json".to_string();
+    other.content = serde_json::json!({ "outcome": "failed", "summary": "two" }).to_string();
+
+    let report = ingest_runtime_artifacts("run-ids", &[other, copy, first]);
+    validate_evidence_ingestion_report(&report).expect("record IDs are unique");
+    assert_eq!(report.records.len(), 1);
+    assert_eq!(report.records[0].summary, "one");
+    assert_eq!(report.rejected.len(), 1);
+    assert_eq!(report.rejected[0].source_path, "logs/c.json");
+    assert_eq!(
+        report.rejected[0].reason,
+        "artifact_id already used by logs/a.json"
+    );
+    let analysis = analyze_doctor_evidence_report(&report);
+    validate_doctor_evidence_analysis_report(&analysis).expect("analysis validates");
 }
 
 #[test]

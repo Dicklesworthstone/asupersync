@@ -639,6 +639,64 @@ pub struct EvidenceAdapterSpec {
     pub redaction_policy: String,
 }
 
+/// How the run behind a piece of doctor evidence ended.
+///
+/// Ingestion reads it once from the artifact. Records and reports carry it as text, see
+/// [`EvidenceOutcome::as_str`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum EvidenceOutcome {
+    /// The run succeeded.
+    Success,
+    /// The run was cancelled.
+    Cancelled,
+    /// The run failed.
+    Failed,
+    /// The source does not say how the run ended. That is not a failure.
+    NotStated,
+}
+
+impl EvidenceOutcome {
+    /// The outcome class in evidence records and core reports.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::Cancelled => "cancelled",
+            Self::Failed => "failed",
+            Self::NotStated => "not_stated",
+        }
+    }
+
+    /// Reads an outcome class of a record or report. Only the exact classes are known here.
+    #[must_use]
+    pub fn from_class(class: &str) -> Option<Self> {
+        [
+            Self::Success,
+            Self::Cancelled,
+            Self::Failed,
+            Self::NotStated,
+        ]
+        .into_iter()
+        .find(|outcome| outcome.as_str() == class)
+    }
+
+    /// Reads the word a tool uses for an outcome, in upper or lower case. `None` if it is unknown.
+    #[must_use]
+    pub fn parse(word: &str) -> Option<Self> {
+        match word.trim().to_ascii_lowercase().as_str() {
+            "success" | "succeeded" | "successful" | "ok" | "pass" | "passed" => {
+                Some(Self::Success)
+            }
+            "cancelled" | "canceled" => Some(Self::Cancelled),
+            "failed" | "failure" | "fail" | "error" | "err" | "panicked" | "timeout"
+            | "timed_out" => Some(Self::Failed),
+            "" | "not_stated" | "unknown" => Some(Self::NotStated),
+            _ => None,
+        }
+    }
+}
+
 /// Normalized evidence record emitted from one artifact input.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EvidenceRecord {
@@ -656,7 +714,8 @@ pub struct EvidenceRecord {
     pub scenario_id: String,
     /// Seed or seed pointer (string to support numeric/hash forms).
     pub seed: String,
-    /// Outcome class (`success`, `cancelled`, `failed`).
+    /// Outcome class (`success`, `cancelled`, `failed`), or `not_stated` when the source does not
+    /// say how the run ended. See [`EvidenceOutcome`].
     pub outcome_class: String,
     /// Human-readable summary.
     pub summary: String,
@@ -2681,6 +2740,10 @@ impl Outputtable for WorkspaceScanReport {
     }
 }
 
+/// Human output of the two source analyzers. They search for words and never run anything.
+const HEURISTIC_NOTICE: &str =
+    "Basis: text search in the sources (heuristic); no finding does not mean no defect";
+
 impl Outputtable for InvariantAnalyzerReport {
     fn human_format(&self) -> String {
         let mut lines = Vec::new();
@@ -2690,6 +2753,7 @@ impl Outputtable for InvariantAnalyzerReport {
         lines.push(format!("Correlation id: {}", self.correlation_id));
         lines.push(format!("Members evaluated: {}", self.member_count));
         lines.push(format!("Findings: {}", self.finding_count));
+        lines.push(HEURISTIC_NOTICE.to_string());
         lines.push(format!("Rule traces: {}", self.rule_traces.len()));
         for finding in &self.findings {
             lines.push(format!(
@@ -2714,6 +2778,7 @@ impl Outputtable for LockContentionAnalyzerReport {
             "Deadlock risk patterns: {}",
             self.deadlock_risk_patterns.len()
         ));
+        lines.push(HEURISTIC_NOTICE.to_string());
         lines.push(format!("Rule traces: {}", self.rule_traces.len()));
         for hotspot in &self.hotspots {
             lines.push(format!(
@@ -3370,7 +3435,8 @@ pub struct InvariantRuleTrace {
     pub rule_id: String,
     /// Correlation identifier inherited from the analyzer report.
     pub correlation_id: String,
-    /// Evaluation outcome (`pass`, `fail`, or `suppressed`).
+    /// Evaluation outcome (`pass`, `fail`, or `suppressed`). `pass` means that a text search in
+    /// the sources found nothing to report. It does not prove that the rule holds.
     pub outcome: String,
     /// Confidence score in range `0..=100`.
     pub confidence: u8,
@@ -3462,7 +3528,8 @@ pub struct LockContentionRuleTrace {
     pub rule_id: String,
     /// Correlation identifier inherited from the analyzer report.
     pub correlation_id: String,
-    /// Evaluation outcome (`pass`, `fail`, or `suppressed`).
+    /// Evaluation outcome (`pass`, `fail`, or `suppressed`). `pass` means that a text search in
+    /// the sources found nothing to report. It does not prove that the rule holds.
     pub outcome: String,
     /// Confidence score in range `0..=100`.
     pub confidence: u8,
@@ -3504,12 +3571,6 @@ impl ScanLog {
             path,
         });
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ParsedStringArray {
-    values: Vec<String>,
-    malformed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -3562,6 +3623,9 @@ const SCREEN_ENGINE_CONTRACT_VERSION: &str = "doctor-screen-engine-v1";
 pub const DOCTOR_EVIDENCE_SCHEMA_VERSION: &str = "doctor-evidence-v1";
 
 const EVIDENCE_SCHEMA_VERSION: &str = DOCTOR_EVIDENCE_SCHEMA_VERSION;
+/// Version of an ingestion report that has a record with the outcome class `not_stated`. Readers
+/// of `doctor-evidence-v1` may rely on three classes, so they have to refuse such a report.
+const EVIDENCE_REPORT_VERSION_NOT_STATED: &str = "doctor-evidence-v2";
 const EVIDENCE_ADAPTER_VERSION: &str = "doctor-evidence-adapter-v1";
 const STRUCTURED_LOGGING_CONTRACT_VERSION: &str = "doctor-logging-v1";
 const REMEDIATION_RECIPE_CONTRACT_VERSION: &str = "doctor-remediation-recipe-v1";
@@ -3579,6 +3643,8 @@ const DOCTOR_STRESS_SOAK_CONTRACT_VERSION: &str = "doctor-stress-soak-v1";
 const DOCTOR_STRESS_SOAK_REPORT_VERSION: &str = "doctor-stress-soak-report-v1";
 const DOCTOR_VISUAL_HARNESS_MANIFEST_VERSION: &str = "doctor-visual-harness-manifest-v1";
 const CORE_DIAGNOSTICS_REPORT_VERSION: &str = "doctor-core-report-v1";
+/// `doctor-core-report-v1` plus the outcome class `not_stated` for evidence.
+const CORE_DIAGNOSTICS_REPORT_VERSION_NOT_STATED: &str = "doctor-core-report-v2";
 const ADVANCED_DIAGNOSTICS_REPORT_VERSION: &str = "doctor-advanced-report-v1";
 const VISUAL_LANGUAGE_VERSION: &str = "doctor-visual-language-v1";
 const INVARIANT_ANALYZER_VERSION: &str = "doctor-invariant-analyzer-v1";
@@ -6668,17 +6734,140 @@ fn evidence_provenance(adapter: &EvidenceAdapterDefinition, content: &str) -> Ev
     }
 }
 
-fn redaction_violation(artifact: &RuntimeArtifact) -> Option<String> {
-    let lower = artifact.content.to_ascii_lowercase();
-    let has_secret_marker = lower.contains("unredacted_secret")
-        || lower.contains("begin openssh private key")
+/// Prefixes of access tokens, the shortest rest that makes one, and the name of the rule.
+const TOKEN_FORMATS: &[(&str, usize, &str)] = &[
+    ("AIza", 35, "Google API key"),
+    ("ghp_", 36, "GitHub token"),
+    ("gho_", 36, "GitHub token"),
+    ("ghu_", 36, "GitHub token"),
+    ("ghs_", 36, "GitHub token"),
+    ("ghr_", 36, "GitHub token"),
+    ("github_pat_", 40, "GitHub token"),
+    ("glpat-", 20, "GitLab token"),
+    ("npm_", 36, "npm token"),
+    ("rk_live_", 20, "Stripe key"),
+    ("sk_live_", 20, "Stripe key"),
+    ("sk-", 32, "API key"),
+    ("xapp-", 20, "Slack token"),
+    ("xoxb-", 20, "Slack token"),
+    ("xoxp-", 20, "Slack token"),
+];
+
+/// The rule by which `text` contains a secret, if it does. The name never repeats the secret.
+fn secret_rule(text: &str) -> Option<&'static str> {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("unredacted_secret") {
+        return Some("unredacted secret marker");
+    }
+    if lower.contains("aws_secret_access_key") {
+        return Some("AWS secret access key");
+    }
+    if has_private_key_header(&lower) {
+        return Some("private key header");
+    }
+    if has_authorization_header(text, &lower) {
+        return Some("authorization header");
+    }
+    access_token_rule(text)
+}
+
+/// Matches the header line of every PEM private key: PKCS#8, encrypted, EC, RSA, OPENSSH, PGP.
+/// Certificates, public keys and sentences about private keys have no such line.
+fn has_private_key_header(lower: &str) -> bool {
+    lower.contains("begin openssh private key")
         || lower.contains("begin rsa private key")
-        || lower.contains("authorization: bearer ")
-        || lower.contains("aws_secret_access_key");
-    if has_secret_marker {
-        return Some("artifact contains unredacted secret marker".to_string());
+        || lower.contains("putty-user-key-file-")
+        || lower.match_indices("begin ").any(|(at, _)| {
+            let label = lower[at..]
+                .chars()
+                .take(64)
+                .take_while(|ch| !matches!(ch, '-' | '\n' | '\r' | '\\' | '"'))
+                .collect::<String>();
+            lower[..at].trim_end_matches(' ').ends_with("----") && label.contains("private key")
+        })
+}
+
+/// Matches `Authorization: Bearer …` and `Basic …`, also quoted as in JSON, if a credential follows.
+/// The plain bearer form counts even without one, as it always did.
+fn has_authorization_header(text: &str, lower: &str) -> bool {
+    lower.contains("authorization: bearer ")
+        || ["bearer ", "basic "].iter().any(|scheme| {
+            lower.match_indices(scheme).any(|(at, _)| {
+                let value = text[at + scheme.len()..]
+                    .split(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\'' | '\\' | ','))
+                    .next()
+                    .unwrap_or_default();
+                lower[..at]
+                    .trim_end_matches([' ', '"', '\'', '\\', ':', '='])
+                    .ends_with("authorization")
+                    && value.len() >= 8
+                    && value.contains(|ch: char| ch.is_ascii_digit() || ch.is_ascii_uppercase())
+                    && !value.starts_with(['[', '<', '$'])
+                    && !value.eq_ignore_ascii_case("redacted")
+            })
+        })
+}
+
+/// The token characters after each occurrence of `prefix` that does not continue a word.
+fn after_prefix<'a>(
+    text: &'a str,
+    prefix: &'a str,
+    is_token_char: fn(char) -> bool,
+) -> impl Iterator<Item = &'a str> {
+    text.match_indices(prefix)
+        .filter(|(at, _)| !text[..*at].ends_with(|ch: char| ch.is_ascii_alphanumeric()))
+        .filter_map(move |(at, _)| {
+            text[at + prefix.len()..]
+                .split(|ch: char| !is_token_char(ch))
+                .next()
+        })
+}
+
+fn access_token_rule(text: &str) -> Option<&'static str> {
+    let is_aws_key_id = |rest: &str| {
+        rest.len() == 16
+            && rest
+                .bytes()
+                .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+    };
+    if ["AKIA", "ASIA"].iter().any(|prefix| {
+        after_prefix(text, prefix, |ch| ch.is_ascii_alphanumeric()).any(is_aws_key_id)
+    }) {
+        return Some("AWS access key ID");
+    }
+    let is_web_token = |rest: &str| {
+        let parts = rest.split('.').collect::<Vec<_>>();
+        parts.len() >= 3
+            && parts[1].starts_with("eyJ")
+            && parts[..3].iter().all(|part| part.len() >= 10)
+    };
+    if after_prefix(text, "eyJ", |ch| {
+        ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.')
+    })
+    .any(is_web_token)
+    {
+        return Some("JSON web token");
+    }
+    TOKEN_FORMATS.iter().find_map(|(prefix, shortest, rule)| {
+        after_prefix(text, prefix, |ch| {
+            ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-')
+        })
+        .any(|rest| {
+            // Random characters have both cases. Names such as `sk-learn-…` and masks do not.
+            rest.len() >= *shortest
+                && rest.contains(|ch: char| ch.is_ascii_uppercase())
+                && rest.contains(|ch: char| ch.is_ascii_lowercase())
+        })
+        .then_some(*rule)
+    })
+}
+
+fn redaction_violation(artifact: &RuntimeArtifact) -> Option<String> {
+    if let Some(rule) = secret_rule(&artifact.content) {
+        return Some(format!("artifact contains {rule}"));
     }
 
+    let lower = artifact.content.to_ascii_lowercase();
     if artifact.artifact_type == "redacted_log"
         && !lower.contains("redacted")
         && (lower.contains("token") || lower.contains("password") || lower.contains("secret"))
@@ -6691,12 +6880,41 @@ fn redaction_violation(artifact: &RuntimeArtifact) -> Option<String> {
     None
 }
 
-fn canonical_outcome_class(raw: Option<&str>) -> String {
-    match raw.map(str::trim) {
-        Some("success") => "success".to_string(),
-        Some("cancelled") => "cancelled".to_string(),
-        _ => "failed".to_string(),
+/// The artifact as reports and events may show it: a field with a secret is replaced. Also returns
+/// the rule that found one.
+fn without_secret_metadata(mut artifact: RuntimeArtifact) -> (RuntimeArtifact, Option<String>) {
+    let mut violation = None;
+    for field in [
+        &mut artifact.artifact_id,
+        &mut artifact.artifact_type,
+        &mut artifact.source_path,
+        &mut artifact.replay_pointer,
+    ] {
+        if let Some(rule) = secret_rule(field) {
+            *field = "[redacted]".to_string();
+            violation = Some(format!("artifact metadata contains {rule}"));
+        }
     }
+    (artifact, violation)
+}
+
+/// The outcome an artifact states in `outcome_class` or, without that, in `outcome`.
+fn stated_outcome(
+    fields: &serde_json::Map<String, serde_json::Value>,
+) -> Result<EvidenceOutcome, String> {
+    let Some((key, value)) = ["outcome_class", "outcome"].into_iter().find_map(|key| {
+        let value = fields.get(key).filter(|value| !value.is_null())?;
+        Some((key, value))
+    }) else {
+        return Ok(EvidenceOutcome::NotStated);
+    };
+    value
+        .as_str()
+        .and_then(EvidenceOutcome::parse)
+        .ok_or_else(|| {
+            let shown = value.to_string().chars().take(60).collect::<String>();
+            format!("unknown {key}: {shown}")
+        })
 }
 
 fn json_value_to_string(value: &serde_json::Value) -> Option<String> {
@@ -6715,6 +6933,10 @@ fn parse_json_artifact(
 ) -> Result<Vec<EvidenceRecord>, String> {
     let parsed: serde_json::Value = serde_json::from_str(&artifact.content)
         .map_err(|err| format!("invalid JSON payload: {err}"))?;
+    // Escapes such as `\u002d` can hide a secret from the search in the raw content.
+    if let Some(rule) = secret_rule(&parsed.to_string()) {
+        return Err(format!("artifact contains {rule}"));
+    }
     let Some(obj) = parsed.as_object() else {
         return Err("JSON artifact must be an object".to_string());
     };
@@ -6737,11 +6959,7 @@ fn parse_json_artifact(
         .and_then(json_value_to_string)
         .or_else(|| obj.get("message").and_then(json_value_to_string))
         .unwrap_or_else(|| "normalized_json_artifact".to_string());
-    let outcome_class = canonical_outcome_class(
-        obj.get("outcome_class")
-            .and_then(serde_json::Value::as_str)
-            .or_else(|| obj.get("outcome").and_then(serde_json::Value::as_str)),
-    );
+    let outcome_class = stated_outcome(obj)?.as_str().to_string();
 
     Ok(vec![EvidenceRecord {
         evidence_id: format!("{run_id}:{}:0000", artifact.artifact_id),
@@ -6866,7 +7084,7 @@ fn parse_line_snippet_artifact(
 }
 
 fn normalized_evidence_run_id(run_id: &str) -> String {
-    if run_id.trim().is_empty() {
+    if run_id.trim().is_empty() || secret_rule(run_id).is_some() {
         "unknown-run".to_string()
     } else {
         run_id.to_string()
@@ -6942,6 +7160,16 @@ pub fn validate_doctor_evidence_bundle(bundle: &DoctorEvidenceBundle) -> Result<
     if bundle.generated_by.trim().is_empty() {
         return Err("DoctorEvidenceBundle generated_by must be non-empty".to_string());
     }
+    for (field, value) in [
+        ("run_id", &bundle.run_id),
+        ("bundle_id", &bundle.bundle_id),
+        ("source_profile", &bundle.source_profile),
+        ("generated_by", &bundle.generated_by),
+    ] {
+        if let Some(rule) = secret_rule(value) {
+            return Err(format!("DoctorEvidenceBundle {field} contains {rule}"));
+        }
+    }
     if bundle.artifacts.is_empty() {
         return Err("DoctorEvidenceBundle artifacts must be non-empty".to_string());
     }
@@ -6957,6 +7185,31 @@ pub fn ingest_doctor_evidence_bundle(bundle: &DoctorEvidenceBundle) -> EvidenceI
     match validate_doctor_evidence_bundle(bundle) {
         Ok(()) => ingest_runtime_artifacts(&bundle.run_id, &bundle.artifacts),
         Err(reason) => rejected_doctor_evidence_bundle_report(bundle, reason),
+    }
+}
+
+/// Turns one artifact into records, or says why it is refused.
+fn normalize_artifact(
+    run_id: &str,
+    artifact: &RuntimeArtifact,
+) -> Result<Vec<EvidenceRecord>, String> {
+    if artifact.artifact_id.trim().is_empty()
+        || artifact.artifact_type.trim().is_empty()
+        || artifact.source_path.trim().is_empty()
+        || artifact.replay_pointer.trim().is_empty()
+    {
+        return Err("artifact missing required metadata fields".to_string());
+    }
+    let adapter = evidence_adapter_for(&artifact.artifact_type)
+        .ok_or_else(|| format!("unsupported artifact type {}", artifact.artifact_type))?;
+    if let Some(reason) = redaction_violation(artifact) {
+        return Err(reason);
+    }
+    match adapter.parser {
+        EvidenceParserKind::JsonObject => parse_json_artifact(run_id, artifact, adapter),
+        EvidenceParserKind::UbsLines => parse_ubs_artifact(run_id, artifact, adapter),
+        EvidenceParserKind::BenchmarkKv => parse_benchmark_artifact(run_id, artifact, adapter),
+        EvidenceParserKind::LineSnippets => parse_line_snippet_artifact(run_id, artifact, adapter),
     }
 }
 
@@ -6999,8 +7252,10 @@ pub fn ingest_runtime_artifacts(
     let mut records = Vec::new();
     let mut rejected = Vec::new();
     let mut seen_keys = BTreeSet::new();
+    let mut first_with_id: BTreeMap<String, RuntimeArtifact> = BTreeMap::new();
 
     for artifact in ordered {
+        let (artifact, metadata_violation) = without_secret_metadata(artifact);
         events.push(IngestionEvent {
             stage: "parse_artifact".to_string(),
             level: "info".to_string(),
@@ -7013,82 +7268,18 @@ pub fn ingest_runtime_artifacts(
             replay_pointer: Some(artifact.replay_pointer.clone()),
         });
 
-        if artifact.artifact_id.trim().is_empty()
-            || artifact.artifact_type.trim().is_empty()
-            || artifact.source_path.trim().is_empty()
-            || artifact.replay_pointer.trim().is_empty()
+        let first = first_with_id
+            .entry(artifact.artifact_id.clone())
+            .or_insert_with(|| artifact.clone());
+        let parsed = if let Some(reason) = metadata_violation {
+            Err(reason)
+        } else if (&first.artifact_type, &first.content)
+            != (&artifact.artifact_type, &artifact.content)
         {
-            let reason = "artifact missing required metadata fields".to_string();
-            rejected.push(RejectedArtifact {
-                artifact_id: artifact.artifact_id.clone(),
-                artifact_type: artifact.artifact_type.clone(),
-                source_path: artifact.source_path.clone(),
-                replay_pointer: artifact.replay_pointer.clone(),
-                reason: reason.clone(),
-            });
-            events.push(IngestionEvent {
-                stage: "reject_artifact".to_string(),
-                level: "warn".to_string(),
-                message: reason,
-                elapsed_ms: next_elapsed_tick(&mut elapsed),
-                artifact_id: Some(artifact.artifact_id),
-                replay_pointer: Some(artifact.replay_pointer),
-            });
-            continue;
-        }
-
-        let Some(adapter) = evidence_adapter_for(&artifact.artifact_type) else {
-            let reason = format!("unsupported artifact type {}", artifact.artifact_type);
-            rejected.push(RejectedArtifact {
-                artifact_id: artifact.artifact_id.clone(),
-                artifact_type: artifact.artifact_type.clone(),
-                source_path: artifact.source_path.clone(),
-                replay_pointer: artifact.replay_pointer.clone(),
-                reason: reason.clone(),
-            });
-            events.push(IngestionEvent {
-                stage: "reject_artifact".to_string(),
-                level: "warn".to_string(),
-                message: reason,
-                elapsed_ms: next_elapsed_tick(&mut elapsed),
-                artifact_id: Some(artifact.artifact_id),
-                replay_pointer: Some(artifact.replay_pointer),
-            });
-            continue;
-        };
-
-        if let Some(reason) = redaction_violation(&artifact) {
-            rejected.push(RejectedArtifact {
-                artifact_id: artifact.artifact_id.clone(),
-                artifact_type: artifact.artifact_type.clone(),
-                source_path: artifact.source_path.clone(),
-                replay_pointer: artifact.replay_pointer.clone(),
-                reason: reason.clone(),
-            });
-            events.push(IngestionEvent {
-                stage: "reject_artifact".to_string(),
-                level: "warn".to_string(),
-                message: reason,
-                elapsed_ms: next_elapsed_tick(&mut elapsed),
-                artifact_id: Some(artifact.artifact_id),
-                replay_pointer: Some(artifact.replay_pointer),
-            });
-            continue;
-        }
-
-        let parsed = match adapter.parser {
-            EvidenceParserKind::JsonObject => {
-                parse_json_artifact(&normalized_run_id, &artifact, adapter)
-            }
-            EvidenceParserKind::UbsLines => {
-                parse_ubs_artifact(&normalized_run_id, &artifact, adapter)
-            }
-            EvidenceParserKind::BenchmarkKv => {
-                parse_benchmark_artifact(&normalized_run_id, &artifact, adapter)
-            }
-            EvidenceParserKind::LineSnippets => {
-                parse_line_snippet_artifact(&normalized_run_id, &artifact, adapter)
-            }
+            // Record and finding IDs are made from the artifact ID.
+            Err(format!("artifact_id already used by {}", first.source_path))
+        } else {
+            normalize_artifact(&normalized_run_id, &artifact)
         };
 
         match parsed {
@@ -7184,8 +7375,17 @@ pub fn ingest_runtime_artifacts(
         replay_pointer: None,
     });
 
+    let not_stated = EvidenceOutcome::NotStated.as_str();
+    let schema_version = if records
+        .iter()
+        .any(|record| record.outcome_class == not_stated)
+    {
+        EVIDENCE_REPORT_VERSION_NOT_STATED
+    } else {
+        EVIDENCE_SCHEMA_VERSION
+    };
     EvidenceIngestionReport {
-        schema_version: EVIDENCE_SCHEMA_VERSION.to_string(),
+        schema_version: schema_version.to_string(),
         run_id: normalized_run_id,
         records,
         rejected,
@@ -7200,7 +7400,8 @@ pub fn ingest_runtime_artifacts(
 /// Returns `Err` when ordering, schema, or metadata invariants are violated.
 #[allow(clippy::too_many_lines)]
 pub fn validate_evidence_ingestion_report(report: &EvidenceIngestionReport) -> Result<(), String> {
-    if report.schema_version != EVIDENCE_SCHEMA_VERSION {
+    let allows_not_stated = report.schema_version == EVIDENCE_REPORT_VERSION_NOT_STATED;
+    if report.schema_version != EVIDENCE_SCHEMA_VERSION && !allows_not_stated {
         return Err(format!(
             "unexpected schema_version {}",
             report.schema_version
@@ -7227,7 +7428,7 @@ pub fn validate_evidence_ingestion_report(report: &EvidenceIngestionReport) -> R
         last_elapsed = event.elapsed_ms;
     }
 
-    let mut sorted_evidence_ids = report
+    let sorted_evidence_ids = report
         .records
         .iter()
         .map(|record| record.evidence_id.clone())
@@ -7257,10 +7458,11 @@ pub fn validate_evidence_ingestion_report(report: &EvidenceIngestionReport) -> R
                 record.evidence_id
             ));
         }
-        if !matches!(
-            record.outcome_class.as_str(),
-            "success" | "cancelled" | "failed"
-        ) {
+        let known = match EvidenceOutcome::from_class(&record.outcome_class) {
+            Some(EvidenceOutcome::NotStated) => allows_not_stated,
+            outcome => outcome.is_some(),
+        };
+        if !known {
             return Err(format!(
                 "record {} has invalid outcome_class {}",
                 record.evidence_id, record.outcome_class
@@ -7290,23 +7492,11 @@ pub fn validate_evidence_ingestion_report(report: &EvidenceIngestionReport) -> R
         }
     }
 
-    let mut rejected_keys = report
-        .rejected
-        .iter()
-        .map(|entry| {
-            format!(
-                "{}|{}|{}|{}|{}",
-                entry.artifact_id,
-                entry.artifact_type,
-                entry.source_path,
-                entry.replay_pointer,
-                entry.reason
-            )
-        })
-        .collect::<Vec<_>>();
-    let mut sorted_rejected = rejected_keys.clone();
-    sorted_rejected.sort();
-    if sorted_rejected != rejected_keys {
+    let rejected_in_order = report.rejected.is_sorted_by(|left, right| {
+        (&left.artifact_id, &left.artifact_type, &left.reason)
+            <= (&right.artifact_id, &right.artifact_type, &right.reason)
+    });
+    if !rejected_in_order {
         return Err("rejected entries must be lexically ordered".to_string());
     }
     for entry in &report.rejected {
@@ -7320,9 +7510,6 @@ pub fn validate_evidence_ingestion_report(report: &EvidenceIngestionReport) -> R
         }
     }
 
-    sorted_evidence_ids.clear();
-    rejected_keys.clear();
-
     Ok(())
 }
 
@@ -7332,12 +7519,21 @@ pub fn analyze_doctor_evidence_report(
     report: &EvidenceIngestionReport,
 ) -> DoctorEvidenceAnalysisReport {
     let mut findings = Vec::new();
+    let mut unexplained: BTreeMap<&str, Vec<&EvidenceRecord>> = BTreeMap::new();
 
     for record in &report.records {
         if let Some(finding) = classify_doctor_evidence_record(record) {
             findings.push(finding);
+        } else if vouched_outcome(record) == EvidenceOutcome::Failed {
+            let failures = unexplained.entry(record.artifact_id.as_str()).or_default();
+            failures.push(record);
         }
     }
+    findings.extend(
+        unexplained
+            .values()
+            .map(|failures| unexplained_failure_finding(failures)),
+    );
     for rejected in &report.rejected {
         if let Some(finding) = classify_rejected_doctor_artifact(rejected) {
             findings.push(finding);
@@ -7497,21 +7693,43 @@ pub fn validate_doctor_evidence_analysis_report(
     Ok(())
 }
 
-fn classify_doctor_evidence_record(record: &EvidenceRecord) -> Option<DoctorEvidenceFinding> {
-    let haystack = evidence_record_haystack(record);
-    let source_kind = record.provenance.source_kind.as_str();
+/// The outcome that a record's source vouches for. The adapters write `success` for every line of a
+/// benchmark or a snippet, although such a line says nothing about an outcome.
+fn vouched_outcome(record: &EvidenceRecord) -> EvidenceOutcome {
+    let one_class_for_all = evidence_adapter_for(&record.artifact_type).is_some_and(|adapter| {
+        matches!(
+            adapter.parser,
+            EvidenceParserKind::BenchmarkKv | EvidenceParserKind::LineSnippets
+        )
+    });
+    if one_class_for_all {
+        return EvidenceOutcome::NotStated;
+    }
+    EvidenceOutcome::from_class(&record.outcome_class).unwrap_or(EvidenceOutcome::NotStated)
+}
 
-    if contains_any(
-        &haystack,
-        &[
-            "asup-e101",
-            "ack leak",
-            "lease leak",
-            "obligation leak",
-            "obligation leaked",
-            "permit leak",
-        ],
-    ) {
+/// Finds a known defect by the outcome and then by the words of the summary.
+///
+/// A run that succeeded did not leak or hang, whatever its text says. It can still be worthless as
+/// a proof, for example because it ran locally, so those rules apply to every outcome.
+fn classify_doctor_evidence_record(record: &EvidenceRecord) -> Option<DoctorEvidenceFinding> {
+    let summary = record.summary.to_ascii_lowercase();
+    let source_kind = record.provenance.source_kind.as_str();
+    let may_have_failed = vouched_outcome(record) != EvidenceOutcome::Success;
+
+    if may_have_failed
+        && reports_any(
+            &summary,
+            &[
+                "asup-e101",
+                "ack leak",
+                "lease leak",
+                "obligation leak",
+                "obligation leaked",
+                "permit leak",
+            ],
+        )
+    {
         return Some(evidence_record_finding(
             record,
             "obligation_leak",
@@ -7527,17 +7745,19 @@ fn classify_doctor_evidence_record(record: &EvidenceRecord) -> Option<DoctorEvid
         ));
     }
 
-    if contains_any(
-        &haystack,
-        &[
-            "asup-e301",
-            "cancel drain timeout",
-            "close timeout",
-            "drain timeout",
-            "region close timeout",
-            "region-close timeout",
-        ],
-    ) {
+    if may_have_failed
+        && reports_any(
+            &summary,
+            &[
+                "asup-e301",
+                "cancel drain timeout",
+                "close timeout",
+                "drain timeout",
+                "region close timeout",
+                "region-close timeout",
+            ],
+        )
+    {
         return Some(evidence_record_finding(
             record,
             "region_close_timeout",
@@ -7553,16 +7773,18 @@ fn classify_doctor_evidence_record(record: &EvidenceRecord) -> Option<DoctorEvid
         ));
     }
 
-    if contains_any(
-        &haystack,
-        &[
-            "asup-e402",
-            "futurelock",
-            "lost wake",
-            "no possible progress",
-            "parked set",
-        ],
-    ) {
+    if may_have_failed
+        && reports_any(
+            &summary,
+            &[
+                "asup-e402",
+                "futurelock",
+                "lost wake",
+                "no possible progress",
+                "parked set",
+            ],
+        )
+    {
         return Some(evidence_record_finding(
             record,
             "futurelock",
@@ -7578,9 +7800,10 @@ fn classify_doctor_evidence_record(record: &EvidenceRecord) -> Option<DoctorEvid
         ));
     }
 
-    if source_kind == "rch_receipt"
-        && contains_any(
-            &haystack,
+    if may_have_failed
+        && source_kind == "rch_receipt"
+        && reports_any(
+            &summary,
             &[
                 "heartbeat live",
                 "progress stale",
@@ -7605,8 +7828,8 @@ fn classify_doctor_evidence_record(record: &EvidenceRecord) -> Option<DoctorEvid
         ));
     }
 
-    if contains_any(
-        &haystack,
+    if reports_any(
+        &summary,
         &[
             "local fallback",
             "local fallback marker",
@@ -7630,9 +7853,10 @@ fn classify_doctor_evidence_record(record: &EvidenceRecord) -> Option<DoctorEvid
         ));
     }
 
-    if source_kind == "browser_package_readiness"
-        && contains_any(
-            &haystack,
+    if may_have_failed
+        && source_kind == "browser_package_readiness"
+        && reports_any(
+            &summary,
             &[
                 "browser unsupported",
                 "host unsupported",
@@ -7657,8 +7881,8 @@ fn classify_doctor_evidence_record(record: &EvidenceRecord) -> Option<DoctorEvid
         ));
     }
 
-    if contains_any(
-        &haystack,
+    if reports_any(
+        &summary,
         &[
             "claim stale",
             "docs claim stale",
@@ -7681,8 +7905,8 @@ fn classify_doctor_evidence_record(record: &EvidenceRecord) -> Option<DoctorEvid
         ));
     }
 
-    if contains_any(
-        &haystack,
+    if reports_any(
+        &summary,
         &[
             "missing artifact",
             "missing proof artifact",
@@ -7708,22 +7932,12 @@ fn classify_doctor_evidence_record(record: &EvidenceRecord) -> Option<DoctorEvid
 }
 
 fn classify_rejected_doctor_artifact(rejected: &RejectedArtifact) -> Option<DoctorEvidenceFinding> {
-    let haystack = format!(
-        "{} {} {} {}",
-        rejected.artifact_type, rejected.source_path, rejected.replay_pointer, rejected.reason
-    )
-    .to_ascii_lowercase();
     let proof_like = matches!(
         rejected.artifact_type.as_str(),
         "proof_status" | "proof_lane_manifest" | "rch_receipt"
     );
 
-    if proof_like
-        && contains_any(
-            &haystack,
-            &["malformed", "missing", "required metadata", "unsupported"],
-        )
-    {
+    if proof_like {
         let evidence_ref = format!("rejected:{}", rejected.artifact_id);
         let source_id = evidence_ref.clone();
         return Some(analysis_finding(
@@ -7751,6 +7965,48 @@ fn classify_rejected_doctor_artifact(rejected: &RejectedArtifact) -> Option<Doct
     }
 
     None
+}
+
+/// One finding for all failures of an artifact that no rule explains, so that they are not silent.
+fn unexplained_failure_finding(failures: &[&EvidenceRecord]) -> DoctorEvidenceFinding {
+    let first = failures[0];
+    let summary = if contains_unredacted_secret_marker(&first.summary) {
+        "(not shown, it may contain a secret)".to_string()
+    } else {
+        first.summary.chars().take(200).collect()
+    };
+    let replay_pointer = if contains_unredacted_secret_marker(&first.replay_pointer) {
+        "none"
+    } else {
+        first.replay_pointer.as_str()
+    };
+    let (severity, likely_cause) = match (first.artifact_type.as_str(), failures.len()) {
+        ("ubs_findings", count) => (
+            "medium",
+            format!(
+                "The scan reported {count} line(s) that no rule explains, the first: {summary}"
+            ),
+        ),
+        _ => (
+            "high",
+            format!("The run failed and no rule explains why: {summary}"),
+        ),
+    };
+    analysis_finding(
+        "unexplained_failure",
+        &first.evidence_id,
+        severity,
+        100,
+        &["evidence"],
+        &likely_cause,
+        failures
+            .iter()
+            .map(|record| record.evidence_id.clone())
+            .collect(),
+        default_proof_command(replay_pointer, "none recorded"),
+        None,
+        None,
+    )
 }
 
 fn evidence_record_finding(
@@ -7849,21 +8105,6 @@ fn analysis_recipe(
     }
 }
 
-fn evidence_record_haystack(record: &EvidenceRecord) -> String {
-    format!(
-        "{} {} {} {} {} {} {} {}",
-        record.artifact_type,
-        record.source_path,
-        record.correlation_id,
-        record.scenario_id,
-        record.outcome_class,
-        record.summary,
-        record.replay_pointer,
-        record.provenance.source_kind,
-    )
-    .to_ascii_lowercase()
-}
-
 fn default_proof_command(replay_pointer: &str, fallback: &str) -> String {
     let trimmed = replay_pointer.trim();
     if trimmed.is_empty() || trimmed == "none" {
@@ -7873,8 +8114,25 @@ fn default_proof_command(replay_pointer: &str, fallback: &str) -> String {
     }
 }
 
-fn contains_any(haystack: &str, needles: &[&str]) -> bool {
-    needles.iter().any(|needle| haystack.contains(needle))
+/// Whether `text` reports one of the phrases: as whole words, and not denied like "no ack leak".
+fn reports_any(text: &str, phrases: &[&str]) -> bool {
+    phrases.iter().any(|phrase| {
+        text.match_indices(phrase).any(|(at, _)| {
+            let before = &text[..at];
+            !before.ends_with(char::is_alphanumeric) && !is_denied(before)
+        })
+    })
+}
+
+/// Whether one of the three words before a phrase, in the same clause, denies it.
+fn is_denied(before: &str) -> bool {
+    let clause = before.rsplit(['.', ',', ';', ':', '\n']).next();
+    clause
+        .unwrap_or_default()
+        .split_whitespace()
+        .rev()
+        .take(3)
+        .any(|word| matches!(word, "no" | "not" | "never" | "without" | "zero" | "0"))
 }
 
 fn doctor_analysis_slug(value: &str) -> String {
@@ -7926,10 +8184,7 @@ fn finding_secret_scan_values(finding: &DoctorEvidenceFinding) -> Vec<&str> {
 
 fn contains_unredacted_secret_marker(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
-    lower.contains("unredacted_secret")
-        || lower.contains("aws_secret_access_key")
-        || lower.contains("-----begin private key-----")
-        || lower.contains("authorization: bearer ")
+    secret_rule(value).is_some()
         || (lower.contains("token=") && !lower.contains("[redacted]"))
         || (lower.contains("password=") && !lower.contains("[redacted]"))
 }
@@ -16047,12 +16302,17 @@ pub fn validate_core_diagnostics_report(
 ) -> Result<(), String> {
     validate_core_diagnostics_report_contract(contract)?;
 
-    if report.schema_version != contract.contract_version {
+    let allows_not_stated = report.schema_version == CORE_DIAGNOSTICS_REPORT_VERSION_NOT_STATED;
+    if report.schema_version != contract.contract_version && !allows_not_stated {
         return Err(format!(
             "report schema_version {} does not match contract {}",
             report.schema_version, contract.contract_version
         ));
     }
+    let is_outcome_class = |class: &String| {
+        contract.outcome_classes.contains(class)
+            || (allows_not_stated && class == EvidenceOutcome::NotStated.as_str())
+    };
     if !report.report_id.starts_with("doctor-report-") || !is_slug_like(&report.report_id) {
         return Err("report_id must match doctor-report-* slug format".to_string());
     }
@@ -16065,11 +16325,7 @@ pub fn validate_core_diagnostics_report(
     {
         return Err("summary.status must be one of degraded|failed|healthy".to_string());
     }
-    if !contract
-        .outcome_classes
-        .iter()
-        .any(|candidate| candidate == &report.summary.overall_outcome)
-    {
+    if !is_outcome_class(&report.summary.overall_outcome) {
         return Err(format!(
             "summary.overall_outcome {} is not supported",
             report.summary.overall_outcome
@@ -16178,11 +16434,7 @@ pub fn validate_core_diagnostics_report(
                 evidence.evidence_id
             ));
         }
-        if !contract
-            .outcome_classes
-            .iter()
-            .any(|candidate| candidate == &evidence.outcome_class)
-        {
+        if !is_outcome_class(&evidence.outcome_class) {
             return Err(format!(
                 "evidence {} has unsupported outcome_class {}",
                 evidence.evidence_id, evidence.outcome_class
@@ -18574,7 +18826,9 @@ pub fn apply_visual_tokens_for_viewport(
 /// Scan a Cargo workspace and summarize capability-flow references.
 ///
 /// The report is deterministic: members, surfaces, and sample paths are all
-/// emitted in sorted order.
+/// emitted in sorted order. A root package is a member of its own workspace, as
+/// in Cargo, whether or not `members` names it. A manifest that is not valid TOML
+/// is a warning that names the file, the line and the column.
 ///
 /// # Errors
 ///
@@ -18592,8 +18846,13 @@ pub fn scan_workspace(root: &Path) -> io::Result<WorkspaceScanReport> {
         Some(relative_to(&root, &manifest_path)),
     );
 
-    let workspace_members = parse_workspace_string_array(&manifest_text, "members", &mut log);
-    let workspace_excludes = parse_workspace_string_array(&manifest_text, "exclude", &mut log);
+    let parsed_manifest =
+        parse_manifest(&manifest_text, "Cargo.toml", "workspace_manifest", &mut log);
+    let manifest_is_valid = parsed_manifest.is_some();
+    let manifest = parsed_manifest.unwrap_or_default();
+    let workspace_members = workspace_string_array(&manifest, "members", &mut log);
+    let workspace_excludes = workspace_string_array(&manifest, "exclude", &mut log);
+    let root_is_package = manifest.contains_key("package");
     log.info(
         "workspace_manifest",
         format!(
@@ -18604,8 +18863,20 @@ pub fn scan_workspace(root: &Path) -> io::Result<WorkspaceScanReport> {
         Some(relative_to(&root, &manifest_path)),
     );
 
-    let (member_dirs, excluded_dirs) =
-        resolve_member_dirs(&root, &workspace_members, &workspace_excludes, &mut log)?;
+    if manifest_is_valid && !root_is_package && workspace_members.is_empty() {
+        log.warn(
+            "member_discovery",
+            "Cargo.toml has no [package] and no workspace members",
+            Some("Cargo.toml".to_string()),
+        );
+    }
+    let (member_dirs, excluded_dirs) = resolve_member_dirs(
+        &root,
+        root_is_package,
+        &workspace_members,
+        &workspace_excludes,
+        &mut log,
+    )?;
     let member_scans = collect_member_scans(&root, &member_dirs, &excluded_dirs, &mut log)?;
     let (members, edges) = build_members_and_edges(member_scans);
     log.info(
@@ -19572,23 +19843,25 @@ fn push_unique_evidence(evidence: &mut Vec<String>, entry: String, limit: usize)
 
 fn resolve_member_dirs(
     root: &Path,
+    root_is_package: bool,
     workspace_members: &[String],
     workspace_excludes: &[String],
     log: &mut ScanLog,
 ) -> io::Result<(BTreeSet<PathBuf>, BTreeSet<PathBuf>)> {
     let mut member_dirs = BTreeSet::new();
-    if workspace_members.is_empty() {
+    if root_is_package {
+        // `members = ["."]` adds the same path again: `Path` ignores a trailing dot.
         member_dirs.insert(root.to_path_buf());
-        log.info(
-            "member_discovery",
-            "no workspace members declared; treating root package as single member",
-            Some(".".to_string()),
-        );
-    } else {
-        for pattern in workspace_members {
-            for path in expand_member_pattern(root, pattern, log)? {
-                member_dirs.insert(path);
-            }
+        let message = if workspace_members.is_empty() {
+            "no workspace members declared; treating root package as single member"
+        } else {
+            "root package is a member of its workspace"
+        };
+        log.info("member_discovery", message, Some(".".to_string()));
+    }
+    for pattern in workspace_members {
+        for path in expand_member_pattern(root, pattern, log)? {
+            member_dirs.insert(path);
         }
     }
 
@@ -19689,8 +19962,14 @@ fn scan_member(
 
     let manifest_text = fs::read_to_string(&manifest_path)?;
     let member_relative_path = relative_to(root, member_dir);
-    let package_name = parse_package_name(&manifest_text, &member_relative_path, log)
-        .unwrap_or_else(|| {
+    let manifest = parse_manifest(
+        &manifest_text,
+        &relative_to(root, &manifest_path),
+        "member_scan",
+        log,
+    );
+    let package_name =
+        package_name(manifest.as_ref(), &member_relative_path, log).unwrap_or_else(|| {
             member_dir
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -19728,180 +20007,69 @@ fn scan_member(
     Ok(Some(MemberScan { member, evidence }))
 }
 
-fn parse_workspace_string_array(manifest: &str, key: &str, log: &mut ScanLog) -> Vec<String> {
-    let mut in_workspace = false;
-    let mut collecting = false;
-    let mut buffer = String::new();
-    let mut values = Vec::new();
-    let prefix = format!("{key} =");
+/// Parses a `Cargo.toml`. A syntax error becomes a warning with file, line and column.
+fn parse_manifest(text: &str, path: &str, phase: &str, log: &mut ScanLog) -> Option<toml::Table> {
+    let err = match text.parse::<toml::Table>() {
+        Ok(manifest) => return Some(manifest),
+        Err(err) => err,
+    };
+    let offset = err.span().map_or(0, |span| span.start);
+    let before = text.get(..offset).unwrap_or(text);
+    let line = before.matches('\n').count() + 1;
+    let column = before
+        .rsplit('\n')
+        .next()
+        .map_or(0, |rest| rest.chars().count())
+        + 1;
+    let reason = err.message().replace('\n', " ");
+    log.warn(
+        phase,
+        format!("{path}:{line}:{column}: not valid TOML: {reason}"),
+        Some(path.to_string()),
+    );
+    None
+}
 
-    for line in manifest.lines() {
-        let trimmed = line.trim();
-
-        if trimmed.starts_with('[') {
-            if collecting {
-                let parsed = parse_string_array_literal(&buffer);
-                values.extend(parsed.values);
-                if parsed.malformed {
-                    log.warn(
-                        "workspace_manifest",
-                        format!("malformed workspace array for key `{key}`"),
-                        None,
-                    );
-                }
-                buffer.clear();
-                collecting = false;
-            }
-            in_workspace = trimmed == "[workspace]";
-            continue;
-        }
-
-        if !in_workspace {
-            continue;
-        }
-
-        if !collecting && trimmed.starts_with(&prefix) {
-            collecting = true;
-            if let Some((_, rhs)) = trimmed.split_once('=') {
-                buffer.push_str(rhs.trim_start());
-                buffer.push('\n');
-            }
-            if trimmed.contains(']') {
-                let parsed = parse_string_array_literal(&buffer);
-                values.extend(parsed.values);
-                if parsed.malformed {
-                    log.warn(
-                        "workspace_manifest",
-                        format!("malformed workspace array for key `{key}`"),
-                        None,
-                    );
-                }
-                buffer.clear();
-                collecting = false;
-            }
-            continue;
-        }
-
-        if collecting {
-            buffer.push_str(trimmed);
-            buffer.push('\n');
-            if trimmed.contains(']') {
-                let parsed = parse_string_array_literal(&buffer);
-                values.extend(parsed.values);
-                if parsed.malformed {
-                    log.warn(
-                        "workspace_manifest",
-                        format!("malformed workspace array for key `{key}`"),
-                        None,
-                    );
-                }
-                buffer.clear();
-                collecting = false;
-            }
-        }
-    }
-
-    if collecting {
-        let parsed = parse_string_array_literal(&buffer);
-        values.extend(parsed.values);
+fn workspace_string_array(manifest: &toml::Table, key: &str, log: &mut ScanLog) -> Vec<String> {
+    let Some(value) = manifest
+        .get("workspace")
+        .and_then(|workspace| workspace.get(key))
+    else {
+        return Vec::new();
+    };
+    let entries = value.as_array().map(Vec::as_slice).unwrap_or_default();
+    let values = entries
+        .iter()
+        .filter_map(toml::Value::as_str)
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    if !value.is_array() || values.len() != entries.len() {
         log.warn(
             "workspace_manifest",
-            format!("unterminated workspace array for key `{key}`"),
+            format!("malformed workspace array for key `{key}`"),
             None,
         );
     }
-
     values
 }
 
-fn parse_string_array_literal(text: &str) -> ParsedStringArray {
-    let mut malformed = false;
-    let limit = text.find(']').unwrap_or_else(|| {
-        malformed = true;
-        text.len()
-    });
-    let slice = &text[..limit];
-    let mut values = Vec::new();
-    let mut current = String::new();
-    let mut in_string = false;
-    let mut escaped = false;
-
-    for ch in slice.chars() {
-        if escaped {
-            current.push(ch);
-            escaped = false;
-            continue;
-        }
-        match ch {
-            '\\' if in_string => escaped = true,
-            '"' => {
-                if in_string {
-                    values.push(current.clone());
-                    current.clear();
-                    in_string = false;
-                } else {
-                    in_string = true;
-                }
-            }
-            _ if in_string => current.push(ch),
-            _ => {}
-        }
-    }
-
-    if in_string || escaped {
-        malformed = true;
-    }
-
-    ParsedStringArray { values, malformed }
-}
-
-fn parse_package_name(manifest: &str, member_relative: &str, log: &mut ScanLog) -> Option<String> {
-    let mut in_package = false;
-    let mut saw_package = false;
-    for line in manifest.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') {
-            in_package = trimmed == "[package]";
-            if in_package {
-                saw_package = true;
-            }
-            continue;
-        }
-        if !in_package || !trimmed.starts_with("name =") {
-            continue;
-        }
-        // Extract the scalar string value from `name = "crate_name"`.
-        // Do NOT use parse_string_array_literal here — it expects array syntax
-        // with brackets and would always set malformed=true for scalar fields.
-        let Some((_, value_part)) = trimmed.split_once('=') else {
-            log.warn(
-                "member_scan",
-                "malformed package name field in Cargo.toml".to_string(),
-                Some(member_relative.to_string()),
-            );
-            continue;
-        };
-        let value_part = value_part.trim();
-        if let Some(stripped) = value_part.strip_prefix('"') {
-            if let Some(name) = stripped.split('"').next() {
-                if !name.is_empty() {
-                    return Some(name.to_string());
-                }
-            }
-        }
-        log.warn(
-            "member_scan",
-            "malformed package name field in Cargo.toml".to_string(),
-            Some(member_relative.to_string()),
-        );
-    }
-    if saw_package {
-        log.warn(
-            "member_scan",
-            "missing package name in Cargo.toml".to_string(),
-            Some(member_relative.to_string()),
-        );
-    }
+/// The name in `[package]`. Without one the scan uses the name of the directory and says so, except
+/// for a manifest that has no package.
+fn package_name(
+    manifest: Option<&toml::Table>,
+    member_relative: &str,
+    log: &mut ScanLog,
+) -> Option<String> {
+    let name = match manifest {
+        Some(manifest) => manifest.get("package")?.get("name"),
+        None => None,
+    };
+    let problem = match name {
+        Some(toml::Value::String(name)) if !name.is_empty() => return Some(name.clone()),
+        Some(_) => "malformed package name field in Cargo.toml",
+        None => "missing package name in Cargo.toml",
+    };
+    log.warn("member_scan", problem, Some(member_relative.to_string()));
     None
 }
 
@@ -19954,6 +20122,10 @@ fn collect_rust_files(root: &Path) -> io::Result<Vec<PathBuf>> {
         let mut entries = fs::read_dir(&dir)?.collect::<Result<Vec<_>, io::Error>>()?;
         entries.sort_by_key(std::fs::DirEntry::path);
         for entry in entries {
+            // On some volumes macOS keeps a binary `._lib.rs` beside `lib.rs`.
+            if entry.file_name().as_encoded_bytes().starts_with(b".") {
+                continue;
+            }
             let path = entry.path();
             let file_type = entry.file_type()?;
             if file_type.is_dir() {

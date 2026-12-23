@@ -86,6 +86,14 @@ The command emits a `WorkspaceScanReport`.
 - `cancel`
 - `obligation`
 
+## Members
+
+- `members` and `exclude` of `[workspace]` are read with a TOML parser.
+- A root manifest with a `[package]` is a member of its workspace and is listed once, whether or not
+  `members` names it.
+- Not covered: Cargo also makes path dependencies inside the workspace directory members. The scan
+  lists them only if `members` names them.
+
 ## Warning Semantics
 
 Warnings are advisory and do not fail the command.
@@ -95,7 +103,10 @@ Current warning classes:
 - missing member manifest (`member missing Cargo.toml`)
 - missing wildcard base (`wildcard base missing`)
 - unsupported workspace glob form (`unsupported workspace member glob pattern`)
-- malformed workspace arrays (`malformed workspace array`, `unterminated workspace array`)
+- manifest that is not TOML (`<path>:<line>:<column>: not valid TOML: <reason>`). For the root
+  manifest the scan then knows no members; for a member it uses the name of the directory.
+- workspace arrays that are not a list of strings (`malformed workspace array`)
+- nothing to scan (`Cargo.toml has no [package] and no workspace members`)
 - malformed package metadata (`malformed package name field`, `missing package name`)
 
 ## Structured Event Semantics

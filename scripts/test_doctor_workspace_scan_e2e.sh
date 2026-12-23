@@ -35,7 +35,9 @@ if [[ "${1:-}" == "__remote_scan" ]]; then
         'edition = "2024"' \
         > "${REMOTE_STAGE_ROOT}/beta/Cargo.toml"
     # The committed template stays a valid workspace (RCH preflight parses it).
-    printf '%s\n' '[workspace]' 'members = ["alpha", "beta", "missing_member"]' \
+    # The root package is not in `members`, as in most workspaces.
+    printf '%s\n' '[package]' 'name = "root_pkg"' 'version = "0.1.0"' 'edition = "2024"' \
+        '[workspace]' 'members=["alpha", "beta", "missing_member"]' \
         > "${REMOTE_STAGE_ROOT}/Cargo.toml"
     env CARGO_TARGET_DIR="${REMOTE_TARGET_DIR}" \
         "${CARGO_BIN}" run --quiet --features cli --bin asupersync -- \
@@ -218,6 +220,13 @@ if [[ ${EXIT_CODE} -eq 0 ]]; then
         .taxonomy_version == "capability-surfaces-v1" and
         .members == [
           {
+            "name": "root_pkg",
+            "relative_path": "",
+            "manifest_path": "Cargo.toml",
+            "rust_file_count": 0,
+            "capability_surfaces": []
+          },
+          {
             "name": "alpha",
             "relative_path": "alpha",
             "manifest_path": "alpha/Cargo.toml",
@@ -258,11 +267,10 @@ if [[ ${EXIT_CODE} -eq 0 ]]; then
             "sample_files": ["beta/src/lib.rs"]
           }
         ] and
-        (.warnings | sort) == [
-          "malformed package name field in Cargo.toml",
-          "member missing Cargo.toml: missing_member",
-          "missing package name in Cargo.toml"
-        ] and
+        (.warnings | length) == 3 and
+        (.warnings | index("member missing Cargo.toml: missing_member")) != null and
+        (.warnings | index("missing package name in Cargo.toml")) != null and
+        (.warnings | any(startswith("beta/Cargo.toml:2:8: not valid TOML: "))) and
         (.events | map(.phase) | index("scan_start")) != null and
         (.events | map(.phase) | index("scan_complete")) != null and
         ((.events | map(select(.level == "warn")) | length) >= 3)

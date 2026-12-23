@@ -2647,6 +2647,130 @@ fn franken_export_reads_what_doctor_report_prints_and_keeps_its_label() {
 }
 
 #[test]
+fn doctor_explain_names_refused_artifacts_and_those_without_an_outcome() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let path = temp.path().join("bundle.json");
+    let artifact = |id: &str, content: &str| {
+        serde_json::json!({
+            "artifact_id": id,
+            "artifact_type": "structured_log",
+            "source_path": format!("logs/{id}.json"),
+            "replay_pointer": "none",
+            "content": content,
+        })
+    };
+    let bundle = serde_json::json!({
+        "schema_version": "doctor-evidence-v1",
+        "bundle_id": "bundle-1",
+        "run_id": "run-1",
+        "source_profile": "test_v1",
+        "generated_by": "test",
+        "artifacts": [
+            artifact("broken", "{not json"),
+            artifact("failed", r#"{"outcome": "failed", "summary": "exit 101"}"#),
+            artifact("good", r#"{"outcome": "success", "summary": "no obligation leak found"}"#),
+            artifact("quiet", r#"{"summary": "worker started"}"#),
+        ],
+    });
+    fs::write(&path, bundle.to_string()).expect("write bundle");
+    let command = ["explain", "--bundle", path.to_str().expect("utf8 path")];
+
+    let json: serde_json::Value =
+        serde_json::from_str(&doctor_output(OutputFormat::Json, &command)).expect("parse explain");
+    let findings = json["analysis"]["findings"].as_array().expect("findings");
+    assert_eq!(findings.len(), 1, "{json:#}");
+    assert_eq!(findings[0]["diagnostic_family"], "unexplained_failure");
+    assert_eq!(json["rejected_artifact_count"], 1);
+    let rejected = json["rejected_artifacts"].as_array().expect("rejected");
+    assert_eq!(rejected.len(), 1);
+    assert_eq!(rejected[0]["source_path"], "logs/broken.json");
+    let reason = rejected[0]["reason"].as_str().expect("reason");
+    assert!(reason.starts_with("invalid JSON payload: "), "{reason}");
+    let quiet = serde_json::json!([{
+        "artifact_id": "quiet",
+        "artifact_type": "structured_log",
+        "source_path": "logs/quiet.json",
+    }]);
+    assert_eq!(json["outcome_not_stated"], quiet);
+
+    let human = doctor_output(OutputFormat::Human, &command);
+    for part in [
+        "Rejected artifacts: 1\n  logs/broken.json (broken): invalid JSON payload: ",
+        "Outcome not stated: 1\n  logs/quiet.json (quiet)\n",
+        "Findings: 1\n- doctor-evidence:unexplained_failure:",
+    ] {
+        assert!(human.contains(part), "{part:?} is not in\n{human}");
+    }
+}
+
+#[test]
+fn doctor_source_analyzers_name_their_basis() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let manifest = "[package]\nname = \"one\"\nversion = \"0.1.0\"\n";
+    fs::write(temp.path().join("Cargo.toml"), manifest).expect("write manifest");
+    let root = temp.path().to_str().expect("utf8 path");
+    for analyzer in ["analyze-invariants", "analyze-lock-contention"] {
+        let command = [analyzer, "--root", root];
+        let json: serde_json::Value =
+            serde_json::from_str(&doctor_output(OutputFormat::Json, &command)).expect("parse json");
+        assert_eq!(json["basis"], "text_search", "{analyzer}");
+        assert_eq!(json["member_count"], 1, "{analyzer}");
+        let human = doctor_output(OutputFormat::Human, &command);
+        assert!(human.contains("text search in the sources"), "{human}");
+    }
+}
+
+#[test]
+fn franken_export_tells_success_from_failure_and_keeps_the_time_of_the_report() {
+    let fixture = core_diagnostics_report_bundle()
+        .fixtures
+        .into_iter()
+        .find(|candidate| candidate.fixture_id == "baseline_failure_path")
+        .expect("fixture exists");
+    let temp = tempfile::tempdir().expect("tempdir");
+    let export = |outcome: &str, generated_at: &str| {
+        let mut report = fixture.report.clone();
+        if outcome == "not_stated" {
+            report.schema_version = "doctor-core-report-v2".to_string();
+        }
+        for evidence in &mut report.evidence {
+            evidence.outcome_class = outcome.to_string();
+        }
+        report.provenance.generated_at = generated_at.to_string();
+        export_core_report_to_franken_artifacts("case", &report, temp.path())
+    };
+    for (outcome, action, posterior) in [
+        ("success", "promote", [0.88, 0.12]),
+        ("failed", "hold", [0.15, 0.85]),
+        ("cancelled", "hold", [0.55, 0.45]),
+        ("not_stated", "hold", [0.55, 0.45]),
+    ] {
+        let artifact = export(outcome, "2026-02-26T07:01:00.250+01:00")
+            .unwrap_or_else(|err| panic!("{outcome}: {}", err.detail));
+        let evidence = fs::read_to_string(&artifact.evidence_jsonl).expect("read evidence");
+        let evidence = parse_jsonl_values(&evidence);
+        let decisions = fs::read_to_string(&artifact.decision_json).expect("read decisions");
+        let decisions: Vec<serde_json::Value> =
+            serde_json::from_str(&decisions).expect("parse decisions");
+        assert!(!evidence.is_empty() && !decisions.is_empty());
+        for entry in &evidence {
+            assert_eq!(entry["a"], action, "{outcome}");
+            assert_eq!(entry["p"], serde_json::json!(posterior), "{outcome}");
+            assert_eq!(entry["ts"], 1_772_085_660_250_u64, "{outcome}");
+        }
+        for entry in &decisions {
+            assert_eq!(entry["ts_unix_ms"], 1_772_085_660_250_u64, "{outcome}");
+        }
+    }
+    for generated_at in ["2026-02-26T06:01:00", "1969-12-31T23:59:59Z", "Tuesday"] {
+        let err = export("failed", generated_at).expect_err("no usable time");
+        assert_eq!(err.exit_code, ExitCode::USER_ERROR, "{generated_at}");
+        assert!(err.detail.contains(generated_at), "{}", err.detail);
+        assert_eq!(err.context["report_id"], fixture.report.report_id.as_str());
+    }
+}
+
+#[test]
 fn doctor_validate_fixture_rejects_unknown_fixture_id() {
     let mut output = Output::with_writer(OutputFormat::Json, Vec::<u8>::new());
     let args = DoctorValidateFixtureArgs {
@@ -3397,16 +3521,16 @@ fn franken_export_snapshot_is_stable() {
             {
               "a": "hold",
               "c": "structured_log",
-              "cal": 0.68,
-              "cel": 0.3,
+              "cal": 0.42,
+              "cel": 0.12,
               "el": {
-                "hold": 0.3,
-                "promote": 0.45
+                "hold": 0.12,
+                "promote": 0.92
               },
               "fb": true,
               "p": [
-                0.55,
-                0.45
+                0.15,
+                0.85
               ],
               "tf": [
                 [
@@ -3418,21 +3542,21 @@ fn franken_export_snapshot_is_stable() {
                   0.8
                 ]
               ],
-              "ts": 16358360581643888801
+              "ts": 1772085600000
             },
             {
               "a": "hold",
               "c": "trace",
-              "cal": 0.68,
-              "cel": 0.3,
+              "cal": 0.42,
+              "cel": 0.12,
               "el": {
-                "hold": 0.3,
-                "promote": 0.45
+                "hold": 0.12,
+                "promote": 0.92
               },
               "fb": true,
               "p": [
-                0.55,
-                0.45
+                0.15,
+                0.85
               ],
               "tf": [
                 [
@@ -3444,7 +3568,7 @@ fn franken_export_snapshot_is_stable() {
                   0.8
                 ]
               ],
-              "ts": 16358360581664031791
+              "ts": 1772085600000
             }
           ],
           "decision": [
@@ -3465,7 +3589,7 @@ fn franken_export_snapshot_is_stable() {
                 0.65
               ],
               "trace_id": "1548473d85174633375fbb6754396275",
-              "ts_unix_ms": 8649082491939616561
+              "ts_unix_ms": 1772085600000
             },
             {
               "action_chosen": "continue_investigation",
@@ -3484,7 +3608,7 @@ fn franken_export_snapshot_is_stable() {
                 0.65
               ],
               "trace_id": "1548473d82174633375fbb6754395ec4",
-              "ts_unix_ms": 8649082491972460351
+              "ts_unix_ms": 1772085600000
             }
           ]
         }

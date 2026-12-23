@@ -209,6 +209,7 @@ if [[ ${EXIT_CODE} -eq 0 ]]; then
 
     echo ">>> [4/4] Validating schema + golden expectations..."
     if jq -e '
+        .basis == "text_search" and
         .analyzer_version == "doctor-invariant-analyzer-v1" and
         .scanner_version == "doctor-workspace-scan-v1" and
         .taxonomy_version == "capability-surfaces-v1" and

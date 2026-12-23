@@ -41,13 +41,14 @@ use asupersync::cli::doctor::{
     AdvancedRemediationDelta, AdvancedTroubleshootingPlaybook, AdvancedTrustTransition,
     AgentSwarmStatusSnapshot, DoctorEvidenceAnalysisReport, DoctorEvidenceBundle,
     DoctorScenarioCoveragePackSmokeReport, DoctorScenarioCoveragePacksContract,
-    DoctorStressSoakContract, DoctorStressSoakSmokeReport, EvidenceTimelineContract,
-    EvidenceTimelineWorkflowTranscript, advanced_diagnostics_report_bundle,
-    agent_swarm_status_contract, analyze_doctor_evidence_report,
-    build_doctor_scenario_coverage_pack_smoke_report, build_doctor_stress_soak_smoke_report,
-    doctor_scenario_coverage_packs_contract, doctor_stress_soak_contract,
-    evidence_timeline_contract, ingest_doctor_evidence_bundle, run_agent_swarm_status_smoke,
-    run_evidence_timeline_keyboard_flow_smoke, validate_advanced_diagnostics_report_extension,
+    DoctorStressSoakContract, DoctorStressSoakSmokeReport, EvidenceOutcome,
+    EvidenceTimelineContract, EvidenceTimelineWorkflowTranscript, RejectedArtifact,
+    advanced_diagnostics_report_bundle, agent_swarm_status_contract,
+    analyze_doctor_evidence_report, build_doctor_scenario_coverage_pack_smoke_report,
+    build_doctor_stress_soak_smoke_report, doctor_scenario_coverage_packs_contract,
+    doctor_stress_soak_contract, evidence_timeline_contract, ingest_doctor_evidence_bundle,
+    run_agent_swarm_status_smoke, run_evidence_timeline_keyboard_flow_smoke,
+    validate_advanced_diagnostics_report_extension,
     validate_advanced_diagnostics_report_extension_contract,
     validate_doctor_evidence_analysis_report, validate_doctor_evidence_bundle,
 };
@@ -85,7 +86,7 @@ use asupersync::observability::{
     TASK_CONSOLE_WIRE_SCHEMA_V1, TaskConsoleWireSnapshot, TaskDetailsWire, TaskSummaryWire,
 };
 use asupersync::sync::{AcquireError, Semaphore};
-use asupersync::time::format_unix_nanos_rfc3339;
+use asupersync::time::{UtcTimestamp, format_unix_nanos_rfc3339};
 use asupersync::trace::{
     CompressionMode, IssueSeverity, ReplayEvent, TRACE_FILE_VERSION, TRACE_MAGIC, TraceFileConfig,
     TraceFileError, TraceReader, TraceWriter, VerificationOptions, migrate_trace_file,
@@ -9245,6 +9246,16 @@ fn doctor_explain(args: &DoctorExplainArgs, output: &mut Output) -> Result<(), C
         .exit_code(ExitCode::RUNTIME_ERROR)
     })?;
 
+    let outcome_not_stated = ingestion_report
+        .records
+        .iter()
+        .filter(|record| record.outcome_class == EvidenceOutcome::NotStated.as_str())
+        .map(|record| DoctorExplainArtifact {
+            artifact_id: record.artifact_id.clone(),
+            artifact_type: record.artifact_type.clone(),
+            source_path: record.source_path.clone(),
+        })
+        .collect();
     let payload = DoctorExplainOutput {
         schema_version: "doctor-cli-explain-v1".to_string(),
         bundle_path: args.bundle.display().to_string(),
@@ -9252,6 +9263,8 @@ fn doctor_explain(args: &DoctorExplainArgs, output: &mut Output) -> Result<(), C
         source_profile: bundle.source_profile,
         accepted_artifact_count: ingestion_report.records.len(),
         rejected_artifact_count: ingestion_report.rejected.len(),
+        rejected_artifacts: ingestion_report.rejected,
+        outcome_not_stated,
         analysis,
     };
     output
@@ -9381,7 +9394,7 @@ fn doctor_analyze_invariants(
     })?;
     let analysis: InvariantAnalyzerReport = analyze_workspace_invariants(&report);
     output
-        .write(&analysis)
+        .write(&TextSearchOutput::new(&analysis))
         .map_err(output_write_error("invariant analysis report"))?;
     Ok(())
 }
@@ -9400,9 +9413,11 @@ fn doctor_analyze_lock_contention(
         .exit_code(ExitCode::RUNTIME_ERROR)
     })?;
     let analysis: LockContentionAnalyzerReport = analyze_workspace_lock_contention(&report);
-    output.write(&analysis).map_err(|err| {
-        CliError::new("output_error", "Failed to write output").detail(err.to_string())
-    })?;
+    output
+        .write(&TextSearchOutput::new(&analysis))
+        .map_err(|err| {
+            CliError::new("output_error", "Failed to write output").detail(err.to_string())
+        })?;
     Ok(())
 }
 
@@ -9675,6 +9690,38 @@ impl<T: Outputtable> Outputtable for DoctorFixtureOutput<'_, T> {
     }
 }
 
+/// A report of a source analyzer. In JSON the top-level field `basis` says that it comes from a
+/// text search, because its rules report `pass` as soon as they find nothing.
+#[derive(Debug, serde::Serialize)]
+struct TextSearchOutput<'a, T> {
+    basis: &'static str,
+    #[serde(flatten)]
+    report: &'a T,
+}
+
+impl<'a, T> TextSearchOutput<'a, T> {
+    const fn new(report: &'a T) -> Self {
+        Self {
+            basis: "text_search",
+            report,
+        }
+    }
+}
+
+impl<T: Outputtable> Outputtable for TextSearchOutput<'_, T> {
+    fn human_format(&self) -> String {
+        self.report.human_format()
+    }
+
+    fn human_summary(&self) -> String {
+        self.report.human_summary()
+    }
+
+    fn tsv_format(&self) -> String {
+        self.report.tsv_format()
+    }
+}
+
 #[derive(Debug, serde::Serialize, PartialEq, Eq)]
 struct DoctorReportExportOutput {
     schema_version: String,
@@ -9865,7 +9912,17 @@ struct DoctorExplainOutput {
     source_profile: String,
     accepted_artifact_count: usize,
     rejected_artifact_count: usize,
+    rejected_artifacts: Vec<RejectedArtifact>,
+    outcome_not_stated: Vec<DoctorExplainArtifact>,
     analysis: DoctorEvidenceAnalysisReport,
+}
+
+/// An accepted artifact that does not say how its run ended, so that it proves nothing.
+#[derive(Debug, serde::Serialize, PartialEq, Eq)]
+struct DoctorExplainArtifact {
+    artifact_id: String,
+    artifact_type: String,
+    source_path: String,
 }
 
 impl Outputtable for DoctorExplainOutput {
@@ -9876,8 +9933,26 @@ impl Outputtable for DoctorExplainOutput {
             format!("Source profile: {}", self.source_profile),
             format!("Accepted artifacts: {}", self.accepted_artifact_count),
             format!("Rejected artifacts: {}", self.rejected_artifact_count),
-            format!("Findings: {}", self.analysis.finding_count),
         ];
+        for artifact in &self.rejected_artifacts {
+            lines.push(format!(
+                "  {} ({}): {}",
+                artifact.source_path, artifact.artifact_id, artifact.reason
+            ));
+        }
+        if !self.outcome_not_stated.is_empty() {
+            lines.push(format!(
+                "Outcome not stated: {}",
+                self.outcome_not_stated.len()
+            ));
+        }
+        for artifact in &self.outcome_not_stated {
+            lines.push(format!(
+                "  {} ({})",
+                artifact.source_path, artifact.artifact_id
+            ));
+        }
+        lines.push(format!("Findings: {}", self.analysis.finding_count));
         for finding in &self.analysis.findings {
             lines.push(format!(
                 "- {} [{} confidence={}] {}",
@@ -11214,6 +11289,12 @@ fn doctor_franken_export(
             .exit_code(ExitCode::RUNTIME_ERROR)
     })?;
 
+    let source_schema_version = reports
+        .iter()
+        .map(|(_, report)| report.schema_version.as_str())
+        .max()
+        .unwrap_or("doctor-core-report-v1")
+        .to_string();
     let mut exports = Vec::with_capacity(reports.len());
     for (fixture_id, report) in reports {
         exports.push(export_core_report_to_franken_artifacts(
@@ -11242,7 +11323,7 @@ fn doctor_franken_export(
 
     let payload = DoctorFrankenExportOutput {
         schema_version: "doctor-frankensuite-export-v1".to_string(),
-        source_schema_version: "doctor-core-report-v1".to_string(),
+        source_schema_version,
         export_root: args.out_dir.display().to_string(),
         exports,
         rerun_commands,
@@ -12097,18 +12178,26 @@ fn validate_exportable_core_report(report: &CoreDiagnosticsReport) -> Result<(),
         .detail(reason)
         .context("report_id", report.report_id.clone())
         .exit_code(ExitCode::USER_ERROR)
-    })?;
-    if report.schema_version != "doctor-core-report-v1" {
-        return Err(CliError::new(
-            "doctor_export_error",
-            "Unsupported core diagnostics report schema version",
-        )
-        .detail(report.schema_version.clone())
-        .context("expected", "doctor-core-report-v1".to_string())
-        .context("report_id", report.report_id.clone())
-        .exit_code(ExitCode::USER_ERROR));
-    }
-    Ok(())
+    })
+}
+
+/// The time a report was generated, in milliseconds since 1970. All entries of an export carry it.
+fn core_report_unix_ms(report: &CoreDiagnosticsReport) -> Result<u64, CliError> {
+    let stated = report.provenance.generated_at.as_str();
+    let problem = match UtcTimestamp::parse_rfc3339(stated) {
+        Ok(time) => match u64::try_from(time.unix_millis()) {
+            Ok(unix_ms) => return Ok(unix_ms),
+            Err(_) => "lies before 1970".to_string(),
+        },
+        Err(err) => err.to_string(),
+    };
+    Err(CliError::new(
+        "doctor_export_error",
+        "Core diagnostics report has no usable generated_at",
+    )
+    .detail(format!("{stated:?}: {problem}"))
+    .context("report_id", report.report_id.clone())
+    .exit_code(ExitCode::USER_ERROR))
 }
 
 fn export_core_report_to_franken_artifacts(
@@ -12117,6 +12206,7 @@ fn export_core_report_to_franken_artifacts(
     out_dir: &Path,
 ) -> Result<DoctorFrankenExportArtifact, CliError> {
     validate_exportable_core_report(report)?;
+    let ts_unix_ms = core_report_unix_ms(report)?;
 
     let mut evidence = report.evidence.clone();
     evidence.sort_by(|left, right| left.evidence_id.cmp(&right.evidence_id));
@@ -12131,16 +12221,12 @@ fn export_core_report_to_franken_artifacts(
 
     let evidence_ledgers = evidence
         .iter()
-        .enumerate()
-        .map(|(index, item)| build_evidence_ledger(report, item, index as u64))
+        .map(|item| build_evidence_ledger(report, item, ts_unix_ms))
         .collect::<Result<Vec<_>, _>>()?;
 
     let decisions = findings
         .iter()
-        .enumerate()
-        .map(|(index, finding)| {
-            build_decision_audit_entry(report, finding, &evidence_map, index as u64)
-        })
+        .map(|finding| build_decision_audit_entry(report, finding, &evidence_map, ts_unix_ms))
         .collect::<Vec<_>>();
 
     let export_stem = sanitize_export_stem(fixture_id);
@@ -12165,7 +12251,7 @@ fn export_core_report_to_franken_artifacts(
 fn build_evidence_ledger(
     report: &CoreDiagnosticsReport,
     evidence: &asupersync::cli::CoreDiagnosticsEvidence,
-    index: u64,
+    ts_unix_ms: u64,
 ) -> Result<EvidenceLedger, CliError> {
     let (
         posterior,
@@ -12175,14 +12261,7 @@ fn build_evidence_ledger(
         chosen_expected_loss,
         calibration,
         fallback,
-    ) = outcome_profile(evidence.outcome_class.as_str());
-    let ts_unix_ms = stable_u64(
-        format!(
-            "{}:{}:{}:{}",
-            report.report_id, report.provenance.generated_at, evidence.evidence_id, index
-        )
-        .as_str(),
-    );
+    ) = outcome_profile(EvidenceOutcome::from_class(&evidence.outcome_class));
 
     EvidenceLedgerBuilder::new()
         .ts_unix_ms(ts_unix_ms)
@@ -12213,7 +12292,7 @@ fn build_decision_audit_entry(
     report: &CoreDiagnosticsReport,
     finding: &asupersync::cli::CoreDiagnosticsFinding,
     evidence_map: &BTreeMap<String, asupersync::cli::CoreDiagnosticsEvidence>,
-    index: u64,
+    ts_unix_ms: u64,
 ) -> DecisionAuditEntry {
     let action_chosen = match finding.status.as_str() {
         "resolved" => "promote_fix",
@@ -12258,13 +12337,6 @@ fn build_decision_audit_entry(
         0.55
     };
     let fallback_active = finding.status != "resolved";
-    let ts_unix_ms = stable_u64(
-        format!(
-            "{}:{}:{}:{}",
-            report.report_id, report.provenance.generated_at, finding.finding_id, index
-        )
-        .as_str(),
-    );
 
     DecisionAuditEntry {
         decision_id: DecisionId::from_raw(stable_u128(
@@ -12329,16 +12401,15 @@ fn write_decisions_json(path: &Path, entries: &[DecisionAuditEntry]) -> Result<(
     })
 }
 
-fn outcome_profile(outcome_class: &str) -> ((f64, f64), f64, f64, &'static str, f64, f64, bool) {
-    match outcome_class {
-        "pass" | "ok" => ((0.88, 0.12), 0.08, 0.25, "promote", 0.08, 0.93, false),
-        "fail" | "error" => ((0.15, 0.85), 0.92, 0.12, "hold", 0.12, 0.42, true),
+fn outcome_profile(
+    outcome: Option<EvidenceOutcome>,
+) -> ((f64, f64), f64, f64, &'static str, f64, f64, bool) {
+    match outcome {
+        Some(EvidenceOutcome::Success) => ((0.88, 0.12), 0.08, 0.25, "promote", 0.08, 0.93, false),
+        Some(EvidenceOutcome::Failed) => ((0.15, 0.85), 0.92, 0.12, "hold", 0.12, 0.42, true),
+        // A cancelled run, or one that states no outcome, decides nothing.
         _ => ((0.55, 0.45), 0.45, 0.30, "hold", 0.30, 0.68, true),
     }
-}
-
-fn stable_u64(input: &str) -> u64 {
-    stable_u128(input) as u64
 }
 
 fn stable_u128(input: &str) -> u128 {

@@ -165,6 +165,7 @@ if [[ ${EXIT_CODE} -eq 0 ]]; then
 
     echo ">>> [4/4] Validating schema + hotspot/risk expectations..."
     if jq -e '
+        .basis == "text_search" and
         .analyzer_version == "doctor-lock-contention-analyzer-v1" and
         .scanner_version == "doctor-workspace-scan-v1" and
         (.correlation_id | type == "string" and length > 0) and

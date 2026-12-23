@@ -19,7 +19,7 @@ asupersync --format json doctor franken-export \
   --out-dir target/e2e-results/doctor_frankensuite_export/artifacts
 ```
 
-`--report` takes a bare core report (`doctor-core-report-v1`) or the JSON that
+`--report` takes a bare core report (`doctor-core-report-v1` or `-v2`) or the JSON that
 `asupersync doctor report` prints (`doctor-cli-report-v1`, with the core report in `report`).
 Without `--report` the command exports built-in examples.
 
@@ -33,7 +33,7 @@ files have fixed schemas and carry no such field.
 Required top-level fields:
 
 - `schema_version` (`doctor-frankensuite-export-v1`)
-- `source_schema_version` (`doctor-core-report-v1`)
+- `source_schema_version` (`doctor-core-report-v1`, or `doctor-core-report-v2` for such a report)
 - `export_root`
 - `exports` (non-empty array)
 - `rerun_commands` (array, at least 2 commands)
@@ -56,6 +56,16 @@ Required `exports[*]` fields:
 - Export order is stable:
   - evidence records sorted by `evidence_id`
   - decision records sorted by `finding_id`
+- Evidence entries follow the outcome class of the evidence:
+
+  | Outcome class | Action | Posterior (good, bad) |
+  |---|---|---|
+  | `success` | `promote` | 0.88, 0.12 |
+  | `failed` | `hold` | 0.15, 0.85 |
+  | `cancelled`, `not_stated` | `hold` | 0.55, 0.45 |
+
+- The time of every entry (`ts` in evidence, `ts_unix_ms` in decisions) is the report's
+  `provenance.generated_at` in milliseconds since 1970.
 - Identifier derivation uses stable hashing (`stable_u128`) for deterministic
   `TraceId` and `DecisionId` synthesis.
 
@@ -64,6 +74,7 @@ Required `exports[*]` fields:
 - Input core reports are validated with `validate_core_diagnostics_report(...)`.
 - Unsupported report schema versions fail closed.
 - Malformed JSON report payloads fail closed.
+- A `provenance.generated_at` that is not RFC 3339, or lies before 1970, fails closed.
 - Artifact write failures fail closed with path-attributed CLI errors.
 
 ## E2E Coverage
@@ -87,7 +98,7 @@ This suite verifies:
 cross-system integration boundary with doctor report exports:
 
 1. `doctor-frankensuite-export-v1.source_schema_version` must remain
-   `doctor-core-report-v1`.
+   `doctor-core-report-v1` for the built-in examples.
 2. `doctor-report-export-v1.core_schema_version` must equal the Franken export
    source schema version.
 3. Cross-system mismatch fixture exports must retain collaboration channels

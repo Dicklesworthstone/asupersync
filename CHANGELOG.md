@@ -468,6 +468,25 @@ artifacts.
   In the library, `run_guided_remediation_session` and `execute_screen_exchange`
   mark their simulated results the same way. `doctor franken-export --report`
   now also reads what `doctor report` prints.
+- **`asupersync doctor` refuses private keys and stops inventing verdicts.**
+  Evidence bundles with a private key in PKCS#8, encrypted, EC, DSA or PGP form,
+  or with a common access token, were accepted; now the artifact is refused and
+  the reason names the rule, never the secret. `doctor explain` judged by words
+  alone: a successful run that said "no obligation leak found" became a critical
+  finding, and a failure without a known phrase was not mentioned. It now looks
+  at the outcome first, reports `unexplained_failure`, and lists refused
+  artifacts and those that state no outcome. A missing outcome used to count as
+  `failed`; it is now `not_stated`, in reports of version `doctor-evidence-v2`
+  and `doctor-core-report-v2`; an unknown word refuses the artifact.
+  `doctor franken-export` wrote the same decision for success and failure and a
+  hash as the time; it now writes different decisions and the report's
+  `generated_at`, which must be valid RFC 3339. `doctor scan-workspace` lists a
+  root package that `members` does not name, reads manifests with a TOML parser,
+  names file, line and column of a broken one, and skips hidden files: on some
+  volumes macOS keeps a binary `._` file beside each source file, and one of
+  them ended the scan with an error. `analyze-invariants` and
+  `analyze-lock-contention` say that they are text searches; their JSON has
+  `basis`: `"text_search"`.
 - **MySQL failed isolated begins finish cancellation cleanup or retire the session.**
   Compensating rollback and restoration of the previous session isolation now
   share the bounded cleanup driver. A cancelled operation cannot wait forever

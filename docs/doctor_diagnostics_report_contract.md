@@ -29,6 +29,9 @@ asupersync doctor report-contract
 - `contract_version`: `doctor-core-report-v1`
 - additive fields may ship inside `v1`
 - semantic changes to required sections/fields/order rules require a version bump
+- a report with the outcome class `not_stated` has `schema_version` `doctor-core-report-v2`. The class
+  is allowed there in `evidence[*].outcome_class` and `summary.overall_outcome`; nothing else differs
+  from `v1`. Commands have an exit code and always state their outcome.
 
 ## Output Schema
 
@@ -145,7 +148,7 @@ Full cross-system interoperability signoff remains gated by:
 | Beads/BV command center | `doctor-beads-command-center-v1` | IDs and priorities remain deterministic under `br ready --json` + `bv --robot-triage`; snapshot parse failures fail closed into explicit `parse_failure` events. |
 | Agent Mail pane | `doctor-agent-mail-pane-v1` | Inbox/outbox/contact normalization keeps deterministic ordering; `ack_required` transitions are explicit and thread continuity never silently drops rows. |
 | Report export | `doctor-report-export-v1` | `core_schema_version` remains `doctor-core-report-v1`; advanced fixtures preserve cross-system provenance metadata (`collaboration_channels`, mismatch diagnostics flags). |
-| FrankenSuite export | `doctor-frankensuite-export-v1` | `source_schema_version` remains `doctor-core-report-v1`; evidence/decision export counts and artifact references remain deterministic across reruns. |
+| FrankenSuite export | `doctor-frankensuite-export-v1` | `source_schema_version` is the version of the exported report (`doctor-core-report-v1` for the built-in examples); evidence/decision export counts and artifact references remain deterministic across reruns. |
 
 CI gate expectations for this matrix:
 

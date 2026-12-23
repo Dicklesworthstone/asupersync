@@ -20,7 +20,8 @@ entries with explicit provenance. This contract covers:
 ## Schema Version
 
 - bundle `schema_version`: `doctor-evidence-v1`
-- report `schema_version`: `doctor-evidence-v1`
+- report `schema_version`: `doctor-evidence-v1`, or `doctor-evidence-v2` when a record has the
+  outcome class `not_stated`. Nothing else differs between the two.
 - Compatibility policy: additive fields are allowed within `v1`; semantic changes
   to required fields or normalization rules require a version bump.
 
@@ -103,7 +104,7 @@ The ingestion report is:
       "correlation_id": "string",
       "scenario_id": "string",
       "seed": "string",
-      "outcome_class": "success|cancelled|failed",
+      "outcome_class": "success|cancelled|failed|not_stated",
       "summary": "string",
       "replay_pointer": "string",
       "provenance": {
@@ -164,6 +165,8 @@ Required `EvidenceRecord` fields:
 3. Rejected artifacts are emitted in lexical order by `(artifact_id, artifact_type, reason)`.
 4. Event `elapsed_ms` is synthetic and monotonic (deterministic stage tick), not wall clock.
 5. Duplicate normalized records are dropped by canonical key and logged via `dedupe_record` event.
+6. Evidence IDs are made from `artifact_id`. A second artifact with the same ID and other content is
+   rejected with `artifact_id already used by <source_path>`.
 
 ## Normalization Rules by Artifact Type
 
@@ -182,6 +185,37 @@ Required `EvidenceRecord` fields:
 
 Malformed JSON, invalid benchmark line format, empty findings, and unsupported
 artifact type are rejected with explicit reasons.
+
+### Outcomes
+
+JSON artifacts state their outcome in `outcome_class` or, without that, in `outcome`. Upper and
+lower case are the same.
+
+| Class | Accepted words |
+|---|---|
+| `success` | `success`, `succeeded`, `successful`, `ok`, `pass`, `passed` |
+| `cancelled` | `cancelled`, `canceled` |
+| `failed` | `failed`, `failure`, `fail`, `error`, `err`, `panicked`, `timeout`, `timed_out` |
+| `not_stated` | field missing, `null`, empty, `unknown`, `not_stated` |
+
+Any other value rejects the artifact with `unknown outcome: "<value>"`.
+
+## What `doctor explain` Concludes
+
+`asupersync doctor explain` looks at the outcome first and at the words of `summary` second. It
+draws no conclusion from paths, scenario IDs or correlation IDs.
+
+- `success`: the run did not leak, hang or stall, whatever its summary says. Only findings about its
+  worth as a proof remain: local fallback, stale docs claim, missing proof artifact.
+- `failed`: a known phrase names the finding. Without one, the artifact gets one
+  `unexplained_failure`.
+- `cancelled` and `not_stated`: only a known phrase makes a finding. Artifacts that state no outcome
+  are listed in `outcome_not_stated`.
+- `benchmark` and `cargo_feature_graph` lines state no outcome of their own. They count like
+  `not_stated` here, although their records say `success`.
+
+A denied phrase such as `no obligation leak found` is not a finding. Rejected artifacts are listed in
+`rejected_artifacts` with file and reason.
 
 ## Source Adapter Provenance
 
@@ -205,11 +239,22 @@ Examples:
 
 ## Redaction Rules
 
-Ingestion fails closed when content contains common unredacted secret markers,
-including private-key headers, bearer-token headers, `AWS_SECRET_ACCESS_KEY`, or
-the test sentinel `UNREDACTED_SECRET`. A `redacted_log` artifact that mentions a
-token/password/secret without also carrying a redaction marker is also rejected.
-Rejected artifacts retain artifact id, source path, replay pointer, and reason.
+Ingestion fails closed when an artifact contains one of these:
+
+- the header line of any private key (`BEGIN … PRIVATE KEY`: PKCS#8, encrypted, EC, RSA, DSA,
+  OPENSSH, PGP; also PuTTY)
+- an `Authorization` header with a bearer or basic credential
+- an access token of AWS, GitHub, GitLab, Google, npm, Slack or Stripe, an `sk-…` API key, or a JSON
+  web token
+- `AWS_SECRET_ACCESS_KEY`, or the test sentinel `UNREDACTED_SECRET`
+
+The search covers content and metadata. The reason names the rule, never the text it matched, and a
+metadata field that holds a secret is shown as `[redacted]`. Bundle metadata with a secret rejects
+the bundle. The search knows these formats only: a report that passes can still hold other secrets.
+
+A `redacted_log` artifact that mentions a token/password/secret without also carrying a redaction
+marker is also rejected. Rejected artifacts retain artifact id, source path, replay pointer, and
+reason.
 
 ## Structured Event Taxonomy
 
@@ -231,6 +276,7 @@ must remain stable within `doctor-evidence-v1`.
    - `success`
    - `cancelled`
    - `failed`
+   - `not_stated` (only in `doctor-evidence-v2` reports): the source does not say how the run ended
 4. Consumers should retain `provenance.source_digest` for audit and dedupe tracing.
 5. Consumers should treat unknown artifact types as expected rejection paths,
    not runtime panics.
