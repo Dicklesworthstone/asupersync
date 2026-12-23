@@ -272,6 +272,9 @@ This flag does not make the CLI accept a JSON `Scenario`, and it does not emit
 canonical Scenario JSON. Both application loaders take a YAML Scenario path.
 The library-only `Scenario::from_json` and `Scenario::to_json` methods provide
 typed JSON round trips for callers that already have a `Scenario` value.
+`frankenlab minimize --scenario-out FILE` and `frankenlab package
+--resolve-includes` do write a scenario as JSON. The YAML loaders read it, as
+JSON is also YAML.
 
 ## Run the built-in demo pipeline
 
@@ -280,6 +283,33 @@ Run all three stages (validate, run, explore) in sequence:
 ```bash
 frankenlab demo all
 ```
+
+The demo runs every scenario in `examples/scenarios` and ends with an error if
+one of them does not give the result that it is expected to give. That is
+`pass`, unless the scenario says otherwise:
+
+```yaml
+metadata:
+  expect: "fail:workload:lease-grantor:g:double_holder"
+```
+
+Several failures are joined by ` | `. On a mismatch the demo prints the line
+that would match.
+
+## Shrink and pass on a failure
+
+```bash
+frankenlab minimize failing.yaml --scenario-out small.json
+frankenlab package failing.yaml --out failure
+frankenlab minimize failure/package.json
+```
+
+`minimize` removes the faults that the failure does not need. It reports a
+result only after two fresh runs have failed in the same way as the original.
+`package` puts a failing scenario into a folder for someone else, together with
+its seed and the name of its failure; `minimize` then replays it there and says
+if it does not come back. The [contract](../replay_minimization_validation_contract.md)
+has the details.
 
 The separate [`tools/demos/time_travel.yaml`](../../tools/demos/time_travel.yaml)
 file is an adjacent human-readable parameter reference, not a typed `Scenario`

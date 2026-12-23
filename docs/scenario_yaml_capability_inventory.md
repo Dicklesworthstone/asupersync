@@ -161,11 +161,12 @@ explore commands, plus minimize and demo workflows. Run and explore can emit
 JSON result objects. Replay emits a JSON-shaped report and the root CLI may
 write an optional replay artifact.
 
-Neither CLI accepts a JSON `Scenario` input. Neither CLI has a Scenario dump
-command or emits canonical Scenario JSON. Existing JSON is result/artifact
-output. `Scenario::to_json` is the shipped library-only canonical encoder for
-the typed Scenario schema; it is not a CLI conversion path or a shared config
-encoder.
+Neither CLI has an input format for a JSON `Scenario` or a Scenario dump
+command. `Scenario::to_json` is the library's canonical encoder for the typed
+Scenario schema. The root CLI does not use it; `frankenlab minimize
+--scenario-out` and `frankenlab package --resolve-includes` write their result
+with it, and the YAML loaders read that, as JSON is also YAML. Other JSON is
+result/artifact output.
 
 The author guide at `docs/adoption/getting_started.md` now states the current
 YAML grammar, diagnostics, field-consumption, include, and JSON boundaries. At

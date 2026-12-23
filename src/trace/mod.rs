@@ -192,10 +192,10 @@ pub use incident::{
     IncidentReplayPackage, IncidentReplayShrinkStep, IncidentReplayShrinkStepKind,
     IncidentReplaySource, IncidentReplaySourceRole, IncidentSource, IncidentSourceKind,
     IncidentValidationIssue, IncidentValidationIssueKind, IncidentValidationReport,
-    IncidentValidationVerdict, build_incident_proof_report, import_incident_bundle_json,
-    minimize_incident_replay_package, promote_minimized_incident_repro,
-    render_incident_proof_report_summary, validate_incident_proof_report,
-    validate_incident_proof_report_json,
+    IncidentValidationVerdict, build_incident_proof_report, compiled_feature_flags,
+    import_incident_bundle_json, incident_content_hash, minimize_incident_replay_package,
+    promote_minimized_incident_repro, render_incident_proof_report_summary,
+    validate_incident_proof_report, validate_incident_proof_report_json,
 };
 pub use independence::{
     AccessMode, Resource, ResourceAccess, accesses_conflict, independent, resource_footprint,

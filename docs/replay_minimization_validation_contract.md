@@ -36,12 +36,32 @@ Owner: `src/trace/delta_debug.rs`, `src/trace/minimizer.rs`
 
 ### Scenario Fault-List Minimization
 
-`frankenlab minimize <scenario.yaml>` reduces the scenario fault list before
-reporting a repro. The CLI keeps participant, lab, network, cancellation, and
-oracle configuration fixed, maps each fault position to a stable synthetic
-`ScenarioElement`, and runs the existing `TraceMinimizer` over that ordered
-surface. Candidate subsets are translated back to fault indices, rerun through
-`ScenarioRunner`, and accepted only when the reduced scenario still fails.
+`frankenlab minimize <scenario.yaml>` looks for a smaller fault list that fails
+in the same way. Participants, lab, network, cancellation and oracles stay as
+they are. `TraceMinimizer` searches over the positions of the faults, and every
+candidate is a fresh run of `ScenarioRunner`.
+
+What counts as the same failure is its *signature*: the sorted names of
+everything that failed, from `ScenarioRunner::failure_signature`. Names carry
+no times, ids or counts, which may differ between two runs of one failure.
+
+1. The full scenario runs twice. Both runs must fail with one signature.
+2. A candidate counts only if its signature is equal to that one. A list that
+   fails in another way does not count, nor does one that keeps only one of two
+   failures.
+3. The smallest list runs twice more. Only then does the report say
+   `verified_still_failing`; otherwise the command ends with an error.
+
+The report names the signature, the seed, the schedule hash, the number of
+runs, and every candidate with its verdict. `--scenario-out FILE` saves the
+smaller scenario to a new file that `frankenlab run` reads.
+
+`--max-replays N` bounds the candidates; the first run and the two that confirm
+the result come on top. When it is used up, the report has
+`budget_exhausted: true` and the smallest list confirmed so far. `--timeout N`
+caps the virtual scheduler steps of each run and is not a wall-clock timer; a
+smaller `lab.max_steps` in the scenario wins. The same input and limits give the
+same report.
 
 This is an equivalence-class search over the ordered fault schedule rather than
 raw YAML text. For trace-level reducers the same rule applies at the Foata class
@@ -50,63 +70,52 @@ boundary: shrink representatives of the trace equivalence class
 accounted for. That avoids spending budget on permutations that differ only by
 commuting independent events.
 
-The CLI uses a logical minimizer clock for scenario YAML minimization, stable
-index sorting, and deterministic JSON field construction. The `--timeout N`
-flag is intentionally a virtual scheduler-step cap (`N` steps) applied to each
-candidate rerun, not a wall-clock timer; if the source scenario already has a
-smaller `lab.max_steps`, the smaller cap wins. The same input and budget must
-therefore produce identical minimized indices, reduction ratio,
-per-replay-step-cap field, and budget-exhaustion flag. Budget exhaustion is
-fail-closed: the command reports the best verified still-failing subset it has
-found and marks the result exhausted instead of claiming a fully minimal repro.
+### Failure Packages
 
-### Incident Replay Package / Crashpack-Family Minimization
+A package is a folder with a failure and what it takes to run it again.
+`frankenlab package` writes one:
 
-`frankenlab minimize <package.json>` also accepts deterministic incident replay
-package JSON. This is the supported crashpack-family input path for the CLI:
-raw `CrashPack` artifacts remain repro artifacts, while
-`IncidentReplayPackage` is the replay-minimizer-facing envelope that can carry
-crashpack, trace-log, support-bundle, repro-note, and proof-failure sources.
+```bash
+frankenlab package failing.yaml --out failure            # optional: --seed N
+frankenlab package failing.yaml --out failure --schedule failing.schedule
+frankenlab package crashpack.json --out failure
+frankenlab minimize failure/package.json
+```
 
-For package JSON, the CLI uses the existing incident replay package minimizer
-with a built-in stable oracle:
+`package.json` is an `IncidentReplayPackage` with one more key,
+`failure_signature`; readers of the plain type ignore it. Sources lie beside it
+and are bound by `content_hash`, the SHA-256 of the file. A scenario has the
+kind `repro_notes`, a saved schedule `trace_log`, a crashpack `crash_pack`. The
+scenario must fail when it is packaged, and existing files are never
+overwritten.
 
-- require one retained `crash_pack` replay source;
-- preserve the crashpack trace fingerprint when the package carries one;
-- shrink non-required replay sources before feature flags;
-- report the full `IncidentReplayMinimizationReport` under the
-  `outcome` field.
+`frankenlab minimize package.json` replays the package inside its own process.
+It reads each source from the folder of the package, checks its hash, and takes
+it for a scenario or a saved schedule if it parses as one, whatever its kind
+says. The recorded seed counts. A package with a schedule gets that
+schedule shrunk, any other one its faults. `result` is one of:
 
-The `--max-replays` flag maps to the incident minimizer's shrink-step budget
-for this input kind; `0` means unbounded over the finite source and feature-flag
-sets. The `--timeout N` flag is preserved in the stable report as the intended
-per-rerun scheduler-step cap so downstream replay tooling can apply the same
-deterministic budget when it executes the emitted repro. A package that cannot
-satisfy the crashpack-preservation oracle emits a typed blocked/inconclusive
-outcome and exits non-zero rather than pretending it found a repro.
+| `result` | Meaning | Exit |
+|----------|---------|------|
+| `verified_still_failing` | The recorded failure came back, and two fresh runs confirmed the smaller one | 0 |
+| `not_reproduced` | A source ran, but passed or failed in another way; `detail` names both results | not 0 |
+| `evidence_retained_not_executed` | Nothing in the package can run in the lab; `detail` and `sources` say why | not 0 |
 
-Package minimization uses a stable JSON report projection:
-`schema_version`, `input_kind=incident_replay_package_json`,
-`minimized_surface=replay_package_sources`, the package identifier, the
-deterministic oracle, the effective shrink config, an explicit verification
-summary, and the full `IncidentReplayMinimizationReport`. The verification
-summary records whether a repro was emitted, whether the stable oracle is still
-preserved, whether required source roles and trace fingerprints remain present,
-retained source/feature-flag counts, and whether the run exhausted its budget.
-No-repro outcomes fail closed with `verified_still_failing=false` rather than
-borrowing truth from the input package. Budget exhaustion is still a
-repro-bearing best-so-far result when the crashpack-preservation oracle remains
-true: the report verdict is `budget_exhausted`, the issue list names
-`config.step_budget`, the shrink log includes a non-accepted budget step, the
-verification summary marks `verified_still_failing=true`, and the emitted repro
-summary marks `budget_exhausted=true`. This satisfies the CLI's no-hang
-contract without claiming fixed-point minimality.
+Without `failure_signature` the failure of the first replay counts as the
+original, and `detail` says so.
 
-The human CLI projection mirrors the same verification summary before printing
-repro details or issue details. In particular, blocked/no-repro package
-minimization must print `Emitted repro: no` and
-`Verified still failing: no`; operators should not need `--json` to see the
-fail-closed status.
+The recorded command is printed and never run. A crashpack names its program
+only by such a command, so a package made from one is always
+`evidence_retained_not_executed`.
+
+Sources and feature flags: `minimize_incident_replay_package` may drop sources
+that no replay needed, and only after a confirmed replay; its report is in
+`outcome`. Feature flags are all kept, since the replay used those of the
+running binary. `missing_feature_flags` lists recorded ones that this binary was
+built without.
+
+The library function `minimize_incident_replay_package` runs nothing itself. It
+trusts the caller that the oracle it is given is `stable`.
 
 ### Dimension 3: Geodesic Normalization Correctness
 

@@ -3268,6 +3268,165 @@ fn grantor_clock_skew_needs_the_holder_margin() {
     crate::test_complete!("grantor_clock_skew_needs_the_holder_margin");
 }
 
+fn signature_of(scenario: &Scenario) -> Vec<String> {
+    let result = ScenarioRunner::run(scenario).expect("scenario runs");
+    let names =
+        ScenarioRunner::failure_signature(scenario, &result.lab_report, &result.oracle_report);
+    assert_eq!(names.is_empty(), result.passed(), "{names:?}");
+    names
+}
+
+/// Another renewal interval moves the times in the violation's text, not its
+/// name.
+#[test]
+fn failure_signature_survives_other_times_and_tells_two_failures_apart() {
+    init_test("failure_signature_survives_other_times_and_tells_two_failures_apart");
+    let mut scenario = lease_scenario(&[("margin_ms", serde_json::json!(0))]);
+    assert_eq!(signature_of(&scenario), [""; 0]);
+
+    scenario.faults = vec![skew_fault(20, "g", 70)];
+    let mut texts = BTreeSet::new();
+    for renew_ms in [30, 28] {
+        scenario.participants[2]
+            .properties
+            .insert("renew_ms".to_string(), serde_json::json!(renew_ms));
+        let result = ScenarioRunner::run(&scenario).expect("scenario runs");
+        texts.insert(result.lab_report.invariant_violations);
+        assert_eq!(
+            signature_of(&scenario),
+            ["workload:lease-grantor:g:double_holder"]
+        );
+    }
+    assert_eq!(texts.len(), 2, "both runs have the same text: {texts:?}");
+
+    let mut late = participant_with("k2", "lease-holder", "start_ms", serde_json::json!(5));
+    late.properties
+        .insert("renew_ms".to_string(), serde_json::json!(30));
+    let early = |name| participant_with(name, "lease-holder", "margin_ms", serde_json::json!(0));
+    scenario.participants = vec![
+        participant("g", "lease-grantor"),
+        participant("k", "lease-grantor"),
+        early("g1"),
+        early("k1"),
+        crate::lab::scenario::Participant {
+            name: "g2".to_string(),
+            ..late.clone()
+        },
+        late,
+    ];
+    scenario.faults = vec![skew_fault(20, "g", 70), skew_fault(25, "k", 75)];
+    assert_eq!(
+        signature_of(&scenario),
+        [
+            "workload:lease-grantor:g:double_holder",
+            "workload:lease-grantor:k:double_holder",
+        ]
+    );
+    scenario.faults.remove(0);
+    assert_eq!(
+        signature_of(&scenario),
+        ["workload:lease-grantor:k:double_holder"]
+    );
+
+    scenario.faults.clear();
+    scenario.lab.max_steps = Some(12);
+    let names = signature_of(&scenario);
+    for name in ["not_quiescent", "tasks leaked"] {
+        assert!(names.iter().any(|found| found == name), "{names:?}");
+    }
+    crate::test_complete!("failure_signature_survives_other_times_and_tells_two_failures_apart");
+}
+
+#[test]
+fn failure_name_keeps_what_failed_and_drops_ids_and_numbers() {
+    use crate::lab::runtime::{InvariantViolation, ObligationLeak};
+    use crate::types::{ObligationId, TaskId};
+
+    init_test("failure_name_keeps_what_failed_and_drops_ids_and_numbers");
+    let mut scenario = minimal_scenario();
+    scenario.participants = vec![
+        participant("g", "lease-grantor"),
+        participant("g:1", "lease-grantor"),
+    ];
+    let leak = |index, kind| ObligationLeak {
+        obligation: ObligationId::new_for_test(index, 0),
+        kind,
+        holder: TaskId::new_for_test(index, 1),
+        region: RegionId::new_for_test(0, 0),
+    };
+    let leaks = |leaks| InvariantViolation::ObligationLeak { leaks }.to_string();
+    for (violation, name) in [
+        ("oracle:task_leak".to_owned(), "task_leak"),
+        ("temporal:task_leak".to_owned(), "temporal:task_leak"),
+        (
+            "refinement_firewall:RFW-CANCEL-003".to_owned(),
+            "refinement_firewall:RFW-CANCEL-003",
+        ),
+        (
+            "refinement_firewall:RFW-CANCEL-006".to_owned(),
+            "refinement_firewall:RFW-CANCEL-006",
+        ),
+        (
+            "refinement_firewall:scenario_failed_due_to_trace_truncation:\
+             seed=1,total_pushed=2,buffered=3"
+                .to_owned(),
+            "refinement_firewall:scenario_failed_due_to_trace_truncation",
+        ),
+        (
+            "production_replay:incomplete:Pending:matched=0,total=3,source_error=None".to_owned(),
+            "production_replay:incomplete:Pending:matched=",
+        ),
+        (
+            "workload:lease-grantor:g:double_holder:h1@0..100ms,h2@35..185ms".to_owned(),
+            "workload:lease-grantor:g:double_holder",
+        ),
+        (
+            "workload:lease-grantor:g:1:no_end:grants=3".to_owned(),
+            "workload:lease-grantor:g:1:no_end",
+        ),
+        (
+            "workload:sink:<implicit-sink>:unexpected_outcome:no_task_context".to_owned(),
+            "workload:sink:<implicit-sink>:unexpected_outcome",
+        ),
+        (
+            InvariantViolation::TaskLeak { count: 2 }.to_string(),
+            "tasks leaked",
+        ),
+        (
+            InvariantViolation::TaskLeak { count: 11 }.to_string(),
+            "tasks leaked",
+        ),
+        (
+            InvariantViolation::QuiescenceViolation.to_string(),
+            "region closed without quiescence",
+        ),
+        (
+            leaks(vec![leak(3, ObligationKind::Lease)]),
+            "[ASUP-E101] obligation leak: kind=Lease",
+        ),
+        (
+            leaks(vec![
+                leak(7, ObligationKind::Lease),
+                leak(8, ObligationKind::Lease),
+            ]),
+            "[ASUP-E101] obligation leak: kind=Lease",
+        ),
+    ] {
+        assert_eq!(
+            failure_name(&scenario, &violation).as_deref(),
+            Some(name),
+            "{violation}"
+        );
+    }
+    for note in [
+        "temporal:minimal_divergent_prefix_len=5",
+        "refinement_firewall:minimal_counterexample_prefix_len=5",
+    ] {
+        assert_eq!(failure_name(&scenario, note), None);
+    }
+    crate::test_complete!("failure_name_keeps_what_failed_and_drops_ids_and_numbers");
+}
+
 /// The shipped fixture: node-a holds node-b's lease through four
 /// renewals while node-b's clock runs 1 ms ahead, and releases it.
 #[test]

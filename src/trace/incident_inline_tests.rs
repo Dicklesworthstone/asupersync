@@ -196,6 +196,44 @@ fn binary_like_payload_blocks_import() {
 }
 
 #[test]
+fn content_hash_is_the_sha256_of_the_payload() {
+    assert_eq!(
+        incident_content_hash(b"abc"),
+        "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    let mut bundle = valid_bundle();
+    bundle.sources[0].content_hash = incident_content_hash(b"");
+    assert!(bundle.validate().is_accepted());
+}
+
+/// A feature missing from the list would be reported as one the binary lacks.
+#[test]
+fn feature_list_is_that_of_the_manifest() {
+    let manifest = include_str!("../../Cargo.toml");
+    let mut declared: Vec<_> = manifest
+        .lines()
+        .skip_while(|line| *line != "[features]")
+        .skip(1)
+        .take_while(|line| !line.starts_with('['))
+        .filter(|line| !line.starts_with([' ', '#', ']']))
+        .filter_map(|line| line.split_once(" = ").map(|(name, _)| name))
+        .collect();
+    let mut listed: Vec<_> = CARGO_FEATURES.iter().map(|(name, _)| *name).collect();
+    declared.sort_unstable();
+    listed.sort_unstable();
+    assert_eq!(listed, declared);
+
+    let compiled = compiled_feature_flags();
+    assert!(compiled.is_sorted());
+    assert_eq!(
+        compiled.contains(&"test-internals"),
+        cfg!(feature = "test-internals")
+    );
+    assert!(compiled.contains(&"full-runtime"), "{compiled:?}");
+    assert!(!compiled.contains(&"extra-diagnostics"));
+}
+
+#[test]
 fn duplicate_feature_flags_block_import() {
     let mut bundle = valid_bundle();
     bundle

@@ -7,6 +7,7 @@
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Current incident bundle schema version.
@@ -73,6 +74,58 @@ const PRIVATE_PATH_FRAGMENTS: [&str; 7] = [
     "/appdata/",
     "\\appdata\\",
 ];
+
+/// Hash of a source's payload in the form of [`IncidentSource::content_hash`]:
+/// `sha256:` and 64 lowercase hex digits.
+#[must_use]
+pub fn incident_content_hash(payload: &[u8]) -> String {
+    use std::fmt::Write as _;
+
+    let mut text = String::from("sha256:");
+    for byte in Sha256::digest(payload) {
+        let _ = write!(text, "{byte:02x}");
+    }
+    text
+}
+
+macro_rules! cargo_features {
+    ($($name:tt)*) => {
+        [$(($name, cfg!(feature = $name))),*]
+    };
+}
+
+/// Every feature of `Cargo.toml`, and whether this build has it.
+const CARGO_FEATURES: [(&str, bool); 79] = cargo_features! {
+    "default" "http2-streaming" "nightly-outcome-try" "messaging-fabric" "waker-profiling"
+    "runtime-metrics" "wasm-browser-preview" "wasm-runtime" "browser-io" "browser-trace"
+    "deterministic-mode" "runtime-core" "native-runtime" "host-supplied-runtime" "full-crypto"
+    "full-serialization" "full-platform" "full-governance" "full-concurrency" "full-runtime"
+    "service-protocols" "process" "slim-runtime-profile" "desktop-runtime-profile"
+    "wasm-browser-dev" "wasm-browser-prod" "wasm-browser-deterministic" "wasm-browser-minimal"
+    "test-internals" "legacy-internal-test-harnesses" "serialization-golden-harnesses"
+    "real-service-e2e" "channel-mpsc-select-e2e" "cross-subsystem-recovery-e2e"
+    "distributed-hash-snapshot-recovery-e2e" "h3-websocket-e2e" "raptorq-roundtrip-e2e"
+    "obligation-cleanup-e2e" "metrics" "tracing-integration" "proc-macros" "tower"
+    "trace-compression" "debug-server" "config-file" "scenario-files" "dependency-ledger"
+    "lock-metrics" "obligation-leak-detection" "io-uring" "tls" "tls-ring" "tls-core"
+    "tls-native-roots" "tls-webpki-roots" "cli" "remote-service" "atp-cli" "atp-cli-core"
+    "atp-local" "sqlite" "postgres" "mysql" "quic" "http3" "tailscale-path-provider"
+    "tokio-compat" "kafka" "ci-cross-platform" "compression" "zstd" "simd-intrinsics" "loom-tests"
+    "cancel-correctness-oracle" "lab-stack-traces" "benchmark-adapters" "criterion-benches"
+    "atpd-daemon" "fuzz"
+};
+
+/// Cargo features this build of the crate was compiled with, sorted: what
+/// [`IncidentDeterminism::feature_flags`] holds for a capture made by it.
+#[must_use]
+pub fn compiled_feature_flags() -> Vec<&'static str> {
+    let mut enabled: Vec<_> = CARGO_FEATURES
+        .iter()
+        .filter_map(|(name, enabled)| enabled.then_some(*name))
+        .collect();
+    enabled.sort_unstable();
+    enabled
+}
 
 /// The kind of incident source represented by an [`IncidentSource`].
 ///
@@ -718,7 +771,7 @@ impl IncidentReplayPackage {
                     before_units: before,
                     after_units: after,
                     oracle_preserved: true,
-                    reason: "feature flag removal preserved source-defined oracle".to_string(),
+                    reason: "removed without a replay".to_string(),
                 });
             }
         }

@@ -49,6 +49,20 @@ artifacts.
     the same keys in the JSON of `lab run`, `lab explore` and `frankenlab`.
     `smoke_happy_path.yaml` now runs a sender and a receiver instead of
     nothing.
+  - **`frankenlab minimize`, `package` and `demo` (`asupersync-bi2462.237`)**:
+    `minimize` said "Verified still failing: yes" for an incident package that
+    it had never run, and a smaller scenario counted if it failed in any way.
+    It now compares what failed, confirms the result in two fresh runs, and
+    reports failure, seed and schedule hash. Packages are replayed; one
+    without a runnable source ends as "evidence retained, not executed" and
+    with an error. Scripts that relied on exit code 0 for such packages must
+    change. New: `frankenlab package` writes a package from a failing
+    scenario, a saved schedule or a crashpack, and `minimize --scenario-out`
+    saves the smaller scenario. `frankenlab demo run` runs every scenario and
+    fails if a result differs from `metadata.expect` (default `pass`); it
+    used to call every failure expected. New in the library:
+    `ScenarioRunner::failure_signature`, `trace::incident_content_hash` and
+    `trace::compiled_feature_flags`.
 - **v0.7.0 Release (2026-11-21)**: 415+ commits since `v0.6.2`. Adds scoped
   native gRPC unary requests, callable gRPC reflection, HTTP/3 owned duplex
   CONNECT tunnels, ATP v2 graph/manifest commitments, browser-core

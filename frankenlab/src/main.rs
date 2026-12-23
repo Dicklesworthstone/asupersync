@@ -12,6 +12,7 @@
 //! ```
 
 use asupersync::config::EncodingConfig;
+use asupersync::lab::LabConfigSummary;
 use asupersync::lab::exact_explorer::{ExactScheduleCheckpointLimits, ExactScheduleLimits};
 use asupersync::lab::ldfi::HittingSetBudget;
 use asupersync::lab::ldfi_trace::{
@@ -24,27 +25,34 @@ use asupersync::lab::scenario::{Scenario, ScenarioLoadLimits};
 use asupersync::lab::scenario_runner::{
     ParticipantBindings, ScenarioCancellationLimits, ScenarioCancellationReport,
     ScenarioExplorationResult, ScenarioRunResult, ScenarioRunner, ScenarioRunnerError,
-    ScenarioScheduleArtifact, ScenarioScheduleCheckpoint, ScenarioScheduleReport,
+    ScenarioScheduleArtifact, ScenarioScheduleCheckpoint, ScenarioScheduleMinimizationReport,
+    ScenarioScheduleReport,
 };
 use asupersync::lab::schedule_minimizer::ScheduleMinimizerLimits;
 use asupersync::lab::schedule_minimizer::reproducer::{ReproducerLimits, ScheduleReproducer};
 use asupersync::runtime::RuntimeBuilder;
+use asupersync::trace::crashpack::ReplayCommand;
 use asupersync::trace::minimizer::LogicalMinimizerClock;
 use asupersync::trace::raptorq_journal_writer::{
     DurableJournalError, DurableTraceJournal, DurableTraceJournalConfig,
 };
 use asupersync::trace::{
-    IncidentOracleKind, IncidentReplayMinimizationConfig, IncidentReplayMinimizationReport,
-    IncidentReplayMinimizationVerdict, IncidentReplayOracle, IncidentReplayPackage,
-    IncidentReplaySourceRole, ScenarioElement, TraceMinimizer, minimize_incident_replay_package,
+    CrashPackManifest, INCIDENT_BUNDLE_SCHEMA_VERSION, IncidentBundle, IncidentCommand,
+    IncidentDeterminism, IncidentEnvVar, IncidentOracleKind, IncidentPrivacy, IncidentPrivacyClass,
+    IncidentProvenance, IncidentRedactionStatus, IncidentReplayMinimizationConfig,
+    IncidentReplayMinimizationReport, IncidentReplayMinimizationVerdict, IncidentReplayOracle,
+    IncidentReplayPackage, IncidentReplaySource, IncidentReplaySourceRole, IncidentSource,
+    IncidentSourceKind, ScenarioElement, TraceMinimizer, compiled_feature_flags,
+    incident_content_hash, minimize_incident_replay_package,
 };
 use asupersync::trace::{TraceData, TraceEvent, TraceEventKind};
 use clap::{ArgAction, Args, Parser, Subcommand};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
 #[derive(Parser, Debug)]
@@ -83,7 +91,12 @@ enum Command {
     Cancel(CancelArgs),
 
     /// Minimize a failing scenario's faults or execute and shrink a saved schedule
+    ///
+    /// Also reads the packages that `frankenlab package` writes.
     Minimize(MinimizeArgs),
+
+    /// Write a failed scenario or a crashpack as a package for `minimize`
+    Package(PackageArgs),
 
     /// Run the built-in time-travel demo pipeline
     Demo(DemoArgs),
@@ -280,6 +293,8 @@ struct CancelArgs {
 #[derive(Args, Debug)]
 struct MinimizeArgs {
     /// Path to a failing scenario YAML file or incident replay package JSON
+    ///
+    /// `frankenlab package` writes such a package.
     scenario: PathBuf,
 
     /// Resolve YAML scenario includes (not incident replay packages)
@@ -289,8 +304,14 @@ struct MinimizeArgs {
     resolve_includes: bool,
 
     /// Maximum reruns or shrink steps; 0 is unlimited only outside schedule mode
+    ///
+    /// The first run and the two runs that confirm a smaller scenario are extra.
     #[arg(long, default_value_t = 128)]
     max_replays: usize,
+
+    /// Save the scenario with fewer faults to a new JSON file, which `run` reads
+    #[arg(long, conflicts_with = "schedule", value_name = "FILE")]
+    scenario_out: Option<PathBuf>,
 
     /// Per-rerun step cap; schedule mode bounds steps plus time pumps (default: 100000)
     #[arg(long = "timeout", value_name = "STEPS")]
@@ -301,24 +322,80 @@ struct MinimizeArgs {
     schedule: Option<PathBuf>,
 
     /// Save a verified source-and-subsequence recipe to a new file
-    #[arg(long, requires = "schedule", value_name = "FILE")]
+    #[arg(long, value_name = "FILE")]
     reproducer_out: Option<PathBuf>,
 
     /// Maximum source and retained dispatches in schedule mode (default: 4096)
-    #[arg(long, requires = "schedule")]
+    #[arg(long)]
     max_dispatches: Option<usize>,
 
     /// Maximum schedule/reproducer encoded and decoded bytes (default: 67108864)
-    #[arg(long, requires = "schedule", value_name = "BYTES")]
+    #[arg(long, value_name = "BYTES")]
     schedule_max_bytes: Option<usize>,
 
     /// Aggregate schedule replay work (default: max-replays times timeout)
-    #[arg(long, requires = "schedule")]
+    #[arg(long)]
     max_total_work: Option<u64>,
 
     /// Fresh matching runs for each accepted schedule candidate (default: 2)
-    #[arg(long, requires = "schedule")]
+    #[arg(long)]
     confirmations: Option<usize>,
+}
+
+impl MinimizeArgs {
+    /// Refuses the options of schedule mode when there is no schedule.
+    fn refuse_schedule_options(&self) -> Result<(), String> {
+        let given = self.reproducer_out.is_some()
+            || self.max_dispatches.is_some()
+            || self.schedule_max_bytes.is_some()
+            || self.max_total_work.is_some()
+            || self.confirmations.is_some();
+        if given {
+            return Err(
+                "--reproducer-out, --max-dispatches, --schedule-max-bytes, --max-total-work and \
+                 --confirmations need --schedule or a package with a saved schedule"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    fn schedule_work(&self) -> u64 {
+        self.timeout_steps.unwrap_or(100_000)
+    }
+
+    fn schedule_decode_limits(&self) -> Result<ForcedScheduleDecodeLimits, String> {
+        let bytes = schedule_byte_limit(self.schedule_max_bytes)?;
+        let dispatches = self.max_dispatches.unwrap_or(4096);
+        Ok(ForcedScheduleDecodeLimits::new(bytes, dispatches, bytes))
+    }
+}
+
+#[derive(Args, Debug)]
+struct PackageArgs {
+    /// Failing scenario YAML file, or the crashpack JSON of a lab test
+    ///
+    /// A crashpack does not hold its program: `minimize` keeps it as evidence
+    /// and prints its command, but cannot replay it.
+    input: PathBuf,
+
+    /// Folder for package.json and copies of its sources
+    ///
+    /// Files that are already there are never overwritten.
+    #[arg(long, value_name = "DIR")]
+    out: PathBuf,
+
+    /// Seed of the failing run (default: the seed in the scenario)
+    #[arg(long, conflicts_with = "schedule")]
+    seed: Option<u64>,
+
+    /// Saved schedule of the failing run, from `explore --exact --schedule-out`
+    #[arg(long, value_name = "FILE")]
+    schedule: Option<PathBuf>,
+
+    /// Resolve scenario includes and store the composed scenario
+    #[arg(long, action = ArgAction::SetTrue)]
+    resolve_includes: bool,
 }
 
 #[derive(Args, Debug)]
@@ -467,6 +544,100 @@ fn apply_per_replay_step_cap(scenario: &mut Scenario, per_replay_step_cap: Optio
 }
 
 // ---------------------------------------------------------------------------
+// Failure signatures
+// ---------------------------------------------------------------------------
+
+/// Fresh runs that must show the original failure before it counts as verified.
+const CONFIRMATIONS: usize = 2;
+
+/// One fresh run. The signature of a run that passed is empty.
+#[derive(Debug, Clone, Default)]
+struct Replay {
+    signature: Vec<String>,
+    seed: u64,
+    schedule_hash: u64,
+    trace_fingerprint: u64,
+}
+
+/// A run's result in the form that the key `expect` of a scenario's `metadata`
+/// takes.
+fn signature_text(signature: &[String]) -> String {
+    if signature.is_empty() {
+        "pass".to_string()
+    } else {
+        format!("fail:{}", signature.join(" | "))
+    }
+}
+
+fn run_signature(scenario: &Scenario, result: &ScenarioRunResult) -> Vec<String> {
+    ScenarioRunner::failure_signature(scenario, &result.lab_report, &result.oracle_report)
+}
+
+fn replay_scenario(scenario: &Scenario) -> Result<Replay, String> {
+    let result = ScenarioRunner::run(scenario).map_err(runner_error_message)?;
+    Ok(Replay {
+        signature: run_signature(scenario, &result),
+        seed: result.seed,
+        schedule_hash: result.certificate.schedule_hash,
+        trace_fingerprint: result.certificate.trace_fingerprint,
+    })
+}
+
+fn replay_schedule(
+    scenario: &Scenario,
+    artifact: &ScenarioScheduleArtifact,
+    max_dispatches: usize,
+    max_work: u64,
+) -> Result<Replay, String> {
+    let limits = ForcedScheduleLimits::new(max_dispatches, max_work);
+    let report = ScenarioRunner::replay_schedule_artifact(scenario, artifact, limits)
+        .map_err(|error| error.to_string())?;
+    Ok(Replay {
+        signature: ScenarioRunner::failure_signature(scenario, &report.lab, &report.oracle_report),
+        seed: artifact.schedule().seed(),
+        schedule_hash: report.execution.schedule_hash,
+        trace_fingerprint: report.lab.trace_fingerprint,
+    })
+}
+
+/// Refuses a run that passed, or that failed otherwise than recorded.
+fn require_failure(found: &[String], recorded: Option<&[String]>) -> Result<(), String> {
+    match recorded {
+        Some(recorded) if recorded != found => Err(format!(
+            "the recorded result is {}, but the replay gives {}",
+            signature_text(recorded),
+            signature_text(found)
+        )),
+        _ if found.is_empty() => {
+            Err("scenario does not currently fail; minimization needs a failing input".to_string())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Refuses an existing output before any work is done for it.
+fn require_new_output(path: &Path) -> Result<(), String> {
+    match path.try_exists() {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(format!(
+            "Output {} already exists; choose a new path",
+            path.display()
+        )),
+        Err(error) => Err(format!("Cannot inspect output {}: {error}", path.display())),
+    }
+}
+
+/// Never overwrites, also not a file that appeared after the early check.
+fn write_new_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .and_then(|mut file| file.write_all(bytes).and_then(|()| file.sync_all()))
+        .map_err(|error| format!("Cannot write {}: {error}", path.display()))
+}
+
+// ---------------------------------------------------------------------------
 // Run
 // ---------------------------------------------------------------------------
 
@@ -518,6 +689,12 @@ fn cmd_run(args: RunArgs, json: bool) -> Result<(), String> {
 
     let output = format_run_result(&result, &bindings, json);
     println!("{output}");
+    if !json && !result.passed() {
+        println!(
+            "Failure: {}",
+            signature_text(&run_signature(&scenario, &result))
+        );
+    }
 
     if result.passed() {
         Ok(())
@@ -1254,6 +1431,19 @@ struct FaultMinimizeOutcome {
     replay_attempts: usize,
     budget_exhausted: bool,
     verified_still_failing: bool,
+    /// Fresh runs of the result that gave the failure of the original.
+    confirmations: usize,
+    failure_signature: Vec<String>,
+    seed: u64,
+    schedule_hash: u64,
+    candidates: Vec<CandidateReplay>,
+}
+
+/// One smaller fault list that was run.
+#[derive(Debug, Clone, Serialize)]
+struct CandidateReplay {
+    fault_indices: Vec<usize>,
+    same_failure: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1266,12 +1456,61 @@ struct MinimizeScenarioReport {
     per_replay_step_cap: Option<u64>,
     outcome: FaultMinimizeOutcome,
     minimized_scenario: Scenario,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    saved_to: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 enum MinimizeInput {
     ScenarioYaml(Scenario),
-    IncidentReplayPackageJson(IncidentReplayPackage),
+    IncidentReplayPackageJson(Box<FailurePackage>),
+}
+
+/// An incident replay package and the one key that frankenlab adds to it.
+/// Readers of the plain package ignore that key.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct FailurePackage {
+    #[serde(flatten)]
+    package: IncidentReplayPackage,
+    /// The recorded failure, as [`ScenarioRunner::failure_signature`] names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    failure_signature: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum PackageResult {
+    /// The recorded failure was replayed, and the smaller one confirmed.
+    VerifiedStillFailing,
+    /// A source ran, but the recorded failure was not confirmed.
+    NotReproduced,
+    /// The package holds nothing that the lab can run.
+    EvidenceRetainedNotExecuted,
+}
+
+impl PackageResult {
+    const fn text(self) -> &'static str {
+        match self {
+            Self::VerifiedStillFailing => "verified still failing",
+            Self::NotReproduced => "not reproduced",
+            Self::EvidenceRetainedNotExecuted => "evidence retained, not executed",
+        }
+    }
+}
+
+/// What the replays of a package made smaller.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "minimized_surface", rename_all = "snake_case")]
+enum PackageReplay {
+    Faults(FaultMinimizeOutcome),
+    Schedule(serde_json::Value),
+}
+
+/// What became of one source of a package.
+#[derive(Debug, Clone, Serialize)]
+struct PackageSourceUse {
+    source_id: String,
+    found: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1281,6 +1520,18 @@ struct MinimizeIncidentReplayPackageReport {
     minimized_surface: &'static str,
     package: String,
     package_id: String,
+    result: PackageResult,
+    detail: Option<String>,
+    recorded_failure_signature: Option<Vec<String>>,
+    replay: Option<PackageReplay>,
+    minimized_scenario: Option<Scenario>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    saved_to: Option<String>,
+    sources: Vec<PackageSourceUse>,
+    /// Recorded features that this binary was built without.
+    missing_feature_flags: Vec<String>,
+    /// The recorded command. It is never run.
+    command: String,
     per_replay_step_cap: Option<u64>,
     oracle: IncidentReplayOracle,
     config: IncidentReplayMinimizationConfig,
@@ -1313,8 +1564,8 @@ struct IncidentReplayPackageRequiredEvidence {
 }
 
 fn parse_minimize_input(path: &Path, raw: &str) -> Result<MinimizeInput, String> {
-    if let Ok(package) = serde_json::from_str::<IncidentReplayPackage>(raw) {
-        return Ok(MinimizeInput::IncidentReplayPackageJson(package));
+    if let Ok(package) = serde_json::from_str::<FailurePackage>(raw) {
+        return Ok(MinimizeInput::IncidentReplayPackageJson(Box::new(package)));
     }
 
     parse_scenario(path, raw).map(MinimizeInput::ScenarioYaml)
@@ -1354,84 +1605,133 @@ fn fault_indices_from_elements(elements: &[ScenarioElement]) -> Vec<usize> {
     indices
 }
 
+/// Finds a smaller fault list that fails exactly like the full one.
+///
+/// The full list runs twice first and must give the same failure both times,
+/// and the recorded one if there is a record. A smaller list counts only if its
+/// run gives the same signature: not another failure, and not one of two. The
+/// smallest one is run [`CONFIRMATIONS`] times more.
 fn minimize_fault_indices(
     fault_count: usize,
     max_replays: usize,
-    fails_with_fault_indices: impl FnMut(&[usize]) -> bool,
+    recorded: Option<&[String]>,
+    replay: impl FnMut(&[usize]) -> Result<Replay, String>,
 ) -> Result<FaultMinimizeOutcome, String> {
-    let mut full_indices: Vec<usize> = (0..fault_count).collect();
-    let fails = RefCell::new(fails_with_fault_indices);
-    if !(fails.borrow_mut())(&full_indices) {
-        return Err("scenario does not currently fail; minimization needs a failing input".into());
-    }
-
-    if fault_count == 0 {
-        return Ok(FaultMinimizeOutcome {
-            original_fault_count: 0,
-            minimized_fault_count: 0,
-            removed_fault_count: 0,
-            minimized_fault_indices: Vec::new(),
-            removed_fault_indices: Vec::new(),
-            reduction_ratio: 0.0,
-            replay_attempts: 1,
-            budget_exhausted: false,
-            verified_still_failing: true,
-        });
-    }
-
+    let replay = RefCell::new(replay);
     let replay_attempts = Cell::new(0usize);
+    let run = |indices: &[usize]| {
+        replay_attempts.set(replay_attempts.get() + 1);
+        (replay.borrow_mut())(indices)
+    };
+
+    let all: Vec<usize> = (0..fault_count).collect();
+    let original = run(&all)?;
+    require_failure(&original.signature, recorded)?;
+    let mut confirmed = run(&all)?;
+    if confirmed.signature != original.signature {
+        return Err(format!(
+            "the failure is not stable: the first replay gives {}, the second {}",
+            signature_text(&original.signature),
+            signature_text(&confirmed.signature)
+        ));
+    }
+
+    // The second run of the full list is the first one of the budget.
+    let candidates = RefCell::new(Vec::new());
     let budget_exhausted = Cell::new(false);
-    let elements = fault_elements(fault_count);
-    let checker = |subset: &[ScenarioElement]| {
-        if max_replays != 0 && replay_attempts.get() >= max_replays {
+    let same_failure = |elements: &[ScenarioElement]| {
+        let fault_indices = fault_indices_from_elements(elements);
+        if fault_indices.len() == fault_count {
+            return true;
+        }
+        // The search can come back to a list.
+        let known = candidates
+            .borrow()
+            .iter()
+            .find(|candidate: &&CandidateReplay| candidate.fault_indices == fault_indices)
+            .map(|candidate| candidate.same_failure);
+        if let Some(same_failure) = known {
+            return same_failure;
+        }
+        if max_replays != 0 && candidates.borrow().len() + 1 >= max_replays {
             budget_exhausted.set(true);
             return false;
         }
-        replay_attempts.set(replay_attempts.get() + 1);
-        let candidate = fault_indices_from_elements(subset);
-        (fails.borrow_mut())(&candidate)
+        let same_failure =
+            run(&fault_indices).is_ok_and(|found| found.signature == original.signature);
+        candidates.borrow_mut().push(CandidateReplay {
+            fault_indices,
+            same_failure,
+        });
+        same_failure
+    };
+    // The search itself always keeps one fault.
+    let (minimized_fault_indices, reduction_ratio) = if same_failure(&[]) {
+        (Vec::new(), if fault_count == 0 { 0.0 } else { 1.0 })
+    } else {
+        let report = TraceMinimizer::minimize_with_clock(
+            &fault_elements(fault_count),
+            same_failure,
+            &LogicalMinimizerClock::new(),
+        );
+        (
+            fault_indices_from_elements(&report.minimized_elements()),
+            report.reduction_ratio,
+        )
     };
 
-    let report =
-        TraceMinimizer::minimize_with_clock(&elements, checker, &LogicalMinimizerClock::new());
-
-    let minimized_fault_indices = fault_indices_from_elements(&report.minimized_elements());
-    let verified_still_failing = (fails.borrow_mut())(&minimized_fault_indices);
-    full_indices.retain(|index| !minimized_fault_indices.contains(index));
+    let removed_fault_indices: Vec<usize> = all
+        .into_iter()
+        .filter(|index| !minimized_fault_indices.contains(index))
+        .collect();
+    if !removed_fault_indices.is_empty() {
+        for _ in 0..CONFIRMATIONS {
+            confirmed = run(&minimized_fault_indices)?;
+            if confirmed.signature != original.signature {
+                return Err(format!(
+                    "the smaller scenario is not confirmed: it gives {}, the original {}",
+                    signature_text(&confirmed.signature),
+                    signature_text(&original.signature)
+                ));
+            }
+        }
+    }
 
     Ok(FaultMinimizeOutcome {
         original_fault_count: fault_count,
         minimized_fault_count: minimized_fault_indices.len(),
-        removed_fault_count: full_indices.len(),
+        removed_fault_count: removed_fault_indices.len(),
         minimized_fault_indices,
-        removed_fault_indices: full_indices,
-        reduction_ratio: report.reduction_ratio,
-        replay_attempts: replay_attempts.get() + 1,
+        removed_fault_indices,
+        reduction_ratio,
+        replay_attempts: replay_attempts.get(),
         budget_exhausted: budget_exhausted.get(),
-        verified_still_failing,
+        verified_still_failing: true,
+        confirmations: CONFIRMATIONS,
+        failure_signature: original.signature,
+        seed: confirmed.seed,
+        schedule_hash: confirmed.schedule_hash,
+        candidates: candidates.into_inner(),
     })
 }
 
 fn minimize_scenario_report(
     scenario_path: &Path,
     scenario: &Scenario,
+    recorded: Option<&[String]>,
     max_replays: usize,
     per_replay_step_cap: Option<u64>,
-    mut fails_with_scenario: impl FnMut(&Scenario) -> bool,
+    mut replay: impl FnMut(&Scenario) -> Result<Replay, String>,
 ) -> Result<MinimizeScenarioReport, String> {
-    let outcome = minimize_fault_indices(scenario.faults.len(), max_replays, |indices| {
+    let reduce = |indices: &[usize]| {
         let mut reduced = scenario_with_fault_indices(scenario, indices);
         apply_per_replay_step_cap(&mut reduced, per_replay_step_cap);
-        fails_with_scenario(&reduced)
-    })?;
-
-    if !outcome.verified_still_failing {
-        return Err("minimized scenario did not reproduce the original failure".into());
-    }
-
-    let mut minimized_scenario =
-        scenario_with_fault_indices(scenario, &outcome.minimized_fault_indices);
-    apply_per_replay_step_cap(&mut minimized_scenario, per_replay_step_cap);
+        reduced
+    };
+    let outcome =
+        minimize_fault_indices(scenario.faults.len(), max_replays, recorded, |indices| {
+            replay(&reduce(indices))
+        })?;
 
     Ok(MinimizeScenarioReport {
         schema_version: 1,
@@ -1440,9 +1740,49 @@ fn minimize_scenario_report(
         scenario: scenario_path.display().to_string(),
         scenario_id: scenario.id.clone(),
         per_replay_step_cap,
+        minimized_scenario: reduce(&outcome.minimized_fault_indices),
         outcome,
-        minimized_scenario,
+        saved_to: None,
     })
+}
+
+fn fault_outcome_lines(outcome: &FaultMinimizeOutcome) -> Vec<String> {
+    vec![
+        format!(
+            "Minimized faults: {} -> {} ({:.1}% reduction)",
+            outcome.original_fault_count,
+            outcome.minimized_fault_count,
+            outcome.reduction_ratio * 100.0
+        ),
+        format!("Kept fault indices: {:?}", outcome.minimized_fault_indices),
+        format!("Removed fault indices: {:?}", outcome.removed_fault_indices),
+        format!(
+            "Replay attempts: {}{}",
+            outcome.replay_attempts,
+            if outcome.budget_exhausted {
+                " (budget exhausted)"
+            } else {
+                ""
+            }
+        ),
+        format!("Failure: {}", signature_text(&outcome.failure_signature)),
+        format!(
+            "Seed: {}, schedule hash: {}",
+            outcome.seed, outcome.schedule_hash
+        ),
+    ]
+}
+
+/// Writes the smaller scenario where `--scenario-out` says.
+fn save_scenario(args: &MinimizeArgs, scenario: &Scenario) -> Result<Option<String>, String> {
+    let Some(path) = &args.scenario_out else {
+        return Ok(None);
+    };
+    let json = scenario
+        .to_json()
+        .map_err(|error| format!("Cannot encode the scenario: {error}"))?;
+    write_new_file(path, json.as_bytes())?;
+    Ok(Some(path.display().to_string()))
 }
 
 fn incident_replay_step_budget(max_replays: usize) -> usize {
@@ -1453,49 +1793,306 @@ fn incident_replay_step_budget(max_replays: usize) -> usize {
     }
 }
 
-fn crashpack_replay_oracle(package: &IncidentReplayPackage) -> IncidentReplayOracle {
-    let crashpack_fingerprint = package
-        .sources
-        .iter()
-        .find(|source| source.role == IncidentReplaySourceRole::CrashPack)
-        .and_then(|source| source.trace_fingerprint.clone())
-        .or_else(|| package.canonicalization.trace_fingerprints.first().cloned());
+/// What the lab can run of a package.
+#[derive(Default)]
+struct PackageSources {
+    scenario: Option<Scenario>,
+    schedule: Option<ScenarioScheduleArtifact>,
+    replayed_roles: Vec<IncidentReplaySourceRole>,
+    uses: Vec<PackageSourceUse>,
+}
 
-    IncidentReplayOracle {
-        kind: IncidentOracleKind::Panic,
-        expected_signal: "crashpack_replay_source_preserved".to_string(),
-        stable: true,
-        required_source_roles: vec![IncidentReplaySourceRole::CrashPack],
-        required_trace_fingerprint: crashpack_fingerprint,
+impl PackageSources {
+    /// Reads the sources beside the package. A source that is missing, changed
+    /// or of another kind is kept as evidence, with the reason.
+    fn load(args: &MinimizeArgs, package: &IncidentReplayPackage) -> Result<Self, String> {
+        let limits = args.schedule_decode_limits()?;
+        let folder = args.scenario.parent().unwrap_or_else(|| Path::new(""));
+        let mut sources = Self::default();
+        for source in &package.sources {
+            let found = match read_package_source(folder, source) {
+                Ok(bytes) => sources.take(source.role, &bytes, limits),
+                Err(reason) => reason,
+            };
+            sources.uses.push(PackageSourceUse {
+                source_id: source.source_id.clone(),
+                found,
+            });
+        }
+        Ok(sources)
+    }
+
+    fn take(
+        &mut self,
+        role: IncidentReplaySourceRole,
+        bytes: &[u8],
+        limits: ForcedScheduleDecodeLimits,
+    ) -> String {
+        let no_schedule = match ScenarioScheduleArtifact::from_canonical_bytes(bytes, limits) {
+            Ok(_) if self.schedule.is_some() => return "a second schedule, not used".to_string(),
+            Ok(schedule) => {
+                self.schedule = Some(schedule);
+                self.replayed_roles.push(role);
+                return "saved schedule".to_string();
+            }
+            Err(error) => error,
+        };
+        let scenario = std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|text| serde_yaml::from_str::<Scenario>(text).ok())
+            .filter(|scenario| scenario.validate().is_empty());
+        match scenario {
+            None => format!("no valid scenario, and no saved schedule: {no_schedule}"),
+            Some(_) if self.scenario.is_some() => "a second scenario, not used".to_string(),
+            Some(scenario) => {
+                self.scenario = Some(scenario);
+                self.replayed_roles.push(role);
+                "scenario".to_string()
+            }
+        }
+    }
+}
+
+fn read_package_source(folder: &Path, source: &IncidentReplaySource) -> Result<Vec<u8>, String> {
+    const MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+    let path = source.artifact_path.as_deref().ok_or("no file recorded")?;
+    if !Path::new(path)
+        .components()
+        .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
+    {
+        return Err("path leaves the folder of the package".to_string());
+    }
+    let path = folder.join(path);
+    let metadata = fs::metadata(&path).map_err(|error| format!("file not read: {error}"))?;
+    if !metadata.is_file() || metadata.len() > MAX_BYTES {
+        return Err("not a regular file of at most 64 MiB".to_string());
+    }
+    let bytes = fs::read(&path).map_err(|error| format!("file not read: {error}"))?;
+    if incident_content_hash(&bytes) != source.content_hash {
+        return Err("content differs from content_hash".to_string());
+    }
+    Ok(bytes)
+}
+
+/// A package's failure after it was replayed, made smaller and confirmed.
+struct ConfirmedFailure {
+    signature: Vec<String>,
+    replay: PackageReplay,
+    minimized_scenario: Option<Scenario>,
+    reproducer: Option<ScheduleReproducer>,
+}
+
+/// Without a record, the failure of the first replay counts as the original.
+fn minimize_package_failure(
+    args: &MinimizeArgs,
+    scenario: &Scenario,
+    schedule: Option<&ScenarioScheduleArtifact>,
+    recorded: Option<&[String]>,
+) -> Result<ConfirmedFailure, String> {
+    let Some(schedule) = schedule else {
+        let report = minimize_scenario_report(
+            &args.scenario,
+            scenario,
+            recorded,
+            args.max_replays,
+            args.timeout_steps,
+            replay_scenario,
+        )?;
+        return Ok(ConfirmedFailure {
+            signature: report.outcome.failure_signature.clone(),
+            replay: PackageReplay::Faults(report.outcome),
+            minimized_scenario: Some(report.minimized_scenario),
+            reproducer: None,
+        });
+    };
+    let limits = args.schedule_decode_limits()?;
+    let original = replay_schedule(
+        scenario,
+        schedule,
+        limits.max_dispatches,
+        args.schedule_work(),
+    )?;
+    require_failure(&original.signature, recorded)?;
+    let (report, last) = shrink_schedule(args, scenario, schedule)?;
+    Ok(ConfirmedFailure {
+        replay: PackageReplay::Schedule(schedule_minimize_json(&report, &last)),
+        signature: last.signature,
+        minimized_scenario: None,
+        reproducer: Some(report.reproducer),
+    })
+}
+
+/// The class of a failure. One without a class of its own is a protocol error.
+fn incident_oracle_kind(signature: &[String]) -> IncidentOracleKind {
+    let named = |part: &str| signature.iter().any(|name| name.contains(part));
+    if named("panic") {
+        IncidentOracleKind::Panic
+    } else if named("obligation") {
+        IncidentOracleKind::ObligationLeak
+    } else if named("cancellation") {
+        IncidentOracleKind::CancellationLeak
+    } else if named("quiescen") || named("task") {
+        IncidentOracleKind::QuiescenceViolation
+    } else {
+        IncidentOracleKind::ProtocolError
     }
 }
 
 fn minimize_incident_replay_package_report(
-    package_path: &Path,
-    package: &IncidentReplayPackage,
-    max_replays: usize,
-    per_replay_step_cap: Option<u64>,
-) -> MinimizeIncidentReplayPackageReport {
-    let oracle = crashpack_replay_oracle(package);
+    args: &MinimizeArgs,
+    failure: &FailurePackage,
+) -> Result<
+    (
+        MinimizeIncidentReplayPackageReport,
+        Option<ScheduleReproducer>,
+    ),
+    String,
+> {
+    let package = &failure.package;
+    let recorded = failure.failure_signature.as_deref();
+    let PackageSources {
+        scenario,
+        schedule,
+        replayed_roles,
+        uses,
+    } = PackageSources::load(args, package)?;
+    if schedule.is_none() {
+        args.refuse_schedule_options()?;
+    } else if args.scenario_out.is_some() {
+        return Err(
+            "--scenario-out has no effect on a package with a saved schedule; use --reproducer-out"
+                .to_string(),
+        );
+    }
+
+    let confirmed = match (scenario, &schedule) {
+        (Some(mut scenario), schedule) => {
+            if let Some(seed) = package.determinism.seed {
+                scenario.lab.seed = seed;
+            }
+            minimize_package_failure(args, &scenario, schedule.as_ref(), recorded)
+                .map_err(|reason| (PackageResult::NotReproduced, reason))
+        }
+        (None, Some(_)) => Err((
+            PackageResult::EvidenceRetainedNotExecuted,
+            "the package holds a saved schedule, but not its scenario".to_string(),
+        )),
+        (None, None) => Err((
+            PackageResult::EvidenceRetainedNotExecuted,
+            "the package holds no scenario that the lab can run".to_string(),
+        )),
+    };
+    let (result, detail, confirmed) = match confirmed {
+        Ok(confirmed) => (
+            PackageResult::VerifiedStillFailing,
+            recorded.is_none().then(|| {
+                "the package records no failure; the first replay's counts as the original"
+                    .to_string()
+            }),
+            Some(confirmed),
+        ),
+        Err((result, reason)) => (result, Some(reason), None),
+    };
+
+    let signature = confirmed
+        .as_ref()
+        .map_or(&[][..], |found| found.signature.as_slice());
+    let oracle = IncidentReplayOracle {
+        kind: incident_oracle_kind(signature),
+        expected_signal: confirmed.as_ref().map_or_else(
+            || "no confirmed replay".to_string(),
+            |found| signature_text(&found.signature),
+        ),
+        // Only a failure that fresh runs have confirmed may justify a removal.
+        stable: confirmed.is_some(),
+        required_source_roles: if confirmed.is_some() {
+            replayed_roles
+        } else {
+            Vec::new()
+        },
+        required_trace_fingerprint: None,
+    };
     let config = IncidentReplayMinimizationConfig {
-        step_budget: incident_replay_step_budget(max_replays),
-        shrink_feature_flags: true,
+        step_budget: incident_replay_step_budget(args.max_replays),
+        // A replay runs with the features of this binary, so it cannot show
+        // that a recorded one is not needed.
+        shrink_feature_flags: false,
     };
     let outcome = minimize_incident_replay_package(package, oracle.clone(), config);
-    let verification = verify_incident_replay_package_repro(&oracle, &outcome);
+    let mut verification = verify_incident_replay_package_repro(&oracle, &outcome);
+    let (replay, minimized_scenario, reproducer) = match confirmed {
+        Some(found) => (
+            Some(found.replay),
+            found.minimized_scenario,
+            found.reproducer,
+        ),
+        None => (None, None, None),
+    };
+    if let Some(PackageReplay::Faults(faults)) = &replay {
+        verification.budget_exhausted |= faults.budget_exhausted;
+    }
+    let compiled = compiled_feature_flags();
 
-    MinimizeIncidentReplayPackageReport {
+    let report = MinimizeIncidentReplayPackageReport {
         schema_version: 1,
         input_kind: "incident_replay_package_json",
         minimized_surface: "replay_package_sources",
-        package: package_path.display().to_string(),
+        package: args.scenario.display().to_string(),
         package_id: package.package_id.clone(),
-        per_replay_step_cap,
+        result,
+        detail,
+        recorded_failure_signature: failure.failure_signature.clone(),
+        replay,
+        minimized_scenario,
+        saved_to: None,
+        sources: uses,
+        missing_feature_flags: package
+            .determinism
+            .feature_flags
+            .iter()
+            .filter(|flag| !compiled.contains(&flag.as_str()))
+            .cloned()
+            .collect(),
+        command: command_text(&package.command),
+        per_replay_step_cap: args.timeout_steps,
         oracle,
         config,
         verification,
         outcome,
-    }
+    };
+    Ok((report, reproducer))
+}
+
+/// A command as one line for a shell. It comes from a file, so a word with
+/// anything special in it is quoted, and control characters show as escapes.
+fn command_text(command: &IncidentCommand) -> String {
+    let word = |text: &str| {
+        let plain = |c: char| c.is_ascii_alphanumeric() || "-_./:=,+@%".contains(c);
+        if !text.is_empty() && text.chars().all(plain) {
+            return text.to_string();
+        }
+        let mut shown = String::from("'");
+        for c in text.chars() {
+            if c.is_control() {
+                shown.extend(c.escape_default());
+            } else if c == '\'' {
+                shown.push_str(r"'\''");
+            } else {
+                shown.push(c);
+            }
+        }
+        shown.push('\'');
+        shown
+    };
+    let env = command
+        .env
+        .iter()
+        .map(|var| format!("{}={}", word(&var.key), word(&var.value)));
+    let args = std::iter::once(&command.program).chain(&command.args);
+    env.chain(args.map(|arg| word(arg)))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn verify_incident_replay_package_repro(
@@ -1577,6 +2174,15 @@ fn format_incident_minimize_result(report: &MinimizeIncidentReplayPackageReport)
             "Incident replay package: {} [{}]",
             report.package_id, verdict
         ),
+        format!(
+            "Result: {}{}",
+            report.result.text(),
+            report
+                .detail
+                .as_ref()
+                .map(|detail| format!(" ({detail})"))
+                .unwrap_or_default()
+        ),
         format!("Shrink steps: {}", report.outcome.steps.len()),
         format!(
             "Emitted repro: {}",
@@ -1647,22 +2253,116 @@ fn format_incident_minimize_result(report: &MinimizeIncidentReplayPackageReport)
         }
     }
 
+    match &report.replay {
+        Some(PackageReplay::Faults(faults)) => lines.extend(fault_outcome_lines(faults)),
+        Some(PackageReplay::Schedule(schedule)) => lines.push(format!(
+            "Minimized schedule: {} -> {} dispatches, {}",
+            schedule["original_dispatches"],
+            schedule["retained_dispatches"],
+            report.oracle.expected_signal
+        )),
+        None => {}
+    }
+    for source in &report.sources {
+        lines.push(format!(
+            "Source {}: {}",
+            source.source_id.escape_debug(),
+            source.found
+        ));
+    }
+    if !report.missing_feature_flags.is_empty() {
+        lines.push(format!(
+            "Recorded features that this binary lacks: {}",
+            report.missing_feature_flags.join(", ")
+        ));
+    }
+    if let Some(path) = &report.saved_to {
+        lines.push(format!("Saved to: {path}"));
+    }
+    lines.push(format!("Recorded command (not run): {}", report.command));
+
     lines.join("\n")
 }
 
 #[allow(clippy::needless_pass_by_value)]
 fn cmd_minimize(args: MinimizeArgs, json: bool) -> Result<(), String> {
+    for output in [&args.scenario_out, &args.reproducer_out]
+        .into_iter()
+        .flatten()
+    {
+        require_new_output(output)?;
+    }
     if let Some(path) = &args.schedule {
         let scenario = load_scenario(&args.scenario, args.resolve_includes)?;
         return cmd_minimize_schedule(&args, json, &scenario, path);
     }
     let input = load_minimize_input(&args.scenario, args.resolve_includes)?;
     match input {
-        MinimizeInput::ScenarioYaml(scenario) => cmd_minimize_scenario(&args, json, &scenario),
+        MinimizeInput::ScenarioYaml(scenario) => {
+            args.refuse_schedule_options()?;
+            cmd_minimize_scenario(&args, json, &scenario)
+        }
         MinimizeInput::IncidentReplayPackageJson(package) => {
             cmd_minimize_incident_replay_package(&args, json, &package)
         }
     }
+}
+
+/// Shrinks a saved schedule and then replays the recipe it saved: signature
+/// and schedule hash are those of that last run.
+fn shrink_schedule(
+    args: &MinimizeArgs,
+    scenario: &Scenario,
+    artifact: &ScenarioScheduleArtifact,
+) -> Result<(ScenarioScheduleMinimizationReport, Replay), String> {
+    let limits = args.schedule_decode_limits()?;
+    let dispatches = limits.max_dispatches;
+    let max_work = args.schedule_work();
+    let max_total_work = match args.max_total_work {
+        Some(work) => work,
+        None => u64::try_from(args.max_replays)
+            .ok()
+            .and_then(|attempts| attempts.checked_mul(max_work))
+            .ok_or_else(|| "Schedule minimization work budget overflow".to_string())?,
+    };
+    let report = ScenarioRunner::minimize_schedule_artifact(
+        scenario,
+        artifact,
+        ScheduleMinimizerLimits {
+            max_source_dispatches: dispatches,
+            max_attempts: args.max_replays,
+            max_work_per_attempt: max_work,
+            max_total_work,
+            confirmations: args.confirmations.unwrap_or(CONFIRMATIONS),
+        },
+        schedule_reproducer_limits(limits.max_encoded_bytes, dispatches),
+    )
+    .map_err(|error| error.to_string())?;
+    let last = ScenarioRunner::replay_schedule_reproducer(
+        scenario,
+        &report.reproducer,
+        ForcedScheduleCandidateLimits::new(dispatches, dispatches, max_work),
+    )
+    .map_err(|error| error.to_string())?;
+    let lab = &last.execution.lab;
+    let replay = Replay {
+        signature: ScenarioRunner::failure_signature(scenario, lab, &last.oracle_report),
+        seed: artifact.schedule().seed(),
+        schedule_hash: lab.trace_certificate.schedule_hash,
+        trace_fingerprint: lab.trace_fingerprint,
+    };
+    Ok((report, replay))
+}
+
+fn schedule_minimize_json(
+    report: &ScenarioScheduleMinimizationReport,
+    last: &Replay,
+) -> serde_json::Value {
+    let mut result = report.to_json();
+    result["seed"] = serde_json::json!(last.seed);
+    result["schedule_hash"] = serde_json::json!(last.schedule_hash);
+    result["failure_signature"] = serde_json::json!(last.signature);
+    result
 }
 
 fn cmd_minimize_schedule(
@@ -1675,49 +2375,16 @@ fn cmd_minimize_schedule(
         .reproducer_out
         .as_ref()
         .ok_or_else(|| "--schedule requires --reproducer-out".to_string())?;
-    if output.try_exists().map_err(|error| {
-        format!("Cannot inspect reproducer output {}: {error}", output.display())
-    })? {
-        return Err(format!(
-            "Reproducer output {} already exists; choose a new path",
-            output.display()
-        ));
-    }
-    let bytes = schedule_byte_limit(args.schedule_max_bytes)?;
-    let dispatches = args.max_dispatches.unwrap_or(4096);
-    let max_work = args.timeout_steps.unwrap_or(100_000);
-    let max_total_work = match args.max_total_work {
-        Some(work) => work,
-        None => u64::try_from(args.max_replays)
-            .ok()
-            .and_then(|attempts| attempts.checked_mul(max_work))
-            .ok_or_else(|| "Schedule minimization work budget overflow".to_string())?,
-    };
-    let artifact = read_schedule_artifact(
-        source,
-        ForcedScheduleDecodeLimits::new(bytes, dispatches, bytes),
-    )?;
-    let report = ScenarioRunner::minimize_schedule_artifact(
-        scenario,
-        &artifact,
-        ScheduleMinimizerLimits {
-            max_source_dispatches: dispatches,
-            max_attempts: args.max_replays,
-            max_work_per_attempt: max_work,
-            max_total_work,
-            confirmations: args.confirmations.unwrap_or(2),
-        },
-        schedule_reproducer_limits(bytes, dispatches),
-    )
-    .map_err(|error| error.to_string())?;
+    let limits = args.schedule_decode_limits()?;
+    let artifact = read_schedule_artifact(source, limits)?;
+    let (report, last) = shrink_schedule(args, scenario, &artifact)?;
     // Only a freshly confirmed result reaches this write. create_new also
     // protects against an output appearing after the early path check.
-    write_schedule_reproducer(output, &report.reproducer, bytes)?;
+    write_schedule_reproducer(output, &report.reproducer, limits.max_encoded_bytes)?;
     if json {
-        let mut result = report.to_json();
+        let mut result = schedule_minimize_json(&report, &last);
         result["scenario"] = serde_json::json!(args.scenario.display().to_string());
         result["scenario_id"] = serde_json::json!(scenario.id);
-        result["seed"] = serde_json::json!(artifact.schedule().seed());
         result["schedule"] = serde_json::json!(source.display().to_string());
         result["reproducer"] = serde_json::json!(output.display().to_string());
         println!("{}", pretty_json_or(&result, "{}"));
@@ -1733,6 +2400,8 @@ fn cmd_minimize_schedule(
             report.minimized.stats().attempts,
             report.minimized.stats().charged_work,
         );
+        println!("Failure: {}", signature_text(&last.signature));
+        println!("Seed: {}, schedule hash: {}", last.seed, last.schedule_hash);
         println!(
             "Verified still failing: yes ({} fresh candidate confirmations)",
             report.minimized.confirmations(),
@@ -1747,44 +2416,32 @@ fn cmd_minimize_scenario(
     json: bool,
     scenario: &Scenario,
 ) -> Result<(), String> {
-    let report = minimize_scenario_report(
+    let mut report = minimize_scenario_report(
         &args.scenario,
         scenario,
+        None,
         args.max_replays,
         args.timeout_steps,
-        |candidate| ScenarioRunner::run(candidate).is_ok_and(|result| !result.passed()),
+        replay_scenario,
     )?;
+    report.saved_to = save_scenario(args, &report.minimized_scenario)?;
 
     if json {
         println!("{}", pretty_json_or(&report, "{}"));
     } else {
-        println!(
-            "Minimized faults: {} -> {} ({:.1}% reduction)",
-            report.outcome.original_fault_count,
-            report.outcome.minimized_fault_count,
-            report.outcome.reduction_ratio * 100.0
-        );
-        println!(
-            "Kept fault indices: {:?}",
-            report.outcome.minimized_fault_indices
-        );
-        println!(
-            "Removed fault indices: {:?}",
-            report.outcome.removed_fault_indices
-        );
-        println!(
-            "Replay attempts: {}{}",
-            report.outcome.replay_attempts,
-            if report.outcome.budget_exhausted {
-                " (budget exhausted)"
-            } else {
-                ""
-            }
-        );
+        for line in fault_outcome_lines(&report.outcome) {
+            println!("{line}");
+        }
         if let Some(cap) = report.per_replay_step_cap {
             println!("Per-rerun step cap: {cap}");
         }
-        println!("Verified still failing: yes");
+        println!(
+            "Verified still failing: yes ({} fresh runs gave this failure)",
+            report.outcome.confirmations
+        );
+        if let Some(path) = &report.saved_to {
+            println!("Saved to: {path}");
+        }
     }
 
     Ok(())
@@ -1793,14 +2450,17 @@ fn cmd_minimize_scenario(
 fn cmd_minimize_incident_replay_package(
     args: &MinimizeArgs,
     json: bool,
-    package: &IncidentReplayPackage,
+    package: &FailurePackage,
 ) -> Result<(), String> {
-    let report = minimize_incident_replay_package_report(
-        &args.scenario,
-        package,
-        args.max_replays,
-        args.timeout_steps,
-    );
+    let (mut report, reproducer) = minimize_incident_replay_package_report(args, package)?;
+    if let Some(scenario) = &report.minimized_scenario {
+        report.saved_to = save_scenario(args, scenario)?;
+    }
+    if let (Some(path), Some(reproducer)) = (&args.reproducer_out, &reproducer) {
+        let bytes = args.schedule_decode_limits()?.max_encoded_bytes;
+        write_schedule_reproducer(path, reproducer, bytes)?;
+        report.saved_to = Some(path.display().to_string());
+    }
 
     if json {
         println!("{}", pretty_json_or(&report, "{}"));
@@ -1808,14 +2468,311 @@ fn cmd_minimize_incident_replay_package(
         println!("{}", format_incident_minimize_result(&report));
     }
 
-    if report.outcome.has_repro() {
+    if report.result == PackageResult::VerifiedStillFailing {
         Ok(())
     } else {
         Err(format!(
-            "Incident replay package minimization did not emit a repro: {}",
-            incident_verdict_tag(report.outcome.verdict)
+            "Package {}: {}",
+            report.result.text(),
+            report.detail.unwrap_or_default()
         ))
     }
+}
+
+// ---------------------------------------------------------------------------
+// Package
+// ---------------------------------------------------------------------------
+
+/// What a package needs of a crashpack. The library type can only be written.
+#[derive(Debug, Deserialize)]
+struct CrashPackFile {
+    manifest: CrashPackManifest,
+    #[serde(default)]
+    replay: Option<ReplayCommand>,
+}
+
+/// One file that goes beside `package.json`, and is a source of the package.
+struct PackageFile {
+    name: &'static str,
+    kind: IncidentSourceKind,
+    payload: Vec<u8>,
+    trace_fingerprint: u64,
+}
+
+fn package_command(program: &str, args: &[&str]) -> IncidentCommand {
+    IncidentCommand {
+        program: program.to_string(),
+        args: args.iter().map(ToString::to_string).collect(),
+        env: Vec::new(),
+        working_dir: ".".to_string(),
+    }
+}
+
+/// The triple that this binary was built for, as far as `cfg!` tells.
+fn target_triple() -> String {
+    let arch = std::env::consts::ARCH;
+    let env = if cfg!(target_env = "msvc") {
+        "msvc"
+    } else if cfg!(target_env = "musl") {
+        "musl"
+    } else {
+        "gnu"
+    };
+    match std::env::consts::OS {
+        "linux" => format!("{arch}-unknown-linux-{env}"),
+        "macos" => format!("{arch}-apple-darwin"),
+        "windows" => format!("{arch}-pc-windows-{env}"),
+        os => format!("{arch}-unknown-{os}"),
+    }
+}
+
+fn package_config_hash(config_hash: u64) -> String {
+    incident_content_hash(format!("lab-config:{config_hash:016x}").as_bytes())
+}
+
+/// Builds the package through the incident importer, which checks paths,
+/// hashes, sizes and secret-like text.
+fn new_package(
+    id: &str,
+    files: &[PackageFile],
+    command: IncidentCommand,
+    determinism: IncidentDeterminism,
+    captured_commit: Option<String>,
+) -> Result<IncidentReplayPackage, String> {
+    let source = |file: &PackageFile| IncidentSource {
+        source_id: file.name.to_string(),
+        kind: file.kind.clone(),
+        artifact_path: Some(file.name.to_string()),
+        content_hash: incident_content_hash(&file.payload),
+        content_bytes: u64::try_from(file.payload.len()).unwrap_or(u64::MAX),
+        redaction_status: IncidentRedactionStatus::NotRequired,
+        payload_snippet: None,
+        metadata: BTreeMap::from([(
+            "trace_fingerprint".to_string(),
+            serde_json::json!(format!("{:016x}", file.trace_fingerprint)),
+        )]),
+    };
+    let report = IncidentBundle {
+        schema_version: INCIDENT_BUNDLE_SCHEMA_VERSION,
+        bundle_id: id.to_string(),
+        sources: files.iter().map(source).collect(),
+        command,
+        determinism,
+        privacy: IncidentPrivacy {
+            classification: IncidentPrivacyClass::Internal,
+            redaction_status: IncidentRedactionStatus::NotRequired,
+            redaction_policy_id: "none".to_string(),
+        },
+        provenance: IncidentProvenance {
+            capture_id: id.to_string(),
+            origin: "frankenlab package".to_string(),
+            reporter: format!("frankenlab {}", env!("CARGO_PKG_VERSION")),
+            captured_commit,
+            related_bead_id: None,
+        },
+        metadata: BTreeMap::new(),
+    }
+    .import_replay_package();
+    report.package.ok_or_else(|| {
+        let reasons: Vec<_> = report
+            .blocked_reasons
+            .iter()
+            .map(|reason| format!("  - {}: {}", reason.field, reason.message))
+            .collect();
+        format!("The package was refused:\n{}", reasons.join("\n"))
+    })
+}
+
+/// Runs the scenario, or replays its saved schedule, and records the failure.
+fn scenario_package(
+    args: &PackageArgs,
+    raw: Vec<u8>,
+) -> Result<(FailurePackage, Vec<PackageFile>), String> {
+    let (mut scenario, name, payload) = if args.resolve_includes {
+        let scenario = load_scenario(&args.input, true)?;
+        let json = scenario
+            .to_json()
+            .map_err(|error| format!("Cannot encode the composed scenario: {error}"))?;
+        (scenario, "scenario.json", json.into_bytes())
+    } else {
+        let yaml = std::str::from_utf8(&raw)
+            .map_err(|error| format!("Failed to read {}: {error}", args.input.display()))?;
+        (parse_scenario(&args.input, yaml)?, "scenario.yaml", raw)
+    };
+    let schedule = match &args.schedule {
+        Some(path) => {
+            let bytes = read_schedule_bytes(path, schedule_byte_limit(None)?)?;
+            let limits = ForcedScheduleDecodeLimits::new(bytes.len(), usize::MAX, usize::MAX);
+            let artifact = ScenarioScheduleArtifact::from_canonical_bytes(&bytes, limits)
+                .map_err(|error| format!("Invalid schedule {}: {error}", path.display()))?;
+            Some((bytes, artifact))
+        }
+        None => None,
+    };
+    let seed = schedule
+        .as_ref()
+        .map(|(_, artifact)| artifact.schedule().seed())
+        .or(args.seed);
+    scenario.lab.seed = seed.unwrap_or(scenario.lab.seed);
+
+    let failure = match &schedule {
+        Some((_, artifact)) => replay_schedule(&scenario, artifact, usize::MAX, 100_000)?,
+        None => replay_scenario(&scenario)?,
+    };
+    if failure.signature.is_empty() {
+        return Err(format!(
+            "Scenario {} passes at seed {}; a package needs a run that fails",
+            scenario.id, failure.seed
+        ));
+    }
+
+    let mut files = vec![PackageFile {
+        name,
+        kind: IncidentSourceKind::ReproNotes,
+        payload,
+        trace_fingerprint: failure.trace_fingerprint,
+    }];
+    let command = if let Some((bytes, _)) = schedule {
+        files.push(PackageFile {
+            name: "scenario.schedule",
+            kind: IncidentSourceKind::TraceLog,
+            payload: bytes,
+            trace_fingerprint: failure.trace_fingerprint,
+        });
+        package_command(
+            "frankenlab",
+            &["replay", name, "--schedule", "scenario.schedule"],
+        )
+    } else {
+        let seed = failure.seed.to_string();
+        package_command("frankenlab", &["run", name, "--seed", &seed])
+    };
+    let config = LabConfigSummary::from_config(&scenario.to_lab_config());
+    let determinism = IncidentDeterminism {
+        seed: Some(failure.seed),
+        schedule_seed: None,
+        virtual_time_nanos: None,
+        config_hash: package_config_hash(config.config_hash()),
+        feature_flags: compiled_feature_flags()
+            .into_iter()
+            .map(ToString::to_string)
+            .collect(),
+        target_triple: target_triple(),
+    };
+    let package = new_package(&scenario.id, &files, command, determinism, None)?;
+    Ok((
+        FailurePackage {
+            package,
+            failure_signature: Some(failure.signature),
+        },
+        files,
+    ))
+}
+
+/// Keeps a crashpack as evidence. It names its program only by a command.
+fn crashpack_package(
+    raw: Vec<u8>,
+    pack: CrashPackFile,
+) -> Result<(FailurePackage, Vec<PackageFile>), String> {
+    pack.manifest
+        .validate()
+        .map_err(|error| format!("Crashpack not readable: {error}"))?;
+    let config = pack.manifest.config;
+    let replay = pack
+        .replay
+        .unwrap_or_else(|| ReplayCommand::from_config(&config));
+    let command = IncidentCommand {
+        program: replay.program,
+        args: replay.args,
+        env: replay
+            .env
+            .into_iter()
+            .map(|var| IncidentEnvVar {
+                key: var.key,
+                value: var.value,
+            })
+            .collect(),
+        working_dir: ".".to_string(),
+    };
+    let determinism = IncidentDeterminism {
+        seed: Some(config.seed),
+        schedule_seed: None,
+        virtual_time_nanos: None,
+        config_hash: package_config_hash(config.config_hash),
+        // A crashpack records neither the features nor the target of its build.
+        feature_flags: Vec::new(),
+        target_triple: "unknown".to_string(),
+    };
+    let files = vec![PackageFile {
+        name: "crashpack.json",
+        kind: IncidentSourceKind::CrashPack,
+        payload: raw,
+        trace_fingerprint: pack.manifest.fingerprint,
+    }];
+    let id = format!("crashpack-{:016x}", pack.manifest.fingerprint);
+    let package = new_package(&id, &files, command, determinism, config.commit_hash)?;
+    Ok((
+        FailurePackage {
+            package,
+            failure_signature: None,
+        },
+        files,
+    ))
+}
+
+#[allow(clippy::needless_pass_by_value)]
+fn cmd_package(args: PackageArgs, json: bool) -> Result<(), String> {
+    let raw = fs::read(&args.input)
+        .map_err(|error| format!("Failed to read {}: {error}", args.input.display()))?;
+    let (package, files) = if let Ok(pack) = serde_json::from_slice::<CrashPackFile>(&raw) {
+        if args.seed.is_some() || args.schedule.is_some() || args.resolve_includes {
+            return Err(
+                "--seed, --schedule and --resolve-includes need a scenario, not a crashpack"
+                    .to_string(),
+            );
+        }
+        crashpack_package(raw, pack)?
+    } else {
+        scenario_package(&args, raw)?
+    };
+
+    let output = args.out.join("package.json");
+    let text = serde_json::to_string_pretty(&package)
+        .map_err(|error| format!("Cannot encode the package: {error}"))?;
+    fs::create_dir_all(&args.out)
+        .map_err(|error| format!("Cannot create {}: {error}", args.out.display()))?;
+    require_new_output(&output)?;
+    for file in &files {
+        require_new_output(&args.out.join(file.name))?;
+    }
+    for file in &files {
+        write_new_file(&args.out.join(file.name), &file.payload)?;
+    }
+    // The package comes last: a folder without it is not one.
+    write_new_file(&output, text.as_bytes())?;
+
+    let command = command_text(&package.package.command);
+    if json {
+        let report = serde_json::json!({
+            "package": output.display().to_string(),
+            "package_id": package.package.package_id,
+            "failure_signature": package.failure_signature,
+            "seed": package.package.determinism.seed,
+            "sources": files.iter().map(|file| file.name).collect::<Vec<_>>(),
+            "command": command,
+        });
+        println!("{}", pretty_json_or(&report, "{}"));
+    } else {
+        println!("Package: {}", output.display());
+        println!("Command: {command}");
+        if let Some(signature) = &package.failure_signature {
+            println!("Failure: {}", signature_text(signature));
+            println!("Next: frankenlab minimize {}", output.display());
+        } else {
+            println!("Failure: not replayed; a crashpack does not hold its program");
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1852,7 +2809,7 @@ fn cmd_demo(args: DemoArgs, json: bool) -> Result<(), String> {
             demo_explore(&scenarios_dir, json)?;
 
             println!("\n=== Demo complete! ===");
-            println!("All scenarios passed validation, execution, and seed exploration.");
+            println!("Every scenario is valid and gave the result it is expected to give.");
         }
     }
 
@@ -1915,60 +2872,84 @@ fn demo_validate_all(dir: &Path, json: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// The result that a scenario must give in the demo.
+fn expected_result(scenario: &Scenario) -> &str {
+    scenario
+        .metadata
+        .get("expect")
+        .map_or("pass", String::as_str)
+}
+
+/// Runs every scenario, and fails at the end if one of them did not give the
+/// result that its file expects.
 fn demo_run_scenarios(dir: &Path, json: bool) -> Result<(), String> {
     let yamls = collect_yaml_files(dir)?;
+    if yamls.is_empty() {
+        return Err(format!("No YAML scenarios found in {}", dir.display()));
+    }
+    let mut unexpected = Vec::new();
 
     for path in &yamls {
         let name = path.file_stem().unwrap_or_default().to_string_lossy();
         println!("--- {name} ---");
-
-        let result = cmd_run(
-            RunArgs {
-                scenario: path.clone(),
-                resolve_includes: false,
-                seed: None,
-            },
-            json,
-        );
-
-        match result {
-            Ok(()) => println!(),
+        match demo_run_scenario(path, json) {
+            Ok(found) => println!("  Result: {found}, as expected\n"),
             Err(e) => {
-                // Failures during demo are reported but don't stop the pipeline
-                println!("  (expected failure: {e})\n");
+                println!("  UNEXPECTED: {e}\n");
+                unexpected.push(name.into_owned());
             }
         }
     }
 
-    Ok(())
+    if unexpected.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "{} of {} scenarios did not give the expected result: {}",
+        unexpected.len(),
+        yamls.len(),
+        unexpected.join(", ")
+    ))
+}
+
+fn demo_run_scenario(path: &Path, json: bool) -> Result<String, String> {
+    let scenario = load_scenario(path, false)?;
+    let result = ScenarioRunner::run(&scenario).map_err(runner_error_message)?;
+    let bindings = ScenarioRunner::participant_bindings(&scenario);
+    println!("{}", format_run_result(&result, &bindings, json));
+
+    let found = signature_text(&run_signature(&scenario, &result));
+    let expected = expected_result(&scenario);
+    if found == expected {
+        return Ok(found);
+    }
+    // A JSON string is also a quoted YAML string.
+    let line = serde_json::json!({ "expect": found });
+    Err(format!(
+        "expected {expected}, found {found}\n  If {found} is right, put this into {}: metadata: {line}",
+        path.display()
+    ))
 }
 
 fn demo_explore(dir: &Path, json: bool) -> Result<(), String> {
-    // Pick the simplest scenario for seed exploration
-    let scenario_path = dir.join("01_race_condition.yaml");
-    if !scenario_path.exists() {
-        // Fall back to first available scenario
-        let yamls = collect_yaml_files(dir)?;
-        if let Some(first) = yamls.first() {
-            println!("Exploring 50 seeds on {}...\n", first.display());
-            return cmd_explore(
-                ExploreArgs {
-                    scenario: first.clone(),
-                    resolve_includes: false,
-                    seeds: 50,
-                    start_seed: 0,
-                    exact_options: ExactExploreArgs::default(),
-                },
-                json,
-            );
-        }
+    let mut yamls = collect_yaml_files(dir)?;
+    if yamls.is_empty() {
         return Err("No scenarios available for exploration".to_string());
     }
+    // The simplest scenario comes first. One that is expected to fail shows
+    // nothing new under other seeds.
+    yamls.sort_by_key(|path| !path.ends_with("01_race_condition.yaml"));
+    let passes =
+        |path: &PathBuf| load_scenario(path, false).is_ok_and(|s| expected_result(&s) == "pass");
+    let Some(scenario) = yamls.into_iter().find(passes) else {
+        println!("No scenario is expected to pass, so none is explored.");
+        return Ok(());
+    };
 
-    println!("Exploring 50 seeds on 01_race_condition.yaml...\n");
+    println!("Exploring 50 seeds on {}...\n", scenario.display());
     cmd_explore(
         ExploreArgs {
-            scenario: scenario_path,
+            scenario,
             resolve_includes: false,
             seeds: 50,
             start_seed: 0,
@@ -2173,6 +3154,7 @@ fn main() -> ExitCode {
         Command::Explore(args) => cmd_explore(args, cli.json),
         Command::Cancel(args) => cmd_cancel(args, cli.json),
         Command::Minimize(args) => cmd_minimize(args, cli.json),
+        Command::Package(args) => cmd_package(args, cli.json),
         Command::Demo(args) => cmd_demo(args, cli.json),
         Command::TraceRecover(args) => cmd_trace_recover(args, cli.json),
         Command::Ldfi(args) => cmd_ldfi(&args, cli.json),
@@ -2191,13 +3173,8 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
     use asupersync::lab::scenario::{FaultAction, FaultEvent};
+    use asupersync::trace::IncidentReplayCanonicalization;
     use asupersync::trace::replay::TraceMetadata;
-    use asupersync::trace::{
-        IncidentCommand, IncidentDeterminism, IncidentProvenance, IncidentReplayCanonicalization,
-        IncidentReplayMinimizationIssueKind, IncidentReplayShrinkStepKind, IncidentReplaySource,
-        IncidentSourceKind,
-    };
-    use std::collections::BTreeMap;
 
     #[test]
     fn include_resolution_is_an_explicit_option_on_every_scenario_command() {
@@ -2546,40 +3523,161 @@ cancellation:
         assert_eq!(fault_indices_from_elements(&elements), vec![1, 3]);
     }
 
+    /// A run with these failures; without any it passed.
+    fn gave(failures: &[&str]) -> Result<Replay, String> {
+        Ok(Replay {
+            signature: failures.iter().map(ToString::to_string).collect(),
+            seed: 7,
+            schedule_hash: 11,
+            trace_fingerprint: 13,
+        })
+    }
+
+    fn breaks_if(broken: bool) -> Result<Replay, String> {
+        gave(if broken { &["broken"] } else { &[] })
+    }
+
+    fn needs_1_and_4(indices: &[usize]) -> Result<Replay, String> {
+        breaks_if(indices.contains(&1) && indices.contains(&4))
+    }
+
     #[test]
     fn minimize_fault_indices_recovers_required_fault_pair() {
         let outcome =
-            minimize_fault_indices(6, 0, |indices| indices.contains(&1) && indices.contains(&4))
-                .expect("full fault set fails");
+            minimize_fault_indices(6, 0, None, needs_1_and_4).expect("full fault set fails");
 
         assert_eq!(outcome.minimized_fault_indices, vec![1, 4]);
         assert_eq!(outcome.minimized_fault_count, 2);
         assert_eq!(outcome.removed_fault_count, 4);
         assert!(outcome.verified_still_failing);
         assert!(!outcome.budget_exhausted);
+        assert_eq!(outcome.failure_signature, ["broken"]);
+        assert_eq!((outcome.seed, outcome.schedule_hash), (7, 11));
     }
 
     #[test]
     fn minimize_fault_indices_is_deterministic() {
-        let first =
-            minimize_fault_indices(7, 0, |indices| indices.contains(&1) && indices.contains(&5))
-                .expect("full fault set fails");
-        let second =
-            minimize_fault_indices(7, 0, |indices| indices.contains(&1) && indices.contains(&5))
-                .expect("full fault set fails");
+        let outcome = || {
+            let outcome = minimize_fault_indices(7, 0, None, needs_1_and_4);
+            serde_json::to_string(&outcome.expect("full fault set fails")).expect("serializes")
+        };
 
-        assert_eq!(
-            first.minimized_fault_indices,
-            second.minimized_fault_indices
+        assert_eq!(outcome(), outcome());
+    }
+
+    #[test]
+    fn minimize_fault_indices_runs_the_result_again_and_counts_every_run() {
+        let mut runs = Vec::new();
+        let outcome = minimize_fault_indices(6, 0, None, |indices| {
+            runs.push(indices.to_vec());
+            needs_1_and_4(indices)
+        })
+        .expect("full fault set fails");
+
+        assert_eq!(runs[..2], [vec![0, 1, 2, 3, 4, 5], vec![0, 1, 2, 3, 4, 5]]);
+        assert_eq!(runs[runs.len() - 2..], [vec![1, 4], vec![1, 4]]);
+        assert_eq!(outcome.confirmations, 2);
+        assert_eq!(outcome.replay_attempts, runs.len());
+        // Everything between is a candidate, reported with its own verdict.
+        let candidates = &runs[2..runs.len() - 2];
+        assert_eq!(outcome.candidates.len(), candidates.len());
+        for (candidate, ran) in outcome.candidates.iter().zip(candidates) {
+            assert_eq!(&candidate.fault_indices, ran);
+            assert_eq!(
+                candidate.same_failure,
+                ran.contains(&1) && ran.contains(&4),
+                "{ran:?}"
+            );
+        }
+        assert!(outcome.candidates.iter().any(|found| found.same_failure));
+        assert!(outcome.candidates.iter().any(|found| !found.same_failure));
+    }
+
+    #[test]
+    fn minimize_fault_indices_drops_every_fault_that_does_not_matter() {
+        for fault_count in [1, 5] {
+            let outcome = minimize_fault_indices(fault_count, 0, None, |_| breaks_if(true))
+                .expect("full fault set fails");
+            assert!(outcome.minimized_fault_indices.is_empty());
+            assert_eq!(outcome.removed_fault_count, fault_count);
+            assert_eq!(outcome.candidates.len(), 1);
+        }
+    }
+
+    #[test]
+    fn minimize_fault_indices_keeps_every_failure_of_the_original() {
+        // Fault 1 breaks one thing and fault 3 another; each alone still fails.
+        let outcome = minimize_fault_indices(5, 0, None, |indices| {
+            let broken = [(1, "left"), (3, "right")]
+                .into_iter()
+                .filter(|(fault, _)| indices.contains(fault))
+                .map(|(_, name)| name)
+                .collect::<Vec<_>>();
+            gave(&broken)
+        })
+        .expect("full fault set fails");
+
+        assert_eq!(outcome.minimized_fault_indices, vec![1, 3]);
+        assert_eq!(outcome.failure_signature, ["left", "right"]);
+    }
+
+    #[test]
+    fn minimize_fault_indices_refuses_a_failure_that_does_not_repeat() {
+        // Fails once, then passes.
+        let mut runs = 0;
+        let error = minimize_fault_indices(3, 0, None, |_| {
+            runs += 1;
+            breaks_if(runs == 1)
+        })
+        .expect_err("a failure seen once is not verified");
+        assert_eq!(runs, 2, "nothing is minimized after that");
+        assert!(error.contains("not stable"), "{error}");
+        assert!(
+            error.contains("fail:broken") && error.contains("pass"),
+            "{error}"
         );
-        assert_eq!(first.removed_fault_indices, second.removed_fault_indices);
-        assert_eq!(
-            first.reduction_ratio.to_bits(),
-            second.reduction_ratio.to_bits()
-        );
-        assert_eq!(first.replay_attempts, second.replay_attempts);
-        assert_eq!(first.budget_exhausted, second.budget_exhausted);
-        assert_eq!(first.verified_still_failing, second.verified_still_failing);
+
+        // The small list fails when it is found, and not when it is confirmed.
+        let mut found = false;
+        let error = minimize_fault_indices(3, 0, None, |indices| {
+            let small = indices == [1];
+            let again = small && found;
+            found |= small;
+            breaks_if(indices.contains(&1) && !again)
+        })
+        .expect_err("a result seen once is not verified");
+        assert!(found);
+        assert!(error.contains("not confirmed"), "{error}");
+    }
+
+    #[test]
+    fn minimize_fault_indices_compares_with_the_recorded_failure() {
+        let recorded = ["other".to_string()];
+        let error = minimize_fault_indices(6, 0, Some(&recorded), needs_1_and_4)
+            .expect_err("another failure is not the recorded one");
+        assert!(error.contains("fail:other"), "{error}");
+        assert!(error.contains("fail:broken"), "{error}");
+
+        let recorded = ["broken".to_string()];
+        let outcome = minimize_fault_indices(6, 0, Some(&recorded), needs_1_and_4)
+            .expect("the recorded failure is found");
+        assert_eq!(outcome.minimized_fault_indices, vec![1, 4]);
+    }
+
+    #[test]
+    fn minimize_fault_indices_does_not_take_a_broken_run_for_a_failure() {
+        let outcome = minimize_fault_indices(3, 0, None, |indices| {
+            if indices.len() < 3 {
+                return Err("scenario is not valid".to_string());
+            }
+            breaks_if(true)
+        })
+        .expect("full fault set fails");
+        assert_eq!(outcome.minimized_fault_indices, vec![0, 1, 2]);
+
+        let error = minimize_fault_indices(3, 0, None, |_| Err("scenario is not valid".into()))
+            .expect_err("nothing ran");
+        assert_eq!(error, "scenario is not valid");
     }
 
     #[test]
@@ -2597,9 +3695,10 @@ cancellation:
         let report = minimize_scenario_report(
             Path::new("synthetic.yaml"),
             &scenario,
+            None,
             0,
             Some(77),
-            |candidate| candidate.faults.iter().any(|fault| fault.at_ms == 20),
+            |candidate| breaks_if(candidate.faults.iter().any(|fault| fault.at_ms == 20)),
         )
         .expect("required synthetic fault should keep scenario failing");
 
@@ -2635,7 +3734,7 @@ cancellation:
 
     #[test]
     fn minimize_fault_indices_budget_exhaustion_keeps_verified_result() {
-        let outcome = minimize_fault_indices(4, 1, |indices| indices.contains(&2))
+        let outcome = minimize_fault_indices(4, 1, None, |indices| breaks_if(indices.contains(&2)))
             .expect("full fault set fails");
 
         assert_eq!(outcome.minimized_fault_indices, vec![0, 1, 2, 3]);
@@ -2646,7 +3745,8 @@ cancellation:
 
     #[test]
     fn minimize_fault_indices_rejects_passing_input() {
-        let err = minimize_fault_indices(3, 0, |_| false).expect_err("input must fail");
+        let err =
+            minimize_fault_indices(3, 0, None, |_| breaks_if(false)).expect_err("input must fail");
 
         assert!(err.contains("does not currently fail"));
     }
@@ -2712,146 +3812,108 @@ cancellation:
         }
     }
 
-    #[test]
-    fn minimize_incident_replay_package_keeps_crashpack_source() {
-        let package = synthetic_incident_replay_package();
-        let report = minimize_incident_replay_package_report(
-            Path::new("synthetic-incident-package.json"),
-            &package,
-            0,
-            None,
-        );
-        let repro = report.outcome.repro.expect("repro emitted");
-
-        assert_eq!(report.input_kind, "incident_replay_package_json");
-        assert_eq!(report.minimized_surface, "replay_package_sources");
-        assert_eq!(
-            report.outcome.verdict,
-            IncidentReplayMinimizationVerdict::Minimized
-        );
-        assert_eq!(repro.retained_sources.len(), 1);
-        assert_eq!(repro.retained_sources[0].source_id, "crashpack-main");
-        assert_eq!(repro.removed_source_ids, ["trace-log-main"]);
-        assert_eq!(repro.removed_feature_flags, ["extra-diagnostics"]);
-        assert!(!repro.summary.budget_exhausted);
+    /// The report on a package whose files are nowhere to be found.
+    fn unexecuted_report(arguments: &[&str]) -> MinimizeIncidentReplayPackageReport {
+        let start = ["frankenlab", "minimize", "synthetic-incident-package.json"];
+        let cli = Cli::try_parse_from(start.iter().chain(arguments)).expect("arguments parse");
+        let Command::Minimize(args) = cli.command else {
+            panic!("expected minimize");
+        };
+        let failure = FailurePackage {
+            package: synthetic_incident_replay_package(),
+            failure_signature: Some(vec!["broken".to_string()]),
+        };
+        let (report, reproducer) = minimize_incident_replay_package_report(&args, &failure)
+            .expect("a package without files still gets a report");
+        assert!(reproducer.is_none());
+        report
     }
 
     #[test]
-    fn minimize_incident_replay_package_has_stable_json_projection() {
-        let package = synthetic_incident_replay_package();
-        let first = minimize_incident_replay_package_report(
-            Path::new("synthetic-incident-package.json"),
-            &package,
-            8,
-            Some(55),
-        );
-        let second = minimize_incident_replay_package_report(
-            Path::new("synthetic-incident-package.json"),
-            &package,
-            8,
-            Some(55),
-        );
+    fn package_without_a_runnable_source_is_kept_as_evidence() {
+        let report = unexecuted_report(&[]);
 
-        let first_json = serde_json::to_string_pretty(&first).expect("report serializes");
-        let second_json = serde_json::to_string_pretty(&second).expect("report serializes");
-        assert_eq!(first_json, second_json);
+        assert_eq!(report.result, PackageResult::EvidenceRetainedNotExecuted);
+        assert_eq!(report.input_kind, "incident_replay_package_json");
+        assert_eq!(report.minimized_surface, "replay_package_sources");
+        assert!(report.replay.is_none() && report.minimized_scenario.is_none());
+        assert!(!report.verification.status.verified_still_failing);
+        assert!(!report.verification.status.oracle_stable);
+        // No run shows that a source or feature is not needed, so none is
+        // removed.
+        assert!(report.outcome.repro.is_none());
+        assert_eq!(
+            report.outcome.verdict,
+            IncidentReplayMinimizationVerdict::Inconclusive
+        );
+        assert!(!report.config.shrink_feature_flags);
+        for source in &report.sources {
+            assert!(source.found.contains("file not read"), "{}", source.found);
+        }
 
-        let value: serde_json::Value =
-            serde_json::from_str(&first_json).expect("report JSON parses");
+        let output = format_incident_minimize_result(&report);
+        assert!(output.contains("Result: evidence retained, not executed"));
+        assert!(output.contains("Verified still failing: no"));
+        assert!(output.contains("Recorded features that this binary lacks: extra-diagnostics"));
+        assert!(output.contains("Recorded command (not run): rch exec -- cargo"));
+    }
+
+    #[test]
+    fn package_report_has_stable_json_projection() {
+        let arguments = ["--max-replays", "8", "--timeout", "55"];
+        let json = || {
+            serde_json::to_string_pretty(&unexecuted_report(&arguments)).expect("report serializes")
+        };
+        assert_eq!(json(), json());
+
+        let value: serde_json::Value = serde_json::from_str(&json()).expect("report JSON parses");
         assert_eq!(value["schema_version"], 1);
         assert_eq!(value["input_kind"], "incident_replay_package_json");
         assert_eq!(value["minimized_surface"], "replay_package_sources");
         assert_eq!(value["package"], "synthetic-incident-package.json");
         assert_eq!(value["package_id"], "incident-replay-v1:synthetic");
         assert_eq!(value["per_replay_step_cap"], 55);
-        assert_eq!(value["oracle"]["kind"], "panic");
-        assert_eq!(
-            value["oracle"]["expected_signal"],
-            "crashpack_replay_source_preserved"
-        );
         assert_eq!(value["config"]["step_budget"], 8);
-        assert_eq!(value["verification"]["emitted_repro"], true);
-        assert_eq!(value["verification"]["verified_still_failing"], true);
-        assert_eq!(value["verification"]["oracle_stable"], true);
-        assert_eq!(value["verification"]["required_source_roles_present"], true);
+        assert_eq!(value["config"]["shrink_feature_flags"], false);
+        assert_eq!(value["result"], "evidence_retained_not_executed");
+        assert_eq!(value["recorded_failure_signature"][0], "broken");
+        assert_eq!(value["missing_feature_flags"][0], "extra-diagnostics");
+        assert_eq!(value["command"], "rch exec -- cargo");
+        assert_eq!(value["verification"]["emitted_repro"], false);
+        assert_eq!(value["verification"]["verified_still_failing"], false);
+        assert_eq!(value["verification"]["oracle_stable"], false);
+        assert_eq!(value["outcome"]["verdict"], "inconclusive");
+    }
+
+    #[test]
+    fn package_command_is_one_safe_line() {
+        let command = IncidentCommand {
+            program: "cargo".to_string(),
+            args: ["test", "", "a b", "it's", "$(id)", "x\n\u{1b}[2J"]
+                .map(ToString::to_string)
+                .to_vec(),
+            env: vec![IncidentEnvVar {
+                key: "SEED".to_string(),
+                value: "4;2".to_string(),
+            }],
+            working_dir: ".".to_string(),
+        };
+
         assert_eq!(
-            value["verification"]["required_trace_fingerprint_present"],
-            true
-        );
-        assert_eq!(value["verification"]["retained_source_count"], 1);
-        assert_eq!(value["verification"]["retained_feature_flag_count"], 0);
-        assert_eq!(value["verification"]["budget_exhausted"], false);
-        assert_eq!(value["outcome"]["verdict"], "minimized");
-        assert_eq!(
-            value["outcome"]["repro"]["retained_sources"][0]["source_id"],
-            "crashpack-main"
+            command_text(&command),
+            r"SEED='4;2' cargo test '' 'a b' 'it'\''s' '$(id)' 'x\n\u{1b}[2J'"
         );
     }
 
     #[test]
-    fn minimize_incident_replay_package_budget_exhaustion_keeps_best_repro() {
-        let package = synthetic_incident_replay_package();
-        let report = minimize_incident_replay_package_report(
-            Path::new("synthetic-incident-package.json"),
-            &package,
-            1,
-            None,
-        );
-        let repro = report.outcome.repro.expect("budgeted repro emitted");
-
-        assert_eq!(
-            report.outcome.verdict,
-            IncidentReplayMinimizationVerdict::BudgetExhausted
-        );
-        assert!(report.outcome.issues.iter().any(|issue| {
-            issue.kind == IncidentReplayMinimizationIssueKind::BudgetExhausted
-                && issue.field == "config.step_budget"
-        }));
-        assert!(report.outcome.steps.iter().any(|step| {
-            step.kind == IncidentReplayShrinkStepKind::BudgetExhausted && !step.accepted
-        }));
-        assert!(repro.summary.budget_exhausted);
-        assert!(report.verification.status.emitted_repro);
-        assert!(report.verification.status.verified_still_failing);
-        assert!(
-            report
-                .verification
-                .required_evidence
-                .required_source_roles_present
-        );
-        assert!(
-            report
-                .verification
-                .required_evidence
-                .required_trace_fingerprint_present
-        );
-        assert!(report.verification.budget_exhausted);
-        assert_eq!(repro.retained_sources.len(), 1);
-        assert_eq!(repro.retained_sources[0].source_id, "crashpack-main");
-        assert_eq!(repro.removed_source_ids, ["trace-log-main"]);
-        assert_eq!(repro.retained_feature_flags, ["extra-diagnostics"]);
-    }
-
-    #[test]
-    fn incident_replay_package_human_output_prints_verification_status() {
-        let package = synthetic_incident_replay_package();
-        let report = minimize_incident_replay_package_report(
-            Path::new("synthetic-incident-package.json"),
-            &package,
-            8,
-            None,
-        );
-        let output = format_incident_minimize_result(&report);
-
-        assert!(output.contains("Emitted repro: yes"));
-        assert!(output.contains("Verified still failing: yes"));
-        assert!(output.contains("Oracle stable: yes"));
-        assert!(output.contains("Required source roles present: yes"));
-        assert!(output.contains("Required trace fingerprint present: yes"));
-        assert!(output.contains("Retained source count: 1"));
-        assert!(output.contains("Retained feature flag count: 0"));
-        assert!(output.contains("Budget exhausted: no"));
-        assert!(output.contains("Replay units: 3 -> 1"));
+    fn package_sources_stay_in_the_folder_of_the_package() {
+        for path in ["../secret", "/etc/hosts", "a/../../secret"] {
+            let mut package = synthetic_incident_replay_package();
+            package.sources[0].artifact_path = Some(path.to_string());
+            let error = read_package_source(Path::new("folder"), &package.sources[0])
+                .expect_err("the file is outside of the folder");
+            assert_eq!(error, "path leaves the folder of the package", "{path}");
+        }
     }
 
     #[test]
@@ -2911,6 +3973,15 @@ cancellation:
             minimized_surface: "replay_package_sources",
             package: "synthetic-incident-package.json".to_string(),
             package_id: package.package_id,
+            result: PackageResult::NotReproduced,
+            detail: None,
+            recorded_failure_signature: None,
+            replay: None,
+            minimized_scenario: None,
+            saved_to: None,
+            sources: Vec::new(),
+            missing_feature_flags: Vec::new(),
+            command: String::new(),
             per_replay_step_cap: None,
             oracle,
             config,
@@ -2938,7 +4009,8 @@ cancellation:
 
         match parsed {
             MinimizeInput::IncidentReplayPackageJson(parsed_package) => {
-                assert_eq!(parsed_package.package_id, package.package_id);
+                assert_eq!(parsed_package.package, package);
+                assert_eq!(parsed_package.failure_signature, None);
             }
             MinimizeInput::ScenarioYaml(_) => panic!("expected incident replay package input"),
         }

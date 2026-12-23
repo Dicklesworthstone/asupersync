@@ -1546,6 +1546,65 @@ fn scenario_schedule_failure(
     Some(FailureKey(hash.finalize().into()))
 }
 
+/// What failed, of one entry of `invariant_violations`; see
+/// [`ScenarioRunner::failure_signature`]. `None` for the two entries that only
+/// tell how long the shortest failing prefix of another entry is.
+fn failure_name(scenario: &Scenario, violation: &str) -> Option<String> {
+    if let Some(oracle) = violation.strip_prefix("oracle:") {
+        return Some(oracle.to_owned());
+    }
+    if violation.starts_with("temporal:minimal_divergent_prefix_len=")
+        || violation.starts_with("refinement_firewall:minimal_counterexample_prefix_len=")
+    {
+        return None;
+    }
+    for source in ["temporal:", "refinement_firewall:"] {
+        if let Some(rest) = violation.strip_prefix(source) {
+            let name = rest.split_once(':').map_or(rest, |(name, _)| name);
+            return Some(format!("{source}{name}"));
+        }
+    }
+    let workload = violation
+        .strip_prefix("workload:")
+        .and_then(|rest| workload_failure_name(scenario, rest));
+    if workload.is_some() {
+        return workload;
+    }
+
+    let has_number = |word: &str| word.contains(|c: char| c.is_ascii_digit());
+    let mut words: Vec<&str> = Vec::new();
+    for word in violation.split_whitespace() {
+        // An error code is a number too, but it names the failure.
+        if (word.starts_with("[ASUP-E") || !has_number(word)) && !words.contains(&word) {
+            words.push(word);
+        }
+    }
+    if words.is_empty() {
+        let end = violation.find(|c: char| c.is_ascii_digit());
+        words.push(&violation[..end.unwrap_or(violation.len())]);
+    }
+    Some(words.join(" "))
+}
+
+/// `workload:{role}:{participant}:{kind}` from what follows `workload:`.
+fn workload_failure_name(scenario: &Scenario, rest: &str) -> Option<String> {
+    let (role, rest) = rest.split_once(':')?;
+    // A declared name may hold colons, so the longest one that fits counts.
+    // The implicit tasks are not declared, and their names hold none.
+    let declared = scenario
+        .participants
+        .iter()
+        .filter(|participant| participant.role == role)
+        .filter_map(|participant| {
+            let rest = rest.strip_prefix(participant.name.as_str())?;
+            Some((participant.name.as_str(), rest.strip_prefix(':')?))
+        })
+        .max_by_key(|(name, _)| name.len());
+    let (name, rest) = declared.or_else(|| rest.split_once(':'))?;
+    let kind = rest.split_once(':').map_or(rest, |(kind, _)| kind);
+    Some(format!("workload:{role}:{name}:{kind}"))
+}
+
 fn schedule_failure_hex(key: FailureKey) -> String {
     let mut text = String::with_capacity(64);
     for byte in key.0 {
@@ -5720,6 +5779,39 @@ impl ScenarioRunner {
             steps: report.steps_total,
             trace_fingerprint: report.trace_fingerprint,
         }
+    }
+
+    /// Names what failed in one run of `scenario`: sorted, without duplicates,
+    /// and empty exactly when the run passed.
+    ///
+    /// Runs that fail in the same way have the same names, although task ids,
+    /// counts and times differ between them:
+    ///
+    /// - a run that did not finish is `not_quiescent`;
+    /// - a failed oracle is its own name;
+    /// - an anomaly of a participant is `workload:{role}:{participant}:{kind}`;
+    /// - `temporal:{oracle}` and `refinement_firewall:{rule}` stay whole;
+    /// - any other violation is its text without the words that hold a number.
+    #[must_use]
+    pub fn failure_signature(
+        scenario: &Scenario,
+        lab: &LabRunReport,
+        oracles: &FilteredOracleReport,
+    ) -> Vec<String> {
+        let mut names = BTreeSet::new();
+        if !lab.quiescent {
+            names.insert("not_quiescent".to_owned());
+        }
+        for entry in oracles.entries.iter().filter(|entry| !entry.passed) {
+            names.insert(entry.invariant.clone());
+        }
+        for violation in &lab.invariant_violations {
+            names.extend(failure_name(scenario, violation));
+        }
+        if names.is_empty() && !(oracles.all_passed && lab.invariant_violations.is_empty()) {
+            names.insert("unnamed_failure".to_owned());
+        }
+        names.into_iter().collect()
     }
 
     /// Run a scenario with the default seed.
