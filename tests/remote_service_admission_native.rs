@@ -446,7 +446,10 @@ mod tls_key_limits {
         }
 
         async fn tls(&self) -> TlsStream<TcpStream> {
-            self.connector.connect("localhost", TcpStream::connect_socket_addr(self.address).await.unwrap()).await.unwrap()
+            self.connector
+                .connect("localhost", TcpStream::connect(self.address).await.unwrap())
+                .await
+                .unwrap()
         }
 
         async fn usage(&self, cx: &Cx, key: &[u8; 32], expected: usize) {
@@ -634,7 +637,6 @@ mod tls_key_limits {
                         fixture.witness.release();
                         assert!(matches!(cancelling.await.unwrap(), RemoteServiceWireResponse::Outcome {
                             outcome: RemoteServiceWireOutcome::Cancelled(_), .. }));
-                        drop(session);
                     } else {
                         if finish == 2 { fixture.operator.force_close(); }
                         drop(session);
