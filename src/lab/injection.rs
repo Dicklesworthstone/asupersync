@@ -18,12 +18,17 @@
 //! let mut runner = LabInjectionRunner::new(config);
 //! // The closure builds a fresh instrumented future for every run: one
 //! // recording run, then one run per injected await point.
-//! let report = runner.run_simple(|injector| {
+//! let report = runner.run_owned(|injector| {
 //!     InstrumentedFuture::new(async { yield_now().await; 42 }, injector)
 //! });
 //!
 //! assert!(report.all_passed(), "Cancellation handling failed: {:?}", report.failures());
 //! ```
+//!
+//! [`LabInjectionRunner::run_owned`] is the default choice: the future runs as a
+//! task of the lab runtime, so leaked permits, stuck child tasks and unfinished
+//! finalizers are found. [`LabInjectionRunner::run_simple`] polls the future
+//! outside the runtime and checks panics and results only.
 
 use std::fmt::Write as _;
 use std::future::Future;
@@ -78,6 +83,10 @@ impl LabInjectionConfig {
     /// After recording and each injection run, the runner runs the lab runtime
     /// until it is idle, then checks both the suite passed to the test and the
     /// runtime's own oracles, hydrated from the state the test left behind.
+    ///
+    /// [`LabInjectionRunner::run_simple`] polls the future outside that
+    /// runtime, so there the oracles have nothing to check. Use
+    /// [`LabInjectionRunner::run_owned`].
     #[must_use]
     pub const fn with_all_oracles(mut self) -> Self {
         self.use_all_oracles = true;
@@ -346,14 +355,23 @@ impl LabInjectionResult {
     /// Generates Rust code to reproduce this specific failure.
     ///
     /// The returned code snippet can be copy-pasted into a test to
-    /// reproduce the exact failure condition.
+    /// reproduce the exact failure condition. It enables the oracles when one
+    /// of them found the failure, and calls
+    /// [`run_owned`](LabInjectionRunner::run_owned): the result does not
+    /// record which method produced it, and only that one repeats every check.
     #[must_use]
     pub fn reproduction_code(&self, seed: u64) -> String {
+        let oracles = if self.oracle_violations.is_empty() {
+            ""
+        } else {
+            "\n    .with_all_oracles()"
+        };
         format!(
             r"let config = LabInjectionConfig::new({})
-    .with_strategy(InjectionStrategy::AtSequence({}));
+    .with_strategy(InjectionStrategy::AtSequence({})){oracles};
 let mut runner = LabInjectionRunner::new(config);
-let report = runner.run_simple(|injector| {{
+// For a borrowed or non-Send future, call the method that reported the failure.
+let report = runner.run_owned(|injector| {{
     InstrumentedFuture::new(your_future(), injector)
 }});
 assert!(report.all_passed());",
@@ -489,6 +507,12 @@ impl LabInjectionRunner {
     /// - A `&mut LabRuntime` for runtime access
     /// - A `&mut OracleSuite` for oracle registration
     ///
+    /// The runner polls the returned future itself. The future is not a task
+    /// of `runtime`: it has no [`Cx`](crate::cx::Cx) of its own, and what it
+    /// leaks stays invisible. The oracles see only what the closure itself put
+    /// into `runtime` or `oracles`. [`Self::run_owned_with_lab`] runs the
+    /// future as a task and checks it.
+    ///
     /// The recording run is checked before injection. Its failures use point
     /// zero, including oracle failures when no injection points are selected.
     /// Oracle-only baseline failures remain in the report while injection
@@ -592,7 +616,8 @@ impl LabInjectionRunner {
     /// still owns and drains any child work created before injection.
     ///
     /// Use [`Self::run_with_lab`] for borrowed or non-`Send` futures that do
-    /// not need scheduler-owned execution.
+    /// not need scheduler-owned execution. It checks panics and results of the
+    /// future, not its leaks.
     pub fn run_owned_with_lab<F, Fut, T>(&mut self, test_fn: F) -> LabInjectionReport
     where
         F: Fn(
@@ -648,6 +673,8 @@ impl LabInjectionRunner {
 
     /// Runs owned, `Send` futures with real Lab scheduling and bounded drain.
     ///
+    /// This is the default choice for proving a future cancel-safe.
+    ///
     /// The operation can obtain its admitted context through
     /// [`crate::cx::Cx::current`] during polling. See
     /// [`Self::run_owned_with_lab`] for the ownership and injection contract.
@@ -660,19 +687,33 @@ impl LabInjectionRunner {
         self.run_owned_with_lab(|injector, _runtime, _oracles, _region| test_fn(injector))
     }
 
-    /// Simplified runner for basic test cases.
+    /// Simplified runner for borrowed or non-`Send` futures.
     ///
     /// This method creates a simple test harness that:
     /// - Creates an instrumented future from the provided factory
-    /// - Polls it to completion
-    /// - Verifies oracles (if enabled)
+    /// - Polls it to completion, outside the lab runtime
+    /// - Reports panics, timeouts and injection points that were not reached
+    ///
+    /// It cannot find a leak: the future is not a task of the lab runtime, so
+    /// a permit, a child task or a finalizer that it leaves behind is not
+    /// recorded anywhere an oracle looks. [`LabInjectionReport::all_passed`]
+    /// says nothing about leaks here, even with
+    /// [`LabInjectionConfig::with_all_oracles`], which logs a warning.
+    /// Prefer [`Self::run_owned`] whenever the future is `Send + 'static`.
     pub fn run_simple<F, Fut, T>(&mut self, test_fn: F) -> LabInjectionReport
     where
         F: Fn(Arc<CancellationInjector>) -> InstrumentedFuture<Fut>,
         Fut: Future<Output = T>,
         T: std::fmt::Debug,
     {
-        // Wrap with Lab runtime and oracles
+        if self.config.use_all_oracles {
+            crate::tracing_compat::warn!(
+                seed = self.config.seed,
+                "cancellation injection: the oracles have nothing to check, because run and \
+                 run_simple poll the future outside the lab runtime; use run_owned to find leaks"
+            );
+        }
+        // The closure never sees the runtime or the suite, so both stay empty.
         self.run_with_lab(|injector, _runtime, _oracles| test_fn(injector))
     }
 
@@ -961,7 +1002,7 @@ impl LabInjectionRunner {
 ///     .with_cancellation_injection(InjectionStrategy::AllPoints)
 ///     .with_all_oracles()
 ///     .max_steps(10_000)
-///     .run(|injector| {
+///     .run_owned(|injector| {
 ///         let fut = async { 42 };
 ///         InstrumentedFuture::new(fut, injector)
 ///     });
@@ -990,6 +1031,8 @@ impl LabBuilder {
     }
 
     /// Enables all oracles.
+    ///
+    /// They have nothing to check on [`Self::run`]; use [`Self::run_owned`].
     #[must_use]
     pub fn with_all_oracles(mut self) -> Self {
         self.config = self.config.with_all_oracles();
@@ -1010,7 +1053,11 @@ impl LabBuilder {
         self
     }
 
-    /// Builds the runner and runs the test.
+    /// Builds the runner and polls the future outside the lab runtime.
+    ///
+    /// This finds panics and wrong results, never a leak: see
+    /// [`LabInjectionRunner::run_simple`]. Prefer [`Self::run_owned`], and
+    /// keep this method for futures that borrow or are not `Send`.
     pub fn run<F, Fut, T>(self, test_fn: F) -> LabInjectionReport
     where
         F: Fn(Arc<CancellationInjector>) -> InstrumentedFuture<Fut>,
@@ -1022,6 +1069,9 @@ impl LabBuilder {
     }
 
     /// Builds the runner and runs the test with full Lab access.
+    ///
+    /// The oracles see only what the closure itself puts into the runtime or
+    /// the suite, not the future: see [`LabInjectionRunner::run_with_lab`].
     pub fn run_with_lab<F, Fut, T>(self, test_fn: F) -> LabInjectionReport
     where
         F: Fn(
@@ -1037,6 +1087,10 @@ impl LabBuilder {
     }
 
     /// Builds the runner and executes owned futures through the Lab scheduler.
+    ///
+    /// This is the default choice for proving a future cancel-safe: leaked
+    /// permits, child tasks that ignore cancellation, undrained race losers and
+    /// finalizers that never finish all fail the report.
     pub fn run_owned<F, Fut, T>(self, test_fn: F) -> LabInjectionReport
     where
         F: Fn(Arc<CancellationInjector>) -> InstrumentedFuture<Fut>,

@@ -206,14 +206,14 @@ fn example_injection_runner() {
 }
 
 /// Example 4: Lab integration with the fluent API.
-/// This is the recommended high-level API.
+/// This is the recommended high-level API. With `run_owned` the oracles see the future's leaks.
 fn example_lab_fluent_api() {
     println!("--- Example 4: Lab Fluent API ---");
 
     // Simple usage with the fluent builder
     let report = lab(42)
         .with_cancellation_injection(InjectionStrategy::FirstN(3))
-        .run(|injector| {
+        .run_owned(|injector| {
             let future = YieldingFuture::new(5, 42);
             InstrumentedFuture::new(future, injector)
         });
@@ -230,7 +230,7 @@ fn example_lab_fluent_api() {
         .stop_on_failure(false);
 
     let mut runner = LabInjectionRunner::new(config);
-    let report = runner.run_simple(|injector| {
+    let report = runner.run_owned(|injector| {
         let future = YieldingFuture::new(3, 42);
         InstrumentedFuture::new(future, injector)
     });
@@ -264,7 +264,7 @@ fn example_strategies() {
     for (name, strategy) in strategies {
         let report = lab(42)
             .with_cancellation_injection(strategy)
-            .run(|injector| {
+            .run_owned(|injector| {
                 let future = YieldingFuture::new(6, 42);
                 InstrumentedFuture::new(future, injector)
             });
@@ -284,7 +284,7 @@ fn example_reports() {
     // Create a report with a simulated failure for demonstration
     let report = lab(42)
         .with_cancellation_injection(InjectionStrategy::AllPoints)
-        .run(|injector| {
+        .run_owned(|injector| {
             let future = YieldingFuture::new(5, 42);
             InstrumentedFuture::new(future, injector)
         });

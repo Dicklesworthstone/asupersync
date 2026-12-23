@@ -452,6 +452,14 @@ artifacts.
   plain begin inherits the acknowledged session access mode. Malformed or
   interrupted starts retain cleanup debt and refuse reuse, while valid server
   refusals retain pre-body retry behavior.
+- **The cancellation testing guide shows a test that can find a leak.** Its quick
+  start called `.run()`, which polls your future outside the lab runtime, so a
+  leaked permit or a stuck child task passed. **If you copied it, change `.run(`
+  to `.run_owned(`**; the future must be `Send + 'static`. `run`, `run_simple`
+  and `run_with_lab` work as before and now say that they find no leaks, and
+  asking for oracles on `run` or `run_simple` logs a warning. The reproduction
+  code in a failure report calls `run_owned` and enables the oracles when one of
+  them found the failure.
 - **Readiness claims against Tokio without a measurement are withdrawn.** The
   documents under `docs/tokio_*` gave a launch score, benchmark verdicts,
   migration results and test evidence that no run had produced. They now say

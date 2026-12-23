@@ -1267,3 +1267,379 @@ fn lab_injection_preserves_borrowed_non_send_futures_and_borrowed_outputs() {
     assert_eq!(value, "borrowed output");
     assert_eq!(runner.current_mode(), InjectionMode::Recording);
 }
+
+/// Failed points of a report with their outcomes. Point, await index, outcome
+/// and oracles go to the test log.
+fn failed_points(defect: &str, report: &LabInjectionReport) -> Vec<(u64, InjectionOutcome)> {
+    eprintln!("{defect}\n{report}\n{:#}", report.to_json());
+    report
+        .failures()
+        .iter()
+        .map(|result| {
+            (
+                result.injection.injection_point,
+                result.injection.outcome.clone(),
+            )
+        })
+        .collect()
+}
+
+/// Every point, all oracles and a step budget that a stuck run exhausts fast.
+/// docs/cancellation-testing.md shows a report of these settings.
+fn checked_lab() -> LabBuilder {
+    lab(42)
+        .with_cancellation_injection(InjectionStrategy::AllPoints)
+        .with_all_oracles()
+        .max_steps(1_000)
+}
+
+/// Planted defect: holds a send permit across one await. The normal path
+/// commits it. Dropped at that await, `ManuallyDrop` keeps the permit from
+/// releasing its slot and its obligation.
+async fn leaks_a_permit_when_dropped_at_the_yield(
+    cx: crate::cx::Cx,
+    sender: crate::channel::mpsc::Sender<u32>,
+) {
+    use std::mem::ManuallyDrop;
+
+    let permit = ManuallyDrop::new(sender.reserve(&cx).await.expect("reserve a slot"));
+    crate::runtime::yield_now().await;
+    ManuallyDrop::into_inner(permit)
+        .try_send(7)
+        .expect("the receiver is alive");
+}
+
+/// asupersync-bi2462.238: the leak is real in both runs, and only the owned
+/// run can report it. The first half pins the documented limit of `run`.
+#[test]
+fn a_leaked_permit_is_invisible_to_run_and_found_by_run_owned() {
+    use crate::channel::mpsc;
+    use crate::cx::Cx;
+
+    let channels = parking_lot::Mutex::new(Vec::new());
+    let unchecked = checked_lab().run(|injector| {
+        let (sender, receiver) = mpsc::channel(1);
+        channels.lock().push((sender.clone(), receiver));
+        InstrumentedFuture::new(
+            leaks_a_permit_when_dropped_at_the_yield(Cx::for_testing(), sender),
+            injector,
+        )
+    });
+    let counts: Vec<_> = channels
+        .lock()
+        .iter()
+        .map(|(sender, _)| sender.debug_counts())
+        .collect();
+    assert_eq!(
+        counts,
+        [(1, 0), (0, 0), (0, 1)],
+        "recording sends, point 1 never starts, point 2 loses the slot"
+    );
+    assert!(unchecked.all_passed(), "{unchecked}");
+    assert_eq!(unchecked.tests_run, 2);
+
+    let checked = checked_lab().run_owned(|injector| {
+        let (sender, receiver) = mpsc::channel(1);
+        InstrumentedFuture::new(
+            async move {
+                let _receiver = receiver;
+                let cx = Cx::current().expect("admitted task context");
+                leaks_a_permit_when_dropped_at_the_yield(cx, sender).await;
+            },
+            injector,
+        )
+    });
+    let failed = failed_points("leaked permit", &checked);
+    assert!(
+        matches!(
+            failed.as_slice(),
+            [(2, InjectionOutcome::Panic(message))] if message.contains("obligation leak")
+        ),
+        "{checked}"
+    );
+    assert_eq!(checked.tests_run, 2, "point 1 was tested as well");
+}
+
+/// Runs a parent that starts a child, tells it to stop and joins it. The child
+/// watches the parent's flag, and cancellation only if `obeys_cancellation`.
+/// Returns the report and how many children stopped because of cancellation.
+fn parent_with_a_looping_child(obeys_cancellation: bool) -> (LabInjectionReport, usize) {
+    use crate::channel::mpsc;
+    use crate::cx::Cx;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let cancelled = Arc::new(AtomicUsize::new(0));
+    let report = checked_lab().run_owned(|injector| {
+        let cancelled = Arc::clone(&cancelled);
+        InstrumentedFuture::new(
+            async move {
+                let cx = Cx::current().expect("admitted task context");
+                let stop = Arc::new(AtomicBool::new(false));
+                let child_stop = Arc::clone(&stop);
+                let (started, mut running) = mpsc::channel(1);
+                let mut child = cx
+                    .spawn(move |child_cx| async move {
+                        started
+                            .send(&child_cx, ())
+                            .await
+                            .expect("the parent waits for this");
+                        while !child_stop.load(Ordering::Relaxed) {
+                            if obeys_cancellation && child_cx.checkpoint().is_err() {
+                                cancelled.fetch_add(1, Ordering::Relaxed);
+                                return;
+                            }
+                            crate::runtime::yield_now().await;
+                        }
+                    })
+                    .expect("admit the child");
+                running.recv(&cx).await.expect("the child started");
+                stop.store(true, Ordering::Relaxed);
+                child.join(&cx).await.expect("the child stopped");
+            },
+            injector,
+        )
+    });
+    (report, cancelled.load(Ordering::Relaxed))
+}
+
+#[test]
+fn run_owned_finds_a_child_task_that_ignores_cancellation() {
+    let (report, cancelled) = parent_with_a_looping_child(false);
+    let failed = failed_points("child ignores cancellation", &report);
+    assert!(
+        matches!(failed.as_slice(), [(2, InjectionOutcome::Timeout)]),
+        "only the drop before the stop flag leaves the child running: {report}"
+    );
+    assert_eq!(report.tests_run, report.total_await_points);
+    assert_eq!(cancelled, 0);
+}
+
+/// Control: the region close cancels and drains the same child once it looks at
+/// its context, so leaving it unjoined is not a leak.
+#[test]
+fn run_owned_accepts_a_child_task_that_obeys_cancellation() {
+    let (report, cancelled) = parent_with_a_looping_child(true);
+    assert!(report.all_passed(), "{report}");
+    assert_eq!(report.tests_run, report.total_await_points);
+    assert_eq!(cancelled, 1, "exactly point 2 left a child to the region");
+}
+
+/// The race waits for its loser, so a loser that never ends already blocks the
+/// recording run. That run is reported as point zero.
+#[test]
+fn run_owned_finds_a_race_whose_loser_ignores_cancellation() {
+    use crate::cx::Cx;
+    use std::pin::Pin;
+
+    let report = checked_lab().run_owned(|injector| {
+        InstrumentedFuture::new(
+            async {
+                let cx = Cx::current().expect("admitted task context");
+                let branches: Vec<Pin<Box<dyn Future<Output = u32> + Send>>> = vec![
+                    Box::pin(async { 1 }),
+                    Box::pin(std::future::pending::<u32>()),
+                ];
+                cx.race_drained(branches)
+                    .await
+                    .expect("the first branch wins")
+            },
+            injector,
+        )
+    });
+    let failed = failed_points("race loser ignores cancellation", &report);
+    assert!(
+        matches!(failed.as_slice(), [(0, InjectionOutcome::Timeout)]),
+        "{report}"
+    );
+    assert_eq!(
+        report.tests_run, 1,
+        "a failed recording ends the exploration"
+    );
+}
+
+#[test]
+fn run_owned_finds_a_finalizer_that_never_finishes() {
+    use crate::cx::{ChildRegionSpec, Cx};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let report = checked_lab().run_owned(|injector| {
+        InstrumentedFuture::new(
+            async {
+                let cx = Cx::current().expect("admitted task context");
+                let work = cx
+                    .open_child_region(ChildRegionSpec::inherit())
+                    .await
+                    .expect("open the region");
+                let flushed = Arc::new(AtomicBool::new(false));
+                let seen = Arc::clone(&flushed);
+                work.defer_async(async move {
+                    // Waits for a step that only the normal path takes.
+                    while !seen.load(Ordering::Relaxed) {
+                        crate::runtime::yield_now().await;
+                    }
+                })
+                .await
+                .expect("register the finalizer");
+                crate::runtime::yield_now().await;
+                flushed.store(true, Ordering::Relaxed);
+                work.close().await.expect("close the region");
+            },
+            injector,
+        )
+    });
+    let failed = failed_points("finalizer never finishes", &report);
+    assert!(
+        matches!(
+            failed.as_slice(),
+            [
+                (3, InjectionOutcome::Timeout),
+                (4, InjectionOutcome::Timeout)
+            ]
+        ),
+        "every drop between registration and the flush: {report}"
+    );
+    assert_eq!(report.tests_run, report.total_await_points);
+}
+
+/// Control: no oracle can miss a finalizer that was never registered. The
+/// report is green although the cleanup never ran, so a test has to assert the
+/// effect of its cleanup itself.
+#[test]
+fn run_owned_cannot_see_a_finalizer_that_was_never_registered() {
+    use crate::cx::{ChildRegionSpec, Cx};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let cleaned = Arc::new(AtomicUsize::new(0));
+    let report = checked_lab().run_owned(|injector| {
+        let cleaned = Arc::clone(&cleaned);
+        InstrumentedFuture::new(
+            async move {
+                let cx = Cx::current().expect("admitted task context");
+                let work = cx
+                    .open_child_region(ChildRegionSpec::inherit())
+                    .await
+                    .expect("open the region");
+                // Dropped without an await, so the request is never made.
+                drop(work.defer_async(async move {
+                    cleaned.fetch_add(1, Ordering::Relaxed);
+                }));
+                crate::runtime::yield_now().await;
+                work.close().await.expect("close the region");
+            },
+            injector,
+        )
+    });
+    assert!(report.all_passed(), "{report}");
+    assert!(report.tests_run >= 3, "{report}");
+    assert_eq!(cleaned.load(Ordering::Relaxed), 0);
+}
+
+/// Control: no oracle knows that two balances belong together. The report is
+/// green although one run lost the money, so a test has to check its own data
+/// after every run, as docs/cancellation-testing.md does.
+#[test]
+fn run_owned_cannot_see_a_half_done_transfer() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    let runs = parking_lot::Mutex::new(Vec::new());
+    let report = checked_lab().run_owned(|injector| {
+        let balances = Arc::new((AtomicI64::new(100), AtomicI64::new(0)));
+        runs.lock().push(Arc::clone(&balances));
+        InstrumentedFuture::new(
+            async move {
+                crate::runtime::yield_now().await;
+                balances.0.fetch_sub(30, Ordering::Relaxed);
+                crate::runtime::yield_now().await;
+                balances.1.fetch_add(30, Ordering::Relaxed);
+            },
+            injector,
+        )
+    });
+    assert!(report.all_passed(), "{report}");
+    let balances: Vec<_> = runs
+        .lock()
+        .iter()
+        .map(|run| (run.0.load(Ordering::Relaxed), run.1.load(Ordering::Relaxed)))
+        .collect();
+    assert_eq!(
+        balances,
+        [(70, 30), (100, 0), (100, 0), (70, 0)],
+        "recording, then the points 1 to 3"
+    );
+}
+
+/// A pasted reproduction must be able to fail the way the report did.
+#[test]
+fn reproduction_code_repeats_the_check_that_failed() {
+    let mut result = LabInjectionResult {
+        injection: InjectionResult::success(3, 2),
+        oracle_violations: vec![],
+    };
+    let plain = result.reproduction_code(9);
+    assert!(plain.contains("runner.run_owned("), "{plain}");
+    assert!(!plain.contains("with_all_oracles"), "{plain}");
+
+    let mut suite = OracleSuite::new();
+    let region = RegionId::from_arena(ArenaIndex::new(1, 1));
+    let task = crate::types::TaskId::from_arena(ArenaIndex::new(2, 1));
+    suite.task_leak.on_spawn(task, region, Time::ZERO);
+    suite.task_leak.on_region_close(region, Time::ZERO);
+    result.oracle_violations = suite.check_all(Time::ZERO);
+    assert!(!result.oracle_violations.is_empty());
+    let checked = result.reproduction_code(9);
+    assert!(
+        checked.contains("AtSequence(3))\n    .with_all_oracles();"),
+        "{checked}"
+    );
+}
+
+#[cfg(feature = "tracing-integration")]
+#[test]
+fn asking_for_oracles_logs_a_warning_only_where_they_check_nothing() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    #[derive(Clone, Default)]
+    struct Warnings(Arc<parking_lot::Mutex<Vec<String>>>);
+
+    struct Fields(String);
+
+    impl tracing::field::Visit for Fields {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.push_str(&format!("{}={value:?} ", field.name()));
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warnings {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _context: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if *event.metadata().level() == tracing::Level::WARN {
+                let mut fields = Fields(String::new());
+                event.record(&mut fields);
+                self.0.lock().push(fields.0);
+            }
+        }
+    }
+
+    let warnings = Warnings::default();
+    let subscriber = tracing_subscriber::registry().with(warnings.clone());
+    let count = || {
+        warnings
+            .0
+            .lock()
+            .iter()
+            .filter(|text| text.contains("the oracles have nothing to check"))
+            .count()
+    };
+    tracing::subscriber::with_default(subscriber, || {
+        let ready = |injector| InstrumentedFuture::new(async { 42_u32 }, injector);
+        assert!(lab(1).run(ready).all_passed());
+        assert_eq!(count(), 0, "no oracles requested");
+        assert!(lab(1).with_all_oracles().run_owned(ready).all_passed());
+        assert_eq!(count(), 0, "the owned run checks them");
+        assert!(lab(1).with_all_oracles().run(ready).all_passed());
+        assert_eq!(count(), 1);
+    });
+}

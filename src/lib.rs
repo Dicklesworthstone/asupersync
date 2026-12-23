@@ -612,3 +612,10 @@ pub mod proc_macros {
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 pub struct ReadmeDoctests;
+
+/// The Rust samples of the cancellation testing guide, compiled and run by
+/// `cargo test --doc` (asupersync-bi2462.238). Its declarations and fragments
+/// that are not programs are fenced `text`.
+#[cfg(doctest)]
+#[doc = include_str!("../docs/cancellation-testing.md")]
+pub struct CancellationTestingGuideDoctests;
