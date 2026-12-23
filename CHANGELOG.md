@@ -29,6 +29,15 @@ artifacts.
     (`40P01`) alongside serialization failures (`40001`) under
     `TransactionReplaySafety`, while continuing never to replay unknown-outcome
     connection errors.
+  - **HTTP/3 clients and standard servers (`asupersync-bi2462.276`)**: the
+    WebTransport and CONNECT-UDP clients of `atp::adapter::live` send the
+    mandatory transport parameter `initial_source_connection_id`, without
+    which quinn and other standard servers close the handshake. For your own
+    clients use `QuicHandshakeDriver::client_for_connection_id`; the new
+    `examples/http3_get.rs` shows a complete GET. When a server closes the
+    handshake over the missing parameter, `NativeQuicUdpConnection::connect`
+    now returns `TransportParameters` with a text that names it, instead of
+    `Handshake`.
 - **v0.7.0 Release (2026-11-21)**: 415+ commits since `v0.6.2`. Adds scoped
   native gRPC unary requests, callable gRPC reflection, HTTP/3 owned duplex
   CONNECT tunnels, ATP v2 graph/manifest commitments, browser-core

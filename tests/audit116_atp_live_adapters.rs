@@ -25,9 +25,11 @@ use asupersync::atp::{
 use asupersync::cx::Cx;
 use asupersync::net::atp::crypto::TransportCipherSuite;
 use asupersync::net::atp::embedded::CallerTransferBudget;
-use asupersync::net::quic_core::ConnectionId;
+use asupersync::net::quic_core::{ConnectionId, TransportParameters};
+use asupersync::net::quic_native::handshake_driver::{QuicHandshakeDriver, server_config};
 use asupersync::types::TraceId;
 use futures_lite::future::{block_on, zip};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use sha2::{Digest, Sha256};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
 use std::sync::Arc;
@@ -1248,4 +1250,103 @@ fn acceptance_3_backpressure_path_drop_cancel_bounded_memory_drain_and_overhead_
             cmp.overhead_delta_ratio
         );
     }
+}
+
+/// The transport parameters of the ClientHello waiting on `socket`, and the
+/// Source Connection ID of the packets that carried it.
+fn first_offer(socket: &UdpSocket, initial_dcid: &[u8]) -> (TransportParameters, ConnectionId) {
+    let leaf = CertificateDer::from_pem_slice(LEAF_CERT_PEM.as_bytes()).expect("leaf certificate");
+    let key = PrivateKeyDer::from_pem_slice(LEAF_KEY_PEM.as_bytes()).expect("leaf key");
+    let tls = server_config(vec![leaf], key, vec![b"h3".to_vec()]).expect("server TLS");
+    let mut server = QuicHandshakeDriver::server(tls, Vec::new()).expect("server driver");
+    server
+        .install_initial_keys(initial_dcid)
+        .expect("Initial keys");
+    let mut datagram = [0u8; 2048];
+    while server.peer_transport_parameters().is_none() {
+        let (length, _) = socket
+            .recv_from(&mut datagram)
+            .expect("the client's first flight");
+        server
+            .recv_handshake_packet(&datagram[..length])
+            .expect("a client Initial");
+    }
+    let encoded = server.peer_transport_parameters().expect("offer");
+    (
+        TransportParameters::decode(encoded).expect("standard transport parameters"),
+        server.peer_connection_id().expect("client connection ID"),
+    )
+}
+
+/// asupersync-bi2462.276: a standard server closes the handshake of a client
+/// whose parameters lack `initial_source_connection_id` (RFC 9000 section 7.3).
+/// `ControlledWebTransportServer` and `ControlledConnectUdpProxy` accept such a
+/// client, so this reads what both HTTP/3 clients put on the wire.
+/// `tests/fixtures/audit104-quinn-h3-interop` runs them against quinn and h3.
+#[test]
+fn both_http3_clients_offer_their_source_connection_id() {
+    let budget = LiveAdapterBudget {
+        io_timeout: Duration::from_millis(300),
+        ..default_budget()
+    };
+    let silent_peer = || {
+        let socket = UdpSocket::bind("127.0.0.1:0").expect("UDP bind");
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("read timeout");
+        let address = socket.local_addr().expect("local address");
+        (socket, address)
+    };
+
+    let (peer, address) = silent_peer();
+    let wt_config = LiveWebTransportConfig {
+        root_ca_pem: CA_CERT_PEM.as_bytes().to_vec(),
+        server_name: "localhost".to_string(),
+        authority: "localhost:443".to_string(),
+        path: "/atp/wt".to_string(),
+        origin: "https://browser.example.test".to_string(),
+        budget: budget.clone(),
+    };
+    run_live_h3(move |cx| async move {
+        LiveWebTransportClient::new()
+            .transfer(
+                &cx,
+                address,
+                ConnectionId::new(b"atpwt001").expect("dcid"),
+                &wt_config,
+                &make_security(61, "offer-wt"),
+                b"payload",
+                None,
+            )
+            .await
+            .expect_err("the peer never answers");
+    });
+    let (offer, source_cid) = first_offer(&peer, b"atpwt001");
+    assert_eq!(offer.initial_source_connection_id(), Some(source_cid));
+
+    let (peer, address) = silent_peer();
+    let masque_config = LiveMasqueConnectUdpConfig {
+        root_ca_pem: CA_CERT_PEM.as_bytes().to_vec(),
+        proxy_server_name: "localhost".to_string(),
+        proxy_authority: "localhost:443".to_string(),
+        authorization: None,
+        target_addr: unused_udp_addr(),
+        budget,
+    };
+    run_live_h3(move |cx| async move {
+        LiveMasqueConnectUdpClient::new()
+            .transfer(
+                &cx,
+                address,
+                ConnectionId::new(b"atpmq001").expect("dcid"),
+                &masque_config,
+                &make_security(62, "offer-mq"),
+                b"payload",
+                None,
+            )
+            .await
+            .expect_err("the proxy never answers");
+    });
+    let (offer, source_cid) = first_offer(&peer, b"atpmq001");
+    assert_eq!(offer.initial_source_connection_id(), Some(source_cid));
 }

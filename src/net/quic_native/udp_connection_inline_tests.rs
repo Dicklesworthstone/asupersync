@@ -9,8 +9,8 @@ use crate::net::quic_native::connection_manager::{
 use crate::net::quic_native::handshake_driver::tests::{
     CA_CERT_PEM, LEAF_CERT_PEM, leaf_key, parse_one_cert,
 };
-use crate::net::quic_native::handshake_driver::{client_config, server_config};
-use crate::net::quic_native::{QuicConnectionState, StreamId};
+use crate::net::quic_native::handshake_driver::{client_config, close_initial, server_config};
+use crate::net::quic_native::{QuicConnectionState, QuicTlsError, StreamId};
 use futures_lite::future::{block_on, zip};
 use rustls::pki_types::ServerName;
 
@@ -231,6 +231,157 @@ async fn authenticated_udp_pair_with_parameters(
     )
     .await;
     (client.unwrap(), server.unwrap())
+}
+
+/// `connect` to a server that answers the first Initial with `error_code`.
+async fn connect_and_be_closed(
+    error_code: u64,
+    sends_source_cid: bool,
+) -> NativeQuicUdpConnectionError {
+    let cx = Cx::for_testing();
+    let address = "127.0.0.1:0".parse().unwrap();
+    let client_socket = QuicUdpEndpoint::bind(&cx, address, QuicUdpEndpointConfig::default())
+        .await
+        .unwrap();
+    let mut server_socket = QuicUdpEndpoint::bind(&cx, address, QuicUdpEndpointConfig::default())
+        .await
+        .unwrap();
+    let server_addr = server_socket.local_addr();
+    let alpn = b"close-test";
+    let client_cid = ConnectionId::new(b"client01").unwrap();
+    let mut parameters = TransportParameters::default();
+    if sends_source_cid {
+        parameters = parameters.with_initial_source_connection_id(client_cid);
+    }
+    let mut encoded = Vec::new();
+    parameters.encode(&mut encoded).unwrap();
+    let driver = QuicHandshakeDriver::client(
+        client_config(vec![parse_one_cert(CA_CERT_PEM)], vec![alpn.to_vec()]).unwrap(),
+        ServerName::try_from("localhost").unwrap(),
+        encoded,
+    )
+    .unwrap();
+    let (client, ()) = zip(
+        NativeQuicUdpConnection::connect(
+            &cx,
+            client_socket,
+            server_addr,
+            driver,
+            ConnectionId::new(b"initial1").unwrap(),
+            client_cid,
+            NativeQuicConnectionConfig::default(),
+            alpn,
+        ),
+        async {
+            let hello = server_socket.receive_batch(&cx, 1).await.unwrap().remove(0);
+            let close = OutgoingPacket {
+                dst_addr: hello.src_addr,
+                data: close_initial(&hello.data, error_code).expect("a client Initial"),
+                send_time: None,
+            };
+            server_socket.send_batch(&cx, &[close]).await.unwrap();
+        },
+    )
+    .await;
+    client.unwrap_err()
+}
+
+/// asupersync-bi2462.276: a standard server closes the handshake of a client
+/// without `initial_source_connection_id`, and the caller only saw
+/// `peer_closed`. The error names the parameter for exactly the two codes RFC
+/// 9000 section 7.3 prescribes; every other refusal keeps its own code.
+#[test]
+fn a_close_over_the_missing_source_cid_names_the_parameter_and_its_constructor() {
+    const NO_APPLICATION_PROTOCOL: u64 = 0x0178;
+    block_on(async {
+        for (error_code, sends_source_cid, kept_code) in [
+            (TRANSPORT_PARAMETER_ERROR, false, None),
+            (PROTOCOL_VIOLATION, false, None),
+            (0x02, false, Some("peer_connection_refused")),
+            (
+                NO_APPLICATION_PROTOCOL,
+                false,
+                Some("peer_closed_crypto_error"),
+            ),
+            (TRANSPORT_PARAMETER_ERROR, true, Some("peer_closed")),
+        ] {
+            let error = connect_and_be_closed(error_code, sends_source_cid).await;
+            match (&error, kept_code) {
+                (NativeQuicUdpConnectionError::TransportParameters(text), None) => {
+                    for part in [
+                        format!("{error_code:#04x}").as_str(),
+                        "initial_source_connection_id (0x0f)",
+                        "QuicHandshakeDriver::client_for_connection_id",
+                    ] {
+                        assert!(text.contains(part), "{part} is missing: {text}");
+                    }
+                }
+                (
+                    NativeQuicUdpConnectionError::Handshake(QuicTlsError::CryptoProviderFailure {
+                        code,
+                        ..
+                    }),
+                    Some(kept),
+                ) => assert_eq!(*code, kept),
+                _ => panic!("{error_code:#x}, parameter sent: {sends_source_cid}: {error:?}"),
+            }
+        }
+    });
+}
+
+/// Both sides say in the log that the parameter is missing, and still connect.
+#[cfg(feature = "tracing-integration")]
+#[test]
+fn a_missing_source_cid_is_logged_by_client_and_server_and_accepted() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    #[derive(Clone, Default)]
+    struct Log(std::sync::Arc<parking_lot::Mutex<Vec<(tracing::Level, String)>>>);
+
+    struct Message(String);
+
+    impl tracing::field::Visit for Message {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
+            if field.name() == "message" {
+                self.0 = format!("{value:?}");
+            }
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Log {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _context: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut message = Message(String::new());
+            event.record(&mut message);
+            if message.0.contains("initial_source_connection_id") {
+                self.0.lock().push((*event.metadata().level(), message.0));
+            }
+        }
+    }
+
+    let log = Log::default();
+    let subscriber = tracing_subscriber::registry().with(log.clone());
+    tracing::subscriber::with_default(subscriber, || {
+        block_on(async {
+            let config = NativeQuicConnectionConfig::default();
+            let without = TransportParameters::default();
+            let with = TransportParameters::default()
+                .with_initial_source_connection_id(ConnectionId::new(b"client").unwrap());
+            authenticated_udp_pair_with_parameters(config, config, &with, &without).await;
+            assert!(log.0.lock().is_empty(), "{:?}", log.0.lock());
+            authenticated_udp_pair_with_parameters(config, config, &without, &without).await;
+        });
+    });
+    let log = log.0.lock();
+    let [(client, warning), (server, _)] = log.as_slice() else {
+        panic!("one line of each side expected: {log:?}");
+    };
+    assert_eq!(*client, tracing::Level::WARN);
+    assert!(warning.contains("client_for_connection_id"), "{warning}");
+    assert_eq!(*server, tracing::Level::DEBUG);
 }
 
 /// The kernel refuses to send to port 0. When the connection followed the

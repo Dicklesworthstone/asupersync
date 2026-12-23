@@ -8,6 +8,8 @@ publish = false
 
 [dependencies]
 asupersync = { path = "../../..", features = ["http3", "tls"] }
+# The last published version, for connections between it and this checkout.
+asupersync_0_7_0 = { package = "asupersync", version = "=0.7.0", features = ["http3", "tls"] }
 bytes = "1"
 futures-lite = "2"
 futures-util = "0.3"

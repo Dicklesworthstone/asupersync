@@ -19,6 +19,19 @@
 //! connection therefore costs ~0 CPU between wakeups instead of re-polling in
 //! a hot loop until the timeout fires. Under a runtime whose `Cx` carries I/O
 //! and timer drivers, the same wait uses those drivers instead.
+//!
+//! # Connecting to standard servers
+//!
+//! RFC 9000 section 7.3 makes the transport parameter
+//! `initial_source_connection_id` (`0x0f`) mandatory: it repeats the Source
+//! Connection ID of the client's first packet, and a standard server closes
+//! the handshake without it. Create the driver with
+//! [`QuicHandshakeDriver::client_for_connection_id`] and the same `local_cid`
+//! that [`NativeQuicUdpConnection::connect`] gets. `examples/http3_get.rs` is
+//! a complete HTTP/3 client.
+//!
+//! [`QuicHandshakeDriver::client`] sends the parameters as they are. Servers
+//! of this crate accept a client without `0x0f`.
 
 use std::fmt;
 use std::future::{Future, poll_fn};
@@ -35,6 +48,7 @@ use crate::net::atp::quic::{AtpPacketProtection, AtpPacketProtectionConfig};
 use crate::net::quic_core::{ConnectionId, ProtectedHeaderPrefix, TransportParameters};
 use crate::net::quic_native::PacketProtectionSpace;
 use crate::time::timeout;
+use crate::tracing_compat::{debug, warn};
 
 use super::connection::{NativeQuicConnectionConfig, NativeQuicConnectionError};
 use super::connection_manager::{
@@ -47,7 +61,8 @@ use super::endpoint::{
 };
 use super::endpoint_api::QuicConnection;
 use super::handshake_driver::{
-    QuicHandshakeDriver, client_handshake_over_udp_with_early_data, connection_refused_initial,
+    PROTOCOL_VIOLATION, QuicHandshakeDriver, TRANSPORT_PARAMETER_ERROR,
+    client_handshake_over_udp_with_early_data, connection_refused_initial,
     server_handshake_over_udp_with_early_data,
 };
 use super::managed_endpoint::{ManagedEndpointConfig, ManagedEndpointError, ManagedQuicEndpoint};
@@ -422,6 +437,18 @@ impl NativeQuicUdpConnection {
 
     /// Complete a client handshake over `endpoint` and bind its authenticated
     /// state directly to a live application-data connection.
+    ///
+    /// Standard servers need a driver made with
+    /// [`QuicHandshakeDriver::client_for_connection_id`] and this `local_cid`.
+    ///
+    /// # Errors
+    ///
+    /// [`NativeQuicUdpConnectionError::TransportParameters`] when the driver's
+    /// `initial_source_connection_id` (`0x0f`) is not `local_cid` (nothing is
+    /// sent), or when it has none and the server closes the handshake with
+    /// TRANSPORT_PARAMETER_ERROR or PROTOCOL_VIOLATION, the two codes RFC 9000
+    /// section 7.3 prescribes for that. Every other handshake failure is
+    /// [`NativeQuicUdpConnectionError::Handshake`].
     pub async fn connect(
         cx: &Cx,
         endpoint: QuicUdpEndpoint,
@@ -435,13 +462,25 @@ impl NativeQuicUdpConnection {
         if cx.checkpoint().is_err() {
             return Err(NativeQuicUdpConnectionError::Cancelled);
         }
-        if let Ok(local_params) = TransportParameters::decode(driver.local_transport_parameters())
-            && let Some(advertised_scid) = local_params.initial_source_connection_id()
-            && advertised_scid != local_cid
-        {
-            return Err(NativeQuicUdpConnectionError::TransportParameters(
-                "local initial_source_connection_id does not match client local_cid".into(),
-            ));
+        let mut lacks_source_cid = false;
+        if let Ok(local_params) = TransportParameters::decode(driver.local_transport_parameters()) {
+            match local_params.initial_source_connection_id() {
+                Some(advertised_scid) if advertised_scid != local_cid => {
+                    return Err(NativeQuicUdpConnectionError::TransportParameters(
+                        "local initial_source_connection_id does not match client local_cid".into(),
+                    ));
+                }
+                Some(_) => {}
+                None => {
+                    lacks_source_cid = true;
+                    warn!(
+                        peer = %peer_addr,
+                        "the client's QUIC transport parameters lack initial_source_connection_id \
+                         (0x0f); a standard server will close this handshake, \
+                         QuicHandshakeDriver::client_for_connection_id adds it"
+                    );
+                }
+            }
         }
         let mut endpoint = endpoint;
         let early_one_rtt_packets = match client_handshake_over_udp_with_early_data(
@@ -456,11 +495,21 @@ impl NativeQuicUdpConnection {
         {
             Ok(packets) => packets,
             Err(error) => {
-                return if cx.checkpoint().is_err() {
-                    Err(NativeQuicUdpConnectionError::Cancelled)
-                } else {
-                    Err(NativeQuicUdpConnectionError::Handshake(error))
-                };
+                if cx.checkpoint().is_err() {
+                    return Err(NativeQuicUdpConnectionError::Cancelled);
+                }
+                if lacks_source_cid
+                    && let Some(code @ (TRANSPORT_PARAMETER_ERROR | PROTOCOL_VIOLATION)) =
+                        driver.peer_close_error_code()
+                {
+                    return Err(NativeQuicUdpConnectionError::TransportParameters(format!(
+                        "the server closed the handshake with error {code:#04x}; RFC 9000 section \
+                         7.3 requires initial_source_connection_id (0x0f), which these client \
+                         parameters lack: create the driver with \
+                         QuicHandshakeDriver::client_for_connection_id"
+                    )));
+                }
+                return Err(NativeQuicUdpConnectionError::Handshake(error));
             }
         };
         // ATP's links call the handshake directly with their own parameter
@@ -679,6 +728,14 @@ impl NativeQuicUdpConnection {
             return Err(NativeQuicUdpConnectionError::TransportParameters(
                 "peer initial_source_connection_id does not match authenticated peer CID".into(),
             ));
+        }
+        if role == StreamRole::Server && peer_parameters.initial_source_connection_id().is_none() {
+            // RFC 9000 section 7.3 wants this refused, but no published
+            // asupersync client sends the parameter (asupersync-bi2462.276).
+            debug!(
+                peer_cid = ?peer_cid,
+                "accepted a QUIC client without initial_source_connection_id (0x0f)"
+            );
         }
         let bound =
             bind_transport_parameters(connection_config, &local_parameters, &peer_parameters);

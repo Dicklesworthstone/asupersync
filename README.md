@@ -702,6 +702,12 @@ its spawn gateway through transport completion. Request timeout/reset cancels
 that request, and awaited service exit joins admitted request regions and
 checks their cleanup outcomes.
 
+An HTTP/3 client is a `NativeH3Client` over `NativeQuicUdpConnection::connect`.
+For a standard server, create the handshake with
+`QuicHandshakeDriver::client_for_connection_id`: it adds the transport parameter
+`initial_source_connection_id`, without which such a server closes the
+connection. [`examples/http3_get.rs`](./examples/http3_get.rs) is a complete GET.
+
 The native session and listener can opt in to dynamic QPACK **decoding**:
 
 ```rust,ignore

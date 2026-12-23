@@ -2163,6 +2163,10 @@ required-features = ["channel-mpsc-select-e2e"]
 name = "production_service"
 required-features = ["sqlite"]
 
+[[example]]
+name = "http3_get"
+required-features = ["http3", "tls"]
+
 [profile.release]
 opt-level = 3
 lto = "fat"

@@ -169,6 +169,11 @@ pub(crate) const PEER_CLOSE_CODE: &str = "peer_closed";
 pub(crate) const PEER_CONNECTION_REFUSED_CODE: &str = "peer_connection_refused";
 /// RFC 9000 section 20.1: the server refuses to accept a new connection.
 const CONNECTION_REFUSED: u64 = 0x02;
+/// RFC 9000 section 20.1: the received transport parameters are invalid or
+/// lack a mandatory one.
+pub(crate) const TRANSPORT_PARAMETER_ERROR: u64 = 0x08;
+/// RFC 9000 section 20.1: a protocol error no more specific code covers.
+pub(crate) const PROTOCOL_VIOLATION: u64 = 0x0a;
 /// RFC 9001 section 4.8: CRYPTO_ERROR codes are this base plus the TLS alert.
 const CRYPTO_ERROR_BASE: u64 = 0x0100;
 
@@ -819,6 +824,11 @@ impl QuicHandshakeDriver {
     }
 
     /// Start a client handshake against `server_name`, advertising `transport_params`.
+    ///
+    /// The bytes are sent as given. A standard server closes the handshake
+    /// unless they hold `initial_source_connection_id` (`0x0f`) with the
+    /// client's Source Connection ID (RFC 9000 section 7.3), which
+    /// [`Self::client_for_connection_id`] adds.
     pub fn client(
         config: Arc<ClientConfig>,
         server_name: ServerName<'static>,
@@ -2020,6 +2030,11 @@ fn protect_long_header(
 /// client's chosen Destination CID its Source CID. It is about 60 bytes, well
 /// inside the three-times amplification limit (section 8.1).
 pub(crate) fn connection_refused_initial(datagram: &[u8]) -> Option<Vec<u8>> {
+    close_initial(datagram, CONNECTION_REFUSED)
+}
+
+/// [`connection_refused_initial`] with any transport error code.
+pub(crate) fn close_initial(datagram: &[u8], error_code: u64) -> Option<Vec<u8>> {
     if datagram.len() < MIN_INITIAL_DATAGRAM_BYTES {
         return None;
     }
@@ -2048,7 +2063,7 @@ pub(crate) fn connection_refused_initial(datagram: &[u8]) -> Option<Vec<u8>> {
         .ok()?;
     let mut payload = BytesMut::new();
     QuicFrame::ConnectionClose {
-        error_code: VarInt::from_u64_unchecked(CONNECTION_REFUSED),
+        error_code: VarInt::from_u64_unchecked(error_code),
         frame_type: Some(VarInt::from_u64_unchecked(0)),
         reason_phrase: Bytes::new(),
     }

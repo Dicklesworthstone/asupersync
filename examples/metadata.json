@@ -183,7 +183,7 @@
       "file": "examples/README.md",
       "loc": {
         "start": 1,
-        "end": 140
+        "end": 142
       },
       "kind": "markdown",
       "demonstrates": [
@@ -455,6 +455,26 @@
       "feature_flags": [],
       "run_command": "cargo run --example hello",
       "description": "Minimal async entry point using Asupersync's main macro and Cx checkpoint."
+    },
+    {
+      "name": "http3_get",
+      "file": "examples/http3_get.rs",
+      "loc": {
+        "start": 1,
+        "end": 120
+      },
+      "kind": "rust",
+      "demonstrates": [
+        "http3-client",
+        "quic-transport-parameters",
+        "tls-roots"
+      ],
+      "feature_flags": [
+        "http3",
+        "tls"
+      ],
+      "run_command": "cargo run --example http3_get --features http3,tls -- www.example.com 443 / /etc/ssl/cert.pem",
+      "description": "One HTTP/3 GET from any standard server over native QUIC."
     },
     {
       "name": "macros_basic",

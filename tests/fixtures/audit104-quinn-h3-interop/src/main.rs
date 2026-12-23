@@ -10,18 +10,24 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufReader};
 use std::net::{SocketAddr, UdpSocket as StdUdpSocket};
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use asupersync::atp::adapter::live::{
+    LiveAdapterBudget, LiveMasqueConnectUdpClient, LiveMasqueConnectUdpConfig, LiveSessionSecurity,
+    LiveWebTransportClient, LiveWebTransportConfig,
+};
 use asupersync::bytes::Bytes as AsupBytes;
 use asupersync::cx::Cx;
 use asupersync::http::h3::{NativeH3Client, NativeH3ClientConfig, NativeH3ClientError};
 use asupersync::http::h3_native::{H3PseudoHeaders, H3RequestHead, H3Settings};
 use asupersync::http::h3_quic::NativeH3Session;
 use asupersync::io::{AsyncRead, AsyncWrite, ReadBuf};
+use asupersync::net::atp::crypto::TransportCipherSuite;
 use asupersync::net::quic_core::{
     ConnectionId, ProtectedHeaderPrefix, TransportParameters, encode_version_negotiation,
 };
@@ -1710,6 +1716,592 @@ async fn case_h3_negative_cert_budgets_cancel() -> Result<String, String> {
     Ok(res)
 }
 
+// ---------------------------------------------------------------------------
+// asupersync-bi2462.276: transport parameter initial_source_connection_id
+// (0x0f, RFC 9000 section 7.3), against quinn and between two versions
+// ---------------------------------------------------------------------------
+#[path = "../../../../examples/http3_get.rs"]
+#[allow(dead_code)]
+mod http3_get;
+
+/// The same peer built from this checkout and from the published 0.7.0, whose
+/// clients never send `initial_source_connection_id`.
+macro_rules! asupersync_peer {
+    ($module:ident, $asupersync:ident) => {
+        mod $module {
+            use std::fmt::Debug;
+            use std::future::Future;
+            use std::net::SocketAddr;
+            use std::path::PathBuf;
+            use std::time::{Duration, Instant};
+
+            use rustls::pki_types::ServerName;
+            use tokio::sync::oneshot;
+            use $asupersync::bytes::Bytes;
+            use $asupersync::cx::Cx;
+            use $asupersync::net::atp::transport_quic::native_link::{
+                QuicClientTls, QuicServerTls, bind_server_endpoint, receive_on_endpoint,
+            };
+            use $asupersync::net::atp::transport_quic::{QuicConfig, send_path};
+            use $asupersync::net::quic_core::{ConnectionId, TransportParameters};
+            use $asupersync::net::quic_native::handshake_driver::{
+                ATP_QUIC_ALPN, QuicHandshakeDriver, client_config, server_config,
+            };
+            use $asupersync::net::quic_native::{
+                NativeQuicConnectionConfig, NativeQuicUdpConnection, QuicUdpEndpoint,
+                QuicUdpEndpointConfig,
+            };
+            use $asupersync::runtime::RuntimeBuilder;
+
+            use crate::{
+                CA_CERT_PEM, LEAF_CERT_PEM, LEAF_KEY_PEM, QUIC_ALPN, parse_cert, parse_key,
+            };
+
+            const MESSAGE: &[u8] = b"one message and its copy";
+
+            fn text(error: impl Debug) -> String {
+                format!("{error:?}")
+            }
+
+            fn run<F>(work: impl FnOnce(Cx) -> F + Send + 'static) -> Result<(), String>
+            where
+                F: Future<Output = Result<(), String>> + Send + 'static,
+            {
+                let runtime = RuntimeBuilder::current_thread().build().map_err(text)?;
+                let handle = runtime.handle();
+                runtime.block_on(
+                    handle
+                        .spawn(async move { work(Cx::current().expect("runtime task Cx")).await }),
+                )
+            }
+
+            pub fn parameters() -> Vec<u8> {
+                let limits = NativeQuicConnectionConfig::default();
+                let mut encoded = Vec::new();
+                TransportParameters {
+                    initial_max_data: Some(limits.connection_recv_limit),
+                    initial_max_stream_data_bidi_local: Some(limits.recv_window),
+                    initial_max_stream_data_bidi_remote: Some(limits.recv_window),
+                    initial_max_streams_bidi: Some(limits.max_local_bidi),
+                    ..TransportParameters::default()
+                }
+                .encode(&mut encoded)
+                .expect("encode transport parameters");
+                encoded
+            }
+
+            async fn bind(cx: &Cx) -> Result<QuicUdpEndpoint, String> {
+                let address = "127.0.0.1:0".parse().unwrap();
+                QuicUdpEndpoint::bind(cx, address, QuicUdpEndpointConfig::default())
+                    .await
+                    .map_err(text)
+            }
+
+            /// Send a message on a new stream and wait for the server's copy.
+            pub async fn ping(
+                cx: &Cx,
+                connection: &mut NativeQuicUdpConnection,
+            ) -> Result<(), String> {
+                let quic = connection.connection_mut();
+                let stream = quic.open_bidi_stream(cx).map_err(text)?;
+                quic.write_stream(cx, stream, Bytes::from_static(MESSAGE), true)
+                    .map_err(text)?;
+                let mut copy = Vec::new();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while copy.len() < MESSAGE.len() && Instant::now() < deadline {
+                    connection.flush(cx).await.map_err(text)?;
+                    connection
+                        .drive_io_once(cx, Duration::from_millis(50))
+                        .await
+                        .map_err(text)?;
+                    let quic = connection.connection_mut();
+                    copy.extend_from_slice(&quic.read_stream(cx, stream, 1024).map_err(text)?);
+                }
+                if copy == MESSAGE {
+                    Ok(())
+                } else {
+                    Err(format!("the server's copy: {copy:?}"))
+                }
+            }
+
+            /// Connect as every published client does, then [`ping`].
+            pub fn client_without_source_cid(server: SocketAddr) -> Result<(), String> {
+                run(move |cx| async move {
+                    let tls =
+                        client_config(vec![parse_cert(CA_CERT_PEM)], vec![QUIC_ALPN.to_vec()])
+                            .map_err(text)?;
+                    let name = ServerName::try_from("localhost").map_err(text)?;
+                    let mut connection = NativeQuicUdpConnection::connect(
+                        &cx,
+                        bind(&cx).await?,
+                        server,
+                        QuicHandshakeDriver::client(tls, name, parameters()).map_err(text)?,
+                        ConnectionId::new(b"a104init").unwrap(),
+                        ConnectionId::new(b"a104cli1").unwrap(),
+                        NativeQuicConnectionConfig::default(),
+                        QUIC_ALPN,
+                    )
+                    .await
+                    .map_err(text)?;
+                    ping(&cx, &mut connection).await
+                })
+            }
+
+            /// Accept one client whose first Destination Connection ID is
+            /// `a104init`, and send its message back.
+            pub fn echo_server(address: oneshot::Sender<SocketAddr>) -> Result<(), String> {
+                run(move |cx| async move {
+                    let endpoint = bind(&cx).await?;
+                    let _ = address.send(endpoint.local_addr());
+                    let tls = server_config(
+                        vec![parse_cert(LEAF_CERT_PEM)],
+                        parse_key(LEAF_KEY_PEM),
+                        vec![QUIC_ALPN.to_vec()],
+                    )
+                    .map_err(text)?;
+                    let mut connection = NativeQuicUdpConnection::accept(
+                        &cx,
+                        endpoint,
+                        QuicHandshakeDriver::server(tls, parameters()).map_err(text)?,
+                        ConnectionId::new(b"a104init").unwrap(),
+                        ConnectionId::new(b"a104srv1").unwrap(),
+                        NativeQuicConnectionConfig::default(),
+                        QUIC_ALPN,
+                    )
+                    .await
+                    .map_err(text)?;
+                    let mut received = Vec::new();
+                    let mut echoed = false;
+                    let mut end = Instant::now() + Duration::from_secs(5);
+                    while Instant::now() < end {
+                        connection.flush(&cx).await.map_err(text)?;
+                        connection
+                            .drive_io_once(&cx, Duration::from_millis(50))
+                            .await
+                            .map_err(text)?;
+                        let quic = connection.connection_mut();
+                        while let Some(ready) = quic.next_readable_stream(&cx).map_err(text)? {
+                            let stream = ready.stream_id;
+                            let data = quic.read_stream(&cx, stream, 1024).map_err(text)?;
+                            received.extend_from_slice(&data);
+                            if !echoed && received == MESSAGE {
+                                quic.write_stream(&cx, stream, Bytes::from_static(MESSAGE), true)
+                                    .map_err(text)?;
+                                echoed = true;
+                                // Stay a moment, for a lost packet.
+                                end = Instant::now() + Duration::from_millis(500);
+                            }
+                        }
+                    }
+                    if echoed {
+                        Ok(())
+                    } else {
+                        Err(format!("received {received:?}"))
+                    }
+                })
+            }
+
+            fn atp_config() -> Result<QuicConfig, String> {
+                let alpn = || vec![ATP_QUIC_ALPN.to_vec()];
+                let mut config = QuicConfig::default().use_transport_authenticated_symbols();
+                config.client_tls = Some(QuicClientTls {
+                    server_name: ServerName::try_from("localhost").map_err(text)?,
+                    config: client_config(vec![parse_cert(CA_CERT_PEM)], alpn()).map_err(text)?,
+                });
+                let leaf = vec![parse_cert(LEAF_CERT_PEM)];
+                config.server_tls = Some(QuicServerTls {
+                    config: server_config(leaf, parse_key(LEAF_KEY_PEM), alpn()).map_err(text)?,
+                });
+                config.idle_timeout = Duration::from_secs(20);
+                config.handshake_timeout = Duration::from_secs(20);
+                config.accept_timeout = Duration::from_secs(20);
+                Ok(config)
+            }
+
+            pub fn atp_send(server: SocketAddr, source: PathBuf) -> Result<(), String> {
+                run(move |cx| async move {
+                    send_path(&cx, server, &source, atp_config()?, "audit104-sender")
+                        .await
+                        .map(drop)
+                        .map_err(text)
+                })
+            }
+
+            pub fn atp_receive(
+                address: oneshot::Sender<SocketAddr>,
+                destination: PathBuf,
+            ) -> Result<(), String> {
+                run(move |cx| async move {
+                    let endpoint = bind_server_endpoint(&cx, "127.0.0.1:0".parse().unwrap())
+                        .await
+                        .map_err(text)?;
+                    let _ = address.send(endpoint.local_addr());
+                    let config = atp_config()?;
+                    receive_on_endpoint(&cx, endpoint, &destination, &config, "audit104-receiver")
+                        .await
+                        .map(drop)
+                        .map_err(text)
+                })
+            }
+        }
+    };
+}
+
+asupersync_peer!(this_checkout, asupersync);
+asupersync_peer!(published_0_7_0, asupersync_0_7_0);
+
+/// A client of this checkout that sends the parameter.
+fn client_with_source_cid(server: SocketAddr) -> Result<(), String> {
+    run_asup(move |cx| async move {
+        let roots = vec![parse_cert(CA_CERT_PEM)];
+        let mut connection =
+            asup_connect_to(&cx, server, QUIC_ALPN, roots, "localhost", 1200).await?;
+        this_checkout::ping(&cx, &mut connection).await
+    })
+}
+
+/// Run a server and a client on threads of their own.
+async fn run_both(
+    server: impl FnOnce(tokio::sync::oneshot::Sender<SocketAddr>) -> Result<(), String> + Send + 'static,
+    client: impl FnOnce(SocketAddr) -> Result<(), String> + Send + 'static,
+) -> Result<(), String> {
+    let (address_tx, address_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::task::spawn_blocking(move || server(address_tx));
+    let address = address_rx.await.map_err(|_| "the server did not bind")?;
+    let client = tokio::task::spawn_blocking(move || client(address)).await;
+    let server = tokio::time::timeout(Duration::from_secs(10), server).await;
+    match (client, server) {
+        (Ok(Ok(())), Ok(Ok(Ok(())))) => Ok(()),
+        (client, server) => Err(format!("client: {client:?}, server: {server:?}")),
+    }
+}
+
+async fn case_atp_transfer(
+    direction: &str,
+    receive: fn(tokio::sync::oneshot::Sender<SocketAddr>, PathBuf) -> Result<(), String>,
+    send: fn(SocketAddr, PathBuf) -> Result<(), String>,
+) -> Result<String, String> {
+    let directory =
+        std::env::temp_dir().join(format!("audit104-{}-{direction}", std::process::id()));
+    let received = directory.join("received");
+    let source = directory.join("payload.bin");
+    let payload: Vec<u8> = (0..300_000u32).map(|i| (i * 31 % 253) as u8).collect();
+    std::fs::create_dir_all(&received).map_err(|e| format!("{}: {e}", received.display()))?;
+    std::fs::write(&source, &payload).map_err(|e| format!("{}: {e}", source.display()))?;
+    let destination = received.clone();
+    let outcome = run_both(
+        move |address| receive(address, destination),
+        move |server| send(server, source),
+    )
+    .await;
+    let copy = std::fs::read(received.join("payload.bin"));
+    let _ = std::fs::remove_dir_all(&directory);
+    outcome?;
+    if copy.map_err(|e| format!("received file: {e}"))? != payload {
+        return Err("the received file differs".into());
+    }
+    Ok(format!("file={}B identical=true", payload.len()))
+}
+
+/// quinn closes the handshake with TRANSPORT_PARAMETER_ERROR; the caller has to
+/// learn which parameter is missing and what adds it.
+async fn case_quic_missing_source_cid_is_named_against_quinn() -> Result<String, String> {
+    let server_ep = quinn::Endpoint::server(
+        quinn_server_config(QUIC_ALPN, None),
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .map_err(|e| format!("quinn server bind: {e}"))?;
+    let server_addr = server_ep.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let refusal = match server_ep.accept().await {
+            Some(incoming) => match incoming.await {
+                Ok(_) => "accepted".to_string(),
+                Err(error) => error.to_string(),
+            },
+            None => "no connection".to_string(),
+        };
+        // The endpoint has to live until the close is on its way.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        refusal
+    });
+    let client =
+        tokio::task::spawn_blocking(move || this_checkout::client_without_source_cid(server_addr))
+            .await
+            .map_err(|e| format!("client join: {e}"))?;
+    let refusal = tokio::time::timeout(Duration::from_secs(5), server_task)
+        .await
+        .map_err(|_| "quinn saw no connection".to_string())?
+        .map_err(|e| format!("server join: {e}"))?;
+    match client {
+        Err(error)
+            if error.starts_with("TransportParameters(")
+                && error.contains("error 0x08")
+                && error.contains("initial_source_connection_id (0x0f)")
+                && error.contains("client_for_connection_id") =>
+        {
+            let sent = TransportParameters::decode(&this_checkout::parameters());
+            Ok(format!("quinn={refusal:?} client={error} sent={sent:?}"))
+        }
+        other => Err(format!("quinn={refusal:?} client={other:?}")),
+    }
+}
+
+/// One GET through `examples/http3_get.rs` and one POST with a body.
+async fn case_h3_asup_client_get_and_post_to_quinn_h3() -> Result<String, String> {
+    let server_ep = quinn::Endpoint::server(
+        quinn_server_config(H3_ALPN, None),
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .map_err(|e| format!("bind: {e}"))?;
+    let server_addr = server_ep.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let mut requests = Vec::new();
+        for _ in 0..2 {
+            let incoming = server_ep.accept().await.ok_or("no connection")?;
+            let conn = incoming.await.map_err(|e| format!("quinn: {e}"))?;
+            let mut h3_conn = h3::server::Connection::new(h3_quinn::Connection::new(conn))
+                .await
+                .map_err(|e| format!("h3 server: {e}"))?;
+            let resolver = h3_conn
+                .accept()
+                .await
+                .map_err(|e| format!("h3 accept: {e}"))?
+                .ok_or("no request")?;
+            let (request, mut stream) = resolver
+                .resolve_request()
+                .await
+                .map_err(|e| format!("h3 request: {e}"))?;
+            let mut body = format!("{} {} ", request.method(), request.uri()).into_bytes();
+            while let Some(mut chunk) = stream
+                .recv_data()
+                .await
+                .map_err(|e| format!("h3 body: {e}"))?
+            {
+                while chunk.has_remaining() {
+                    let bytes = chunk.chunk();
+                    body.extend_from_slice(bytes);
+                    let length = bytes.len();
+                    chunk.advance(length);
+                }
+            }
+            requests.push(String::from_utf8_lossy(&body).into_owned());
+            let response = http::Response::builder().status(200).body(()).unwrap();
+            stream
+                .send_response(response)
+                .await
+                .map_err(|e| format!("h3 response: {e}"))?;
+            stream
+                .send_data(bytes::Bytes::from(body))
+                .await
+                .map_err(|e| format!("h3 data: {e}"))?;
+            stream.finish().await.map_err(|e| format!("h3 end: {e}"))?;
+            // Until the client closes, so that nothing it still needs is lost.
+            let _ = tokio::time::timeout(Duration::from_secs(5), h3_conn.accept()).await;
+        }
+        Ok::<Vec<String>, String>(requests)
+    });
+
+    let answers = tokio::task::spawn_blocking(move || {
+        run_asup(move |cx| async move {
+            let roots = vec![parse_cert(CA_CERT_PEM)];
+            let got = http3_get::get(&cx, server_addr, "localhost", "/hello?a=1", roots.clone())
+                .await
+                .map_err(|e| format!("GET: {e}"))?;
+            let connection =
+                asup_connect_to(&cx, server_addr, H3_ALPN, roots, "localhost", 0).await?;
+            let client = NativeH3Client::new(connection, NativeH3ClientConfig::default())
+                .map_err(|e| format!("client: {e:?}"))?;
+            let head = H3RequestHead::new(
+                H3PseudoHeaders {
+                    method: Some("POST".into()),
+                    scheme: Some("https".into()),
+                    authority: Some("localhost".into()),
+                    path: Some("/submit".into()),
+                    ..H3PseudoHeaders::default()
+                },
+                Vec::new(),
+            )
+            .map_err(|e| format!("head: {e:?}"))?;
+            let posted = client
+                .execute(&cx, head, AsupBytes::from_static(b"body of the POST"))
+                .await
+                .map_err(|e| format!("POST: {e:?}"))?;
+            Ok::<_, String>([got, posted].map(|answer| {
+                let body = String::from_utf8_lossy(&answer.body).into_owned();
+                (answer.head.status, body)
+            }))
+        })
+    })
+    .await
+    .map_err(|e| format!("client join: {e}"))?;
+    let requests = tokio::time::timeout(Duration::from_secs(10), server_task)
+        .await
+        .map_err(|_| format!("server timeout, client: {answers:?}"))?
+        .map_err(|e| format!("server join: {e}"))?;
+    let port = server_addr.port();
+    let expected = [
+        format!("GET https://localhost:{port}/hello?a=1 "),
+        "POST https://localhost/submit body of the POST".to_string(),
+    ];
+    let answers = answers.map_err(|e| format!("{e}, server: {requests:?}"))?;
+    if requests.as_deref() != Ok(expected.as_slice())
+        || answers != expected.map(|request| (200, request))
+    {
+        return Err(format!("answers={answers:?} requests={requests:?}"));
+    }
+    Ok("GET=200 (examples/http3_get.rs) POST=200, both bodies as sent".into())
+}
+
+/// What a live adapter client reports, and `method :protocol path` of the
+/// request a quinn + h3 server with extended CONNECT answered with 200.
+/// What follows the 200 is asupersync's own framing and not checked here.
+async fn live_connect_to_quinn_h3(
+    client: impl FnOnce(SocketAddr) -> (u64, String) + Send + 'static,
+    expected: &str,
+) -> Result<String, String> {
+    let server_ep = quinn::Endpoint::server(
+        quinn_server_config(H3_ALPN, Some(1200)),
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .map_err(|e| format!("bind: {e}"))?;
+    let server_addr = server_ep.local_addr().unwrap();
+    let (report, reported) = tokio::sync::oneshot::channel();
+    let server_task = tokio::spawn(async move {
+        let mut open = None;
+        let seen = async {
+            let incoming = server_ep.accept().await.ok_or("no connection")?;
+            let conn = incoming.await.map_err(|e| format!("quinn: {e}"))?;
+            let mut h3_conn: h3::server::Connection<_, bytes::Bytes> = h3::server::builder()
+                .enable_extended_connect(true)
+                .enable_datagram(true)
+                .build(h3_quinn::Connection::new(conn))
+                .await
+                .map_err(|e| format!("h3 server: {e}"))?;
+            let resolver = h3_conn
+                .accept()
+                .await
+                .map_err(|e| format!("h3 accept: {e}"))?
+                .ok_or("no request")?;
+            let (request, mut stream) = resolver
+                .resolve_request()
+                .await
+                .map_err(|e| format!("h3 request: {e}"))?;
+            let protocol = request
+                .extensions()
+                .get::<h3::ext::Protocol>()
+                .map_or("none", h3::ext::Protocol::as_str)
+                .to_string();
+            let seen = format!("{} {protocol} {}", request.method(), request.uri().path());
+            let response = http::Response::builder().status(200).body(()).unwrap();
+            stream
+                .send_response(response)
+                .await
+                .map_err(|e| format!("h3 response: {e}"))?;
+            stream.finish().await.map_err(|e| format!("h3 end: {e}"))?;
+            open = Some((h3_conn, stream));
+            Ok::<String, String>(seen)
+        }
+        .await;
+        let _ = report.send(seen);
+        // The live clients leave without a CONNECTION_CLOSE, so waiting for their end here would
+        // take until the idle timeout. The connection stays open until the client has reported.
+        std::future::pending::<()>().await;
+        drop(open);
+    });
+    let (negotiated, outcome) = tokio::task::spawn_blocking(move || client(server_addr))
+        .await
+        .map_err(|e| format!("client join: {e}"))?;
+    let seen = tokio::time::timeout(Duration::from_secs(5), reported)
+        .await
+        .map_err(|_| format!("server timeout, client: {outcome}"))?
+        .map_err(|e| format!("server: {e}"))?;
+    server_task.abort();
+    if negotiated != 1 || seen.as_deref() != Ok(expected) {
+        return Err(format!(
+            "negotiated_connections={negotiated} server={seen:?} client={outcome}"
+        ));
+    }
+    Ok(format!(
+        "negotiated_connections=1 request={expected:?} answered=200"
+    ))
+}
+
+fn live_security() -> LiveSessionSecurity {
+    LiveSessionSecurity::new(
+        [0x5a; 32],
+        [0x11; 16],
+        "audit104-live",
+        TransportCipherSuite::Aes256Gcm,
+    )
+}
+
+async fn case_h3_live_webtransport_client_to_quinn_h3() -> Result<String, String> {
+    let client = |server| {
+        run_asup(move |cx| async move {
+            let config = LiveWebTransportConfig {
+                root_ca_pem: CA_CERT_PEM.as_bytes().to_vec(),
+                server_name: "localhost".into(),
+                authority: "localhost".into(),
+                path: "/atp/wt".into(),
+                origin: "https://browser.example.test".into(),
+                budget: LiveAdapterBudget::default(),
+            };
+            let mut client = LiveWebTransportClient::new();
+            let dcid = ConnectionId::new(b"a104init").unwrap();
+            let outcome = client
+                .transfer(
+                    &cx,
+                    server,
+                    dcid,
+                    &config,
+                    &live_security(),
+                    b"payload",
+                    None,
+                )
+                .await;
+            (
+                client.ledger().negotiated_connections,
+                format!("{outcome:?}"),
+            )
+        })
+    };
+    live_connect_to_quinn_h3(client, "CONNECT webtransport /atp/wt").await
+}
+
+async fn case_h3_live_masque_client_to_quinn_h3() -> Result<String, String> {
+    let client = |proxy| {
+        run_asup(move |cx| async move {
+            let config = LiveMasqueConnectUdpConfig {
+                root_ca_pem: CA_CERT_PEM.as_bytes().to_vec(),
+                proxy_server_name: "localhost".into(),
+                proxy_authority: "localhost".into(),
+                authorization: None,
+                target_addr: "192.0.2.1:4433".parse().unwrap(),
+                budget: LiveAdapterBudget::default(),
+            };
+            let mut client = LiveMasqueConnectUdpClient::new();
+            let dcid = ConnectionId::new(b"a104init").unwrap();
+            let outcome = client
+                .transfer(
+                    &cx,
+                    proxy,
+                    dcid,
+                    &config,
+                    &live_security(),
+                    b"payload",
+                    None,
+                )
+                .await;
+            (
+                client.ledger().negotiated_connections,
+                format!("{outcome:?}"),
+            )
+        })
+    };
+    let request = "CONNECT connect-udp /.well-known/masque/udp/192.0.2.1/4433/";
+    live_connect_to_quinn_h3(client, request).await
+}
+
 #[tokio::main]
 async fn main() {
     println!("=== audit104-quinn-h3-interop (independent-peer qualification) ===");
@@ -1717,7 +2309,7 @@ async fn main() {
         "effective_protocols: QUICv1 (RFC 9000/9001/9221, ALPN=asup-interop), HTTP/3 (RFC 9114/9204, ALPN=h3)"
     );
     println!(
-        "peers: local=asupersync-0.7.0 independent_quic=quinn-0.11.12(quinn-proto-0.11.19) independent_h3=h3-0.0.9+h3-quinn-0.0.12 tls=rustls-0.23(ring)"
+        "peers: local=asupersync-checkout published=asupersync-0.7.0 independent_quic=quinn-0.11.12(quinn-proto-0.11.19) independent_h3=h3-0.0.9+h3-quinn-0.0.12 tls=rustls-0.23(ring)"
     );
 
     let quic_cases: Vec<(&str, Result<String, String>)> = vec![
@@ -1749,6 +2341,52 @@ async fn main() {
             "version_negotiation_both_directions",
             case_quic_version_negotiation_both_directions().await,
         ),
+        (
+            "missing_source_cid_is_named_against_quinn",
+            case_quic_missing_source_cid_is_named_against_quinn().await,
+        ),
+        (
+            "client_without_source_cid_to_this_server",
+            run_both(
+                this_checkout::echo_server,
+                this_checkout::client_without_source_cid,
+            )
+            .await
+            .map(|()| "echo ok".to_string()),
+        ),
+        (
+            "published_0_7_0_client_to_this_server",
+            run_both(
+                this_checkout::echo_server,
+                published_0_7_0::client_without_source_cid,
+            )
+            .await
+            .map(|()| "echo ok".to_string()),
+        ),
+        (
+            "this_client_to_published_0_7_0_server",
+            run_both(published_0_7_0::echo_server, client_with_source_cid)
+                .await
+                .map(|()| "echo ok".to_string()),
+        ),
+        (
+            "atp_published_0_7_0_sender_to_this_receiver",
+            case_atp_transfer(
+                "old-to-new",
+                this_checkout::atp_receive,
+                published_0_7_0::atp_send,
+            )
+            .await,
+        ),
+        (
+            "atp_this_sender_to_published_0_7_0_receiver",
+            case_atp_transfer(
+                "new-to-old",
+                published_0_7_0::atp_receive,
+                this_checkout::atp_send,
+            )
+            .await,
+        ),
     ];
 
     let h3_cases: Vec<(&str, Result<String, String>)> = vec![
@@ -1763,6 +2401,18 @@ async fn main() {
         (
             "asup_h3_negative_cert_budgets_cancel_no_h1_retry",
             case_h3_negative_cert_budgets_cancel().await,
+        ),
+        (
+            "asup_h3_client_get_and_post_to_quinn_h3_server",
+            case_h3_asup_client_get_and_post_to_quinn_h3().await,
+        ),
+        (
+            "asup_live_webtransport_client_to_quinn_h3_server",
+            case_h3_live_webtransport_client_to_quinn_h3().await,
+        ),
+        (
+            "asup_live_masque_client_to_quinn_h3_server",
+            case_h3_live_masque_client_to_quinn_h3().await,
         ),
     ];
 

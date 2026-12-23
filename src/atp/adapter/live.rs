@@ -2010,8 +2010,8 @@ fn h3_quic_connection_config() -> NativeQuicConnectionConfig {
 }
 
 #[cfg(all(feature = "http3", feature = "tls"))]
-fn encode_h3_transport_parameters(config: NativeQuicConnectionConfig) -> Result<Vec<u8>, LiveAdapterError> {
-    let params = TransportParameters {
+fn h3_transport_parameters(config: NativeQuicConnectionConfig) -> TransportParameters {
+    TransportParameters {
         max_udp_payload_size: Some(1_200),
         initial_max_data: Some(config.connection_recv_limit),
         initial_max_stream_data_bidi_local: Some(config.recv_window),
@@ -2022,9 +2022,15 @@ fn encode_h3_transport_parameters(config: NativeQuicConnectionConfig) -> Result<
         disable_active_migration: true,
         max_datagram_frame_size: Some(config.max_datagram_frame_size as u64),
         ..TransportParameters::default()
-    };
+    }
+}
+
+#[cfg(all(feature = "http3", feature = "tls"))]
+fn encode_h3_transport_parameters(
+    config: NativeQuicConnectionConfig,
+) -> Result<Vec<u8>, LiveAdapterError> {
     let mut encoded = Vec::new();
-    params
+    h3_transport_parameters(config)
         .encode(&mut encoded)
         .map_err(|e| LiveAdapterError::Io(format!("encode QUIC transport params: {e}")))?;
     Ok(encoded)
@@ -2566,14 +2572,20 @@ impl LiveWebTransportClient {
                 reason: format!("invalid WebTransport SNI: {e}"),
             }
         })?;
-        let driver =
-            QuicHandshakeDriver::client(client_tls, sni, encode_h3_transport_parameters(conn_cfg)?)
-                .map_err(|e| {
-                    self.ledger.failed_connections = self.ledger.failed_connections.saturating_add(1);
-                    LiveAdapterError::TlsHandshakeRejected {
-                        reason: e.to_string(),
-                    }
-                })?;
+        let client_cid =
+            ConnectionId::new(b"atpwtc01").map_err(|e| LiveAdapterError::Io(e.to_string()))?;
+        let driver = QuicHandshakeDriver::client_for_connection_id(
+            client_tls,
+            sni,
+            h3_transport_parameters(conn_cfg),
+            client_cid,
+        )
+        .map_err(|e| {
+            self.ledger.failed_connections = self.ledger.failed_connections.saturating_add(1);
+            LiveAdapterError::TlsHandshakeRejected {
+                reason: e.to_string(),
+            }
+        })?;
 
         let client_endpoint = QuicUdpEndpoint::bind(
             cx,
@@ -2586,8 +2598,6 @@ impl LiveWebTransportClient {
             LiveAdapterError::Io(e.to_string())
         })?;
         let local_addr = client_endpoint.local_addr();
-        let client_cid = ConnectionId::new(b"atpwtc01")
-            .map_err(|e| LiveAdapterError::Io(e.to_string()))?;
 
         let quic_conn = match crate::time::timeout(
             cx.now(),
@@ -3462,14 +3472,20 @@ impl LiveMasqueConnectUdpClient {
                 reason: format!("invalid proxy SNI: {e}"),
             }
         })?;
-        let driver =
-            QuicHandshakeDriver::client(client_tls, sni, encode_h3_transport_parameters(conn_cfg)?)
-                .map_err(|e| {
-                    self.ledger.failed_connections = self.ledger.failed_connections.saturating_add(1);
-                    LiveAdapterError::TlsHandshakeRejected {
-                        reason: e.to_string(),
-                    }
-                })?;
+        let client_cid =
+            ConnectionId::new(b"atpmqc01").map_err(|e| LiveAdapterError::Io(e.to_string()))?;
+        let driver = QuicHandshakeDriver::client_for_connection_id(
+            client_tls,
+            sni,
+            h3_transport_parameters(conn_cfg),
+            client_cid,
+        )
+        .map_err(|e| {
+            self.ledger.failed_connections = self.ledger.failed_connections.saturating_add(1);
+            LiveAdapterError::TlsHandshakeRejected {
+                reason: e.to_string(),
+            }
+        })?;
 
         let client_endpoint = QuicUdpEndpoint::bind(
             cx,
@@ -3482,8 +3498,6 @@ impl LiveMasqueConnectUdpClient {
             LiveAdapterError::Io(e.to_string())
         })?;
         let local_addr = client_endpoint.local_addr();
-        let client_cid = ConnectionId::new(b"atpmqc01")
-            .map_err(|e| LiveAdapterError::Io(e.to_string()))?;
 
         let quic_conn = match crate::time::timeout(
             cx.now(),

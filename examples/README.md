@@ -69,6 +69,8 @@ this index.
   in-process peer and transfer state.
 - [`channel_mpsc_select_e2e.rs`](channel_mpsc_select_e2e.rs) — thin target for
   the production MPSC/select E2E harness.
+- [`http3_get.rs`](http3_get.rs) — one HTTP/3 GET from any standard server over
+  native QUIC.
 - [`prometheus_metrics.rs`](prometheus_metrics.rs) — metrics provider and
   Prometheus-style export.
 - [`atp_dogfood_demo.sh`](atp_dogfood_demo.sh) — manual ATP operator workflow.
