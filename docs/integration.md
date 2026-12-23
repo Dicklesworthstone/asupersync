@@ -1500,9 +1500,9 @@ rustdoc output.
 
 ### Spork (OTP Mental Model on Asupersync)
 
-Spork is the OTP-grade library layer being built on top of Asupersync's core
-invariants: structured concurrency, explicit cancellation, obligation linearity,
-and deterministic lab execution.
+Spork is the OTP-style library layer on top of Asupersync's core invariants:
+structured concurrency, explicit cancellation, obligation linearity, and
+deterministic lab execution.
 
 Think of Spork as:
 - OTP ergonomics (supervision, naming, call/cast, link/monitor)
@@ -1515,9 +1515,9 @@ Think of Spork as:
 |------------|-----------------------------|
 | Process | Region-owned task/actor (never detached) |
 | Supervisor | Compiled restart topology over regions |
-| Link | Failure coupling via supervision/escalation rules |
+| Link | When either linked task ends abnormally, the other one is cancelled |
 | Monitor + DOWN | Observation channel with deterministic ordering |
-| Registry | Name leases as obligations (commit/abort, no stale ownership) |
+| Registry | Name leases that are committed or aborted. `TrackedNameRegistry` leases are runtime obligations; a raw `NameRegistry` lease panics when dropped unresolved |
 | call/cast | Request-response vs fire-and-forget mailbox flows |
 
 #### Capability Wiring Patterns (No Globals)
@@ -1529,20 +1529,26 @@ ambient singletons and makes lab execution deterministic and replayable.
 Patterns:
 
 - **Registry injection (capability-scoped naming)**:
-  - Construct a registry capability and pass it into your app spec.
-  - All child contexts spawned by the app inherit the same registry handle.
+  - Construct a shared registry, pass its handle into your app spec, and give the
+    registry itself to the children that register names.
+  - All child contexts spawned by the app inherit the same registry handle. The
+    handle only marks that a registry is present (`Cx::registry_handle()`); it
+    has no lookup or registration methods.
 
   ```ignore
+  use asupersync::cx::{NameRegistry, RegistryCap, RegistryHandle};
   use asupersync::spork::prelude::*;
   use std::sync::Arc;
 
-  let registry = NameRegistry::new();
-  let registry = RegistryHandle::new(Arc::new(registry));
+  let registry = Arc::new(parking_lot::Mutex::new(NameRegistry::new()));
+  let handle = RegistryHandle::new(Arc::clone(&registry) as Arc<dyn RegistryCap>);
 
   let app = AppSpec::new("my_app")
-      .with_registry(registry)
-      .child(/* ... */);
+      .with_registry(handle)
+      .child(/* a child that owns a clone of `registry` */);
   ```
+
+  `examples/spork_minimal_supervised_app.rs` is a complete program.
 
 - **Remote spawning (explicit distributed authority)**:
   - Attach a `RemoteCap` to the root `Cx` (tests) or configure it via your runtime
@@ -1579,12 +1585,16 @@ by starting new executions, not rewriting old outcomes.
 
 Practical implications:
 - `Err` may restart (policy + budget dependent)
-- `Cancelled` typically maps to stop (external directive)
-- `Panicked` maps to stop/escalate (never "healed" in place)
+- `Cancelled` typically maps to stop (external directive); only a managed
+  supervisor with `ManagedRestartMode::Permanent` starts a new instance
+- `Panicked` depends on the supervisor. The decision function
+  `Supervisor::on_failure` stops the child. A managed supervisor starts a new
+  instance under `Permanent` and `Transient`, and a supervised actor follows its
+  `SupervisionStrategy`. Choose `Temporary` or `Stop` when a panic must be final.
 
 See:
-- `docs/spork_glossary_invariants.md` (INV-6, INV-6A)
-- `src/supervision.rs` (`Supervisor::on_failure`)
+- `docs/spork_glossary_invariants.md` (INV-6 has the table per supervisor, INV-6A)
+- `src/supervision.rs` (`Supervisor::on_failure`, `ManagedRestartMode`)
 
 #### Deterministic Incident Workflow (Spork-oriented)
 
@@ -1604,9 +1614,21 @@ See:
 
 #### Current Surface Status
 
-The Spork layer is actively being built. For concrete API shape and module map:
+GenServers, supervision trees, links, monitors, names, process groups and the
+event manager are implemented. For the API shape and the module map:
 - `docs/spork_glossary_invariants.md` (Section 1 glossary, Section 6 API map)
+- `docs/otp_comparison.md` (what maps to which OTP concept, and what does not)
 - `docs/spork_deterministic_ordering.md` (mailbox/down/registry ordering contracts)
+
+Children that are added and removed at run time, and names:
+- `docs/dynamic_supervision.md` (one owner starts and stops named workers)
+- `docs/dynamic_supervisor_service.md` (many tasks submit workers)
+- `docs/named_supervision.md` (names for the children of a managed supervisor)
+- `docs/tracked_names.md` (names that region accounting knows about)
+
+`docs/initialized_supervisor_topologies.md` and
+`docs/initialized_supervisor_startup.md` describe supervisors that wait for their
+children to be ready. They need the `test-internals` feature and are experimental.
 
 ---
 
