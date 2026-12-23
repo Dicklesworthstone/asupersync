@@ -48,6 +48,13 @@
 //!   retired epoch's key material. [`JointTransportSession::shutdown`] zeroes all
 //!   live keys, IV bases, and root PRK immediately and rejects any subsequent
 //!   encrypt/decrypt with [`TransportCryptoError::SessionClosed`].
+//! - **Fresh keys are up to the caller:** two sessions with the same root key,
+//!   session ID, transfer ID, version and suite have the same keys and nonces.
+//!   Until `br-asupersync-bi2462.193` changes that, a session ID must never be
+//!   used a second time, not even to resume the same transfer.
+//! - **Objects without a session:** relay, mailbox and swarm seal for a
+//!   recipient who is not there. `seal_object` mixes 32 random bytes into the
+//!   key of each object and sends them in its header.
 //! - **Evidence hygiene:** [`SessionRootKey`], subkeys, and session diagnostics
 //!   never print keys, sensitive paths, or plaintext payloads in `Debug`/`Display`.
 
@@ -363,6 +370,8 @@ pub enum TransportCryptoError {
     SessionClosed,
     /// Transfer payload integrity mismatch against authenticated manifest.
     IntegrityMismatch,
+    /// The operating system gave no random bytes, so nothing was sealed.
+    NoRandomBytes(String),
     /// Underlying socket I/O error.
     Io(String),
 }
@@ -389,6 +398,7 @@ impl fmt::Display for TransportCryptoError {
             Self::KeyExpired { epoch } => write!(f, "key epoch {epoch} expired"),
             Self::SessionClosed => f.write_str("transport crypto session is closed"),
             Self::IntegrityMismatch => f.write_str("transfer digest mismatch against manifest"),
+            Self::NoRandomBytes(msg) => write!(f, "no random bytes: {msg}"),
             Self::Io(msg) => write!(f, "transport I/O error: {msg}"),
         }
     }
@@ -399,7 +409,7 @@ impl std::error::Error for TransportCryptoError {}
 /// Immutable session identity bound across both TCP control and UDP symbols.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AuthenticatedSessionIdentity {
-    /// 128-bit unique authenticated session identifier.
+    /// 128-bit session identifier, which the caller must never use twice.
     pub session_id: [u8; 16],
     /// Transfer identifier bound into both key derivation and AAD.
     pub transfer_id: String,
@@ -679,6 +689,9 @@ impl Drop for JointTransportSession {
 impl JointTransportSession {
     /// Establish one side of a joint TCP+UDP AEAD session after strict policy
     /// negotiation (rejects unprotected downgrade and empty transfer IDs).
+    ///
+    /// `session_id` must be new for every session under one root key: with the same arguments
+    /// the keys and nonces of an earlier session come back.
     pub fn establish(
         role: SessionRole,
         session_id: [u8; 16],
@@ -1382,6 +1395,131 @@ pub fn encode_symbol_chunk(chunk_idx: u32, data: &[u8]) -> Vec<u8> {
     out
 }
 
+/// First bytes of an object sealed by [`seal_object`].
+const SEALED_OBJECT_MAGIC: [u8; 4] = *b"AT1S";
+const SEALED_OBJECT_VERSION_V1: u8 = 1;
+const SEALED_OBJECT_RANDOM_LEN: usize = 32;
+/// Magic, version, cipher suite, random bytes.
+const SEALED_OBJECT_HEADER_LEN: usize = 4 + 1 + 1 + SEALED_OBJECT_RANDOM_LEN;
+
+/// Seal one object for a recipient who cannot answer, such as mail or a piece of a data set.
+///
+/// Every call draws 32 random bytes from the operating system. They travel in the header and go
+/// into the key, so each call has a key and a nonce of its own, even for the same object. If the
+/// system has no random bytes, nothing is sealed.
+///
+/// `object_id` is authenticated but not sent: the recipient has to know which object they expect.
+/// A recipient who gets the same object a second time cannot tell it from the first, and whoever
+/// learns the root key later can open every object recorded before.
+pub(crate) fn seal_object(
+    root_key: &SessionRootKey,
+    suite: TransportCipherSuite,
+    object_id: &str,
+    plaintext: &[u8],
+) -> Result<Vec<u8>, TransportCryptoError> {
+    let mut random = [0u8; SEALED_OBJECT_RANDOM_LEN];
+    getrandom::fill(&mut random)
+        .map_err(|err| TransportCryptoError::NoRandomBytes(err.to_string()))?;
+    seal_object_with(root_key, suite, object_id, plaintext, &random)
+}
+
+/// Bytes that were used before give a key and a nonce away. Only tests choose them.
+fn seal_object_with(
+    root_key: &SessionRootKey,
+    suite: TransportCipherSuite,
+    object_id: &str,
+    plaintext: &[u8],
+    random: &[u8; SEALED_OBJECT_RANDOM_LEN],
+) -> Result<Vec<u8>, TransportCryptoError> {
+    let mut sealed = Vec::with_capacity(SEALED_OBJECT_HEADER_LEN + plaintext.len() + AEAD_TAG_LEN);
+    sealed.extend_from_slice(&SEALED_OBJECT_MAGIC);
+    sealed.push(SEALED_OBJECT_VERSION_V1);
+    sealed.push(suite.wire_tag());
+    sealed.extend_from_slice(random);
+    let subkey = derive_object_key(root_key, random, &sealed, object_id);
+    let aad = object_context(b"ATP-ONESHOT-AAD-V1\0", &sealed, object_id);
+    let (ciphertext, auth_tag) = aead_seal(suite, &subkey.key, &subkey.iv_base, &aad, plaintext)?;
+    sealed.extend_from_slice(&ciphertext);
+    sealed.extend_from_slice(&auth_tag);
+    Ok(sealed)
+}
+
+/// Open an object from [`seal_object`]. It opens only under the root key, the cipher suite and the
+/// name that it was sealed with.
+pub(crate) fn open_object(
+    root_key: &SessionRootKey,
+    suite: TransportCipherSuite,
+    object_id: &str,
+    sealed: &[u8],
+) -> Result<Vec<u8>, TransportCryptoError> {
+    if sealed.len() < SEALED_OBJECT_HEADER_LEN + AEAD_TAG_LEN {
+        return Err(TransportCryptoError::MalformedPacket(format!(
+            "{} bytes are too few for a sealed object",
+            sealed.len()
+        )));
+    }
+    let (header, body) = sealed.split_at(SEALED_OBJECT_HEADER_LEN);
+    let (ciphertext, tag) = body.split_at(body.len() - AEAD_TAG_LEN);
+    if header[..4] != SEALED_OBJECT_MAGIC {
+        return Err(TransportCryptoError::MalformedPacket(
+            "this is no sealed object".to_owned(),
+        ));
+    }
+    if header[4] != SEALED_OBJECT_VERSION_V1 {
+        return Err(TransportCryptoError::VersionMismatch {
+            offered: u32::from(header[4]),
+            min: u32::from(SEALED_OBJECT_VERSION_V1),
+            max: u32::from(SEALED_OBJECT_VERSION_V1),
+        });
+    }
+    let sealed_with = TransportCipherSuite::from_wire(header[5])?;
+    if sealed_with != suite {
+        return Err(TransportCryptoError::UnprotectedDowngradeDenied(format!(
+            "the object is sealed with {sealed_with:?}, not with {suite:?}"
+        )));
+    }
+    let mut random = [0u8; SEALED_OBJECT_RANDOM_LEN];
+    random.copy_from_slice(&header[6..]);
+    let mut auth_tag = [0u8; AEAD_TAG_LEN];
+    auth_tag.copy_from_slice(tag);
+    let subkey = derive_object_key(root_key, &random, header, object_id);
+    let aad = object_context(b"ATP-ONESHOT-AAD-V1\0", header, object_id);
+    aead_open(
+        suite,
+        &subkey.key,
+        &subkey.iv_base,
+        &aad,
+        ciphertext,
+        &auth_tag,
+    )
+}
+
+/// What the key and the tag of an object depend on, besides the root key.
+fn object_context(label: &[u8], header: &[u8], object_id: &str) -> Vec<u8> {
+    let mut context = Vec::with_capacity(label.len() + header.len() + 4 + object_id.len());
+    context.extend_from_slice(label);
+    context.extend_from_slice(header);
+    context.extend_from_slice(&(object_id.len() as u32).to_be_bytes());
+    context.extend_from_slice(object_id.as_bytes());
+    context
+}
+
+/// HKDF-SHA256 with the random bytes in the salt. `iv_base` is the nonce of the only record.
+fn derive_object_key(
+    root_key: &SessionRootKey,
+    random: &[u8; SEALED_OBJECT_RANDOM_LEN],
+    header: &[u8],
+    object_id: &str,
+) -> SubkeyMaterial {
+    let mut salt = b"ATP-ONESHOT-SALT-V1\0".to_vec();
+    salt.extend_from_slice(random);
+    let mut prk = hmac_sha256(&salt, &root_key.0);
+    let info = object_context(b"ATP-ONESHOT-KEY-V1\0", header, object_id);
+    let subkey = expand_subkey(&prk, &info);
+    zero_bytes(&mut prk);
+    subkey
+}
+
 fn zero_bytes(buf: &mut [u8]) {
     for b in buf.iter_mut() {
         *b = 0;
@@ -1450,8 +1588,12 @@ fn derive_subkey(
     info.push(identity.suite.wire_tag());
     info.extend_from_slice(&(identity.transfer_id.len() as u32).to_be_bytes());
     info.extend_from_slice(identity.transfer_id.as_bytes());
+    expand_subkey(epoch_prk, &info)
+}
+
+fn expand_subkey(prk: &[u8; 32], info: &[u8]) -> SubkeyMaterial {
     let mut okm = [0u8; 32 + AEAD_NONCE_LEN];
-    hkdf_expand(epoch_prk, &info, &mut okm);
+    hkdf_expand(prk, info, &mut okm);
     let mut key = [0u8; 32];
     let mut iv_base = [0u8; AEAD_NONCE_LEN];
     key.copy_from_slice(&okm[..32]);
@@ -1609,6 +1751,108 @@ fn aead_open(
         Err(_) => {
             zero_bytes(&mut buffer);
             Err(TransportCryptoError::AuthenticationFailed)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SUITES: [TransportCipherSuite; 2] = [
+        TransportCipherSuite::ChaCha20Poly1305,
+        TransportCipherSuite::Aes256Gcm,
+    ];
+    const ID: &str = "atp-xfer-00112233445566778899aabbccddeeff:chunk:7";
+
+    fn root_key(first: u8) -> SessionRootKey {
+        SessionRootKey::new(std::array::from_fn(|i| first + i as u8)).unwrap()
+    }
+
+    #[test]
+    fn an_object_sealed_twice_shares_nothing_and_opens_twice() {
+        let content = [0x55; 100];
+        for suite in SUITES {
+            let [one, two] =
+                [(); 2].map(|()| seal_object(&root_key(1), suite, ID, &content).unwrap());
+            assert_eq!(
+                one.len(),
+                SEALED_OBJECT_HEADER_LEN + content.len() + AEAD_TAG_LEN
+            );
+            // A repeated key and nonce would show as equal ciphertext.
+            let same = |range: std::ops::Range<usize>| {
+                let pairs = one[range.clone()].iter().zip(&two[range]);
+                pairs.filter(|(a, b)| a == b).count()
+            };
+            assert_eq!(same(0..6), 6);
+            assert!(same(6..SEALED_OBJECT_HEADER_LEN) < 16, "{suite:?}");
+            assert!(same(SEALED_OBJECT_HEADER_LEN..one.len()) < 32, "{suite:?}");
+            for sealed in [&one, &two] {
+                let opened = open_object(&root_key(1), suite, ID, sealed);
+                assert_eq!(opened.unwrap(), content);
+            }
+        }
+    }
+
+    /// The expected bytes come from another implementation: `hkdfSync` and `createCipheriv` of
+    /// Node 26.
+    #[test]
+    fn sealed_objects_have_the_documented_format() {
+        let random = std::array::from_fn(|i| 0xa0 + i as u8);
+        let content = b"one object for bob";
+        for (suite, expected) in [
+            (
+                TransportCipherSuite::ChaCha20Poly1305,
+                "3e2cd069c0ed8e21e54ddcb407a9c61979699200a2d22380d34ba3de6eec24f1af70",
+            ),
+            (
+                TransportCipherSuite::Aes256Gcm,
+                "e4054dca512f8daa48de2d5cd5f053580064457f5cf20b6dbbe954302e039bd56905",
+            ),
+        ] {
+            let sealed = seal_object_with(&root_key(1), suite, ID, content, &random).unwrap();
+            let (header, body) = sealed.split_at(SEALED_OBJECT_HEADER_LEN);
+            assert_eq!(header[..6], [b'A', b'T', b'1', b'S', 1, suite.wire_tag()]);
+            assert_eq!(header[6..], random);
+            assert_eq!(hex::encode(body), expected, "{suite:?}");
+            let opened = open_object(&root_key(1), suite, ID, &sealed);
+            assert_eq!(opened.unwrap(), content);
+        }
+    }
+
+    #[test]
+    fn a_sealed_object_opens_only_unchanged_and_as_itself() {
+        for suite in SUITES {
+            for content in [&b"mail"[..], b""] {
+                let sealed = seal_object(&root_key(1), suite, ID, content).unwrap();
+                let open = |sealed: &[u8]| open_object(&root_key(1), suite, ID, sealed);
+                assert_eq!(open(&sealed).unwrap(), content);
+
+                // Every byte counts, the random ones included.
+                for position in 0..sealed.len() {
+                    let mut changed = sealed.clone();
+                    changed[position] ^= 1;
+                    assert!(open(&changed).is_err(), "{suite:?}: byte {position}");
+                }
+                for length in 0..sealed.len() {
+                    assert!(open(&sealed[..length]).is_err(), "{suite:?}: {length}");
+                }
+                assert!(open(&[&sealed[..], b"x"].concat()).is_err());
+
+                let failed = TransportCryptoError::AuthenticationFailed;
+                let other_id = ID.replace("chunk:7", "chunk:8");
+                let opened = open_object(&root_key(1), suite, &other_id, &sealed);
+                assert_eq!(opened, Err(failed.clone()));
+                let opened = open_object(&root_key(2), suite, ID, &sealed);
+                assert_eq!(opened, Err(failed));
+                let other_suite = SUITES.into_iter().find(|other| *other != suite).unwrap();
+                let opened = open_object(&root_key(1), other_suite, ID, &sealed);
+                let refused = matches!(
+                    opened,
+                    Err(TransportCryptoError::UnprotectedDowngradeDenied(_))
+                );
+                assert!(refused, "{opened:?}");
+            }
         }
     }
 }

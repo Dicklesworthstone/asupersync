@@ -2124,15 +2124,22 @@ fn keygen_creates_what_the_commands_accept() {
     assert_eq!(fs::read(dest.join("plan.txt")).unwrap(), b"plan");
 }
 
-/// The bytes that the relay got under one transfer ID and one chunk number have one key and one
-/// nonce. Two different contents under them would reveal both.
+/// The relay got each chunk once, and each with random bytes of its own: the key and the nonce of
+/// a chunk come from them.
 fn assert_no_nonce_was_used_twice(requests: &[Value]) {
     let mut sealed = BTreeMap::new();
+    let mut random = BTreeSet::new();
     for request in requests {
         let id = request["transfer_id"].as_str().unwrap();
         let index = request["chunk_index"].as_u64().unwrap();
         let first = sealed.insert((id, index), &request["sealed_chunk_hex"]);
         assert_eq!(first, None, "chunk {index} of {id} was sent twice");
+        let packet = hex::decode(request["sealed_chunk_hex"].as_str().unwrap()).unwrap();
+        assert_eq!(packet[..4], *b"AT1S", "chunk {index} of {id}");
+        assert!(
+            random.insert(packet[6..38].to_vec()),
+            "chunk {index} of {id}"
+        );
     }
 }
 
@@ -2178,6 +2185,47 @@ fn a_killed_send_continues() {
     assert_ne!(again.receipt.transfer_id, id);
     assert_eq!(again.earlier_transfer, None);
     assert_eq!(files_below(&post.path("alice-state")), [] as [PathBuf; 0]);
+}
+
+/// A chunk of the killed run is still on its way when the next run sends the same one, sealed anew.
+/// The relay refuses the second one, as a stored chunk never changes, and the sender goes on.
+#[test]
+fn a_late_chunk_of_a_killed_send_does_not_stop_the_next_one() {
+    let post = Post::open(&[]);
+    let content = random_looking_bytes(40_000); // five chunks
+    let source = post.file("film.mkv", &content);
+    let put = "put_opaque_chunk";
+    let second_chunk = |skip| Hold {
+        op: put,
+        skip,
+        what: Held::Request,
+    };
+    let (mut first, late) = post.gate.run_to(second_chunk(1), &mut post.send(&source));
+    first.kill().unwrap();
+    first.wait().unwrap();
+    // The next run asks what the relay has, which is the first chunk, and begins with the second.
+    let (second, go_on) = post.gate.run_to(second_chunk(0), &mut post.send(&source));
+    late.send(()).unwrap();
+    let stored = || post.list("mailbox", "alice", &["--sent"])[0].stored_chunks;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while stored() < 2 {
+        assert!(Instant::now() < deadline, "the late chunk was not stored");
+        thread::sleep(Duration::from_millis(20));
+    }
+    go_on.send(()).unwrap();
+    let sent: IntermediarySendReport = parse_json_stdout(&second.wait_with_output().unwrap());
+    assert_eq!([sent.chunks_already_stored, sent.chunks_sent], [1, 4]);
+
+    let seconds: BTreeSet<_> = post
+        .gate
+        .take(put)
+        .iter()
+        .filter(|request| request["chunk_index"] == 1)
+        .map(|request| request["sealed_chunk_hex"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(seconds.len(), 2, "both runs sealed the same packet");
+    post.received(&sent.receipt.transfer_id, "dest");
+    assert_eq!(fs::read(post.path("dest/film.mkv")).unwrap(), content);
 }
 
 #[test]

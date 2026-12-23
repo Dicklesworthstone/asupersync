@@ -5,15 +5,15 @@
 //! negotiation, per-transfer identities, expiry, quota, cancellation,
 //! metadata-visibility boundaries, recipient authorization, durable
 //! intermediary acceptance distinct from recipient delivery/verified commit,
-//! crash+resume recovery, and reuse of the #99 budget and #100
-//! [`JointTransportSession`] AEAD authentication and final SHA-256 verification
-//! rules.
+//! crash+resume recovery, the #99 budget, and final SHA-256 verification. The
+//! manifest and every chunk are sealed one by one, with random bytes of their
+//! own in the key, because the recipient is not there to agree on a session.
 
 #![forbid(unsafe_code)]
 
 use crate::net::atp::crypto::transport_session::{
-    ATP_JOINT_CRYPTO_VERSION_V1, JointTransportSession, ProtectedPayloadKind, ProtectedWirePacket,
-    SessionRole, SessionRootKey, TransportChannel, TransportCipherSuite, TransportProtectionPolicy,
+    ATP_JOINT_CRYPTO_VERSION_V1, SessionRootKey, TransportCipherSuite, TransportCryptoError,
+    TransportProtectionPolicy, open_object, seal_object,
 };
 use crate::net::atp::relay::{ProofTag, RelayReservationId};
 use hmac::{Hmac, KeyInit, Mac};
@@ -916,7 +916,7 @@ pub fn verify_remote_mode_evidence(
 }
 
 // ---------------------------------------------------------------------------
-// Internal end-to-end AEAD manifest & chunk helpers (#100 JointTransportSession)
+// Internal end-to-end AEAD manifest & chunk helpers
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1033,24 +1033,21 @@ impl<'a> OutgoingFile<'a> {
         })
     }
 
-    /// Only for a new manifest: a transfer ID must never seal two different ones.
     fn seal_manifest(&self) -> Result<Vec<u8>, RemoteTransferError> {
         let manifest =
             serde_json::to_vec(&self.manifest).map_err(|err| RemoteTransferError::Io {
                 detail: format!("encode manifest: {err}"),
             })?;
-        seal_e2e_packet(
+        seal_part(
             self.secret,
             &self.manifest.transfer_id,
             self.suite,
             "manifest",
-            ProtectedPayloadKind::ControlManifest,
             &manifest,
         )
     }
 
-    /// Key and nonce come from the secret, the transfer and the chunk number alone. Other content
-    /// under the same number would give both away, so it is refused here.
+    /// A chunk that the manifest does not name is refused here, because every recipient would.
     fn seal_chunk(&self, chunk_index: u32, chunk: &[u8]) -> Result<Vec<u8>, RemoteTransferError> {
         let transfer_id = &self.manifest.transfer_id;
         if !self.manifest.names_chunk(chunk_index, chunk) {
@@ -1058,12 +1055,11 @@ impl<'a> OutgoingFile<'a> {
                 detail: format!("chunk {chunk_index} has changed since '{transfer_id}' began"),
             });
         }
-        seal_e2e_packet(
+        seal_part(
             self.secret,
             transfer_id,
             self.suite,
             &format!("chunk:{chunk_index}"),
-            ProtectedPayloadKind::DataSymbol,
             chunk,
         )
     }
@@ -1092,14 +1088,7 @@ fn open_manifest(
             detail: format!("invalid manifest hex: {err}"),
         }
     })?;
-    let manifest = open_e2e_packet(
-        secret,
-        transfer_id,
-        suite,
-        "manifest",
-        ProtectedPayloadKind::ControlManifest,
-        &sealed,
-    )?;
+    let manifest = open_part(secret, transfer_id, suite, "manifest", &sealed)?;
     let manifest: SealedEndToEndManifest = serde_json::from_slice(&manifest).map_err(|err| {
         RemoteTransferError::IntegrityVerificationFailed {
             detail: format!("corrupt manifest JSON: {err}"),
@@ -1233,13 +1222,6 @@ fn generate_reservation_id() -> Result<RelayReservationId, RemoteTransferError> 
     })
 }
 
-fn derive_session_id(transfer_id: &str) -> [u8; 16] {
-    let digest = Sha256::digest(format!("asupersync:atp:remote:session:{transfer_id}").as_bytes());
-    let mut out = [0u8; 16];
-    out.copy_from_slice(&digest[..16]);
-    out
-}
-
 fn derive_e2e_root_key(
     shared_secret: &[u8],
     transfer_id: &str,
@@ -1315,101 +1297,40 @@ fn negotiate_aead_suite(
     })
 }
 
-/// Seal a single chunk or manifest packet using a chunk-scoped `#100`
-/// `JointTransportSession` so chunks can be retrieved in arbitrary order
-/// (including across multi-donor swarm peers and crash+resume boundaries)
-/// while still enforcing strict AEAD confidentiality, AAD binding, and
-/// tamper-proof key separation per `(transfer_id, chunk_index)`.
-fn seal_e2e_packet(
+/// Seal one part of a transfer: `manifest` or `chunk:N`. The parts are independent of each other,
+/// so that a recipient can fetch them in any order and from anyone.
+fn seal_part(
     shared_secret: &[u8],
     transfer_id: &str,
     suite: TransportCipherSuite,
-    chunk_scope: &str,
-    payload_kind: ProtectedPayloadKind,
+    part: &str,
     plaintext: &[u8],
 ) -> Result<Vec<u8>, RemoteTransferError> {
-    let scoped_id = format!("{transfer_id}:{chunk_scope}");
-    let root = derive_e2e_root_key(shared_secret, &scoped_id)?;
-    let policy = TransportProtectionPolicy {
-        required_suite: suite,
-        min_version: ATP_JOINT_CRYPTO_VERSION_V1,
-        max_version: ATP_JOINT_CRYPTO_VERSION_V1,
-        max_records_per_epoch: DEFAULT_MAX_RECORDS_PER_EPOCH,
-        max_packet_payload_bytes: MAX_FRAME_BYTES,
-    };
-    let mut session = JointTransportSession::establish(
-        SessionRole::Initiator,
-        derive_session_id(&scoped_id),
-        scoped_id,
-        ATP_JOINT_CRYPTO_VERSION_V1,
-        Some(suite),
-        policy,
-        &root,
-    )
-    .map_err(|err| RemoteTransferError::IntegrityVerificationFailed {
-        detail: format!("AEAD session establish failed: {err}"),
-    })?;
-    let channel = match payload_kind {
-        ProtectedPayloadKind::DataSymbol => TransportChannel::UdpSymbols,
-        _ => TransportChannel::TcpControl,
-    };
-    let pkt = session.seal(channel, payload_kind, plaintext).map_err(|err| {
-        RemoteTransferError::IntegrityVerificationFailed {
-            detail: format!("AEAD seal failed: {err}"),
-        }
-    })?;
-    Ok(pkt.to_bytes())
+    let object_id = format!("{transfer_id}:{part}");
+    let root = derive_e2e_root_key(shared_secret, &object_id)?;
+    seal_object(&root, suite, &object_id, plaintext).map_err(|err| match err {
+        TransportCryptoError::NoRandomBytes(_) => RemoteTransferError::Io {
+            detail: format!("seal {part}: {err}"),
+        },
+        err => RemoteTransferError::IntegrityVerificationFailed {
+            detail: format!("seal {part}: {err}"),
+        },
+    })
 }
 
-fn open_e2e_packet(
+/// Open what [`seal_part`] made for the same transfer and the same part.
+fn open_part(
     shared_secret: &[u8],
     transfer_id: &str,
     suite: TransportCipherSuite,
-    chunk_scope: &str,
-    expected_kind: ProtectedPayloadKind,
-    sealed_packet: &[u8],
+    part: &str,
+    sealed: &[u8],
 ) -> Result<Vec<u8>, RemoteTransferError> {
-    let scoped_id = format!("{transfer_id}:{chunk_scope}");
-    let root = derive_e2e_root_key(shared_secret, &scoped_id)?;
-    let policy = TransportProtectionPolicy {
-        required_suite: suite,
-        min_version: ATP_JOINT_CRYPTO_VERSION_V1,
-        max_version: ATP_JOINT_CRYPTO_VERSION_V1,
-        max_records_per_epoch: DEFAULT_MAX_RECORDS_PER_EPOCH,
-        max_packet_payload_bytes: MAX_FRAME_BYTES,
-    };
-    let mut session = JointTransportSession::establish(
-        SessionRole::Responder,
-        derive_session_id(&scoped_id),
-        scoped_id,
-        ATP_JOINT_CRYPTO_VERSION_V1,
-        Some(suite),
-        policy,
-        &root,
-    )
-    .map_err(|err| RemoteTransferError::IntegrityVerificationFailed {
-        detail: format!("AEAD responder establish failed: {err}"),
-    })?;
-    let wire_pkt = ProtectedWirePacket::from_bytes(sealed_packet).map_err(|err| {
+    let object_id = format!("{transfer_id}:{part}");
+    let root = derive_e2e_root_key(shared_secret, &object_id)?;
+    open_object(&root, suite, &object_id, sealed).map_err(|err| {
         RemoteTransferError::IntegrityVerificationFailed {
-            detail: format!("malformed AEAD wire packet for {chunk_scope}: {err}"),
-        }
-    })?;
-    if wire_pkt.payload_kind != expected_kind {
-        return Err(RemoteTransferError::IntegrityVerificationFailed {
-            detail: format!(
-                "unexpected payload kind {:?} (expected {expected_kind:?}) for {chunk_scope}",
-                wire_pkt.payload_kind
-            ),
-        });
-    }
-    let channel = match expected_kind {
-        ProtectedPayloadKind::DataSymbol => TransportChannel::UdpSymbols,
-        _ => TransportChannel::TcpControl,
-    };
-    session.open(channel, &wire_pkt).map_err(|err| {
-        RemoteTransferError::IntegrityVerificationFailed {
-            detail: format!("AEAD verification failed for {chunk_scope}: {err}"),
+            detail: format!("AEAD verification failed for {part}: {err}"),
         }
     })
 }
@@ -2765,8 +2686,7 @@ impl IntermediaryState {
                     });
                 }
                 if let Some(stored) = transfer.chunks.get(&chunk_index) {
-                    // A repeated request brings the same bytes, because a sender derives key and
-                    // nonce from the transfer and the chunk number alone.
+                    // The same request again is no error, but a stored chunk never changes.
                     let repeated = stored.proof_tag == tag_arr
                         && fs::read(transfer.chunk_path(chunk_index))
                             .map_err(|err| storage_error(&err))?
@@ -3954,6 +3874,9 @@ struct ReceiverCheckpoint {
     verified_donor_pids: BTreeSet<u32>,
     /// Written once the file is in its place and synced.
     receipt: Option<RemoteTransferReceipt>,
+    /// Digest of the file that was in its place before it had to be fetched again.
+    #[serde(default)]
+    earlier_sha256: Option<String>,
     /// The intermediary knows about the delivery and has deleted its copy. Only then the staged
     /// chunks go, too.
     acknowledged: bool,
@@ -3966,6 +3889,7 @@ impl ReceiverCheckpoint {
             transfer_id: transfer_id.to_owned(),
             verified_donor_pids: BTreeSet::new(),
             receipt: None,
+            earlier_sha256: None,
             acknowledged: false,
         }
     }
@@ -4030,6 +3954,31 @@ impl ReceiverState {
         self.dir
             .join(CHUNKS_DIR)
             .join(format!("chunk_{chunk_index:08}.plain"))
+    }
+
+    /// Begin again, because the file of `receipt` is gone.
+    fn fetch_again(&mut self, receipt: &RemoteTransferReceipt) {
+        self.checkpoint = ReceiverCheckpoint {
+            earlier_sha256: Some(receipt.plaintext_sha256.clone()),
+            ..ReceiverCheckpoint::new(&receipt.transfer_id)
+        };
+    }
+
+    /// One ID stands for one file. Whoever has the secret can seal another one under it.
+    fn check_same_file(
+        &self,
+        manifest: &SealedEndToEndManifest,
+    ) -> Result<(), RemoteTransferError> {
+        let earlier = self.checkpoint.earlier_sha256.as_ref();
+        if earlier.is_none_or(|earlier| *earlier == manifest.plaintext_sha256) {
+            return Ok(());
+        }
+        Err(RemoteTransferError::IntegrityVerificationFailed {
+            detail: format!(
+                "transfer '{}' has been received before, with other content",
+                manifest.transfer_id
+            ),
+        })
     }
 
     /// Whether the chunk is there, with the content that the manifest names.
@@ -4158,12 +4107,11 @@ fn open_chunk(
             detail: format!("invalid chunk hex: {err}"),
         }
     })?;
-    let chunk = open_e2e_packet(
+    let chunk = open_part(
         secret,
         &manifest.transfer_id,
         suite,
         &format!("chunk:{chunk_index}"),
-        ProtectedPayloadKind::DataSymbol,
         &sealed,
     )?;
     if manifest.names_chunk(chunk_index, &chunk) {
@@ -4266,7 +4214,9 @@ impl RemoteTransferClient {
             detail: format!("encode request JSON: {err}"),
         })?;
         let mut nonce_raw = [0u8; 12];
-        let _ = getrandom::fill(&mut nonce_raw);
+        getrandom::fill(&mut nonce_raw).map_err(|err| RemoteTransferError::Io {
+            detail: format!("entropy unavailable for a request: {err}"),
+        })?;
         let nonce = hex::encode(nonce_raw);
         let auth_mac_hex = compute_auth_mac(
             &self.auth_token,
@@ -4317,7 +4267,7 @@ impl RemoteTransferClient {
     }
 
     /// Send a file via a live `Relay` or `DeferredMailbox` intermediary using
-    /// `#100` `JointTransportSession` end-to-end AEAD encryption.
+    /// end-to-end AEAD encryption.
     ///
     /// The result proves durable acceptance by the intermediary, not delivery. `state_dir` keeps
     /// what is needed to continue: after an interruption the same call uploads only the missing
@@ -4539,20 +4489,48 @@ impl RemoteTransferClient {
             return Err(unexpected_answer("an upload that was never begun"));
         };
         for (chunk_index, sealed) in chunks {
-            self.call_rpc(
-                intermediary_addr,
-                &RemoteRpcRequest::PutOpaqueChunk {
-                    transfer_id: checkpoint.transfer_id.clone(),
-                    chunk_index,
-                    proof_tag_hex: hex::encode(sha256_bytes(&sealed)),
-                    sealed_chunk_hex: hex::encode(sealed),
-                },
-            )?;
+            let put = RemoteRpcRequest::PutOpaqueChunk {
+                transfer_id: checkpoint.transfer_id.clone(),
+                chunk_index,
+                proof_tag_hex: hex::encode(sha256_bytes(&sealed)),
+                sealed_chunk_hex: hex::encode(sealed),
+            };
+            match self.call_rpc(intermediary_addr, &put) {
+                // A late request of an earlier run that was killed has brought the same chunk,
+                // sealed with other random bytes. One is as good as the other.
+                Err(RemoteTransferError::InvalidArgument { .. })
+                    if self.is_stored(
+                        intermediary_addr,
+                        &checkpoint.transfer_id,
+                        chunk_index,
+                    )? => {}
+                answer => {
+                    answer?;
+                }
+            }
         }
         let transfer_id = checkpoint.transfer_id.clone();
         checkpoint.finalize_sent = true;
         state.save(checkpoint)?;
         self.finalize(intermediary_addr, &transfer_id, ttl_ms)
+    }
+
+    fn is_stored(
+        &self,
+        intermediary_addr: &str,
+        transfer_id: &str,
+        chunk_index: u32,
+    ) -> Result<bool, RemoteTransferError> {
+        let request = RemoteRpcRequest::TransferProgress {
+            transfer_id: transfer_id.to_owned(),
+        };
+        match self.call_rpc(intermediary_addr, &request)? {
+            RemoteRpcResponse::TransferProgress {
+                stored_chunk_indexes,
+                ..
+            } => Ok(stored_chunk_indexes.contains(&chunk_index)),
+            _ => Err(unexpected_answer("the question for the progress")),
+        }
     }
 
     fn finalize(
@@ -4736,7 +4714,7 @@ impl RemoteTransferClient {
                     &receipt.plaintext_sha256,
                 );
                 let Ok(staged) = staged else {
-                    state.checkpoint.receipt = None;
+                    state.fetch_again(&receipt);
                     return Ok(None);
                 };
                 receipt.destination_path = publish(&staged)?.display().to_string();
@@ -4752,7 +4730,7 @@ impl RemoteTransferClient {
         } else if let Some(content) = content {
             receipt.destination_path = publish(&content)?.display().to_string();
         } else if intermediary_addr.is_none() {
-            state.checkpoint = ReceiverCheckpoint::new(&receipt.transfer_id);
+            state.fetch_again(&receipt);
             return Ok(None);
         } else {
             return Err(RemoteTransferError::DeliveredFileMissing {
@@ -4888,6 +4866,7 @@ impl RemoteTransferClient {
             Some(state) => state,
             None => state.insert(ReceiverState::open(state_dir, transfer_id)?),
         };
+        state.check_same_file(&manifest)?;
 
         let mut resumed_chunks = 0_u32;
         let mut requests = ChunkRequests::default();
@@ -5099,6 +5078,7 @@ impl Swarm<'_> {
             Some(state) => state,
             None => state.insert(ReceiverState::open(state_dir, self.transfer_id)?),
         };
+        state.check_same_file(&manifest)?;
         let mut resumed_chunks = 0_u32;
         for chunk_index in 0..manifest.total_chunks() {
             if state.has_chunk(chunk_index, &manifest) {
@@ -5501,6 +5481,109 @@ mod tests {
             let err = second_pass(other).expect_err("a data set of another file");
             let refused = matches!(err, RemoteTransferError::IntegrityVerificationFailed { .. });
             assert!(refused, "{err}");
+        }
+    }
+
+    /// A transfer whose ID the caller chooses, which the commands do not allow.
+    fn outgoing<'a>(secret: &'a [u8], transfer_id: &str, content: &[u8]) -> OutgoingFile<'a> {
+        let suite = TransportCipherSuite::ChaCha20Poly1305;
+        let (peers, name) = (["alice", "bob"], "film.mkv".to_owned());
+        let source = &mut &*content;
+        let mut file = OutgoingFile::new(secret, suite, peers, name, source, Some(100)).unwrap();
+        file.manifest.transfer_id = transfer_id.to_owned();
+        file
+    }
+
+    /// Key and nonce used to come from the secret, the transfer and the chunk number alone, so
+    /// that a chunk sealed a second time was the same packet.
+    #[test]
+    fn a_part_sealed_twice_is_two_packets_that_both_open() {
+        let secret = [7_u8; MIN_SECRET_BYTES];
+        let content = [0x55; 100];
+        let file = outgoing(
+            &secret,
+            &format!("{TRANSFER_ID_PREFIX}{:032x}", 1),
+            &content,
+        );
+        let chunks = [(); 2].map(|()| file.seal_chunk(0, &content).unwrap());
+        assert_ne!(chunks[0], chunks[1]);
+        let manifests = [(); 2].map(|()| file.seal_manifest().unwrap());
+        assert_ne!(manifests[0], manifests[1]);
+        for (chunk, manifest) in chunks.iter().zip(&manifests) {
+            let id = &file.manifest.transfer_id;
+            let manifest = open_manifest(&secret, id, file.suite, &hex::encode(manifest)).unwrap();
+            let opened = open_chunk(&secret, file.suite, &manifest, 0, &hex::encode(chunk));
+            assert_eq!(opened.unwrap(), content);
+        }
+    }
+
+    /// Bob has received a file, and it is gone. Under the same ID he gets that file again, but no
+    /// other one, even if it is sealed with the right secret.
+    #[test]
+    fn an_id_never_brings_a_second_file() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let [dest, state] = ["dest", "state"].map(|name| tmp.path().join(name));
+        let secret = [7_u8; MIN_SECRET_BYTES];
+        let id = format!("{TRANSFER_ID_PREFIX}{:032x}", 1);
+        let account = RemotePeerAccount {
+            peer_id: "bob".to_owned(),
+            auth_token: "token".to_owned(),
+        };
+        let client = RemoteTransferClient::new("bob", "token", RemoteTransferBudget::default());
+        // A donor for this one call serves `content` under the ID.
+        let receive = |content: &[u8]| {
+            let file = outgoing(&secret, &id, content);
+            let header = SwarmDatasetHeader {
+                schema_version: DATASET_SCHEMA_VERSION.to_owned(),
+                transfer_id: id.clone(),
+                sender_peer: "alice".to_owned(),
+                recipient_peer: "bob".to_owned(),
+                negotiated_cipher_suite: cipher_suite_label(file.suite).to_owned(),
+                expires_at_unix_ms: u64::MAX,
+                total_chunks: file.manifest.total_chunks(),
+                sealed_manifest_hex: hex::encode(file.seal_manifest().unwrap()),
+            };
+            let unwritten = |err| panic!("a Vec takes everything: {err}");
+            let source = &mut Cursor::new(content);
+            let dataset = write_dataset(Vec::new(), &header, &file, source, &unwritten).unwrap();
+            let path = tmp.path().join("dataset");
+            fs::write(&path, dataset).unwrap();
+            let donor = LiveSwarmDonorService::start(
+                "127.0.0.1:0".parse().unwrap(),
+                vec![SwarmDataset::open(&path).unwrap()],
+                vec![account.clone()],
+            )
+            .unwrap();
+            let addrs = [donor.local_addr().to_string()];
+            let options = ReceiveOptions::default();
+            client
+                .receive_from_swarm_donors(&addrs, &id, &dest, &state, &secret, options)
+                .map_err(|failed| failed.error)
+        };
+        let film = dest.join("film.mkv");
+        let [first, other] = [[1_u8; 250], [2; 250]];
+
+        receive(&first).unwrap();
+        for interrupted in [false, true] {
+            fs::remove_file(&film).unwrap();
+            if interrupted {
+                // An earlier run began to fetch the file again and was killed.
+                let mut killed = ReceiverState::open(&state, &id).unwrap();
+                let receipt = killed.checkpoint.receipt.clone().unwrap();
+                killed.fetch_again(&receipt);
+                killed.save().unwrap();
+            }
+            for _ in 0..2 {
+                let refused = receive(&other).expect_err("another file under the same ID");
+                let expected = matches!(
+                    refused,
+                    RemoteTransferError::IntegrityVerificationFailed { .. }
+                );
+                assert!(expected, "{refused}");
+                assert!(!film.exists());
+            }
+            receive(&first).unwrap();
+            assert_eq!(fs::read(&film).unwrap(), first);
         }
     }
 

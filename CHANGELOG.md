@@ -188,7 +188,8 @@ artifacts.
   fetches the file from them. Donors that fail, refuse or send something else do
   not stop it as long as the others have all parts, and the receipt says what
   each one did. Both ends hold a secret that encrypts content, name and digest,
-  so neither a relay nor a donor sees them. Mail waits for its recipient for up
+  so neither a relay nor a donor sees them. Every part is sealed with random
+  bytes of its own in the key. Mail waits for its recipient for up
   to 14 days. An interrupted `send`, `recv` or `get` goes on where it stopped
   when the same command runs again. A received file replaces another one only
   with `--overwrite`. No secret is a command line argument: tokens and secrets
