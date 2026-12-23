@@ -1,4 +1,8 @@
 //! ATP diagnostics and path troubleshooting.
+//!
+//! [`AtpSdk::path_diagnose_addr`] probes an address: every value it returns was measured, or is
+//! absent. [`AtpSdk::path_diagnose`] and [`AtpSession::start_path_monitoring`] contact nobody.
+//! They estimate from the local interfaces.
 
 #![allow(dead_code)]
 
@@ -6,11 +10,21 @@ use super::{AtpSdk, AtpSession, SdkMode};
 use crate::atp::path::PathCandidateId;
 use crate::cx::Cx;
 use crate::net::atp::protocol::{AtpError, AtpOutcome, PeerId, PlatformError};
+use crate::net::quic_core::ProtectedHeaderPrefix;
+use crate::net::stun::{
+    STUN_MAX_MESSAGE_LEN, STUN_TRANSACTION_ID_LEN, StunError, encode_binding_request,
+    parse_binding_response,
+};
+use crate::types::{CancelReason, Time};
 use serde::{Deserialize, Serialize};
-use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::num::NonZeroU16;
+use std::ops::ControlFlow;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// Comprehensive path diagnosis result.
+/// Path estimate of [`AtpSdk::path_diagnose`]. Its numbers are not measured; those of a
+/// [`PathMeasurement`] are.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PathDiagnosis {
     /// Target peer being diagnosed.
@@ -312,7 +326,12 @@ pub enum WarningCategory {
 }
 
 impl AtpSdk {
-    /// Perform comprehensive path diagnosis for a target peer.
+    /// Estimate the path to a peer from the local interfaces.
+    ///
+    /// **Nothing here is measured, and the peer is not contacted.** `DirectConnectable` means that
+    /// this host has a route to the internet. Round-trip times, loss, reliability and the odds of
+    /// NAT traversal are fixed numbers for the kind of local address, and a relay counts as online
+    /// when its address can be parsed. Use [`Self::path_diagnose_addr`] for measured values.
     pub async fn path_diagnose(&self, cx: &Cx, target_peer: PeerId) -> AtpOutcome<PathDiagnosis> {
         let timestamp_nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -703,7 +722,9 @@ fn diagnostic_warnings(
 }
 
 impl AtpSession {
-    /// Run continuous path monitoring for this session.
+    /// Repeat the estimate of [`AtpSdk::path_diagnose`] for this session.
+    ///
+    /// Nothing is measured. Use [`Self::start_path_monitoring_addr`] for measured values.
     pub async fn start_path_monitoring(
         &self,
         cx: &Cx,
@@ -1059,6 +1080,728 @@ impl PathQuality {
     #[must_use]
     pub fn is_acceptable(&self) -> bool {
         self.overall_score() >= 0.6 && self.packet_loss_percent < 5.0 && self.rtt_ms < 500.0
+    }
+}
+
+/// Size of one QUIC probe. A server answers an unknown version only from this size on
+/// (RFC 9000 sections 6.1 and 14.1).
+const QUIC_PROBE_LEN: usize = 1200;
+
+/// Length of both connection IDs of a QUIC probe.
+const QUIC_PROBE_CID_LEN: usize = 8;
+
+/// Time until an unanswered STUN request is sent again. It doubles each time (RFC 8489
+/// section 6.2.1).
+const STUN_RETRY: Duration = Duration::from_millis(500);
+
+/// How a value of a [`PathMeasurement`] was measured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum PathProbeMethod {
+    /// QUIC packets of a version that nobody speaks. A QUIC server answers each of them with a
+    /// Version Negotiation packet and keeps no state (RFC 9000 section 6).
+    QuicVersionNegotiation,
+    /// One TCP connection, closed as soon as it is open.
+    TcpConnect,
+    /// A STUN binding request (RFC 8489).
+    StunBinding,
+}
+
+/// Probes behind a [`PathObservation`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ProbeSamples {
+    /// Probes that were sent.
+    pub sent: u32,
+    /// Probes that were answered.
+    pub answered: u32,
+}
+
+/// One value of a [`PathMeasurement`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct PathObservation<T> {
+    /// What was measured. `None` means "not measured"; [`Self::detail`] says why.
+    pub value: Option<T>,
+    /// How it was measured.
+    pub method: PathProbeMethod,
+    /// How many probes it rests on.
+    pub samples: ProbeSamples,
+    /// When the measurement ended, in nanoseconds on the clock of the [`Cx`].
+    pub observed_at_nanos: u64,
+    /// Why there is no value, or the last error of the operating system.
+    pub detail: Option<String>,
+}
+
+/// What the probes found out about an address.
+///
+/// No variant says "unreachable", because silence does not prove it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum PathReachability {
+    /// The address answered.
+    Answered,
+    /// Probes were sent and nothing came back. A firewall, a busy peer and a peer that does not
+    /// know the probe look the same.
+    NoAnswer,
+    /// The host reported that nothing listens on this port.
+    NothingListens,
+}
+
+/// Round-trip times of the answered probes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct PathRtt {
+    /// Shortest round trip.
+    pub min: Duration,
+    /// Median round trip.
+    pub median: Duration,
+    /// Longest round trip.
+    pub max: Duration,
+}
+
+impl PathRtt {
+    fn of(round_trips: &[Duration]) -> Option<Self> {
+        let mut sorted = round_trips.to_vec();
+        sorted.sort_unstable();
+        Some(Self {
+            min: *sorted.first()?,
+            median: *sorted.get(sorted.len() / 2)?,
+            max: *sorted.last()?,
+        })
+    }
+}
+
+/// Result of [`AtpSdk::path_diagnose_addr`]: every value was measured, or is absent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct PathMeasurement {
+    /// Peer that the caller expects at the address. The probes do not authenticate it.
+    pub peer_id: PeerId,
+    /// Address that was probed.
+    pub target: SocketAddr,
+    /// Local address of the probing socket.
+    pub local_addr: Option<SocketAddr>,
+    /// Whether the address answered.
+    pub reachability: PathObservation<PathReachability>,
+    /// Round-trip times.
+    pub rtt: PathObservation<PathRtt>,
+    /// Lost probes or answers in percent. Absent if nothing was answered, because a peer that
+    /// ignores the probe looks like a path that loses everything. Five probes show a loss in
+    /// steps of 20 %.
+    pub loss_percent: PathObservation<f64>,
+    /// Address under which the STUN server saw this host.
+    pub public_addr: PathObservation<SocketAddr>,
+    /// Whether the relay accepts a TCP connection. Its load and quota are not asked.
+    pub relay: PathObservation<PathReachability>,
+    /// Time until the relay accepted the connection.
+    pub relay_rtt: PathObservation<PathRtt>,
+}
+
+/// What [`AtpSdk::path_diagnose_addr_with`] sends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathProbeConfig {
+    tcp: bool,
+    packets: NonZeroU16,
+    interval: Duration,
+    answer_timeout: Duration,
+    stun_server: Option<SocketAddr>,
+    relay: Option<SocketAddr>,
+}
+
+impl Default for PathProbeConfig {
+    /// The same as [`Self::quic`].
+    fn default() -> Self {
+        Self::quic()
+    }
+}
+
+impl PathProbeConfig {
+    /// Probe a UDP address with five QUIC packets of 1,200 bytes, 20 ms apart, and wait one
+    /// second for the last answer.
+    ///
+    /// QUIC servers answer, and an ATP receiver does while it waits for a sender. An ATP receiver
+    /// that is older than this function or in the middle of a transfer stays silent.
+    #[must_use]
+    pub fn quic() -> Self {
+        Self {
+            tcp: false,
+            packets: const { NonZeroU16::new(5).unwrap() },
+            interval: Duration::from_millis(20),
+            answer_timeout: Duration::from_secs(1),
+            stun_server: None,
+            relay: None,
+        }
+    }
+
+    /// Probe a TCP address with one connection, which is closed at once. This works with any
+    /// TCP listener, but does not show lost packets.
+    #[must_use]
+    pub fn tcp() -> Self {
+        Self {
+            tcp: true,
+            ..Self::quic()
+        }
+    }
+
+    /// Number of QUIC packets.
+    #[must_use]
+    pub fn with_packets(mut self, packets: NonZeroU16) -> Self {
+        self.packets = packets;
+        self
+    }
+
+    /// Time between two QUIC packets, at least one millisecond. They do not wait for answers.
+    #[must_use]
+    pub fn with_interval(mut self, interval: Duration) -> Self {
+        self.interval = interval.max(Duration::from_millis(1));
+        self
+    }
+
+    /// Time to wait for the last answer, for a connection and for the STUN server.
+    #[must_use]
+    pub fn with_answer_timeout(mut self, answer_timeout: Duration) -> Self {
+        self.answer_timeout = answer_timeout;
+        self
+    }
+
+    /// Ask this STUN server for the public address of this host.
+    #[must_use]
+    pub fn with_stun_server(mut self, server: SocketAddr) -> Self {
+        self.stun_server = Some(server);
+        self
+    }
+
+    /// Also connect to this relay.
+    #[must_use]
+    pub fn with_relay(mut self, relay: SocketAddr) -> Self {
+        self.relay = Some(relay);
+        self
+    }
+}
+
+impl AtpSdk {
+    /// Measure the path to `target` with the probes of [`PathProbeConfig::quic`].
+    ///
+    /// Every value of the result was measured, or is absent. `target_peer` is only copied into the
+    /// result: the probes do not show who answers.
+    ///
+    /// This sends packets, only to the address that is named here. A cancelled call ends with
+    /// [`AtpOutcome::Cancelled`] and leaves no socket open.
+    pub async fn path_diagnose_addr(
+        &self,
+        cx: &Cx,
+        target_peer: PeerId,
+        target: SocketAddr,
+    ) -> AtpOutcome<PathMeasurement> {
+        self.path_diagnose_addr_with(cx, target_peer, target, &PathProbeConfig::default())
+            .await
+    }
+
+    /// Like [`Self::path_diagnose_addr`], with other probes, a STUN server or a relay.
+    pub async fn path_diagnose_addr_with(
+        &self,
+        cx: &Cx,
+        target_peer: PeerId,
+        target: SocketAddr,
+        config: &PathProbeConfig,
+    ) -> AtpOutcome<PathMeasurement> {
+        measured_outcome(cx, measure_path(cx, target_peer, target, config).await)
+    }
+}
+
+/// The task was cancelled, or its deadline passed, while a probe was running.
+struct ProbeCancelled;
+
+fn probe_checkpoint(cx: &Cx) -> Result<(), ProbeCancelled> {
+    cx.checkpoint().map_err(|_| ProbeCancelled)
+}
+
+fn measured_outcome<T>(cx: &Cx, result: Result<T, ProbeCancelled>) -> AtpOutcome<T> {
+    match result {
+        Ok(value) => AtpOutcome::ok(value),
+        Err(ProbeCancelled) => AtpOutcome::cancelled(
+            cx.cancel_reason()
+                .unwrap_or_else(CancelReason::parent_cancelled),
+        ),
+    }
+}
+
+/// `at`, or the deadline of the budget if that comes first.
+fn probe_wait_end(cx: &Cx, at: Time) -> Time {
+    let now = cx.now();
+    match cx.budget().deadline {
+        Some(deadline) if now < deadline => at.min(deadline),
+        _ => at,
+    }
+}
+
+/// What the probes of one address saw.
+struct ProbeRun {
+    method: PathProbeMethod,
+    samples: ProbeSamples,
+    local_addr: Option<SocketAddr>,
+    round_trips: Vec<Duration>,
+    /// The host reported that nothing listens on the port.
+    refused: bool,
+    error: Option<String>,
+}
+
+impl ProbeRun {
+    fn new(method: PathProbeMethod) -> Self {
+        Self {
+            method,
+            samples: ProbeSamples::default(),
+            local_addr: None,
+            round_trips: Vec::new(),
+            refused: false,
+            error: None,
+        }
+    }
+
+    fn note_error(&mut self, error: &io::Error) {
+        if error.kind() == io::ErrorKind::ConnectionRefused {
+            self.refused = true;
+        } else {
+            self.error = Some(error.to_string());
+        }
+    }
+
+    fn note_answer(&mut self, round_trip_nanos: u64) {
+        self.samples.answered += 1;
+        self.round_trips
+            .push(Duration::from_nanos(round_trip_nanos));
+    }
+
+    fn observation<T>(&self, cx: &Cx, value: Option<T>) -> PathObservation<T> {
+        let detail = self.error.clone().or_else(|| {
+            let reason = if self.refused {
+                "nothing listens on the port"
+            } else if self.samples.sent > 0 {
+                "no answer"
+            } else {
+                "no probe was sent"
+            };
+            value.is_none().then(|| reason.to_string())
+        });
+        PathObservation {
+            value,
+            method: self.method,
+            samples: self.samples,
+            observed_at_nanos: cx.now().as_nanos(),
+            detail,
+        }
+    }
+
+    fn reachability(&self, cx: &Cx) -> PathObservation<PathReachability> {
+        let value = if self.samples.answered > 0 {
+            Some(PathReachability::Answered)
+        } else if self.refused {
+            Some(PathReachability::NothingListens)
+        } else if self.samples.sent > 0 {
+            Some(PathReachability::NoAnswer)
+        } else {
+            None
+        };
+        self.observation(cx, value)
+    }
+
+    fn rtt(&self, cx: &Cx) -> PathObservation<PathRtt> {
+        self.observation(cx, PathRtt::of(&self.round_trips))
+    }
+
+    fn loss_percent(&self, cx: &Cx) -> PathObservation<f64> {
+        let ProbeSamples { sent, answered } = self.samples;
+        if self.method == PathProbeMethod::TcpConnect && answered > 0 {
+            let mut observation = self.observation(cx, None);
+            observation.detail = Some("a TCP connection does not show lost packets".to_string());
+            return observation;
+        }
+        let lost = sent.saturating_sub(answered);
+        let value = (answered > 0).then(|| 100.0 * f64::from(lost) / f64::from(sent));
+        self.observation(cx, value)
+    }
+}
+
+fn not_measured<T>(cx: &Cx, method: PathProbeMethod, reason: &str) -> PathObservation<T> {
+    PathObservation {
+        value: None,
+        method,
+        samples: ProbeSamples::default(),
+        observed_at_nanos: cx.now().as_nanos(),
+        detail: Some(reason.to_string()),
+    }
+}
+
+async fn measure_path(
+    cx: &Cx,
+    peer_id: PeerId,
+    target: SocketAddr,
+    config: &PathProbeConfig,
+) -> Result<PathMeasurement, ProbeCancelled> {
+    probe_checkpoint(cx)?;
+    let probes = if config.tcp {
+        tcp_probe(cx, target, config.answer_timeout).await?
+    } else {
+        quic_probe(cx, target, config).await?
+    };
+    let reachability = probes.reachability(cx);
+    let rtt = probes.rtt(cx);
+    let loss_percent = probes.loss_percent(cx);
+
+    let public_addr = match config.stun_server {
+        Some(server) => stun_probe(cx, server, config.answer_timeout).await?,
+        None => not_measured(
+            cx,
+            PathProbeMethod::StunBinding,
+            "no STUN server was configured",
+        ),
+    };
+    let (relay, relay_rtt) = match config.relay {
+        Some(relay) => {
+            let probe = tcp_probe(cx, relay, config.answer_timeout).await?;
+            (probe.reachability(cx), probe.rtt(cx))
+        }
+        None => {
+            let reason = "no relay was configured";
+            (
+                not_measured(cx, PathProbeMethod::TcpConnect, reason),
+                not_measured(cx, PathProbeMethod::TcpConnect, reason),
+            )
+        }
+    };
+
+    cx.trace(&format!(
+        "ATP path probe target={target} method={:?} sent={} answered={} reachability={:?} \
+         median_rtt={:?} loss_percent={:?}",
+        probes.method,
+        probes.samples.sent,
+        probes.samples.answered,
+        reachability.value,
+        rtt.value.map(|rtt| rtt.median),
+        loss_percent.value,
+    ));
+    Ok(PathMeasurement {
+        peer_id,
+        target,
+        local_addr: probes.local_addr,
+        reachability,
+        rtt,
+        loss_percent,
+        public_addr,
+        relay,
+        relay_rtt,
+    })
+}
+
+/// A UDP socket that receives only from `target`, including the ICMP errors for it.
+async fn connected_udp(target: SocketAddr) -> io::Result<crate::net::UdpSocket> {
+    let any = match target {
+        SocketAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        SocketAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+    };
+    let socket = crate::net::UdpSocket::bind(SocketAddr::new(any, 0)).await?;
+    socket.connect(target).await?;
+    Ok(socket)
+}
+
+/// QUIC packets of a reserved version, in the form of a version 1 Initial, because some servers
+/// answer only that form.
+struct QuicProbe {
+    version: u32,
+    dst_cid: [u8; QUIC_PROBE_CID_LEN],
+    /// Second half of each source connection ID. The first half is the number of the packet.
+    src_cid_tail: [u8; 4],
+}
+
+impl QuicProbe {
+    fn new(cx: &Cx) -> Self {
+        let mut version = [0u8; 4];
+        let mut dst_cid = [0u8; QUIC_PROBE_CID_LEN];
+        let mut src_cid_tail = [0u8; 4];
+        cx.random_bytes(&mut version);
+        cx.random_bytes(&mut dst_cid);
+        cx.random_bytes(&mut src_cid_tail);
+        Self {
+            // RFC 9000 section 15 reserves 0x?a?a?a?a to provoke a Version Negotiation packet.
+            version: (u32::from_be_bytes(version) & 0xf0f0_f0f0) | 0x0a0a_0a0a,
+            dst_cid,
+            src_cid_tail,
+        }
+    }
+
+    fn packet(&self, number: u32) -> Vec<u8> {
+        let mut packet = Vec::with_capacity(QUIC_PROBE_LEN);
+        packet.push(0xc3);
+        packet.extend_from_slice(&self.version.to_be_bytes());
+        packet.push(QUIC_PROBE_CID_LEN as u8);
+        packet.extend_from_slice(&self.dst_cid);
+        packet.push(QUIC_PROBE_CID_LEN as u8);
+        packet.extend_from_slice(&number.to_be_bytes());
+        packet.extend_from_slice(&self.src_cid_tail);
+        packet.push(0); // no token
+        let rest = (QUIC_PROBE_LEN - packet.len() - 2) as u16;
+        packet.extend_from_slice(&(0x4000 | rest).to_be_bytes()); // Length, a two byte varint
+        packet.resize(QUIC_PROBE_LEN, 0);
+        packet
+    }
+
+    /// Number of the packet that this datagram answers.
+    fn answered_by(&self, datagram: &[u8]) -> Option<u32> {
+        let Ok(ProtectedHeaderPrefix::VersionNegotiation(answer)) =
+            ProtectedHeaderPrefix::decode(datagram, 0)
+        else {
+            return None;
+        };
+        let (number, tail) = answer.dst_cid.as_bytes().split_first_chunk::<4>()?;
+        (answer.src_cid.as_bytes() == self.dst_cid && tail == self.src_cid_tail)
+            .then(|| u32::from_be_bytes(*number))
+    }
+}
+
+async fn quic_probe(
+    cx: &Cx,
+    target: SocketAddr,
+    config: &PathProbeConfig,
+) -> Result<ProbeRun, ProbeCancelled> {
+    let mut run = ProbeRun::new(PathProbeMethod::QuicVersionNegotiation);
+    let mut socket = match connected_udp(target).await {
+        Ok(socket) => socket,
+        Err(error) => {
+            probe_checkpoint(cx)?;
+            run.note_error(&error);
+            return Ok(run);
+        }
+    };
+    run.local_addr = socket.local_addr().ok();
+
+    let probe = QuicProbe::new(cx);
+    let packets = usize::from(config.packets.get());
+    // When each packet left; `None` if it could not be sent or its answer has come.
+    let mut sent_at: Vec<Option<Time>> = Vec::with_capacity(packets);
+    let mut next_step = cx.now();
+    let mut receive_errors = 0;
+    let mut buffer = [0u8; 2048];
+    loop {
+        probe_checkpoint(cx)?;
+        let now = cx.now();
+        if now >= next_step {
+            if sent_at.len() == packets {
+                break;
+            }
+            match socket.send(&probe.packet(sent_at.len() as u32)).await {
+                Ok(_) => {
+                    run.samples.sent += 1;
+                    sent_at.push(Some(now));
+                }
+                Err(error) => {
+                    probe_checkpoint(cx)?;
+                    run.note_error(&error);
+                    sent_at.push(None);
+                }
+            }
+            next_step = now
+                + if sent_at.len() == packets {
+                    config.answer_timeout
+                } else {
+                    config.interval
+                };
+        }
+        let all_answered = run.samples.answered == run.samples.sent;
+        let only_refused = run.refused && run.samples.answered == 0;
+        if sent_at.len() == packets && (all_answered || only_refused) {
+            break;
+        }
+        match crate::time::timeout_at(probe_wait_end(cx, next_step), socket.recv(&mut buffer)).await
+        {
+            Ok(Ok(len)) => {
+                let answered = probe
+                    .answered_by(&buffer[..len])
+                    .and_then(|number| sent_at.get_mut(number as usize)?.take());
+                if let Some(sent) = answered {
+                    run.note_answer(cx.now().duration_since(sent));
+                }
+            }
+            Ok(Err(error)) => {
+                probe_checkpoint(cx)?;
+                run.note_error(&error);
+                receive_errors += 1;
+                // Each packet can cause one ICMP error. More than that is a broken socket.
+                if receive_errors > packets {
+                    break;
+                }
+            }
+            Err(_elapsed) => {}
+        }
+    }
+    Ok(run)
+}
+
+async fn tcp_probe(
+    cx: &Cx,
+    target: SocketAddr,
+    answer_timeout: Duration,
+) -> Result<ProbeRun, ProbeCancelled> {
+    probe_checkpoint(cx)?;
+    let mut run = ProbeRun::new(PathProbeMethod::TcpConnect);
+    let started = cx.now();
+    let end = probe_wait_end(cx, started + answer_timeout);
+    let timeout = Duration::from_nanos(end.duration_since(started));
+    match crate::net::TcpStreamBuilder::new(target)
+        .connect_timeout(timeout)
+        .connect()
+        .await
+    {
+        Ok(stream) => {
+            run.samples.sent = 1;
+            run.note_answer(cx.now().duration_since(started));
+            run.local_addr = stream.local_addr().ok();
+        }
+        Err(error) => {
+            probe_checkpoint(cx)?;
+            if matches!(
+                error.kind(),
+                io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::TimedOut
+                    | io::ErrorKind::HostUnreachable
+            ) {
+                run.samples.sent = 1;
+            }
+            run.note_error(&error);
+        }
+    }
+    Ok(run)
+}
+
+async fn stun_probe(
+    cx: &Cx,
+    server: SocketAddr,
+    answer_timeout: Duration,
+) -> Result<PathObservation<SocketAddr>, ProbeCancelled> {
+    let mut run = ProbeRun::new(PathProbeMethod::StunBinding);
+    let mut socket = match connected_udp(server).await {
+        Ok(socket) => socket,
+        Err(error) => {
+            probe_checkpoint(cx)?;
+            run.note_error(&error);
+            return Ok(run.observation(cx, None));
+        }
+    };
+    let mut transaction_id = [0u8; STUN_TRANSACTION_ID_LEN];
+    cx.random_bytes(&mut transaction_id);
+    let request = encode_binding_request(transaction_id);
+    let mut next_send = cx.now();
+    let mut retry = STUN_RETRY;
+    let end = next_send + answer_timeout;
+    let mut buffer = [0u8; STUN_MAX_MESSAGE_LEN];
+    loop {
+        probe_checkpoint(cx)?;
+        let now = cx.now();
+        if now >= end {
+            return Ok(run.observation(cx, None));
+        }
+        let mut failure = None;
+        if now >= next_send {
+            match socket.send(&request).await {
+                Ok(_) => run.samples.sent += 1,
+                Err(error) => failure = Some(error),
+            }
+            next_send = now + retry;
+            retry *= 2;
+        }
+        if failure.is_none() {
+            let wait_end = probe_wait_end(cx, next_send.min(end));
+            match crate::time::timeout_at(wait_end, socket.recv(&mut buffer)).await {
+                Ok(Ok(len)) => match parse_binding_response(&buffer[..len], transaction_id) {
+                    Ok(address) => {
+                        run.samples.answered = 1;
+                        return Ok(run.observation(cx, Some(address)));
+                    }
+                    Err(StunError::Protocol(refusal)) => {
+                        run.samples.answered = 1;
+                        run.error = Some(refusal);
+                        return Ok(run.observation(cx, None));
+                    }
+                    Err(_not_our_answer) => {}
+                },
+                Ok(Err(error)) => failure = Some(error),
+                Err(_elapsed) => {}
+            }
+        }
+        if let Some(error) = failure {
+            probe_checkpoint(cx)?;
+            run.note_error(&error);
+            return Ok(run.observation(cx, None));
+        }
+    }
+}
+
+impl AtpSession {
+    /// Measure the path to `target` again and again, `interval` after the end of the measurement
+    /// before. Nothing is sent before [`PathAddrMonitor::tick`] or [`PathAddrMonitor::run`].
+    #[must_use]
+    pub fn start_path_monitoring_addr(
+        &self,
+        target: SocketAddr,
+        config: PathProbeConfig,
+        interval: Duration,
+    ) -> PathAddrMonitor {
+        PathAddrMonitor {
+            peer_id: self.remote_peer(),
+            target,
+            config,
+            interval,
+            last: None,
+        }
+    }
+}
+
+/// Repeated measurement of one path, from [`AtpSession::start_path_monitoring_addr`].
+#[derive(Debug, Clone)]
+pub struct PathAddrMonitor {
+    peer_id: PeerId,
+    target: SocketAddr,
+    config: PathProbeConfig,
+    interval: Duration,
+    last: Option<PathMeasurement>,
+}
+
+impl PathAddrMonitor {
+    /// Measure once.
+    pub async fn tick(&mut self, cx: &Cx) -> AtpOutcome<PathMeasurement> {
+        let measured = measure_path(cx, self.peer_id, self.target, &self.config).await;
+        if let Ok(measurement) = &measured {
+            self.last = Some(measurement.clone());
+        }
+        measured_outcome(cx, measured)
+    }
+
+    /// Measure in the calling task and hand each result to `on_measurement`, until that returns
+    /// [`ControlFlow::Break`] or the task is cancelled. The task belongs to a region, so the
+    /// probes end with the region.
+    pub async fn run<F>(&mut self, cx: &Cx, mut on_measurement: F) -> AtpOutcome<()>
+    where
+        F: FnMut(&PathMeasurement) -> ControlFlow<()>,
+    {
+        loop {
+            match measure_path(cx, self.peer_id, self.target, &self.config).await {
+                Ok(measurement) => {
+                    if on_measurement(self.last.insert(measurement)).is_break() {
+                        return AtpOutcome::ok(());
+                    }
+                }
+                Err(cancelled) => return measured_outcome(cx, Err(cancelled)),
+            }
+            let end = probe_wait_end(cx, cx.now() + self.interval);
+            crate::time::sleep_until(end).await;
+        }
+    }
+
+    /// The latest measurement.
+    #[must_use]
+    pub const fn last(&self) -> Option<&PathMeasurement> {
+        self.last.as_ref()
     }
 }
 

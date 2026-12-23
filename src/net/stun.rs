@@ -18,8 +18,8 @@ const STUN_MAGIC_COOKIE: u32 = 0x2112_A442;
 const STUN_ATTR_MAPPED_ADDRESS: u16 = 0x0001;
 const STUN_ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0020;
 const STUN_HEADER_LEN: usize = 20;
-const STUN_TRANSACTION_ID_LEN: usize = 12;
-const STUN_MAX_MESSAGE_LEN: usize = 1200;
+pub(crate) const STUN_TRANSACTION_ID_LEN: usize = 12;
+pub(crate) const STUN_MAX_MESSAGE_LEN: usize = 1200;
 const STUN_DEFAULT_TIMEOUT: Duration = Duration::from_millis(750);
 
 /// STUN message types (RFC 5389).
@@ -215,7 +215,9 @@ impl StunClient {
     }
 }
 
-fn encode_binding_request(transaction_id: [u8; STUN_TRANSACTION_ID_LEN]) -> [u8; STUN_HEADER_LEN] {
+pub(crate) fn encode_binding_request(
+    transaction_id: [u8; STUN_TRANSACTION_ID_LEN],
+) -> [u8; STUN_HEADER_LEN] {
     let mut request = [0u8; STUN_HEADER_LEN];
     request[0..2].copy_from_slice(&STUN_BINDING_REQUEST.to_be_bytes());
     request[4..8].copy_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
@@ -223,7 +225,7 @@ fn encode_binding_request(transaction_id: [u8; STUN_TRANSACTION_ID_LEN]) -> [u8;
     request
 }
 
-fn parse_binding_response(
+pub(crate) fn parse_binding_response(
     message: &[u8],
     transaction_id: [u8; STUN_TRANSACTION_ID_LEN],
 ) -> Result<SocketAddr, StunError> {

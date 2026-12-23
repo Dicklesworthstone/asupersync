@@ -63,6 +63,17 @@ artifacts.
     used to call every failure expected. New in the library:
     `ScenarioRunner::failure_signature`, `trace::incident_content_hash` and
     `trace::compiled_feature_flags`.
+  - **Measured path diagnosis in the ATP SDK (`asupersync-bi2462.230`)**:
+    `AtpSdk::path_diagnose` contacts nobody and returns fixed round-trip
+    times, loss and relay state; its documentation now says so. The new
+    `AtpSdk::path_diagnose_addr` probes an address with QUIC packets of an
+    unknown version or with a TCP connection. It returns reachability,
+    round-trip times and loss with the number of probes, or no value. It can
+    also ask a STUN server for the public address and connect to a relay.
+    `AtpSession::start_path_monitoring_addr` repeats the measurement. An ATP
+    receiver that waits for a sender over QUIC now answers packets of an
+    unknown version with Version Negotiation (RFC 9000 section 6); it used to
+    discard them.
 - **v0.7.0 Release (2026-11-21)**: 415+ commits since `v0.6.2`. Adds scoped
   native gRPC unary requests, callable gRPC reflection, HTTP/3 owned duplex
   CONNECT tunnels, ATP v2 graph/manifest commitments, browser-core

@@ -223,6 +223,97 @@ fn a_garbage_long_header_datagram_does_not_end_an_accept() {
     });
 }
 
+// br-asupersync-bi2462.230: the listener discarded packets of an unknown version, so no probe
+// could tell an idle ATP receiver from a closed firewall.
+#[test]
+fn a_waiting_accept_answers_a_path_probe_and_takes_the_next_client() {
+    use crate::net::atp::protocol::{AtpOutcome, PeerId};
+    use crate::net::atp::sdk::{AtpSdk, PathReachability, SessionConfig};
+
+    let cx = Cx::for_testing();
+    let config = QuicConfig::default();
+    block_on(async {
+        let endpoint = bind_endpoint(&cx, "127.0.0.1:0".parse().unwrap())
+            .await
+            .expect("bind endpoint");
+        let address = endpoint.local_addr();
+        let client_tls = QuicClientTls {
+            server_name: ServerName::try_from("localhost").unwrap(),
+            config: client_config(
+                vec![parse_one_cert(CA_CERT_PEM)],
+                vec![ATP_QUIC_ALPN.to_vec()],
+            )
+            .unwrap(),
+        };
+        let server_tls = QuicServerTls {
+            config: server_config(
+                vec![parse_one_cert(LEAF_CERT_PEM)],
+                leaf_key(),
+                vec![ATP_QUIC_ALPN.to_vec()],
+            )
+            .unwrap(),
+        };
+        let probe_then_connect = async {
+            let measured = AtpSdk::new_in_process(SessionConfig::default())
+                .path_diagnose_addr(&cx, PeerId::from_label("receiver"), address)
+                .await;
+            (measured, connect(&cx, address, &client_tls, &config).await)
+        };
+        let ((measured, client), server) = zip(
+            probe_then_connect,
+            accept(&cx, endpoint, &server_tls, &config),
+        )
+        .await;
+        client.expect("client link");
+        server.expect("the accept takes the client after the probe");
+        let AtpOutcome::Ok(measured) = measured else {
+            panic!("expected a measurement, got {measured:?}");
+        };
+        assert_eq!(
+            measured.reachability.value,
+            Some(PathReachability::Answered)
+        );
+        let samples = measured.reachability.samples;
+        assert_eq!((samples.sent, samples.answered), (5, 5));
+        assert_eq!(measured.loss_percent.value, Some(0.0));
+    });
+}
+
+#[test]
+fn only_long_enough_packets_of_an_unknown_version_are_answered() {
+    let packet = |version: u32, dst_len: u8, src_len: u8, len: usize| {
+        let mut packet = vec![0xc0];
+        packet.extend_from_slice(&version.to_be_bytes());
+        packet.push(dst_len);
+        packet.resize(packet.len() + usize::from(dst_len), 0xd5);
+        packet.push(src_len);
+        packet.resize(packet.len() + usize::from(src_len), 0x5c);
+        packet.resize(len, 0);
+        packet
+    };
+    let answer = version_negotiation_answer(&packet(0x1a2a_3a4a, 8, 20, 1200)).expect("answer");
+    let mut expected = vec![0xc0, 0, 0, 0, 0, 20];
+    expected.extend_from_slice(&[0x5c; 20]);
+    expected.push(8);
+    expected.extend_from_slice(&[0xd5; 8]);
+    expected.extend_from_slice(&[0, 0, 0, 1]);
+    assert_eq!(answer, expected);
+
+    for (version, dst_len, src_len, len) in [
+        (0x1a2a_3a4a, 8, 8, 1199),
+        (1, 8, 8, 1200),
+        (0, 8, 8, 1200),
+        (0x1a2a_3a4a, 21, 8, 1200),
+        (0x1a2a_3a4a, 8, 21, 1200),
+    ] {
+        let packet = packet(version, dst_len, src_len, len);
+        assert_eq!(version_negotiation_answer(&packet), None);
+    }
+    let mut short_header = packet(0x1a2a_3a4a, 8, 8, 1200);
+    short_header[0] = 0x40;
+    assert_eq!(version_negotiation_answer(&short_header), None);
+}
+
 // br-asupersync-8vrx8q (audit r8 H1): accept stashed every short-header
 // datagram from any address while no peer was known, without bound. Those
 // sent before the client's Initial must not reach the replayed early data.
