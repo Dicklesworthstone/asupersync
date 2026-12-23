@@ -229,18 +229,30 @@ fn doc_has_evidence_links_for_all_tiers() {
 }
 
 #[test]
-fn evidence_links_point_to_existing_test_files() {
+fn evidence_is_a_test_that_uses_the_crate() {
     let doc = load_doc();
-    let test_files = [
-        "tests/tokio_interop_conformance_suites.rs",
-        "tests/tokio_adapter_boundary_architecture.rs",
-        "tests/tokio_adapter_boundary_correctness.rs",
-    ];
-    for f in &test_files {
-        assert!(doc.contains(f), "evidence link not in doc: {f}");
+    let rows: Vec<Vec<&str>> = doc
+        .lines()
+        .filter(|line| line.starts_with("| E-"))
+        .map(|line| line.trim_matches('|').split('|').map(str::trim).collect())
+        .collect();
+    assert_eq!(rows.len(), 12, "one row for each evidence ID");
+    for row in rows {
+        let [id, subject, evidence] = row[..] else {
+            panic!("three columns expected: {row:?}");
+        };
+        if evidence == "not tested with the crate" {
+            continue;
+        }
+        let name = subject.split(' ').next().unwrap_or("").replace('-', "_");
+        let import = format!("use {name}::");
+        // The first path in backticks. A receipt may follow it.
+        let test = evidence.split('`').nth(1).unwrap_or_default();
         assert!(
-            project_root().join(f).exists(),
-            "evidence file missing: {f}"
+            load_source(test)
+                .lines()
+                .any(|line| line.trim_start().starts_with(&import)),
+            "{id}: {evidence} does not use {name}"
         );
     }
 }

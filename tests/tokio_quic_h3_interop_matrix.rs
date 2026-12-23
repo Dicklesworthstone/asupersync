@@ -6,7 +6,7 @@
 //! Validates:
 //! 1. Machine-readable JSON artifact consistency and completeness
 //! 2. Gap register integrity (IDs, priorities, severities)
-//! 3. Peer compatibility scores within valid bounds
+//! 3. Peer compatibility scores are null (not measured) or within valid bounds
 //! 4. Drift detection rule coverage
 //! 5. Cross-implementation issue linkage to gaps
 //! 6. Summary metrics consistency
@@ -144,10 +144,10 @@ fn peer_compatibility_scores_in_range() {
     let v = parse_json();
     for peer in v["peers"].as_array().unwrap() {
         let name = peer["name"].as_str().unwrap();
-        let score = peer["compatibility_score"].as_f64().unwrap();
+        let score = &peer["compatibility_score"];
         assert!(
-            (0.0..=1.0).contains(&score),
-            "{name}: score {score} not in [0.0, 1.0]"
+            score.is_null() || score.as_f64().is_some_and(|s| (0.0..=1.0).contains(&s)),
+            "{name}: score {score} is neither null nor in [0.0, 1.0]"
         );
     }
     asupersync::test_complete!("peer_compatibility_scores_in_range");
@@ -159,8 +159,12 @@ fn peer_breakdown_values_in_range() {
     let v = parse_json();
     for peer in v["peers"].as_array().unwrap() {
         let name = peer["name"].as_str().unwrap();
-        let breakdown = peer["compatibility_breakdown"].as_object().unwrap();
-        for (area, val) in breakdown {
+        let breakdown = &peer["compatibility_breakdown"];
+        assert!(
+            breakdown.is_object() || (breakdown.is_null() && peer["compatibility_score"].is_null()),
+            "{name}: a score needs its breakdown"
+        );
+        for (area, val) in breakdown.as_object().into_iter().flatten() {
             let score = val.as_f64().unwrap();
             assert!(
                 (0.0..=1.0).contains(&score),
@@ -550,16 +554,16 @@ fn summary_best_worst_peer_in_peers() {
         .filter_map(|p| p["name"].as_str())
         .collect();
 
-    let best = v["summary"]["best_peer_compat"]["peer"].as_str().unwrap();
-    let worst = v["summary"]["worst_peer_compat"]["peer"].as_str().unwrap();
-    assert!(
-        peer_names.contains(best),
-        "best peer '{best}' not in peer list"
-    );
-    assert!(
-        peer_names.contains(worst),
-        "worst peer '{worst}' not in peer list"
-    );
+    for rank in ["best_peer_compat", "worst_peer_compat"] {
+        let entry = &v["summary"][rank];
+        assert!(
+            entry.is_null()
+                || entry["peer"]
+                    .as_str()
+                    .is_some_and(|peer| peer_names.contains(peer)),
+            "{rank} is neither null nor a peer of the list: {entry}"
+        );
+    }
     asupersync::test_complete!("summary_best_worst_peer_in_peers");
 }
 

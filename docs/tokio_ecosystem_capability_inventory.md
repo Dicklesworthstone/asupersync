@@ -64,7 +64,7 @@ Asupersync surface. Each family is classified on four axes:
 | Maturity | **mature** |
 | Determinism | **strong** |
 | Key files | `cx/scope.rs` (81K), `cancel/symbol_cancel.rs` (58K), `cancel/progress_certificate.rs` (79K), `obligation/` (17 files, 680K+) |
-| Notes | Six invariants fully proven in Lean: SingleOwner, cancel-request idempotence, race-loser drain, no-obligation-leak, no-ambient-authority, region-close=quiescence. No Tokio equivalent exists. |
+| Notes | Six invariants proven in Lean for an abstract model, not for the Rust code: SingleOwner, cancel-request idempotence, race-loser drain, no-obligation-leak, no-ambient-authority, region-close=quiescence. No Tokio equivalent exists. |
 
 ### F03 — Channels
 

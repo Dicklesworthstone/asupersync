@@ -3,9 +3,10 @@
 
 //! [T9.9] GA readiness checklist and launch review enforcement.
 //!
-//! Validates readiness gate execution, migration lab KPI review, launch
-//! packet completeness, go/no-go decision record, post-launch monitoring
-//! commitments, and follow-up bead registration.
+//! Validates the structure of the checklist, and that no gate, benchmark, migration or decision is
+//! recorded as done without a result file. The values themselves are checked by
+//! `tokio_measured_claims_census.rs`. Until `asupersync-bi2462.221` this file required results that
+//! nobody had measured.
 //!
 //! Organisation:
 //!   1. Document existence and structure
@@ -36,6 +37,30 @@ fn doc_path() -> std::path::PathBuf {
 
 fn load_doc() -> String {
     std::fs::read_to_string(doc_path()).expect("GA readiness doc must exist")
+}
+
+/// The table rows from the line HEADING up to the next heading.
+fn rows<'a>(doc: &'a str, heading: &str) -> Vec<&'a str> {
+    let rows: Vec<&str> = doc
+        .lines()
+        .skip_while(|line| !line.starts_with(heading))
+        .skip(1)
+        .take_while(|line| !line.starts_with('#'))
+        .filter(|line| line.starts_with("| "))
+        .skip(1)
+        .collect();
+    assert!(!rows.is_empty(), "no table under {heading:?}");
+    rows
+}
+
+/// Every row says that nothing was measured, or names its result file.
+fn assert_no_unbacked_result(doc: &str, heading: &str) {
+    for row in rows(doc, heading) {
+        assert!(
+            row.contains("not measured") || row.contains("[evidence: "),
+            "{heading}: a result without a result file: {row}"
+        );
+    }
 }
 
 // ============================================================================
@@ -114,16 +139,23 @@ fn t99_04_all_8_dimensions_scored() {
 }
 
 #[test]
-fn t99_05_aggregate_score_computed() {
-    init_test("t99_05_aggregate_score_computed");
+fn t99_05_no_score_without_a_result_file() {
+    init_test("t99_05_no_score_without_a_result_file");
 
     let doc = load_doc();
 
-    assert!(doc.contains("0.9045"), "must compute aggregate score");
-    assert!(doc.contains("GO"), "must show GO decision");
+    assert_no_unbacked_result(&doc, "### 2.1 Per-Dimension Gate Results");
+    let score = doc
+        .lines()
+        .find(|line| line.contains("Aggregate Score:"))
+        .expect("the document states the aggregate score or that there is none");
+    assert!(
+        score.contains("not measured") || score.contains("[evidence: "),
+        "{score}"
+    );
     assert!(doc.contains("0.85"), "must reference GO threshold");
 
-    test_complete!("t99_05_aggregate_score_computed");
+    test_complete!("t99_05_no_score_without_a_result_file");
 }
 
 #[test]
@@ -133,7 +165,11 @@ fn t99_06_hard_gates_verified() {
     let doc = load_doc();
 
     assert!(doc.contains("HARD_FAIL"), "must reference HARD_FAIL status");
-    assert!(doc.contains("Zero HARD_FAIL"), "must verify zero HARD_FAIL");
+    assert!(
+        doc.contains("Zero HARD_FAIL"),
+        "must require zero HARD_FAIL"
+    );
+    assert_no_unbacked_result(&doc, "### 2.3 Hard Gate Verification");
 
     test_complete!("t99_06_hard_gates_verified");
 }
@@ -164,32 +200,15 @@ fn t99_07_all_6_archetypes_reviewed() {
 }
 
 #[test]
-fn t99_08_kpi_summary_quantitative() {
-    init_test("t99_08_kpi_summary_quantitative");
+fn t99_08_no_migration_result_without_a_result_file() {
+    init_test("t99_08_no_migration_result_without_a_result_file");
 
     let doc = load_doc();
 
-    assert!(doc.contains("48"), "must cite total KPIs evaluated");
-    assert!(
-        doc.contains('0') && doc.contains("hard-fail"),
-        "must cite zero hard-fails"
-    );
+    assert_no_unbacked_result(&doc, "### 3.1 ");
+    assert!(doc.contains("zero hard-fails"), "must keep the rule for GO");
 
-    test_complete!("t99_08_kpi_summary_quantitative");
-}
-
-#[test]
-fn t99_09_soft_fail_followup_documented() {
-    init_test("t99_09_soft_fail_followup_documented");
-
-    let doc = load_doc();
-
-    assert!(
-        doc.contains("FK-07") || doc.contains("Soft-Fail"),
-        "must document soft-fail follow-up"
-    );
-
-    test_complete!("t99_09_soft_fail_followup_documented");
+    test_complete!("t99_08_no_migration_result_without_a_result_file");
 }
 
 // ============================================================================
@@ -210,6 +229,8 @@ fn t99_10_conformance_summary_per_track() {
         );
     }
 
+    assert_no_unbacked_result(&doc, "### 4.1 Conformance Summary");
+
     test_complete!("t99_10_conformance_summary_per_track");
 }
 
@@ -221,10 +242,7 @@ fn t99_11_performance_summary_has_benchmarks() {
 
     assert!(doc.contains("BM-01"), "must include BM-01");
     assert!(doc.contains("BM-12"), "must include BM-12");
-    assert!(
-        doc.contains("EQUIVALENT") || doc.contains("BETTER"),
-        "must include verdict"
-    );
+    assert_no_unbacked_result(&doc, "### 4.2 Performance Summary");
 
     test_complete!("t99_11_performance_summary_has_benchmarks");
 }
@@ -236,10 +254,7 @@ fn t99_12_security_summary_present() {
     let doc = load_doc();
 
     assert!(doc.contains("Security"), "must have security summary");
-    assert!(
-        doc.contains("Clean") || doc.contains("0 unmitigated"),
-        "security must be clean"
-    );
+    assert_no_unbacked_result(&doc, "### 4.3 Security Summary");
 
     test_complete!("t99_12_security_summary_present");
 }
@@ -258,6 +273,7 @@ fn t99_13_log_quality_summary_present() {
         doc.contains("Schema violations") || doc.contains("schema violation"),
         "must report schema violations"
     );
+    assert_no_unbacked_result(&doc, "### 4.4 Structured-Log Quality Summary");
 
     test_complete!("t99_13_log_quality_summary_present");
 }
@@ -267,17 +283,26 @@ fn t99_13_log_quality_summary_present() {
 // ============================================================================
 
 #[test]
-fn t99_14_decision_recorded() {
-    init_test("t99_14_decision_recorded");
+fn t99_14_no_decision_before_every_criterion_has_a_result() {
+    init_test("t99_14_no_decision_before_every_criterion_has_a_result");
 
     let doc = load_doc();
 
+    assert_no_unbacked_result(&doc, "### 5.1 ");
+    let decision = doc
+        .lines()
+        .find(|line| line.starts_with("**Decision: "))
+        .expect("the document states the decision or that there is none");
+    let open = rows(&doc, "### 5.1 ")
+        .iter()
+        .filter(|row| row.contains("not measured"))
+        .count();
     assert!(
-        doc.contains("CONDITIONAL_GO") || doc.contains("GO") || doc.contains("NO_GO"),
-        "must record launch decision"
+        decision == "**Decision: none**" || open == 0,
+        "{decision} with {open} criteria that were not measured"
     );
 
-    test_complete!("t99_14_decision_recorded");
+    test_complete!("t99_14_no_decision_before_every_criterion_has_a_result");
 }
 
 #[test]
@@ -286,14 +311,15 @@ fn t99_15_decision_criteria_checked() {
 
     let doc = load_doc();
 
-    assert!(
-        doc.contains("0.9045") || doc.contains("Readiness score"),
-        "must cite readiness score in decision"
-    );
-    assert!(
-        doc.contains("PASS") || doc.contains("pass"),
-        "must show gate pass status"
-    );
+    for criterion in [
+        "Readiness score >= 0.85",
+        "Zero HARD_FAIL gates",
+        "Zero Critical limitations",
+        "Security audit clean",
+        "14-day soak test",
+    ] {
+        assert!(doc.contains(criterion), "missing criterion: {criterion}");
+    }
 
     test_complete!("t99_15_decision_criteria_checked");
 }
@@ -383,8 +409,8 @@ fn t99_20_followup_beads_registered() {
         "must have follow-up bead register"
     );
     assert!(
-        doc.contains("FK-07") || doc.contains("cold-start"),
-        "must register FK-07 follow-up"
+        doc.contains("asupersync-bi2462"),
+        "must say where follow-up work is tracked"
     );
 
     test_complete!("t99_20_followup_beads_registered");

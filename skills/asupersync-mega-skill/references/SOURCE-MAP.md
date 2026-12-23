@@ -227,8 +227,8 @@ path is authoritative.
 - `artifacts/migration_readiness_planner_signoff_v1.json`
 - `docs/tokio_migration_cookbooks.md`
 - `asupersync-tokio-compat/src/runtime.rs` (live context bridge; it does not install a Tokio runtime)
-- `docs/tokio_interop_support_matrix.md`
-- `docs/tokio_compatibility_limitation_matrix.md`
+- `docs/tokio_interop_support_matrix.md` and `docs/tokio_compatibility_limitation_matrix.md`
+  (judgements of March 2026, not test results; withdrawn in part, see the notice at the top of each)
 
 ### 5. Browser / WASM docs
 

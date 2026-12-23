@@ -53,8 +53,8 @@ Higher values indicate higher urgency for remediation.
 
 | ID | Family | Maturity | Risk | Determ. | Tests | Priority | Blockers / Key Risks |
 |----|--------|----------|------|---------|-------|----------|---------------------|
-| F01 | Core Runtime | M4 | R1 | D3 | 1,100 | 1 | None. Fully proven, heavily tested. |
-| F02 | Structured Concurrency | M4 | R1 | D3 | 1,070 | 1 | None. 6/6 invariants Lean-proven. Asupersync advantage. |
+| F01 | Core Runtime | M4 | R1 | D3 | 1,100 | 1 | None. Heavily tested; the Lean proofs cover an abstract model. |
+| F02 | Structured Concurrency | M4 | R1 | D3 | 1,070 | 1 | None. Invariants proven for the abstract Lean model, not for the Rust code. Asupersync advantage. |
 | F03 | Channels | M4 | R1 | D3 | 345 | 1 | None. Two-phase reserve/commit exceeds Tokio. |
 | F04 | Sync Primitives | M4 | R1 | D3 | 295 | 1 | None. All six Tokio primitives covered + extras. |
 | F05 | Time / Timers | M4 | R1 | D3 | 234 | 1 | None. Virtual time wheel for determinism. |

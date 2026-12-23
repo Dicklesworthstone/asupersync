@@ -302,7 +302,7 @@ Cross-cutting concerns: connection pooling (`sync/pool.rs`), blocking pool (`run
 
 | ID | Gap | Impact |
 |----|-----|--------|
-| PG-G3 | Statement caching | 2-5x query overhead without cache |
+| PG-G3 | Statement caching | Queries are parsed again each time; overhead not measured |
 | MY-G7 | Statement caching | Same as PG-G3 |
 | NT-G2 | NATS auth | Cannot connect to secured clusters |
 | NT-G3 | NATS reconnection | Connection drops cause subscription loss |

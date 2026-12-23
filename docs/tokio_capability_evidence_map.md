@@ -337,7 +337,7 @@ Counts are approximate (±10%) from automated `#[test]`/`#[cfg(test)]` scanning.
 
 | Domain | Artifact | Theorems |
 |--------|----------|----------|
-| Cancellation protocol | `formal/lean/Asupersync.lean` | 170 theorems (6 core invariants fully proven) |
+| Cancellation protocol | `formal/lean/Asupersync.lean` | 170 theorems (6 core invariants proven for an abstract model, not for the Rust code) |
 | Scheduler correctness | `formal/tla/` | TLC model checking (6 scenarios S1-S6) |
 | Docs-to-spec alignment | `docs/semantic_docs_rule_mapping.md` | 45 mapped rule IDs |
 | Traceability matrix | `docs/semantic_inventory_lean.md` | 136 traceability rows |

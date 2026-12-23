@@ -15,12 +15,14 @@
 
 ## 2. Track Parity Dashboard
 
+The percentages count closed beads and cited files that exist. They do not show that a capability was tested or that it matches Tokio.
+
 | Track | Root Bead | Root Status | Child Progress | Evidence | Unresolved Blockers |
 |---|---|---|---|---|---|
 | T1 | `asupersync-2oh2u.1` | `closed` | 21/21 (100.0%) | 9/9 (100.0%) | 0 |
 | T2 | `asupersync-2oh2u.2` | `closed` | 10/10 (100.0%) | 2/2 (100.0%) | 0 |
 | T3 | `asupersync-2oh2u.3` | `closed` | 10/10 (100.0%) | 3/3 (100.0%) | 0 |
-| T4 | `asupersync-2oh2u.4` | `closed` | 11/11 (100.0%) | 0/0 (100.0%) | 0 |
+| T4 | `asupersync-2oh2u.4` | `closed` | 11/11 (100.0%) | none required | 0 |
 | T5 | `asupersync-2oh2u.5` | `closed` | 12/12 (100.0%) | 2/2 (100.0%) | 0 |
 | T6 | `asupersync-2oh2u.6` | `closed` | 13/13 (100.0%) | 2/2 (100.0%) | 0 |
 | T7 | `asupersync-2oh2u.7` | `closed` | 11/11 (100.0%) | 2/2 (100.0%) | 0 |

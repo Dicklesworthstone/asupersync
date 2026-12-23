@@ -6,7 +6,8 @@
 //! Validates that the replacement claim RFC contains complete capability
 //! matrices, evidence chains, limitation registers, incident playbook
 //! links, diagnostic guidance, readiness assessment, invariant
-//! preservation, sign-off record, and rollback triggers.
+//! preservation, sign-off record, and rollback triggers. The counts must be those of the
+//! compatibility matrix, and cited paths must exist. It does not show that a claim is true.
 //!
 //! Organisation:
 //!   1. Document existence and structure
@@ -28,6 +29,7 @@ mod common;
 
 use common::init_test_logging;
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 fn init_test(name: &str) {
@@ -41,6 +43,29 @@ fn rfc_path() -> std::path::PathBuf {
 
 fn load_rfc() -> String {
     std::fs::read_to_string(rfc_path()).expect("replacement claim RFC must exist")
+}
+
+/// The rows of the compatibility matrix per domain: Full, Partial, Adapter, Unsupported.
+fn matrix_counts() -> BTreeMap<String, [usize; 4]> {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/tokio_compatibility_limitation_matrix.md");
+    let doc = std::fs::read_to_string(path).expect("compatibility matrix must exist");
+    let mut counts = BTreeMap::new();
+    let mut domain = String::new();
+    for line in doc.lines().take_while(|line| !line.starts_with("## 4")) {
+        if let Some((_, name)) = line
+            .strip_prefix("### 3.")
+            .and_then(|heading| heading.split_once(' '))
+        {
+            domain = name.split(" (").next().unwrap_or(name).to_owned();
+        } else if let Some(column) = ["| F |", "| P |", "| A |", "| U |"]
+            .iter()
+            .position(|status| !domain.is_empty() && line.contains(status))
+        {
+            counts.entry(domain.clone()).or_insert([0; 4])[column] += 1;
+        }
+    }
+    counts
 }
 
 // ============================================================================
@@ -129,16 +154,38 @@ fn t98_04_capability_matrix_has_all_13_domains() {
 }
 
 #[test]
-fn t98_05_capability_counts_present() {
-    init_test("t98_05_capability_counts_present");
+fn t98_05_capability_counts_are_those_of_the_matrix() {
+    init_test("t98_05_capability_counts_are_those_of_the_matrix");
 
     let doc = load_rfc();
+    let counts = matrix_counts();
+    assert_eq!(counts.len(), 13, "the matrix has 13 domains: {counts:?}");
 
-    assert!(doc.contains("65"), "must cite 65 Full parity");
-    assert!(doc.contains("84"), "must cite 84 total capabilities");
-    assert!(doc.contains("77.4%"), "must cite 77.4% full parity ratio");
+    let mut sum = [0; 4];
+    for (domain, row) in &counts {
+        let [full, partial, adapter, unsupported] = row;
+        let total: usize = row.iter().sum();
+        let expected =
+            format!("| {domain} | {full} | {partial} | {adapter} | {unsupported} | {total} |");
+        assert!(doc.contains(&expected), "the matrix gives {expected}");
+        for (all, one) in sum.iter_mut().zip(row) {
+            *all += one;
+        }
+    }
+    let [full, partial, adapter, unsupported] = sum;
+    let total: usize = sum.iter().sum();
+    for expected in [
+        format!(
+            "| **Total** | **{full}** | **{partial}** | **{adapter}** | **{unsupported}** | **{total}** |"
+        ),
+        format!("- **{full} Full**\n- **{partial} Partial**\n"),
+        format!("- **{adapter} Adapter**\n- **{unsupported} Unsupported**\n"),
+        format!("has {total} rows"),
+    ] {
+        assert!(doc.contains(&expected), "the matrix gives {expected}");
+    }
 
-    test_complete!("t98_05_capability_counts_present");
+    test_complete!("t98_05_capability_counts_are_those_of_the_matrix");
 }
 
 #[test]
@@ -178,6 +225,24 @@ fn t98_07_unit_test_evidence_per_track() {
         );
     }
 
+    let evidence = doc
+        .split_once("### 4.1 Unit-Test Evidence")
+        .and_then(|(_, rest)| rest.split_once("### 4.2"))
+        .map(|(section, _)| section)
+        .expect("section 4.1");
+    for row in evidence
+        .lines()
+        .filter(|line| line.starts_with("| T") && !line.starts_with("| Track"))
+    {
+        let paths = row.split('|').nth(2).unwrap_or("");
+        for path in paths.split(',').map(|path| path.trim().trim_matches('`')) {
+            assert!(
+                path.contains('/') && Path::new(env!("CARGO_MANIFEST_DIR")).join(path).exists(),
+                "evidence does not exist: {path:?} in {row}"
+            );
+        }
+    }
+
     test_complete!("t98_07_unit_test_evidence_per_track");
 }
 
@@ -190,6 +255,12 @@ fn t98_08_e2e_validation_campaigns_referenced() {
     for vc in ["VC-01", "VC-02", "VC-03", "VC-04", "VC-05", "VC-06"] {
         test_section!(vc);
         assert!(doc.contains(vc), "missing validation campaign: {vc}");
+    }
+    for row in doc.lines().filter(|line| line.starts_with("| VC-")) {
+        assert!(
+            row.contains("not measured") || row.contains("[evidence: "),
+            "a result without a result file: {row}"
+        );
     }
 
     test_complete!("t98_08_e2e_validation_campaigns_referenced");
@@ -407,8 +478,8 @@ fn t98_20_promotion_thresholds_defined() {
 // ============================================================================
 
 #[test]
-fn t98_21_all_5_invariants_preserved() {
-    init_test("t98_21_all_5_invariants_preserved");
+fn t98_21_all_5_invariants_state_their_scope() {
+    init_test("t98_21_all_5_invariants_state_their_scope");
 
     let doc = load_rfc();
 
@@ -417,13 +488,14 @@ fn t98_21_all_5_invariants_preserved() {
         assert!(doc.contains(inv), "missing invariant: {inv}");
     }
 
-    let preserved_count = doc
+    // The Lean theorems are about an abstract model, not about the Rust code.
+    let model_only = doc
         .lines()
-        .filter(|l| l.contains("INV-") && l.contains("Preserved"))
+        .filter(|l| l.contains("| INV-") && l.contains("| Model only |"))
         .count();
-    assert_eq!(preserved_count, 5, "all 5 invariants must be Preserved");
+    assert_eq!(model_only, 5, "every invariant must state its scope");
 
-    test_complete!("t98_21_all_5_invariants_preserved");
+    test_complete!("t98_21_all_5_invariants_state_their_scope");
 }
 
 #[test]
@@ -659,21 +731,19 @@ fn t98_34_revision_history_present() {
 }
 
 #[test]
-fn t98_35_executive_summary_quantitative() {
-    init_test("t98_35_executive_summary_quantitative");
+fn t98_35_executive_summary_is_an_inventory() {
+    init_test("t98_35_executive_summary_is_an_inventory");
 
     let doc = load_rfc();
 
-    // Executive summary should have key quantitative claims
-    assert!(doc.contains("77.4%"), "must cite parity percentage");
     assert!(
-        doc.contains("84 capability"),
-        "must cite total capabilities"
+        doc.contains("not validation results"),
+        "must say that the counts are no validation results"
     );
     assert!(
         doc.contains("0 Critical"),
         "must cite zero critical limitations"
     );
 
-    test_complete!("t98_35_executive_summary_quantitative");
+    test_complete!("t98_35_executive_summary_is_an_inventory");
 }

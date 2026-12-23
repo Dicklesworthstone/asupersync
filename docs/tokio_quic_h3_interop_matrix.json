@@ -13,17 +13,8 @@
       "language": "Rust",
       "runtime": "Tokio",
       "role": "primary_rust_peer",
-      "compatibility_score": 0.45,
-      "compatibility_breakdown": {
-        "handshake": 0.8,
-        "stream_management": 0.6,
-        "flow_control": 0.6,
-        "loss_recovery": 0.2,
-        "congestion_control": 0.0,
-        "security": 0.4,
-        "h3_frames": 0.8,
-        "qpack": 0.2
-      }
+      "compatibility_score": null,
+      "compatibility_breakdown": null
     },
     {
       "name": "s2n-quic",
@@ -31,15 +22,8 @@
       "language": "Rust",
       "runtime": "Tokio (optional)",
       "role": "aws_production_peer",
-      "compatibility_score": 0.43,
-      "compatibility_breakdown": {
-        "handshake": 0.8,
-        "stream_management": 0.6,
-        "flow_control": 0.6,
-        "loss_recovery": 0.2,
-        "congestion_control": 0.0,
-        "security": 0.4
-      }
+      "compatibility_score": null,
+      "compatibility_breakdown": null
     },
     {
       "name": "ngtcp2",
@@ -47,15 +31,8 @@
       "language": "C",
       "runtime": "libuv/custom",
       "role": "c_reference_peer",
-      "compatibility_score": 0.37,
-      "compatibility_breakdown": {
-        "handshake": 0.6,
-        "stream_management": 0.6,
-        "loss_recovery": 0.2,
-        "congestion_control": 0.0,
-        "security": 0.4,
-        "h3_via_nghttp3": 0.4
-      }
+      "compatibility_score": null,
+      "compatibility_breakdown": null
     },
     {
       "name": "aioquic",
@@ -63,14 +40,8 @@
       "language": "Python",
       "runtime": "asyncio",
       "role": "cross_language_peer",
-      "compatibility_score": 0.48,
-      "compatibility_breakdown": {
-        "handshake": 0.8,
-        "streams": 0.6,
-        "flow_control": 0.6,
-        "loss_recovery": 0.2,
-        "h3": 0.2
-      }
+      "compatibility_score": null,
+      "compatibility_breakdown": null
     },
     {
       "name": "h3-crate",
@@ -78,13 +49,8 @@
       "language": "Rust",
       "runtime": "runtime-agnostic",
       "role": "h3_framing_reference",
-      "compatibility_score": 0.45,
-      "compatibility_breakdown": {
-        "h3_frames": 0.8,
-        "qpack": 0.2,
-        "lifecycle": 0.6,
-        "streams": 0.4
-      }
+      "compatibility_score": null,
+      "compatibility_breakdown": null
     }
   ],
   "asupersync_stack": {
@@ -544,8 +510,8 @@
     "critical_p0_gaps": 15,
     "high_p0_p1_gaps": 26,
     "cross_impl_issues": 7,
-    "best_peer_compat": { "peer": "aioquic", "score": 0.48 },
-    "worst_peer_compat": { "peer": "ngtcp2", "score": 0.37 },
+    "best_peer_compat": null,
+    "worst_peer_compat": null,
     "primary_blocker": "Loss detection + QPACK dynamic table + Huffman decoding"
   },
   "drift_detection": {

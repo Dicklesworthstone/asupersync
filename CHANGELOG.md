@@ -443,6 +443,12 @@ artifacts.
   plain begin inherits the acknowledged session access mode. Malformed or
   interrupted starts retain cleanup debt and refuse reuse, while valid server
   refusals retain pre-body retry behavior.
+- **Readiness claims against Tokio without a measurement are withdrawn.** The
+  documents under `docs/tokio_*` gave a launch score, benchmark verdicts,
+  migration results and test evidence that no run had produced. They now say
+  "not measured", and a test refuses new numbers without a result file. The
+  adapters of `asupersync-tokio-compat` are tested with the real crate for hyper
+  and tower only. No code changes.
 - **MySQL failed isolated begins finish cancellation cleanup or retire the session.**
   Compensating rollback and restoration of the previous session isolation now
   share the bounded cleanup driver. A cancelled operation cannot wait forever

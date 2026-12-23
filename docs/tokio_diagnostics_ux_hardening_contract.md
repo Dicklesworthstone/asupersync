@@ -124,7 +124,8 @@ All diagnostic output is subject to LQ-04 (redaction compliance) from T8.12.
 
 ### 6.1 Baseline
 
-The migration lab (T9.10) establishes baseline MTTR per failure class.
+The migration lab (T9.10) is meant to establish the baseline MTTR per failure class. It has not
+been run, so the baselines in §6.2 are assumptions.
 
 ### 6.2 Improvement Targets
 

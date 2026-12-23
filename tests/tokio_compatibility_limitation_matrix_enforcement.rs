@@ -1,15 +1,12 @@
 #![allow(missing_docs)]
-#![allow(
-    clippy::items_after_statements,
-    clippy::let_unit_value,
-    clippy::cast_precision_loss
-)]
+#![allow(clippy::items_after_statements, clippy::let_unit_value)]
 
 //! [T9.3] Compatibility and limitation matrix enforcement tests.
 //!
 //! Validates that `docs/tokio_compatibility_limitation_matrix.md` covers all
-//! capability domains, includes rationale for every classification, and meets
-//! all acceptance criteria for a release-governance-ready matrix.
+//! capability domains, includes rationale for every classification, cites only
+//! paths that exist, and publishes the counts that its rows add up to. It does
+//! not show that a classification is right.
 //!
 //! Bead: `asupersync-2oh2u.11.3`
 
@@ -32,6 +29,16 @@ fn load_doc() -> String {
 fn load_source(rel: &str) -> String {
     let path = project_root().join(rel);
     std::fs::read_to_string(&path).unwrap_or_else(|_| panic!("Cannot read {}", path.display()))
+}
+
+/// The capability rows of section 3, each as its cells.
+fn capability_rows(doc: &str) -> Vec<Vec<&str>> {
+    doc.lines()
+        .skip_while(|line| !line.starts_with("### 3.1"))
+        .take_while(|line| !line.starts_with("## 4"))
+        .map(|line| line.trim_matches('|').split('|').map(str::trim).collect())
+        .filter(|cells: &Vec<&str>| cells.iter().any(|cell| ["F", "P", "A", "U"].contains(cell)))
+        .collect()
 }
 
 // ===========================================================================
@@ -173,30 +180,45 @@ fn cm09_has_at_least_60_capability_entries() {
 }
 
 #[test]
-fn cm10_majority_full_parity() {
+fn cm10_published_counts_are_the_counts_of_the_rows() {
     let doc = load_doc();
-    // Exclude definition rows (contain "Full", "Partial", etc.) and limitation
-    // register rows (start with "| L-") to count only capability entries.
-    let is_capability_row = |l: &&str| -> bool {
-        (l.contains("| F |") || l.contains("| P |") || l.contains("| A |") || l.contains("| U |"))
-            && !l.contains("| Full")
-            && !l.contains("| Partial")
-            && !l.contains("| Adapter")
-            && !l.contains("| Unsupported")
-            && !l.contains("| Planned")
-            && !l.contains("| L-")
-    };
-    let f_count = doc
-        .lines()
-        .filter(|l| l.contains("| F |") && is_capability_row(l))
-        .count();
-    let total = doc.lines().filter(is_capability_row).count();
-    let ratio = f_count as f64 / total as f64;
-    assert!(
-        ratio > 0.70,
-        "expected > 70% Full parity, got {:.1}% ({f_count}/{total})",
-        ratio * 100.0
-    );
+    let rows = capability_rows(&doc);
+    let count = |status| rows.iter().filter(|cells| cells.contains(&status)).count();
+    for (field, rows) in [
+        ("total_capabilities", rows.len()),
+        ("full_count", count("F")),
+        ("partial_count", count("P")),
+        ("adapter_count", count("A")),
+        ("unsupported_count", count("U")),
+    ] {
+        assert!(
+            doc.contains(&format!("\"{field}\": {rows},")),
+            "{field} is not {rows}, the number of rows"
+        );
+    }
+}
+
+#[test]
+fn cm10a_every_evidence_path_exists() {
+    let doc = load_doc();
+    for cells in capability_rows(&doc) {
+        // A path, after which the cell may name a test receipt.
+        let evidence = cells
+            .last()
+            .and_then(|cell| cell.split([' ', ',']).next())
+            .unwrap_or("");
+        if cells.contains(&"U") {
+            assert_eq!(
+                evidence, "—",
+                "an unsupported capability has no evidence: {cells:?}"
+            );
+        } else {
+            assert!(
+                evidence.contains('/') && project_root().join(evidence).exists(),
+                "evidence does not exist: {cells:?}"
+            );
+        }
+    }
 }
 
 // ===========================================================================
@@ -315,21 +337,21 @@ fn cm19_lab_covers_all_six_archetypes() {
 }
 
 #[test]
-fn cm20_lab_reports_kpi_results() {
+fn cm20_no_lab_result_without_a_result_file() {
     let doc = load_doc();
-    assert!(
-        doc.contains("KPIs") || doc.contains("kpi"),
-        "must report friction KPI results"
-    );
-    // At least 6 archetypes should have KPI pass counts
-    let kpi_lines = doc
+    let rows: Vec<&str> = doc
         .lines()
-        .filter(|l| l.contains("pass") && l.contains("KPI"))
-        .count();
-    assert!(
-        kpi_lines >= 6,
-        "expected >= 6 KPI result rows, found {kpi_lines}"
-    );
+        .skip_while(|line| !line.starts_with("## 5. Migration Lab Evidence"))
+        .take_while(|line| !line.starts_with("## 6"))
+        .filter(|line| line.starts_with("| ") && !line.starts_with("| Archetype"))
+        .collect();
+    assert_eq!(rows.len(), 6, "one row for each archetype");
+    for row in rows {
+        assert!(
+            row.contains("not measured") || row.contains("[evidence: "),
+            "a result without a result file: {row}"
+        );
+    }
 }
 
 // ===========================================================================
@@ -345,17 +367,16 @@ fn cm21_preserves_all_five_invariants() {
 }
 
 #[test]
-fn cm22_invariants_all_preserved() {
+fn cm22_invariants_are_not_stated_as_tested() {
     let doc = load_doc();
-    // Every invariant row should show "Preserved"
-    let preserved_count = doc
-        .lines()
-        .filter(|l| l.contains("INV-") && l.contains("Preserved"))
-        .count();
-    assert_eq!(
-        preserved_count, 5,
-        "all 5 invariants must be Preserved, found {preserved_count}"
-    );
+    let rows: Vec<&str> = doc.lines().filter(|l| l.starts_with("| INV-")).collect();
+    assert_eq!(rows.len(), 5, "one row for each invariant");
+    for row in rows {
+        assert!(
+            row.contains("| Design rule |") || row.contains("[evidence: "),
+            "an invariant stated as preserved without a result file: {row}"
+        );
+    }
 }
 
 // ===========================================================================

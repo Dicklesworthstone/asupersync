@@ -2,6 +2,7 @@
 
 #![allow(missing_docs)]
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 const INVENTORY_DOC_PATH: &str = "docs/tokio_ecosystem_capability_inventory.md";
@@ -39,6 +40,42 @@ fn load_risk_register_doc() -> String {
 
 fn load_cargo_toml() -> String {
     load_doc(CARGO_TOML_PATH)
+}
+
+/// Everything the Cargo feature NAME turns on, through other features too.
+fn enabled_by(cargo: &str, name: &str) -> BTreeSet<String> {
+    let mut enabled = BTreeSet::new();
+    let mut open = vec![name.to_owned()];
+    while let Some(feature) = open.pop() {
+        let Some((_, list)) = cargo.split_once(&format!("\n{feature} = [")) else {
+            assert!(feature != name, "Cargo.toml has no feature `{name}`");
+            continue;
+        };
+        let list = list.split(']').next().unwrap_or("");
+        for entry in list.split('"').skip(1).step_by(2) {
+            if enabled.insert(entry.to_owned()) {
+                open.push(entry.to_owned());
+            }
+        }
+    }
+    enabled
+}
+
+fn assert_no_foreign_quic_stack(cargo: &str, feature: &str) {
+    let enabled = enabled_by(cargo, feature);
+    let foreign: Vec<&String> = enabled
+        .iter()
+        .filter(|entry| {
+            entry.ends_with("-compat")
+                || ["tokio", "quinn", "quiche", "hyper", "h3"]
+                    .iter()
+                    .any(|name| entry.trim_start_matches("dep:").starts_with(name))
+        })
+        .collect();
+    assert!(
+        foreign.is_empty(),
+        "`{feature}` must stay native, but turns on {foreign:?}"
+    );
 }
 
 fn load_net_mod() -> String {
@@ -292,11 +329,7 @@ fn evidence_map_has_required_evidence_axes() {
 fn cargo_features_expose_native_quic_http3_surfaces() {
     let cargo = load_cargo_toml();
     assert!(
-        cargo.contains("quic = []"),
-        "Cargo features must expose native `quic` surface"
-    );
-    assert!(
-        cargo.contains("http3 = [\"quic\"]"),
+        enabled_by(&cargo, "http3").contains("quic"),
         "Cargo features must expose native `http3` surface tied to `quic`"
     );
 }
@@ -370,14 +403,8 @@ fn risk_register_highlights_critical_blockers() {
 #[test]
 fn quic_http3_core_feature_graph_is_native_only() {
     let cargo = load_cargo_toml();
-    assert!(
-        cargo.contains("quic = []"),
-        "Cargo features must expose native quic surface"
-    );
-    assert!(
-        cargo.contains("http3 = [\"quic\"]"),
-        "Cargo features must expose http3 surface on top of quic"
-    );
+    assert_no_foreign_quic_stack(&cargo, "quic");
+    assert_no_foreign_quic_stack(&cargo, "http3");
     assert!(
         !cargo.contains("quic-compat = []"),
         "Core Cargo features must keep legacy QUIC compat gates out of the feature graph"
@@ -390,6 +417,13 @@ fn quic_http3_core_feature_graph_is_native_only() {
         cargo.contains("Legacy Tokio-backed compatibility wrappers live in the separate"),
         "Cargo feature notes must document the separate compat crate boundary"
     );
+}
+
+#[test]
+#[should_panic(expected = "must stay native, but turns on")]
+fn a_foreign_quic_stack_behind_another_feature_is_found() {
+    let cargo = "\nquic = [\"base\"]\nbase = [\n    \"dep:slab\",\n    \"dep:quinn\",\n]\n";
+    assert_no_foreign_quic_stack(cargo, "quic");
 }
 
 #[test]

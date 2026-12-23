@@ -100,6 +100,8 @@ NO_GO:          readiness_score < 0.70 OR any HARD_FAIL
 
 ### 4.1 Machine-Readable Output
 
+An example with invented values:
+
 ```json
 {
   "schema_version": "readiness-gate-v1",

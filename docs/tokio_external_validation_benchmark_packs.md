@@ -149,7 +149,7 @@ evidence-packs/
 | Verdict | Condition | Action |
 |---------|-----------|--------|
 | BETTER | asupersync outperforms tokio by > 5% | Highlight as advantage |
-| EQUIVALENT | Within ±5% of tokio | Parity confirmed |
+| EQUIVALENT | Within ±5% of tokio | Record as parity |
 | ACCEPTABLE | 5–20% slower than tokio | Document with rationale |
 | REGRESSION | > 20% slower than tokio | Requires remediation bead |
 | INCOMPATIBLE | Behavioral difference detected | Requires compatibility fix |

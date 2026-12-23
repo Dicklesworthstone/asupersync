@@ -124,12 +124,12 @@ This matrix catalogs all T3-related test evidence, maps it to implementation bea
 
 ### 4.1 Per-Domain Minimums
 
-| Domain | Minimum Tests | Required Categories | Current | Status |
-|--------|--------------|-------------------|---------|--------|
-| Filesystem | 50 | HP, EC, EP, DT | ~79 | PASS |
-| Process | 50 | HP, EC, EP, CX, DT | ~85 | PASS |
-| Signal | 15 | HP, EP, DT | ~21 | PASS |
-| Cross-domain | 30 | CX, IX | ~63 | PASS |
+| Domain | Minimum Tests | Required Categories | Counted 2026-03-04 |
+|--------|--------------|-------------------|--------------------|
+| Filesystem | 50 | HP, EC, EP, DT | ~79 |
+| Process | 50 | HP, EC, EP, CX, DT | ~85 |
+| Signal | 15 | HP, EP, DT | ~21 |
+| Cross-domain | 30 | CX, IX | ~63 |
 
 ### 4.2 Category Coverage Requirements
 

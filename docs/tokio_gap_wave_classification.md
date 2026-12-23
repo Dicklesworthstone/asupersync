@@ -19,6 +19,9 @@ Score = (U × 0.25) + (B × 0.25) + (S × 0.20) + (C × 0.10) + (E × 0.10) + (M
 
 Each dimension rated 1-5. Composite range: 1.0–5.0.
 
+The shares of applications and workloads in the U rows are estimates of the author. No data
+set was recorded for them.
+
 **Confidence levels**:
 - **High (H)**: Based on direct code audit, test counts, and API surface review
 - **Medium (M)**: Based on documented evidence + inference from related families
@@ -32,7 +35,7 @@ Each dimension rated 1-5. Composite range: 1.0–5.0.
 
 | Dim | Score | Confidence | Justification |
 |-----|-------|------------|---------------|
-| U | 2 | H | <20% of production Rust apps use QUIC today (crates.io download data) |
+| U | 2 | H | <20% of production Rust apps use QUIC today |
 | B | 3 | M | Significant for full-replacement claim but HTTP/1.1+2 covers majority |
 | S | 3 | M | Incomplete loss recovery (RFC 9002) could cause data retransmission failures |
 | C | 3 | H | HTTP/3 (G2) depends on G1; also affects transport abstraction layer |

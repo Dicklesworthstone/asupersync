@@ -149,7 +149,7 @@ Applying the rubric to the 13 identified gaps from the risk register:
 
 Despite being "critical gaps" in the risk register (R4), QUIC (G1) and HTTP/3
 (G2) score as P2 because:
-- **Low user impact** (U=2): <20% of production apps use QUIC today
+- **Low user impact** (U=2): <20% of production apps use QUIC today (estimate, not measured)
 - **High effort** (E=1): Fundamental protocol implementation, multi-week
 - **Migration not blocked**: HTTP/1.1+2 covers the vast majority of workloads
 

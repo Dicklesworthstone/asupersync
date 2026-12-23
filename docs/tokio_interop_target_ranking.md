@@ -362,7 +362,7 @@ Based on impact scores and dependency chains:
 | Crates directly usable | 6 (tower*, deadpool, rdkafka low-level, lapin) | 14 |
 | Ecosystem downloads covered | ~50M/mo | ~170M/mo |
 | Critical-tier gaps | 3 (reqwest, axum, tonic) | 0 |
-| Migration path available | 40% of top-50 crates | >90% of top-50 crates |
+| Migration path available | 40% of top-50 crates (estimate, not measured) | >90% of top-50 crates |
 
 ### Crates That Remain Problematic
 

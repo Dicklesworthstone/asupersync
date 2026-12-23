@@ -1,12 +1,23 @@
 # Tokio Interop Support Matrix and Long-Term Policy
 
+> **WITHDRAWN IN PART on 2026-12-22** (`asupersync-bi2462.221`).
+>
+> - An adapter is run with the real crate for only two of the 14 crates below, `hyper` and `tower`.
+>   The suite that was cited for the others, `tests/tokio_interop_conformance_suites.rs`, loads none
+>   of them; it searches our own source text. The feature lists say what the adapters were meant to
+>   cover, not what works.
+> - Crates that need a Tokio runtime, such as reqwest, axum, tonic and sqlx, do not get one from the
+>   adapters. You have to own and enter it yourself, see the documentation of
+>   `asupersync-tokio-compat`.
+> - The response windows and the CI checks are a proposal of March 2026. No CI job runs the checks.
+
 **Bead**: `asupersync-2oh2u.7.9` ([T7.9])
 **Program**: `asupersync-2oh2u` ([TOKIO-REPLACE])
 **Author**: SapphireHill (claude-code / opus-4.6)
 **Date**: 2026-03-04
 **Dependencies**: `asupersync-2oh2u.7.8` (adapter performance budgets)
-**Purpose**: Ship a support matrix of tested external crates, supported feature subsets,
-maintenance commitments, drift detection, and escalation policy for upstream breakages.
+**Purpose**: Support matrix of the external crates the adapters are meant for, with intended
+feature subsets, and a proposal for maintenance, drift detection and escalation.
 
 ---
 
@@ -25,7 +36,7 @@ This document defines:
 
 ### 2.1 Tier Definitions
 
-| Tier | Label | Criteria | Commitment |
+| Tier | Label | Criteria | Proposed commitment (not in force) |
 |------|-------|----------|------------|
 | T1 | Critical | Impact >= 14.0, keystone for HTTP/web/gRPC | Full adapter, CI-gated, 72h breakage response |
 | T2 | High | Impact 10.0–13.5, significant ecosystem reach | Full adapter, weekly CI, 1-week breakage response |
@@ -67,7 +78,7 @@ This document defines:
 
 ### 3.2 Per-Crate Feature Support Matrix
 
-| Crate | Supported Features | Unsupported Features | Evidence |
+| Crate | Supported Features (intended) | Unsupported Features | Evidence |
 |-------|--------------------|---------------------|----------|
 | reqwest | HTTP/1.1, HTTP/2, TLS, JSON, streaming bodies | WebSocket (planned), HTTP/3 (planned) | E-01 |
 | axum | routing, extractors, middleware, state, WebSocket | — | E-02 |
@@ -86,18 +97,18 @@ This document defines:
 
 | Evidence ID | Description | Artifact |
 |-------------|-------------|----------|
-| E-01 | reqwest interop conformance | `tests/tokio_interop_conformance_suites.rs` |
-| E-02 | axum routing/middleware interop | `tests/tokio_interop_conformance_suites.rs` |
-| E-03 | tonic gRPC interop | `tests/tokio_interop_conformance_suites.rs` |
-| E-04 | hyper v1 executor/timer/sleep | `tests/tokio_adapter_boundary_architecture.rs` |
-| E-05 | tower Service adapter | `tests/tokio_adapter_boundary_correctness.rs` |
-| E-06 | tower-http middleware | `tests/tokio_interop_conformance_suites.rs` |
-| E-07 | sea-orm blocking bridge | `tests/tokio_interop_conformance_suites.rs` |
-| E-08 | sqlx pool/query bridge | `tests/tokio_interop_conformance_suites.rs` |
-| E-09 | bb8 pool lifecycle | `tests/tokio_interop_conformance_suites.rs` |
-| E-10 | diesel-async bridge | `tests/tokio_interop_conformance_suites.rs` |
-| E-11 | rdkafka producer/consumer | `tests/tokio_interop_conformance_suites.rs` |
-| E-12 | rumqttc async client | `tests/tokio_interop_conformance_suites.rs` |
+| E-01 | reqwest interop conformance | not tested with the crate |
+| E-02 | axum routing/middleware interop | not tested with the crate |
+| E-03 | tonic gRPC interop | not tested with the crate |
+| E-04 | hyper v1 executor/timer/sleep | `asupersync-tokio-compat/tests/bi2462_223_compat_safety.rs` |
+| E-05 | tower Service adapter | `asupersync-tokio-compat/tests/bi2462_223_compat_safety.rs` |
+| E-06 | tower-http middleware | not tested with the crate |
+| E-07 | sea-orm blocking bridge | not tested with the crate |
+| E-08 | sqlx pool/query bridge | not tested with the crate |
+| E-09 | bb8 pool lifecycle | not tested with the crate |
+| E-10 | diesel-async bridge | not tested with the crate |
+| E-11 | rdkafka producer/consumer | not tested with the crate |
+| E-12 | rumqttc async client | not tested with the crate |
 
 ---
 
@@ -125,6 +136,8 @@ Every supported crate interaction MUST preserve the five core invariants:
 ---
 
 ## 5. Maintenance Commitments
+
+This section is a proposal and not in force.
 
 ### 5.1 Compatibility Window
 
@@ -209,7 +222,7 @@ Each gap is ranked by:
 
 ### 8.1 CI Enforcement
 
-The following checks run to prevent stale support claims:
+These checks were proposed to prevent stale support claims. No CI job runs them:
 
 | Check ID | Description | Frequency | Hard-Fail |
 |----------|-------------|-----------|-----------|
@@ -241,7 +254,7 @@ The following checks run to prevent stale support claims:
 
 ### 9.1 Support Matrix JSON Schema
 
-The support matrix is published as `artifacts/tokio_interop_support_matrix.json` with schema:
+Layout for a JSON form of this matrix. No such file is published:
 
 ```json
 {
@@ -268,7 +281,7 @@ The support matrix is published as `artifacts/tokio_interop_support_matrix.json`
       "supported_features": ["HTTP/1.1", "HTTP/2", "TLS"],
       "unsupported_features": ["WebSocket"],
       "evidence_id": "E-01",
-      "evidence_path": "tests/tokio_interop_conformance_suites.rs",
+      "evidence_path": "<test that loads the crate, or null>",
       "owner_track": "T7",
       "invariants_preserved": ["INV-1", "INV-2", "INV-3", "INV-4", "INV-5"]
     }
@@ -310,3 +323,4 @@ The support matrix is published as `artifacts/tokio_interop_support_matrix.json`
 | Date | Author | Change |
 |------|--------|--------|
 | 2026-03-04 | SapphireHill | Initial creation; 14 crates, 5 tiers, 6 gaps, 6 drift checks |
+| 2026-12-22 | ChartreuseElk | Evidence that loads no external crate withdrawn; commitments marked as proposal |

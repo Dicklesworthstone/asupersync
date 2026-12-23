@@ -702,21 +702,30 @@ def render_markdown(payload: dict[str, Any]) -> str:
     lines.append("## 2. Track Parity Dashboard")
     lines.append("")
     lines.append(
+        "The percentages count closed beads and cited files that exist. They do not show that a "
+        "capability was tested or that it matches Tokio."
+    )
+    lines.append("")
+    lines.append(
         "| Track | Root Bead | Root Status | Child Progress | Evidence | Unresolved Blockers |"
     )
     lines.append("|---|---|---|---|---|---|")
     for row in tracks:
         lines.append(
-            "| {track} | `{root}` | `{status}` | {closed}/{total} ({ratio:.1%}) | {ep}/{er} ({e_ratio:.1%}) | {blockers} |".format(
+            "| {track} | `{root}` | `{status}` | {closed}/{total} ({ratio:.1%}) | {evidence} | {blockers} |".format(
                 track=row["track"],
                 root=row["root_bead_id"],
                 status=row["root_status"],
                 closed=row["children_closed"],
                 total=row["children_total"],
                 ratio=row["completion_ratio"],
-                ep=row["evidence"]["present_count"],
-                er=row["evidence"]["required_count"],
-                e_ratio=row["evidence"]["completeness_ratio"],
+                evidence=(
+                    "{present_count}/{required_count} ({completeness_ratio:.1%})".format(
+                        **row["evidence"]
+                    )
+                    if row["evidence"]["required_count"]
+                    else "none required"
+                ),
                 blockers=row["unresolved_blocker_count"],
             )
         )

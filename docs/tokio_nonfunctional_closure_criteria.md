@@ -66,7 +66,7 @@ domain can claim closure.
 
 | # | Metric | Hard Ceiling | Soft Target | Rationale |
 |---|--------|-------------|-------------|-----------|
-| NF01.1 | Task spawn latency (p99) | < 5 us | < 2 us | Tokio spawn is ~1-2 us. Must not regress for migration. |
+| NF01.1 | Task spawn latency (p99) | < 5 us | < 2 us | Tokio spawn assumed at ~1-2 us (estimate, not measured). Must not regress for migration. |
 | NF01.2 | Task spawn throughput | > 2M/sec (8 cores) | > 5M/sec | Production services spawn millions of tasks. |
 | NF01.3 | Worker thread wake latency | < 50 us | < 10 us | Affects tail latency for idle-then-burst patterns. |
 | NF01.4 | Memory per idle task | < 512 bytes | < 256 bytes | 100K concurrent tasks must fit in ~50MB overhead. |
