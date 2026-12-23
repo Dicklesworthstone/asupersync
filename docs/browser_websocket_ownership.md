@@ -84,9 +84,9 @@ must be granted. An empty offer needs no protocol grant. URLs are limited to
 The grant also authorizes the native browser's credential behavior for the
 permitted endpoint: cookies and browser-managed authentication can accompany
 the handshake. This API cannot omit those credentials or install custom
-handshake headers. The native WebSocket handshake fails on redirects, so a grant
-does not authorize following a redirect to a different origin. These are the
-[native WebSocket opening-handshake semantics](https://websockets.spec.whatwg.org/#opening-handshake).
+handshake headers. The
+[WebSocket standard](https://websockets.spec.whatwg.org/#opening-handshake) says that
+a redirected handshake fails; the paragraph on WebKit above names the exception.
 
 The region admits its real ABI task before calling the captured host WebSocket
 constructor. Closing the region during construction still owns the resulting
