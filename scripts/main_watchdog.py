@@ -40,7 +40,8 @@ a subset of them is not detected (`--with-all-features` checks the full set). A
 features of touched test targets, which no default lane builds. A
 changed file no crate root reaches is reported as unmapped: nothing compiles it.
 A touched workspace member crate (for example asupersync-macros) gets its own
-`cargo test -p <crate>` lane; its clippy is not run. Head lanes run `--parallel`
+`cargo test -p <crate>` lane; its clippy is not run. A change under `src/` also runs
+`asupersync lab differential` in the `lab-differential` lane. Head lanes run `--parallel`
 at a time; bisection is serial.
 """
 
@@ -1964,6 +1965,21 @@ def build_lanes(head: str, paths: list[str], jobs: int, with_all_features: bool)
                 "argv": [*LEAN_TEST_ENV, "cargo", "test", "-j", str(jobs), "-p", "asupersync", *feature_args, "--lib", "--", *lib_filters],
                 "expected_targets": [],
                 "lib_filters": lib_filters,
+            }
+        )
+    if any(path.startswith("src/") for path in paths):
+        # GitHub Actions is disabled, so nothing else compares the lab with the live runtime
+        # (bi2462.236). These tests run the command with `--profile phase1-core` (nine programs
+        # on both runtimes) and `--profile calibration` (planted differences it must find).
+        lanes.append(
+            {
+                "id": "lab-differential",
+                "kind": "test",
+                "argv": [
+                    *LEAN_TEST_ENV, "cargo", "test", "-j", str(jobs), "-p", "asupersync", "--features", "cli",
+                    "--bin", "asupersync", "--", "lab_differential",
+                ],
+                "expected_targets": ["lib"],
             }
         )
     if touches_rustdoc(paths):

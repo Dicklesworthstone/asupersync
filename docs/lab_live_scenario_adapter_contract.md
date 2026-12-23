@@ -41,6 +41,13 @@ must both consume.
 
 ## 2. Existing Code Anchors
 
+What exists today (2026-12-22): nothing parses `lab-live-scenario-spec-v1`. The
+constant in `src/lab/dual_run.rs` and the examples in this document are its only
+uses, and the HTTP and browser phases have no scenario. The scenarios that run on
+both runtimes are Rust programs, not documents of this format: the nine `phase1.*`
+scenarios of `asupersync lab differential --profile phase1-core`, through
+`run_program_differential` in `src/lab/dual_run.rs`.
+
 The initial contract is deliberately anchored to real code that already exists:
 
 | Existing surface | What it already does | Why the dual-run contract must account for it |

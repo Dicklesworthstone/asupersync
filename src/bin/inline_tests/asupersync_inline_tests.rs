@@ -1480,11 +1480,15 @@ fn lab_differential_phase1_core_profile_covers_channel_abort_path() {
     )
     .expect("parse live normalized");
     assert_eq!(
-        lab_normalized["semantics"]["resource_surface"]["counters"]["committed_messages"],
+        lab_normalized["semantics"]["obligation_balance"]["committed"],
         0
     );
     assert_eq!(
-        lab_normalized["semantics"]["resource_surface"]["counters"]["aborted_reservations"],
+        lab_normalized["semantics"]["obligation_balance"]["aborted"],
+        1
+    );
+    assert_eq!(
+        live_normalized["semantics"]["resource_surface"]["counters"]["free_after_abort"],
         1
     );
     assert_eq!(
@@ -1521,10 +1525,10 @@ fn lab_differential_phase1_core_profile_covers_cancel_before_first_poll_path() {
     .expect("parse live normalized");
     assert_eq!(
         live_normalized["semantics"]["cancellation"]["checkpoint_observed"],
-        false
+        true
     );
     assert_eq!(
-        live_normalized["semantics"]["resource_surface"]["counters"]["pre_poll_cancel_requests"],
+        live_normalized["semantics"]["resource_surface"]["counters"]["joined_as_cancelled"],
         1
     );
 }
@@ -1552,11 +1556,7 @@ fn lab_differential_phase1_core_profile_covers_cancel_during_child_await_path() 
     )
     .expect("parse live normalized");
     assert_eq!(
-        live_normalized["semantics"]["loser_drain"]["drained_losers"],
-        1
-    );
-    assert_eq!(
-        live_normalized["semantics"]["resource_surface"]["counters"]["awaited_children"],
+        live_normalized["semantics"]["resource_surface"]["counters"]["children_finished_first"],
         1
     );
 }
@@ -1624,8 +1624,8 @@ fn lab_differential_phase1_core_profile_covers_cleanup_budget_path() {
     )
     .expect("parse live normalized");
     assert_eq!(
-        live_normalized["semantics"]["resource_surface"]["counters"]["cleanup_budget_ticks"],
-        2
+        live_normalized["semantics"]["resource_surface"]["counters"]["cleanup_steps"],
+        3
     );
     assert_eq!(
         live_normalized["semantics"]["cancellation"]["cleanup_completed"],
@@ -1689,21 +1689,48 @@ fn lab_differential_phase1_core_profile_covers_quiescent_region_close_path() {
         1
     );
     assert_eq!(
-        live_normalized["semantics"]["resource_surface"]["counters"]["nested_children"],
+        live_normalized["semantics"]["resource_surface"]["counters"]["cleaned_before_close_returned"],
         2
     );
 }
 
 #[test]
-fn semaphore_cancel_recovery_observations_align_between_live_and_lab_helpers() {
-    let live = live_semaphore_cancel_recovery_observation();
-    let lab = lab_semaphore_cancel_recovery_observation(3551);
+fn lab_differential_phase1_core_profile_passes_in_full() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let args = LabDifferentialArgs {
+        profile: LabDifferentialProfile::Phase1Core,
+        scenarios: Vec::new(),
+        seed: 6161,
+        out_dir: temp.path().join("artifacts"),
+        json: false,
+    };
 
-    assert_eq!(live, lab);
-    assert_eq!(live.cancelled_waiters, 1);
-    assert_eq!(live.recovered_acquisitions, 1);
-    assert_eq!(live.available_after_cancel, 1);
-    assert_eq!(live.final_available_permits, 1);
+    let report = run_lab_differential(&args).expect("run full phase1-core profile");
+    assert!(report.success);
+    assert_eq!(report.scenario_count, 9);
+    assert_eq!(report.pass_count, 9);
+}
+
+#[test]
+fn lab_differential_phase1_programs_keep_their_contract_over_200_seeds() {
+    // Each run covers the lab and live runtimes with 1, 2 and 8 workers.
+    let scenarios = lab_differential_scenarios()
+        .into_iter()
+        .filter(|definition| definition.id.starts_with("phase1."));
+    let checked: Vec<_> = scenarios
+        .map(|definition| {
+            std::thread::spawn(move || {
+                for seed in 0..200 {
+                    let result = (definition.execute)(derive_scenario_seed(seed, definition.id));
+                    assert!(result.passed(), "{} seed {seed}: {result}", definition.id);
+                }
+            })
+        })
+        .collect();
+    assert_eq!(checked.len(), 9);
+    for scenario in checked {
+        scenario.join().expect("every seed passes");
+    }
 }
 
 #[test]

@@ -74,6 +74,12 @@ artifacts.
     receiver that waits for a sender over QUIC now answers packets of an
     unknown version with Version Negotiation (RFC 9000 section 6); it used to
     discard them.
+  - The nine `phase1.*` scenarios of `asupersync lab differential` now run one
+    program on the lab runtime and on live runtimes with 1, 2 and 8 workers, and
+    hold both sides to a contract. Eight of them compared constants with copies
+    of the same constants before and could not fail. Their counters have new
+    names. `lab::run_program_on_lab`, `lab::run_program_on_live` and
+    `lab::run_program_differential` do the same for other programs.
 - **v0.7.0 Release (2026-11-21)**: 415+ commits since `v0.6.2`. Adds scoped
   native gRPC unary requests, callable gRPC reflection, HTTP/3 owned duplex
   CONNECT tunnels, ATP v2 graph/manifest commitments, browser-core

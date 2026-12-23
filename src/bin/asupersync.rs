@@ -36,6 +36,7 @@ use asupersync::atp::{
     AtpAutotuneSettings, AtpAutotuneTelemetry, AtpAutotuneTelemetryReport, AtpRepairCoordinator,
     AtpRepairCoordinatorDecision, AtpRepairRoiInputs,
 };
+use asupersync::channel::mpsc;
 use asupersync::cli::doctor::{
     AdvancedCollaborationEntry, AdvancedDiagnosticsFixture, AdvancedDiagnosticsReportBundle,
     AdvancedRemediationDelta, AdvancedTroubleshootingPlaybook, AdvancedTrustTransition,
@@ -68,7 +69,7 @@ use asupersync::conformance::{
     ScanWarning, SpecRequirement, TraceabilityMatrix, TraceabilityScanError,
     requirements_from_entries, scan_conformance_attributes,
 };
-use asupersync::cx::{Cx, NoCaps};
+use asupersync::cx::{ChildRegion, ChildRegionSpec, Cx, RaceFactory};
 use asupersync::lab::dual_run::{
     FinalDivergenceClass, ReplayPolicy, RerunDecision, SeedPlan, derive_scenario_seed,
 };
@@ -76,15 +77,17 @@ use asupersync::lab::replay::{
     DifferentialBundleArtifacts, DifferentialPolicyClass, DivergenceCorpusEntry,
 };
 use asupersync::lab::{
-    CancellationRecord, DualRunHarness, DualRunScenarioIdentity, LabConfig, LabRuntime,
-    LiveWitnessCollector, LoserDrainRecord, NormalizedSemantics, ObligationBalanceRecord,
-    RegionCloseRecord, ResourceSurfaceRecord, TerminalOutcome, capture_cancellation,
+    CancellationRecord, DualRunHarness, DualRunScenarioIdentity, LiveWitnessCollector,
+    LoserDrainRecord, NormalizedSemantics, ObligationBalanceRecord, RegionCloseRecord,
+    ResourceSurfaceRecord, ScenarioFuture, ScenarioProgram, TerminalOutcome, capture_cancellation,
     capture_loser_drain, capture_obligation_balance, capture_region_close, run_live_adapter,
+    run_program_differential,
 };
 use asupersync::net::atp::protocol::PeerId;
 use asupersync::observability::{
     TASK_CONSOLE_WIRE_SCHEMA_V1, TaskConsoleWireSnapshot, TaskDetailsWire, TaskSummaryWire,
 };
+use asupersync::runtime::{JoinError, TaskHandle, yield_now};
 use asupersync::sync::{AcquireError, Semaphore};
 use asupersync::time::{UtcTimestamp, format_unix_nanos_rfc3339};
 use asupersync::trace::{
@@ -92,7 +95,7 @@ use asupersync::trace::{
     TraceFileError, TraceReader, TraceWriter, VerificationOptions, migrate_trace_file,
     verify_trace,
 };
-use asupersync::types::Budget;
+use asupersync::types::CancelReason;
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 use franken_decision::DecisionAuditEntry;
 use franken_evidence::{EvidenceLedger, EvidenceLedgerBuilder};
@@ -101,14 +104,11 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::future::Future;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::process::Command as ProcessCommand;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::task::{Context, Poll, Waker};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 #[path = "asupersync/atp_local_mirror.rs"]
 mod atp_local_mirror;
@@ -14826,200 +14826,6 @@ fn counter_i64(value: usize) -> i64 {
     i64::try_from(value).expect("sync differential counters should fit in i64")
 }
 
-fn poll_once<F>(future: &mut F) -> Poll<F::Output>
-where
-    F: Future + Unpin,
-{
-    let waker = Waker::noop();
-    let mut context = Context::from_waker(waker);
-    Pin::new(future).poll(&mut context)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SemaphoreCancelRecoveryObservation {
-    cancelled_waiters: usize,
-    recovered_acquisitions: usize,
-    available_after_cancel: usize,
-    final_available_permits: usize,
-    unexpected_cancel_acquisitions: usize,
-    unexpected_cancel_errors: usize,
-}
-
-impl SemaphoreCancelRecoveryObservation {
-    fn to_semantics(self) -> NormalizedSemantics {
-        NormalizedSemantics {
-            terminal_outcome: TerminalOutcome::ok(),
-            cancellation: CancellationRecord::none(),
-            loser_drain: LoserDrainRecord::not_applicable(),
-            region_close: capture_region_close(true, true),
-            obligation_balance: ObligationBalanceRecord::zero(),
-            resource_surface: ResourceSurfaceRecord::empty("sync.semaphore.cancel_recovery")
-                .with_counter("cancelled_waiters", counter_i64(self.cancelled_waiters))
-                .with_counter(
-                    "recovered_acquisitions",
-                    counter_i64(self.recovered_acquisitions),
-                )
-                .with_counter(
-                    "available_after_cancel",
-                    counter_i64(self.available_after_cancel),
-                )
-                .with_counter(
-                    "final_available_permits",
-                    counter_i64(self.final_available_permits),
-                )
-                .with_counter(
-                    "unexpected_cancel_acquisitions",
-                    counter_i64(self.unexpected_cancel_acquisitions),
-                )
-                .with_counter(
-                    "unexpected_cancel_errors",
-                    counter_i64(self.unexpected_cancel_errors),
-                ),
-        }
-    }
-}
-
-fn live_semaphore_cancel_recovery_observation() -> SemaphoreCancelRecoveryObservation {
-    let semaphore = Semaphore::new(1);
-    let held = semaphore.try_acquire(1).expect("seeded semaphore permit");
-    let cancel_cx = Cx::<NoCaps>::detached_cancel_context();
-    let mut waiter = semaphore.acquire(&cancel_cx, 1);
-
-    let waiter_pending = poll_once(&mut waiter).is_pending();
-    assert!(
-        waiter_pending,
-        "live semaphore differential waiter should first observe contention"
-    );
-
-    cancel_cx.set_cancel_requested(true);
-    let cancel_result = poll_once(&mut waiter);
-    assert!(
-        matches!(cancel_result, Poll::Ready(Err(AcquireError::Cancelled))),
-        "live semaphore differential waiter should cancel after being queued"
-    );
-    drop(waiter);
-
-    let available_while_held = semaphore.available_permits();
-    assert_eq!(
-        available_while_held, 0,
-        "cancelled semaphore waiter must not leak permits while the original permit is still held"
-    );
-
-    drop(held);
-
-    let available_after_cancel = semaphore.available_permits();
-    let recovered_acquisitions = semaphore.try_acquire(1).map_or(0, |permit| {
-        drop(permit);
-        1usize
-    });
-
-    SemaphoreCancelRecoveryObservation {
-        cancelled_waiters: 1,
-        recovered_acquisitions,
-        available_after_cancel,
-        final_available_permits: semaphore.available_permits(),
-        unexpected_cancel_acquisitions: 0,
-        unexpected_cancel_errors: 0,
-    }
-}
-
-fn lab_semaphore_cancel_recovery_observation(seed: u64) -> SemaphoreCancelRecoveryObservation {
-    let mut runtime = LabRuntime::new(LabConfig::new(seed).max_steps(2_000));
-    let region = runtime.state.create_root_region(Budget::INFINITE);
-    let semaphore = Arc::new(Semaphore::new(1));
-    let held = semaphore.try_acquire(1).expect("seeded semaphore permit");
-    let cancel_cx = Cx::<NoCaps>::detached_cancel_context();
-    let waiter_cx = cancel_cx.clone();
-    let cancelled_waiters = Arc::new(AtomicUsize::new(0));
-    let unexpected_cancel_acquisitions = Arc::new(AtomicUsize::new(0));
-    let unexpected_cancel_errors = Arc::new(AtomicUsize::new(0));
-
-    let semaphore_for_waiter = Arc::clone(&semaphore);
-    let waiter_result = Arc::clone(&cancelled_waiters);
-    let unexpected_acquires = Arc::clone(&unexpected_cancel_acquisitions);
-    let unexpected_errors = Arc::clone(&unexpected_cancel_errors);
-    let (task_id, _) = runtime
-        .state
-        .create_task(region, Budget::INFINITE, async move {
-            match semaphore_for_waiter.acquire(&waiter_cx, 1).await {
-                Err(AcquireError::Cancelled) => {
-                    waiter_result.fetch_add(1, Ordering::Relaxed);
-                }
-                Ok(_permit) => {
-                    unexpected_acquires.fetch_add(1, Ordering::Relaxed);
-                }
-                Err(_err) => {
-                    unexpected_errors.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        })
-        .expect("create lab semaphore task");
-    runtime.scheduler.lock().schedule(task_id, 0);
-
-    for _ in 0..8 {
-        runtime.step_for_test();
-    }
-    cancel_cx.set_cancel_requested(true);
-    drop(held);
-    runtime.run_until_quiescent();
-
-    let violations = runtime.check_invariants();
-    assert!(
-        violations.is_empty(),
-        "lab semaphore pilot invariants violated: {violations:?}"
-    );
-
-    let available_after_cancel = semaphore.available_permits();
-    let recovered_acquisitions = semaphore.try_acquire(1).map_or(0, |permit| {
-        drop(permit);
-        1usize
-    });
-
-    SemaphoreCancelRecoveryObservation {
-        cancelled_waiters: cancelled_waiters.load(Ordering::Relaxed),
-        recovered_acquisitions,
-        available_after_cancel,
-        final_available_permits: semaphore.available_permits(),
-        unexpected_cancel_acquisitions: unexpected_cancel_acquisitions.load(Ordering::Relaxed),
-        unexpected_cancel_errors: unexpected_cancel_errors.load(Ordering::Relaxed),
-    }
-}
-
-fn make_sync_semaphore_live_result(
-    identity: &DualRunScenarioIdentity,
-) -> asupersync::lab::LiveRunResult {
-    run_live_adapter(identity, |_config, witness| {
-        let observation = live_semaphore_cancel_recovery_observation();
-        witness.set_outcome(TerminalOutcome::ok());
-        witness.set_region_close(capture_region_close(true, true));
-        witness.set_obligation_balance(ObligationBalanceRecord::zero());
-        witness.record_counter(
-            "cancelled_waiters",
-            counter_i64(observation.cancelled_waiters),
-        );
-        witness.record_counter(
-            "recovered_acquisitions",
-            counter_i64(observation.recovered_acquisitions),
-        );
-        witness.record_counter(
-            "available_after_cancel",
-            counter_i64(observation.available_after_cancel),
-        );
-        witness.record_counter(
-            "final_available_permits",
-            counter_i64(observation.final_available_permits),
-        );
-        witness.record_counter(
-            "unexpected_cancel_acquisitions",
-            counter_i64(observation.unexpected_cancel_acquisitions),
-        );
-        witness.record_counter(
-            "unexpected_cancel_errors",
-            counter_i64(observation.unexpected_cancel_errors),
-        );
-    })
-}
-
 fn run_configured_differential_scenario(
     canonical_seed: u64,
     scenario_id: &'static str,
@@ -15048,132 +14854,535 @@ fn run_configured_differential_scenario(
         .run()
 }
 
-fn run_configured_cancellation_protocol_scenario(
+/// Live runtimes of a `phase1.*` scenario, by worker count. One worker is the current-thread
+/// runtime.
+const LIVE_WORKERS: &[usize] = &[1, 2, 8];
+
+/// Wait until another task has set `flag`.
+async fn until(flag: &AtomicBool) {
+    while !flag.load(Ordering::Acquire) {
+        yield_now().await;
+    }
+}
+
+/// Wait at checkpoints until this task is cancelled.
+async fn until_cancelled(cx: &Cx) {
+    while cx.checkpoint().is_ok() {
+        yield_now().await;
+    }
+}
+
+/// Cancel a task and wait for its end. How it ended is in the runtime's events.
+async fn cancel_and_join(cx: &Cx, task: &mut TaskHandle<()>) {
+    task.abort_with_reason(CancelReason::user("lab differential"));
+    let _ = task.join(cx).await;
+}
+
+fn counted(counter: &AtomicUsize) -> i64 {
+    counter_i64(counter.load(Ordering::Acquire))
+}
+
+/// The subject holds a reservation when it is cancelled, and gives it back after `steps` polls of
+/// cleanup.
+async fn cancel_during_work(cx: &Cx, region: &ChildRegion, steps: usize) -> i64 {
+    let (sender, _receiver) = mpsc::channel::<()>(1);
+    let working = Arc::new(AtomicBool::new(false));
+    let cleaned = Arc::new(AtomicUsize::new(0));
+    let (at_work, done) = (Arc::clone(&working), Arc::clone(&cleaned));
+    let subject = region.cx().spawn(move |cx| async move {
+        let permit = sender.reserve(&cx).await;
+        at_work.store(true, Ordering::Release);
+        until_cancelled(&cx).await;
+        for _ in 0..steps {
+            yield_now().await;
+            done.fetch_add(1, Ordering::AcqRel);
+        }
+        drop(permit);
+    });
+    if let Ok(mut subject) = subject {
+        until(&working).await;
+        cancel_and_join(cx, &mut subject).await;
+    }
+    counted(&cleaned)
+}
+
+fn program_cancel_drain_finalize<'a>(cx: &'a Cx, region: &'a ChildRegion) -> ScenarioFuture<'a> {
+    Box::pin(async move { vec![("cleanup_steps", cancel_during_work(cx, region, 1).await)] })
+}
+
+fn program_cancel_cleanup_budget<'a>(cx: &'a Cx, region: &'a ChildRegion) -> ScenarioFuture<'a> {
+    Box::pin(async move { vec![("cleanup_steps", cancel_during_work(cx, region, 3).await)] })
+}
+
+/// Between the spawn and the cancellation this program does not yield. On one worker nothing else
+/// can run in between; with more workers the subject could be polled first. The runtime still
+/// polls the body once, for its cleanup, but the task ends as cancelled whatever the body returns.
+fn program_cancel_before_first_poll<'a>(cx: &'a Cx, region: &'a ChildRegion) -> ScenarioFuture<'a> {
+    Box::pin(async move {
+        let cancelled_at_start = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&cancelled_at_start);
+        let subject = region.cx().spawn(move |cx| async move {
+            if cx.checkpoint().is_err() {
+                seen.fetch_add(1, Ordering::AcqRel);
+            }
+        });
+        let mut joined_as_cancelled = false;
+        if let Ok(mut subject) = subject {
+            subject.abort_with_reason(CancelReason::user("lab differential"));
+            let joined = subject.join(cx).await;
+            joined_as_cancelled = matches!(joined, Err(JoinError::Cancelled(_)));
+        }
+        vec![
+            ("cancelled_at_start", counted(&cancelled_at_start)),
+            ("joined_as_cancelled", i64::from(joined_as_cancelled)),
+        ]
+    })
+}
+
+fn program_cancel_child_await<'a>(cx: &'a Cx, region: &'a ChildRegion) -> ScenarioFuture<'a> {
+    Box::pin(async move {
+        let awaiting = Arc::new(AtomicBool::new(false));
+        let cleaned = Arc::new(AtomicUsize::new(0));
+        let finished_first = Arc::new(AtomicUsize::new(0));
+        let (child_runs, done, first) = (
+            Arc::clone(&awaiting),
+            Arc::clone(&cleaned),
+            Arc::clone(&finished_first),
+        );
+        let subject = region.cx().spawn(move |cx| async move {
+            let child_done = Arc::clone(&done);
+            let child = cx.spawn(move |cx| async move {
+                child_runs.store(true, Ordering::Release);
+                until_cancelled(&cx).await;
+                yield_now().await;
+                child_done.fetch_add(1, Ordering::AcqRel);
+            });
+            if let Ok(mut child) = child {
+                // The cancellation interrupts this wait and is passed on to the child.
+                let _ = child.join_cancellable(&cx).await;
+                let _ = child.join(&cx).await;
+                first.store(done.load(Ordering::Acquire), Ordering::Release);
+                done.fetch_add(1, Ordering::AcqRel);
+            }
+        });
+        if let Ok(mut subject) = subject {
+            until(&awaiting).await;
+            cancel_and_join(cx, &mut subject).await;
+        }
+        vec![
+            ("children_finished_first", counted(&finished_first)),
+            ("cleanup_steps", counted(&cleaned)),
+        ]
+    })
+}
+
+/// The winner ends only when the loser is running. The loser needs two more polls after its
+/// cancellation, and must have ended when the race returns.
+fn program_race_one_loser<'a>(cx: &'a Cx, region: &'a ChildRegion) -> ScenarioFuture<'a> {
+    Box::pin(async move {
+        let running = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicUsize::new(0));
+        let finished_first = Arc::new(AtomicUsize::new(0));
+        let first = Arc::clone(&finished_first);
+        let subject = region.cx().spawn(move |cx| async move {
+            let (started, done) = (Arc::clone(&running), Arc::clone(&finished));
+            let winner: RaceFactory<i64> = Box::new(move |_| {
+                Box::pin(async move {
+                    until(&running).await;
+                    0
+                })
+            });
+            let loser: RaceFactory<i64> = Box::new(move |cx| {
+                Box::pin(async move {
+                    started.store(true, Ordering::Release);
+                    until_cancelled(&cx).await;
+                    yield_now().await;
+                    yield_now().await;
+                    done.fetch_add(1, Ordering::AcqRel);
+                    1
+                })
+            });
+            let winner_index = cx.race_drained_with(vec![winner, loser]).await;
+            first.store(finished.load(Ordering::Acquire), Ordering::Release);
+            winner_index.unwrap_or(-1)
+        });
+        let winner_index = match subject {
+            Ok(mut subject) => subject.join(cx).await.unwrap_or(-1),
+            Err(_) => -1,
+        };
+        vec![
+            ("winner_index", winner_index),
+            ("losers_finished_first", counted(&finished_first)),
+        ]
+    })
+}
+
+fn program_channel_commit<'a>(cx: &'a Cx, region: &'a ChildRegion) -> ScenarioFuture<'a> {
+    Box::pin(async move {
+        let (sender, mut receiver) = mpsc::channel(1);
+        let subject = region.cx().spawn(move |cx| async move {
+            if let Ok(permit) = sender.reserve(&cx).await {
+                yield_now().await;
+                let _ = permit.send(7_i64);
+            }
+        });
+        // The subject owns the only sender, so this ends also if no message comes.
+        let mut received = Vec::new();
+        while let Ok(message) = receiver.recv(cx).await {
+            received.push(message);
+        }
+        if let Ok(mut subject) = subject {
+            let _ = subject.join(cx).await;
+        }
+        vec![
+            ("receiver_observed_messages", counter_i64(received.len())),
+            ("received_sum", received.iter().sum()),
+        ]
+    })
+}
+
+fn program_channel_abort<'a>(cx: &'a Cx, region: &'a ChildRegion) -> ScenarioFuture<'a> {
+    Box::pin(async move {
+        let (sender, mut receiver) = mpsc::channel::<i64>(1);
+        let spare = sender.clone();
+        let reserved = Arc::new(AtomicBool::new(false));
+        let holds = Arc::clone(&reserved);
+        let subject = region.cx().spawn(move |cx| async move {
+            let permit = sender.reserve(&cx).await;
+            holds.store(true, Ordering::Release);
+            until_cancelled(&cx).await;
+            drop(permit);
+        });
+        let mut full_while_reserved = false;
+        if let Ok(mut subject) = subject {
+            until(&reserved).await;
+            full_while_reserved = spare.try_reserve().is_err();
+            cancel_and_join(cx, &mut subject).await;
+        }
+        vec![
+            (
+                "receiver_observed_messages",
+                i64::from(receiver.try_recv().is_ok()),
+            ),
+            ("full_while_reserved", i64::from(full_while_reserved)),
+            ("free_after_abort", i64::from(spare.try_reserve().is_ok())),
+        ]
+    })
+}
+
+/// The subject closes a region in which two tasks are still at work, one of them in a nested region
+/// and with a reservation. Both must have cleaned up when the close returns.
+fn program_region_close<'a>(cx: &'a Cx, region: &'a ChildRegion) -> ScenarioFuture<'a> {
+    Box::pin(async move {
+        let cleaned = Arc::new(AtomicUsize::new(0));
+        let cleaned_first = Arc::new(AtomicUsize::new(0));
+        let first = Arc::clone(&cleaned_first);
+        let subject = region.cx().spawn(move |cx| async move {
+            let Ok(outer) = cx.open_child_region(ChildRegionSpec::inherit()).await else {
+                return;
+            };
+            let (sender, _receiver) = mpsc::channel::<()>(2);
+            let own_sender = sender.clone();
+            let at_work = Arc::new(AtomicBool::new(false));
+            let (working, done) = (Arc::clone(&at_work), Arc::clone(&cleaned));
+            let task = outer.cx().spawn(move |cx| async move {
+                let nested = cx.open_child_region(ChildRegionSpec::inherit()).await;
+                let nested_done = Arc::clone(&done);
+                if let Ok(nested) = &nested {
+                    let _ = nested.cx().spawn(move |cx| async move {
+                        let permit = sender.reserve(&cx).await;
+                        working.store(true, Ordering::Release);
+                        until_cancelled(&cx).await;
+                        for _ in 0..3 {
+                            yield_now().await;
+                        }
+                        drop(permit);
+                        nested_done.fetch_add(1, Ordering::AcqRel);
+                    });
+                }
+                until_cancelled(&cx).await;
+                yield_now().await;
+                done.fetch_add(1, Ordering::AcqRel);
+            });
+            if task.is_ok() {
+                until(&at_work).await;
+            }
+            if let Ok(permit) = own_sender.reserve(&cx).await {
+                let _ = permit.send(());
+            }
+            if outer.close().await.is_ok() {
+                first.store(cleaned.load(Ordering::Acquire), Ordering::Release);
+            }
+        });
+        if let Ok(mut subject) = subject {
+            let _ = subject.join(cx).await;
+        }
+        vec![("cleaned_before_close_returned", counted(&cleaned_first))]
+    })
+}
+
+fn program_semaphore_cancel_recovery<'a>(
+    cx: &'a Cx,
+    region: &'a ChildRegion,
+) -> ScenarioFuture<'a> {
+    Box::pin(async move {
+        let semaphore = Arc::new(Semaphore::new(1));
+        let held = semaphore.try_acquire(1);
+        let queued = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::new(AtomicUsize::new(0));
+        let (wanted, waits, saw_cancel) = (
+            Arc::clone(&semaphore),
+            Arc::clone(&queued),
+            Arc::clone(&cancelled),
+        );
+        let subject = region.cx().spawn(move |cx| async move {
+            let mut permit = std::pin::pin!(wanted.acquire(&cx, 1));
+            let acquired = std::future::poll_fn(|task| {
+                let polled = permit.as_mut().poll(task);
+                waits.store(polled.is_pending(), Ordering::Release);
+                polled
+            })
+            .await;
+            if matches!(acquired, Err(AcquireError::Cancelled)) {
+                saw_cancel.fetch_add(1, Ordering::AcqRel);
+            }
+        });
+        if let Ok(mut subject) = subject {
+            until(&queued).await;
+            cancel_and_join(cx, &mut subject).await;
+        }
+        let available_while_held = semaphore.available_permits();
+        drop(held);
+        let available_after_cancel = semaphore.available_permits();
+        let recovered = semaphore.try_acquire(1).map(drop).is_ok();
+        vec![
+            ("cancelled_waiters", counted(&cancelled)),
+            ("available_while_held", counter_i64(available_while_held)),
+            (
+                "available_after_cancel",
+                counter_i64(available_after_cancel),
+            ),
+            ("recovered_acquisitions", i64::from(recovered)),
+            (
+                "final_available_permits",
+                counter_i64(semaphore.available_permits()),
+            ),
+        ]
+    })
+}
+
+/// What a scenario's program must show on the lab and on every live runtime.
+struct Phase1Contract {
+    outcome: TerminalOutcome,
+    cancellation: CancellationRecord,
+    losers: &'static [bool],
+    /// Reserved, committed and aborted obligations.
+    obligations: (u32, u32, u32),
+    counters: &'static [(&'static str, i64)],
+}
+
+fn run_phase1_program(
     canonical_seed: u64,
     scenario_id: &'static str,
-    description: &'static str,
-    cancel_reason: &'static str,
-    checkpoint_observed: Option<bool>,
-    loser_joined: &'static [bool],
-    counters: &'static [(&'static str, i64)],
+    contract: Phase1Contract,
+    live_workers: &'static [usize],
+    program: ScenarioProgram,
 ) -> asupersync::lab::DualRunResult {
-    let cancellation = capture_cancellation(true, true, true, true, checkpoint_observed);
-    let loser_drain = capture_loser_drain(loser_joined);
-    let obligation = capture_obligation_balance(1, 0, 1);
-    let region = capture_region_close(true, true);
-    let lab_semantics = make_normalized_semantics(
-        "cancellation.protocol",
-        TerminalOutcome::cancelled(cancel_reason),
-        cancellation.clone(),
-        loser_drain.clone(),
-        region.clone(),
-        obligation.clone(),
-        counters,
-    );
-
-    run_configured_differential_scenario(
-        canonical_seed,
-        scenario_id,
-        "cancellation.protocol",
-        "cancel.protocol.v1",
-        description,
-        lab_semantics,
-        move |witness| {
-            witness.set_outcome(TerminalOutcome::cancelled(cancel_reason));
-            witness.set_cancellation(cancellation);
-            witness.set_loser_drain(loser_drain);
-            witness.set_region_close(region);
-            witness.set_obligation_balance(obligation);
-            for &(name, value) in counters {
-                witness.record_counter(name, value);
-            }
+    let definition = lab_differential_scenarios()
+        .into_iter()
+        .find(|definition| definition.id == scenario_id)
+        .expect("the scenario is in the list that started it");
+    let (reserved, committed, aborted) = contract.obligations;
+    let mut expected = make_normalized_semantics(
+        definition.surface_id,
+        contract.outcome,
+        contract.cancellation,
+        LoserDrainRecord {
+            evidence: None,
+            ..capture_loser_drain(contract.losers)
         },
+        capture_region_close(true, true),
+        capture_obligation_balance(reserved, committed, aborted),
+        contract.counters,
+    );
+    expected.resource_surface = expected
+        .resource_surface
+        .with_counter("formal_rule_violations", 0);
+    run_program_differential(
+        DualRunScenarioIdentity::phase1(
+            scenario_id,
+            definition.surface_id,
+            definition.surface_contract_version,
+            definition.description,
+            canonical_seed,
+        ),
+        expected,
+        live_workers,
+        program,
     )
 }
 
+fn cancelled_by_user() -> TerminalOutcome {
+    TerminalOutcome::cancelled("User")
+}
+
 fn run_phase1_cancel_protocol_scenario(canonical_seed: u64) -> asupersync::lab::DualRunResult {
-    run_configured_cancellation_protocol_scenario(
+    run_phase1_program(
         canonical_seed,
         "phase1.cancel.protocol.drain_finalize",
-        "Completed cancellation protocol with balanced cleanup.",
-        "explicit_cancel",
-        Some(true),
-        &[],
-        &[("cleanup_steps", 1)],
+        Phase1Contract {
+            outcome: cancelled_by_user(),
+            cancellation: CancellationRecord::completed(),
+            losers: &[],
+            obligations: (1, 0, 1),
+            counters: &[("cleanup_steps", 1)],
+        },
+        LIVE_WORKERS,
+        program_cancel_drain_finalize,
     )
 }
 
 fn run_phase1_cancel_before_first_poll_scenario(
     canonical_seed: u64,
 ) -> asupersync::lab::DualRunResult {
-    run_configured_cancellation_protocol_scenario(
+    run_phase1_program(
         canonical_seed,
         "phase1.cancel.protocol.before_first_poll",
-        "Cancellation requested before the first checkpoint still finalizes cleanly.",
-        "before_first_poll",
-        Some(false),
-        &[],
-        &[("pre_poll_cancel_requests", 1), ("cleanup_steps", 0)],
+        Phase1Contract {
+            outcome: cancelled_by_user(),
+            cancellation: CancellationRecord::completed(),
+            losers: &[],
+            obligations: (0, 0, 0),
+            counters: &[("cancelled_at_start", 1), ("joined_as_cancelled", 1)],
+        },
+        &[1],
+        program_cancel_before_first_poll,
     )
 }
 
 fn run_phase1_cancel_child_await_scenario(canonical_seed: u64) -> asupersync::lab::DualRunResult {
-    run_configured_cancellation_protocol_scenario(
+    run_phase1_program(
         canonical_seed,
         "phase1.cancel.protocol.child_await",
-        "Cancellation during a child await drains the child before finalization.",
-        "child_await_cancel",
-        Some(true),
-        &[true],
-        &[("awaited_children", 1), ("cleanup_steps", 2)],
+        Phase1Contract {
+            outcome: cancelled_by_user(),
+            cancellation: CancellationRecord::completed(),
+            losers: &[],
+            obligations: (0, 0, 0),
+            counters: &[("children_finished_first", 1), ("cleanup_steps", 2)],
+        },
+        LIVE_WORKERS,
+        program_cancel_child_await,
     )
 }
 
 fn run_phase1_cancel_cleanup_budget_scenario(
     canonical_seed: u64,
 ) -> asupersync::lab::DualRunResult {
-    run_configured_cancellation_protocol_scenario(
+    run_phase1_program(
         canonical_seed,
         "phase1.cancel.protocol.cleanup_budget",
-        "Cancellation during bounded cleanup completes within the cleanup budget.",
-        "cleanup_budget_cancel",
-        Some(true),
-        &[],
-        &[("cleanup_steps", 3), ("cleanup_budget_ticks", 2)],
+        Phase1Contract {
+            outcome: cancelled_by_user(),
+            cancellation: CancellationRecord::completed(),
+            losers: &[],
+            obligations: (1, 0, 1),
+            counters: &[("cleanup_steps", 3)],
+        },
+        LIVE_WORKERS,
+        program_cancel_cleanup_budget,
     )
 }
 
 fn run_phase1_combinator_race_scenario(canonical_seed: u64) -> asupersync::lab::DualRunResult {
-    let cancellation = capture_cancellation(true, true, true, true, Some(true));
-    let loser_drain = capture_loser_drain(&[true]);
-    let region = capture_region_close(true, true);
-    let obligation = ObligationBalanceRecord::zero();
-    let lab_semantics = make_normalized_semantics(
-        "combinator.race",
-        TerminalOutcome::ok(),
-        cancellation.clone(),
-        loser_drain.clone(),
-        region.clone(),
-        obligation.clone(),
-        &[("winner_index", 0), ("loser_count", 1)],
-    );
-
-    run_configured_differential_scenario(
+    run_phase1_program(
         canonical_seed,
         "phase1.combinator.race.one_loser",
-        "combinator.race",
-        "combinator.race.v1",
-        "Winner selection with complete loser drain.",
-        lab_semantics,
-        move |witness| {
-            witness.set_outcome(TerminalOutcome::ok());
-            witness.set_cancellation(cancellation);
-            witness.set_loser_drain(loser_drain);
-            witness.set_region_close(region);
-            witness.set_obligation_balance(obligation);
-            witness.record_counter("winner_index", 0);
-            witness.record_counter("loser_count", 1);
+        Phase1Contract {
+            outcome: TerminalOutcome::ok(),
+            cancellation: CancellationRecord::completed(),
+            losers: &[true],
+            obligations: (0, 0, 0),
+            counters: &[("winner_index", 0), ("losers_finished_first", 1)],
         },
+        LIVE_WORKERS,
+        program_race_one_loser,
+    )
+}
+
+fn run_phase1_channel_commit_scenario(canonical_seed: u64) -> asupersync::lab::DualRunResult {
+    run_phase1_program(
+        canonical_seed,
+        "phase1.channel.reserve_send.commit",
+        Phase1Contract {
+            outcome: TerminalOutcome::ok(),
+            cancellation: CancellationRecord::none(),
+            losers: &[],
+            obligations: (1, 1, 0),
+            counters: &[("receiver_observed_messages", 1), ("received_sum", 7)],
+        },
+        LIVE_WORKERS,
+        program_channel_commit,
+    )
+}
+
+fn run_phase1_channel_abort_scenario(canonical_seed: u64) -> asupersync::lab::DualRunResult {
+    run_phase1_program(
+        canonical_seed,
+        "phase1.channel.reserve_send.abort_visible",
+        Phase1Contract {
+            outcome: cancelled_by_user(),
+            cancellation: CancellationRecord::completed(),
+            losers: &[],
+            obligations: (1, 0, 1),
+            counters: &[
+                ("receiver_observed_messages", 0),
+                ("full_while_reserved", 1),
+                ("free_after_abort", 1),
+            ],
+        },
+        LIVE_WORKERS,
+        program_channel_abort,
+    )
+}
+
+fn run_phase1_region_close_scenario(canonical_seed: u64) -> asupersync::lab::DualRunResult {
+    run_phase1_program(
+        canonical_seed,
+        "phase1.region.close.quiescent",
+        Phase1Contract {
+            outcome: TerminalOutcome::ok(),
+            cancellation: CancellationRecord::completed(),
+            losers: &[],
+            obligations: (2, 1, 1),
+            counters: &[("cleaned_before_close_returned", 2)],
+        },
+        LIVE_WORKERS,
+        program_region_close,
+    )
+}
+
+fn run_phase1_sync_semaphore_cancel_recovery_scenario(
+    canonical_seed: u64,
+) -> asupersync::lab::DualRunResult {
+    run_phase1_program(
+        canonical_seed,
+        "phase1.sync.semaphore.cancel_recovery",
+        Phase1Contract {
+            outcome: cancelled_by_user(),
+            cancellation: CancellationRecord::completed(),
+            losers: &[],
+            obligations: (0, 0, 0),
+            counters: &[
+                ("cancelled_waiters", 1),
+                ("available_while_held", 0),
+                ("available_after_cancel", 1),
+                ("recovered_acquisitions", 1),
+                ("final_available_permits", 1),
+            ],
+        },
+        LIVE_WORKERS,
+        program_semaphore_cancel_recovery,
     )
 }
 
@@ -15210,120 +15419,6 @@ fn run_calibration_combinator_loser_not_drained_scenario(
             witness.record_counter("loser_count", 1);
         },
     )
-}
-
-fn run_phase1_channel_commit_scenario(canonical_seed: u64) -> asupersync::lab::DualRunResult {
-    let obligation = capture_obligation_balance(1, 1, 0);
-    let region = capture_region_close(true, true);
-    let lab_semantics = make_normalized_semantics(
-        "channel.reserve_send",
-        TerminalOutcome::ok(),
-        CancellationRecord::none(),
-        LoserDrainRecord::not_applicable(),
-        region.clone(),
-        obligation.clone(),
-        &[("committed_messages", 1), ("aborted_reservations", 0)],
-    );
-
-    run_configured_differential_scenario(
-        canonical_seed,
-        "phase1.channel.reserve_send.commit",
-        "channel.reserve_send",
-        "channel.reserve_send.v1",
-        "Committed reserve/send path remains visible and balanced.",
-        lab_semantics,
-        move |witness| {
-            witness.set_outcome(TerminalOutcome::ok());
-            witness.set_region_close(region);
-            witness.set_obligation_balance(obligation);
-            witness.record_counter("committed_messages", 1);
-            witness.record_counter("aborted_reservations", 0);
-        },
-    )
-}
-
-fn run_phase1_channel_abort_scenario(canonical_seed: u64) -> asupersync::lab::DualRunResult {
-    let cancellation = capture_cancellation(true, true, true, true, Some(true));
-    let obligation = capture_obligation_balance(1, 0, 1);
-    let region = capture_region_close(true, true);
-    let lab_semantics = make_normalized_semantics(
-        "channel.reserve_send",
-        TerminalOutcome::cancelled("reservation_aborted"),
-        cancellation.clone(),
-        LoserDrainRecord::not_applicable(),
-        region.clone(),
-        obligation.clone(),
-        &[
-            ("committed_messages", 0),
-            ("aborted_reservations", 1),
-            ("receiver_observed_messages", 0),
-        ],
-    );
-
-    run_configured_differential_scenario(
-        canonical_seed,
-        "phase1.channel.reserve_send.abort_visible",
-        "channel.reserve_send",
-        "channel.reserve_send.v1",
-        "Cancelled reservation aborts cleanly without surfacing a phantom commit.",
-        lab_semantics,
-        move |witness| {
-            witness.set_outcome(TerminalOutcome::cancelled("reservation_aborted"));
-            witness.set_cancellation(cancellation);
-            witness.set_region_close(region);
-            witness.set_obligation_balance(obligation);
-            witness.record_counter("committed_messages", 0);
-            witness.record_counter("aborted_reservations", 1);
-            witness.record_counter("receiver_observed_messages", 0);
-        },
-    )
-}
-
-fn run_phase1_region_close_scenario(canonical_seed: u64) -> asupersync::lab::DualRunResult {
-    let region = capture_region_close(true, true);
-    let obligation = capture_obligation_balance(2, 1, 1);
-    let lab_semantics = make_normalized_semantics(
-        "region.close",
-        TerminalOutcome::ok(),
-        CancellationRecord::none(),
-        LoserDrainRecord::not_applicable(),
-        region.clone(),
-        obligation.clone(),
-        &[("nested_children", 2)],
-    );
-
-    run_configured_differential_scenario(
-        canonical_seed,
-        "phase1.region.close.quiescent",
-        "region.close",
-        "region.close.v1",
-        "Region close reaches quiescence with no leaked obligations.",
-        lab_semantics,
-        move |witness| {
-            witness.set_outcome(TerminalOutcome::ok());
-            witness.set_region_close(region);
-            witness.set_obligation_balance(obligation);
-            witness.record_counter("nested_children", 2);
-        },
-    )
-}
-
-fn run_phase1_sync_semaphore_cancel_recovery_scenario(
-    canonical_seed: u64,
-) -> asupersync::lab::DualRunResult {
-    let identity = DualRunScenarioIdentity::phase1(
-        "phase1.sync.semaphore.cancel_recovery",
-        "sync.semaphore.cancel_recovery",
-        SYNC_SEMAPHORE_CANCEL_RECOVERY_CONTRACT_VERSION,
-        "Semaphore differential pilot preserves waiter cancellation cleanup and permit recovery.",
-        canonical_seed,
-    );
-    let live_result = make_sync_semaphore_live_result(&identity);
-
-    DualRunHarness::from_identity(identity)
-        .lab(move |config| lab_semaphore_cancel_recovery_observation(config.seed).to_semantics())
-        .live_result(move |_seed, _entropy| live_result)
-        .run()
 }
 
 fn run_calibration_cleanup_missing_scenario(canonical_seed: u64) -> asupersync::lab::DualRunResult {

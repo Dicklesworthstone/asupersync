@@ -18,11 +18,13 @@
 #[macro_use]
 mod common;
 
+use asupersync::cx::Cx;
 use asupersync::lab::{
     CancellationRecord, DualRunHarness, DualRunScenarioIdentity, LoserDrainRecord,
     NormalizedSemantics, ObligationBalanceRecord, Phase, ResourceSurfaceRecord, SeedPlan,
     TerminalOutcome, assert_dual_run_passes, capture_region_close, run_live_adapter,
 };
+use asupersync::runtime::{RootDrainOutcome, RuntimeBuilder};
 use asupersync::time::{
     Elapsed, Interval, MissedTickBehavior, Sleep, TimeoutFuture, TimerWheel, interval, interval_at,
     timeout, timeout_at,
@@ -89,7 +91,7 @@ fn init_test(test_name: &str) {
 const VIRTUAL_TIMEOUT_CONTRACT_VERSION: &str = "time.timeout.virtual_clock_reset.v1";
 const VIRTUAL_TIMEOUT_SCENARIO_CLOCK_ID: &str = "clock.virtual.timeout_ticks.v1";
 const VIRTUAL_TIMEOUT_DEADLINE_ID: &str = "deadline.timeout.pending.reset.v1";
-const VIRTUAL_TIMEOUT_NORMALIZATION_WINDOW: &str = "exact_logical_tick";
+const VIRTUAL_TIMEOUT_NORMALIZATION_WINDOW: &str = "order_only";
 const FIRST_TIMEOUT_DEADLINE_TICKS: u64 = 5;
 const RESET_TIMEOUT_DEADLINE_TICKS: u64 = 9;
 
@@ -179,7 +181,7 @@ fn virtual_timeout_identity() -> DualRunScenarioIdentity {
     .with_metadata("eligibility_verdict", "eligible_for_pilot")
     .with_metadata("surface_family", "timer_surface")
     .with_metadata("scenario_clock_id", VIRTUAL_TIMEOUT_SCENARIO_CLOCK_ID)
-    .with_metadata("clock_source", "scripted_poll_with_time")
+    .with_metadata("clock_source", "lab: scripted_poll_with_time, live: native timer")
     .with_metadata("logical_deadline_id", VIRTUAL_TIMEOUT_DEADLINE_ID)
     .with_metadata("normalization_window", VIRTUAL_TIMEOUT_NORMALIZATION_WINDOW);
     identity.phase = Phase::Phase2;
@@ -262,49 +264,98 @@ fn scripted_virtual_timeout_observation() -> VirtualTimeoutObservation {
     }
 }
 
-fn make_virtual_timeout_live_result(
-    identity: &DualRunScenarioIdentity,
-) -> asupersync::lab::LiveRunResult {
-    run_live_adapter(identity, |_config, witness| {
+/// What the scripted and the native timeout must agree on: results and their order, no durations.
+#[derive(Debug, Clone, Copy)]
+struct TimeoutOrder {
+    elapsed_at_first_deadline: bool,
+    first_result_not_early: bool,
+    elapsed_again_without_reset: bool,
+    elapsed_at_reset_deadline: bool,
+    reset_result_not_early: bool,
+}
+
+impl TimeoutOrder {
+    fn scripted() -> Self {
         let observation = scripted_virtual_timeout_observation();
-        let mut outcome = TerminalOutcome::err("timeout_elapsed");
-        outcome.surface_result = Some("expected_virtual_timeout".to_string());
-        witness.set_outcome(outcome);
-        witness.set_region_close(capture_region_close(true, true));
-        witness.set_obligation_balance(ObligationBalanceRecord::zero());
-        witness.record_counter(
-            "timeout_pending_before_first_deadline",
-            usize_counter_i64(observation.pending_before_first_deadline),
-        );
-        witness.record_counter(
-            "logical_deadline_ticks",
-            u64_counter_i64(observation.first_deadline_ticks),
-        );
-        witness.record_counter(
-            "timeout_elapsed_at_first_deadline",
-            bool_counter_i64(observation.elapsed_at_first_deadline),
-        );
-        witness.record_counter(
-            "timeout_elapsed_after_first_deadline",
-            bool_counter_i64(observation.elapsed_after_first_deadline),
-        );
-        witness.record_counter(
-            "timeout_pending_before_reset_deadline",
-            usize_counter_i64(observation.pending_before_reset_deadline),
-        );
-        witness.record_counter(
-            "logical_reset_deadline_ticks",
-            u64_counter_i64(observation.reset_deadline_ticks),
-        );
-        witness.record_counter(
-            "timeout_elapsed_at_reset_deadline",
-            bool_counter_i64(observation.elapsed_at_reset_deadline),
-        );
-        witness.record_counter(
-            "logical_elapsed_ticks",
-            u64_counter_i64(observation.final_logical_elapsed_ticks),
-        );
-    })
+        Self {
+            elapsed_at_first_deadline: observation.elapsed_at_first_deadline,
+            first_result_not_early: observation.pending_before_first_deadline == 2,
+            elapsed_again_without_reset: observation.elapsed_after_first_deadline,
+            elapsed_at_reset_deadline: observation.elapsed_at_reset_deadline,
+            reset_result_not_early: observation.pending_before_reset_deadline == 1,
+        }
+    }
+
+    fn outcome(self) -> TerminalOutcome {
+        if self.elapsed_at_first_deadline && self.elapsed_at_reset_deadline {
+            TerminalOutcome::err("timeout_elapsed")
+        } else {
+            TerminalOutcome::ok()
+        }
+    }
+
+    fn counters(self) -> [(&'static str, i64); 5] {
+        [
+            (
+                "elapsed_at_first_deadline",
+                bool_counter_i64(self.elapsed_at_first_deadline),
+            ),
+            (
+                "first_result_not_early",
+                bool_counter_i64(self.first_result_not_early),
+            ),
+            (
+                "elapsed_again_without_reset",
+                bool_counter_i64(self.elapsed_again_without_reset),
+            ),
+            (
+                "elapsed_at_reset_deadline",
+                bool_counter_i64(self.elapsed_at_reset_deadline),
+            ),
+            (
+                "reset_result_not_early",
+                bool_counter_i64(self.reset_result_not_early),
+            ),
+        ]
+    }
+}
+
+/// Runs the same timeout on the native runtime with its real timers, and tells whether the
+/// runtime drained afterwards. A timer that never fires fails the test instead of hanging it.
+fn native_timeout_order() -> (TimeoutOrder, bool) {
+    const WAIT: Duration = Duration::from_millis(20);
+
+    let (report, reported) = std::sync::mpsc::channel();
+    let run = std::thread::spawn(move || {
+        let runtime = RuntimeBuilder::current_thread()
+            .build()
+            .expect("build native runtime");
+        let order = runtime.block_on(async {
+            let cx: Cx = Cx::current().expect("block_on installs a context");
+            let first_deadline = cx.now() + WAIT;
+            let mut timeout = TimeoutFuture::new(std::future::pending::<()>(), first_deadline);
+            let first = (&mut timeout).await;
+            let first_result_not_early = cx.now() >= first_deadline;
+            let again = (&mut timeout).await;
+            let reset_deadline = cx.now() + WAIT;
+            timeout.reset(reset_deadline);
+            let second = (&mut timeout).await;
+            TimeoutOrder {
+                elapsed_at_first_deadline: matches!(first, Err(e) if e.deadline() == first_deadline),
+                first_result_not_early,
+                elapsed_again_without_reset: again.is_err(),
+                elapsed_at_reset_deadline: matches!(second, Err(e) if e.deadline() == reset_deadline),
+                reset_result_not_early: cx.now() >= reset_deadline,
+            }
+        });
+        let drain = runtime.shutdown_drained(Duration::from_secs(5));
+        let _ = report.send((order, drain.outcome == RootDrainOutcome::Quiescent));
+    });
+    let seen = reported
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the native timers fire");
+    run.join().expect("the native run ends");
+    seen
 }
 
 // ============================================================================
@@ -777,43 +828,40 @@ fn timeout_dual_run_pilot_preserves_virtual_deadline_and_reset_semantics() {
     tracing::info!("Testing dual-run parity for virtual timeout deadline/reset semantics");
 
     let identity = virtual_timeout_identity();
-    let live_result = make_virtual_timeout_live_result(&identity);
+    let (native, drained) = native_timeout_order();
+    let live_result = run_live_adapter(&identity, |_config, witness| {
+        witness.set_outcome(native.outcome());
+        witness.set_region_close(capture_region_close(drained, drained));
+        for (name, value) in native.counters() {
+            witness.record_counter(name, value);
+        }
+    });
 
     let result = DualRunHarness::from_identity(identity)
-        .lab(move |_config| scripted_virtual_timeout_observation().to_semantics())
+        .lab(move |_config| {
+            let scripted = TimeoutOrder::scripted();
+            let mut semantics = scripted_virtual_timeout_observation().to_semantics();
+            semantics.terminal_outcome = scripted.outcome();
+            semantics.resource_surface = scripted.counters().into_iter().fold(
+                ResourceSurfaceRecord::empty("timer.timeout.virtual_clock_reset"),
+                |surface, (name, value)| surface.with_counter(name, value),
+            );
+            semantics
+        })
         .live_result(move |_seed, _entropy| live_result)
         .run();
 
     assert_dual_run_passes(&result);
+    let live = &result.live.semantics;
     assert_eq!(
-        result
-            .live
-            .semantics
-            .terminal_outcome
-            .error_class
-            .as_deref(),
+        live.terminal_outcome.error_class.as_deref(),
         Some("timeout_elapsed")
     );
-    assert_eq!(
-        result.live.semantics.resource_surface.counters["logical_deadline_ticks"],
-        u64_counter_i64(FIRST_TIMEOUT_DEADLINE_TICKS)
-    );
-    assert_eq!(
-        result.live.semantics.resource_surface.counters["logical_reset_deadline_ticks"],
-        u64_counter_i64(RESET_TIMEOUT_DEADLINE_TICKS)
-    );
-    assert_eq!(
-        result.live.semantics.resource_surface.counters["timeout_elapsed_at_first_deadline"],
-        1
-    );
-    assert_eq!(
-        result.live.semantics.resource_surface.counters["timeout_elapsed_at_reset_deadline"],
-        1
-    );
-    assert_eq!(
-        result.live.semantics.resource_surface.counters["logical_elapsed_ticks"],
-        u64_counter_i64(RESET_TIMEOUT_DEADLINE_TICKS)
-    );
+    assert!(live.region_close.quiescent);
+    assert_eq!(live.resource_surface.counters.len(), 5);
+    for (name, value) in &live.resource_surface.counters {
+        assert_eq!(*value, 1, "{name}");
+    }
 
     test_complete!("timeout_dual_run_pilot_preserves_virtual_deadline_and_reset_semantics");
 }

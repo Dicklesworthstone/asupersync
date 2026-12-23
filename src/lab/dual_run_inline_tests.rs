@@ -7,6 +7,8 @@
     clippy::future_not_send
 )]
 use super::*;
+use crate::trace::{LifecycleEvent, LifecycleRuntimeKind};
+use crate::types::CancelReason;
 
 fn init_test(name: &str) {
     crate::test_utils::init_test_logging();
@@ -3060,4 +3062,241 @@ fn promote_exploration_report_serde_roundtrip() {
     assert_eq!(parsed.len(), promoted.len());
     assert_eq!(parsed[0].trace_fingerprint, promoted[0].trace_fingerprint);
     crate::test_complete!("promote_exploration_report_serde_roundtrip");
+}
+
+// --- One program on both runtimes ---
+
+/// The subject commits one reservation and holds a second one when it is cancelled. A race loser
+/// and a nested region are part of it.
+fn mixed_program<'a>(cx: &'a Cx, region: &'a ChildRegion) -> ScenarioFuture<'a> {
+    use crate::channel::mpsc;
+    use crate::runtime::yield_now;
+
+    Box::pin(async move {
+        let (sender, mut receiver) = mpsc::channel::<i64>(2);
+        let (ready, mut is_ready) = mpsc::channel::<()>(1);
+        let subject = region.cx().spawn(move |cx| async move {
+            let nested = cx.open_child_region(ChildRegionSpec::inherit()).await;
+            let quick: crate::cx::RaceFactory<i64> = Box::new(|_| Box::pin(async { 1 }));
+            let slow: crate::cx::RaceFactory<i64> = Box::new(|cx| {
+                Box::pin(async move {
+                    while cx.checkpoint().is_ok() {
+                        yield_now().await;
+                    }
+                    yield_now().await;
+                    2
+                })
+            });
+            let won = cx.race_drained_with(vec![quick, slow]).await;
+            if let (Ok(permit), Ok(won)) = (sender.reserve(&cx).await, won) {
+                let _ = permit.send(won);
+            }
+            let held = sender.reserve(&cx).await;
+            // Not a reservation, so the obligations below are the two of `sender`.
+            let _ = ready.try_send(());
+            while cx.checkpoint().is_ok() {
+                yield_now().await;
+            }
+            drop(held);
+            drop(nested);
+        });
+        let Ok(mut subject) = subject else {
+            return Vec::new();
+        };
+        let _ = is_ready.recv(cx).await;
+        subject.abort_with_reason(CancelReason::user("mixed program"));
+        let _ = subject.join(cx).await;
+        let mut sum = 0;
+        while let Ok(message) = receiver.try_recv() {
+            sum += message;
+        }
+        vec![("received_sum", sum)]
+    })
+}
+
+#[test]
+fn one_program_is_observed_alike_on_the_lab_and_on_live_runtimes() {
+    init_test("one_program_is_observed_alike_on_the_lab_and_on_live_runtimes");
+    let lab = run_program_on_lab(LabConfig::new(7), "mixed", mixed_program);
+    assert!(lab.verdict.is_legal(), "{:?}", lab.verdict);
+    let seen = &lab.semantics;
+    assert_eq!(seen.terminal_outcome, TerminalOutcome::cancelled("User"));
+    assert_eq!(seen.cancellation, CancellationRecord::completed());
+    assert_eq!(
+        (seen.loser_drain.expected_losers, seen.loser_drain.status),
+        (1, DrainStatus::Complete)
+    );
+    assert_eq!(seen.region_close, RegionCloseRecord::quiescent());
+    assert_eq!(
+        seen.obligation_balance,
+        ObligationBalanceRecord::balanced(2, 1, 1)
+    );
+    assert_eq!(seen.resource_surface.counters["received_sum"], 1);
+    assert_eq!(seen.resource_surface.counters["formal_rule_violations"], 0);
+
+    for workers in [1, 2, 8] {
+        let live = run_program_on_live(workers, "mixed", mixed_program);
+        assert_eq!(live.trace.runtime_kind, LifecycleRuntimeKind::Native);
+        assert_eq!(live.semantics, lab.semantics, "{workers} live workers");
+    }
+    crate::test_complete!("one_program_is_observed_alike_on_the_lab_and_on_live_runtimes");
+}
+
+/// Read the lab's record of [`mixed_program`] again after a change to it.
+fn mixed_record_after(change: impl FnOnce(&mut Vec<LifecycleEvent>)) -> NormalizedSemantics {
+    let run = run_program_on_lab(LabConfig::new(7), "mixed", mixed_program);
+    let root = run.trace.events.iter().find_map(|event| match event.kind {
+        LifecycleEventKind::RegionCreated { region, parent } => parent.is_none().then_some(region),
+        _ => None,
+    });
+    let region = run.trace.events.iter().find_map(|event| match event.kind {
+        LifecycleEventKind::RegionCreated { region, parent } => {
+            (parent.is_some() && parent == root).then_some(region)
+        }
+        _ => None,
+    });
+    let progress = ProgramProgress {
+        region,
+        counters: Some(Vec::new()),
+    };
+    let mut trace = run.trace;
+    change(&mut trace.events);
+    observed_run("mixed", &progress, trace).semantics
+}
+
+fn violations(semantics: NormalizedSemantics) -> Vec<String> {
+    let identity = DualRunScenarioIdentity::phase1("mixed", "mixed", "v1", "changed record", 7);
+    let replay = identity.lab_replay_metadata();
+    check_core_invariants(&NormalizedObservable::new(
+        &identity,
+        RuntimeKind::Lab,
+        semantics,
+        replay,
+    ))
+}
+
+#[test]
+fn a_record_with_a_missing_step_is_not_clean() {
+    init_test("a_record_with_a_missing_step_is_not_clean");
+    let unchanged = mixed_record_after(|_| {});
+    assert_eq!(violations(unchanged), Vec::<String>::new());
+
+    let lost_race = |event: &LifecycleEvent| match event.kind {
+        LifecycleEventKind::TaskCancelRequested {
+            task,
+            reason_kind: LifecycleCancelKind::RaceLost,
+            ..
+        } => Some(task),
+        _ => None,
+    };
+    let undrained = mixed_record_after(|events| {
+        let loser = events.iter().find_map(lost_race).expect("a race loser");
+        events.retain(|event| {
+            !matches!(event.kind, LifecycleEventKind::TaskCompleted { task, .. } if task == loser)
+        });
+    });
+    assert_eq!(undrained.loser_drain.status, DrainStatus::Incomplete);
+    assert_eq!(undrained.region_close.live_children, 1);
+    assert!(!undrained.region_close.quiescent);
+    assert_eq!(
+        undrained.resource_surface.counters["formal_rule_violations"],
+        1
+    );
+
+    let unsettled = mixed_record_after(|events| {
+        events.retain(|event| !matches!(event.kind, LifecycleEventKind::ObligationAborted { .. }));
+    });
+    assert_eq!(unsettled.obligation_balance.unresolved, 1);
+
+    let open = mixed_record_after(|events| {
+        events.retain(|event| {
+            !matches!(
+                event.kind,
+                LifecycleEventKind::RegionStateChanged {
+                    to: LifecycleRegionState::Closed,
+                    ..
+                }
+            )
+        });
+    });
+    assert!(!open.region_close.close_completed);
+
+    for changed in [undrained, unsettled, open] {
+        assert!(!violations(changed.clone()).is_empty(), "{changed:?}");
+    }
+    crate::test_complete!("a_record_with_a_missing_step_is_not_clean");
+}
+
+#[test]
+fn a_program_that_does_not_end_is_unfinished() {
+    fn endless<'a>(_cx: &'a Cx, _region: &'a ChildRegion) -> ScenarioFuture<'a> {
+        Box::pin(async move {
+            loop {
+                crate::runtime::yield_now().await;
+            }
+        })
+    }
+    init_test("a_program_that_does_not_end_is_unfinished");
+    let run = run_program_on_lab(LabConfig::new(7).max_steps(500), "endless", endless);
+    assert_eq!(
+        run.semantics.terminal_outcome,
+        TerminalOutcome::err("unfinished_program")
+    );
+    assert!(!violations(run.semantics).is_empty());
+    crate::test_complete!("a_program_that_does_not_end_is_unfinished");
+}
+
+#[test]
+fn work_that_outlives_the_live_drain_makes_the_run_unfinished() {
+    // The region closes in order; what stays is a task of the root that ignores its cancellation.
+    // An unfinished run is never called quiescent.
+    fn leaves_a_task<'a>(cx: &'a Cx, region: &'a ChildRegion) -> ScenarioFuture<'a> {
+        Box::pin(async move {
+            let left = cx.spawn(|_| std::future::pending::<()>());
+            let subject = region.cx().spawn(|_| async {});
+            if let (Ok(_left), Ok(mut subject)) = (left, subject) {
+                let _ = subject.join(cx).await;
+            }
+            Vec::new()
+        })
+    }
+    init_test("work_that_outlives_the_live_drain_makes_the_run_unfinished");
+    let run = run_program_on_live(1, "leaves_a_task", leaves_a_task);
+    assert_eq!(
+        run.semantics.region_close,
+        RegionCloseRecord {
+            quiescent: false,
+            ..RegionCloseRecord::quiescent()
+        }
+    );
+    assert_eq!(
+        run.semantics.terminal_outcome,
+        TerminalOutcome::err("unfinished_program")
+    );
+    crate::test_complete!("work_that_outlives_the_live_drain_makes_the_run_unfinished");
+}
+
+#[test]
+fn both_sides_wrong_alike_still_break_the_contract() {
+    init_test("both_sides_wrong_alike_still_break_the_contract");
+    let identity = DualRunScenarioIdentity::phase1("mixed", "mixed", "v1", "contract", 7);
+    let mut contract = run_program_on_lab(LabConfig::new(7), "mixed", mixed_program).semantics;
+    let kept = run_program_differential(identity.clone(), contract.clone(), &[1], mixed_program);
+    assert!(kept.passed(), "{kept}");
+
+    contract
+        .resource_surface
+        .counters
+        .insert("received_sum".to_owned(), 2);
+    let broken = run_program_differential(identity, contract, &[1], mixed_program);
+    assert!(broken.verdict.passed, "both sides agree");
+    assert!(!broken.passed());
+    for side in [
+        &broken.lab_invariant_violations,
+        &broken.live_invariant_violations,
+    ] {
+        assert_eq!(side.len(), 1, "{side:?}");
+        assert!(side[0].contains("received_sum"), "{side:?}");
+    }
+    crate::test_complete!("both_sides_wrong_alike_still_break_the_contract");
 }

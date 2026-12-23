@@ -170,6 +170,11 @@ pub use dual_run::{
     normalize_live_observable, promote_exploration_report, promote_fuzz_finding,
     promote_regression_case, promote_regression_corpus, run_live_adapter,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use dual_run::{
+    ObservedRun, ScenarioFuture, ScenarioProgram, run_program_differential, run_program_on_lab,
+    run_program_on_live,
+};
 pub use exact_dpor::{
     ExactDporAnalysis, ExactDporBacktrack, ExactDporConfigError, ExactDporExplorer,
     ExactDporLimits, ExactDporReport, ExactDporRun, ExactDporStatistics, ExactDporTermination,

@@ -7,7 +7,7 @@
     "lab": "asupersync::lab::DualRunHarness",
     "live": "asupersync::lab::run_live_adapter",
     "transcript_builder": "tests/lab_live_differential_v2.rs",
-    "scope_note": "The pilots exercise the existing normalized-observable and live-witness seam. They do not claim broader primitive coverage beyond the listed Phase 1 surfaces."
+    "scope_note": "The pilots exercise the existing normalized-observable and live-witness seam. Both sides get fixed witnesses and no runtime starts, so the pilots prove the comparator and its transcript, not the two runtimes. They do not claim broader primitive coverage beyond the listed Phase 1 surfaces."
   },
   "scenario_schema": {
     "required_fields": [
@@ -91,6 +91,7 @@
       "two Phase 1 pilots run through the existing lab/live differential seam"
     ],
     "not_claimed": [
+      "that the lab and the live runtime agree: both sides are fixed witnesses",
       "raw OS scheduling parity",
       "browser/runtime-wide adapter parity",
       "automatic promotion of any divergence to a regression"

@@ -1,4 +1,9 @@
 #![allow(missing_docs)]
+//! Transcript of a lab/live comparison.
+//!
+//! These pilots prove the comparator and its transcript, not the two runtimes: both sides get
+//! fixed witnesses, no runtime starts, and one pilot diverges on purpose. The scenarios that run
+//! one program on both runtimes are the `phase1.*` scenarios of `asupersync lab differential`.
 
 use asupersync::lab::{
     CancellationRecord, DualRunHarness, DualRunResult, DualRunScenarioIdentity, LoserDrainRecord,

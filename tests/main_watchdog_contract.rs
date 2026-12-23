@@ -105,6 +105,10 @@ for jobs in (1, 3):
             assert ids.index("check-default") >= 2, ids
             assert ("check-all-features" in ids) == with_all_features, ids
             assert ("check-features" in ids) == bool(src_features), ids
+            # A binary's unit tests are filed under "lib".
+            differential = [lane for lane in lanes if lane["id"] == "lab-differential"]
+            assert [lane["expected_targets"] for lane in differential] == [["lib"]], ids
+            assert differential[0]["argv"][-4:] == ["--bin", "asupersync", "--", "lab_differential"]
 
 print("production build lane regression: 8 cases passed")
 "#;

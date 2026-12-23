@@ -39,6 +39,23 @@ use crate::lab::config::LabConfig;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
+#[cfg(not(target_arch = "wasm32"))]
+use {
+    crate::cx::{ChildRegion, ChildRegionSpec, Cx},
+    crate::lab::runtime::LabRuntime,
+    crate::runtime::{RootDrainOutcome, RuntimeBuilder},
+    crate::trace::{
+        FormalLifecycleCheckOptions, FormalLifecycleVerdict, LifecycleCancelKind,
+        LifecycleEventKind, LifecycleObservationConfig, LifecycleRegionState, LifecycleSeverity,
+        LifecycleTraceSnapshot, SlotIdentity, TaskRetirementMode, check_lifecycle_trace,
+    },
+    crate::types::Budget,
+    std::collections::BTreeSet,
+    std::future::Future,
+    std::pin::Pin,
+    std::sync::Arc,
+    std::time::Duration,
+};
 
 // Keep deterministic seed derivation available in normal library builds;
 // `test_logging` is gated behind `test-internals` and is unavailable in wasm.
@@ -2565,6 +2582,19 @@ impl LiveWitnessCollector {
         );
     }
 
+    /// Take over what a run of a [`ScenarioProgram`] showed.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn record_run(&mut self, run: NormalizedSemantics) {
+        self.set_outcome(run.terminal_outcome);
+        self.set_cancellation(run.cancellation);
+        self.set_loser_drain(run.loser_drain);
+        self.set_region_close(run.region_close);
+        self.set_obligation_balance(run.obligation_balance);
+        for (name, value) in run.resource_surface.counters {
+            self.record_counter(name, value);
+        }
+    }
+
     /// Note a nondeterminism qualifier (e.g., "scheduler ordering may vary").
     pub fn note_nondeterminism(&mut self, note: impl Into<String>) {
         self.nondeterminism_notes.push(note.into());
@@ -2689,6 +2719,380 @@ pub fn run_live_adapter(
             capture_manifest,
             replay,
         },
+    }
+}
+
+// ============================================================================
+// One Program on Both Runtimes
+// ============================================================================
+
+/// Future of a [`ScenarioProgram`]. It returns the counters that the program observed.
+#[cfg(not(target_arch = "wasm32"))]
+pub type ScenarioFuture<'a> = Pin<Box<dyn Future<Output = Vec<(&'static str, i64)>> + Send + 'a>>;
+
+/// A scenario as one program, which runs unchanged on the lab and on the live runtime.
+///
+/// The program gets the context of a task outside the observed region, and that region. It starts
+/// the scenario's tasks in the region. The first of them is the subject: how the runtime saw it
+/// end is the outcome of the scenario. A program joins the tasks it started before it returns; the
+/// region is closed after that. It returns counters for what only it can see,
+/// such as the messages that a receiver got. Outcome, cancellation, loser drain, region close and
+/// obligations come from the events that the runtime recorded, so a program cannot claim them.
+#[cfg(not(target_arch = "wasm32"))]
+pub type ScenarioProgram = for<'a> fn(&'a Cx, &'a ChildRegion) -> ScenarioFuture<'a>;
+
+/// What a runtime recorded about one run of a [`ScenarioProgram`].
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct ObservedRun {
+    /// The run as the comparison reads it. The counter `formal_rule_violations` is 1 if
+    /// [`Self::verdict`] is not legal.
+    pub semantics: NormalizedSemantics,
+    /// The events that the runtime recorded.
+    pub trace: LifecycleTraceSnapshot,
+    /// Whether these events follow the formal lifecycle rules.
+    pub verdict: FormalLifecycleVerdict,
+}
+
+/// How long a live run may take before it counts as unfinished.
+#[cfg(not(target_arch = "wasm32"))]
+const LIVE_PROGRAM_LIMIT: Duration = Duration::from_secs(30);
+
+/// What the driving task leaves behind. `counters` stays empty if the program or the close of the
+/// region did not finish.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct ProgramProgress {
+    region: Option<SlotIdentity>,
+    counters: Option<Vec<(&'static str, i64)>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn drive_program(
+    cx: Cx,
+    program: ScenarioProgram,
+    progress: Arc<crate::sync::pl::Mutex<ProgramProgress>>,
+) {
+    let Ok(region) = cx.open_child_region(ChildRegionSpec::inherit()).await else {
+        return;
+    };
+    progress.lock().region = Some(SlotIdentity::from_region(region.region_id()));
+    let counters = program(&cx, &region).await;
+    if region.close().await.is_ok() {
+        progress.lock().counters = Some(counters);
+    }
+}
+
+/// Run a program on the lab runtime.
+///
+/// Leaks and stuck tasks do not panic here: they are in the result.
+#[cfg(not(target_arch = "wasm32"))]
+#[must_use]
+pub fn run_program_on_lab(
+    config: LabConfig,
+    surface_scope: &str,
+    program: ScenarioProgram,
+) -> ObservedRun {
+    let mut lab = LabRuntime::new(
+        config
+            .panic_on_leak(false)
+            .panic_on_futurelock(false)
+            .panic_on_cancellation_violation(false)
+            .lifecycle_observation(LifecycleObservationConfig::default()),
+    );
+    let progress = Arc::new(crate::sync::pl::Mutex::new(ProgramProgress::default()));
+    let driver = Arc::clone(&progress);
+    let root = lab.state.create_root_region(Budget::INFINITE);
+    let created = lab.state.create_task(root, Budget::INFINITE, async move {
+        if let Some(cx) = Cx::current() {
+            drive_program(cx, program, driver).await;
+        }
+    });
+    if let Ok((task, _handle)) = created {
+        lab.scheduler
+            .lock()
+            .schedule(task, Budget::INFINITE.priority);
+        lab.run_until_quiescent();
+    }
+    let trace = lab
+        .lifecycle_trace_snapshot()
+        .expect("observation is enabled above");
+    observed_run(surface_scope, &progress.lock(), trace)
+}
+
+/// Run a program on the production runtime: with one worker on
+/// [`RuntimeBuilder::current_thread`], with more on [`RuntimeBuilder::multi_thread`].
+///
+/// A program that has not finished after 30 seconds is cancelled and counts as unfinished. So does
+/// one that leaves work behind which the runtime cannot drain within five seconds.
+///
+/// # Panics
+///
+/// Panics if the operating system cannot start the runtime, or if the program panics.
+#[cfg(not(target_arch = "wasm32"))]
+#[must_use]
+pub fn run_program_on_live(
+    workers: usize,
+    surface_scope: &str,
+    program: ScenarioProgram,
+) -> ObservedRun {
+    let builder = if workers <= 1 {
+        RuntimeBuilder::current_thread()
+    } else {
+        RuntimeBuilder::multi_thread().worker_threads(workers)
+    };
+    let runtime = builder
+        .lifecycle_observation(LifecycleObservationConfig::default())
+        .build()
+        .expect("start a live runtime");
+    let progress = Arc::new(crate::sync::pl::Mutex::new(ProgramProgress::default()));
+    let driver = Arc::clone(&progress);
+    runtime.block_on(async move {
+        if let Some(cx) = Cx::current() {
+            let run = Box::pin(drive_program(cx.clone(), program, driver));
+            // An unfinished run is visible in `progress`.
+            let _ = crate::time::timeout(cx.now(), LIVE_PROGRAM_LIMIT, run).await;
+        }
+    });
+    // Work that outlives the drain leaves the run unfinished, whatever the program returned.
+    let drained = runtime.shutdown_drained(Duration::from_secs(5)).outcome;
+    if drained != RootDrainOutcome::Quiescent {
+        progress.lock().counters = None;
+    }
+    let trace = runtime
+        .lifecycle_trace_snapshot()
+        .expect("observation is enabled above");
+    observed_run(surface_scope, &progress.lock(), trace)
+}
+
+/// Run one program on the lab runtime and on live runtimes, compare both sides, and hold each of
+/// them to `contract`.
+///
+/// Both runtimes share most of their code, so a defect in it changes both sides alike and the
+/// comparison alone stays green. The contract is what makes it visible.
+///
+/// The program runs live once for each worker count. The result shows the first live run that
+/// departs from the contract, or the first one if none does.
+#[cfg(not(target_arch = "wasm32"))]
+#[must_use]
+pub fn run_program_differential(
+    identity: DualRunScenarioIdentity,
+    contract: NormalizedSemantics,
+    live_workers: &'static [usize],
+    program: ScenarioProgram,
+) -> DualRunResult {
+    let surface = identity.surface_id.clone();
+    let live_identity = identity.clone();
+    let expected = contract.clone();
+    DualRunHarness::from_identity(identity)
+        .contract(contract)
+        .lab(move |config| run_program_on_lab(config, &surface, program).semantics)
+        .live_result(move |_, _| {
+            let mut shown = None;
+            for &workers in live_workers {
+                let run = run_program_on_live(workers, &live_identity.surface_id, program);
+                let departs = !assert_semantics(&run.semantics, &expected).is_empty();
+                if departs || shown.is_none() {
+                    shown = Some(run.semantics);
+                }
+                if departs {
+                    break;
+                }
+            }
+            let semantics = shown.expect("a scenario names at least one live worker count");
+            run_live_adapter(&live_identity, |_, witness| witness.record_run(semantics))
+        })
+        .run()
+}
+
+/// A task of the observed region or of a region below it.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct ObservedTask {
+    cancelled: Option<LifecycleCancelKind>,
+    acknowledged: bool,
+    ended: Option<(LifecycleSeverity, TaskRetirementMode)>,
+}
+
+/// Read a run from the events of its region and of the regions below it.
+#[cfg(not(target_arch = "wasm32"))]
+fn observed_run(
+    surface_scope: &str,
+    progress: &ProgramProgress,
+    trace: LifecycleTraceSnapshot,
+) -> ObservedRun {
+    let mut regions = BTreeSet::new();
+    let mut open_regions = 0u32;
+    let mut tasks = BTreeMap::<SlotIdentity, ObservedTask>::new();
+    let mut subject = None;
+    let mut finalizers_pending = 0u32;
+    let mut obligations = ObligationBalanceRecord::zero();
+    let mut close = RegionCloseRecord {
+        root_state: RegionState::Open,
+        quiescent: false,
+        live_children: 0,
+        finalizers_pending: 0,
+        close_completed: false,
+    };
+
+    for event in &trace.events {
+        match &event.kind {
+            LifecycleEventKind::RegionCreated { region, parent } => {
+                if Some(*region) == progress.region {
+                    regions.insert(*region);
+                } else if parent.is_some_and(|parent| regions.contains(&parent)) {
+                    regions.insert(*region);
+                    open_regions += 1;
+                }
+            }
+            LifecycleEventKind::RegionStateChanged { region, to, .. } => {
+                if Some(*region) == progress.region {
+                    close.root_state = match to {
+                        LifecycleRegionState::Open => RegionState::Open,
+                        LifecycleRegionState::Closing => RegionState::Closing,
+                        LifecycleRegionState::Draining => RegionState::Draining,
+                        LifecycleRegionState::Finalizing => RegionState::Finalizing,
+                        LifecycleRegionState::Closed => RegionState::Closed,
+                    };
+                    let running = tasks.values().filter(|task| task.ended.is_none()).count();
+                    close.live_children = open_regions + u32::try_from(running).unwrap_or(u32::MAX);
+                    close.finalizers_pending = finalizers_pending;
+                } else if regions.contains(region) && *to == LifecycleRegionState::Closed {
+                    open_regions = open_regions.saturating_sub(1);
+                }
+            }
+            LifecycleEventKind::TaskSpawned {
+                task,
+                region,
+                is_finalizer,
+            } if regions.contains(region) => {
+                tasks.insert(*task, ObservedTask::default());
+                if subject.is_none() && Some(*region) == progress.region && !is_finalizer {
+                    subject = Some(*task);
+                }
+            }
+            LifecycleEventKind::TaskCancelRequested {
+                task, reason_kind, ..
+            } => {
+                if let Some(seen) = tasks.get_mut(task) {
+                    seen.cancelled = Some(*reason_kind);
+                }
+            }
+            LifecycleEventKind::TaskCancelAcknowledged { task, .. } => {
+                if let Some(seen) = tasks.get_mut(task) {
+                    seen.acknowledged = true;
+                }
+            }
+            LifecycleEventKind::TaskCompleted {
+                task,
+                severity,
+                retirement,
+                ..
+            } => {
+                if let Some(seen) = tasks.get_mut(task) {
+                    seen.ended = Some((*severity, *retirement));
+                }
+            }
+            LifecycleEventKind::ObligationReserved { region, .. } if regions.contains(region) => {
+                obligations.reserved += 1;
+            }
+            LifecycleEventKind::ObligationCommitted { region, .. } if regions.contains(region) => {
+                obligations.committed += 1;
+            }
+            LifecycleEventKind::ObligationAborted { region, .. } if regions.contains(region) => {
+                obligations.aborted += 1;
+            }
+            LifecycleEventKind::ObligationLeaked { region, .. } if regions.contains(region) => {
+                obligations.leaked += 1;
+            }
+            LifecycleEventKind::FinalizerRegistered { region, .. } if regions.contains(region) => {
+                finalizers_pending += 1;
+            }
+            LifecycleEventKind::FinalizerCompleted { region, .. } if regions.contains(region) => {
+                finalizers_pending = finalizers_pending.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+
+    let obligation_balance = obligations.recompute();
+    close.close_completed = close.root_state == RegionState::Closed;
+    close.quiescent = progress.counters.is_some()
+        && close.close_completed
+        && close.live_children == 0
+        && close.finalizers_pending == 0;
+
+    let ended_in_order =
+        |task: &ObservedTask| matches!(task.ended, Some((_, TaskRetirementMode::Cooperative)));
+    let cancelled: Vec<_> = tasks
+        .values()
+        .filter(|task| task.cancelled.is_some())
+        .collect();
+    let acknowledged = cancelled.iter().all(|task| task.acknowledged);
+    let cleaned_up = cancelled.iter().all(|task| ended_in_order(task));
+    let cancellation = if cancelled.is_empty() {
+        CancellationRecord::none()
+    } else {
+        capture_cancellation(
+            true,
+            acknowledged,
+            cleaned_up,
+            cleaned_up && close.quiescent,
+            Some(acknowledged),
+        )
+    };
+    let losers: Vec<_> = cancelled
+        .iter()
+        .filter(|task| task.cancelled == Some(LifecycleCancelKind::RaceLost))
+        .map(|task| ended_in_order(task))
+        .collect();
+    let loser_drain = LoserDrainRecord {
+        evidence: None,
+        ..capture_loser_drain(&losers)
+    };
+
+    let subject = subject.and_then(|subject| tasks.get(&subject));
+    let terminal_outcome = match subject.map(|task| (task.ended, task.cancelled)) {
+        _ if progress.counters.is_none() => TerminalOutcome::err("unfinished_program"),
+        None => TerminalOutcome::err("no_task"),
+        Some((None, _)) => TerminalOutcome::err("unfinished_task"),
+        Some((Some((LifecycleSeverity::Ok, _)), _)) => TerminalOutcome::ok(),
+        Some((Some((LifecycleSeverity::Err, _)), _)) => TerminalOutcome::err("task_error"),
+        Some((Some((LifecycleSeverity::Cancelled, _)), kind)) => {
+            TerminalOutcome::cancelled(kind.map_or_else(String::new, |kind| format!("{kind:?}")))
+        }
+        Some((Some((LifecycleSeverity::Panicked, _)), _)) => TerminalOutcome {
+            class: OutcomeClass::Panicked,
+            severity: OutcomeClass::Panicked,
+            surface_result: None,
+            error_class: None,
+            cancel_reason_class: None,
+            panic_class: Some("task_panic".to_string()),
+        },
+    };
+
+    let verdict = check_lifecycle_trace(
+        &trace,
+        FormalLifecycleCheckOptions::live_root_terminal_children(),
+    );
+    let resource_surface = progress.counters.iter().flatten().fold(
+        ResourceSurfaceRecord::empty(surface_scope)
+            .with_counter("formal_rule_violations", i64::from(!verdict.is_legal())),
+        |surface, &(name, value)| surface.with_counter(name, value),
+    );
+
+    ObservedRun {
+        semantics: NormalizedSemantics {
+            terminal_outcome,
+            cancellation,
+            loser_drain,
+            region_close: close,
+            obligation_balance,
+            resource_surface,
+        },
+        trace,
+        verdict,
     }
 }
 
@@ -3697,6 +4101,7 @@ pub struct DualRunHarness {
     identity: DualRunScenarioIdentity,
     lab_fn: Option<Box<dyn FnOnce(LabConfig) -> NormalizedSemantics>>,
     live_fn: Option<Box<dyn FnOnce(u64, u64) -> LiveExecutionCapture>>,
+    contract: Option<NormalizedSemantics>,
 }
 
 #[derive(Debug, Clone)]
@@ -3748,6 +4153,7 @@ impl DualRunHarness {
             ),
             lab_fn: None,
             live_fn: None,
+            contract: None,
         }
     }
 
@@ -3758,6 +4164,7 @@ impl DualRunHarness {
             identity,
             lab_fn: None,
             live_fn: None,
+            contract: None,
         }
     }
 
@@ -3788,6 +4195,16 @@ impl DualRunHarness {
     #[must_use]
     pub fn live_result(mut self, f: impl FnOnce(u64, u64) -> LiveRunResult + 'static) -> Self {
         self.live_fn = Some(Box::new(move |seed, entropy| f(seed, entropy).into()));
+        self
+    }
+
+    /// Hold both sides to `contract`.
+    ///
+    /// Each difference counts as an invariant violation of its side, also when both sides agree
+    /// with each other.
+    #[must_use]
+    pub fn contract(mut self, contract: NormalizedSemantics) -> Self {
+        self.contract = Some(contract);
         self
     }
 
@@ -3830,8 +4247,23 @@ impl DualRunHarness {
             NormalizedObservable::new(&self.identity, RuntimeKind::Live, live_semantics, live_prov);
 
         // Check invariants.
-        let lab_violations = check_core_invariants(&lab_obs);
-        let live_violations = check_core_invariants(&live_obs);
+        let mut lab_violations = check_core_invariants(&lab_obs);
+        let mut live_violations = check_core_invariants(&live_obs);
+        if let Some(contract) = &self.contract {
+            for (violations, observed) in [
+                (&mut lab_violations, &lab_obs),
+                (&mut live_violations, &live_obs),
+            ] {
+                violations.extend(assert_semantics(&observed.semantics, contract).iter().map(
+                    |broken| {
+                        format!(
+                            "Contract: {} is {}, expected {}",
+                            broken.field, broken.live_value, broken.lab_value
+                        )
+                    },
+                ));
+            }
+        }
 
         // Compare.
         let lineage = SeedLineageRecord::from_plan(plan);
