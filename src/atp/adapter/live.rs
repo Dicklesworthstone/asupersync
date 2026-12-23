@@ -11,10 +11,14 @@
 //!   sample.
 //! - Applies the caller-bounded memory/queue/concurrency controls from #99 and
 //!   the joint authenticated encryption + verified commit receipt rules from
-//!   #100 ([`JointTransportSession`], [`ProtectedDualTransportReceiver`]).
+//!   #100 ([`JointTransportSession`],
+//!   [`ProtectedDualTransportReceiver`](crate::net::atp::crypto::ProtectedDualTransportReceiver)).
 //! - Strictly separates `queued_bytes`, `accepted_bytes`, `written_bytes`,
 //!   `acknowledged_bytes`, and `verified_bytes`, and reports actual measured
 //!   wire overhead separately from deterministic model estimates.
+//!
+//! The servers and the proxy that the tests of these clients talk to (`Controlled…`) exist only
+//! with the feature `test-internals`.
 
 use super::{
     AdapterByteAccounting, AdapterType, ExecutionProvenance, ObservedProviderCapabilities,
@@ -26,8 +30,8 @@ use crate::net::atp::crypto::{
 };
 #[cfg(feature = "tls")]
 use crate::net::atp::crypto::{
-    ProtectedDualTransportReceiver, ProtectedPayloadKind, ProtectedTransferManifest,
-    ProtectedTransferReceipt, ProtectedWirePacket, TransportChannel, encode_symbol_chunk,
+    ProtectedPayloadKind, ProtectedTransferManifest, ProtectedTransferReceipt, ProtectedWirePacket,
+    TransportChannel, encode_symbol_chunk,
 };
 use crate::net::atp::embedded::CallerTransferBudget;
 use serde::{Deserialize, Serialize};
@@ -39,44 +43,54 @@ use std::fmt;
 #[cfg(feature = "tls")]
 use std::io::{self, Read, Write};
 #[cfg(feature = "tls")]
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 #[cfg(feature = "tls")]
-use std::sync::atomic::{AtomicU32, AtomicU64};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
 #[cfg(feature = "tls")]
-use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::time::Duration;
+#[cfg(feature = "tls")]
+use std::time::Instant;
 
 #[cfg(all(feature = "http3", feature = "tls"))]
 use crate::cx::Cx;
 #[cfg(all(feature = "http3", feature = "tls"))]
 use crate::http::h3::{
-    NativeH3Client, NativeH3ClientConfig, NativeH3ResponseBodyWriter, NativeH3Tunnel,
-    NativeH3TunnelError, NativeH3TunnelEvent,
+    NativeH3Client, NativeH3ClientConfig, NativeH3Tunnel, NativeH3TunnelError, NativeH3TunnelEvent,
 };
 #[cfg(all(feature = "http3", feature = "tls"))]
-use crate::http::h3_native::{H3PseudoHeaders, H3RequestHead, H3ResponseHead, H3Settings};
-#[cfg(all(feature = "http3", feature = "tls"))]
-use crate::http::h3_quic::{NativeH3Event, NativeH3Session};
+use crate::http::h3_native::{H3PseudoHeaders, H3RequestHead};
 #[cfg(all(feature = "http3", feature = "tls"))]
 use crate::net::quic_core::{ConnectionId, TransportParameters};
 #[cfg(all(feature = "http3", feature = "tls"))]
-use crate::net::quic_native::handshake_driver::{
-    QuicHandshakeDriver, client_config, server_config,
-};
+use crate::net::quic_native::handshake_driver::{QuicHandshakeDriver, client_config};
 #[cfg(all(feature = "http3", feature = "tls"))]
 use crate::net::quic_native::{
-    ManagedEndpointConfig, ManagedEndpointError, NativeQuicConnectionConfig,
-    NativeQuicUdpConnection, QuicUdpEndpoint, QuicUdpEndpointConfig,
+    NativeQuicConnectionConfig, NativeQuicUdpConnection, QuicUdpEndpoint, QuicUdpEndpointConfig,
 };
-#[cfg(all(feature = "http3", feature = "tls"))]
-use std::net::UdpSocket;
-#[cfg(all(feature = "http3", feature = "tls"))]
-use std::task::{Poll, Waker};
 
 #[cfg(feature = "tls")]
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject};
+use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
+
+// What only the test peers use.
+#[cfg(all(feature = "http3", feature = "tls", feature = "test-internals"))]
+use {
+    crate::http::h3::NativeH3ResponseBodyWriter,
+    crate::http::h3_native::{H3ResponseHead, H3Settings},
+    crate::http::h3_quic::{NativeH3Event, NativeH3Session},
+    crate::net::quic_native::handshake_driver::server_config,
+    crate::net::quic_native::{ManagedEndpointConfig, ManagedEndpointError},
+    std::net::UdpSocket,
+    std::task::{Poll, Waker},
+};
+#[cfg(all(feature = "tls", feature = "test-internals"))]
+use {
+    crate::net::atp::crypto::ProtectedDualTransportReceiver,
+    rustls::pki_types::PrivateKeyDer,
+    std::net::TcpListener,
+    std::sync::{Condvar, Mutex},
+    std::thread::{self, JoinHandle},
+};
 
 #[cfg(feature = "tls")]
 const MANIFEST_ACK_MAGIC: &[u8; 4] = b"MACK";
@@ -607,6 +621,7 @@ impl AdapterRouteProbe {
 }
 
 /// Snapshot of what a live controlled endpoint actually observed on the wire.
+#[cfg(all(feature = "tls", feature = "test-internals"))]
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct PeerObservationSnapshot {
     /// Total raw wire bytes read from the live peer transport.
@@ -629,14 +644,14 @@ pub struct PeerObservationSnapshot {
 
 /// Cancellation / clean-stop handle for controlled live H3 servers/proxies so
 /// callers can wake and retire `serve_one` promptly once a client finishes.
-#[cfg(all(feature = "http3", feature = "tls"))]
+#[cfg(all(feature = "http3", feature = "tls", feature = "test-internals"))]
 #[derive(Debug, Default)]
 pub struct LiveServerStop {
     stopped: AtomicBool,
     waker: Mutex<Option<Waker>>,
 }
 
-#[cfg(all(feature = "http3", feature = "tls"))]
+#[cfg(all(feature = "http3", feature = "tls", feature = "test-internals"))]
 impl LiveServerStop {
     /// Create a fresh stop signal.
     #[must_use]
@@ -670,12 +685,14 @@ impl LiveServerStop {
 
 /// Gate allowing tests to deterministically hold a live server/proxy after `N`
 /// chunks to create real wire backpressure, then release or cancel.
+#[cfg(all(feature = "tls", feature = "test-internals"))]
 #[derive(Debug, Default)]
 pub struct BackpressureGate {
     state: Mutex<BackpressureGateState>,
     cv: Condvar,
 }
 
+#[cfg(all(feature = "tls", feature = "test-internals"))]
 #[derive(Debug, Default)]
 struct BackpressureGateState {
     paused_reached: bool,
@@ -683,6 +700,7 @@ struct BackpressureGateState {
     wakers: Vec<std::task::Waker>,
 }
 
+#[cfg(all(feature = "tls", feature = "test-internals"))]
 impl BackpressureGate {
     /// Create a closed gate that will pause once triggered until [`Self::release`].
     #[must_use]
@@ -777,7 +795,7 @@ fn hex_bytes(bytes: &[u8]) -> String {
     out
 }
 
-#[cfg(feature = "tls")]
+#[cfg(all(feature = "tls", feature = "test-internals"))]
 fn encode_chunk_ack(chunk_idx: u32, payload_len: u32) -> [u8; 12] {
     let mut out = [0u8; 12];
     out[0..4].copy_from_slice(CHUNK_ACK_MAGIC);
@@ -1007,7 +1025,7 @@ fn parse_cert_chain_pem(pem: &[u8]) -> Result<Vec<CertificateDer<'static>>, Live
     Ok(certs)
 }
 
-#[cfg(feature = "tls")]
+#[cfg(all(feature = "tls", feature = "test-internals"))]
 fn parse_private_key_pem(pem: &[u8]) -> Result<PrivateKeyDer<'static>, LiveAdapterError> {
     let mut reader = io::BufReader::new(pem);
     PrivateKeyDer::pem_reader_iter(&mut reader)
@@ -1056,7 +1074,7 @@ fn read_framed_packet_io<R: Read>(reader: &mut R) -> Result<ProtectedWirePacket,
 }
 
 /// Configuration for a controlled live TCP/TLS ATP endpoint.
-#[cfg(feature = "tls")]
+#[cfg(all(feature = "tls", feature = "test-internals"))]
 #[derive(Clone)]
 pub struct ControlledTlsServerConfig {
     /// PEM-encoded server certificate chain.
@@ -1079,7 +1097,7 @@ pub struct ControlledTlsServerConfig {
 
 /// Live loopback TCP/TLS server executing real `rustls` handshakes and #100
 /// authenticated ATP commit verification.
-#[cfg(feature = "tls")]
+#[cfg(all(feature = "tls", feature = "test-internals"))]
 pub struct ControlledTlsServer {
     local_addr: SocketAddr,
     stop: Arc<AtomicBool>,
@@ -1088,7 +1106,7 @@ pub struct ControlledTlsServer {
     join_handle: Option<JoinHandle<()>>,
 }
 
-#[cfg(feature = "tls")]
+#[cfg(all(feature = "tls", feature = "test-internals"))]
 impl ControlledTlsServer {
     /// Bind and start a controlled live TCP/TLS ATP endpoint on `127.0.0.1:0`.
     pub fn start(config: ControlledTlsServerConfig) -> Result<Self, LiveAdapterError> {
@@ -1200,7 +1218,7 @@ impl ControlledTlsServer {
     }
 }
 
-#[cfg(feature = "tls")]
+#[cfg(all(feature = "tls", feature = "test-internals"))]
 impl Drop for ControlledTlsServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
@@ -1210,7 +1228,7 @@ impl Drop for ControlledTlsServer {
     }
 }
 
-#[cfg(feature = "tls")]
+#[cfg(all(feature = "tls", feature = "test-internals"))]
 fn handle_tls_server_connection(
     stream: TcpStream,
     tls_cfg: Arc<rustls::ServerConfig>,
@@ -2025,7 +2043,7 @@ fn h3_transport_parameters(config: NativeQuicConnectionConfig) -> TransportParam
     }
 }
 
-#[cfg(all(feature = "http3", feature = "tls"))]
+#[cfg(all(feature = "http3", feature = "tls", feature = "test-internals"))]
 fn encode_h3_transport_parameters(
     config: NativeQuicConnectionConfig,
 ) -> Result<Vec<u8>, LiveAdapterError> {
@@ -2045,7 +2063,7 @@ fn h3_default_udp_config() -> QuicUdpEndpointConfig {
 }
 
 /// Configuration for a controlled live WebTransport-over-HTTP/3 server.
-#[cfg(all(feature = "http3", feature = "tls"))]
+#[cfg(all(feature = "http3", feature = "tls", feature = "test-internals"))]
 #[derive(Clone)]
 pub struct ControlledWebTransportConfig {
     /// PEM-encoded server leaf certificate chain.
@@ -2090,7 +2108,7 @@ pub struct LiveWebTransportConfig {
 
 /// Controlled live WebTransport-over-HTTP/3 server bound on a real loopback UDP
 /// socket. Call [`Self::serve_one`] concurrently with [`LiveWebTransportClient::transfer`].
-#[cfg(all(feature = "http3", feature = "tls"))]
+#[cfg(all(feature = "http3", feature = "tls", feature = "test-internals"))]
 pub struct ControlledWebTransportServer {
     endpoint: QuicUdpEndpoint,
     local_addr: SocketAddr,
@@ -2100,7 +2118,7 @@ pub struct ControlledWebTransportServer {
     observation: Arc<Mutex<PeerObservationSnapshot>>,
 }
 
-#[cfg(all(feature = "http3", feature = "tls"))]
+#[cfg(all(feature = "http3", feature = "tls", feature = "test-internals"))]
 impl ControlledWebTransportServer {
     /// Bind a real loopback UDP socket for a controlled WebTransport endpoint.
     pub async fn bind(
@@ -2749,7 +2767,7 @@ impl LiveWebTransportClient {
 }
 
 /// Independent live UDP target peer sitting behind a MASQUE CONNECT-UDP proxy.
-#[cfg(all(feature = "http3", feature = "tls"))]
+#[cfg(all(feature = "http3", feature = "tls", feature = "test-internals"))]
 pub struct ControlledMasqueTarget {
     local_addr: SocketAddr,
     stop: Arc<AtomicBool>,
@@ -2758,7 +2776,7 @@ pub struct ControlledMasqueTarget {
     join_handle: Option<JoinHandle<()>>,
 }
 
-#[cfg(all(feature = "http3", feature = "tls"))]
+#[cfg(all(feature = "http3", feature = "tls", feature = "test-internals"))]
 impl ControlledMasqueTarget {
     /// Bind a real loopback UDP target peer executing #100 authenticated ATP
     /// commit verification on packets forwarded through a CONNECT-UDP proxy.
@@ -2921,7 +2939,7 @@ impl ControlledMasqueTarget {
     }
 }
 
-#[cfg(all(feature = "http3", feature = "tls"))]
+#[cfg(all(feature = "http3", feature = "tls", feature = "test-internals"))]
 impl Drop for ControlledMasqueTarget {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
@@ -2932,7 +2950,7 @@ impl Drop for ControlledMasqueTarget {
 }
 
 /// Configuration for a controlled live HTTP/3 MASQUE CONNECT-UDP proxy.
-#[cfg(all(feature = "http3", feature = "tls"))]
+#[cfg(all(feature = "http3", feature = "tls", feature = "test-internals"))]
 #[derive(Clone)]
 pub struct ControlledConnectUdpProxyConfig {
     /// PEM-encoded proxy TLS certificate chain.
@@ -2973,7 +2991,7 @@ pub struct LiveMasqueConnectUdpConfig {
 
 /// Controlled live HTTP/3 CONNECT-UDP proxy forwarding RFC 9298 `DATAGRAM`
 /// capsules to a real loopback UDP target peer.
-#[cfg(all(feature = "http3", feature = "tls"))]
+#[cfg(all(feature = "http3", feature = "tls", feature = "test-internals"))]
 pub struct ControlledConnectUdpProxy {
     endpoint: QuicUdpEndpoint,
     local_addr: SocketAddr,
@@ -2983,7 +3001,7 @@ pub struct ControlledConnectUdpProxy {
     observation: Arc<Mutex<PeerObservationSnapshot>>,
 }
 
-#[cfg(all(feature = "http3", feature = "tls"))]
+#[cfg(all(feature = "http3", feature = "tls", feature = "test-internals"))]
 impl ControlledConnectUdpProxy {
     /// Bind a real loopback UDP endpoint for the CONNECT-UDP proxy.
     pub async fn bind(
@@ -3403,7 +3421,7 @@ impl ControlledConnectUdpProxy {
     }
 }
 
-#[cfg(all(feature = "http3", feature = "tls"))]
+#[cfg(all(feature = "http3", feature = "tls", feature = "test-internals"))]
 fn parse_masque_udp_path(path: &str) -> Option<SocketAddr> {
     let rest = path.strip_prefix("/.well-known/masque/udp/")?;
     let trimmed = rest.trim_end_matches('/');

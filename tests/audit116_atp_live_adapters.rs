@@ -408,14 +408,26 @@ fn acceptance_1_live_tcptls_webtransport_and_connect_udp_negotiation_peer_bytes_
             TraceId::from_parts(116, 1),
         )
         .expect("observed live providers should negotiate a live route");
-    assert_eq!(negotiated.provenance, ExecutionProvenance::LiveProvider);
-    assert_eq!(negotiated.selected_adapter, AdapterType::WebTransport);
-    assert!(negotiated
-        .adapter_metadata
-        .security_params
-        .security_flags
-        .iter()
-        .any(|f| f == "ALPN:h3"));
+    let route = negotiated.negotiation();
+    assert_eq!(route.selected_adapter, AdapterType::WebTransport);
+    assert!(
+        route
+            .adapter_metadata
+            .security_params
+            .security_flags
+            .iter()
+            .any(|f| f == "ALPN:h3")
+    );
+    let session = manager
+        .start_live_session(
+            negotiated,
+            ObjectId::content(ContentId::from_bytes(b"observed-route")),
+        )
+        .expect("the observed route starts a session");
+    assert_eq!(
+        manager.session_provenance(&session),
+        Some(ExecutionProvenance::LiveProvider)
+    );
 }
 
 #[test]
@@ -725,7 +737,6 @@ fn acceptance_2_no_listener_rejected_handshake_rejected_proxy_and_explicit_simul
             .negotiate(TraceId::from_parts(116, 2))
             .await
             .expect("model negotiate");
-        assert_eq!(neg.provenance, ExecutionProvenance::SimulatedModel);
         let conn_id = tls_model
             .connect(obj.clone(), "model.example.test:443")
             .await
@@ -749,7 +760,18 @@ fn acceptance_2_no_listener_rejected_handshake_rejected_proxy_and_explicit_simul
             .negotiate(TraceId::from_parts(116, 3))
             .await
             .expect("wt model negotiate");
-        assert_eq!(wt_neg.provenance, ExecutionProvenance::SimulatedModel);
+        // The manager takes both for models too, whatever a caller does with them.
+        let mut models = AdapterManager::new(AdapterConfig::default());
+        for negotiation in [neg, wt_neg] {
+            let session = models
+                .start_session(negotiation, obj.clone())
+                .await
+                .expect("model session");
+            assert_eq!(
+                models.session_provenance(&session),
+                Some(ExecutionProvenance::SimulatedModel)
+            );
+        }
         let sid = wt_model
             .start_session(obj.clone(), "https://model.example.test/atp")
             .await

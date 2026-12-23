@@ -394,7 +394,6 @@ impl TcpTlsAdapter {
         ];
 
         Ok(AdapterNegotiation {
-            provenance: ExecutionProvenance::SimulatedModel,
             selected_adapter: AdapterType::TcpTlsFallback,
             feature_parity: self.get_feature_parity(),
             downgrade_reasons: Vec::new(),

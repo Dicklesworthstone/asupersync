@@ -29,6 +29,14 @@ artifacts.
     (`40P01`) alongside serialization failures (`40001`) under
     `TransactionReplaySafety`, while continuing never to replay unknown-outcome
     connection errors.
+  - **ATP adapters: models and observed routes (GitHub #116,
+    `asupersync-bi2462.189`)**: `AdapterManager::negotiate_from_observed_providers`
+    chooses only among routes that a provider reported as available, and returns a
+    `LiveAdapterNegotiation`; `start_live_session` starts it.
+    `negotiate_adapter` and `start_session` work as before, on a model that moves
+    no bytes. `session_provenance` and `session_byte_accounting` say which of the
+    two a session is and how far its bytes got. No released struct has a new
+    field. The clients in `atp::adapter::live` are used by no command yet.
   - **HTTP/3 clients and standard servers (`asupersync-bi2462.276`)**: the
     WebTransport and CONNECT-UDP clients of `atp::adapter::live` send the
     mandatory transport parameter `initial_source_connection_id`, without

@@ -1082,7 +1082,7 @@ required-features = ["cli"]
 [[test]]
 name = "audit116_atp_live_adapters"
 path = "tests/audit116_atp_live_adapters.rs"
-required-features = ["http3", "tls"]
+required-features = ["http3", "test-internals", "tls"]
 
 [[test]]
 name = "bi2462_225_db_pool_deadlock_jitter"

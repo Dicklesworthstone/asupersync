@@ -122,6 +122,8 @@ pub struct WebTransportAdapter {
     config: WebTransportConfig,
     /// Active sessions
     sessions: HashMap<String, WebTransportSession>,
+    /// The URL that each active session was started for.
+    session_urls: HashMap<String, String>,
     /// Owned monotonic session ID allocator independent of wall-clock time.
     id_allocator: SessionIdAllocator,
     /// Injectable observation clock for timestamps and durations.
@@ -137,8 +139,6 @@ pub struct WebTransportAdapter {
 pub struct WebTransportSession {
     /// Session identifier
     pub session_id: String,
-    /// Connected remote WebTransport endpoint URL
-    pub remote_url: String,
     /// WebTransport connection state
     pub connection_state: ConnectionState,
     /// Active streams
@@ -305,6 +305,7 @@ impl WebTransportAdapter {
         Self {
             config,
             sessions: HashMap::new(),
+            session_urls: HashMap::new(),
             id_allocator: SessionIdAllocator::new(),
             clock,
             closed_sessions: 0,
@@ -349,7 +350,6 @@ impl WebTransportAdapter {
         )));
 
         Ok(AdapterNegotiation {
-            provenance: ExecutionProvenance::SimulatedModel,
             selected_adapter: AdapterType::WebTransport,
             feature_parity: self.get_feature_parity(),
             downgrade_reasons: Vec::new(),
@@ -378,7 +378,6 @@ impl WebTransportAdapter {
                 let created_at = self.clock.now();
                 let session = WebTransportSession {
                     session_id: session_id.clone(),
-                    remote_url: url.to_string(),
                     connection_state: ConnectionState::Connected,
                     active_streams: HashMap::new(),
                     outbound_datagrams: Vec::new(),
@@ -387,6 +386,8 @@ impl WebTransportAdapter {
                 };
 
                 vacant.insert(session);
+                self.session_urls
+                    .insert(session_id.clone(), url.to_string());
                 self.id_allocator.commit(sequence);
                 self.stats.total_sessions += 1;
                 self.stats.active_sessions = self.sessions.len() as u64;
@@ -532,6 +533,12 @@ impl WebTransportAdapter {
         self.sessions.get(session_id)
     }
 
+    /// The URL that an active session was started for.
+    #[must_use]
+    pub fn session_url(&self, session_id: &str) -> Option<&str> {
+        self.session_urls.get(session_id).map(String::as_str)
+    }
+
     /// Number of currently live WebTransport sessions.
     pub fn active_session_count(&self) -> usize {
         self.sessions.len()
@@ -552,6 +559,7 @@ impl WebTransportAdapter {
             Error::new(ErrorKind::ConnectionLost)
                 .with_message(format!("ATP WebTransport session not found: {session_id}"))
         })?;
+        self.session_urls.remove(session_id);
         session.connection_state = ConnectionState::Closing;
 
         // Close all active streams

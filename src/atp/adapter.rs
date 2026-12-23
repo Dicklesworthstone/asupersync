@@ -15,7 +15,7 @@ use crate::atp::object::ObjectId;
 use crate::error::{Error, ErrorKind, Result};
 use crate::types::TraceId;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -458,10 +458,6 @@ impl OverheadComparison {
 /// Adapter negotiation result with selected transport and capabilities.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdapterNegotiation {
-    /// Execution provenance (`SimulatedModel` for in-memory model negotiation,
-    /// `LiveProvider` only when backed by an observed live provider).
-    #[serde(default)]
-    pub provenance: ExecutionProvenance,
     /// Selected adapter type
     pub selected_adapter: AdapterType,
     /// Negotiated feature parity
@@ -474,6 +470,23 @@ pub struct AdapterNegotiation {
     pub adapter_metadata: AdapterMetadata,
     /// Negotiation timestamp
     pub negotiated_at: SystemTime,
+}
+
+/// A route that [`AdapterManager::negotiate_from_observed_providers`] chose.
+///
+/// It is as reliable as the capabilities that the caller handed in. Start it with
+/// [`AdapterManager::start_live_session`].
+#[derive(Debug, Clone)]
+pub struct LiveAdapterNegotiation {
+    negotiation: AdapterNegotiation,
+}
+
+impl LiveAdapterNegotiation {
+    /// The selected route, its features and its metadata.
+    #[must_use]
+    pub const fn negotiation(&self) -> &AdapterNegotiation {
+        &self.negotiation
+    }
 }
 
 /// Reason for adapter downgrading.
@@ -586,6 +599,8 @@ pub struct AdapterManager {
     parity_matrix: HashMap<AdapterType, AdapterParity>,
     /// Active adapter sessions
     active_sessions: HashMap<String, AdapterSession>,
+    /// The active sessions that were started on an observed route.
+    live_sessions: HashSet<String>,
     /// Owned monotonic session ID allocator independent of wall-clock time.
     id_allocator: SessionIdAllocator,
     /// Injectable observation clock for timestamps and durations.
@@ -609,43 +624,6 @@ pub struct AdapterSession {
     pub last_activity: SystemTime,
     /// Session statistics
     pub stats: SessionStats,
-}
-
-impl AdapterSession {
-    /// Execution provenance of this session (`SimulatedModel` vs `LiveProvider`).
-    #[must_use]
-    pub const fn provenance(&self) -> ExecutionProvenance {
-        self.negotiation.provenance
-    }
-
-    /// Separated byte accounting for this session.
-    ///
-    /// For [`ExecutionProvenance::SimulatedModel`] sessions, recorded outbound
-    /// bytes stay strictly in `queued_bytes` and never count as wire-written,
-    /// acknowledged, or verified bytes.
-    #[must_use]
-    pub const fn byte_accounting(&self) -> AdapterByteAccounting {
-        match self.negotiation.provenance {
-            ExecutionProvenance::SimulatedModel => AdapterByteAccounting {
-                queued_bytes: self.stats.bytes_sent,
-                accepted_bytes: 0,
-                written_bytes: 0,
-                acknowledged_bytes: 0,
-                verified_bytes: 0,
-                wire_overhead_bytes: 0,
-                model_estimated_overhead_ratio: None,
-            },
-            ExecutionProvenance::LiveProvider => AdapterByteAccounting {
-                queued_bytes: 0,
-                accepted_bytes: self.stats.bytes_sent,
-                written_bytes: self.stats.bytes_sent,
-                acknowledged_bytes: self.stats.bytes_sent,
-                verified_bytes: self.stats.bytes_sent,
-                wire_overhead_bytes: 0,
-                model_estimated_overhead_ratio: None,
-            },
-        }
-    }
 }
 
 /// Session statistics for adapter.
@@ -698,6 +676,7 @@ impl AdapterManager {
             config,
             parity_matrix,
             active_sessions: HashMap::new(),
+            live_sessions: HashSet::new(),
             id_allocator: SessionIdAllocator::new(),
             clock: AdapterClock::custom(clock),
             closed_sessions_by_adapter: HashMap::new(),
@@ -706,6 +685,10 @@ impl AdapterManager {
     }
 
     /// Negotiate adapter for new connection based on requirements and policy.
+    ///
+    /// The result may be a model: this compares the requirements with a fixed table of what each
+    /// adapter supports, and contacts nobody. To choose among routes that were observed, use
+    /// [`Self::negotiate_from_observed_providers`].
     pub async fn negotiate_adapter(
         &mut self,
         requirements: &[RequiredFeature],
@@ -738,7 +721,31 @@ impl AdapterManager {
     }
 
     /// Start adapter session with negotiated parameters.
+    ///
+    /// This records the session and opens no connection. The session counts as
+    /// [`ExecutionProvenance::SimulatedModel`], see [`Self::start_live_session`].
     pub async fn start_session(
+        &mut self,
+        negotiation: AdapterNegotiation,
+        object_id: ObjectId,
+    ) -> Result<String> {
+        self.insert_session(negotiation, object_id)
+    }
+
+    /// Start a session on an observed route.
+    ///
+    /// This records the session. The provider moves the bytes, not the manager.
+    pub fn start_live_session(
+        &mut self,
+        route: LiveAdapterNegotiation,
+        object_id: ObjectId,
+    ) -> Result<String> {
+        let session_id = self.insert_session(route.negotiation, object_id)?;
+        self.live_sessions.insert(session_id.clone());
+        Ok(session_id)
+    }
+
+    fn insert_session(
         &mut self,
         negotiation: AdapterNegotiation,
         object_id: ObjectId,
@@ -773,6 +780,39 @@ impl AdapterManager {
     /// Inspect a live adapter session by its handle.
     pub fn session(&self, session_id: &str) -> Option<&AdapterSession> {
         self.active_sessions.get(session_id)
+    }
+
+    /// Whether an active session runs on an observed route or on a model.
+    #[must_use]
+    pub fn session_provenance(&self, session_id: &str) -> Option<ExecutionProvenance> {
+        if self.live_sessions.contains(session_id) {
+            Some(ExecutionProvenance::LiveProvider)
+        } else if self.active_sessions.contains_key(session_id) {
+            Some(ExecutionProvenance::SimulatedModel)
+        } else {
+            None
+        }
+    }
+
+    /// Byte accounting of an active session, from what [`Self::record_session_activity`] was told.
+    ///
+    /// The bytes sent on a model are only queued. On an observed route they count as accepted and
+    /// written. The manager sees neither acknowledgements nor commit receipts, so it reports no
+    /// acknowledged or verified bytes; the receipt of a live transfer has them.
+    #[must_use]
+    pub fn session_byte_accounting(&self, session_id: &str) -> Option<AdapterByteAccounting> {
+        let sent = self.session(session_id)?.stats.bytes_sent;
+        Some(match self.session_provenance(session_id)? {
+            ExecutionProvenance::SimulatedModel => AdapterByteAccounting {
+                queued_bytes: sent,
+                ..AdapterByteAccounting::default()
+            },
+            ExecutionProvenance::LiveProvider => AdapterByteAccounting {
+                accepted_bytes: sent,
+                written_bytes: sent,
+                ..AdapterByteAccounting::default()
+            },
+        })
     }
 
     /// Number of currently active adapter sessions.
@@ -810,6 +850,7 @@ impl AdapterManager {
             Error::new(ErrorKind::ConnectionLost)
                 .with_message(format!("ATP adapter session not found: {session_id}"))
         })?;
+        self.live_sessions.remove(session_id);
 
         let now = self.clock.now();
         let adapter_type = session.negotiation.selected_adapter;
@@ -982,7 +1023,7 @@ impl AdapterManager {
         observed: &[ObservedProviderCapabilities],
         requirements: &[RequiredFeature],
         trace_id: TraceId,
-    ) -> Result<AdapterNegotiation> {
+    ) -> Result<LiveAdapterNegotiation> {
         let mut candidate_order = self.config.preferred_adapters.clone();
         match &self.config.downgrade_policy {
             DowngradePolicy::Strict => {}
@@ -1067,14 +1108,15 @@ impl AdapterManager {
                 replay_pointer: Some(format!("live-trace-{}", trace_id.as_u128())),
             };
 
-            return Ok(AdapterNegotiation {
-                provenance: ExecutionProvenance::LiveProvider,
-                selected_adapter: adapter_type,
-                feature_parity: parity,
-                downgrade_reasons: Vec::new(),
-                performance_caveats: caveats,
-                adapter_metadata: metadata,
-                negotiated_at: self.clock.now(),
+            return Ok(LiveAdapterNegotiation {
+                negotiation: AdapterNegotiation {
+                    selected_adapter: adapter_type,
+                    feature_parity: parity,
+                    downgrade_reasons: Vec::new(),
+                    performance_caveats: caveats,
+                    adapter_metadata: metadata,
+                    negotiated_at: self.clock.now(),
+                },
             });
         }
 
@@ -1265,7 +1307,6 @@ impl AdapterManager {
         self.add_adapter_caveats(adapter_type, &mut performance_caveats);
 
         let negotiation = AdapterNegotiation {
-            provenance: ExecutionProvenance::SimulatedModel,
             selected_adapter: adapter_type,
             feature_parity: parity.clone(),
             downgrade_reasons,

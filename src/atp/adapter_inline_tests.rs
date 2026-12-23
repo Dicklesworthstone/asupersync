@@ -184,6 +184,75 @@ fn start_session_generates_unique_ids_and_preserves_sessions() {
 }
 
 #[test]
+fn only_a_session_on_an_observed_route_is_live() {
+    block_on(async {
+        let observed = ObservedProviderCapabilities {
+            adapter_type: AdapterType::WebTransport,
+            provenance: ExecutionProvenance::LiveProvider,
+            availability: RouteAvailability::Available,
+            provider_name: "observed".to_string(),
+            local_endpoint: None,
+            remote_endpoint: Some("192.0.2.1:443".to_string()),
+            negotiated_protocol: None,
+            negotiated_cipher_suite: None,
+            negotiated_alpn: None,
+            peer_cert_sha256: None,
+            supports_streams: true,
+            supports_datagrams: true,
+            observed_max_frame_bytes: None,
+            diagnostics: Vec::new(),
+        };
+        let mut manager = AdapterManager::new(AdapterConfig::default());
+        let route = manager
+            .negotiate_from_observed_providers(&[observed], &[], TraceId::from_parts(1, 1))
+            .expect("the observed route is eligible");
+
+        // The same negotiation, started without the word of a provider, is a model.
+        let model = manager
+            .start_session(route.negotiation().clone(), test_object_id("model"))
+            .await
+            .expect("model session");
+        let live = manager
+            .start_live_session(route, test_object_id("live"))
+            .expect("live session");
+        for session in [&model, &live] {
+            manager
+                .record_session_activity(session, 500, 20)
+                .expect("active session");
+        }
+
+        assert_eq!(
+            manager.session_provenance(&model),
+            Some(ExecutionProvenance::SimulatedModel)
+        );
+        assert_eq!(
+            manager.session_byte_accounting(&model),
+            Some(AdapterByteAccounting {
+                queued_bytes: 500,
+                ..AdapterByteAccounting::default()
+            })
+        );
+        assert_eq!(
+            manager.session_provenance(&live),
+            Some(ExecutionProvenance::LiveProvider)
+        );
+        // Nobody told the manager about an acknowledgement or a commit receipt.
+        assert_eq!(
+            manager.session_byte_accounting(&live),
+            Some(AdapterByteAccounting {
+                accepted_bytes: 500,
+                written_bytes: 500,
+                ..AdapterByteAccounting::default()
+            })
+        );
+
+        manager.close_session(&live).expect("close");
+        assert_eq!(manager.session_provenance(&live), None);
+        assert_eq!(manager.session_byte_accounting(&live), None);
+    });
+}
+
+#[test]
 fn start_session_enforces_adapter_concurrency_limit() {
     block_on(async {
         let mut adapter_configs = HashMap::new();

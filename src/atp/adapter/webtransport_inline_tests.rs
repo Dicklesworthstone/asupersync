@@ -226,9 +226,13 @@ fn webtransport_same_instant_same_object_two_endpoints_isolated_and_live_counts_
         assert_eq!(adapter.active_session_count(), 1);
         assert_eq!(adapter.stats().active_sessions, 1);
         assert!(adapter.session(&sess_a).is_none());
+        assert_eq!(adapter.session_url(&sess_a), None);
 
         let live_b = adapter.session(&sess_b).expect("sess_b must remain live");
-        assert_eq!(live_b.remote_url, "https://edge-b.example.com/atp");
+        assert_eq!(
+            adapter.session_url(&sess_b),
+            Some("https://edge-b.example.com/atp")
+        );
         assert_eq!(
             live_b
                 .active_streams
