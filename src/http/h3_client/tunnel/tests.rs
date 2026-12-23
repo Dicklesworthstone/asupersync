@@ -1,8 +1,10 @@
 use super::*;
+use crate::http::h3_client::validate_request_fields;
 use crate::http::h3_native::{
     H3ConnectionConfig, H3PseudoHeaders, qpack_encode_request_field_section,
     qpack_encode_response_field_section, qpack_encode_trailer_field_section,
 };
+use crate::http::h3_quic::H3_REQUEST_CANCELLED;
 use crate::net::atp::protocol::quic_frames::QuicFrame;
 use crate::net::atp::protocol::varint::VarInt;
 use crate::net::quic_native::{NativeQuicConnectionConfig, PacketNumberSpace};
