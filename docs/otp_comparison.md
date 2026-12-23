@@ -26,36 +26,46 @@
 | `rest_for_one` | `RestartPolicy::RestForOne` | Implemented | Concurrent affected-sibling cancellation before reverse-start-order drain |
 | `max_restarts` / `max_seconds` | `RestartConfig { max_restarts, window }` | Implemented | Window uses virtual time (deterministic in lab) |
 | Backoff | `BackoffStrategy::None \| Fixed \| Exponential` | Implemented | Virtual-time delays; deterministic under replay |
-| Link (bidirectional) | Per-link `ExitPolicy` (Propagate / Trap / Ignore) | Implemented | Policy is per-link, not global `process_flag(trap_exit)` |
-| Monitor (unidirectional) | `MonitorRef` + `DownNotification` | Implemented | Delivery order deterministic: `(completion_vt, monitored_tid)` |
-| Registry (`register/2`) | Capability-scoped naming with lease obligations | Partial | No global singleton; names are obligations tied to region lifetime |
+| `supervisor:start_child/2` | `DynamicSupervisor` (`Cx::open_dynamic_supervisor`) | Implemented | Adds and stops named supervision trees at runtime; a compiled supervisor's own children stay fixed (see NG-5) |
+| Link (bidirectional) | `Cx::link`, `Cx::link_trapping` with a per-link `ExitPolicy` | Implemented | Policy is per-link, not global `process_flag(trap_exit)` |
+| Monitor (unidirectional) | `Cx::monitor` + `DownNotification` | Implemented | Delivery order deterministic: `(completion_vt, monitored_tid)` |
+| Registry (`register/2`) | `TrackedNameRegistry` with lease obligations | Implemented | No global singleton; a name is an obligation charged to its holder's region |
+| `global` | `GlobalNameRegistry` | Partial | Names observed across a provisioned cluster; no single owner is guaranteed (see NG-1) |
+| `pg` | `ManagedProcessGroup` | Partial | Live groups with checked broadcast, on one node (see NG-4) |
+| `gen_event` | `EventManager` | Implemented | Each handler runs in its own supervised task |
 | Application (`application`) | `AppSpec` + `CompiledApp` + `AppHandle` | Implemented | Cancel-correct shutdown; drop bomb prevents silent abandonment |
 
 ### 1.2 Supervision Strategies
 
 | OTP Strategy | Spork Equivalent | Notes |
 |---|---|---|
-| `permanent` | `SupervisionStrategy::Restart(config)` | Restart on any error (within rate limits) |
-| `transient` | (composable via ChildSpec) | Can be expressed with restart + outcome filtering |
-| `temporary` | `SupervisionStrategy::Stop` | Never restart |
-| Escalation (`{stop, Reason}` from init) | `SupervisionStrategy::Escalate` | Propagate failure to parent supervisor |
+| `permanent` | `ManagedRestartMode::Permanent` | Restart after any exit, including success (within rate limits) |
+| `transient` | `ManagedRestartMode::Transient` | Restart after an error or a panic; success and cancellation end the child |
+| `temporary` | `ManagedRestartMode::Temporary` | Never restart |
+| Supervisor gives up after too many restarts | `EscalationPolicy` | `Stop`, `Escalate` or `ResetCounter` when the restart window is used up |
+
+`ManagedRestartMode` belongs to the running supervisor (`CompiledSupervisor::bind_managed` and
+everything built on it). The older `SupervisionStrategy` (`Stop`, `Restart`, `Escalate`) belongs to
+supervised actors and to the decision functions. `bind_managed` does not read it.
 
 ### 1.3 Severity and Restart Eligibility
 
-OTP can restart after any crash. Spork enforces a severity lattice:
+OTP sees one kind of crash. Spork orders outcomes by severity and keeps them apart:
 
 ```
 Ok < Err < Cancelled < Panicked
 ```
 
-| Child Outcome | OTP Behavior | Spork Behavior |
+| Child Outcome | OTP Behavior | Managed Supervisor in Spork |
 |---|---|---|
-| Normal exit | No restart | No restart |
-| Error | Restart (if policy allows) | Restart (if policy allows) |
-| Cancelled | (No direct equivalent) | **Stop only** — cancellation is an external directive, not a transient fault |
-| Panic | Restart (if policy allows) | **Stop always** — panics represent programming errors; never restartable |
+| Normal exit | Restart if `permanent` | Restart if `Permanent` |
+| Error | Restart unless `temporary` | Restart unless `Temporary` |
+| Cancelled | (No direct equivalent) | Restart only if `Permanent`: cancellation is an external directive, not a transient fault |
+| Panic | Restart unless `temporary` | Restart unless `Temporary` |
 
-This is a deliberate strengthening: severity is monotone and supervision decisions are immutable facts in traces.
+A restart never changes the outcome of the failed instance, and supervision decisions are immutable facts in traces.
+
+`Supervisor::on_failure` and `CompiledSupervisor::restart_plan_for_failure` are stricter: they return a restart only for `Err`, never for a cancelled or panicked child. INV-6 in `docs/spork_glossary_invariants.md` compares all supervisors.
 
 ---
 
@@ -81,7 +91,7 @@ All ordering contracts are trace-visible and testable via `ScheduleCertificate` 
 |---|---|---|
 | Process lifecycle | Convention-based (can detach, leak) | Ownership-enforced: region close guarantees quiescence |
 | Reply obligations | Trusted convention | Linear tokens: leaked replies detected at runtime |
-| Name ownership | Ambient global table; stale names possible | Lease obligations: region cannot close with unresolved leases |
+| Name ownership | Ambient table per node | Lease obligations: a `TrackedNameRegistry` lease is charged to the holder's region, and dropping it removes the name |
 | Authority model | Global process table (`whereis/1`, `!`) | No ambient authority: all effects flow through `Cx` capabilities |
 
 ### 2.3 Cancellation and Cleanup
@@ -91,7 +101,7 @@ All ordering contracts are trace-visible and testable via `ScheduleCertificate` 
 | Cancellation mechanism | Exit signals (trappable) | Multi-phase protocol: request -> drain -> finalize |
 | Cleanup bounds | Unbounded (process can trap and run forever) | Budget-driven: init, drain, and on_stop each have time/poll quotas |
 | Loser draining | Not enforced | All losing race/select branches drain to completion before combinator returns |
-| Mailbox drain | Not guaranteed on shutdown | Bounded drain: committed messages processed before `on_stop` runs |
+| Mailbox drain | Not guaranteed on shutdown | Bounded drain after a graceful `stop()`: committed messages are processed before `on_stop` runs. An abort or cancellation drops them |
 
 ### 2.4 Observability
 
@@ -109,13 +119,15 @@ All ordering contracts are trace-visible and testable via `ScheduleCertificate` 
 These are intentionally out of scope. They prevent "rebuild OTP" scope creep while
 keeping the API extensible for future versions.
 
-### NG-1: Distributed Registry
+### NG-1: One Guaranteed Owner per Name Across Nodes
 
-v1 provides local-only naming. Distributed consensus and partition handling are out
-of scope. The registry API is designed to be extensible to distributed backends, but
-ships with local-only.
+`GlobalNameRegistry` (`src/distributed/global_names.rs`) shares names between the nodes
+of an explicitly provisioned cluster, but it has no quorum. A lookup returns what the
+local node has observed. Both sides of a partition can hold the same name, and there is
+no bound on how long the nodes take to agree. A name with one guaranteed owner needs a
+consensus protocol, which is out of scope.
 
-**OTP equivalent**: `global`, `pg2` (distributed process groups).
+**OTP equivalent**: `global` with locks and conflict resolution.
 
 ### NG-2: Hot Code Reload
 
@@ -126,33 +138,40 @@ at spawn time. Conflicts with Rust's static dispatch model.
 
 ### NG-3: Distribution Transparency
 
-Remote actors do NOT appear identical to local ones. Remote communication uses the
-explicit `remote::invoke` API with leases and idempotency keys. No transparent
-proxying of messages to remote mailboxes.
+Remote actors do NOT appear identical to local ones. Remote work uses the explicit
+`remote::spawn_remote` and `remote::spawn_remote_typed` calls with leases and
+idempotency keys. No transparent proxying of messages to remote mailboxes.
 
 **OTP equivalent**: Erlang distribution (transparent `Pid ! Msg` across nodes).
 
-### NG-4: Process Groups (`pg` module)
+### NG-4: Cluster-Wide Process Groups
 
-No pub/sub broadcast primitive. Actors communicate through explicit `ActorRef`
-handles obtained via the registry or direct spawning. Group-based broadcast can be
-built on top.
+`spork::process_group::ManagedProcessGroup` is a live group on one node. It monitors its
+members and broadcasts to them through their bounded mailboxes, with a result per
+recipient. It is not an atomic multicast. For events with several handlers, use
+`spork::event_manager::EventManager`. Groups that span nodes are out of scope.
 
-**OTP equivalent**: `pg` (process groups), `pg2`.
+**OTP equivalent**: `pg` across connected nodes.
 
-### NG-5: Dynamic Supervision (`start_child` at runtime)
+### NG-5: Changing the Children of a Compiled Supervisor
 
-v1 supervisors have fixed children defined at startup. Dynamic child management
-requires careful restart ordering and is deferred to v2.
+A `CompiledSupervisor` keeps the children it was compiled with, because its start and
+restart order is computed from them. To add children at runtime, use a
+`DynamicSupervisor` (`Cx::open_dynamic_supervisor`): it starts and stops named
+supervision trees that restart independently of each other. See
+`docs/dynamic_supervision.md`.
 
-**OTP equivalent**: `supervisor:start_child/2`, `simple_one_for_one`.
+**OTP equivalent**: `supervisor:start_child/2` and `supervisor:delete_child/2` on a
+supervisor that also has static children. `simple_one_for_one` corresponds to
+`DynamicSupervisor`.
 
-### NG-6: Application / Release Structure
+### NG-6: Release Structure
 
-No bundling of supervision trees into deployable units with ordered
-startup/shutdown across applications.
+`AppSpec` covers one application: a named supervision tree that is compiled, started and
+stopped as a unit. Bundling several applications into a deployable release with ordered
+startup and shutdown across them is out of scope.
 
-**OTP equivalent**: `application` behaviour, `.app` resource files, release handler.
+**OTP equivalent**: application dependencies in `.app` resource files, release handler.
 
 ### NG-7: `sys` Debug Protocol
 
@@ -174,17 +193,21 @@ cookie-based authentication.
 
 OTP's global `whereis/1` creates implicit dependencies between processes. Any
 process can send a message to any registered name without the type system knowing
-about the dependency. In Spork, registry access is a capability: you must hold a
-`RegistryHandle` to look up names. This makes dependencies explicit and prevents
-"spooky action at a distance."
+about the dependency. In Spork, a registry is a value: you must have been given the
+`TrackedNameRegistry` to look up names in it. This makes dependencies explicit and
+prevents "spooky action at a distance."
 
-### Why panics are never restartable?
+### Why are panics kept apart from errors?
 
 In Erlang, all crashes look the same to the supervisor (`{'EXIT', Pid, Reason}`).
-In Rust, a panic indicates a programming error (array bounds, unwrap on None, etc.)
-rather than a transient operational failure. Restarting after a panic would just
-re-execute the same bug. Spork encodes this in the severity lattice: `Panicked` is
-strictly worse than `Err` and never triggers a `Restart` decision.
+In Rust, a panic usually indicates a programming error (array bounds, unwrap on None,
+etc.) rather than a transient operational failure, and a restart may run into the same
+bug again. Spork therefore records `Panicked` as its own outcome, strictly worse than
+`Err`.
+
+What follows from a panic is the application's choice. `ManagedRestartMode::Permanent`
+and `Transient` start a fresh instance, within the restart window, after the failed one
+has been drained. `Temporary` leaves the child stopped.
 
 ### Why budgeted cleanup?
 
@@ -216,14 +239,20 @@ runtime where the entire schedule is seed-determined and replayable.
 
 | OTP Pattern | Spork Equivalent |
 |---|---|
-| `gen_server:start_link({local, Name}, Mod, Args, [])` | `SupervisorBuilder::new("name").child(ChildSpec::new("name", start_fn))` |
+| `gen_server:start_link({local, Name}, Mod, Args, [])` | `ChildSpec::new("name", named_gen_server_start(registry, "name", mailbox_capacity, make_server))` in a `SupervisorBuilder` |
 | `gen_server:call(Pid, Request)` | `server_handle.call(&cx, request).await` |
 | `gen_server:cast(Pid, Msg)` | `server_handle.cast(&cx, msg).await` |
-| `supervisor:start_link(Mod, Args)` | `SupervisorBuilder::new("sup").with_restart_policy(policy).child(...).compile()` |
-| `erlang:monitor(process, Pid)` | Monitor via `Cx` capability (deterministic down ordering) |
-| `erlang:link(Pid)` | Link with per-link `ExitPolicy` (Propagate / Trap / Ignore) |
-| `whereis(Name)` | `registry_handle.whereis("name")` (capability-scoped, zero-alloc lookup) |
-| `application:start(App)` | `AppSpec::builder("app").supervisor(sup_spec).compile()?.start(&cx).await` |
+| `supervisor:start_link(Mod, Args)` | `SupervisorBuilder::new("sup").with_restart_policy(policy).child(...).compile()?.bind_managed(bindings, config)?.spawn(&cx)?` |
+| `supervisor:start_child(Sup, Spec)` | `dynamic_supervisor.start_child("name", managed_supervisor).await` |
+| `erlang:monitor(process, Pid)` | `cx.monitor(&handle).await?`, then `monitor.down(&cx).await` |
+| `erlang:link(Pid)` | `cx.link(&handle).await?` |
+| `process_flag(trap_exit, true)` + link | `cx.link_trapping(&handle).await?`, then `link.exit(&cx).await` |
+| `register(Name, self())` | `names.register(&cx, "name")?` on a `TrackedNameRegistry`; keep the returned lease |
+| `whereis(Name)` | `names.whereis("name")` |
+| `application:start(App)` | `AppSpec::new("app").child(...).start(&mut state, &cx, parent_region)?` |
+
+`AppSpec::start` takes the runtime state that the lab and custom runtimes expose;
+`examples/spork_minimal_supervised_app.rs` is a complete program.
 
 ---
 
@@ -235,11 +264,11 @@ to convention:
 
 - **No orphan processes**: region ownership, not convention
 - **No leaked replies**: linear obligations, not trust
-- **No stale names**: lease obligations with automatic cleanup
+- **No stale names**: a `TrackedNameRegistry` lease removes its name when it is released, aborted or dropped
 - **No unbounded cleanup**: budgeted cancellation protocol
 - **No flaky tests**: deterministic lab runtime with trace replay
 
 The trade-offs are intentional: no hot code reload (Rust is statically dispatched),
-no distribution transparency (explicit is better than implicit), no dynamic
-supervision in v1 (correct restart ordering first). These non-goals keep scope
+no distribution transparency (explicit is better than implicit), no guaranteed single
+owner for a name across nodes (that needs consensus). These non-goals keep scope
 focused while preserving API extensibility for future versions.

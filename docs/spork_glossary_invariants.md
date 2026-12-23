@@ -59,14 +59,14 @@ Mapped to: `ObligationToken` in `src/record/obligation.rs`, `ObligationTable` in
 ### Failure Handling
 
 **Linking**
-A bidirectional failure propagation relationship between two processes. When a linked process fails, the failure is propagated to all linked peers. In Spork, linking maps to the region ownership model: a child process failing triggers the supervisor's `on_failure` handler, which may restart, stop, or escalate.
+A bidirectional failure propagation relationship between two processes. When either linked task finishes abnormally (error, cancellation or panic), the runtime requests cancellation of the other. A normal exit only removes the link. A task that wants to hear about the exit instead of being cancelled uses the trapping form and receives an `ExitSignal`.
 
-Mapped to: Region parent-child relationship + `SupervisionDecision` in `src/supervision.rs`. Actor-level linking via `ActorContext.parent` and `SupervisorMessage::ChildFailed`.
+Status: Implemented. `Cx::link` and `Cx::link_trapping` in `src/link.rs`; `ExitPolicy` is chosen per link. Supervision is separate from linking: a supervisor owns its children through regions and decides on restarts itself.
 
 **Monitoring**
 A unidirectional observation of another process's lifecycle. Monitors receive a notification when the monitored process terminates but are not themselves affected by the termination. This is a lighter-weight alternative to linking.
 
-Status: Implemented. Mapped to `MonitorRef`, `DownNotification`, and deterministic `SystemMsg::Down` delivery.
+Status: Implemented. `Cx::monitor(&handle)` returns a `Monitor` whose `down` resolves with a `DownNotification`. A GenServer receives the same event as `SystemMsg::Down`.
 
 **Supervision Strategy**
 The policy a supervisor follows when a child fails:
@@ -103,28 +103,34 @@ Mapped to: `BackoffStrategy` enum in `src/supervision.rs`.
 ### Naming and Discovery
 
 **Registry**
-A capability-scoped naming service that maps names to process references. Registry entries are *lease obligations*: they must be explicitly released or they expire. No ambient global registry exists; registry access flows through `Cx` capabilities.
+A naming service that maps names to the tasks that hold them. Every entry is backed by a lease that its holder must resolve. No ambient global registry exists: code can look up or register a name only in a registry value it was given.
 
-Status: Planned (bd-3rpp8). Will use `ObligationToken` for lease semantics.
+Status: Implemented, in three forms:
+
+- `cx::TrackedNameRegistry` (`src/cx/tracked_registry.rs`) is the one to start with. Its leases are runtime obligations charged to the holder's region, and dropping a lease removes the name. See `docs/tracked_names.md`.
+- `cx::NameRegistry` (`src/cx/registry.rs`) is the table underneath, with collision policies, waiters and ownership watches. Its raw `NameLease` panics when dropped unresolved, the runtime does not account for it, and resolving it does not remove the name from the table.
+- `distributed::global_names::GlobalNameRegistry` (`src/distributed/global_names.rs`) shares names between nodes. See NG-1 for what it does not promise.
+
+A context can also carry a `RegistryHandle`, which child contexts inherit (`Cx::registry_handle()`). The handle is an opaque capability and has no lookup methods of its own.
 
 **Registry Lease**
-A time-bounded obligation granting a process the right to hold a name in the registry. When the lease expires or the process terminates, the name is automatically released. Lease renewal is explicit and budget-aware.
+The obligation that gives a task the right to hold a name. A local lease has no expiry time and needs no renewal: it lasts until the holder releases or aborts it. Only *waiting* for an occupied name can have a deadline (`TrackedNameRegistry::reserve_wait_until`, `NameCollisionPolicy::Wait`).
 
-Status: Planned. Maps to `Lease` obligation type in design bible section 8.
+Status: Implemented. `TrackedNameLease`, and `TrackedNamePermit` for a name that is reserved but not yet visible; `NameLease` and `NamePermit` are the raw equivalents. Under a managed supervisor bound with `CompiledSupervisor::bind_managed_with_registry`, the lease stays owned while a failed generation drains and is resolved before its replacement starts.
 
 ### Lifecycle and Shutdown
 
 **Shutdown Semantics**
 Spork processes shut down through Asupersync's cancellation protocol:
 
-1. **Cancel request**: `cx.cancel_requested` is set (or mailbox is closed)
-2. **Drain phase**: Actor processes remaining buffered messages (capped at mailbox capacity)
+1. **Stop or cancel request**: `stop()` seals the mailbox, or `cx.cancel_requested` is set
+2. **Drain phase**: After `stop()`, the actor processes the messages still buffered (capped at mailbox capacity). After a cancellation it drops them unprocessed
 3. **Stop hook**: Cleanup hook runs (finalizers, obligation discharge)
 4. **Completion**: Task completes with an `Outcome` (Ok/Err/Cancelled/Panicked)
 
 Region close ensures quiescence: all children must complete before the region reports closed.
 
-Mapped to: `run_actor_loop` phases in `src/actor.rs` lines 679-744, cancellation protocol in `src/types/cancel.rs`.
+Mapped to: `run_actor_loop` phases in `src/actor.rs`, cancellation protocol in `src/types/cancel.rs`.
 
 **GenServer init/terminate (Spork)**
 
@@ -133,10 +139,11 @@ GenServer lifecycle is OTP-style, with init/terminate semantics expressed throug
 
 1. **init**: `on_start(&Cx)` runs once before processing any messages.
 2. **loop**: calls/casts/info are processed sequentially.
-3. **stop requested**: cancellation requested or mailbox disconnected.
+3. **stop requested**: `stop()`, cancellation requested, or mailbox disconnected.
 4. **drain**: bounded drain of buffered mailbox entries.
    - Calls are *not* executed during drain; their reply obligations are aborted deterministically.
-   - Cast/info may still run during drain (bounded by mailbox capacity).
+   - Cast/info are processed after a graceful `stop()` (bounded by mailbox capacity), and dropped
+     unhandled when the server was cancelled or aborted.
 5. **terminate**: `on_stop(&Cx)` runs once after drain.
 
 **Budgets**
@@ -156,8 +163,8 @@ GenServer lifecycle is OTP-style, with init/terminate semantics expressed throug
 Mapped to: `run_gen_server_loop` phases in `src/gen_server.rs`.
 
 **Graceful Stop vs Abort**
-- `stop()`: Signals the actor to finish processing and exit. Currently identical to abort; future improvement will drain buffered messages before exiting.
-- `abort()`: Requests immediate cancellation. The actor exits at the next checkpoint, then drains and calls on_stop.
+- `stop()`: Seals the mailbox, so new sends fail at once. The actor processes the messages already buffered, calls `on_stop` and exits. A supervised actor that is waiting out a restart delay is not restarted, and its buffered messages are dropped.
+- `abort()`: Requests cancellation of the actor's task. The actor exits at its next cancellation checkpoint and calls `on_stop` before returning.
 
 Mapped to: `ActorHandle::stop()` and `ActorHandle::abort()` in `src/actor.rs`.
 
@@ -174,7 +181,7 @@ The ability to capture a concurrent execution trace and replay it deterministica
 Mapped to: Trace infrastructure in `src/observability/`, lab runtime replay in `src/lab/`.
 
 **Virtual Time**
-A logical clock that advances only when the scheduler explicitly ticks it. All timeouts, restart windows, backoff delays, and lease expirations use virtual time. No wall-clock dependencies in core Spork logic.
+A logical clock that advances only when the scheduler explicitly ticks it. All timeouts, restart windows, backoff delays, and deadlines for waiting on a name use virtual time. No wall-clock dependencies in core Spork logic.
 
 Mapped to: `TimerDriver` and `Time` type in `src/types/`.
 
@@ -215,16 +222,27 @@ When a race (or select, or timeout) completes, all losing branches must be cance
 
 All effects flow through explicit capabilities (`Cx`, `Scope`, `ActorContext`). There is no global registry, no static process table, no ambient scheduler access. Spork features (supervision, naming, monitoring) are capabilities obtained from the context.
 
-**For Spork**: `ActorContext` extends `Cx` with actor-specific capabilities (self_ref, parent, children). Registry access will be a capability obtained from the supervision context.
+**For Spork**: `ActorContext` extends `Cx` with actor-specific capabilities (self_ref, parent, children). A registry is a value that code must be given. An `AppSpec` or a registry-bound supervisor passes its `RegistryHandle` to the contexts of its children.
 
 ### INV-6: Supervision Decisions Are Monotone
 
-A supervision decision cannot downgrade severity:
-- `Outcome::Panicked` always results in `Stop` (panics are not restartable; they represent programming errors).
-- `Outcome::Err` may trigger `Restart` if budget allows.
-- `Outcome::Cancelled` triggers `Stop` (cancellation is an external directive, not a transient fault).
+A supervision decision never changes the outcome of a finished execution. A restart starts a fresh instance, and the failed instance's outcome stays in the trace.
 
-Mapped to: `Supervisor::on_failure` in `src/supervision.rs` lines 655-712.
+Which outcomes lead to a restart depends on the supervisor in use ("Stop" means that the child is not restarted):
+
+| Supervisor | `Ok` | `Err` | `Cancelled` | `Panicked` |
+|---|---|---|---|---|
+| Decision functions: `Supervisor::on_failure`, `CompiledSupervisor::restart_plan_for_failure` | Stop | `SupervisionStrategy` decides | Stop | Stop |
+| Managed supervisor, `ManagedRestartMode::Permanent` | Restart | Restart | Restart | Restart |
+| Managed supervisor, `ManagedRestartMode::Transient` | Stop | Restart | Stop | Restart |
+| Managed supervisor, `ManagedRestartMode::Temporary` | Stop | Stop | Stop | Stop |
+| Supervised actor (`Scope::spawn_supervised_actor`) | Stop | (actors have no typed error) | Stop | `SupervisionStrategy` decides |
+
+"Managed supervisor" means the running one: `CompiledSupervisor::bind_managed`, every tree under a `DynamicSupervisor`, and managed GenServers. Every restart is still limited by the restart window. Stopping the controller or cancelling its parent never restarts a child.
+
+A supervised actor can only fail by panicking, so its loop reports a panic to the decision function as `Err`. Choose `Stop` or `Temporary` for a child whose panic must stay final.
+
+Mapped to: `Supervisor::on_failure` and `ManagedRestartMode` in `src/supervision.rs`, the supervised actor loop in `src/actor.rs`.
 
 ### INV-6A: Outcome Mapping Tables (Spork)
 
@@ -245,8 +263,8 @@ modeled by spawning new executions (restarts), not by rewriting old outcomes.
 |---|---|---|
 | Task returns successfully | `Outcome::Ok(_)` | Normal completion. |
 | Task returns application error | `Outcome::Err(_)` | Potentially restartable (policy-dependent). |
-| Task is cancelled | `Outcome::Cancelled(reason)` | External directive; not restartable by default. |
-| Task panics | `Outcome::Panicked(payload)` | Programming error; never restartable. |
+| Task is cancelled | `Outcome::Cancelled(reason)` | External directive; only `ManagedRestartMode::Permanent` restarts it. |
+| Task panics | `Outcome::Panicked(payload)` | Whether it restarts depends on the supervisor (INV-6). |
 
 #### Mapping: `TaskHandle::join()` / `JoinError` -> Outcome
 
@@ -266,19 +284,22 @@ in lattice terms, use this mapping:
 | `Ok(reply)` (call) | `Outcome::Ok(reply)` | Normal reply delivery. |
 | `Err(CallError::Cancelled(r))` | `Outcome::Cancelled(r)` | Caller-side cancellation. |
 | `Err(CallError::ServerStopped)` | `Outcome::Err(CallError::ServerStopped)` | Deterministic stop signal; not a panic. |
-| `Err(CallError::NoReply)` | `Outcome::Panicked(_)` | Protocol violation. Treat as panicked severity (must be trace-visible). |
+| `Err(CallError::NoReply)` | `Outcome::Panicked(_)` | The server dropped the reply. Treat as panicked severity (must be trace-visible). |
 | `Ok(())` (cast) | `Outcome::Ok(())` | Cast enqueued/processed normally. |
 | `Err(CastError::Cancelled(r))` | `Outcome::Cancelled(r)` | Caller-side cancellation. |
 | `Err(CastError::ServerStopped)` | `Outcome::Err(CastError::ServerStopped)` | Server not running / mailbox disconnected. |
 | `Err(CastError::Full)` | `Outcome::Err(CastError::Full)` | Backpressure outcome; deterministic and explicit (never silent drop). |
 
-Note: `CallError::NoReply` is expected to be structurally prevented by reply-obligation linearity.
-If it occurs, treat it as a correctness violation at the panicked level and escalate.
+Note: a server drops a reply when its handler panics, and when a call is still queued while the
+server stops. The caller cannot tell from `NoReply` whether the request had an effect, so repeat
+only requests that are safe to run twice.
 
 #### Mapping: Supervision Decision -> Supervisor Outcome
 
 Supervisor decisions are actions; they do not rewrite the child's outcome. The supervisor's own
-`Outcome` depends on whether the failure was handled locally or escalated:
+`Outcome` depends on whether the failure was handled locally or escalated. This table describes the
+decision functions; a managed supervisor reports each child and its own outcome separately in its
+report:
 
 | Child Outcome | Local Decision | Supervisor Outcome | Notes |
 |---|---|---|---|
@@ -302,8 +323,9 @@ Severity monotonicity has two layers:
 
 2. Across supervision and restart (multiple executions over time):
 - A restart creates a fresh child instance; it does not "heal" the failed one.
-- Panics are never treated as restartable.
-- Cancellation is never treated as a transient error; default is stop and drain.
+- A panic stays recorded as a panic, whether or not the supervisor restarts the child (INV-6).
+- Cancellation is not a transient error. Only `ManagedRestartMode::Permanent` replaces a cancelled
+  child; everything else stops and drains it.
 - Any externally reported aggregate outcome (region close, supervisor join) must be computed as a
   monotone function over observed outcomes (e.g., max severity) plus explicit containment rules.
 
@@ -313,21 +335,23 @@ These are the minimum tests that should exist alongside the eventual code implem
 
 - `join_outcomes` is monotone and selects the worst outcome by `Severity`.
 - GenServer `call()` maps cancellation to `CallError::Cancelled` deterministically (no spurious `ServerStopped`).
-- GenServer `CallError::NoReply` never occurs in normal operation; if forced, it is trace-visible and treated as panicked severity.
-- Supervisor never restarts a `Panicked` child outcome.
-- Supervisor never treats `Cancelled` as restartable; it stops/drains deterministically.
+- GenServer `CallError::NoReply` occurs only when the server drops a reply (its handler panicked, or it stopped with the call still queued); it is trace-visible and treated as panicked severity.
+- The decision functions never restart a `Panicked` or `Cancelled` child outcome.
+- The managed supervisor restarts a `Panicked` child under `Permanent` and `Transient`, a `Cancelled` one only under `Permanent`, and neither under `Temporary`.
 - Restart does not mutate the prior child's outcome; traces show both the failure and the new instance start.
 - Any "containment" rule (child stop while supervisor remains `Ok`) is explicitly encoded in child specs and is deterministic under lab seeds.
 
 ### INV-7: Mailbox Drain Guarantee
 
-When an actor stops (normally or via cancellation), all messages that were successfully committed into the mailbox are processed during the drain phase before `on_stop` runs. The drain is bounded by mailbox capacity to prevent unbounded work during shutdown.
+When an actor stops gracefully, because of `stop()` or because every sender is gone, all messages that were successfully committed into the mailbox are processed during the drain phase before `on_stop` runs. The mailbox is sealed first, so its capacity bounds the drain.
 
-Mapped to: `run_actor_loop` drain phase in `src/actor.rs` lines 719-737.
+An abort or a region cancellation ends this guarantee: messages still buffered at that moment are dropped without being processed, and `on_stop` still runs. A sender that must know whether a message was handled needs a reply, for example a GenServer call.
+
+Mapped to: `run_actor_loop` drain phase in `src/actor.rs`.
 
 ### INV-8: Deterministic Under Lab Runtime
 
-All Spork constructs (supervision decisions, restart timing, backoff delays, registry lease expirations, message ordering) must be deterministic when executed under the lab runtime with a given seed. No wall-clock, no thread-local randomness, no HashMap iteration order dependencies in core paths.
+All Spork constructs (supervision decisions, restart timing, backoff delays, deadlines for waiting on a name, message ordering) must be deterministic when executed under the lab runtime with a given seed. No wall-clock, no thread-local randomness, no HashMap iteration order dependencies in core paths.
 
 ---
 
@@ -335,9 +359,9 @@ All Spork constructs (supervision decisions, restart timing, backoff delays, reg
 
 These are explicitly out of scope for the initial SPORK release. They may be addressed in future versions.
 
-### NG-1: Distributed Registry
+### NG-1: One Guaranteed Owner per Name Across Nodes
 
-v1 provides only a local, in-process registry. Distributed naming (across machines/processes) requires consensus protocols and partition handling that are out of scope. The registry API is designed to be *extensible* to distributed backends, but v1 ships with local-only.
+`distributed::global_names::GlobalNameRegistry` shares names between the nodes of an explicitly provisioned cluster, but it has no quorum. A lookup returns what the local node has observed. Both sides of a partition can hold the same name, and there is no bound on how long the nodes take to agree. A registry that guarantees a single owner needs a consensus protocol and is out of scope.
 
 ### NG-2: Hot Code Reload
 
@@ -345,19 +369,21 @@ Erlang's ability to upgrade running code (hot code swap) is not supported. Actor
 
 ### NG-3: Distribution Transparency
 
-Spork does not pretend that remote actors behave identically to local ones. Remote communication uses the explicit `remote::invoke` API with leases and idempotency keys (Asupersync tier 4). Message passing to remote actors is not transparently proxied through local mailboxes.
+Spork does not pretend that remote actors behave identically to local ones. Remote work uses an explicit API: `remote::spawn_remote`, or `remote::spawn_remote_typed` for typed inputs and results, with leases and idempotency keys (Asupersync tier 4). Message passing to remote actors is not transparently proxied through local mailboxes.
 
-### NG-4: Distributed Process Groups / Cluster pg Module
+### NG-4: Cluster-Wide Process Groups
 
-Spork now includes a node-local `spork::process_group` value layer for validated group names, deterministic member snapshots, membership-event cursors, and broadcast accounting. Cluster-wide `pg` behavior and runtime delivery across nodes remain out of scope for v1.
+`spork::process_group::ManagedProcessGroup` is a live process group on one node: an owned region monitors the members, and `broadcast` sends to each member through its bounded mailbox and reports the result per recipient. It is not an atomic multicast. Membership and delivery across nodes, as in Erlang's `pg`, are out of scope.
 
-### NG-5: Dynamic Supervision (add_child at runtime)
+### NG-5: Changing the Children of a Compiled Supervisor
 
-v1 supervisors have a fixed set of children defined at startup. Dynamic child management (adding/removing children to a running supervisor) requires careful handling of restart ordering and is deferred to v2.
+The children of a `CompiledSupervisor` are fixed when it is compiled, because its start and restart order is computed from them.
 
-### NG-6: Application / Release Structure
+Children can still be added at runtime with a `DynamicSupervisor` (`Cx::open_dynamic_supervisor`). It starts and stops named supervision trees that restart independently of each other. See `docs/dynamic_supervision.md` and `docs/dynamic_supervisor_service.md`.
 
-Erlang's OTP application and release concepts (bundling multiple supervision trees into deployable units with ordered startup/shutdown) are not in v1. Spork provides the building blocks (supervisors, registries) but not the packaging layer.
+### NG-6: Release Structure
+
+One application is covered: `AppSpec` names a supervision tree, compiles it and starts and stops it as a unit. Erlang's release concept, which bundles several applications into one deployable unit and starts them in dependency order, is out of scope.
 
 ### NG-7: sys / Debug Protocol
 
@@ -375,18 +401,23 @@ Spork is not wire-compatible with Erlang/BEAM. It does not implement Erlang's di
 |-------------|-------------------------------|--------|
 | Process | Region-owned task (TaskRecord) | Implemented |
 | Mailbox | Bounded MPSC with two-phase send | Implemented |
-| `gen_server` | `Actor` trait + GenServer wrapper | Actor: implemented, GenServer: planned |
-| `handle_call` | GenServer call handler + reply obligation | Planned |
-| `handle_cast` | GenServer cast handler (no reply) | Planned |
-| `handle_info` | Out-of-band message handling | Planned |
-| Supervisor | `Supervisor` + `SupervisionStrategy` | Implemented |
+| `gen_server` | `GenServer` trait (`src/gen_server.rs`) | Implemented |
+| `handle_call` | `GenServer::handle_call` + reply obligation | Implemented |
+| `handle_cast` | `GenServer::handle_cast` (no reply) | Implemented |
+| `handle_info` | `GenServer::handle_info` with `SystemMsg` | Implemented |
+| Supervisor | `SupervisorBuilder` + `CompiledSupervisor::bind_managed` | Implemented |
+| `supervisor:start_child/2` | `DynamicSupervisor::start_child` | Implemented (see NG-5) |
 | `one_for_one` | `RestartPolicy::OneForOne` | Implemented |
 | `one_for_all` | `RestartPolicy::OneForAll` | Implemented |
 | `rest_for_one` | `RestartPolicy::RestForOne` | Implemented |
-| Link | Region parent-child + cancel propagation | Implemented (structural) |
-| Monitor | Watch-style lifecycle observation | Planned |
-| Registry | Capability-scoped naming with lease obligations | Planned |
-| Application | (Not in v1 - see NG-6) | Out of scope |
+| Link | `Cx::link`, `Cx::link_trapping` | Implemented |
+| Monitor | `Cx::monitor` + `DownNotification` | Implemented |
+| Registry | `TrackedNameRegistry` with lease obligations | Implemented |
+| `global` | `GlobalNameRegistry`: observed names, no single owner guaranteed | Partial (see NG-1) |
+| `pg` | `ManagedProcessGroup`, on one node | Partial (see NG-4) |
+| `gen_event` | `spork::event_manager::EventManager` | Implemented |
+| Application | `AppSpec` + `CompiledApp` + `AppHandle` | Implemented |
+| Release | (Not supported - see NG-6) | Out of scope |
 | `sys` debug | Trace infrastructure via Cx | Partial |
 | Hot code swap | (Not supported - see NG-2) | Out of scope |
 
@@ -406,54 +437,60 @@ Spork is not wire-compatible with Erlang/BEAM. It does not implement Erlang's di
 
 6. **Two-phase mailbox sends**: Erlang's `!` is fire-and-forget. Spork's mailbox uses reserve/commit, making sends cancel-safe and backpressure-aware.
 
-7. **Supervision is monotone**: Erlang can restart after any crash. Spork distinguishes panics (always stop) from errors (restartable), enforcing severity monotonicity.
+7. **Outcomes are four-valued**: Erlang sees one kind of crash. Spork keeps error, cancellation and panic apart, records which one ended each instance, and lets the restart mode treat them differently (INV-6).
 
 ---
 
 ## 6. Public API Surface Map (Spork)
 
-This section defines the **intended public module layout** for the SPORK layer and the
-**capability contracts** that prevent ambient authority and preserve lab determinism.
+This section maps the public modules of the SPORK layer and the **capability contracts** that
+prevent ambient authority and preserve lab determinism.
 
-Status: planned (bd-24wd7). This is the API shape that downstream work (Supervisor builder,
-GenServer, Registry, Link/Monitor, Crash artifacts, Lab harness) should converge on.
+### 6.1 Modules
 
-### 6.1 Modules (Planned)
+`asupersync::spork` collects the types of this layer. Most submodules re-export types that live
+elsewhere in the crate, so both paths name the same type:
 
-Spork lives under a single module root:
+| Module | Contents | Source |
+|--------|----------|--------|
+| `spork::prelude` | the types that a typical supervised application needs | `src/spork.rs` |
+| `spork::app` | `AppSpec`, `CompiledApp`, `AppHandle`, `StoppedApp` | `src/app.rs` |
+| `spork::supervisor` | `SupervisorBuilder`, `ChildSpec`, `CompiledSupervisor`, restart and escalation policies | `src/supervision.rs` |
+| `spork::gen_server` | `GenServer`, `GenServerHandle`, `GenServerRef`, `Reply`, `SystemMsg` | `src/gen_server.rs` |
+| `spork::registry` | `NameRegistry`, `NameLease`, collision policies, ownership watches | `src/cx/registry.rs` |
+| `spork::process_group` | `ManagedProcessGroup`, plus group names, member snapshots, event cursors and broadcast accounting as plain values | `src/spork.rs`, `src/spork/managed_process_group.rs` |
+| `spork::event_manager` | `EventManager`, `EventEmitter`: bounded event fan-out with one supervised task per handler | `src/spork/event_manager.rs` |
+| `spork::monitor` | `MonitorRef`, `DownNotification`, `DownReason` | `src/monitor.rs` |
+| `spork::link` | `LinkRef`, `ExitPolicy`, `ExitSignal` | `src/link.rs` |
+| `spork::crash` | crash packs and their writers | `src/trace/crashpack.rs` |
+| `spork::error` | `SporkError` and its severity | `src/spork.rs` |
 
-- `asupersync::spork` (feature-gated; see 6.2)
+These parts of the layer are reached outside `spork`:
 
-Submodules and responsibilities:
+| Entry point | Contents | Source |
+|-------------|----------|--------|
+| `cx::TrackedNameRegistry` | names with runtime-accounted leases | `src/cx/tracked_registry.rs` |
+| `CompiledSupervisor::bind_managed`, `ManagedRestartMode` | the running supervisor | `src/supervision.rs` |
+| `Cx::open_dynamic_supervisor` | supervision trees added at runtime | `src/cx/dynamic_supervisor.rs` |
+| `Cx::spawn_managed_gen_server` | a GenServer that is replaced after a failure | `src/gen_server.rs` |
+| `Cx::monitor`, `Cx::link` | live monitors and links | `src/monitor.rs`, `src/link.rs` |
+| `distributed::global_names::GlobalNameRegistry` | names shared between nodes | `src/distributed/global_names.rs` |
 
-| Module | Responsibility | Maps To / Builds On |
-|--------|----------------|---------------------|
-| `spork::genserver` | `GenServer` trait, `call/cast`, reply-obligation linearity, budget-driven timeouts | `actor`, `channel`, `obligation`, `types::{Budget, Outcome}` |
-| `spork::supervisor` | `Supervisor` builder + `ChildSpec`, compiled topology over regions, deterministic restart semantics | `supervision`, `cx::{Scope, Cx}`, `runtime::RuntimeState` |
-| `spork::registry` | capability-scoped naming, name ownership as lease obligations, deterministic collision semantics | `obligation`, `types::{Time, Budget}`, planned in bd-3rpp8 |
-| `spork::process_group` | node-local group names, deterministic member snapshots, event cursors, and broadcast accounting | `remote::NodeId`, `types::{TaskId, Time}`, `monitor::DownReason` |
-| `spork::link` | linking/monitoring, down events, deterministic ordering contracts | `supervision` + planned monitor/Down delivery |
-| `spork::crash` | deterministic crash packs, canonical traces, replay hooks | `trace`, `lab`, `record` (internal) |
-| `spork::lab` | app harness + conformance suites (seed-sweep, DPOR, oracles) | `lab::{LabRuntime, LabConfig}`, `trace` |
+For deterministic tests, use `LabRuntime` (`src/lab/`) directly. There is no `spork::lab` module.
 
 Design constraints:
 - No new executors/runtimes inside Spork. Spork is strictly an API layer over asupersync.
 - Spork may expose new **types**, but effects must still flow through `Cx` or explicit handles.
 
-### 6.2 Cargo Feature Gating (Planned)
+### 6.2 Cargo Features
 
-Spork should not be on the hot path for users who only want the runtime kernel. The intended
-feature map is:
+Spork has no feature of its own. The module is compiled with `full-runtime`, which the default
+feature `service-protocols` enables. A build with `default-features = false` gets it by enabling
+`full-runtime`.
 
-| Feature | Enables | Notes |
-|---------|---------|-------|
-| `spork` | `pub mod spork` | Default-off (proposed). No new executor deps; pure library code. |
-| `spork-lab` | `spork::lab` helpers and conformance scaffolding | May depend on `lab` internals; remains deterministic. |
-| `spork-crash` | `spork::crash` crash pack writers + golden tests | Should reuse existing `trace` canonicalization. |
-
-Non-goals for feature gating:
-- Spork features MUST NOT introduce ambient singletons (global registry, global process table).
-- Spork features MUST NOT require wall-clock time for semantics (lab uses virtual time).
+Constraints on future changes:
+- Spork MUST NOT introduce ambient singletons (global registry, global process table).
+- Spork MUST NOT require wall-clock time for semantics (lab uses virtual time).
 
 ### 6.3 Capability Contracts
 
@@ -461,20 +498,19 @@ Spork APIs must be capability-driven. Any API that can cause effects must requir
 - a `Cx<Caps>` where `Caps` includes the needed effect bits, or
 - an explicit handle/capability object obtained from `Cx` or a region-local constructor.
 
-**Base effect bits** (implemented today): `spawn`, `time`, `random`, `io`, `remote`
-(`src/cx/cap.rs`). Spork adds *domain* capabilities (GenServer/Supervisor/Registry/Link/Crash/Lab)
-that are derived from these base effects and region ownership.
+**Effect bits**: `spawn`, `time`, `random`, `io`, `remote` (`src/cx/cap.rs`). Spork adds no effect
+bits of its own. Authority over a part of this layer is held as a value instead:
 
-Capability shape (planned):
+| Authority | Held As | Acquired From | Lifetime / Ownership | Determinism Contract |
+|-----------|---------|---------------|----------------------|----------------------|
+| Talk to a server | `GenServerRef`, `GenServerHandle` | the call that spawned it | the server ends with its region | mailbox order is FIFO; shutdown messages follow `SYS-ORDER` |
+| Run children | `ManagedSupervisorHandle`, `DynamicSupervisor` | `Cx` | region-scoped; the compiled topology fixes the order | restart windows and backoff use runtime time, virtual in the lab |
+| Use names | `TrackedNameRegistry` or `NameRegistry` value | passed explicitly (no global singleton) | a tracked lease belongs to the holder's region | deterministic collision rules; no HashMap iteration order dependence |
+| Observe or link a task | `Monitor`, `Link` | `Cx::monitor`, `Cx::link` | end with the watching task | batches sorted by an explicit key |
+| Write crash packs | `CrashPackWriter` | constructed by the caller | owned by the caller | identical content for the same seed and trace |
 
-| Capability | Acquire From | Lifetime / Ownership | Determinism Contract |
-|------------|--------------|----------------------|----------------------|
-| `GenServerCap` | `Cx` (or a `SporkCx` wrapper) with `spawn + time` | Region-scoped; cannot outlive owning region | timeouts/backoff use `Time`/timer driver; no wall-clock; mailbox ordering tie-breaks are stable |
-| `SupervisorCap` | `Scope` / region builder (`Scope::spork_supervisor(...)`) | Region-scoped; compiled topology determines region tree | restarts use lab time; decisions are trace-visible; no global restarter state |
-| `RegistryCap` | `Cx`-derived handle, stored explicitly (no global singleton) | Lease obligation ties ownership to region/task; name release on close | deterministic collision rules; no HashMap iteration order dependence |
-| `LinkCap` | `Cx`-derived handle | link state owned by region/supervisor; cleaned on close | Down delivery ordering is stable (explicit tie-break key) |
-| `CrashCap` | `Cx`-derived handle (requires trace buffer) | scoped to runtime/lab harness; writes deterministic artifacts | crash packs are stable across same seed + trace equivalence canonicalization |
-| `LabCap` | `LabRuntime` / harness entrypoint | test-only orchestration; not for production execution paths | schedule is seed-driven and replayable; oracles are deterministic |
+`RegistryCap` and `RegistryHandle` only carry a registry through `Cx` to child contexts. They
+have no operations.
 
 Notes:
 - `Cx` is clonable and shared; *authority* is type-level (capability set), and *ownership* is

@@ -502,6 +502,14 @@ decision(outcome) =
 **Invariant**: Restart creates a *new* child instance; the old instance's
 outcome is an immutable trace fact.
 
+**Scope**: the first two invariants describe `Supervisor::on_failure` and
+`CompiledSupervisor::restart_plan_for_failure`. The running supervisor
+(`CompiledSupervisor::bind_managed`) follows `ManagedRestartMode` instead:
+`Permanent` and `Transient` restart a panicked child, and `Permanent` restarts
+a cancelled one. A supervised actor reports its panic to `on_failure` as `Err`.
+The table in INV-6 of `docs/spork_glossary_invariants.md` compares them. The
+third invariant holds for all of them.
+
 ---
 
 ## S5. Registry Transition Rules
@@ -759,6 +767,8 @@ Every call obligation must reach a terminal state:
     decision(sup, child, outcome) ≠ Restart
 ```
 
+This covers the decision functions only; see the scope note in S4.4.
+
 ### SINV-3: Registry Lease Resolution on Region Close
 
 ```
@@ -766,6 +776,10 @@ Every call obligation must reach a terminal state:
   R[r].state = Closed(_) ∧ REG[name].region = r →
     O[REG[name].lease].state ∈ {Committed, Aborted}
 ```
+
+The runtime accounts for the leases of a `TrackedNameRegistry`. A raw
+`NameLease` is not in its obligation table: dropping one unresolved panics
+instead.
 
 ### SINV-4: Deterministic System Message Ordering
 
@@ -863,7 +877,7 @@ four construct families:
 | Construct | Key Rules | Invariants |
 |-----------|-----------|------------|
 | GenServer | Call/Cast/Reply with obligation linearity | SINV-1: reply obligations always resolved |
-| Supervisor | Restart planning with severity monotonicity | SINV-2: panics/cancellations never restart |
+| Supervisor | Restart planning with severity monotonicity | SINV-2: the decision functions never restart panics/cancellations |
 | Registry | Name leases tied to region lifetime | SINV-3: leases resolved on region close |
 | Monitor/Link | Deterministic notification ordering | SINV-4: stable sort by (vt, kind, subject) |
 
