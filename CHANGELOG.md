@@ -90,6 +90,12 @@ artifacts.
     receiver that waits for a sender over QUIC now answers packets of an
     unknown version with Version Negotiation (RFC 9000 section 6); it used to
     discard them.
+  - **Clients of other QUIC versions (`asupersync-bi2462.255`)**:
+    `ManagedQuicEndpoint` and `NativeH3Listener` answer them with Version
+    Negotiation. Packets of QUIC version 2 and packets with a connection ID of
+    more than 20 bytes got no answer before, so such a client waited for its
+    timeout. `encode_version_negotiation`, which is in no release yet, takes
+    the IDs as bytes and returns an error for more than 255.
   - The nine `phase1.*` scenarios of `asupersync lab differential` now run one
     program on the lab runtime and on live runtimes with 1, 2 and 8 workers, and
     hold both sides to a contract. Eight of them compared constants with copies

@@ -30,7 +30,9 @@ use std::time::Instant;
 #[cfg(feature = "tls")]
 use super::handshake_driver::{HandshakeLevel, QuicHandshakeDriver};
 #[cfg(feature = "tls")]
-use crate::net::quic_core::{LongPacketType, ProtectedHeaderPrefix};
+use crate::net::quic_core::{
+    LongPacketType, ProtectedHeaderPrefix, long_header_invariants, version_negotiation_answer,
+};
 
 #[cfg(feature = "tls")]
 const ACCEPT_PTO: std::time::Duration = std::time::Duration::from_millis(1500);
@@ -1363,15 +1365,9 @@ impl ManagedQuicEndpoint {
         });
     }
 
-    /// Answer an unsupported-version long-header datagram with a stateless
-    /// RFC 9000 §6 Version Negotiation packet advertising QUIC v1 (`1`).
+    /// Queue a stateless Version Negotiation packet (RFC 9000 §6), unless the send queue is full.
     #[cfg(feature = "tls")]
-    fn queue_version_negotiation(
-        &mut self,
-        client_scid: ConnectionId,
-        client_dcid: ConnectionId,
-        peer: SocketAddr,
-    ) {
+    fn queue_version_negotiation(&mut self, client_dcid: &[u8], data: Vec<u8>, peer: SocketAddr) {
         if self.pending_outgoing.len()
             >= self
                 .config
@@ -1380,15 +1376,9 @@ impl ManagedQuicEndpoint {
         {
             return;
         }
-        let mut data = Vec::with_capacity(16 + client_scid.len() + client_dcid.len());
-        crate::net::quic_core::encode_version_negotiation(
-            client_scid,
-            client_dcid,
-            &[1],
-            &mut data,
-        );
         self.pending_outgoing.push_back(RoutedOutgoingPacket {
-            connection_id: client_dcid,
+            // An ID that is too long for version 1 belongs to no connection here.
+            connection_id: ConnectionId::new(client_dcid).unwrap_or_default(),
             packet: OutgoingPacket {
                 dst_addr: peer,
                 data,
@@ -1633,6 +1623,18 @@ impl ManagedQuicEndpoint {
         if self.authenticated_server.is_none() {
             return Ok(false);
         }
+        // Every connection here speaks version 1, so a packet of another version belongs to none.
+        // Its other fields, such as the packet type, cannot be read.
+        if let Some((version, client_dcid, _)) = long_header_invariants(&packet.data)
+            && version != 1
+        {
+            if packet.data.len() <= self.config.udp_config.max_packet_size
+                && let Some(answer) = version_negotiation_answer(&packet.data)
+            {
+                self.queue_version_negotiation(client_dcid, answer, packet.src_addr);
+            }
+            return Ok(true);
+        }
         let Ok(ProtectedHeaderPrefix::Long(header)) =
             ProtectedHeaderPrefix::decode(&packet.data, 0)
         else {
@@ -1652,17 +1654,6 @@ impl ManagedQuicEndpoint {
             return Ok(false);
         }
         self.prune_authenticated_initial_routes();
-        if header.version != 1 {
-            // RFC 9000 §6: reply statelessly with Version Negotiation for any
-            // unsupported non-zero version carrying a valid >=1200-byte Initial.
-            if header.version != 0
-                && packet.data.len() >= ACCEPT_MIN_INITIAL_BYTES
-                && packet.data.len() <= self.config.udp_config.max_packet_size
-            {
-                self.queue_version_negotiation(header.src_cid, header.dst_cid, packet.src_addr);
-            }
-            return Ok(true);
-        }
         if header.dst_cid.len() < 8
             || packet.data.len() < ACCEPT_MIN_INITIAL_BYTES
             || packet.data.len() > self.config.udp_config.max_packet_size

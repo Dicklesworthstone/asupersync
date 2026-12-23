@@ -140,7 +140,7 @@ struct Served {
 /// Answers QUIC packets like a server that speaks only version 1, `delay` after their arrival.
 /// Every `lose`-th packet disappears before the server sees it.
 fn version_1_server(delay: Duration, lose: Option<u32>) -> (SocketAddr, impl FnOnce() -> Served) {
-    use crate::net::quic_core::{ConnectionId, encode_version_negotiation};
+    use crate::net::quic_core::encode_version_negotiation;
 
     let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind server");
     socket
@@ -163,10 +163,10 @@ fn version_1_server(delay: Duration, lose: Option<u32>) -> (SocketAddr, impl FnO
                 arrivals += 1;
                 if lose.is_none_or(|every| arrivals % every != 0) {
                     served.received += 1;
-                    let ids = |from: usize| ConnectionId::new(&buffer[from..from + 8]).unwrap();
+                    let ids = |from: usize| &buffer[from..from + 8];
                     assert_eq!((len, buffer[5], buffer[14]), (1200, 8, 8));
                     let mut answer = Vec::new();
-                    encode_version_negotiation(ids(15), ids(6), &[1], &mut answer);
+                    encode_version_negotiation(ids(15), ids(6), &[1], &mut answer).unwrap();
                     waiting.push_back((Instant::now(), client, answer));
                 }
             }
@@ -345,7 +345,7 @@ fn a_tcp_probe_measures_no_loss_and_asks_only_named_servers() {
 
 #[test]
 fn a_probe_accepts_only_its_own_answers() {
-    use crate::net::quic_core::{ConnectionId, encode_version_negotiation};
+    use crate::net::quic_core::encode_version_negotiation;
 
     let cx = Cx::for_testing();
     let probe = QuicProbe::new(&cx);
@@ -359,17 +359,16 @@ fn a_probe_accepts_only_its_own_answers() {
     assert_eq!(probe.version & 0x0f0f_0f0f, 0x0a0a_0a0a);
     assert_eq!(packet[1..5], probe.version.to_be_bytes());
 
-    let id = |bytes: &[u8]| ConnectionId::new(bytes).unwrap();
-    let answer = |to: ConnectionId, from: ConnectionId| {
+    let answer = |to: &[u8], from: &[u8]| {
         let mut answer = Vec::new();
-        encode_version_negotiation(to, from, &[1], &mut answer);
+        encode_version_negotiation(to, from, &[1], &mut answer).unwrap();
         probe.answered_by(&answer)
     };
-    let (sent_to, sent_from) = (id(&packet[6..14]), id(&packet[15..23]));
+    let (sent_to, sent_from) = (&packet[6..14], &packet[15..23]);
     assert_eq!(answer(sent_from, sent_to), Some(3));
     assert_eq!(answer(sent_to, sent_from), None);
-    assert_eq!(answer(id(&[0; 8]), sent_to), None);
-    assert_eq!(answer(id(&[]), sent_to), None);
+    assert_eq!(answer(&[0; 8], sent_to), None);
+    assert_eq!(answer(&[], sent_to), None);
     assert_eq!(probe.answered_by(&packet), None);
     assert_eq!(probe.answered_by(&[]), None);
 }

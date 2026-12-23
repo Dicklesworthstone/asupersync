@@ -82,7 +82,7 @@ use crate::net::atp::transport_common::{
     hash_file_streaming, hex_encode,
 };
 use crate::net::atp::transport_rq::erase_send;
-use crate::net::quic_core::{ConnectionId, encode_version_negotiation};
+use crate::net::quic_core::{ConnectionId, version_negotiation_answer};
 use crate::net::quic_native::handshake_driver::{
     ATP_QUIC_ALPN, HandshakeLevel, QuicHandshakeDriver, client_handshake_over_udp,
     is_stale_handshake_packet_error, is_unauthenticated_handshake_packet_error,
@@ -7118,32 +7118,6 @@ impl EarlyOneRttStash {
         self.packets.push(packet);
         true
     }
-}
-
-/// The Version Negotiation packet that answers a datagram of a version other than 1 (RFC 9000
-/// section 6.1). It needs no state. Shorter datagrams than 1,200 bytes get none, so the answer is
-/// always much smaller than the question.
-fn version_negotiation_answer(data: &[u8]) -> Option<Vec<u8>> {
-    if data.len() < 1200 || !is_long_header(data) {
-        return None;
-    }
-    // The fields that every version has in the same place (RFC 8999 section 5.1).
-    let (version, ids) = data.get(1..)?.split_first_chunk::<4>()?;
-    if matches!(u32::from_be_bytes(*version), 0 | 1) {
-        return None;
-    }
-    let (&dst_len, ids) = ids.split_first()?;
-    let (dst_cid, ids) = ids.split_at_checked(usize::from(dst_len))?;
-    let (&src_len, ids) = ids.split_first()?;
-    let src_cid = ids.get(..usize::from(src_len))?;
-    let mut answer = Vec::with_capacity(64);
-    encode_version_negotiation(
-        ConnectionId::new(src_cid).ok()?,
-        ConnectionId::new(dst_cid).ok()?,
-        &[1],
-        &mut answer,
-    );
-    Some(answer)
 }
 
 /// Accept one QUIC client on a bound server `endpoint`: run the real TLS-1.3

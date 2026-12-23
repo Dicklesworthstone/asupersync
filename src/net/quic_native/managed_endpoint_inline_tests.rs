@@ -2279,12 +2279,9 @@ mod authenticated_accept_tests {
             *corrupt.data.last_mut().unwrap() ^= 1;
             let mut undersized = packet.clone();
             undersized.data.truncate(1199);
-            let mut wrong_version = packet.clone();
-            wrong_version.data[1..5].copy_from_slice(&2u32.to_be_bytes());
             for invalid in [
                 corrupt,
                 undersized,
-                wrong_version,
                 initial_packet(peer, ConnectionId::new(&[0xe2; 4]).unwrap(), now),
             ] {
                 assert!(
@@ -2365,6 +2362,77 @@ mod authenticated_accept_tests {
             );
             endpoint.shutdown(&cx).await.unwrap();
             assert_eq!(timer.pending_count(), 0);
+        }));
+    }
+
+    #[test]
+    fn a_packet_of_another_version_gets_one_version_negotiation_and_no_state() {
+        let runtime = crate::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(runtime.handle().spawn(async {
+            let (cx, _, _, mut endpoint, peer, existing) =
+                selection_fixture(&Cx::current().unwrap()).await;
+            endpoint.remove_connection(&cx, existing).unwrap();
+            endpoint.config.is_server = true;
+            let peer = peer.local_addr().unwrap();
+            endpoint
+                .configure_authenticated_server(
+                    &cx,
+                    server_policy(None),
+                    vec![0x00, 1, 9, 0x0f, 1, 8],
+                    b"atp/1",
+                )
+                .unwrap();
+            let now = endpoint.timer_scheduler.now(&cx).unwrap();
+            let packet = |first: u8, version: u32, dst_len: u8, len: usize| {
+                let mut data = vec![first];
+                data.extend_from_slice(&version.to_be_bytes());
+                data.push(dst_len);
+                data.resize(data.len() + usize::from(dst_len), 0xd5);
+                data.extend_from_slice(&[4, 0x5c, 0x5c, 0x5c, 0x5c]);
+                data.resize(len, 0);
+                ReceivedPacket {
+                    src_addr: peer,
+                    data,
+                    receive_time: now,
+                    transmit_time: None,
+                }
+            };
+            let too_long = endpoint.config.udp_config.max_packet_size + 1;
+            // First byte 0xd0: a version 2 Initial has the type bits 01 (RFC 9369 section 3.2).
+            for (first, version, dst_len, len, answered) in [
+                (0xd0, 0x6b33_43cf, 8, 1200, true),
+                (0xc0, 0x6b33_43cf, 21, 1200, true),
+                (0xc0, 2, 8, 1200, true),
+                (0xd0, 0x6b33_43cf, 8, 1199, false),
+                (0xd0, 0x6b33_43cf, 8, too_long, false),
+                (0xc0, 0, 8, 1200, false),
+            ] {
+                let packet = packet(first, version, dst_len, len);
+                assert!(
+                    endpoint
+                        .try_automatic_authenticated_accept(&cx, &packet)
+                        .unwrap(),
+                    "version {version:#x} with an ID of {dst_len} bytes went on to the router"
+                );
+                assert!(endpoint.pending_authenticated_accept.is_empty());
+                assert!(endpoint.authenticated_accept_result.is_empty());
+                assert_eq!(endpoint.connection_stats().active_connections, 0);
+                let sent = endpoint.pending_outgoing.pop_front();
+                assert!(endpoint.pending_outgoing.is_empty());
+                let Some(sent) = sent else {
+                    assert!(!answered, "no answer to {version:#x}, {dst_len}, {len}");
+                    continue;
+                };
+                assert!(answered, "an answer to {version:#x}, {dst_len}, {len}");
+                assert_eq!(sent.packet.dst_addr, peer);
+                let (version, dst_cid, src_cid) =
+                    long_header_invariants(&sent.packet.data).unwrap();
+                assert_eq!((version, dst_cid), (0, &[0x5c; 4][..]));
+                assert_eq!(src_cid, vec![0xd5; usize::from(dst_len)]);
+            }
+            endpoint.shutdown(&cx).await.unwrap();
         }));
     }
 

@@ -311,22 +311,79 @@ pub struct VersionNegotiationHeader {
 }
 
 /// Encode a stateless RFC 9000 §17.2.1 Version Negotiation packet.
+///
+/// `dst_cid` and `src_cid` are the source and destination connection ID of the packet that is
+/// answered. Other versions of QUIC may use up to 255 bytes for them (RFC 8999 §5.1), which a
+/// [`ConnectionId`] cannot hold.
+///
+/// # Errors
+///
+/// [`QuicCoreError::InvalidConnectionIdLength`] for an ID of more than 255 bytes and
+/// [`QuicCoreError::InvalidHeader`] for an empty list of versions. `out` is unchanged then.
 pub fn encode_version_negotiation(
-    dst_cid: ConnectionId,
-    src_cid: ConnectionId,
+    dst_cid: &[u8],
+    src_cid: &[u8],
     supported_versions: &[u32],
     out: &mut Vec<u8>,
-) {
+) -> Result<(), QuicCoreError> {
+    let id_len = |id: &[u8]| {
+        u8::try_from(id.len()).map_err(|_| QuicCoreError::InvalidConnectionIdLength(id.len()))
+    };
+    let (dst_len, src_len) = (id_len(dst_cid)?, id_len(src_cid)?);
+    if supported_versions.is_empty() {
+        return Err(QuicCoreError::InvalidHeader(
+            "version negotiation needs at least one version",
+        ));
+    }
     // Form bit = 1, fixed bit = 1 (RFC 9000 §17.2.1 allows arbitrary unused bits).
     out.push(0xc0);
     out.extend_from_slice(&0u32.to_be_bytes());
-    out.push(dst_cid.len() as u8);
-    out.extend_from_slice(dst_cid.as_bytes());
-    out.push(src_cid.len() as u8);
-    out.extend_from_slice(src_cid.as_bytes());
+    out.push(dst_len);
+    out.extend_from_slice(dst_cid);
+    out.push(src_len);
+    out.extend_from_slice(src_cid);
     for version in supported_versions {
         out.extend_from_slice(&version.to_be_bytes());
     }
+    Ok(())
+}
+
+/// Version, destination and source connection ID of a long header. These are the only fields that
+/// every version of QUIC has in the same place (RFC 8999 §5.1), so nothing else may be read
+/// before the version is known.
+#[cfg(any(feature = "tls", test))]
+pub(crate) fn long_header_invariants(packet: &[u8]) -> Option<(u32, &[u8], &[u8])> {
+    let (first, rest) = packet.split_first()?;
+    if first & 0x80 == 0 {
+        return None;
+    }
+    let (version, ids) = rest.split_first_chunk::<4>()?;
+    let (&dst_len, ids) = ids.split_first()?;
+    let (dst_cid, ids) = ids.split_at_checked(usize::from(dst_len))?;
+    let (&src_len, ids) = ids.split_first()?;
+    let src_cid = ids.get(..usize::from(src_len))?;
+    Some((u32::from_be_bytes(*version), dst_cid, src_cid))
+}
+
+/// What a server that speaks only QUIC version 1 answers to a packet of another version
+/// (RFC 9000 §6.1). Nothing for version 0, which is itself such an answer, and nothing for less
+/// than 1,200 bytes. The answer has at most 525 bytes, so it never amplifies.
+#[cfg(any(feature = "tls", test))]
+pub(crate) fn version_negotiation_answer(packet: &[u8]) -> Option<Vec<u8>> {
+    let (version, dst_cid, src_cid) = long_header_invariants(packet)?;
+    if packet.len() < 1200 || matches!(version, 0 | 1) {
+        return None;
+    }
+    // A reserved version keeps clients used to unknown entries (RFC 9000 §6.3). It must not be
+    // the version of the client, which would then ignore the answer (§6.2).
+    let reserved = if version == 0x1a2a_3a4a {
+        0x5a6a_7a8a
+    } else {
+        0x1a2a_3a4a
+    };
+    let mut answer = Vec::with_capacity(15 + dst_cid.len() + src_cid.len());
+    encode_version_negotiation(src_cid, dst_cid, &[1, reserved], &mut answer).ok()?;
+    Some(answer)
 }
 
 /// The part of a still-protected QUIC packet header that a receiver may read

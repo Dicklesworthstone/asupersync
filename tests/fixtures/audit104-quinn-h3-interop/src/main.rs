@@ -1037,31 +1037,42 @@ async fn case_quic_version_negotiation_both_directions() -> Result<String, Strin
     raw_client
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
-    let mut bad_ver_initial = Vec::with_capacity(1200);
-    bad_ver_initial.push(0xc0); // Initial long header
-    bad_ver_initial.extend_from_slice(&0x6b33_43cfu32.to_be_bytes()); // QUIC v2
-    bad_ver_initial.push(8);
-    bad_ver_initial.extend_from_slice(b"badvdcid");
-    bad_ver_initial.push(8);
-    bad_ver_initial.extend_from_slice(b"badvscid");
-    bad_ver_initial.push(0); // token len 0
-    bad_ver_initial.extend_from_slice(&[0x40, 0x20]); // varint payload len 32
-    bad_ver_initial.resize(1200, 0x00);
-    raw_client.send_to(&bad_ver_initial, server_addr).unwrap();
+    // The first ID fits into version 1, the second (21 bytes) does not.
+    for dcid in [&b"badvdcid"[..], b"badvdcid-of-21-bytes."] {
+        let mut bad_ver_initial = Vec::with_capacity(1200);
+        bad_ver_initial.push(0xd0); // a version 2 Initial has the type bits 01 (RFC 9369 3.2)
+        bad_ver_initial.extend_from_slice(&0x6b33_43cfu32.to_be_bytes()); // QUIC v2
+        bad_ver_initial.push(dcid.len() as u8);
+        bad_ver_initial.extend_from_slice(dcid);
+        bad_ver_initial.push(8);
+        bad_ver_initial.extend_from_slice(b"badvscid");
+        bad_ver_initial.push(0); // token len 0
+        bad_ver_initial.extend_from_slice(&[0x40, 0x20]); // varint payload len 32
+        bad_ver_initial.resize(1200, 0x00);
+        raw_client.send_to(&bad_ver_initial, server_addr).unwrap();
 
-    let mut vn_buf = [0u8; 256];
-    let (vn_len, _) = raw_client
-        .recv_from(&mut vn_buf)
-        .map_err(|e| format!("server did not send Version Negotiation: {e}"))?;
-    let vn = match ProtectedHeaderPrefix::decode(&vn_buf[..vn_len], 0) {
-        Ok(ProtectedHeaderPrefix::VersionNegotiation(vn)) => vn,
-        other => return Err(format!("expected VersionNegotiation from server, got {other:?}")),
-    };
-    if vn.dst_cid.as_bytes() != b"badvscid"
-        || vn.src_cid.as_bytes() != b"badvdcid"
-        || vn.supported_versions != vec![1]
-    {
-        return Err(format!("unexpected server VN fields: {vn:?}"));
+        let mut vn_buf = [0u8; 256];
+        let (vn_len, _) = raw_client.recv_from(&mut vn_buf).map_err(|e| {
+            format!(
+                "no Version Negotiation for an ID of {} bytes: {e}",
+                dcid.len()
+            )
+        })?;
+        // Form bit and version 0, both IDs exchanged, then a list with version 1.
+        let mut ids = vec![0, 0, 0, 0, 8];
+        ids.extend_from_slice(b"badvscid");
+        ids.push(dcid.len() as u8);
+        ids.extend_from_slice(dcid);
+        let versions = vn_buf[1..vn_len].strip_prefix(&ids[..]).unwrap_or_default();
+        if vn_buf[0] & 0x80 == 0
+            || versions.len() % 4 != 0
+            || !versions.chunks(4).any(|version| version == [0, 0, 0, 1])
+        {
+            return Err(format!(
+                "unexpected Version Negotiation: {:02x?}",
+                &vn_buf[..vn_len]
+            ));
+        }
     }
 
     stop.store(true, Ordering::Release);
@@ -1079,7 +1090,13 @@ async fn case_quic_version_negotiation_both_directions() -> Result<String, Strin
                 ProtectedHeaderPrefix::decode(&buf[..n], 0)
             {
                 let mut resp = Vec::new();
-                encode_version_negotiation(long.src_cid, long.dst_cid, &[0x6b33_43cf], &mut resp);
+                encode_version_negotiation(
+                    long.src_cid.as_bytes(),
+                    long.dst_cid.as_bytes(),
+                    &[0x6b33_43cf],
+                    &mut resp,
+                )
+                .unwrap();
                 let _ = vn_peer.send_to(&resp, src).await;
             }
         }

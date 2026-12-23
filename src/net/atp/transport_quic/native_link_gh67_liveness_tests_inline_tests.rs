@@ -279,41 +279,6 @@ fn a_waiting_accept_answers_a_path_probe_and_takes_the_next_client() {
     });
 }
 
-#[test]
-fn only_long_enough_packets_of_an_unknown_version_are_answered() {
-    let packet = |version: u32, dst_len: u8, src_len: u8, len: usize| {
-        let mut packet = vec![0xc0];
-        packet.extend_from_slice(&version.to_be_bytes());
-        packet.push(dst_len);
-        packet.resize(packet.len() + usize::from(dst_len), 0xd5);
-        packet.push(src_len);
-        packet.resize(packet.len() + usize::from(src_len), 0x5c);
-        packet.resize(len, 0);
-        packet
-    };
-    let answer = version_negotiation_answer(&packet(0x1a2a_3a4a, 8, 20, 1200)).expect("answer");
-    let mut expected = vec![0xc0, 0, 0, 0, 0, 20];
-    expected.extend_from_slice(&[0x5c; 20]);
-    expected.push(8);
-    expected.extend_from_slice(&[0xd5; 8]);
-    expected.extend_from_slice(&[0, 0, 0, 1]);
-    assert_eq!(answer, expected);
-
-    for (version, dst_len, src_len, len) in [
-        (0x1a2a_3a4a, 8, 8, 1199),
-        (1, 8, 8, 1200),
-        (0, 8, 8, 1200),
-        (0x1a2a_3a4a, 21, 8, 1200),
-        (0x1a2a_3a4a, 8, 21, 1200),
-    ] {
-        let packet = packet(version, dst_len, src_len, len);
-        assert_eq!(version_negotiation_answer(&packet), None);
-    }
-    let mut short_header = packet(0x1a2a_3a4a, 8, 8, 1200);
-    short_header[0] = 0x40;
-    assert_eq!(version_negotiation_answer(&short_header), None);
-}
-
 // br-asupersync-8vrx8q (audit r8 H1): accept stashed every short-header
 // datagram from any address while no peer was known, without bound. Those
 // sent before the client's Initial must not reach the replayed early data.

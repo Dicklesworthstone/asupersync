@@ -1915,3 +1915,83 @@ fn protected_prefix_length_field_bounds_coalesced_long_header_packets() {
     assert_eq!(short.packet_number_offset(), Some(5));
     assert_eq!(short.dst_cid(), cid);
 }
+
+#[test]
+fn version_negotiation_repeats_ids_of_every_length() {
+    for (dst_len, src_len) in [(0, 0), (8, 20), (21, 255)] {
+        let (dst_cid, src_cid) = (vec![0xd5; dst_len], vec![0x5c; src_len]);
+        let mut packet = Vec::new();
+        encode_version_negotiation(&dst_cid, &src_cid, &[1, 0x6b33_43cf], &mut packet).unwrap();
+        let mut expected = vec![0xc0, 0, 0, 0, 0, dst_len as u8];
+        expected.extend_from_slice(&dst_cid);
+        expected.push(src_len as u8);
+        expected.extend_from_slice(&src_cid);
+        expected.extend_from_slice(&[0, 0, 0, 1, 0x6b, 0x33, 0x43, 0xcf]);
+        assert_eq!(packet, expected);
+        assert_eq!(
+            long_header_invariants(&packet),
+            Some((0, dst_cid.as_slice(), src_cid.as_slice()))
+        );
+    }
+
+    let mut out = vec![7];
+    let id = [0; 256];
+    for (dst_cid, src_cid) in [(&id[..], &id[..0]), (&id[..0], &id[..])] {
+        assert_eq!(
+            encode_version_negotiation(dst_cid, src_cid, &[1], &mut out),
+            Err(QuicCoreError::InvalidConnectionIdLength(256))
+        );
+    }
+    assert!(matches!(
+        encode_version_negotiation(&[], &[], &[], &mut out),
+        Err(QuicCoreError::InvalidHeader(_))
+    ));
+    assert_eq!(out, [7]);
+}
+
+#[test]
+fn only_long_enough_packets_of_another_version_are_answered() {
+    let packet = |first: u8, version: u32, dst_len: u8, src_len: u8, len: usize| {
+        let mut packet = vec![first];
+        packet.extend_from_slice(&version.to_be_bytes());
+        packet.push(dst_len);
+        packet.resize(packet.len() + usize::from(dst_len), 0xd5);
+        packet.push(src_len);
+        packet.resize(packet.len() + usize::from(src_len), 0x5c);
+        packet.resize(len, 0);
+        packet
+    };
+    // 0xd0: a version 2 Initial has the type bits 01 (RFC 9369 §3.2). 0x80: the fixed bit
+    // belongs to version 1. The client's own version is never offered.
+    for (first, version, dst_len, src_len, reserved) in [
+        (0xd0, 0x6b33_43cf, 8, 20, 0x1a2a_3a4a_u32),
+        (0x80, 0x1a2a_3a4a, 21, 8, 0x5a6a_7a8a),
+        (0xc0, 0x5a6a_7a8a, 255, 255, 0x1a2a_3a4a),
+    ] {
+        let mut expected = vec![0xc0, 0, 0, 0, 0, src_len];
+        expected.resize(expected.len() + usize::from(src_len), 0x5c);
+        expected.push(dst_len);
+        expected.resize(expected.len() + usize::from(dst_len), 0xd5);
+        expected.extend_from_slice(&[0, 0, 0, 1]);
+        expected.extend_from_slice(&reserved.to_be_bytes());
+        assert!(expected.len() <= 525);
+        let packet = packet(first, version, dst_len, src_len, 1200);
+        assert_eq!(version_negotiation_answer(&packet), Some(expected));
+    }
+
+    for (first, version, len) in [
+        (0xd0, 0x6b33_43cf, 1199),
+        (0xc0, 1, 1200),
+        (0xc0, 0, 1200),
+        (0x40, 0x6b33_43cf, 1200),
+    ] {
+        assert_eq!(
+            version_negotiation_answer(&packet(first, version, 8, 8, len)),
+            None
+        );
+    }
+    // An ID that would end behind the packet.
+    let mut cut = packet(0xd0, 0x6b33_43cf, 8, 8, 1200);
+    cut.truncate(20);
+    assert_eq!(long_header_invariants(&cut), None);
+}
