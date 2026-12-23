@@ -7,10 +7,10 @@
 
 #![cfg(not(target_arch = "wasm32"))]
 #![forbid(unsafe_code)]
+// Other systems only log "not_run" and use nothing else of this file.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
 
-use asupersync::atp::remote_transfer_service::{
-    LiveSwarmDonorService, RemotePeerAccount, SwarmDonorBehavior,
-};
+use asupersync::atp::remote_transfer_service::{LiveSwarmDonorService, RemotePeerAccount};
 use asupersync::atp::transfer_service::{
     AtpTransferService, CallerCredential, TransferServiceConfig,
 };
@@ -67,6 +67,23 @@ fn wait_for_thread_count(target: usize, timeout: Duration) -> usize {
     }
 }
 
+/// The thread count as soon as it is down to `baseline`, or whatever is left after 500 ms.
+///
+/// Linux wakes the joiner of a thread a moment before it takes that thread off the `Threads:`
+/// count, so a single read right after `join` can still include it. A thread that nobody joined
+/// waits at least 5 s for its silent client and is still counted when the 500 ms are over.
+#[cfg(target_os = "linux")]
+fn thread_count_after_join(baseline: usize) -> usize {
+    let deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        let count = proc_self_thread_count();
+        if count <= baseline || Instant::now() >= deadline {
+            return count;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn run_transfer_service_child() {
     let scenario = "atp_transfer_service_silent_connections_shutdown";
@@ -109,7 +126,7 @@ fn run_transfer_service_child() {
     let t_stop = Instant::now();
     svc.shutdown();
     let stop_elapsed = t_stop.elapsed();
-    let after = proc_self_thread_count();
+    let after = thread_count_after_join(baseline);
     log_step(
         scenario,
         "shutdown_returned",
@@ -152,7 +169,6 @@ fn run_swarm_donor_child() {
             peer_id: "alice".to_owned(),
             auth_token: "alice-token".to_owned(),
         }],
-        SwarmDonorBehavior::Honest,
     )
     .expect("start LiveSwarmDonorService");
     let listen_addr = svc.local_addr();
@@ -176,7 +192,7 @@ fn run_swarm_donor_child() {
     let t_stop = Instant::now();
     svc.stop();
     let stop_elapsed = t_stop.elapsed();
-    let after = proc_self_thread_count();
+    let after = thread_count_after_join(baseline);
     log_step(
         scenario,
         "stop_returned",

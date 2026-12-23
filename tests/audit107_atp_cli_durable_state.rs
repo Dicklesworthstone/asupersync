@@ -17,24 +17,48 @@ use asupersync::atp::transfer_service::{
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fs;
+use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use tempfile::tempdir;
+use tempfile::{NamedTempFile, tempdir};
 
 fn asupersync_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_asupersync"))
 }
 
 fn run_cli(args: &[&str]) -> Output {
+    run_cli_with_token_variable(args, "")
+}
+
+fn run_cli_with_token_variable(args: &[&str], token: &str) -> Output {
     Command::new(asupersync_bin())
         .env_remove("ASUPERSYNC_ATP_SERVICE")
         .env_remove("ASUPERSYNC_ATP_CALLER")
-        .env_remove("ASUPERSYNC_ATP_AUTH_TOKEN")
         .env_remove("ASUPERSYNC_ATP_TX_ID")
+        .env("ASUPERSYNC_ATP_AUTH_TOKEN", token)
         .args(args)
         .output()
         .expect("spawn asupersync CLI binary")
+}
+
+/// Every kind of command that asks the transfer control service.
+const CONTROL_COMMANDS: [&[&str]; 4] = [
+    &["inbox", "list"],
+    &["transfer-status"],
+    &["resume", "inbox-item-a"],
+    &["cancel", "inbox-item-a"],
+];
+
+/// A file with `token` for `--auth-token-file`.
+fn token_file(token: &str) -> String {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let path = dir.join(format!("audit107-{}", &sha256_hex(token.as_bytes())[..16]));
+    // Private from the start, and complete as soon as it has its name.
+    let mut file = NamedTempFile::new_in(dir).expect("create token file");
+    file.write_all(token.as_bytes()).expect("write token file");
+    file.persist(&path).expect("name token file");
+    path.to_str().expect("utf8 path").to_owned()
 }
 
 fn parse_stdout_json(output: &Output) -> Value {
@@ -220,8 +244,8 @@ fn acceptance_1_interrupt_after_verified_checkpoint_restart_and_resume_by_id() {
         &sender_ctrl,
         "--caller",
         "alice",
-        "--auth-token",
-        "alice-secret-key",
+        "--auth-token-file",
+        &token_file("alice-secret-key"),
     ]);
     assert!(status_out.status.success(), "status failed: {status_out:?}");
     let status_json = parse_stdout_json(&status_out);
@@ -244,8 +268,8 @@ fn acceptance_1_interrupt_after_verified_checkpoint_restart_and_resume_by_id() {
         &sender_ctrl,
         "--caller",
         "alice",
-        "--auth-token",
-        "alice-secret-key",
+        "--auth-token-file",
+        &token_file("alice-secret-key"),
         "--transaction-id",
         "tx-resume-cli-001",
     ]);
@@ -292,8 +316,8 @@ fn acceptance_1_interrupt_after_verified_checkpoint_restart_and_resume_by_id() {
         &sender_ctrl,
         "--caller",
         "alice",
-        "--auth-token",
-        "alice-secret-key",
+        "--auth-token-file",
+        &token_file("alice-secret-key"),
         "--transaction-id",
         "tx-resume-cli-002",
     ]);
@@ -385,8 +409,8 @@ fn acceptance_2_cancel_before_and_after_publication_with_lost_reply_readback() {
         &sender_ctrl,
         "--caller",
         "alice",
-        "--auth-token",
-        "alice-secret-key",
+        "--auth-token-file",
+        &token_file("alice-secret-key"),
         "--transaction-id",
         "tx-cancel-before-1",
     ]);
@@ -413,8 +437,8 @@ fn acceptance_2_cancel_before_and_after_publication_with_lost_reply_readback() {
         &sender_ctrl,
         "--caller",
         "alice",
-        "--auth-token",
-        "alice-secret-key",
+        "--auth-token-file",
+        &token_file("alice-secret-key"),
         "--transaction-id",
         "tx-resume-after-cancel",
     ]);
@@ -464,8 +488,8 @@ fn acceptance_2_cancel_before_and_after_publication_with_lost_reply_readback() {
         &sender_ctrl,
         "--caller",
         "alice",
-        "--auth-token",
-        "alice-secret-key",
+        "--auth-token-file",
+        &token_file("alice-secret-key"),
         "--transaction-id",
         lost_tx,
     ]);
@@ -490,8 +514,8 @@ fn acceptance_2_cancel_before_and_after_publication_with_lost_reply_readback() {
         &sender_ctrl,
         "--caller",
         "alice",
-        "--auth-token",
-        "alice-secret-key",
+        "--auth-token-file",
+        &token_file("alice-secret-key"),
         "--transaction-id",
         lost_tx,
     ]);
@@ -522,8 +546,8 @@ fn acceptance_2_cancel_before_and_after_publication_with_lost_reply_readback() {
         &sender_ctrl,
         "--caller",
         "alice",
-        "--auth-token",
-        "alice-secret-key",
+        "--auth-token-file",
+        &token_file("alice-secret-key"),
     ]);
     assert!(readback.status.success());
     let rb_json = parse_stdout_json(&readback);
@@ -579,8 +603,8 @@ fn acceptance_3_inbox_transitions_duplicates_expiry_unauthorized_and_disconnecte
         &ctrl,
         "--caller",
         "alice",
-        "--auth-token",
-        "alice-secret-key",
+        "--auth-token-file",
+        &token_file("alice-secret-key"),
     ]);
     assert!(empty_out.status.success(), "empty list failed: {empty_out:?}");
     let empty_json = parse_stdout_json(&empty_out);
@@ -685,8 +709,8 @@ fn acceptance_3_inbox_transitions_duplicates_expiry_unauthorized_and_disconnecte
         &ctrl,
         "--caller",
         "bob",
-        "--auth-token",
-        "bob-secret-key",
+        "--auth-token-file",
+        &token_file("bob-secret-key"),
     ]);
     assert!(bob_list.status.success(), "bob list: {bob_list:?}");
     let bob_json = parse_stdout_json(&bob_list);
@@ -707,8 +731,8 @@ fn acceptance_3_inbox_transitions_duplicates_expiry_unauthorized_and_disconnecte
         &ctrl,
         "--caller",
         "auditor-no-inbox",
-        "--auth-token",
-        "auditor-secret-key",
+        "--auth-token-file",
+        &token_file("auditor-secret-key"),
     ]);
     assert!(auditor_list.status.success());
     let auditor_json = parse_stdout_json(&auditor_list);
@@ -727,8 +751,8 @@ fn acceptance_3_inbox_transitions_duplicates_expiry_unauthorized_and_disconnecte
         &ctrl,
         "--caller",
         "bob",
-        "--auth-token",
-        "bob-secret-key",
+        "--auth-token-file",
+        &token_file("bob-secret-key"),
     ]);
     assert!(!bob_accept.status.success());
     let bob_accept_err = parse_stderr_json(&bob_accept);
@@ -746,8 +770,8 @@ fn acceptance_3_inbox_transitions_duplicates_expiry_unauthorized_and_disconnecte
         &ctrl,
         "--caller",
         "alice",
-        "--auth-token",
-        "wrong-token",
+        "--auth-token-file",
+        &token_file("wrong-token"),
     ]);
     assert!(!bad_auth.status.success());
     let bad_auth_err = parse_stderr_json(&bad_auth);
@@ -767,8 +791,8 @@ fn acceptance_3_inbox_transitions_duplicates_expiry_unauthorized_and_disconnecte
         &ctrl,
         "--caller",
         "alice",
-        "--auth-token",
-        "alice-secret-key",
+        "--auth-token-file",
+        &token_file("alice-secret-key"),
         "--transaction-id",
         "tx-accept-a",
     ]);
@@ -793,8 +817,8 @@ fn acceptance_3_inbox_transitions_duplicates_expiry_unauthorized_and_disconnecte
         &ctrl,
         "--caller",
         "alice",
-        "--auth-token",
-        "alice-secret-key",
+        "--auth-token-file",
+        &token_file("alice-secret-key"),
         "--transaction-id",
         "tx-accept-a-again",
     ]);
@@ -817,8 +841,8 @@ fn acceptance_3_inbox_transitions_duplicates_expiry_unauthorized_and_disconnecte
         &ctrl,
         "--caller",
         "alice",
-        "--auth-token",
-        "alice-secret-key",
+        "--auth-token-file",
+        &token_file("alice-secret-key"),
         "--transaction-id",
         "tx-reject-b",
     ]);
@@ -838,8 +862,8 @@ fn acceptance_3_inbox_transitions_duplicates_expiry_unauthorized_and_disconnecte
         &ctrl,
         "--caller",
         "alice",
-        "--auth-token",
-        "alice-secret-key",
+        "--auth-token-file",
+        &token_file("alice-secret-key"),
         "--transaction-id",
         "tx-accept-expired-c",
     ]);
@@ -860,8 +884,8 @@ fn acceptance_3_inbox_transitions_duplicates_expiry_unauthorized_and_disconnecte
         &ctrl,
         "--caller",
         "alice",
-        "--auth-token",
-        "alice-secret-key",
+        "--auth-token-file",
+        &token_file("alice-secret-key"),
         "--transaction-id",
         "tx-clear-1",
     ]);
@@ -880,16 +904,20 @@ fn acceptance_3_inbox_transitions_duplicates_expiry_unauthorized_and_disconnecte
 
     // 5. Disconnected daemon -> robot state: UNAVAILABLE across inbox & transfer commands.
     service.shutdown();
-    for cmd_args in [
-        vec!["--format", "json", "atp", "inbox", "list", "--service", &ctrl, "--caller", "alice", "--auth-token", "alice-secret-key"],
-        vec!["--format", "json", "atp", "transfer-status", "--service", &ctrl, "--caller", "alice", "--auth-token", "alice-secret-key"],
-        vec!["--format", "json", "atp", "resume", "inbox-item-a", "--service", &ctrl, "--caller", "alice", "--auth-token", "alice-secret-key"],
-        vec!["--format", "json", "atp", "cancel", "inbox-item-a", "--service", &ctrl, "--caller", "alice", "--auth-token", "alice-secret-key"],
-    ] {
-        let out = run_cli(&cmd_args);
+    let token = token_file("alice-secret-key");
+    let alice = [
+        "--service",
+        &ctrl,
+        "--caller",
+        "alice",
+        "--auth-token-file",
+        &token,
+    ];
+    for command in CONTROL_COMMANDS {
+        let out = run_cli(&[["--format", "json", "atp"].as_slice(), command, &alice].concat());
         assert!(
             !out.status.success(),
-            "disconnected daemon must fail closed for {cmd_args:?}"
+            "disconnected daemon must fail closed for {command:?}"
         );
         let err_json = parse_stderr_json(&out);
         assert_eq!(err_json["type"], "atp_service_unavailable", "{err_json}");
@@ -902,4 +930,61 @@ fn acceptance_3_inbox_transitions_duplicates_expiry_unauthorized_and_disconnecte
             "{err_json}"
         );
     }
+}
+
+/// Every local user can read the arguments of a process.
+#[test]
+fn control_commands_take_the_token_from_a_file_or_the_environment() {
+    let tmp = tempdir().expect("tempdir");
+    let ephemeral = SocketAddr::from(([127, 0, 0, 1], 0));
+    let config = build_service_config(tmp.path(), ephemeral, ephemeral, true, None);
+    let service = AtpTransferService::start(config).expect("start service");
+    let ctrl = service.control_addr().to_string();
+    let token = token_file("alice-secret-key");
+
+    for command in CONTROL_COMMANDS {
+        let ask = |token_args: &[&str], variable: &str| {
+            let alice = ["--service", &ctrl, "--caller", "alice"];
+            let args = [
+                ["--format", "json", "atp"].as_slice(),
+                command,
+                &alice,
+                token_args,
+            ];
+            run_cli_with_token_variable(&args.concat(), variable)
+        };
+
+        let on_the_command_line = ask(&["--auth-token", "alice-secret-key"], "");
+        let refusal = String::from_utf8_lossy(&on_the_command_line.stderr);
+        assert_eq!(
+            on_the_command_line.status.code(),
+            Some(2),
+            "{command:?}: {refusal}"
+        );
+        assert!(
+            refusal.contains("unexpected argument '--auth-token'"),
+            "{command:?}: {refusal}"
+        );
+
+        for known in [
+            ask(&[], "alice-secret-key"),
+            ask(&["--auth-token-file", &token], "other"),
+        ] {
+            // There is no transfer to resume or to cancel.
+            assert!(
+                known.status.success()
+                    || parse_stderr_json(&known)["type"] == "atp_transfer_not_found",
+                "{command:?}: {known:?}"
+            );
+        }
+        for unknown in [ask(&[], ""), ask(&[], "other")] {
+            assert!(!unknown.status.success(), "{command:?}: {unknown:?}");
+            assert_eq!(
+                parse_stderr_json(&unknown)["type"],
+                "atp_unauthenticated",
+                "{command:?}"
+            );
+        }
+    }
+    service.shutdown();
 }

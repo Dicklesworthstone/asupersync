@@ -12,22 +12,38 @@ use asupersync::atp::identity::PeerDirectory;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use tempfile::tempdir;
+use tempfile::{NamedTempFile, tempdir};
 
 fn asupersync_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_asupersync"))
 }
 
 fn run_cli(args: &[&str]) -> Output {
+    run_cli_with_token_variable(args, "")
+}
+
+fn run_cli_with_token_variable(args: &[&str], token: &str) -> Output {
     Command::new(asupersync_bin())
         .env_remove("ASUPERSYNC_ATP_DISCOVERY_SERVICE")
         .env_remove("ASUPERSYNC_ATP_CALLER")
-        .env_remove("ASUPERSYNC_ATP_AUTH_TOKEN")
+        .env("ASUPERSYNC_ATP_AUTH_TOKEN", token)
         .args(args)
         .output()
         .expect("spawn asupersync CLI binary")
+}
+
+/// A file with `token` for `--auth-token-file`.
+fn token_file(token: &str) -> String {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let path = dir.join(format!("audit109-{}", &sha256_hex(token.as_bytes())[..16]));
+    // Private from the start, and complete as soon as it has its name.
+    let mut file = NamedTempFile::new_in(dir).expect("create token file");
+    file.write_all(token.as_bytes()).expect("write token file");
+    file.persist(&path).expect("name token file");
+    path.to_str().expect("utf8 path").to_owned()
 }
 
 fn parse_stdout_json(output: &Output) -> Value {
@@ -169,8 +185,8 @@ fn acceptance_1_pair_peers_list_identities_cancel_expire_and_enforce_current_aut
         &addr,
         "--caller",
         "alice",
-        "--auth-token",
-        "SECRET_TOKEN_ALICE_9911",
+        "--auth-token-file",
+        &token_file("SECRET_TOKEN_ALICE_9911"),
     ]);
     assert!(init_bob.status.success(), "init bob failed: {init_bob:?}");
     assert_no_secret_leaked(&init_bob, &secrets);
@@ -194,8 +210,8 @@ fn acceptance_1_pair_peers_list_identities_cancel_expire_and_enforce_current_aut
         &addr,
         "--caller",
         "bob",
-        "--auth-token",
-        "SECRET_TOKEN_BOB_8822",
+        "--auth-token-file",
+        &token_file("SECRET_TOKEN_BOB_8822"),
     ]);
     assert!(!bad_confirm.status.success());
     assert_no_secret_leaked(&bad_confirm, &secrets);
@@ -217,8 +233,8 @@ fn acceptance_1_pair_peers_list_identities_cancel_expire_and_enforce_current_aut
         &addr,
         "--caller",
         "bob",
-        "--auth-token",
-        "SECRET_TOKEN_BOB_8822",
+        "--auth-token-file",
+        &token_file("SECRET_TOKEN_BOB_8822"),
     ]);
     assert!(
         confirm_bob.status.success(),
@@ -246,8 +262,8 @@ fn acceptance_1_pair_peers_list_identities_cancel_expire_and_enforce_current_aut
         &addr,
         "--caller",
         "alice",
-        "--auth-token",
-        "SECRET_TOKEN_ALICE_9911",
+        "--auth-token-file",
+        &token_file("SECRET_TOKEN_ALICE_9911"),
     ]);
     assert!(init_charlie.status.success());
     let init_charlie_json = parse_stdout_json(&init_charlie);
@@ -272,8 +288,8 @@ fn acceptance_1_pair_peers_list_identities_cancel_expire_and_enforce_current_aut
         &addr,
         "--caller",
         "alice",
-        "--auth-token",
-        "SECRET_TOKEN_ALICE_9911",
+        "--auth-token-file",
+        &token_file("SECRET_TOKEN_ALICE_9911"),
     ]);
     assert!(cancel_charlie.status.success());
     assert_eq!(parse_stdout_json(&cancel_charlie)["status"], "cancelled");
@@ -291,8 +307,8 @@ fn acceptance_1_pair_peers_list_identities_cancel_expire_and_enforce_current_aut
         &addr,
         "--caller",
         "charlie",
-        "--auth-token",
-        "SECRET_TOKEN_CHARLIE_6644",
+        "--auth-token-file",
+        &token_file("SECRET_TOKEN_CHARLIE_6644"),
     ]);
     assert!(!confirm_cancelled.status.success());
     assert_eq!(
@@ -317,8 +333,8 @@ fn acceptance_1_pair_peers_list_identities_cancel_expire_and_enforce_current_aut
         &addr,
         "--caller",
         "alice",
-        "--auth-token",
-        "SECRET_TOKEN_ALICE_9911",
+        "--auth-token-file",
+        &token_file("SECRET_TOKEN_ALICE_9911"),
     ]);
     assert!(init_dave.status.success());
     let init_dave_json = parse_stdout_json(&init_dave);
@@ -341,8 +357,8 @@ fn acceptance_1_pair_peers_list_identities_cancel_expire_and_enforce_current_aut
         &addr,
         "--caller",
         "dave",
-        "--auth-token",
-        "SECRET_TOKEN_DAVE_5555",
+        "--auth-token-file",
+        &token_file("SECRET_TOKEN_DAVE_5555"),
     ]);
     assert!(!confirm_expired.status.success());
     assert_no_secret_leaked(&confirm_expired, &secrets);
@@ -360,8 +376,8 @@ fn acceptance_1_pair_peers_list_identities_cancel_expire_and_enforce_current_aut
         &addr,
         "--caller",
         "alice",
-        "--auth-token",
-        "SECRET_TOKEN_ALICE_9911",
+        "--auth-token-file",
+        &token_file("SECRET_TOKEN_ALICE_9911"),
     ]);
     assert!(list_out.status.success());
     assert_no_secret_leaked(&list_out, &secrets);
@@ -404,8 +420,8 @@ fn acceptance_1_pair_peers_list_identities_cancel_expire_and_enforce_current_aut
         &addr,
         "--caller",
         "alice",
-        "--auth-token",
-        "SECRET_TOKEN_ALICE_9911",
+        "--auth-token-file",
+        &token_file("SECRET_TOKEN_ALICE_9911"),
     ]);
     assert!(share_out.status.success());
     let share_code = parse_stdout_json(&share_out)["share_code"]
@@ -431,8 +447,8 @@ fn acceptance_1_pair_peers_list_identities_cancel_expire_and_enforce_current_aut
         &addr,
         "--caller",
         "bob",
-        "--auth-token",
-        "SECRET_TOKEN_BOB_8822",
+        "--auth-token-file",
+        &token_file("SECRET_TOKEN_BOB_8822"),
     ]);
     assert!(get_bob.status.success(), "bob get failed: {get_bob:?}");
     assert_no_secret_leaked(&get_bob, &secrets);
@@ -456,8 +472,8 @@ fn acceptance_1_pair_peers_list_identities_cancel_expire_and_enforce_current_aut
             &addr,
             "--caller",
             caller,
-            "--auth-token",
-            tok,
+            "--auth-token-file",
+            &token_file(tok),
         ]);
         assert!(!denied.status.success(), "{caller} must be denied");
         assert_no_secret_leaked(&denied, &secrets);
@@ -496,8 +512,8 @@ fn acceptance_2_share_retrieve_independent_digest_revocation_wrong_recipient_mis
             &addr,
             "--caller",
             "alice",
-            "--auth-token",
-            "SECRET_TOKEN_ALICE_9911",
+            "--auth-token-file",
+            &token_file("SECRET_TOKEN_ALICE_9911"),
         ]);
         assert!(init.status.success());
         let j = parse_stdout_json(&init);
@@ -513,8 +529,8 @@ fn acceptance_2_share_retrieve_independent_digest_revocation_wrong_recipient_mis
             &addr,
             "--caller",
             peer,
-            "--auth-token",
-            tok,
+            "--auth-token-file",
+            &token_file(tok),
         ]);
         assert!(conf.status.success());
     }
@@ -543,8 +559,8 @@ fn acceptance_2_share_retrieve_independent_digest_revocation_wrong_recipient_mis
         &addr,
         "--caller",
         "alice",
-        "--auth-token",
-        "SECRET_TOKEN_ALICE_9911",
+        "--auth-token-file",
+        &token_file("SECRET_TOKEN_ALICE_9911"),
     ]);
     assert!(share_out.status.success(), "share failed: {share_out:?}");
     assert_no_secret_leaked(&share_out, &secrets);
@@ -568,8 +584,8 @@ fn acceptance_2_share_retrieve_independent_digest_revocation_wrong_recipient_mis
         &addr,
         "--caller",
         "bob",
-        "--auth-token",
-        "SECRET_TOKEN_BOB_8822",
+        "--auth-token-file",
+        &token_file("SECRET_TOKEN_BOB_8822"),
     ]);
     assert!(bob_get.status.success(), "bob get failed: {bob_get:?}");
     let bob_json = parse_stdout_json(&bob_get);
@@ -596,8 +612,8 @@ fn acceptance_2_share_retrieve_independent_digest_revocation_wrong_recipient_mis
         &addr,
         "--caller",
         "carol",
-        "--auth-token",
-        "SECRET_TOKEN_CAROL_7733",
+        "--auth-token-file",
+        &token_file("SECRET_TOKEN_CAROL_7733"),
     ]);
     assert!(!carol_get.status.success());
     assert_no_secret_leaked(&carol_get, &secrets);
@@ -616,8 +632,8 @@ fn acceptance_2_share_retrieve_independent_digest_revocation_wrong_recipient_mis
         &addr,
         "--caller",
         "alice",
-        "--auth-token",
-        "SECRET_TOKEN_ALICE_9911",
+        "--auth-token-file",
+        &token_file("SECRET_TOKEN_ALICE_9911"),
     ]);
     assert!(revoke_out.status.success());
     assert_eq!(parse_stdout_json(&revoke_out)["revoked"], true);
@@ -637,8 +653,8 @@ fn acceptance_2_share_retrieve_independent_digest_revocation_wrong_recipient_mis
         &addr,
         "--caller",
         "bob",
-        "--auth-token",
-        "SECRET_TOKEN_BOB_8822",
+        "--auth-token-file",
+        &token_file("SECRET_TOKEN_BOB_8822"),
     ]);
     assert!(!bob_after_revoke.status.success());
     assert_eq!(
@@ -663,8 +679,8 @@ fn acceptance_2_share_retrieve_independent_digest_revocation_wrong_recipient_mis
         &addr,
         "--caller",
         "alice",
-        "--auth-token",
-        "SECRET_TOKEN_ALICE_9911",
+        "--auth-token-file",
+        &token_file("SECRET_TOKEN_ALICE_9911"),
     ]);
     assert!(share2_out.status.success());
     let share2_code = parse_stdout_json(&share2_out)["share_code"]
@@ -690,8 +706,8 @@ fn acceptance_2_share_retrieve_independent_digest_revocation_wrong_recipient_mis
         &addr,
         "--caller",
         "bob",
-        "--auth-token",
-        "SECRET_TOKEN_BOB_8822",
+        "--auth-token-file",
+        &token_file("SECRET_TOKEN_BOB_8822"),
     ]);
     assert!(!bob_missing_dir.status.success());
     assert_no_secret_leaked(&bob_missing_dir, &secrets);
@@ -747,8 +763,8 @@ fn acceptance_3_bounded_seed_second_peer_retrieve_stop_withdrawal_and_terminal_a
         &addr,
         "--caller",
         "alice",
-        "--auth-token",
-        "SECRET_TOKEN_ALICE_9911",
+        "--auth-token-file",
+        &token_file("SECRET_TOKEN_ALICE_9911"),
     ]);
     assert!(init.status.success());
     let j = parse_stdout_json(&init);
@@ -764,8 +780,8 @@ fn acceptance_3_bounded_seed_second_peer_retrieve_stop_withdrawal_and_terminal_a
         &addr,
         "--caller",
         "bob",
-        "--auth-token",
-        "SECRET_TOKEN_BOB_8822",
+        "--auth-token-file",
+        &token_file("SECRET_TOKEN_BOB_8822"),
     ]);
     assert!(conf.status.success());
 
@@ -789,8 +805,8 @@ fn acceptance_3_bounded_seed_second_peer_retrieve_stop_withdrawal_and_terminal_a
         &addr,
         "--caller",
         "alice",
-        "--auth-token",
-        "SECRET_TOKEN_ALICE_9911",
+        "--auth-token-file",
+        &token_file("SECRET_TOKEN_ALICE_9911"),
     ]);
     assert!(!oversize.status.success());
     assert_eq!(parse_stderr_json(&oversize)["type"], "size_limit_exceeded");
@@ -818,8 +834,8 @@ fn acceptance_3_bounded_seed_second_peer_retrieve_stop_withdrawal_and_terminal_a
         &addr,
         "--caller",
         "alice",
-        "--auth-token",
-        "SECRET_TOKEN_ALICE_9911",
+        "--auth-token-file",
+        &token_file("SECRET_TOKEN_ALICE_9911"),
     ]);
     assert!(
         start_seed.status.success(),
@@ -850,8 +866,8 @@ fn acceptance_3_bounded_seed_second_peer_retrieve_stop_withdrawal_and_terminal_a
         &addr,
         "--caller",
         "bob",
-        "--auth-token",
-        "SECRET_TOKEN_BOB_8822",
+        "--auth-token-file",
+        &token_file("SECRET_TOKEN_BOB_8822"),
     ]);
     assert!(bob_fetch.status.success(), "bob seed fetch failed: {bob_fetch:?}");
     assert_no_secret_leaked(&bob_fetch, &secrets);
@@ -877,8 +893,8 @@ fn acceptance_3_bounded_seed_second_peer_retrieve_stop_withdrawal_and_terminal_a
         &addr,
         "--caller",
         "alice",
-        "--auth-token",
-        "SECRET_TOKEN_ALICE_9911",
+        "--auth-token-file",
+        &token_file("SECRET_TOKEN_ALICE_9911"),
     ]);
     assert!(stop_seed.status.success(), "seed stop failed: {stop_seed:?}");
     assert_no_secret_leaked(&stop_seed, &secrets);
@@ -910,8 +926,8 @@ fn acceptance_3_bounded_seed_second_peer_retrieve_stop_withdrawal_and_terminal_a
         &addr,
         "--caller",
         "bob",
-        "--auth-token",
-        "SECRET_TOKEN_BOB_8822",
+        "--auth-token-file",
+        &token_file("SECRET_TOKEN_BOB_8822"),
     ]);
     assert!(!fetch_after_stop.status.success());
     assert_eq!(
@@ -928,5 +944,84 @@ fn acceptance_3_bounded_seed_second_peer_retrieve_stop_withdrawal_and_terminal_a
     assert_eq!(final_rec.bytes_served_total, 48 * 1024);
     assert!(final_rec.terminal_accounting.is_some());
 
+    svc.shutdown();
+}
+
+/// Every local user can read the arguments of a process.
+#[test]
+fn discovery_commands_take_the_token_from_a_file_or_the_environment() {
+    let tmp = tempdir().expect("tempdir");
+    let (svc, _dir_path, secrets) =
+        start_controlled_service(&tmp.path().join("svc"), 1_700_000_000);
+    let addr = svc.addr().to_string();
+    let token = token_file("SECRET_TOKEN_ALICE_9911");
+    let source = tmp.path().join("notes.txt");
+    fs::write(&source, b"notes").expect("write source");
+    let source = source.to_str().expect("utf8 path");
+    let dest = tmp.path().join("dest");
+    let dest = dest.to_str().expect("utf8 path");
+
+    let get = [
+        "get",
+        "atp://share/unknown",
+        dest,
+        "--policy",
+        "allow-listed",
+        "--accept",
+    ];
+    let commands: [&[&str]; 5] = [
+        &["pair", "list"],
+        &["share", source],
+        &["seed", source],
+        &["seed", "unknown", "--stop"],
+        &get,
+    ];
+    for command in commands {
+        let ask = |token_args: &[&str], variable: &str| {
+            let alice = ["--service", &addr, "--caller", "alice"];
+            let args = [
+                ["--format", "json", "atp"].as_slice(),
+                command,
+                &alice,
+                token_args,
+            ];
+            run_cli_with_token_variable(&args.concat(), variable)
+        };
+
+        let on_the_command_line = ask(&["--auth-token", "SECRET_TOKEN_ALICE_9911"], "");
+        let refusal = String::from_utf8_lossy(&on_the_command_line.stderr);
+        assert_eq!(
+            on_the_command_line.status.code(),
+            Some(2),
+            "{command:?}: {refusal}"
+        );
+        assert!(
+            refusal.contains("unexpected argument '--auth-token'"),
+            "{command:?}: {refusal}"
+        );
+
+        let from_the_variable = ask(&[], "SECRET_TOKEN_ALICE_9911");
+        for known in [
+            from_the_variable,
+            ask(&["--auth-token-file", &token], "other"),
+        ] {
+            assert_no_secret_leaked(&known, &secrets);
+            // There is no such share to get and no such seed to stop.
+            assert!(
+                known.status.success()
+                    || (command.contains(&"get") || command.contains(&"--stop"))
+                        && parse_stderr_json(&known)["type"] == "atp_discovery_not_found",
+                "{command:?}: {known:?}"
+            );
+        }
+        for unknown in [ask(&[], ""), ask(&[], "other")] {
+            assert!(!unknown.status.success(), "{command:?}: {unknown:?}");
+            assert_eq!(
+                parse_stderr_json(&unknown)["type"],
+                "atp_discovery_unauthenticated",
+                "{command:?}"
+            );
+        }
+    }
     svc.shutdown();
 }

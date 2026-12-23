@@ -1085,6 +1085,16 @@ path = "tests/audit116_atp_live_adapters.rs"
 required-features = ["http3", "tls"]
 
 [[test]]
+name = "bi2462_225_db_pool_deadlock_jitter"
+path = "tests/bi2462_225_db_pool_deadlock_jitter.rs"
+required-features = ["postgres", "test-internals"]
+
+[[test]]
+name = "bi2462_226_otlp_resource_and_gauge_race"
+path = "tests/bi2462_226_otlp_resource_and_gauge_race.rs"
+required-features = ["metrics"]
+
+[[test]]
 name = "cancel_lane_fairness_bounds"
 path = "tests/cancel_lane_fairness_bounds.rs"
 required-features = ["test-internals"]

@@ -19,6 +19,10 @@ use asupersync::atp::identity::directory::{
     DirectorySubject, PeerDirectory, peer_id_from_hex, peer_id_to_hex,
 };
 use asupersync::atp::object::{ObjectGraph, ObjectId};
+use asupersync::atp::remote_transfer_service::{
+    IntermediaryQuotaPolicy, ModeNegotiationOffer, ReceiveOptions, RemoteTransferBudget,
+    RemoteTransferClient, RemoteTransferMode, SendOptions, load_secret_file,
+};
 use asupersync::atp::safety::{
     DestinationPolicy, ReceiveConsentSource, ReceiveMetadataPolicy, ReceivePlan,
     ReceivePreflightInput, RollbackResumePolicy, StorageEvidence, build_receive_plan,
@@ -374,12 +378,14 @@ enum AtpCommand {
     Watch(AtpWatchArgs),
     /// Serve ATP daemon for background transfers
     Serve(AtpServeArgs),
-    /// Live opaque ATP relay intermediary and relay transfers
+    /// Store-and-forward ATP relay: the service, and transfers through it
     Relay(AtpRelayArgs),
     /// Live deferred ATP mailbox transfers
     Mailbox(AtpMailboxArgs),
-    /// Live multi-donor ATP swarm donor and verified retrieval
+    /// Fetch one file from several machines that need not be trusted
     Swarm(AtpSwarmArgs),
+    /// Create the secrets for relay, mailbox and swarm transfers
+    Keygen(AtpKeygenArgs),
     /// Manage ATP inbox for incoming transfers
     Inbox(AtpInboxArgs),
     /// Resume paused or failed ATP transfers
@@ -641,9 +647,9 @@ struct AtpDiscoveryClientArgs {
     #[arg(long = "caller")]
     caller: Option<String>,
 
-    /// Caller authentication token (redacted from all diagnostics; falls back to ASUPERSYNC_ATP_AUTH_TOKEN)
-    #[arg(long = "auth-token")]
-    auth_token: Option<String>,
+    /// File with the caller's authentication token (falls back to the token in ASUPERSYNC_ATP_AUTH_TOKEN)
+    #[arg(long = "auth-token-file")]
+    auth_token_file: Option<PathBuf>,
 
     /// Discovery service RPC timeout in milliseconds
     #[arg(long = "timeout-ms", default_value_t = 5_000)]
@@ -660,9 +666,9 @@ struct AtpPairDiscoveryArgs {
     #[arg(long = "caller", global = true)]
     caller: Option<String>,
 
-    /// Caller authentication token (redacted from all diagnostics; falls back to ASUPERSYNC_ATP_AUTH_TOKEN)
-    #[arg(long = "auth-token", global = true)]
-    auth_token: Option<String>,
+    /// File with the caller's authentication token (falls back to the token in ASUPERSYNC_ATP_AUTH_TOKEN)
+    #[arg(long = "auth-token-file", global = true)]
+    auth_token_file: Option<PathBuf>,
 
     /// Discovery service RPC timeout in milliseconds
     #[arg(long = "timeout-ms", default_value_t = 5_000, global = true)]
@@ -674,7 +680,7 @@ impl From<&AtpPairDiscoveryArgs> for AtpDiscoveryClientArgs {
         Self {
             service: args.service.clone(),
             caller: args.caller.clone(),
-            auth_token: args.auth_token.clone(),
+            auth_token_file: args.auth_token_file.clone(),
             timeout_ms: args.timeout_ms,
         }
     }
@@ -864,9 +870,14 @@ enum AtpRelayCommand {
     Serve(AtpRemoteServeArgs),
     /// Negotiate transfer mode and AEAD protection against a remote endpoint
     Negotiate(AtpRemoteNegotiateArgs),
-    /// Send a file via a live opaque relay intermediary
+    /// Leave a file on the relay for another peer
+    ///
+    /// The relay stores the whole file and hands it out once it is complete; it does not connect
+    /// the two ends. The same command again continues an interrupted send.
     Send(AtpRemoteSendArgs),
-    /// Receive and verify a file from a live opaque relay intermediary
+    /// List the relay transfers to the caller, or with --sent those from the caller
+    List(AtpRemoteListArgs),
+    /// Fetch and verify a file that waits on the relay
     Recv(AtpRemoteRecvArgs),
     /// Cancel an uncommitted transfer on a live intermediary
     Cancel(AtpRemoteCancelArgs),
@@ -885,9 +896,11 @@ struct AtpMailboxArgs {
 #[derive(Subcommand, Debug)]
 enum AtpMailboxCommand {
     /// Deposit a file into a live deferred mailbox for an offline recipient
+    ///
+    /// The same command again continues an interrupted send.
     Send(AtpRemoteSendArgs),
-    /// List authorized deferred mailbox transfers for the authenticated peer
-    List(AtpRemoteEndpointAuthArgs),
+    /// List the mail to the caller, or with --sent the mail from the caller
+    List(AtpRemoteListArgs),
     /// Retrieve, verify, and atomically commit a deferred mailbox transfer
     Recv(AtpRemoteRecvArgs),
     /// Cancel an uncommitted deferred mailbox transfer
@@ -898,7 +911,26 @@ enum AtpMailboxCommand {
     Cleanup(AtpRemoteEndpointAuthArgs),
 }
 
+const ATP_SWARM_STEPS: &str = "\
+Alice sends film.mkv to Bob through several donors:
+  1. Bob creates a token for these donors, and each donor gets a copy of accounts.json:
+       asupersync atp keygen --peer bob --auth-token-file bob.token --accounts accounts.json
+  2. Alice creates a secret, of which Bob gets a copy but no donor does:
+       asupersync atp keygen --secret-file e2e.secret
+  3. Alice seals the film, and each donor gets a copy of film.dataset:
+       asupersync atp swarm seal --source film.mkv --sender alice --recipient bob \\
+         --secret-file e2e.secret --out film.dataset
+  4. Each donor serves it:
+       asupersync atp swarm donor --listen 127.0.0.1:9000 --dataset film.dataset \\
+         --accounts accounts.json
+  5. Bob opens a tunnel to each donor, for the second one with port 9002 and so on:
+       ssh -N -L 127.0.0.1:9001:127.0.0.1:9000 donor-one
+  6. Bob fetches the film, with the transfer ID from step 3:
+       asupersync atp swarm get --donor 127.0.0.1:9001 --donor 127.0.0.1:9002 --peer bob \\
+         --auth-token-file bob.token --secret-file e2e.secret --transfer-id ID --dest .";
+
 #[derive(Args, Debug)]
+#[command(after_help = ATP_SWARM_STEPS)]
 struct AtpSwarmArgs {
     #[command(subcommand)]
     command: AtpSwarmCommand,
@@ -906,9 +938,19 @@ struct AtpSwarmArgs {
 
 #[derive(Subcommand, Debug)]
 enum AtpSwarmCommand {
-    /// Run an authenticated live swarm donor process serving a sealed dataset
+    /// Seal a file for one recipient into a data set for the donors
+    ///
+    /// Copy the new file to every donor. Donors can neither read the content nor change it without
+    /// notice. The recipient needs the transfer ID that this command prints, and the same secret.
+    Seal(AtpSwarmSealArgs),
+    /// Serve data sets from `swarm seal` to their recipients
+    ///
+    /// The recipient connects through an SSH tunnel (ssh -L), because a donor listens on this
+    /// machine only.
     Donor(AtpSwarmDonorArgs),
-    /// Retrieve and verify a transfer across one or more live swarm donors
+    /// Fetch a file from several donors, of which one good one is enough
+    ///
+    /// The same command again continues an interrupted one.
     Get(AtpSwarmGetArgs),
 }
 
@@ -950,9 +992,33 @@ struct AtpRemoteServeArgs {
     #[arg(long = "max-sender-active", default_value_t = 64)]
     max_sender_active: usize,
 
-    /// Maximum allowed transfer TTL in milliseconds
-    #[arg(long = "max-ttl-ms", default_value_t = 86_400_000)]
+    /// Longest time in milliseconds that a file waits for its recipient, and what a sender gets who
+    /// asks for no time (default: 14 days)
+    #[arg(long = "max-ttl-ms", default_value_t = IntermediaryQuotaPolicy::default().max_ttl_ms)]
     max_ttl_ms: u64,
+}
+
+#[derive(Args, Debug)]
+#[command(group(clap::ArgGroup::new("new").required(true).args(["secret_file", "auth_token_file"])))]
+struct AtpKeygenArgs {
+    /// Create this file with a new end-to-end secret
+    ///
+    /// Sender and recipient need the same secret. Bring the file to the other one yourself: whoever
+    /// can read it on the way can read the files, too.
+    #[arg(long = "secret-file")]
+    secret_file: Option<PathBuf>,
+
+    /// Create this file with a new authentication token for --peer, and add the peer to --accounts
+    #[arg(long = "auth-token-file", requires = "peer", requires = "accounts")]
+    auth_token_file: Option<PathBuf>,
+
+    /// Peer ID that the token is for
+    #[arg(long = "peer", requires = "auth_token_file")]
+    peer: Option<String>,
+
+    /// Accounts file for `relay serve` and `swarm donor`; created if there is none
+    #[arg(long = "accounts", requires = "auth_token_file")]
+    accounts: Option<PathBuf>,
 }
 
 #[derive(Args, Debug)]
@@ -965,13 +1031,23 @@ struct AtpRemoteEndpointAuthArgs {
     #[arg(long = "peer")]
     peer: String,
 
-    /// Shared authentication token for RPC authentication
-    #[arg(long = "auth-token")]
-    auth_token: String,
+    /// File with the caller's authentication token (falls back to the token in ASUPERSYNC_ATP_AUTH_TOKEN)
+    #[arg(long = "auth-token-file")]
+    auth_token_file: Option<PathBuf>,
 
     /// RPC timeout in milliseconds
-    #[arg(long = "timeout-ms", default_value_t = 3_000)]
+    #[arg(long = "timeout-ms", default_value_t = RemoteTransferBudget::default().request_timeout_ms)]
     timeout_ms: u64,
+}
+
+#[derive(Args, Debug)]
+struct AtpRemoteListArgs {
+    #[command(flatten)]
+    auth: AtpRemoteEndpointAuthArgs,
+
+    /// List what the caller has sent, with its stage
+    #[arg(long = "sent", action = ArgAction::SetTrue)]
+    sent: bool,
 }
 
 #[derive(Args, Debug)]
@@ -1001,21 +1077,50 @@ struct AtpRemoteSendArgs {
     #[arg(long = "source")]
     source: PathBuf,
 
-    /// End-to-end shared secret used with #100 JointTransportSession AEAD
-    #[arg(long = "secret")]
-    secret: String,
+    /// File with the end-to-end secret that the recipient has, too (`atp keygen` creates one)
+    #[arg(long = "secret-file")]
+    secret_file: PathBuf,
 
-    /// Transfer expiry TTL in milliseconds
-    #[arg(long = "ttl-ms", default_value_t = 60_000)]
-    ttl_ms: u64,
+    /// File name for the recipient (default: the name of the source file)
+    #[arg(long = "name")]
+    name: Option<String>,
+
+    /// Time in milliseconds for the recipient, from the end of the upload (default: as long as the
+    /// relay allows)
+    #[arg(long = "ttl-ms")]
+    ttl_ms: Option<u64>,
+
+    /// Directory for what a repeated command needs to continue an interrupted send
+    #[arg(long = "state-dir", default_value = "~/.atp/outgoing")]
+    state_dir: PathBuf,
 
     /// Chunk size in bytes
     #[arg(long = "chunk-size")]
     chunk_size: Option<usize>,
 
-    /// #99 maximum payload budget in bytes
+    /// Refuse a file that is larger than this number of bytes
     #[arg(long = "max-bytes", default_value_t = 64 * 1024 * 1024)]
     max_bytes: u64,
+}
+
+// What `recv` and `swarm get` have in common. (As a doc comment this would become their help.)
+#[derive(Args, Debug)]
+struct AtpRemoteReceiveArgs {
+    /// Directory for what a repeated command needs to continue an interrupted one
+    #[arg(long = "state-dir", default_value = "~/.atp/incoming")]
+    state_dir: PathBuf,
+
+    /// File with the end-to-end secret that the sender has, too
+    #[arg(long = "secret-file")]
+    secret_file: PathBuf,
+
+    /// Replace another file of the same name
+    #[arg(long = "overwrite", action = ArgAction::SetTrue)]
+    overwrite: bool,
+
+    /// Accept a file name that begins with a dot
+    #[arg(long = "allow-hidden", action = ArgAction::SetTrue)]
+    allow_hidden: bool,
 }
 
 #[derive(Args, Debug)]
@@ -1031,19 +1136,10 @@ struct AtpRemoteRecvArgs {
     #[arg(long = "dest")]
     dest: PathBuf,
 
-    /// Durable receiver staging/checkpoint directory for crash+resume
-    #[arg(long = "state-dir")]
-    state_dir: PathBuf,
+    #[command(flatten)]
+    receive: AtpRemoteReceiveArgs,
 
-    /// End-to-end shared secret used with #100 JointTransportSession AEAD
-    #[arg(long = "secret")]
-    secret: String,
-
-    /// Optional fault-injection stop point after N newly verified chunks (simulates crash)
-    #[arg(long = "stop-after-chunks")]
-    stop_after_chunks: Option<u32>,
-
-    /// #99 maximum payload budget in bytes
+    /// Refuse a file that is larger than this number of bytes
     #[arg(long = "max-bytes", default_value_t = 64 * 1024 * 1024)]
     max_bytes: u64,
 }
@@ -1059,55 +1155,72 @@ struct AtpRemoteCancelArgs {
 }
 
 #[derive(Args, Debug)]
+struct AtpSwarmSealArgs {
+    /// File to seal
+    #[arg(long = "source")]
+    source: PathBuf,
+
+    /// Peer ID that the recipient sees as the sender
+    #[arg(long = "sender")]
+    sender: String,
+
+    /// Peer ID of the recipient, the only one that donors give the chunks to
+    #[arg(long = "recipient")]
+    recipient: String,
+
+    /// File with the end-to-end secret that the recipient has, too (`atp keygen` creates one)
+    #[arg(long = "secret-file")]
+    secret_file: PathBuf,
+
+    /// Create this file with the data set
+    #[arg(long = "out")]
+    out: PathBuf,
+
+    /// File name for the recipient (default: the name of the source file)
+    #[arg(long = "name")]
+    name: Option<String>,
+
+    /// Time in milliseconds, from now, for which donors serve the data set (default: 14 days)
+    #[arg(long = "ttl-ms")]
+    ttl_ms: Option<u64>,
+
+    /// Chunk size in bytes, at most 4194304 (default: 8192)
+    #[arg(long = "chunk-size")]
+    chunk_size: Option<usize>,
+}
+
+#[derive(Args, Debug)]
 struct AtpSwarmDonorArgs {
     /// Loopback address to listen on (e.g. 127.0.0.1:0)
     #[arg(long = "listen", default_value = "127.0.0.1:0")]
     listen: String,
 
-    /// JSON file containing one SwarmDonorDataset (or array of datasets)
-    #[arg(long = "dataset")]
-    dataset: PathBuf,
+    /// Data set from `swarm seal`; can be given more than once
+    #[arg(long = "dataset", required = true, value_name = "FILE")]
+    datasets: Vec<PathBuf>,
 
-    /// JSON file listing registered peer accounts
+    /// JSON file listing registered peer accounts (`atp keygen` creates it)
     #[arg(long = "accounts")]
     accounts: PathBuf,
-
-    /// Donor behavior: honest, late, corrupt, duplicate
-    #[arg(long = "behavior", default_value = "honest")]
-    behavior: String,
-
-    /// Artificial response delay in milliseconds for --behavior late
-    #[arg(long = "delay-ms", default_value_t = 0)]
-    delay_ms: u64,
-
-    /// Comma-separated chunk indices to corrupt for --behavior corrupt (empty = all)
-    #[arg(long = "corrupt-chunks", value_delimiter = ',')]
-    corrupt_chunks: Vec<u32>,
-
-    /// Target chunk index for --behavior duplicate
-    #[arg(long = "dup-target", default_value_t = 1)]
-    dup_target: u32,
-
-    /// Substituted chunk index for --behavior duplicate
-    #[arg(long = "dup-sub", default_value_t = 0)]
-    dup_sub: u32,
 }
 
 #[derive(Args, Debug)]
 struct AtpSwarmGetArgs {
-    /// One or more live swarm donor host:port addresses
-    #[arg(long = "donor", required = true)]
+    /// Address of a donor; can be given more than once
+    #[arg(long = "donor", required = true, value_name = "HOST:PORT")]
     donors: Vec<String>,
 
     /// Authenticated caller peer ID
     #[arg(long = "peer")]
     peer: String,
 
-    /// Shared authentication token for RPC authentication
-    #[arg(long = "auth-token")]
-    auth_token: String,
+    /// File with the caller's authentication token (falls back to the token in ASUPERSYNC_ATP_AUTH_TOKEN)
+    ///
+    /// Every donor has to know this token, so take one that opens nothing else.
+    #[arg(long = "auth-token-file")]
+    auth_token_file: Option<PathBuf>,
 
-    /// Transfer ID to retrieve
+    /// Transfer ID that `swarm seal` printed
     #[arg(long = "transfer-id")]
     transfer_id: String,
 
@@ -1115,31 +1228,18 @@ struct AtpSwarmGetArgs {
     #[arg(long = "dest")]
     dest: PathBuf,
 
-    /// Durable receiver staging/checkpoint directory
-    #[arg(long = "state-dir")]
-    state_dir: PathBuf,
+    #[command(flatten)]
+    receive: AtpRemoteReceiveArgs,
 
-    /// End-to-end shared secret used with #100 JointTransportSession AEAD
-    #[arg(long = "secret")]
-    secret: String,
-
-    /// Maximum retries per individual chunk
+    /// How often a donor is asked again for a chunk that it did not deliver
     #[arg(long = "max-retries-per-chunk", default_value_t = 4)]
     max_retries_per_chunk: u32,
 
-    /// Maximum total chunk pull attempts across all donors
-    #[arg(long = "max-total-attempts", default_value_t = 128)]
-    max_total_attempts: u32,
-
-    /// Per-request socket timeout in milliseconds
+    /// Time in milliseconds for each request, the answer included
     #[arg(long = "timeout-ms", default_value_t = 1_500)]
     timeout_ms: u64,
 
-    /// Optional fault-injection stop point after N newly verified chunks
-    #[arg(long = "stop-after-chunks")]
-    stop_after_chunks: Option<u32>,
-
-    /// #99 maximum payload budget in bytes
+    /// Refuse a file that is larger than this number of bytes
     #[arg(long = "max-bytes", default_value_t = 64 * 1024 * 1024)]
     max_bytes: u64,
 }
@@ -1154,9 +1254,9 @@ struct AtpControlClientArgs {
     #[arg(long = "caller")]
     caller: Option<String>,
 
-    /// Shared authentication token for the ATP transfer control service (falls back to ASUPERSYNC_ATP_AUTH_TOKEN)
-    #[arg(long = "auth-token")]
-    auth_token: Option<String>,
+    /// File with the caller's authentication token (falls back to the token in ASUPERSYNC_ATP_AUTH_TOKEN)
+    #[arg(long = "auth-token-file")]
+    auth_token_file: Option<PathBuf>,
 
     /// Explicit idempotency transaction ID for durable replay / lost-reply recovery (falls back to ASUPERSYNC_ATP_TX_ID)
     #[arg(long = "transaction-id")]
@@ -1177,9 +1277,9 @@ struct AtpInboxControlArgs {
     #[arg(long = "caller", global = true)]
     caller: Option<String>,
 
-    /// Shared authentication token for the ATP transfer control service (falls back to ASUPERSYNC_ATP_AUTH_TOKEN)
-    #[arg(long = "auth-token", global = true)]
-    auth_token: Option<String>,
+    /// File with the caller's authentication token (falls back to the token in ASUPERSYNC_ATP_AUTH_TOKEN)
+    #[arg(long = "auth-token-file", global = true)]
+    auth_token_file: Option<PathBuf>,
 
     /// Explicit idempotency transaction ID for durable replay / lost-reply recovery (falls back to ASUPERSYNC_ATP_TX_ID)
     #[arg(long = "transaction-id", global = true)]
@@ -1195,7 +1295,7 @@ impl From<&AtpInboxControlArgs> for AtpControlClientArgs {
         Self {
             service: args.service.clone(),
             caller: args.caller.clone(),
-            auth_token: args.auth_token.clone(),
+            auth_token_file: args.auth_token_file.clone(),
             transaction_id: args.transaction_id.clone(),
             timeout_ms: args.timeout_ms,
         }
@@ -5511,6 +5611,7 @@ fn run_atp(args: AtpArgs, output: &mut Output) -> Result<(), CliError> {
         AtpCommand::Relay(args) => atp_relay(&args, output),
         AtpCommand::Mailbox(args) => atp_mailbox(&args, output),
         AtpCommand::Swarm(args) => atp_swarm(&args, output),
+        AtpCommand::Keygen(args) => atp_keygen(&args, output),
         AtpCommand::Inbox(args) => atp_inbox(&args, output),
         AtpCommand::Resume(args) => atp_resume(&args, output),
         AtpCommand::Cancel(args) => atp_cancel(&args, output),
@@ -6584,19 +6685,14 @@ fn build_atp_discovery_client(
             .exit_code(ExitCode::USER_ERROR)
         })?;
 
-    let auth_token = args
-        .auth_token
-        .clone()
-        .or_else(|| std::env::var("ASUPERSYNC_ATP_AUTH_TOKEN").ok())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            CliError::new(
-                "atp_discovery_unauthenticated",
-                format!("Missing authentication token for `atp {command}`"),
-            )
-            .detail("Pass --auth-token <token> or set ASUPERSYNC_ATP_AUTH_TOKEN")
-            .exit_code(ExitCode::USER_ERROR)
-        })?;
+    let auth_token = atp_auth_token(args.auth_token_file.as_deref())?.ok_or_else(|| {
+        CliError::new(
+            "atp_discovery_unauthenticated",
+            format!("Missing authentication token for `atp {command}`"),
+        )
+        .detail(NO_ATP_AUTH_TOKEN)
+        .exit_code(ExitCode::USER_ERROR)
+    })?;
 
     Ok(
         asupersync::atp::discovery_service::AtpDiscoveryClient::new(endpoint, caller, auth_token)
@@ -6987,14 +7083,73 @@ fn map_remote_transfer_error(
             ("atp_invalid_mode_evidence", ExitCode::USER_ERROR)
         }
         RemoteTransferError::DataDirInUse { .. } => ("atp_data_dir_in_use", ExitCode::USER_ERROR),
+        RemoteTransferError::TransferInProgress { .. } => {
+            ("atp_transfer_in_progress", ExitCode::USER_ERROR)
+        }
+        RemoteTransferError::WrongStage { .. } => ("atp_wrong_stage", ExitCode::USER_ERROR),
+        RemoteTransferError::WeakSecret { .. } => ("atp_weak_secret", ExitCode::USER_ERROR),
+        RemoteTransferError::UnsafeFilename { .. } => ("atp_unsafe_filename", ExitCode::USER_ERROR),
+        RemoteTransferError::DestinationExists { .. } => {
+            ("atp_destination_exists", ExitCode::USER_ERROR)
+        }
+        RemoteTransferError::NoDonorLeft { .. } => ("atp_no_donor_left", ExitCode::RUNTIME_ERROR),
+        RemoteTransferError::PublishFailed { .. } => ("atp_publish_failed", ExitCode::USER_ERROR),
+        RemoteTransferError::DeliveredFileMissing { .. } => {
+            ("atp_delivered_file_missing", ExitCode::USER_ERROR)
+        }
         RemoteTransferError::Io { .. } => ("atp_remote_io_error", ExitCode::RUNTIME_ERROR),
     };
     CliError::new(code, err.to_string()).exit_code(exit)
 }
 
+const NO_ATP_AUTH_TOKEN: &str = "Pass --auth-token-file <file> or set ASUPERSYNC_ATP_AUTH_TOKEN";
+
+/// The token that proves who the caller is, from `file` or else from the environment. No argument
+/// takes the token itself, because every local user can read the arguments of a process.
+fn atp_auth_token(file: Option<&Path>) -> Result<Option<String>, CliError> {
+    use asupersync::atp::remote_transfer_service::load_token_file;
+
+    match file {
+        Some(file) => load_token_file(file)
+            .map(Some)
+            .map_err(map_remote_transfer_error),
+        None => Ok(std::env::var("ASUPERSYNC_ATP_AUTH_TOKEN")
+            .ok()
+            .filter(|token| !token.is_empty())),
+    }
+}
+
+fn atp_keygen(args: &AtpKeygenArgs, output: &mut Output) -> Result<(), CliError> {
+    use asupersync::atp::remote_transfer_service::{create_account, create_secret_file};
+
+    let created = match (
+        &args.secret_file,
+        &args.auth_token_file,
+        &args.peer,
+        &args.accounts,
+    ) {
+        (Some(secret_file), None, None, None) => {
+            create_secret_file(secret_file).map_err(map_remote_transfer_error)?;
+            serde_json::json!({ "secret_file": secret_file })
+        }
+        (None, Some(token_file), Some(peer), Some(accounts)) => {
+            create_account(accounts, peer, token_file).map_err(map_remote_transfer_error)?;
+            serde_json::json!({
+                "auth_token_file": token_file,
+                "peer": peer,
+                "accounts": accounts,
+            })
+        }
+        _ => unreachable!("clap accepts no other combination"),
+    };
+    output
+        .write(&JsonOutputValue::new(created))
+        .map_err(output_write_error("ATP keygen"))
+}
+
 fn atp_remote_serve(args: &AtpRemoteServeArgs) -> Result<(), CliError> {
     use asupersync::atp::remote_transfer_service::{
-        IntermediaryQuotaPolicy, LiveRelayMailboxService, RemoteServiceProfile, load_accounts_file,
+        LiveRelayMailboxService, RemoteServiceProfile, load_accounts_file,
     };
     use std::io::Write as _;
     use std::net::ToSocketAddrs;
@@ -7041,289 +7196,258 @@ fn atp_remote_serve(args: &AtpRemoteServeArgs) -> Result<(), CliError> {
     Err(map_remote_transfer_error(service.wait()))
 }
 
+/// A client for the relay or for swarm donors, which know the caller as `peer`.
+fn atp_remote_client(
+    peer: &str,
+    auth_token_file: Option<&Path>,
+    budget: RemoteTransferBudget,
+) -> Result<RemoteTransferClient, CliError> {
+    let auth_token = atp_auth_token(auth_token_file)?.ok_or_else(|| {
+        CliError::new(
+            "atp_unauthenticated",
+            "ATP authentication token is required",
+        )
+        .detail(NO_ATP_AUTH_TOKEN)
+        .exit_code(ExitCode::USER_ERROR)
+    })?;
+    Ok(RemoteTransferClient::new(peer, auth_token, budget))
+}
+
+impl AtpRemoteEndpointAuthArgs {
+    fn client(&self, max_payload_bytes: Option<u64>) -> Result<RemoteTransferClient, CliError> {
+        let default = RemoteTransferBudget::default();
+        let budget = RemoteTransferBudget {
+            max_payload_bytes: max_payload_bytes.unwrap_or(default.max_payload_bytes),
+            request_timeout_ms: self.timeout_ms,
+            ..default
+        };
+        atp_remote_client(&self.peer, self.auth_token_file.as_deref(), budget)
+    }
+}
+
+impl AtpRemoteReceiveArgs {
+    fn options(&self) -> ReceiveOptions {
+        ReceiveOptions {
+            overwrite: self.overwrite,
+            allow_hidden: self.allow_hidden,
+        }
+    }
+}
+
+fn expand_user_home(path: &Path) -> Result<PathBuf, CliError> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    expand_home(path, home.as_deref())
+}
+
 fn atp_relay(args: &AtpRelayArgs, output: &mut Output) -> Result<(), CliError> {
-    use asupersync::atp::remote_transfer_service::{
-        ModeNegotiationOffer, RemoteTransferBudget, RemoteTransferClient, RemoteTransferMode,
-    };
+    let mode = RemoteTransferMode::Relay;
     match &args.command {
-        AtpRelayCommand::Serve(serve_args) => atp_remote_serve(serve_args),
-        AtpRelayCommand::Negotiate(neg) => {
-            let mode = RemoteTransferMode::parse_label(&neg.mode).map_err(map_remote_transfer_error)?;
-            let mut offer = ModeNegotiationOffer::protected(mode);
-            offer.allow_plaintext = neg.allow_plaintext;
-            let client = RemoteTransferClient::new(
-                &neg.auth.peer,
-                &neg.auth.auth_token,
-                RemoteTransferBudget {
-                    request_timeout_ms: neg.auth.timeout_ms,
-                    ..RemoteTransferBudget::default()
-                },
-            );
-            let decision = client
-                .negotiate(&neg.auth.service, offer)
-                .map_err(map_remote_transfer_error)?;
-            output
-                .write(&JsonOutputValue::new(decision))
-                .map_err(output_write_error("ATP relay negotiate"))?;
-            Ok(())
-        }
-        AtpRelayCommand::Send(send) => {
-            let client = RemoteTransferClient::new(
-                &send.auth.peer,
-                &send.auth.auth_token,
-                RemoteTransferBudget {
-                    max_payload_bytes: send.max_bytes,
-                    request_timeout_ms: send.auth.timeout_ms,
-                    ..RemoteTransferBudget::default()
-                },
-            );
-            let receipt = client
-                .send_via_intermediary(
-                    &send.auth.service,
-                    RemoteTransferMode::Relay,
-                    &send.recipient,
-                    &send.source,
-                    send.secret.as_bytes(),
-                    send.ttl_ms,
-                    send.chunk_size,
-                )
-                .map_err(map_remote_transfer_error)?;
-            output
-                .write(&JsonOutputValue::new(receipt))
-                .map_err(output_write_error("ATP relay send"))?;
-            Ok(())
-        }
-        AtpRelayCommand::Recv(recv) => {
-            let client = RemoteTransferClient::new(
-                &recv.auth.peer,
-                &recv.auth.auth_token,
-                RemoteTransferBudget {
-                    max_payload_bytes: recv.max_bytes,
-                    request_timeout_ms: recv.auth.timeout_ms,
-                    ..RemoteTransferBudget::default()
-                },
-            );
-            let receipt = client
-                .receive_from_intermediary(
-                    &recv.auth.service,
-                    RemoteTransferMode::Relay,
-                    &recv.transfer_id,
-                    &recv.dest,
-                    &recv.state_dir,
-                    recv.secret.as_bytes(),
-                    recv.stop_after_chunks,
-                )
-                .map_err(map_remote_transfer_error)?;
-            output
-                .write(&JsonOutputValue::new(receipt))
-                .map_err(output_write_error("ATP relay recv"))?;
-            Ok(())
-        }
-        AtpRelayCommand::Cancel(cancel) => {
-            let client = RemoteTransferClient::new(
-                &cancel.auth.peer,
-                &cancel.auth.auth_token,
-                RemoteTransferBudget {
-                    request_timeout_ms: cancel.auth.timeout_ms,
-                    ..RemoteTransferBudget::default()
-                },
-            );
-            let reclaimed = client
-                .cancel_transfer(&cancel.auth.service, &cancel.transfer_id)
-                .map_err(map_remote_transfer_error)?;
-            output
-                .write(&JsonOutputValue::new(serde_json::json!({
-                    "transfer_id": cancel.transfer_id,
-                    "cancelled": true,
-                    "reclaimed_bytes": reclaimed,
-                })))
-                .map_err(output_write_error("ATP relay cancel"))?;
-            Ok(())
-        }
-        AtpRelayCommand::Status(auth) => {
-            let client = RemoteTransferClient::new(
-                &auth.peer,
-                &auth.auth_token,
-                RemoteTransferBudget {
-                    request_timeout_ms: auth.timeout_ms,
-                    ..RemoteTransferBudget::default()
-                },
-            );
-            let status = client
-                .intermediary_status(&auth.service)
-                .map_err(map_remote_transfer_error)?;
-            output
-                .write(&JsonOutputValue::new(status))
-                .map_err(output_write_error("ATP relay status"))?;
-            Ok(())
-        }
-        AtpRelayCommand::Cleanup(auth) => {
-            let client = RemoteTransferClient::new(
-                &auth.peer,
-                &auth.auth_token,
-                RemoteTransferBudget {
-                    request_timeout_ms: auth.timeout_ms,
-                    ..RemoteTransferBudget::default()
-                },
-            );
-            let (expired_cleaned, reclaimed_bytes) = client
-                .cleanup_expired(&auth.service)
-                .map_err(map_remote_transfer_error)?;
-            output
-                .write(&JsonOutputValue::new(serde_json::json!({
-                    "expired_cleaned": expired_cleaned,
-                    "reclaimed_bytes": reclaimed_bytes,
-                })))
-                .map_err(output_write_error("ATP relay cleanup"))?;
-            Ok(())
-        }
+        AtpRelayCommand::Serve(args) => atp_remote_serve(args),
+        AtpRelayCommand::Negotiate(args) => atp_remote_negotiate(args, output),
+        AtpRelayCommand::Send(args) => atp_remote_send(args, mode, output),
+        AtpRelayCommand::List(args) => atp_remote_list(args, mode, output),
+        AtpRelayCommand::Recv(args) => atp_remote_recv(args, mode, output),
+        AtpRelayCommand::Cancel(args) => atp_remote_cancel(args, output),
+        AtpRelayCommand::Status(args) => atp_remote_status(args, output),
+        AtpRelayCommand::Cleanup(args) => atp_remote_cleanup(args, output),
     }
 }
 
 fn atp_mailbox(args: &AtpMailboxArgs, output: &mut Output) -> Result<(), CliError> {
-    use asupersync::atp::remote_transfer_service::{
-        RemoteTransferBudget, RemoteTransferClient, RemoteTransferMode,
-    };
+    let mode = RemoteTransferMode::DeferredMailbox;
     match &args.command {
-        AtpMailboxCommand::Send(send) => {
-            let client = RemoteTransferClient::new(
-                &send.auth.peer,
-                &send.auth.auth_token,
-                RemoteTransferBudget {
-                    max_payload_bytes: send.max_bytes,
-                    request_timeout_ms: send.auth.timeout_ms,
-                    ..RemoteTransferBudget::default()
-                },
-            );
-            let receipt = client
-                .send_via_intermediary(
-                    &send.auth.service,
-                    RemoteTransferMode::DeferredMailbox,
-                    &send.recipient,
-                    &send.source,
-                    send.secret.as_bytes(),
-                    send.ttl_ms,
-                    send.chunk_size,
-                )
-                .map_err(map_remote_transfer_error)?;
-            output
-                .write(&JsonOutputValue::new(receipt))
-                .map_err(output_write_error("ATP mailbox send"))?;
-            Ok(())
-        }
-        AtpMailboxCommand::List(auth) => {
-            let client = RemoteTransferClient::new(
-                &auth.peer,
-                &auth.auth_token,
-                RemoteTransferBudget {
-                    request_timeout_ms: auth.timeout_ms,
-                    ..RemoteTransferBudget::default()
-                },
-            );
-            let list = client
-                .list_recipient_transfers(&auth.service, Some(RemoteTransferMode::DeferredMailbox))
-                .map_err(map_remote_transfer_error)?;
-            output
-                .write(&JsonOutputValue::new(list))
-                .map_err(output_write_error("ATP mailbox list"))?;
-            Ok(())
-        }
-        AtpMailboxCommand::Recv(recv) => {
-            let client = RemoteTransferClient::new(
-                &recv.auth.peer,
-                &recv.auth.auth_token,
-                RemoteTransferBudget {
-                    max_payload_bytes: recv.max_bytes,
-                    request_timeout_ms: recv.auth.timeout_ms,
-                    ..RemoteTransferBudget::default()
-                },
-            );
-            let receipt = client
-                .receive_from_intermediary(
-                    &recv.auth.service,
-                    RemoteTransferMode::DeferredMailbox,
-                    &recv.transfer_id,
-                    &recv.dest,
-                    &recv.state_dir,
-                    recv.secret.as_bytes(),
-                    recv.stop_after_chunks,
-                )
-                .map_err(map_remote_transfer_error)?;
-            output
-                .write(&JsonOutputValue::new(receipt))
-                .map_err(output_write_error("ATP mailbox recv"))?;
-            Ok(())
-        }
-        AtpMailboxCommand::Cancel(cancel) => {
-            let client = RemoteTransferClient::new(
-                &cancel.auth.peer,
-                &cancel.auth.auth_token,
-                RemoteTransferBudget {
-                    request_timeout_ms: cancel.auth.timeout_ms,
-                    ..RemoteTransferBudget::default()
-                },
-            );
-            let reclaimed = client
-                .cancel_transfer(&cancel.auth.service, &cancel.transfer_id)
-                .map_err(map_remote_transfer_error)?;
-            output
-                .write(&JsonOutputValue::new(serde_json::json!({
-                    "transfer_id": cancel.transfer_id,
-                    "cancelled": true,
-                    "reclaimed_bytes": reclaimed,
-                })))
-                .map_err(output_write_error("ATP mailbox cancel"))?;
-            Ok(())
-        }
-        AtpMailboxCommand::Status(auth) => {
-            let client = RemoteTransferClient::new(
-                &auth.peer,
-                &auth.auth_token,
-                RemoteTransferBudget {
-                    request_timeout_ms: auth.timeout_ms,
-                    ..RemoteTransferBudget::default()
-                },
-            );
-            let status = client
-                .intermediary_status(&auth.service)
-                .map_err(map_remote_transfer_error)?;
-            output
-                .write(&JsonOutputValue::new(status))
-                .map_err(output_write_error("ATP mailbox status"))?;
-            Ok(())
-        }
-        AtpMailboxCommand::Cleanup(auth) => {
-            let client = RemoteTransferClient::new(
-                &auth.peer,
-                &auth.auth_token,
-                RemoteTransferBudget {
-                    request_timeout_ms: auth.timeout_ms,
-                    ..RemoteTransferBudget::default()
-                },
-            );
-            let (expired_cleaned, reclaimed_bytes) = client
-                .cleanup_expired(&auth.service)
-                .map_err(map_remote_transfer_error)?;
-            output
-                .write(&JsonOutputValue::new(serde_json::json!({
-                    "expired_cleaned": expired_cleaned,
-                    "reclaimed_bytes": reclaimed_bytes,
-                })))
-                .map_err(output_write_error("ATP mailbox cleanup"))?;
-            Ok(())
-        }
+        AtpMailboxCommand::Send(args) => atp_remote_send(args, mode, output),
+        AtpMailboxCommand::List(args) => atp_remote_list(args, mode, output),
+        AtpMailboxCommand::Recv(args) => atp_remote_recv(args, mode, output),
+        AtpMailboxCommand::Cancel(args) => atp_remote_cancel(args, output),
+        AtpMailboxCommand::Status(args) => atp_remote_status(args, output),
+        AtpMailboxCommand::Cleanup(args) => atp_remote_cleanup(args, output),
     }
+}
+
+fn atp_remote_negotiate(
+    args: &AtpRemoteNegotiateArgs,
+    output: &mut Output,
+) -> Result<(), CliError> {
+    let mode = RemoteTransferMode::parse_label(&args.mode).map_err(map_remote_transfer_error)?;
+    let mut offer = ModeNegotiationOffer::protected(mode);
+    offer.allow_plaintext = args.allow_plaintext;
+    let decision = args
+        .auth
+        .client(None)?
+        .negotiate(&args.auth.service, offer)
+        .map_err(map_remote_transfer_error)?;
+    output
+        .write(&JsonOutputValue::new(decision))
+        .map_err(output_write_error("ATP negotiation"))
+}
+
+fn atp_remote_send(
+    args: &AtpRemoteSendArgs,
+    mode: RemoteTransferMode,
+    output: &mut Output,
+) -> Result<(), CliError> {
+    let secret = load_secret_file(&args.secret_file).map_err(map_remote_transfer_error)?;
+    let options = SendOptions {
+        name: args.name.clone(),
+        ttl_ms: args.ttl_ms,
+        chunk_size: args.chunk_size,
+    };
+    let sent = args
+        .auth
+        .client(Some(args.max_bytes))?
+        .send_via_intermediary(
+            &args.auth.service,
+            mode,
+            &args.recipient,
+            &args.source,
+            &secret,
+            &expand_user_home(&args.state_dir)?,
+            &options,
+        )
+        .map_err(|failed| {
+            let mut error = map_remote_transfer_error(failed.error);
+            if let Some(transfer_id) = failed.transfer_id {
+                error = error.context("transfer_id", transfer_id);
+            }
+            if let Some(earlier) = failed.earlier_transfer {
+                error = error.context("earlier_transfer", earlier.to_string());
+            }
+            error
+        })?;
+    if let Some(earlier) = &sent.report.earlier_transfer {
+        eprintln!("note: {earlier}");
+    }
+    let receipt = &sent.report.receipt;
+    if receipt.delivered_to_recipient {
+        eprintln!("note: the recipient has this file already, from a send that was interrupted");
+    } else {
+        let expires_at = receipt.expires_at_unix_ms.saturating_mul(1_000_000);
+        let expires_at = asupersync::time::utc::format_unix_nanos_rfc3339(expires_at);
+        eprintln!("note: the relay keeps the file until {expires_at}");
+    }
+    // Only a receipt that has arrived ends the send. Without it the command can be repeated.
+    output
+        .write(&JsonOutputValue::new(&sent.report))
+        .and_then(|()| output.flush())
+        .map_err(output_write_error("ATP receipt"))?;
+    sent.finish().map_err(map_remote_transfer_error)
+}
+
+fn atp_remote_list(
+    args: &AtpRemoteListArgs,
+    mode: RemoteTransferMode,
+    output: &mut Output,
+) -> Result<(), CliError> {
+    let client = args.auth.client(None)?;
+    let transfers = if args.sent {
+        client.list_sent_transfers(&args.auth.service, Some(mode))
+    } else {
+        client.list_recipient_transfers(&args.auth.service, Some(mode))
+    };
+    output
+        .write(&JsonOutputValue::new(
+            transfers.map_err(map_remote_transfer_error)?,
+        ))
+        .map_err(output_write_error("ATP transfer list"))
+}
+
+fn atp_remote_recv(
+    args: &AtpRemoteRecvArgs,
+    mode: RemoteTransferMode,
+    output: &mut Output,
+) -> Result<(), CliError> {
+    let secret = load_secret_file(&args.receive.secret_file).map_err(map_remote_transfer_error)?;
+    let receipt = args
+        .auth
+        .client(Some(args.max_bytes))?
+        .receive_from_intermediary(
+            &args.auth.service,
+            mode,
+            &args.transfer_id,
+            &args.dest,
+            &expand_user_home(&args.receive.state_dir)?,
+            &secret,
+            args.receive.options(),
+        )
+        .map_err(map_remote_transfer_error)?;
+    output
+        .write(&JsonOutputValue::new(receipt))
+        .map_err(output_write_error("ATP receipt"))
+}
+
+fn atp_remote_cancel(args: &AtpRemoteCancelArgs, output: &mut Output) -> Result<(), CliError> {
+    let reclaimed_bytes = args
+        .auth
+        .client(None)?
+        .cancel_transfer(&args.auth.service, &args.transfer_id)
+        .map_err(map_remote_transfer_error)?;
+    output
+        .write(&JsonOutputValue::new(serde_json::json!({
+            "transfer_id": args.transfer_id,
+            "cancelled": true,
+            "reclaimed_bytes": reclaimed_bytes,
+        })))
+        .map_err(output_write_error("ATP cancellation"))
+}
+
+fn atp_remote_status(
+    auth: &AtpRemoteEndpointAuthArgs,
+    output: &mut Output,
+) -> Result<(), CliError> {
+    let status = auth
+        .client(None)?
+        .intermediary_status(&auth.service)
+        .map_err(map_remote_transfer_error)?;
+    output
+        .write(&JsonOutputValue::new(status))
+        .map_err(output_write_error("ATP relay status"))
+}
+
+fn atp_remote_cleanup(
+    auth: &AtpRemoteEndpointAuthArgs,
+    output: &mut Output,
+) -> Result<(), CliError> {
+    let (expired_cleaned, reclaimed_bytes) = auth
+        .client(None)?
+        .cleanup_expired(&auth.service)
+        .map_err(map_remote_transfer_error)?;
+    output
+        .write(&JsonOutputValue::new(serde_json::json!({
+            "expired_cleaned": expired_cleaned,
+            "reclaimed_bytes": reclaimed_bytes,
+        })))
+        .map_err(output_write_error("ATP relay cleanup"))
 }
 
 fn atp_swarm(args: &AtpSwarmArgs, output: &mut Output) -> Result<(), CliError> {
     use asupersync::atp::remote_transfer_service::{
-        LiveSwarmDonorService, RemoteTransferBudget, RemoteTransferClient, SwarmDonorBehavior,
-        SwarmDonorDataset, load_accounts_file,
+        LiveSwarmDonorService, SwarmDataset, load_accounts_file, seal_swarm_dataset,
     };
     use std::io::Write as _;
     use std::net::ToSocketAddrs;
 
     match &args.command {
+        AtpSwarmCommand::Seal(seal) => {
+            let secret = load_secret_file(&seal.secret_file).map_err(map_remote_transfer_error)?;
+            let options = SendOptions {
+                name: seal.name.clone(),
+                ttl_ms: seal.ttl_ms,
+                chunk_size: seal.chunk_size,
+            };
+            let sealed = seal_swarm_dataset(
+                &seal.source,
+                &seal.sender,
+                &seal.recipient,
+                &secret,
+                &seal.out,
+                &options,
+            )
+            .map_err(map_remote_transfer_error)?;
+            output
+                .write(&JsonOutputValue::new(sealed))
+                .map_err(output_write_error("ATP swarm data set"))
+        }
         AtpSwarmCommand::Donor(donor) => {
             let listen = donor
                 .listen
@@ -7338,75 +7462,52 @@ fn atp_swarm(args: &AtpSwarmArgs, output: &mut Output) -> Result<(), CliError> {
                     CliError::new("atp_listen_invalid", "listen address resolved to nothing")
                         .exit_code(ExitCode::USER_ERROR)
                 })?;
-            let raw = fs::read_to_string(&donor.dataset).map_err(|err| {
-                CliError::new("io_error", "failed to read swarm dataset JSON")
-                    .detail(format!("'{}': {err}", donor.dataset.display()))
-                    .exit_code(ExitCode::USER_ERROR)
-            })?;
-            let datasets: Vec<SwarmDonorDataset> =
-                if let Ok(single) = serde_json::from_str::<SwarmDonorDataset>(&raw) {
-                    vec![single]
-                } else {
-                    serde_json::from_str::<Vec<SwarmDonorDataset>>(&raw).map_err(|err| {
-                        CliError::new("invalid_argument", "failed to parse swarm dataset JSON")
-                            .detail(err.to_string())
-                            .exit_code(ExitCode::USER_ERROR)
-                    })?
-                };
+            let datasets = donor.datasets.iter().map(|path| SwarmDataset::open(path));
+            let datasets: Vec<SwarmDataset> = datasets
+                .collect::<Result<_, _>>()
+                .map_err(map_remote_transfer_error)?;
+            let transfers = datasets.iter().map(|dataset| {
+                serde_json::json!({
+                    "transfer_id": dataset.transfer_id(),
+                    "recipient_peer": dataset.recipient_peer(),
+                    "expires_at": dataset.expires_at(),
+                })
+            });
+            let transfers: Vec<serde_json::Value> = transfers.collect();
             let accounts = load_accounts_file(&donor.accounts).map_err(map_remote_transfer_error)?;
-            let behavior = match donor.behavior.trim().to_ascii_lowercase().as_str() {
-                "honest" => SwarmDonorBehavior::Honest,
-                "late" => SwarmDonorBehavior::Late {
-                    delay_ms: donor.delay_ms,
-                },
-                "corrupt" => SwarmDonorBehavior::InconsistentCorrupt {
-                    corrupt_chunks: donor.corrupt_chunks.clone(),
-                },
-                "duplicate" => SwarmDonorBehavior::DuplicateWrongIndex {
-                    target_chunk_index: donor.dup_target,
-                    substitute_chunk_index: donor.dup_sub,
-                },
-                other => {
-                    return Err(CliError::new(
-                        "invalid_argument",
-                        format!("unknown swarm donor behavior '{other}'"),
-                    )
-                    .exit_code(ExitCode::USER_ERROR));
-                }
-            };
-            let service = LiveSwarmDonorService::start(listen, datasets, accounts, behavior)
+            let service = LiveSwarmDonorService::start(listen, datasets, accounts)
                 .map_err(map_remote_transfer_error)?;
             let ready = serde_json::json!({
                 "status": "listening",
                 "listen_addr": service.local_addr().to_string(),
                 "profile": "swarm_donor",
                 "pid": std::process::id(),
+                "transfers": transfers,
             });
             println!("{ready}");
             let _ = std::io::stdout().flush();
             Err(map_remote_transfer_error(service.wait()))
         }
         AtpSwarmCommand::Get(get) => {
-            let client = RemoteTransferClient::new(
-                &get.peer,
-                &get.auth_token,
-                RemoteTransferBudget {
-                    max_payload_bytes: get.max_bytes,
-                    max_retries_per_chunk: get.max_retries_per_chunk,
-                    max_total_attempts: get.max_total_attempts,
-                    request_timeout_ms: get.timeout_ms,
-                },
-            );
-            let receipt = client
+            let secret =
+                load_secret_file(&get.receive.secret_file).map_err(map_remote_transfer_error)?;
+            let budget = RemoteTransferBudget {
+                max_payload_bytes: get.max_bytes,
+                max_retries_per_chunk: get.max_retries_per_chunk,
+                request_timeout_ms: get.timeout_ms,
+            };
+            let receipt = atp_remote_client(&get.peer, get.auth_token_file.as_deref(), budget)?
                 .receive_from_swarm_donors(
                     &get.donors,
                     &get.transfer_id,
                     &get.dest,
-                    &get.state_dir,
-                    get.secret.as_bytes(),
-                    get.stop_after_chunks,
+                    &expand_user_home(&get.receive.state_dir)?,
+                    &secret,
+                    get.receive.options(),
                 )
-                .map_err(map_remote_transfer_error)?;
+                .map_err(|failed| {
+                    map_remote_transfer_error(failed.error).context("donors", failed.donors)
+                })?;
             output
                 .write(&JsonOutputValue::new(receipt))
                 .map_err(output_write_error("ATP swarm get"))?;
@@ -7741,7 +7842,7 @@ fn build_atp_transfer_client(
         .detail(format!(
             "`atp {operation}` requires a live authenticated ATP transfer service. \
              Pass --service <host:port> (or set ASUPERSYNC_ATP_SERVICE) together with \
-             --caller and --auth-token."
+             --caller and --auth-token-file."
         ))
         .context("visibility_state", "unavailable")
         .context("service_reachable", false)
@@ -7761,22 +7862,17 @@ fn build_atp_transfer_client(
         .exit_code(ExitCode::USER_ERROR)
     })?;
 
-    let auth_token = control
-        .auth_token
-        .clone()
-        .or_else(|| std::env::var("ASUPERSYNC_ATP_AUTH_TOKEN").ok())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            CliError::new(
-                "atp_unauthenticated",
-                "ATP authentication token is required for authenticated transfer operations",
-            )
-            .detail("Pass --auth-token <token> or set ASUPERSYNC_ATP_AUTH_TOKEN.")
-            .context("visibility_state", "hidden")
-            .context("service_reachable", true)
-            .context("operation", operation)
-            .exit_code(ExitCode::USER_ERROR)
-        })?;
+    let auth_token = atp_auth_token(control.auth_token_file.as_deref())?.ok_or_else(|| {
+        CliError::new(
+            "atp_unauthenticated",
+            "ATP authentication token is required for authenticated transfer operations",
+        )
+        .detail(NO_ATP_AUTH_TOKEN)
+        .context("visibility_state", "hidden")
+        .context("service_reachable", true)
+        .context("operation", operation)
+        .exit_code(ExitCode::USER_ERROR)
+    })?;
 
     let tx_id = resolve_opt(&control.transaction_id, "ASUPERSYNC_ATP_TX_ID").unwrap_or_else(|| {
         asupersync::atp::transfer_service::AtpTransferClient::generate_transaction_id(operation)

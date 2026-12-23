@@ -129,6 +129,21 @@ artifacts.
   keep `ring` out of their graph (GitHub #96). `atp-cli` is `atp-cli-core` plus
   `tls`, with the same dependencies as in 0.7.0, so the `atp` binary always
   links the ring provider that its QUIC and live transfers need.
+- **ATP relay, mailbox and several donors on the command line (GitHub #106).**
+  `asupersync atp relay serve` runs a service that stores whole files and hands
+  them out; `atp relay` and `atp mailbox` send, list, receive and cancel. Without
+  a relay, `atp swarm seal` encrypts a file for one recipient, any number of
+  `atp swarm donor` processes serve copies of the result, and `atp swarm get`
+  fetches the file from them. Donors that fail, refuse or send something else do
+  not stop it as long as the others have all parts, and the receipt says what
+  each one did. Both ends hold a secret that encrypts content, name and digest,
+  so neither a relay nor a donor sees them. Mail waits for its recipient for up
+  to 14 days. An interrupted `send`, `recv` or `get` goes on where it stopped
+  when the same command runs again. A received file replaces another one only
+  with `--overwrite`. No secret is a command line argument: tokens and secrets
+  are in files, which `atp keygen` creates, and the token can also be in
+  `ASUPERSYNC_ATP_AUTH_TOKEN`. The connections are plain TCP, so these services
+  listen only on loopback addresses.
 - **Redis Cluster routing with reusable bounded node pools.** The opt-in
   cluster client discovers and atomically refreshes complete slot maps,
   checks explicit command keys and hash tags, routes directly to primary

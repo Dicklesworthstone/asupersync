@@ -15,14 +15,14 @@ use crate::net::atp::crypto::transport_session::{
     ATP_JOINT_CRYPTO_VERSION_V1, JointTransportSession, ProtectedPayloadKind, ProtectedWirePacket,
     SessionRole, SessionRootKey, TransportChannel, TransportCipherSuite, TransportProtectionPolicy,
 };
-use crate::net::atp::relay::{ProofTag, RelayReservationId, RelayTransport};
+use crate::net::atp::relay::{ProofTag, RelayReservationId};
 use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -39,9 +39,23 @@ pub const REMOTE_TRANSFER_SCHEMA_VERSION: &str = "atp-remote-transfer-v1";
 
 const AUTH_MAC_DOMAIN: &[u8] = b"asupersync:atp:remote-transfer-auth:v1\0";
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+/// Limit for a request to a swarm donor, which only gets short ones. The sender is unknown until
+/// the whole request is there.
+const MAX_DONOR_REQUEST_BYTES: usize = 64 * 1024;
 const DEFAULT_CHUNK_BYTES: usize = 8 * 1024;
+/// Sealed and written as hex digits, a chunk of this size still fits into a frame.
+const MAX_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_MAX_RECORDS_PER_EPOCH: u64 = 1_048_576;
 const TRANSFER_ID_PREFIX: &str = "atp-xfer-";
+/// Path code of these connections: plain TCP, only on loopback addresses.
+const TRANSPORT_CODE: &str = "atp_relay_tcp_plain";
+/// Least length of an end-to-end secret. The key is one fast hash of it and the relay stores the
+/// sealed manifest, so whoever has the relay can try short secrets one after the other.
+const MIN_SECRET_BYTES: usize = 32;
+/// How long a recipient can fetch a transfer when nobody says anything else: 14 days.
+const DEFAULT_LIFETIME_MS: u64 = 14 * 24 * 60 * 60 * 1000;
+/// How long an unfinished upload is kept, if the relay keeps a transfer that long at all.
+const UPLOAD_LIFETIME_MS: u64 = 24 * 60 * 60 * 1000;
 /// Connections that one service handles at the same time. A further one waits in the backlog.
 const MAX_CONNECTIONS: usize = 16;
 /// Time for one whole request, the wait for its first byte included, and again for its answer.
@@ -61,6 +75,9 @@ const RECORD_FILE: &str = "record.json";
 const MANIFEST_FILE: &str = "manifest.sealed";
 const CHUNKS_DIR: &str = "chunks";
 const CHUNK_LOG: &str = "stored.log";
+const CHECKPOINT_FILE: &str = "receiver_checkpoint.json";
+/// Format of a swarm data set.
+const DATASET_SCHEMA_VERSION: &str = "atp-swarm-dataset-v1";
 
 /// Transfer execution mode negotiated between endpoints and intermediaries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -253,13 +270,31 @@ pub enum TransferEvidenceProvenance {
     },
     /// Transfer assembled and verified from one or more independent swarm donor processes.
     LiveMultiDonorSwarm {
-        /// Donor addresses queried during retrieval.
-        donor_addrs: Vec<String>,
+        /// What each donor did in the run that completed the transfer.
+        donors: Vec<SwarmDonorReport>,
         /// Donor OS PIDs that contributed verified chunks.
         verified_donor_pids: Vec<u32>,
         /// OS PID of the receiver process.
         receiver_pid: u32,
     },
+}
+
+/// What one swarm donor did for a transfer.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct SwarmDonorReport {
+    /// Address of the donor, as the caller wrote it.
+    pub addr: String,
+    /// Chunks that came from it and were the right ones.
+    pub chunks: u32,
+    /// Size of these chunks in bytes.
+    pub bytes: u64,
+    /// Requests that it refused, or did not answer in time or with what was asked for.
+    pub failures: u32,
+    /// The last one of these failures.
+    pub last_failure: Option<String>,
+    /// It was not asked any more, because it refused a request or sent something forged.
+    pub excluded: bool,
 }
 
 /// Lifecycle stage of a transfer, separating durable intermediary acceptance
@@ -281,6 +316,20 @@ pub enum RemoteTransferStage {
     Cancelled,
     /// Expired past `expires_at_unix_ms`; intermediary storage reclaimed.
     Expired,
+}
+
+impl RemoteTransferStage {
+    /// How messages name this stage.
+    const fn description(self) -> &'static str {
+        match self {
+            Self::UploadingToIntermediary => "not completely uploaded",
+            Self::IntermediaryAccepted => "waiting for its recipient",
+            Self::RecipientPartialStaging => "partly fetched",
+            Self::RecipientVerifiedCommit => "delivered",
+            Self::Cancelled => "cancelled",
+            Self::Expired => "expired",
+        }
+    }
 }
 
 /// Registered principal credential for HMAC-authenticated RPCs.
@@ -320,7 +369,8 @@ pub struct IntermediaryQuotaPolicy {
     pub max_per_sender_bytes: u64,
     /// Maximum number of concurrent active transfers of any single sender.
     pub max_active_per_sender: usize,
-    /// Maximum single transfer TTL in milliseconds.
+    /// Longest time that a recipient can have, in milliseconds from the acceptance. A sender who
+    /// names no time gets this one.
     pub max_ttl_ms: u64,
 }
 
@@ -332,7 +382,7 @@ impl Default for IntermediaryQuotaPolicy {
             max_per_recipient_bytes: 32 * 1024 * 1024,
             max_per_sender_bytes: 32 * 1024 * 1024,
             max_active_per_sender: 64,
-            max_ttl_ms: 86_400_000,
+            max_ttl_ms: DEFAULT_LIFETIME_MS,
         }
     }
 }
@@ -342,11 +392,10 @@ impl Default for IntermediaryQuotaPolicy {
 pub struct RemoteTransferBudget {
     /// Maximum permitted plaintext payload size in bytes.
     pub max_payload_bytes: u64,
-    /// Maximum chunk fetch retries per individual chunk.
+    /// How often a swarm donor is asked again for a chunk that it did not deliver. This limits a
+    /// run to `chunks * donors * (max_retries_per_chunk + 1)` requests for chunks.
     pub max_retries_per_chunk: u32,
-    /// Maximum total chunk pull attempts across all donors.
-    pub max_total_attempts: u32,
-    /// Socket read/write timeout per request in milliseconds.
+    /// Time in milliseconds for a whole request, from the connection to the end of the answer.
     pub request_timeout_ms: u64,
 }
 
@@ -355,8 +404,8 @@ impl Default for RemoteTransferBudget {
         Self {
             max_payload_bytes: 64 * 1024 * 1024,
             max_retries_per_chunk: 4,
-            max_total_attempts: 256,
-            request_timeout_ms: 3_000,
+            // An intermediary answers only when its files are synced.
+            request_timeout_ms: 10_000,
         }
     }
 }
@@ -392,6 +441,7 @@ impl ModeNegotiationOffer {
 
 /// Explicit negotiation receipt returned by a live intermediary or donor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ModeNegotiationDecision {
     /// Protocol version.
     pub protocol_version: u32,
@@ -407,6 +457,8 @@ pub struct ModeNegotiationDecision {
     pub supported_modes: Vec<RemoteTransferMode>,
     /// Modes visibly unavailable on this endpoint.
     pub unavailable_modes: Vec<UnavailableModeRecord>,
+    /// Longest time that the recipient of a transfer can have. `None` from a swarm donor.
+    pub max_ttl_ms: Option<u64>,
     /// Confirms intermediary acceptance is distinct from delivery & verified commit.
     pub durable_acceptance_distinct_from_commit: bool,
     /// OS PID of the remote service answering the negotiation.
@@ -417,8 +469,11 @@ pub struct ModeNegotiationDecision {
 ///
 /// Explicitly distinguishes durable intermediary acceptance from recipient
 /// delivery and end-to-end verified commit (`delivered_to_recipient == false`,
-/// `verified_commit == false`, `verified_bytes == 0`).
+/// `verified_commit == false`, `verified_bytes == 0`). A sender who asks again after the
+/// recipient's commit gets the same receipt with `stage`, `delivered_to_recipient` and
+/// `verified_commit` as they are then.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct IntermediaryAcceptanceReceipt {
     /// Schema version.
     pub schema_version: String,
@@ -428,7 +483,7 @@ pub struct IntermediaryAcceptanceReceipt {
     pub reservation_id: String,
     /// Negotiated remote mode (`Relay` or `DeferredMailbox`).
     pub mode: RemoteTransferMode,
-    /// Relay transport code (`atp_relay_tcp_tls_443`).
+    /// Transport between the sender and the intermediary (`atp_relay_tcp_plain`).
     pub relay_transport_code: String,
     /// Authenticated sender identity.
     pub sender_peer: String,
@@ -462,6 +517,7 @@ pub struct IntermediaryAcceptanceReceipt {
 
 /// Status view of a transfer held by a live intermediary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct IntermediaryTransferSummary {
     /// Unique transfer ID.
     pub transfer_id: String,
@@ -497,6 +553,7 @@ pub struct IntermediaryTransferSummary {
 
 /// Intermediary quota & expiry accounting snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct IntermediaryStatusSnapshot {
     /// Service profile.
     pub service_profile: RemoteServiceProfile,
@@ -527,6 +584,7 @@ pub struct IntermediaryStatusSnapshot {
 /// Final end-to-end verified commit receipt minted ONLY by the recipient after
 /// full AEAD decryption, SHA-256 verification, fsync, and atomic publish.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct RemoteTransferReceipt {
     /// Schema version.
     pub schema_version: String,
@@ -534,9 +592,9 @@ pub struct RemoteTransferReceipt {
     pub transfer_id: String,
     /// Mode used to retrieve the transfer.
     pub mode: RemoteTransferMode,
-    /// Authenticated sender identity.
+    /// Sender according to the sealed manifest, which only holders of the secret can write.
     pub sender_peer: String,
-    /// Authenticated recipient identity.
+    /// Recipient according to the sealed manifest, and the peer that fetched the transfer.
     pub recipient_peer: String,
     /// Final lifecycle stage (`RecipientVerifiedCommit`).
     pub stage: RemoteTransferStage,
@@ -555,13 +613,13 @@ pub struct RemoteTransferReceipt {
     pub verified_chunks: u32,
     /// Chunks recovered from prior durable staging checkpoint on resume.
     pub resumed_chunks: u32,
-    /// Duplicate chunk deliveries safely ignored without double-counting.
+    /// Answers in this run with another chunk than the one asked for.
     pub duplicate_chunks_ignored: u64,
-    /// Corrupt/inconsistent chunk deliveries rejected by AEAD/SHA-256.
+    /// Chunks in this run that were not the ones that the sender sealed.
     pub corrupt_chunks_rejected: u64,
-    /// Late/timed-out chunk attempts retried within budget.
+    /// Requests for chunks in this run that got no answer in time, or none at all.
     pub timeout_retries: u64,
-    /// Total chunk pull attempts executed across all donors/intermediary.
+    /// Requests for chunks in this run, and one for each of `resumed_chunks`.
     pub total_chunk_attempts: u64,
     /// Negotiated `#100` AEAD cipher suite.
     pub negotiated_cipher_suite: String,
@@ -606,6 +664,8 @@ pub enum RemoteTransferError {
     IntegrityVerificationFailed { detail: String },
     /// Transfer ID was not found on intermediary or donor.
     NotFound { transfer_id: String },
+    /// Every swarm donor refused or sent something forged, and not all for the same reason.
+    NoDonorLeft { detail: String },
     /// Evidence check rejected a local direct transfer or mismatched mode receipt.
     InvalidModeEvidence {
         expected_mode: RemoteTransferMode,
@@ -613,6 +673,27 @@ pub enum RemoteTransferError {
     },
     /// Another running relay uses the data directory.
     DataDirInUse { data_dir: String },
+    /// Another running command sends the same file or receives the same transfer.
+    TransferInProgress { detail: String },
+    /// The transfer has reached a stage in which the request is not possible.
+    WrongStage {
+        transfer_id: String,
+        stage: RemoteTransferStage,
+    },
+    /// The end-to-end secret is short enough to be guessed.
+    WeakSecret { bytes: usize, min_bytes: usize },
+    /// A file name that must not be sent, or not be created in the destination directory.
+    UnsafeFilename { name: String, reason: String },
+    /// There is another file of this name, and nobody allowed to replace it.
+    DestinationExists { path: String },
+    /// The received file could not be put in its place without the risk of replacing another one.
+    PublishFailed { path: String, detail: String },
+    /// The transfer was delivered before, but the file is gone or has been changed since.
+    DeliveredFileMissing {
+        transfer_id: String,
+        path: String,
+        committed_at_unix_ms: u64,
+    },
     /// Transport or filesystem I/O failure.
     Io { detail: String },
 }
@@ -641,7 +722,9 @@ impl fmt::Display for RemoteTransferError {
                 now_unix_ms,
             } => write!(
                 f,
-                "transfer '{transfer_id}' expired at {expires_at_unix_ms} (now {now_unix_ms})"
+                "transfer '{transfer_id}' expired at {} (now {})",
+                rfc3339(*expires_at_unix_ms),
+                rfc3339(*now_unix_ms)
             ),
             Self::TransferCancelled { transfer_id } => {
                 write!(f, "transfer '{transfer_id}' was cancelled")
@@ -659,6 +742,7 @@ impl fmt::Display for RemoteTransferError {
                 write!(f, "integrity verification failed: {detail}")
             }
             Self::NotFound { transfer_id } => write!(f, "transfer '{transfer_id}' not found"),
+            Self::NoDonorLeft { detail } => write!(f, "no swarm donor is left: {detail}"),
             Self::InvalidModeEvidence {
                 expected_mode,
                 detail,
@@ -670,6 +754,37 @@ impl fmt::Display for RemoteTransferError {
             Self::DataDirInUse { data_dir } => {
                 write!(f, "another relay is running on data directory '{data_dir}'")
             }
+            Self::TransferInProgress { detail } => {
+                write!(f, "another command is still running: {detail}")
+            }
+            Self::WrongStage { transfer_id, stage } => write!(
+                f,
+                "transfer '{transfer_id}' is {}, which does not allow this",
+                stage.description()
+            ),
+            Self::WeakSecret { bytes, min_bytes } => write!(
+                f,
+                "the secret has {bytes} bytes and needs {min_bytes}; `asupersync atp keygen` creates one"
+            ),
+            Self::UnsafeFilename { name, reason } => {
+                write!(f, "unsafe file name {name:?}: {reason}")
+            }
+            Self::DestinationExists { path } => {
+                write!(f, "another file is at '{path}', and it was not replaced")
+            }
+            Self::PublishFailed { path, detail } => {
+                write!(f, "cannot create the received file '{path}': {detail}")
+            }
+            Self::DeliveredFileMissing {
+                transfer_id,
+                path,
+                committed_at_unix_ms,
+            } => write!(
+                f,
+                "transfer '{transfer_id}' was delivered to '{path}' at {}, but that file is gone or \
+                 has been changed, and the relay has deleted its copy: the sender has to send it again",
+                rfc3339(*committed_at_unix_ms)
+            ),
             Self::Io { detail } => write!(f, "I/O error: {detail}"),
         }
     }
@@ -800,46 +915,6 @@ pub fn verify_remote_mode_evidence(
     }
 }
 
-/// Build a `LocalDirectLoopback` receipt for negative evidence tests (or direct
-/// CLI transfers) so callers can explicitly distinguish direct transfers from
-/// remote modes.
-#[must_use]
-pub fn direct_transfer_receipt(
-    transfer_id: impl Into<String>,
-    sender_peer: impl Into<String>,
-    recipient_peer: impl Into<String>,
-    target_addr: impl Into<String>,
-    destination_path: impl Into<String>,
-    logical_filename: impl Into<String>,
-    verified_bytes: u64,
-    plaintext_sha256: impl Into<String>,
-) -> RemoteTransferReceipt {
-    RemoteTransferReceipt {
-        schema_version: REMOTE_TRANSFER_SCHEMA_VERSION.to_owned(),
-        transfer_id: transfer_id.into(),
-        mode: RemoteTransferMode::Direct,
-        sender_peer: sender_peer.into(),
-        recipient_peer: recipient_peer.into(),
-        stage: RemoteTransferStage::RecipientVerifiedCommit,
-        intermediary_acceptance_id: None,
-        destination_path: destination_path.into(),
-        logical_filename: logical_filename.into(),
-        verified_bytes,
-        plaintext_sha256: plaintext_sha256.into(),
-        verified_chunks: 1,
-        resumed_chunks: 0,
-        duplicate_chunks_ignored: 0,
-        corrupt_chunks_rejected: 0,
-        timeout_retries: 0,
-        total_chunk_attempts: 1,
-        negotiated_cipher_suite: "direct_unwrapped".to_owned(),
-        evidence_provenance: TransferEvidenceProvenance::LocalDirectLoopback {
-            target_addr: target_addr.into(),
-        },
-        committed_at_unix_ms: now_unix_ms(),
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Internal end-to-end AEAD manifest & chunk helpers (#100 JointTransportSession)
 // ---------------------------------------------------------------------------
@@ -847,6 +922,8 @@ pub fn direct_transfer_receipt(
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SealedEndToEndManifest {
     transfer_id: String,
+    sender_peer: String,
+    recipient_peer: String,
     logical_filename: String,
     plaintext_len: u64,
     plaintext_sha256: String,
@@ -855,12 +932,254 @@ struct SealedEndToEndManifest {
     sender_pid: u32,
 }
 
+impl SealedEndToEndManifest {
+    fn total_chunks(&self) -> u32 {
+        u32::try_from(self.chunk_sha256s.len()).unwrap_or(u32::MAX)
+    }
+
+    /// Whether `chunk` is what this manifest names under this number.
+    fn names_chunk(&self, chunk_index: u32, chunk: &[u8]) -> bool {
+        usize::try_from(chunk_index)
+            .ok()
+            .and_then(|index| self.chunk_sha256s.get(index))
+            .is_some_and(|expected| *expected == sha256_hex(chunk))
+    }
+
+    /// Cut the content the way this manifest says. An empty file has one empty chunk.
+    fn split<'a>(&self, plaintext: &'a [u8]) -> impl Iterator<Item = (u32, &'a [u8])> {
+        (0..).zip(split_content(plaintext, self.chunk_size))
+    }
+}
+
+fn split_content(plaintext: &[u8], chunk_size: usize) -> impl Iterator<Item = &[u8]> {
+    let empty = plaintext.is_empty().then_some(plaintext);
+    empty.into_iter().chain(plaintext.chunks(chunk_size.max(1)))
+}
+
+/// Read `content` in the chunks that [`split_content`] cuts, without having all of it in memory.
+fn for_each_chunk(
+    content: &mut impl Read,
+    chunk_size: usize,
+    mut use_chunk: impl FnMut(u32, &[u8]) -> Result<(), RemoteTransferError>,
+) -> Result<(), RemoteTransferError> {
+    let mut chunk = Vec::new();
+    for chunk_index in 0..=u32::MAX {
+        chunk.clear();
+        content
+            .by_ref()
+            .take(u64::try_from(chunk_size).unwrap_or(u64::MAX))
+            .read_to_end(&mut chunk)
+            .map_err(|err| RemoteTransferError::Io {
+                detail: format!("read the source: {err}"),
+            })?;
+        if !chunk.is_empty() || chunk_index == 0 {
+            use_chunk(chunk_index, &chunk)?;
+        }
+        if chunk.len() < chunk_size {
+            return Ok(());
+        }
+    }
+    Err(RemoteTransferError::BudgetExhausted {
+        detail: "the number of chunks exceeds u32; choose a larger chunk size".to_owned(),
+    })
+}
+
+/// A file on its way to one recipient.
+struct OutgoingFile<'a> {
+    secret: &'a [u8],
+    suite: TransportCipherSuite,
+    manifest: SealedEndToEndManifest,
+}
+
+impl<'a> OutgoingFile<'a> {
+    fn new(
+        secret: &'a [u8],
+        suite: TransportCipherSuite,
+        [sender_peer, recipient_peer]: [&str; 2],
+        logical_filename: String,
+        plaintext: &mut impl Read,
+        chunk_size: Option<usize>,
+    ) -> Result<Self, RemoteTransferError> {
+        let chunk_size = chunk_size.unwrap_or(DEFAULT_CHUNK_BYTES).max(64);
+        if chunk_size > MAX_CHUNK_BYTES {
+            return Err(RemoteTransferError::InvalidArgument {
+                detail: format!("chunk size {chunk_size} is above the limit of {MAX_CHUNK_BYTES}"),
+            });
+        }
+        let mut plaintext_len = 0_u64;
+        let mut plaintext_sha256 = Sha256::new();
+        let mut chunk_sha256s = Vec::new();
+        for_each_chunk(plaintext, chunk_size, |_, chunk| {
+            plaintext_len += u64::try_from(chunk.len()).unwrap_or(u64::MAX);
+            plaintext_sha256.update(chunk);
+            chunk_sha256s.push(sha256_hex(chunk));
+            Ok(())
+        })?;
+        let manifest = SealedEndToEndManifest {
+            transfer_id: generate_transfer_id()?,
+            sender_peer: sender_peer.to_owned(),
+            recipient_peer: recipient_peer.to_owned(),
+            logical_filename,
+            plaintext_len,
+            plaintext_sha256: hex::encode(plaintext_sha256.finalize()),
+            chunk_size,
+            chunk_sha256s,
+            sender_pid: std::process::id(),
+        };
+        Ok(Self {
+            secret,
+            suite,
+            manifest,
+        })
+    }
+
+    /// Only for a new manifest: a transfer ID must never seal two different ones.
+    fn seal_manifest(&self) -> Result<Vec<u8>, RemoteTransferError> {
+        let manifest =
+            serde_json::to_vec(&self.manifest).map_err(|err| RemoteTransferError::Io {
+                detail: format!("encode manifest: {err}"),
+            })?;
+        seal_e2e_packet(
+            self.secret,
+            &self.manifest.transfer_id,
+            self.suite,
+            "manifest",
+            ProtectedPayloadKind::ControlManifest,
+            &manifest,
+        )
+    }
+
+    /// Key and nonce come from the secret, the transfer and the chunk number alone. Other content
+    /// under the same number would give both away, so it is refused here.
+    fn seal_chunk(&self, chunk_index: u32, chunk: &[u8]) -> Result<Vec<u8>, RemoteTransferError> {
+        let transfer_id = &self.manifest.transfer_id;
+        if !self.manifest.names_chunk(chunk_index, chunk) {
+            return Err(RemoteTransferError::IntegrityVerificationFailed {
+                detail: format!("chunk {chunk_index} has changed since '{transfer_id}' began"),
+            });
+        }
+        seal_e2e_packet(
+            self.secret,
+            transfer_id,
+            self.suite,
+            &format!("chunk:{chunk_index}"),
+            ProtectedPayloadKind::DataSymbol,
+            chunk,
+        )
+    }
+
+    fn seal_chunks(
+        &self,
+        plaintext: &[u8],
+        wanted: impl Fn(u32) -> bool,
+    ) -> Result<Vec<(u32, Vec<u8>)>, RemoteTransferError> {
+        self.manifest
+            .split(plaintext)
+            .filter(|(chunk_index, _)| wanted(*chunk_index))
+            .map(|(chunk_index, chunk)| Ok((chunk_index, self.seal_chunk(chunk_index, chunk)?)))
+            .collect()
+    }
+}
+
+fn open_manifest(
+    secret: &[u8],
+    transfer_id: &str,
+    suite: TransportCipherSuite,
+    sealed_manifest_hex: &str,
+) -> Result<SealedEndToEndManifest, RemoteTransferError> {
+    let sealed = hex::decode(sealed_manifest_hex).map_err(|err| {
+        RemoteTransferError::IntegrityVerificationFailed {
+            detail: format!("invalid manifest hex: {err}"),
+        }
+    })?;
+    let manifest = open_e2e_packet(
+        secret,
+        transfer_id,
+        suite,
+        "manifest",
+        ProtectedPayloadKind::ControlManifest,
+        &sealed,
+    )?;
+    let manifest: SealedEndToEndManifest = serde_json::from_slice(&manifest).map_err(|err| {
+        RemoteTransferError::IntegrityVerificationFailed {
+            detail: format!("corrupt manifest JSON: {err}"),
+        }
+    })?;
+    if manifest.transfer_id != transfer_id {
+        return Err(RemoteTransferError::IntegrityVerificationFailed {
+            detail: "manifest transfer_id mismatch".to_owned(),
+        });
+    }
+    Ok(manifest)
+}
+
+fn check_secret(secret: &[u8]) -> Result<(), RemoteTransferError> {
+    if secret.len() < MIN_SECRET_BYTES {
+        return Err(RemoteTransferError::WeakSecret {
+            bytes: secret.len(),
+            min_bytes: MIN_SECRET_BYTES,
+        });
+    }
+    Ok(())
+}
+
+/// Refuse names that lead out of a directory or that a terminal would not show as they are.
+fn check_filename(name: &str, allow_hidden: bool) -> Result<(), RemoteTransferError> {
+    let reason = if name.is_empty() || name == "." || name == ".." {
+        "it is no file name"
+    } else if name.contains(['/', '\\']) || (cfg!(windows) && name.contains(':')) {
+        "it contains a path separator"
+    } else if name.contains(char::is_control) {
+        "it contains control characters"
+    } else if name.starts_with('.') && !allow_hidden {
+        "it begins with a dot, as many settings files do; --allow-hidden accepts it"
+    } else {
+        return Ok(());
+    };
+    Err(RemoteTransferError::UnsafeFilename {
+        name: name.to_owned(),
+        reason: reason.to_owned(),
+    })
+}
+
+/// The name under which a file is sent.
+fn name_to_send(source: &Path, name: Option<&str>) -> Result<String, RemoteTransferError> {
+    let own = source.file_name().unwrap_or_default();
+    let Some(name) = name.or_else(|| own.to_str()) else {
+        return Err(RemoteTransferError::UnsafeFilename {
+            name: own.to_string_lossy().into_owned(),
+            reason: "it is not UTF-8; give the file another name with --name".to_owned(),
+        });
+    };
+    check_filename(name, true)?;
+    Ok(name.to_owned())
+}
+
+fn check_ttl(ttl_ms: u64, max_ttl_ms: u64) -> Result<(), RemoteTransferError> {
+    if (1..=max_ttl_ms).contains(&ttl_ms) {
+        return Ok(());
+    }
+    Err(RemoteTransferError::InvalidArgument {
+        detail: format!("ttl_ms {ttl_ms} is outside the allowed range 1..={max_ttl_ms}"),
+    })
+}
+
+fn read_source(source: &Path) -> Result<Vec<u8>, RemoteTransferError> {
+    fs::read(source).map_err(|err| RemoteTransferError::Io {
+        detail: format!("read source '{}': {err}", source.display()),
+    })
+}
+
 fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis()
         .min(u128::from(u64::MAX)) as u64
+}
+
+fn rfc3339(unix_ms: u64) -> String {
+    crate::time::utc::format_unix_nanos_rfc3339(unix_ms.saturating_mul(1_000_000))
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -1168,24 +1487,172 @@ fn remove_leftovers(dir: &Path, name: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn atomic_write_bytes(path: &Path, data: &[u8]) -> Result<(), RemoteTransferError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|err| RemoteTransferError::Io {
-            detail: format!("create parent dir '{}': {err}", parent.display()),
-        })?;
+/// Create the absolute path `dir` with `create`, and make every new directory on the way survive
+/// a power failure.
+fn create_dir_durably(dir: &Path, create: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
+    let new: Vec<&Path> = dir.ancestors().take_while(|path| !path.exists()).collect();
+    create(dir)?;
+    let mut parents = new.into_iter().filter_map(Path::parent);
+    parents.try_for_each(sync_dir)
+}
+
+/// Write a file of a sender's or receiver's state, for this user only.
+fn write_state_json<T: Serialize>(path: &Path, value: &T) -> Result<(), RemoteTransferError> {
+    serde_json::to_vec_pretty(value)
+        .map_err(io::Error::from)
+        .and_then(|json| replace_file(path, &json, private_file()))
+        .map_err(|err| RemoteTransferError::Io {
+            detail: format!("write '{}': {err}", path.display()),
+        })
+}
+
+/// Read a file of a sender's or receiver's state. `None` if there is none.
+fn read_state_json<T: for<'de> Deserialize<'de>>(
+    path: &Path,
+) -> Result<Option<T>, RemoteTransferError> {
+    let json = match fs::read(path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        json => json,
+    };
+    json.and_then(|json| serde_json::from_slice(&json).map_err(io::Error::from))
+        .map(Some)
+        .map_err(|err| RemoteTransferError::Io {
+            detail: format!("read '{}': {err}", path.display()),
+        })
+}
+
+/// Take a lock that ends with this process. `None` if another process has it.
+fn try_lock_file(path: &Path) -> io::Result<Option<File>> {
+    let lock = private_file().create(true).truncate(false).open(path)?;
+    match lock.try_lock() {
+        Ok(()) => Ok(Some(lock)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(err)) => Err(err),
     }
-    let mut options = OpenOptions::new();
-    options.write(true);
-    replace_file(path, data, options).map_err(|err| RemoteTransferError::Io {
-        detail: format!("write '{}': {err}", path.display()),
+}
+
+/// A lock file that is there only while a command runs.
+struct CommandLock {
+    path: PathBuf,
+    _file: File,
+}
+
+impl CommandLock {
+    fn take(path: PathBuf, busy: &str) -> Result<Self, RemoteTransferError> {
+        let lock = Self::try_take(&path).map_err(|err| RemoteTransferError::Io {
+            detail: format!("lock '{}': {err}", path.display()),
+        })?;
+        match lock {
+            Some(file) => Ok(Self { path, _file: file }),
+            None => Err(RemoteTransferError::TransferInProgress {
+                detail: busy.to_owned(),
+            }),
+        }
+    }
+
+    fn try_take(path: &Path) -> io::Result<Option<File>> {
+        loop {
+            let Some(file) = try_lock_file(path)? else {
+                return Ok(None);
+            };
+            // The process that had the lock before may have removed the file just now.
+            if is_file_at(&file, path)? {
+                return Ok(Some(file));
+            }
+        }
+    }
+}
+
+impl Drop for CommandLock {
+    fn drop(&mut self) {
+        // Elsewhere nothing tells a waiting process that its lock file is gone, so it stays.
+        #[cfg(unix)]
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(unix)]
+fn is_file_at(file: &File, path: &Path) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt as _;
+    let held = file.metadata()?;
+    match fs::metadata(path) {
+        Ok(found) => Ok((held.dev(), held.ino()) == (found.dev(), found.ino())),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(not(unix))]
+fn is_file_at(_file: &File, _path: &Path) -> io::Result<bool> {
+    Ok(true)
+}
+
+/// A path that means the same in a later run, whatever directory that one starts in.
+fn absolute(path: &Path) -> Result<PathBuf, RemoteTransferError> {
+    std::path::absolute(path).map_err(|err| RemoteTransferError::InvalidArgument {
+        detail: format!("path '{}': {err}", path.display()),
     })
 }
 
-fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), RemoteTransferError> {
-    let bytes = serde_json::to_vec_pretty(value).map_err(|err| RemoteTransferError::Io {
-        detail: format!("serialize JSON: {err}"),
-    })?;
-    atomic_write_bytes(path, &bytes)
+/// Create the received file `name` in `dir`, in one step and with its whole content. Another file
+/// of this name is replaced only with `overwrite`; one with the same content is the result of an
+/// interrupted run and stays.
+fn publish_file(
+    dir: &Path,
+    name: &str,
+    content: &[u8],
+    transfer_id: &str,
+    options: ReceiveOptions,
+) -> Result<PathBuf, RemoteTransferError> {
+    check_filename(name, options.allow_hidden)?;
+    let dir = &absolute(dir)?;
+    let path = dir.join(name);
+    let failed = |detail: String| RemoteTransferError::PublishFailed {
+        path: path.display().to_string(),
+        detail,
+    };
+    let mut random = [0_u8; 8];
+    getrandom::fill(&mut random).map_err(|err| failed(err.to_string()))?;
+    let staged = dir.join(format!(".{transfer_id}.{}.tmp", hex::encode(random)));
+    let created = create_dir_durably(dir, |dir| fs::create_dir_all(dir));
+    let written = created.and_then(|()| {
+        let _ = remove_leftovers(dir, transfer_id);
+        let mut file = File::create_new(&staged)?;
+        file.write_all(content)?;
+        file.sync_all()
+    });
+    if let Err(err) = written {
+        let _ = fs::remove_file(&staged);
+        return Err(failed(err.to_string()));
+    }
+    let placed = if options.overwrite {
+        fs::rename(&staged, &path)
+    } else {
+        fs::hard_link(&staged, &path)
+    };
+    let _ = fs::remove_file(&staged);
+    match placed {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            let same = fs::symlink_metadata(&path).is_ok_and(|found| found.is_file())
+                && fs::read(&path).is_ok_and(|found| found == content);
+            if !same {
+                return Err(RemoteTransferError::DestinationExists {
+                    path: path.display().to_string(),
+                });
+            }
+        }
+        // The staged file could be created in the same directory, so this is about the link itself.
+        Err(err) if !options.overwrite => {
+            return Err(failed(format!(
+                "no hard link possible ({err}), and without one another file could be replaced; \
+                 choose a directory on another file system, or accept the risk with --overwrite"
+            )));
+        }
+        Err(err) => return Err(failed(err.to_string())),
+    }
+    sync_dir(dir).map_err(|err| failed(err.to_string()))?;
+    Ok(path)
 }
 
 fn compute_auth_mac(
@@ -1247,22 +1714,28 @@ fn write_framed_json<T: Serialize>(
         .write_all(&len_be)
         .and_then(|()| stream.write_all(&payload))
         .and_then(|()| stream.flush())
-        .map_err(|err| RemoteTransferError::Io {
-            detail: format!("write RPC frame: {err}"),
-        })
+        .map_err(|err| frame_error("write RPC frame", &err))
+}
+
+fn frame_error(what: &str, err: &io::Error) -> RemoteTransferError {
+    let detail = match err.kind() {
+        // Unix calls this "Resource temporarily unavailable".
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => format!("{what}: timed out"),
+        _ => format!("{what}: {err}"),
+    };
+    RemoteTransferError::Io { detail }
 }
 
 fn read_framed_json<T: for<'de> Deserialize<'de>>(
     stream: &mut impl Read,
+    max_bytes: usize,
 ) -> Result<T, RemoteTransferError> {
     let mut len_be = [0u8; 4];
     stream
         .read_exact(&mut len_be)
-        .map_err(|err| RemoteTransferError::Io {
-            detail: format!("read RPC frame length: {err}"),
-        })?;
+        .map_err(|err| frame_error("read RPC frame length", &err))?;
     let len = usize::try_from(u32::from_be_bytes(len_be)).unwrap_or(usize::MAX);
-    if len == 0 || len > MAX_FRAME_BYTES {
+    if len == 0 || len > max_bytes {
         return Err(RemoteTransferError::Io {
             detail: format!("invalid RPC frame length {len}"),
         });
@@ -1270,9 +1743,7 @@ fn read_framed_json<T: for<'de> Deserialize<'de>>(
     let mut buf = vec![0u8; len];
     stream
         .read_exact(&mut buf)
-        .map_err(|err| RemoteTransferError::Io {
-            detail: format!("read RPC frame body: {err}"),
-        })?;
+        .map_err(|err| frame_error("read RPC frame body", &err))?;
     serde_json::from_slice(&buf).map_err(|err| RemoteTransferError::Io {
         detail: format!("decode RPC frame JSON: {err}"),
     })
@@ -1306,9 +1777,12 @@ enum RemoteRpcRequest {
         metadata_visibility: MetadataVisibility,
         total_chunks: u32,
         declared_ciphertext_bytes: u64,
-        ttl_ms: u64,
         sender_pid: u32,
         sealed_manifest_hex: String,
+    },
+    /// What has become of a transfer. Only its sender may ask.
+    TransferProgress {
+        transfer_id: String,
     },
     PutOpaqueChunk {
         transfer_id: String,
@@ -1316,11 +1790,17 @@ enum RemoteRpcRequest {
         sealed_chunk_hex: String,
         proof_tag_hex: String,
     },
+    /// The recipient has `ttl_ms` from the acceptance, or as long as the relay allows. A repeated
+    /// request gets the first receipt again and changes nothing.
     FinalizeIntermediaryAcceptance {
         transfer_id: String,
+        ttl_ms: Option<u64>,
     },
+    /// The transfers to the caller, or with `sent` those from the caller.
     ListRecipientTransfers {
         mode: Option<RemoteTransferMode>,
+        #[serde(default)]
+        sent: bool,
     },
     GetTransferMetadata {
         transfer_id: String,
@@ -1334,8 +1814,11 @@ enum RemoteRpcRequest {
         receiver_pid: u32,
         committed_at_unix_ms: u64,
     },
+    /// With `only_while_uploading` an accepted transfer stays, because it is the recipient's mail.
     CancelTransfer {
         transfer_id: String,
+        #[serde(default)]
+        only_while_uploading: bool,
     },
     CleanupExpired,
     /// Swarm donor RPC: fetch transfer envelope info (authorized recipient + expiry checked).
@@ -1372,6 +1855,10 @@ enum RemoteRpcResponse {
     },
     Accepted {
         receipt: IntermediaryAcceptanceReceipt,
+    },
+    TransferProgress {
+        summary: IntermediaryTransferSummary,
+        stored_chunk_indexes: Vec<u32>,
     },
     TransferList {
         transfers: Vec<IntermediaryTransferSummary>,
@@ -1451,7 +1938,7 @@ struct DurableIntermediaryRecord {
     stage: RemoteTransferStage,
     total_chunks: u32,
     declared_ciphertext_bytes: u64,
-    /// Size of the stored manifest, 0 after it has been deleted.
+    /// Size of the stored manifest, 0 once the transfer has ended.
     manifest_bytes: u64,
     created_at_unix_ms: u64,
     accepted_at_unix_ms: Option<u64>,
@@ -1710,9 +2197,7 @@ impl StoredTransfer {
     fn mark_ended(&mut self, stage: RemoteTransferStage, now: u64) {
         self.record.stage = stage;
         self.record.ended_at_unix_ms = Some(now);
-        if stage != RemoteTransferStage::RecipientVerifiedCommit {
-            self.record.manifest_bytes = 0;
-        }
+        self.record.manifest_bytes = 0;
     }
 
     /// End the transfer: first the record, then delete what nobody needs any more.
@@ -1741,14 +2226,11 @@ impl StoredTransfer {
         self.delete_unneeded();
     }
 
-    /// Delete the content of an ended transfer. After a commit the manifest stays with the
-    /// record, because a repeated `recv` still asks for it.
+    /// Delete the content of an ended transfer.
     fn delete_unneeded(&mut self) {
         self.chunks.clear();
         let _ = fs::remove_dir_all(self.dir.join(CHUNKS_DIR));
-        if self.record.manifest_bytes == 0 {
-            let _ = fs::remove_file(self.dir.join(MANIFEST_FILE));
-        }
+        let _ = fs::remove_file(self.dir.join(MANIFEST_FILE));
     }
 
     fn stored_chunk_count(&self) -> u32 {
@@ -1772,10 +2254,15 @@ impl StoredTransfer {
         (BLOCK_BYTES + self.record.manifest_bytes).saturating_add(content)
     }
 
-    /// Refuse a request for a transfer whose content is gone.
-    fn refuse_if_gone(&self, now_unix_ms: u64) -> Result<(), RemoteTransferError> {
+    /// Refuse a request that is possible only in one of these stages.
+    fn require_stage(
+        &self,
+        allowed: &[RemoteTransferStage],
+        now_unix_ms: u64,
+    ) -> Result<(), RemoteTransferError> {
         let transfer_id = self.record.transfer_id.clone();
         match self.record.stage {
+            stage if allowed.contains(&stage) => Ok(()),
             RemoteTransferStage::Cancelled => {
                 Err(RemoteTransferError::TransferCancelled { transfer_id })
             }
@@ -1784,7 +2271,7 @@ impl StoredTransfer {
                 expires_at_unix_ms: self.record.expires_at_unix_ms,
                 now_unix_ms,
             }),
-            _ => Ok(()),
+            stage => Err(RemoteTransferError::WrongStage { transfer_id, stage }),
         }
     }
 
@@ -1890,19 +2377,12 @@ impl IntermediaryState {
         let io_error = |err: io::Error| RemoteTransferError::Io {
             detail: format!("lock data directory '{}': {err}", data_dir.display()),
         };
-        create_private_dir(data_dir).map_err(io_error)?;
-        let lock = private_file()
-            .create(true)
-            .truncate(false)
-            .open(data_dir.join(LOCK_FILE))
-            .map_err(io_error)?;
-        match lock.try_lock() {
-            Ok(()) => Ok(lock),
-            Err(TryLockError::WouldBlock) => Err(RemoteTransferError::DataDirInUse {
+        create_private_dir(data_dir)
+            .and_then(|()| try_lock_file(&data_dir.join(LOCK_FILE)))
+            .map_err(io_error)?
+            .ok_or_else(|| RemoteTransferError::DataDirInUse {
                 data_dir: data_dir.display().to_string(),
-            }),
-            Err(TryLockError::Error(err)) => Err(io_error(err)),
-        }
+            })
     }
 
     fn load_transfers(&mut self, transfers_dir: &Path) -> io::Result<()> {
@@ -2158,6 +2638,7 @@ impl IntermediaryState {
                         metadata_visibility: offer.metadata_visibility,
                         supported_modes: supported,
                         unavailable_modes: self.profile.unavailable_modes(),
+                        max_ttl_ms: Some(self.quota.max_ttl_ms),
                         durable_acceptance_distinct_from_commit: true,
                         remote_pid: std::process::id(),
                     },
@@ -2174,7 +2655,6 @@ impl IntermediaryState {
                 metadata_visibility,
                 total_chunks,
                 declared_ciphertext_bytes,
-                ttl_ms,
                 sender_pid,
                 sealed_manifest_hex,
             } => {
@@ -2197,14 +2677,6 @@ impl IntermediaryState {
                         detail: format!("unknown recipient peer '{recipient_peer}'"),
                     });
                 }
-                if ttl_ms == 0 || ttl_ms > self.quota.max_ttl_ms {
-                    return Err(RemoteTransferError::InvalidArgument {
-                        detail: format!(
-                            "ttl_ms {ttl_ms} outside allowed range 1..={}",
-                            self.quota.max_ttl_ms
-                        ),
-                    });
-                }
                 if self.transfers.contains_key(&transfer_id) {
                     return Err(RemoteTransferError::InvalidArgument {
                         detail: format!("duplicate transfer_id '{transfer_id}'"),
@@ -2222,7 +2694,7 @@ impl IntermediaryState {
                 self.check_quota(caller_peer, &recipient_peer, requested_bytes)?;
                 let reservation = generate_reservation_id()?;
                 let reservation_hex = format!("{:032x}", reservation.get());
-                let expires_at = now.saturating_add(ttl_ms);
+                let expires_at = now.saturating_add(UPLOAD_LIFETIME_MS.min(self.quota.max_ttl_ms));
                 let rec = DurableIntermediaryRecord {
                     transfer_id: transfer_id.clone(),
                     reservation_id: reservation_hex.clone(),
@@ -2283,12 +2755,7 @@ impl IntermediaryState {
 
                 let transfer =
                     self.transfer_for(&transfer_id, caller_peer, TransferParty::Sender)?;
-                transfer.refuse_if_gone(now)?;
-                if transfer.record.stage != RemoteTransferStage::UploadingToIntermediary {
-                    return Err(RemoteTransferError::InvalidArgument {
-                        detail: format!("the upload of transfer '{transfer_id}' has ended"),
-                    });
-                }
+                transfer.require_stage(&[RemoteTransferStage::UploadingToIntermediary], now)?;
                 let total_chunks = transfer.record.total_chunks;
                 if chunk_index >= total_chunks {
                     return Err(RemoteTransferError::InvalidArgument {
@@ -2334,29 +2801,47 @@ impl IntermediaryState {
                     stored_ciphertext_bytes: transfer.stored_bytes(),
                 })
             }
-            RemoteRpcRequest::FinalizeIntermediaryAcceptance { transfer_id } => {
-                let intermediary_addr = self.listen_addr.to_string();
+            RemoteRpcRequest::TransferProgress { transfer_id } => {
                 let transfer =
                     self.transfer_for(&transfer_id, caller_peer, TransferParty::Sender)?;
-                transfer.refuse_if_gone(now)?;
-                if transfer.record.stage == RemoteTransferStage::RecipientVerifiedCommit {
-                    return Err(RemoteTransferError::InvalidArgument {
-                        detail: format!(
-                            "the recipient has already committed transfer '{transfer_id}'"
-                        ),
-                    });
-                }
-                if transfer.stored_chunk_count() != transfer.record.total_chunks {
-                    return Err(RemoteTransferError::InvalidArgument {
-                        detail: format!(
-                            "cannot finalize acceptance: only {}/{} chunks stored",
-                            transfer.stored_chunk_count(),
-                            transfer.record.total_chunks
-                        ),
-                    });
+                Ok(RemoteRpcResponse::TransferProgress {
+                    summary: transfer.to_summary(),
+                    stored_chunk_indexes: transfer.chunks.keys().copied().collect(),
+                })
+            }
+            RemoteRpcRequest::FinalizeIntermediaryAcceptance {
+                transfer_id,
+                ttl_ms,
+            } => {
+                let intermediary_addr = self.listen_addr.to_string();
+                let max_ttl_ms = self.quota.max_ttl_ms;
+                let transfer =
+                    self.transfer_for(&transfer_id, caller_peer, TransferParty::Sender)?;
+                if !transfer.record.recipient_commit_acknowledged {
+                    transfer.require_stage(
+                        &[
+                            RemoteTransferStage::UploadingToIntermediary,
+                            RemoteTransferStage::IntermediaryAccepted,
+                        ],
+                        now,
+                    )?;
                 }
                 if transfer.record.stage == RemoteTransferStage::UploadingToIntermediary {
+                    let ttl_ms = ttl_ms.unwrap_or(max_ttl_ms);
+                    check_ttl(ttl_ms, max_ttl_ms)?;
+                    if transfer.stored_chunk_count() != transfer.record.total_chunks {
+                        return Err(RemoteTransferError::InvalidArgument {
+                            detail: format!(
+                                "cannot finalize acceptance: only {}/{} chunks stored",
+                                transfer.stored_chunk_count(),
+                                transfer.record.total_chunks
+                            ),
+                        });
+                    }
                     let uploading = transfer.record.clone();
+                    // From here on this is the size of the content, also in later receipts.
+                    transfer.record.declared_ciphertext_bytes = transfer.stored_bytes();
+                    transfer.record.expires_at_unix_ms = now.saturating_add(ttl_ms);
                     transfer.record.acceptance_id = Some(format!(
                         "accept-{}-{}",
                         uploading.reservation_id,
@@ -2373,36 +2858,46 @@ impl IntermediaryState {
                     }
                 }
                 let rec = &transfer.record;
+                let delivered = rec.recipient_commit_acknowledged;
                 let receipt = IntermediaryAcceptanceReceipt {
                     schema_version: REMOTE_TRANSFER_SCHEMA_VERSION.to_owned(),
                     transfer_id: rec.transfer_id.clone(),
                     reservation_id: rec.reservation_id.clone(),
                     mode: rec.mode,
-                    relay_transport_code: RelayTransport::TcpTls443.path_code().to_owned(),
+                    relay_transport_code: TRANSPORT_CODE.to_owned(),
                     sender_peer: rec.sender_peer.clone(),
                     recipient_peer: rec.recipient_peer.clone(),
-                    stage: RemoteTransferStage::IntermediaryAccepted,
+                    stage: if delivered {
+                        RemoteTransferStage::RecipientVerifiedCommit
+                    } else {
+                        RemoteTransferStage::IntermediaryAccepted
+                    },
                     intermediary_addr,
                     intermediary_pid: rec.intermediary_accept_pid,
                     acceptance_id: rec.acceptance_id.clone().unwrap_or_default(),
                     total_chunks: rec.total_chunks,
-                    accepted_ciphertext_bytes: transfer.stored_bytes(),
+                    accepted_ciphertext_bytes: rec.declared_ciphertext_bytes,
                     metadata_visibility: rec.metadata_visibility,
-                    delivered_to_recipient: false,
-                    verified_commit: false,
+                    delivered_to_recipient: delivered,
+                    verified_commit: delivered,
                     verified_bytes: 0,
                     accepted_at_unix_ms: rec.accepted_at_unix_ms.unwrap_or(now),
                     expires_at_unix_ms: rec.expires_at_unix_ms,
                 };
                 Ok(RemoteRpcResponse::Accepted { receipt })
             }
-            RemoteRpcRequest::ListRecipientTransfers { mode } => {
+            RemoteRpcRequest::ListRecipientTransfers { mode, sent } => {
                 let transfers = self
                     .transfers
                     .values()
                     .filter(|transfer| {
-                        transfer.record.recipient_peer == caller_peer
-                            && mode.is_none_or(|m| transfer.record.mode == m)
+                        let record = &transfer.record;
+                        let party = if sent {
+                            &record.sender_peer
+                        } else {
+                            &record.recipient_peer
+                        };
+                        party == caller_peer && mode.is_none_or(|m| record.mode == m)
                     })
                     .map(StoredTransfer::to_summary)
                     .collect();
@@ -2410,8 +2905,8 @@ impl IntermediaryState {
             }
             RemoteRpcRequest::GetTransferMetadata { transfer_id } => {
                 let transfer =
-                    self.transfer_for(&transfer_id, caller_peer, TransferParty::Either)?;
-                transfer.refuse_if_gone(now)?;
+                    self.transfer_for(&transfer_id, caller_peer, TransferParty::Recipient)?;
+                transfer.require_stage(&[RemoteTransferStage::IntermediaryAccepted], now)?;
                 let sealed_manifest = fs::read(transfer.dir.join(MANIFEST_FILE))
                     .map_err(|err| storage_error(&err))?;
                 let rec = &transfer.record;
@@ -2430,23 +2925,12 @@ impl IntermediaryState {
             } => {
                 let transfer =
                     self.transfer_for(&transfer_id, caller_peer, TransferParty::Recipient)?;
-                transfer.refuse_if_gone(now)?;
-                let unavailable = |why: &str| RemoteTransferError::InvalidArgument {
-                    detail: format!("chunk {chunk_index} of transfer '{transfer_id}' {why}"),
-                };
-                match transfer.record.stage {
-                    RemoteTransferStage::UploadingToIntermediary => {
-                        return Err(unavailable("is not yet durably accepted"));
+                transfer.require_stage(&[RemoteTransferStage::IntermediaryAccepted], now)?;
+                let stored = transfer.chunks.get(&chunk_index).ok_or_else(|| {
+                    RemoteTransferError::InvalidArgument {
+                        detail: format!("transfer '{transfer_id}' has no chunk {chunk_index}"),
                     }
-                    RemoteTransferStage::RecipientVerifiedCommit => {
-                        return Err(unavailable("was deleted after the recipient's commit"));
-                    }
-                    _ => {}
-                }
-                let stored = transfer
-                    .chunks
-                    .get(&chunk_index)
-                    .ok_or_else(|| unavailable("does not exist"))?;
+                })?;
                 let sealed = fs::read(transfer.chunk_path(chunk_index))
                     .map_err(|err| storage_error(&err))?;
                 Ok(RemoteRpcResponse::OpaqueChunk {
@@ -2464,17 +2948,14 @@ impl IntermediaryState {
             } => {
                 let transfer =
                     self.transfer_for(&transfer_id, caller_peer, TransferParty::Recipient)?;
-                match transfer.record.stage {
-                    RemoteTransferStage::Cancelled => {
-                        return Err(RemoteTransferError::TransferCancelled { transfer_id });
-                    }
-                    RemoteTransferStage::UploadingToIntermediary => {
-                        return Err(RemoteTransferError::InvalidArgument {
-                            detail: format!("transfer '{transfer_id}' not yet durably accepted"),
-                        });
-                    }
-                    _ => {}
-                }
+                transfer.require_stage(
+                    &[
+                        RemoteTransferStage::IntermediaryAccepted,
+                        RemoteTransferStage::RecipientVerifiedCommit,
+                        RemoteTransferStage::Expired,
+                    ],
+                    now,
+                )?;
                 if !transfer.record.recipient_commit_acknowledged {
                     let before = transfer.record.clone();
                     transfer.record.recipient_commit_acknowledged = true;
@@ -2494,23 +2975,25 @@ impl IntermediaryState {
                     stage: transfer.record.stage,
                 })
             }
-            RemoteRpcRequest::CancelTransfer { transfer_id } => {
+            RemoteRpcRequest::CancelTransfer {
+                transfer_id,
+                only_while_uploading,
+            } => {
                 let transfer =
                     self.transfer_for(&transfer_id, caller_peer, TransferParty::Either)?;
                 let before = transfer.charged_bytes();
-                match transfer.record.stage {
-                    RemoteTransferStage::RecipientVerifiedCommit => {
-                        return Err(RemoteTransferError::InvalidArgument {
-                            detail: format!(
-                                "transfer '{transfer_id}' already reached RecipientVerifiedCommit and cannot be rolled back"
-                            ),
-                        });
-                    }
-                    RemoteTransferStage::Expired => transfer.refuse_if_gone(now)?,
-                    RemoteTransferStage::Cancelled => {}
-                    _ => transfer
+                let mut allowed = vec![
+                    RemoteTransferStage::UploadingToIntermediary,
+                    RemoteTransferStage::Cancelled,
+                ];
+                if !only_while_uploading {
+                    allowed.push(RemoteTransferStage::IntermediaryAccepted);
+                }
+                transfer.require_stage(&allowed, now)?;
+                if transfer.record.is_active() {
+                    transfer
                         .end(RemoteTransferStage::Cancelled, now)
-                        .map_err(|err| storage_error(&err))?,
+                        .map_err(|err| storage_error(&err))?;
                 }
                 Ok(RemoteRpcResponse::Cancelled {
                     reclaimed_bytes: before.saturating_sub(transfer.charged_bytes()),
@@ -2677,10 +3160,12 @@ fn authenticate(
     }
 }
 
-/// Answer the requests of one connection until it ends, stays silent or fails to authenticate.
+/// Answer the requests of one connection until it ends, stays silent, sends too much or fails to
+/// authenticate.
 fn serve_connection(
     stream: TcpStream,
     stop: &AtomicBool,
+    max_request_bytes: usize,
     accounts: &BTreeMap<String, RemotePeerAccount>,
     answer: &dyn Fn(&str, RemoteRpcRequest) -> Result<RemoteRpcResponse, RemoteTransferError>,
 ) {
@@ -2694,7 +3179,8 @@ fn serve_connection(
     };
     loop {
         connection.restart_clock();
-        let Ok(envelope) = read_framed_json::<SignedRpcEnvelope>(&mut connection) else {
+        let envelope = read_framed_json::<SignedRpcEnvelope>(&mut connection, max_request_bytes);
+        let Ok(envelope) = envelope else {
             return;
         };
         let admitted = authenticate(accounts, &envelope);
@@ -2776,6 +3262,7 @@ impl RpcServer {
     fn start<A>(
         listener: TcpListener,
         listen_addr: SocketAddr,
+        max_request_bytes: usize,
         accounts: BTreeMap<String, RemotePeerAccount>,
         answer: A,
     ) -> Self
@@ -2789,7 +3276,7 @@ impl RpcServer {
         let stopped = Arc::clone(&stop);
         let worker = thread::spawn(move || {
             accept_connections(&listener, &stopped, &|stream| {
-                serve_connection(stream, &stopped, &accounts, &answer);
+                serve_connection(stream, &stopped, max_request_bytes, &accounts, &answer);
             })
         });
         Self {
@@ -2850,12 +3337,13 @@ impl LiveRelayMailboxService {
             quota,
             accounts.clone(),
         )?);
-        let server = RpcServer::start(listener, bound_addr, accounts, move |caller, request| {
+        let answer = move |caller: &str, request| {
             state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .handle_request(caller, request)
-        });
+        };
+        let server = RpcServer::start(listener, bound_addr, MAX_FRAME_BYTES, accounts, answer);
         Ok(Self { server })
     }
 
@@ -2878,150 +3366,302 @@ impl LiveRelayMailboxService {
 }
 
 // ---------------------------------------------------------------------------
-// Live Multi-Donor Swarm Service (supports honest, duplicate, late, corrupt donors)
+// Swarm: one sealed file, served by several donors
 // ---------------------------------------------------------------------------
 
-/// Fault/adversarial behavior profile for a live swarm donor process.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum SwarmDonorBehavior {
-    /// Serves authentic `#100` AEAD-sealed chunks promptly.
-    Honest,
-    /// Delays every chunk response by `delay_ms` (simulating slow/late donor).
-    Late { delay_ms: u64 },
-    /// Corrupts one byte of the sealed chunk payload for `corrupt_chunks` (empty = all chunks).
-    InconsistentCorrupt { corrupt_chunks: Vec<u32> },
-    /// Returns a duplicate wrong chunk index (`substitute_chunk_index`) when asked for `target_chunk_index`.
-    DuplicateWrongIndex {
-        target_chunk_index: u32,
-        substitute_chunk_index: u32,
-    },
-}
-
-impl Default for SwarmDonorBehavior {
-    fn default() -> Self {
-        Self::Honest
-    }
-}
-
-/// Durable dataset bundle published to a swarm donor process.
+/// The first line of a data set, as JSON. The sealed chunks follow in their order, each one after
+/// its length in four bytes (big-endian).
+///
+/// Only the manifest is protected. Everything else here is what the donor goes by, and a recipient
+/// compares it with the manifest.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SwarmDonorDataset {
-    /// Transfer ID.
-    pub transfer_id: String,
-    /// Sender peer identity.
-    pub sender_peer: String,
-    /// Authorized recipient peer identity.
-    pub recipient_peer: String,
-    /// Negotiated `#100` AEAD cipher suite label.
-    pub negotiated_cipher_suite: String,
-    /// Expiration deadline (Unix ms).
-    pub expires_at_unix_ms: u64,
-    /// Total chunks in the transfer.
-    pub total_chunks: u32,
-    /// Hex-encoded `#100` AEAD-sealed manifest.
-    pub sealed_manifest_hex: String,
-    /// Sealed chunks held by this donor (`chunk_index -> sealed_hex`).
-    pub sealed_chunks_hex: BTreeMap<u32, String>,
+struct SwarmDatasetHeader {
+    schema_version: String,
+    transfer_id: String,
+    sender_peer: String,
+    recipient_peer: String,
+    negotiated_cipher_suite: String,
+    expires_at_unix_ms: u64,
+    total_chunks: u32,
+    sealed_manifest_hex: String,
 }
 
-/// Prepare a sealed swarm dataset from plaintext file bytes using `#100`
-/// `JointTransportSession` AEAD so multiple independent donor processes can
-/// serve chunks without learning plaintext.
-pub fn build_sealed_swarm_dataset(
-    source_path: &Path,
+/// What [`seal_swarm_dataset`] has written.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct SealedSwarmDataset {
+    /// The recipient asks the donors for this ID.
+    pub transfer_id: String,
+    /// The file to copy to the donors.
+    pub dataset: PathBuf,
+    /// The only peer that donors give the chunks to.
+    pub recipient_peer: String,
+    /// Number of sealed chunks.
+    pub total_chunks: u32,
+    /// Size of the source file.
+    pub plaintext_bytes: u64,
+    /// When donors stop serving it (RFC 3339).
+    pub expires_at: String,
+    /// The same time in Unix milliseconds.
+    pub expires_at_unix_ms: u64,
+}
+
+/// Seal a file for `recipient_peer` and write it to the new file `dataset`, which on Unix only
+/// this user can read.
+///
+/// Copies of that file go to the donors, who can neither read nor change the content without
+/// notice. `options.ttl_ms` counts from now; without it the donors serve the file for 14 days.
+///
+/// The source is read twice, chunk by chunk, and must not change in the meantime. An existing file
+/// is refused with [`RemoteTransferError::DestinationExists`].
+///
+/// `e2e_shared_secret` needs at least 32 bytes that nobody can guess.
+pub fn seal_swarm_dataset(
+    source: &Path,
     sender_peer: &str,
     recipient_peer: &str,
     e2e_shared_secret: &[u8],
-    ttl_ms: u64,
-    chunk_size: usize,
-) -> Result<SwarmDonorDataset, RemoteTransferError> {
-    let plaintext = fs::read(source_path).map_err(|err| RemoteTransferError::Io {
-        detail: format!("read source '{}': {err}", source_path.display()),
+    dataset: &Path,
+    options: &SendOptions,
+) -> Result<SealedSwarmDataset, RemoteTransferError> {
+    check_secret(e2e_shared_secret)?;
+    let ttl_ms = options.ttl_ms.unwrap_or(DEFAULT_LIFETIME_MS);
+    check_ttl(ttl_ms, u64::MAX)?;
+    let name = name_to_send(source, options.name.as_deref())?;
+    let mut content = File::open(source).map_err(|err| RemoteTransferError::Io {
+        detail: format!("read source '{}': {err}", source.display()),
     })?;
-    let logical_filename = source_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("payload.bin")
-        .to_owned();
-    let transfer_id = generate_transfer_id()?;
     let suite = TransportCipherSuite::ChaCha20Poly1305;
-    let chunk_size = chunk_size.max(64);
-    let mut chunk_sha256s = Vec::new();
-    let mut sealed_chunks_hex = BTreeMap::new();
-    if plaintext.is_empty() {
-        chunk_sha256s.push(sha256_hex(&[]));
-        let sealed = seal_e2e_packet(
-            e2e_shared_secret,
-            &transfer_id,
-            suite,
-            "chunk:0",
-            ProtectedPayloadKind::DataSymbol,
-            &[],
-        )?;
-        sealed_chunks_hex.insert(0, hex::encode(sealed));
-    } else {
-        for (idx, slice) in plaintext.chunks(chunk_size).enumerate() {
-            let chunk_index = u32::try_from(idx).map_err(|_| RemoteTransferError::BudgetExhausted {
-                detail: "chunk index exceeds u32".to_owned(),
-            })?;
-            chunk_sha256s.push(sha256_hex(slice));
-            let sealed = seal_e2e_packet(
-                e2e_shared_secret,
-                &transfer_id,
-                suite,
-                &format!("chunk:{chunk_index}"),
-                ProtectedPayloadKind::DataSymbol,
-                slice,
-            )?;
-            sealed_chunks_hex.insert(chunk_index, hex::encode(sealed));
-        }
-    }
-    let total_chunks = u32::try_from(chunk_sha256s.len()).unwrap_or(u32::MAX);
-    let manifest = SealedEndToEndManifest {
-        transfer_id: transfer_id.clone(),
-        logical_filename,
-        plaintext_len: u64::try_from(plaintext.len()).unwrap_or(u64::MAX),
-        plaintext_sha256: sha256_hex(&plaintext),
-        chunk_size,
-        chunk_sha256s,
-        sender_pid: std::process::id(),
-    };
-    let manifest_bytes = serde_json::to_vec(&manifest).map_err(|err| RemoteTransferError::Io {
-        detail: format!("encode manifest: {err}"),
-    })?;
-    let sealed_manifest = seal_e2e_packet(
+    let file = OutgoingFile::new(
         e2e_shared_secret,
-        &transfer_id,
         suite,
-        "manifest",
-        ProtectedPayloadKind::ControlManifest,
-        &manifest_bytes,
+        [sender_peer, recipient_peer],
+        name,
+        &mut content,
+        options.chunk_size,
     )?;
-    Ok(SwarmDonorDataset {
-        transfer_id,
+    let header = SwarmDatasetHeader {
+        schema_version: DATASET_SCHEMA_VERSION.to_owned(),
+        transfer_id: file.manifest.transfer_id.clone(),
         sender_peer: sender_peer.to_owned(),
         recipient_peer: recipient_peer.to_owned(),
         negotiated_cipher_suite: cipher_suite_label(suite).to_owned(),
         expires_at_unix_ms: now_unix_ms().saturating_add(ttl_ms),
-        total_chunks,
-        sealed_manifest_hex: hex::encode(sealed_manifest),
-        sealed_chunks_hex,
+        total_chunks: file.manifest.total_chunks(),
+        sealed_manifest_hex: hex::encode(file.seal_manifest()?),
+    };
+    // A donor sends the manifest and the numbers of its chunks in one frame.
+    let numbers = header.total_chunks as usize * "4294967295,".len();
+    if header.sealed_manifest_hex.len() + numbers + 4096 > MAX_FRAME_BYTES {
+        return Err(RemoteTransferError::BudgetExhausted {
+            detail: format!(
+                "{} chunks are too many for one transfer; choose a larger chunk size",
+                header.total_chunks
+            ),
+        });
+    }
+    let dataset = absolute(dataset)?;
+    let unwritten = |err: io::Error| RemoteTransferError::Io {
+        detail: format!("write '{}': {err}", dataset.display()),
+    };
+    let created = private_file().create_new(true).open(&dataset);
+    let created = created.map_err(|err| match err.kind() {
+        io::ErrorKind::AlreadyExists => RemoteTransferError::DestinationExists {
+            path: dataset.display().to_string(),
+        },
+        _ => unwritten(err),
+    })?;
+    let out = BufWriter::new(created);
+    let written = write_dataset(out, &header, &file, &mut content, &unwritten).and_then(|out| {
+        out.into_inner()
+            .map_err(io::IntoInnerError::into_error)
+            .and_then(|created| created.sync_all())
+            .map_err(unwritten)
+    });
+    if let Err(err) = written {
+        let _ = fs::remove_file(&dataset);
+        return Err(err);
+    }
+    Ok(SealedSwarmDataset {
+        transfer_id: header.transfer_id,
+        dataset,
+        recipient_peer: header.recipient_peer,
+        total_chunks: header.total_chunks,
+        plaintext_bytes: file.manifest.plaintext_len,
+        expires_at: rfc3339(header.expires_at_unix_ms),
+        expires_at_unix_ms: header.expires_at_unix_ms,
     })
 }
 
+/// Write the data set to `out` and return it. `content` has been read once, for the digests in
+/// the manifest of `file`.
+fn write_dataset<W: Write>(
+    mut out: W,
+    header: &SwarmDatasetHeader,
+    file: &OutgoingFile<'_>,
+    content: &mut (impl Read + Seek),
+    unwritten: &dyn Fn(io::Error) -> RemoteTransferError,
+) -> Result<W, RemoteTransferError> {
+    content.rewind().map_err(|err| RemoteTransferError::Io {
+        detail: format!("read the source a second time: {err}"),
+    })?;
+    serde_json::to_writer(&mut out, header)
+        .map_err(io::Error::from)
+        .and_then(|()| out.write_all(b"\n"))
+        .map_err(unwritten)?;
+    let mut chunks = 0;
+    for_each_chunk(content, file.manifest.chunk_size, |chunk_index, chunk| {
+        let sealed = file.seal_chunk(chunk_index, chunk)?;
+        let len = u32::try_from(sealed.len()).unwrap_or(u32::MAX);
+        chunks += 1;
+        out.write_all(&len.to_be_bytes())
+            .and_then(|()| out.write_all(&sealed))
+            .map_err(unwritten)
+    })?;
+    if chunks != header.total_chunks {
+        return Err(RemoteTransferError::IntegrityVerificationFailed {
+            detail: "the source became shorter while it was sealed".to_owned(),
+        });
+    }
+    Ok(out)
+}
+
+/// A data set from [`seal_swarm_dataset`], for [`LiveSwarmDonorService::start`]. The chunks stay
+/// in the file until somebody asks for them.
+#[derive(Debug)]
+pub struct SwarmDataset {
+    header: SwarmDatasetHeader,
+    /// Position and length of each sealed chunk.
+    chunks: Vec<(u64, u32)>,
+    file: Mutex<File>,
+}
+
+impl SwarmDataset {
+    /// Open the file of a data set. One that is not complete is refused.
+    pub fn open(path: &Path) -> Result<Self, RemoteTransferError> {
+        Self::read_index(path).map_err(|err| {
+            let detail = match err.kind() {
+                io::ErrorKind::UnexpectedEof => "it is not complete; copy it again".to_owned(),
+                _ => err.to_string(),
+            };
+            RemoteTransferError::InvalidArgument {
+                detail: format!("swarm data set '{}': {detail}", path.display()),
+            }
+        })
+    }
+
+    fn read_index(path: &Path) -> io::Result<Self> {
+        let file = File::open(path)?;
+        let size = file.metadata()?.len();
+        let mut reader = BufReader::new(&file);
+        let mut first_line = Vec::new();
+        let limit = u64::try_from(MAX_FRAME_BYTES).unwrap_or(u64::MAX);
+        reader
+            .by_ref()
+            .take(limit)
+            .read_until(b'\n', &mut first_line)?;
+        let header: SwarmDatasetHeader = serde_json::from_slice(&first_line)?;
+        if header.schema_version != DATASET_SCHEMA_VERSION {
+            let unknown = format!("its format is '{}'", header.schema_version);
+            return Err(io::Error::other(unknown));
+        }
+        let mut position = u64::try_from(first_line.len()).unwrap_or(u64::MAX);
+        let mut chunks = Vec::new();
+        for _ in 0..header.total_chunks {
+            let mut len = [0_u8; 4];
+            reader.read_exact(&mut len)?;
+            let len = u32::from_be_bytes(len);
+            reader.seek_relative(i64::from(len))?;
+            chunks.push((position + 4, len));
+            position += 4 + u64::from(len);
+        }
+        drop(reader);
+        match size {
+            _ if size < position => Err(io::ErrorKind::UnexpectedEof.into()),
+            _ if size > position => Err(io::Error::other("something follows its last chunk")),
+            _ => Ok(Self {
+                header,
+                chunks,
+                file: Mutex::new(file),
+            }),
+        }
+    }
+
+    /// The ID that the recipient asks for.
+    #[must_use]
+    pub fn transfer_id(&self) -> &str {
+        &self.header.transfer_id
+    }
+
+    /// The only peer that gets the chunks.
+    #[must_use]
+    pub fn recipient_peer(&self) -> &str {
+        &self.header.recipient_peer
+    }
+
+    /// When it is not served any more (RFC 3339).
+    #[must_use]
+    pub fn expires_at(&self) -> String {
+        rfc3339(self.header.expires_at_unix_ms)
+    }
+
+    fn read_chunk(&self, (position, len): (u64, u32)) -> io::Result<Vec<u8>> {
+        let mut sealed = Vec::new();
+        let mut file = self
+            .file
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        file.seek(SeekFrom::Start(position))?;
+        let read = (&mut *file).take(u64::from(len)).read_to_end(&mut sealed)?;
+        if read == len as usize {
+            Ok(sealed)
+        } else {
+            Err(io::ErrorKind::UnexpectedEof.into())
+        }
+    }
+}
+
 struct SwarmDonorState {
-    datasets: BTreeMap<String, SwarmDonorDataset>,
-    behavior: SwarmDonorBehavior,
+    datasets: BTreeMap<String, SwarmDataset>,
 }
 
 impl SwarmDonorState {
+    /// The data set of a transfer, if the caller is its recipient and it has not expired.
+    fn dataset_for(
+        &self,
+        caller_peer: &str,
+        transfer_id: &str,
+    ) -> Result<&SwarmDataset, RemoteTransferError> {
+        let dataset =
+            self.datasets
+                .get(transfer_id)
+                .ok_or_else(|| RemoteTransferError::NotFound {
+                    transfer_id: transfer_id.to_owned(),
+                })?;
+        if dataset.recipient_peer() != caller_peer {
+            return Err(RemoteTransferError::Unauthorized {
+                detail: format!(
+                    "peer '{caller_peer}' is not authorized recipient for swarm transfer '{transfer_id}'"
+                ),
+            });
+        }
+        let expires_at_unix_ms = dataset.header.expires_at_unix_ms;
+        let now_unix_ms = now_unix_ms();
+        if now_unix_ms >= expires_at_unix_ms {
+            return Err(RemoteTransferError::TransferExpired {
+                transfer_id: transfer_id.to_owned(),
+                expires_at_unix_ms,
+                now_unix_ms,
+            });
+        }
+        Ok(dataset)
+    }
+
     fn handle_request(
         &self,
         caller_peer: &str,
         req: RemoteRpcRequest,
     ) -> Result<RemoteRpcResponse, RemoteTransferError> {
-        let now = now_unix_ms();
         match req {
             RemoteRpcRequest::Negotiate { offer } => {
                 let suite = negotiate_aead_suite(&offer)?;
@@ -3047,140 +3687,50 @@ impl SwarmDonorState {
                         metadata_visibility: offer.metadata_visibility,
                         supported_modes: profile.supported_modes(),
                         unavailable_modes: profile.unavailable_modes(),
+                        max_ttl_ms: None,
                         durable_acceptance_distinct_from_commit: true,
                         remote_pid: std::process::id(),
                     },
                 })
             }
             RemoteRpcRequest::SwarmDescribe { transfer_id } => {
-                let ds = self.datasets.get(&transfer_id).ok_or_else(|| {
-                    RemoteTransferError::NotFound {
-                        transfer_id: transfer_id.clone(),
-                    }
-                })?;
-                if ds.recipient_peer != caller_peer {
-                    return Err(RemoteTransferError::Unauthorized {
-                        detail: format!(
-                            "peer '{caller_peer}' is not authorized recipient for swarm transfer '{transfer_id}'"
-                        ),
-                    });
-                }
-                if now >= ds.expires_at_unix_ms {
-                    return Err(RemoteTransferError::TransferExpired {
-                        transfer_id,
-                        expires_at_unix_ms: ds.expires_at_unix_ms,
-                        now_unix_ms: now,
-                    });
-                }
+                let header = &self.dataset_for(caller_peer, &transfer_id)?.header;
                 Ok(RemoteRpcResponse::SwarmDescribed {
-                    transfer_id: ds.transfer_id.clone(),
-                    sender_peer: ds.sender_peer.clone(),
-                    recipient_peer: ds.recipient_peer.clone(),
-                    negotiated_cipher_suite: ds.negotiated_cipher_suite.clone(),
-                    total_chunks: ds.total_chunks,
-                    expires_at_unix_ms: ds.expires_at_unix_ms,
+                    transfer_id,
+                    sender_peer: header.sender_peer.clone(),
+                    recipient_peer: header.recipient_peer.clone(),
+                    negotiated_cipher_suite: header.negotiated_cipher_suite.clone(),
+                    total_chunks: header.total_chunks,
+                    expires_at_unix_ms: header.expires_at_unix_ms,
                     donor_pid: std::process::id(),
-                    sealed_manifest_hex: ds.sealed_manifest_hex.clone(),
-                    available_chunks: ds.sealed_chunks_hex.keys().copied().collect(),
+                    sealed_manifest_hex: header.sealed_manifest_hex.clone(),
+                    available_chunks: (0..header.total_chunks).collect(),
                 })
             }
             RemoteRpcRequest::SwarmFetchChunk {
                 transfer_id,
                 chunk_index,
             } => {
-                let ds = self.datasets.get(&transfer_id).ok_or_else(|| {
-                    RemoteTransferError::NotFound {
-                        transfer_id: transfer_id.clone(),
+                let dataset = self.dataset_for(caller_peer, &transfer_id)?;
+                let chunk = usize::try_from(chunk_index)
+                    .ok()
+                    .and_then(|index| dataset.chunks.get(index))
+                    .ok_or_else(|| RemoteTransferError::NotFound {
+                        transfer_id: format!("{transfer_id}#chunk:{chunk_index}"),
+                    })?;
+                let sealed = dataset.read_chunk(*chunk).map_err(|err| {
+                    crate::tracing_compat::warn!("ATP swarm donor: chunk {chunk_index}: {err}");
+                    RemoteTransferError::Io {
+                        detail: format!("the donor cannot read chunk {chunk_index}: {err}"),
                     }
                 })?;
-                if ds.recipient_peer != caller_peer {
-                    return Err(RemoteTransferError::Unauthorized {
-                        detail: format!(
-                            "peer '{caller_peer}' is not authorized recipient for swarm transfer '{transfer_id}'"
-                        ),
-                    });
-                }
-                if now >= ds.expires_at_unix_ms {
-                    return Err(RemoteTransferError::TransferExpired {
-                        transfer_id,
-                        expires_at_unix_ms: ds.expires_at_unix_ms,
-                        now_unix_ms: now,
-                    });
-                }
-                match &self.behavior {
-                    SwarmDonorBehavior::Honest => {
-                        let hex_bytes = ds.sealed_chunks_hex.get(&chunk_index).ok_or_else(|| {
-                            RemoteTransferError::NotFound {
-                                transfer_id: format!("{transfer_id}#chunk:{chunk_index}"),
-                            }
-                        })?;
-                        Ok(RemoteRpcResponse::SwarmChunk {
-                            transfer_id,
-                            requested_chunk_index: chunk_index,
-                            returned_chunk_index: chunk_index,
-                            sealed_chunk_hex: hex_bytes.clone(),
-                            donor_pid: std::process::id(),
-                        })
-                    }
-                    SwarmDonorBehavior::Late { delay_ms } => {
-                        thread::sleep(Duration::from_millis(*delay_ms));
-                        let hex_bytes = ds.sealed_chunks_hex.get(&chunk_index).ok_or_else(|| {
-                            RemoteTransferError::NotFound {
-                                transfer_id: format!("{transfer_id}#chunk:{chunk_index}"),
-                            }
-                        })?;
-                        Ok(RemoteRpcResponse::SwarmChunk {
-                            transfer_id,
-                            requested_chunk_index: chunk_index,
-                            returned_chunk_index: chunk_index,
-                            sealed_chunk_hex: hex_bytes.clone(),
-                            donor_pid: std::process::id(),
-                        })
-                    }
-                    SwarmDonorBehavior::InconsistentCorrupt { corrupt_chunks } => {
-                        let hex_bytes = ds.sealed_chunks_hex.get(&chunk_index).ok_or_else(|| {
-                            RemoteTransferError::NotFound {
-                                transfer_id: format!("{transfer_id}#chunk:{chunk_index}"),
-                            }
-                        })?;
-                        let should_corrupt =
-                            corrupt_chunks.is_empty() || corrupt_chunks.contains(&chunk_index);
-                        let mut raw = hex::decode(hex_bytes).unwrap_or_default();
-                        if should_corrupt && !raw.is_empty() {
-                            let flip_pos = raw.len() - 1;
-                            raw[flip_pos] ^= 0x5A;
-                        }
-                        Ok(RemoteRpcResponse::SwarmChunk {
-                            transfer_id,
-                            requested_chunk_index: chunk_index,
-                            returned_chunk_index: chunk_index,
-                            sealed_chunk_hex: hex::encode(raw),
-                            donor_pid: std::process::id(),
-                        })
-                    }
-                    SwarmDonorBehavior::DuplicateWrongIndex {
-                        target_chunk_index,
-                        substitute_chunk_index,
-                    } => {
-                        let served_idx = if chunk_index == *target_chunk_index {
-                            *substitute_chunk_index
-                        } else {
-                            chunk_index
-                        };
-                        let hex_bytes = ds.sealed_chunks_hex.get(&served_idx).ok_or_else(|| {
-                            RemoteTransferError::NotFound {
-                                transfer_id: format!("{transfer_id}#chunk:{served_idx}"),
-                            }
-                        })?;
-                        Ok(RemoteRpcResponse::SwarmChunk {
-                            transfer_id,
-                            requested_chunk_index: chunk_index,
-                            returned_chunk_index: served_idx,
-                            sealed_chunk_hex: hex_bytes.clone(),
-                            donor_pid: std::process::id(),
-                        })
-                    }
-                }
+                Ok(RemoteRpcResponse::SwarmChunk {
+                    transfer_id,
+                    requested_chunk_index: chunk_index,
+                    returned_chunk_index: chunk_index,
+                    sealed_chunk_hex: hex::encode(sealed),
+                    donor_pid: std::process::id(),
+                })
             }
             _ => Err(RemoteTransferError::UnsupportedCombination {
                 requested_mode: RemoteTransferMode::Relay,
@@ -3203,22 +3753,20 @@ impl LiveSwarmDonorService {
     /// [`RemoteTransferError::UnprotectedDowngradeDenied`].
     pub fn start(
         listen_addr: SocketAddr,
-        datasets: Vec<SwarmDonorDataset>,
+        datasets: Vec<SwarmDataset>,
         accounts: Vec<RemotePeerAccount>,
-        behavior: SwarmDonorBehavior,
     ) -> Result<Self, RemoteTransferError> {
         let accounts = accounts_by_peer(accounts)?;
         let (listener, bound_addr) = bind_loopback(listen_addr)?;
         let state = SwarmDonorState {
             datasets: datasets
                 .into_iter()
-                .map(|dataset| (dataset.transfer_id.clone(), dataset))
+                .map(|dataset| (dataset.transfer_id().to_owned(), dataset))
                 .collect(),
-            behavior,
         };
-        let server = RpcServer::start(listener, bound_addr, accounts, move |caller, request| {
-            state.handle_request(caller, request)
-        });
+        let answer = move |caller: &str, request| state.handle_request(caller, request);
+        let limit = MAX_DONOR_REQUEST_BYTES;
+        let server = RpcServer::start(listener, bound_addr, limit, accounts, answer);
         Ok(Self { server })
     }
 
@@ -3244,28 +3792,425 @@ impl LiveSwarmDonorService {
 // Authenticated Remote Transfer Client + Crash-Resumable Receiver
 // ---------------------------------------------------------------------------
 
-/// Durable receiver staging checkpoint persisted after every verified chunk.
+/// What a sender may choose.
+#[derive(Debug, Clone, Default)]
+pub struct SendOptions {
+    /// File name for the recipient. `None`: the name of the source file.
+    pub name: Option<String>,
+    /// Time for the recipient, in milliseconds from the acceptance. `None`: as long as the
+    /// intermediary allows.
+    pub ttl_ms: Option<u64>,
+    /// Chunk size in bytes. An upload that is continued keeps the size it began with.
+    pub chunk_size: Option<usize>,
+}
+
+/// What a recipient may choose.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReceiveOptions {
+    /// Replace another file of the same name.
+    pub overwrite: bool,
+    /// Accept a file name that begins with a dot.
+    pub allow_hidden: bool,
+}
+
+/// An unfinished transfer of the same file that a send found and did not continue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EarlierTransfer {
+    /// Its transfer ID.
+    pub transfer_id: String,
+    /// What has become of it. `None`: the intermediary does not know it (any more).
+    pub stage: Option<RemoteTransferStage>,
+    /// It was complete and is unknown now, so that the recipient may have it.
+    pub possibly_delivered: bool,
+}
+
+impl fmt::Display for EarlierTransfer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let id = &self.transfer_id;
+        write!(f, "the earlier transfer '{id}' of this file is ")?;
+        match self.stage {
+            Some(stage) => f.write_str(stage.description()),
+            None if self.possibly_delivered => {
+                f.write_str("unknown to the relay now and may have been delivered")
+            }
+            None => f.write_str("unknown to the relay"),
+        }
+    }
+}
+
+/// Result of a send.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntermediarySendReport {
+    /// Receipt of the intermediary.
+    #[serde(flatten)]
+    pub receipt: IntermediaryAcceptanceReceipt,
+    /// Chunks that this run uploaded.
+    pub chunks_sent: u32,
+    /// Chunks that the intermediary had from an interrupted run.
+    pub chunks_already_stored: u32,
+    /// An unfinished transfer of the same file that this run found and did not continue.
+    pub earlier_transfer: Option<EarlierTransfer>,
+}
+
+/// A failed send, and which transfers it is about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntermediarySendError {
+    /// The transfer that was being sent. `None`: the send failed before it had one.
+    pub transfer_id: Option<String>,
+    /// An unfinished transfer of the same file that this run found and did not continue.
+    pub earlier_transfer: Option<EarlierTransfer>,
+    /// What went wrong.
+    pub error: RemoteTransferError,
+}
+
+impl fmt::Display for IntermediarySendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl std::error::Error for IntermediarySendError {}
+
+/// A transfer that the intermediary has accepted.
+///
+/// Until [`Self::finish`], another send of the same file to the same recipient does not start a
+/// second transfer but gets the receipt of this one. So call it once the receipt is in safe hands.
+#[must_use = "without `finish` the next send of this file only repeats the receipt"]
+pub struct AcceptedSend {
+    /// Receipt and counts.
+    pub report: IntermediarySendReport,
+    state: SenderState,
+}
+
+impl AcceptedSend {
+    /// Forget the transfer on the sender's side: the same file sent again is a new one.
+    pub fn finish(self) -> Result<(), RemoteTransferError> {
+        fs::remove_file(&self.state.path).map_err(|err| RemoteTransferError::Io {
+            detail: format!("remove '{}': {err}", self.state.path.display()),
+        })
+    }
+}
+
+/// Create the state directory of a sender or receiver, or open it.
+fn open_state_dir(dir: &Path) -> Result<PathBuf, RemoteTransferError> {
+    let dir = absolute(dir)?;
+    create_dir_durably(&dir, create_private_dir).map_err(|err| RemoteTransferError::Io {
+        detail: format!("create state directory '{}': {err}", dir.display()),
+    })?;
+    Ok(dir)
+}
+
+/// What a sender needs to continue a transfer. The digests of the file and of its chunks and the
+/// chunk size are in the sealed manifest.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct DurableReceiverCheckpoint {
+struct SenderCheckpoint {
     schema_version: String,
     transfer_id: String,
-    mode: RemoteTransferMode,
-    sender_peer: String,
-    recipient_peer: String,
-    intermediary_acceptance_id: Option<String>,
     negotiated_cipher_suite: String,
-    logical_filename: String,
-    plaintext_len: u64,
-    plaintext_sha256: String,
-    total_chunks: u32,
-    verified_chunks: BTreeSet<u32>,
+    sealed_manifest_hex: String,
+    /// From here on the intermediary may have accepted the transfer, whatever answer came back.
+    finalize_sent: bool,
+}
+
+/// The unfinished send of one file to one recipient, locked for the whole command.
+struct SenderState {
+    path: PathBuf,
+    checkpoint: Option<SenderCheckpoint>,
+    _lock: CommandLock,
+}
+
+impl SenderState {
+    /// `key` names everything that makes two sends the same one.
+    fn open(state_dir: &Path, key: &str) -> Result<Self, RemoteTransferError> {
+        let dir = open_state_dir(state_dir)?;
+        let key = sha256_hex(key.as_bytes());
+        let lock = CommandLock::take(
+            dir.join(format!("{key}.lock")),
+            "it sends the same file to the same recipient",
+        )?;
+        let name = format!("{key}.json");
+        let _ = remove_leftovers(&dir, &name);
+        let path = dir.join(name);
+        Ok(Self {
+            checkpoint: read_state_json(&path)?,
+            path,
+            _lock: lock,
+        })
+    }
+
+    fn save(&mut self, checkpoint: SenderCheckpoint) -> Result<(), RemoteTransferError> {
+        write_state_json(&self.path, &checkpoint)?;
+        self.checkpoint = Some(checkpoint);
+        Ok(())
+    }
+}
+
+/// What a receiver keeps about a transfer. The staged chunks speak for themselves: one that has
+/// the digest from the manifest is good.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ReceiverCheckpoint {
+    schema_version: String,
+    transfer_id: String,
     verified_donor_pids: BTreeSet<u32>,
-    duplicate_chunks_ignored: u64,
-    corrupt_chunks_rejected: u64,
-    timeout_retries: u64,
-    total_chunk_attempts: u64,
-    committed: bool,
-    final_receipt: Option<RemoteTransferReceipt>,
+    /// Written once the file is in its place and synced.
+    receipt: Option<RemoteTransferReceipt>,
+    /// The intermediary knows about the delivery and has deleted its copy. Only then the staged
+    /// chunks go, too.
+    acknowledged: bool,
+}
+
+impl ReceiverCheckpoint {
+    fn new(transfer_id: &str) -> Self {
+        Self {
+            schema_version: REMOTE_TRANSFER_SCHEMA_VERSION.to_owned(),
+            transfer_id: transfer_id.to_owned(),
+            verified_donor_pids: BTreeSet::new(),
+            receipt: None,
+            acknowledged: false,
+        }
+    }
+}
+
+/// The requests for chunks in one run.
+#[derive(Debug, Clone, Copy, Default)]
+struct ChunkRequests {
+    sent: u64,
+    /// Answered with another chunk.
+    misdirected: u64,
+    /// Answered with something that the sender has not sealed.
+    corrupt: u64,
+    /// Not answered, or not in time.
+    unanswered: u64,
+}
+
+/// How the content of a transfer reached the receiver.
+struct Retrieval {
+    mode: RemoteTransferMode,
+    intermediary_acceptance_id: Option<String>,
+    cipher_suite: TransportCipherSuite,
+    resumed_chunks: u32,
+    requests: ChunkRequests,
+    evidence_provenance: TransferEvidenceProvenance,
+}
+
+/// The state directory of one transfer to receive, locked for the whole command.
+struct ReceiverState {
+    dir: PathBuf,
+    checkpoint: ReceiverCheckpoint,
+    _lock: CommandLock,
+}
+
+impl ReceiverState {
+    fn open(state_dir: &Path, transfer_id: &str) -> Result<Self, RemoteTransferError> {
+        let dir = open_state_dir(&state_dir.join(transfer_id))?;
+        let lock = CommandLock::take(dir.join(LOCK_FILE), "it receives the same transfer")?;
+        let _ = remove_leftovers(&dir, CHECKPOINT_FILE);
+        let stored = read_state_json(&dir.join(CHECKPOINT_FILE))?;
+        Ok(Self {
+            dir,
+            checkpoint: stored.unwrap_or_else(|| ReceiverCheckpoint::new(transfer_id)),
+            _lock: lock,
+        })
+    }
+
+    /// The state of an earlier run, if there was one.
+    fn find(state_dir: &Path, transfer_id: &str) -> Result<Option<Self>, RemoteTransferError> {
+        if state_dir.join(transfer_id).is_dir() {
+            Self::open(state_dir, transfer_id).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn save(&self) -> Result<(), RemoteTransferError> {
+        write_state_json(&self.dir.join(CHECKPOINT_FILE), &self.checkpoint)
+    }
+
+    fn chunk_path(&self, chunk_index: u32) -> PathBuf {
+        self.dir
+            .join(CHUNKS_DIR)
+            .join(format!("chunk_{chunk_index:08}.plain"))
+    }
+
+    /// Whether the chunk is there, with the content that the manifest names.
+    fn has_chunk(&self, chunk_index: u32, manifest: &SealedEndToEndManifest) -> bool {
+        fs::read(self.chunk_path(chunk_index))
+            .is_ok_and(|chunk| manifest.names_chunk(chunk_index, &chunk))
+    }
+
+    /// Not synced: a chunk that a power failure damaged is found by its digest and fetched again.
+    fn stage_chunk(&self, chunk_index: u32, chunk: &[u8]) -> Result<(), RemoteTransferError> {
+        let path = self.chunk_path(chunk_index);
+        create_private_dir(&self.dir.join(CHUNKS_DIR))
+            .and_then(|()| {
+                let mut file = private_file().create(true).truncate(true).open(&path)?;
+                file.write_all(chunk)
+            })
+            .map_err(|err| RemoteTransferError::Io {
+                detail: format!("write '{}': {err}", path.display()),
+            })
+    }
+
+    fn delete_staged_chunks(&self) {
+        let _ = fs::remove_dir_all(self.dir.join(CHUNKS_DIR));
+    }
+
+    /// Put the staged chunks together and check the result.
+    fn assemble(
+        &self,
+        total_chunks: u32,
+        plaintext_len: u64,
+        plaintext_sha256: &str,
+    ) -> Result<Vec<u8>, RemoteTransferError> {
+        let mut content = Vec::with_capacity(usize::try_from(plaintext_len).unwrap_or(0));
+        for chunk_index in 0..total_chunks {
+            let chunk =
+                fs::read(self.chunk_path(chunk_index)).map_err(|err| RemoteTransferError::Io {
+                    detail: format!("read staged chunk {chunk_index}: {err}"),
+                })?;
+            content.extend_from_slice(&chunk);
+        }
+        if is_content(&content, plaintext_len, plaintext_sha256) {
+            Ok(content)
+        } else {
+            Err(RemoteTransferError::IntegrityVerificationFailed {
+                detail: "the assembled file is not the one that the manifest names".to_owned(),
+            })
+        }
+    }
+
+    /// All chunks are staged: check the whole file, put it in its place and remember that.
+    fn publish(
+        &mut self,
+        manifest: SealedEndToEndManifest,
+        how: Retrieval,
+        dest_dir: &Path,
+        options: ReceiveOptions,
+    ) -> Result<RemoteTransferReceipt, RemoteTransferError> {
+        let content = self.assemble(
+            manifest.total_chunks(),
+            manifest.plaintext_len,
+            &manifest.plaintext_sha256,
+        )?;
+        let path = publish_file(
+            dest_dir,
+            &manifest.logical_filename,
+            &content,
+            &manifest.transfer_id,
+            options,
+        )?;
+        let receipt = RemoteTransferReceipt {
+            schema_version: REMOTE_TRANSFER_SCHEMA_VERSION.to_owned(),
+            verified_chunks: manifest.total_chunks(),
+            transfer_id: manifest.transfer_id,
+            mode: how.mode,
+            sender_peer: manifest.sender_peer,
+            recipient_peer: manifest.recipient_peer,
+            stage: RemoteTransferStage::RecipientVerifiedCommit,
+            intermediary_acceptance_id: how.intermediary_acceptance_id,
+            destination_path: path.display().to_string(),
+            logical_filename: manifest.logical_filename,
+            verified_bytes: manifest.plaintext_len,
+            plaintext_sha256: manifest.plaintext_sha256,
+            resumed_chunks: how.resumed_chunks,
+            duplicate_chunks_ignored: how.requests.misdirected,
+            corrupt_chunks_rejected: how.requests.corrupt,
+            timeout_retries: how.requests.unanswered,
+            total_chunk_attempts: how.requests.sent + u64::from(how.resumed_chunks),
+            negotiated_cipher_suite: cipher_suite_label(how.cipher_suite).to_owned(),
+            evidence_provenance: how.evidence_provenance,
+            committed_at_unix_ms: now_unix_ms(),
+        };
+        self.checkpoint.receipt = Some(receipt.clone());
+        self.save()?;
+        Ok(receipt)
+    }
+
+    /// Nobody needs the staged chunks any more.
+    fn close(&mut self) -> Result<(), RemoteTransferError> {
+        self.checkpoint.acknowledged = true;
+        self.save()?;
+        self.delete_staged_chunks();
+        Ok(())
+    }
+}
+
+fn is_content(content: &[u8], len: u64, sha256: &str) -> bool {
+    u64::try_from(content.len()).is_ok_and(|found| found == len) && sha256_hex(content) == sha256
+}
+
+/// The received file, if it is still at `path` as it was received.
+fn read_received(path: &Path, receipt: &RemoteTransferReceipt) -> Option<Vec<u8>> {
+    let is_file = fs::symlink_metadata(path).is_ok_and(|found| found.is_file());
+    let content = is_file.then(|| fs::read(path).ok()).flatten()?;
+    is_content(&content, receipt.verified_bytes, &receipt.plaintext_sha256).then_some(content)
+}
+
+fn open_chunk(
+    secret: &[u8],
+    suite: TransportCipherSuite,
+    manifest: &SealedEndToEndManifest,
+    chunk_index: u32,
+    sealed_chunk_hex: &str,
+) -> Result<Vec<u8>, RemoteTransferError> {
+    let sealed = hex::decode(sealed_chunk_hex).map_err(|err| {
+        RemoteTransferError::IntegrityVerificationFailed {
+            detail: format!("invalid chunk hex: {err}"),
+        }
+    })?;
+    let chunk = open_e2e_packet(
+        secret,
+        &manifest.transfer_id,
+        suite,
+        &format!("chunk:{chunk_index}"),
+        ProtectedPayloadKind::DataSymbol,
+        &sealed,
+    )?;
+    if manifest.names_chunk(chunk_index, &chunk) {
+        Ok(chunk)
+    } else {
+        Err(RemoteTransferError::IntegrityVerificationFailed {
+            detail: format!("chunk {chunk_index} is not the one that the manifest names"),
+        })
+    }
+}
+
+fn require_intermediary_mode(mode: RemoteTransferMode) -> Result<(), RemoteTransferError> {
+    if matches!(
+        mode,
+        RemoteTransferMode::Relay | RemoteTransferMode::DeferredMailbox
+    ) {
+        return Ok(());
+    }
+    Err(RemoteTransferError::InvalidArgument {
+        detail: format!(
+            "an intermediary serves the modes relay and deferred_mailbox, not '{}'",
+            mode.as_str()
+        ),
+    })
+}
+
+fn unexpected_answer(to: &str) -> RemoteTransferError {
+    RemoteTransferError::Io {
+        detail: format!("the answer to {to} does not fit the request"),
+    }
+}
+
+/// Connect to the first address of `addr` that accepts: `localhost` can be two of them, with the
+/// service on one.
+fn connect(addr: &str, deadline: Instant) -> io::Result<TcpStream> {
+    let mut last = io::Error::other("the name has no address");
+    for addr in addr.to_socket_addrs()? {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        match TcpStream::connect_timeout(&addr, left) {
+            Ok(stream) => return Ok(stream),
+            Err(err) => last = err,
+        }
+    }
+    Err(last)
 }
 
 /// Authenticated client for live ATP relay, deferred mailbox, and swarm modes.
@@ -3306,23 +4251,17 @@ impl RemoteTransferClient {
         addr: &str,
         req: &RemoteRpcRequest,
     ) -> Result<RemoteRpcResponse, RemoteTransferError> {
-        let timeout = Duration::from_millis(self.budget.request_timeout_ms.max(50));
-        let sock_addr = addr
-            .to_socket_addrs()
-            .map_err(|err| RemoteTransferError::Io {
-                detail: format!("resolve '{addr}': {err}"),
-            })?
-            .next()
-            .ok_or_else(|| RemoteTransferError::Io {
-                detail: format!("no socket address for '{addr}'"),
-            })?;
-        let mut stream = TcpStream::connect_timeout(&sock_addr, timeout).map_err(|err| {
-            RemoteTransferError::Io {
+        static NEVER_STOPPED: AtomicBool = AtomicBool::new(false);
+        let one_day_ms = 24 * 60 * 60 * 1000;
+        let timeout = Duration::from_millis(self.budget.request_timeout_ms.clamp(50, one_day_ms));
+        let deadline = Instant::now() + timeout;
+        let mut stream = TimedStream {
+            stream: connect(addr, deadline).map_err(|err| RemoteTransferError::Io {
                 detail: format!("connect '{addr}': {err}"),
-            }
-        })?;
-        let _ = stream.set_read_timeout(Some(timeout));
-        let _ = stream.set_write_timeout(Some(timeout));
+            })?,
+            stop: &NEVER_STOPPED,
+            deadline,
+        };
         let payload_json = serde_json::to_string(req).map_err(|err| RemoteTransferError::Io {
             detail: format!("encode request JSON: {err}"),
         })?;
@@ -3343,7 +4282,7 @@ impl RemoteTransferClient {
             auth_mac_hex,
         };
         write_framed_json(&mut stream, &envelope)?;
-        let resp: RemoteRpcResponse = read_framed_json(&mut stream)?;
+        let resp: RemoteRpcResponse = read_framed_json(&mut stream, MAX_FRAME_BYTES)?;
         if let RemoteRpcResponse::Error { error } = resp {
             return Err(error);
         }
@@ -3380,9 +4319,14 @@ impl RemoteTransferClient {
     /// Send a file via a live `Relay` or `DeferredMailbox` intermediary using
     /// `#100` `JointTransportSession` end-to-end AEAD encryption.
     ///
-    /// Returns an [`IntermediaryAcceptanceReceipt`] proving durable acceptance
-    /// by the intermediary while keeping `delivered_to_recipient == false` and
-    /// `verified_commit == false`.
+    /// The result proves durable acceptance by the intermediary, not delivery. `state_dir` keeps
+    /// what is needed to continue: after an interruption the same call uploads only the missing
+    /// chunks, or repeats the receipt if the intermediary had already accepted the transfer. The
+    /// caller ends that with [`AcceptedSend::finish`]. If the file or the secret has changed in
+    /// between, a new transfer begins; [`IntermediarySendReport::earlier_transfer`] says what
+    /// became of the old one.
+    ///
+    /// `e2e_shared_secret` needs at least 32 bytes that nobody can guess.
     #[allow(clippy::too_many_arguments)]
     pub fn send_via_intermediary(
         &self,
@@ -3391,153 +4335,271 @@ impl RemoteTransferClient {
         recipient_peer: &str,
         source_path: &Path,
         e2e_shared_secret: &[u8],
-        ttl_ms: u64,
-        chunk_size: Option<usize>,
-    ) -> Result<IntermediaryAcceptanceReceipt, RemoteTransferError> {
-        if !matches!(
-            mode,
-            RemoteTransferMode::Relay | RemoteTransferMode::DeferredMailbox
-        ) {
-            return Err(RemoteTransferError::InvalidArgument {
-                detail: format!(
-                    "send_via_intermediary requires relay or deferred_mailbox, got '{}'",
-                    mode.as_str()
-                ),
-            });
-        }
-        let decision = self.negotiate(intermediary_addr, ModeNegotiationOffer::protected(mode))?;
-        let suite = parse_cipher_suite(&decision.negotiated_cipher_suite)?;
-        let plaintext = fs::read(source_path).map_err(|err| RemoteTransferError::Io {
-            detail: format!("read source '{}': {err}", source_path.display()),
-        })?;
-        let plaintext_len = u64::try_from(plaintext.len()).unwrap_or(u64::MAX);
-        if plaintext_len > self.budget.max_payload_bytes {
-            return Err(RemoteTransferError::BudgetExhausted {
-                detail: format!(
-                    "payload {} bytes exceeds budget {} bytes",
-                    plaintext_len, self.budget.max_payload_bytes
-                ),
-            });
-        }
-        let logical_filename = source_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("payload.bin")
-            .to_owned();
-        let transfer_id = generate_transfer_id()?;
-        let chunk_size = chunk_size.unwrap_or(DEFAULT_CHUNK_BYTES).max(64);
-        let mut chunk_sha256s = Vec::new();
-        let mut sealed_chunks: Vec<(u32, Vec<u8>, String)> = Vec::new();
-        if plaintext.is_empty() {
-            chunk_sha256s.push(sha256_hex(&[]));
-            let sealed = seal_e2e_packet(
-            e2e_shared_secret,
-            &transfer_id,
-            suite,
-            "chunk:0",
-            ProtectedPayloadKind::DataSymbol,
-            &[],
-        )?;
-            let proof = hex::encode(sha256_bytes(&sealed));
-            sealed_chunks.push((0, sealed, proof));
-        } else {
-            for (idx, slice) in plaintext.chunks(chunk_size).enumerate() {
-                let chunk_index =
-                    u32::try_from(idx).map_err(|_| RemoteTransferError::BudgetExhausted {
-                        detail: "chunk index exceeds u32".to_owned(),
-                    })?;
-                chunk_sha256s.push(sha256_hex(slice));
-                let sealed = seal_e2e_packet(
-                    e2e_shared_secret,
-                    &transfer_id,
-                    suite,
-                    &format!("chunk:{chunk_index}"),
-                    ProtectedPayloadKind::DataSymbol,
-                    slice,
-                )?;
-                let proof = hex::encode(sha256_bytes(&sealed));
-                sealed_chunks.push((chunk_index, sealed, proof));
+        state_dir: &Path,
+        options: &SendOptions,
+    ) -> Result<AcceptedSend, IntermediarySendError> {
+        let mut transfer_id = None;
+        let mut earlier_transfer = None;
+        let mut send = || -> Result<AcceptedSend, RemoteTransferError> {
+            require_intermediary_mode(mode)?;
+            check_secret(e2e_shared_secret)?;
+            let name = name_to_send(source_path, options.name.as_deref())?;
+            let source = absolute(source_path)?;
+            let key = serde_json::json!([
+                intermediary_addr,
+                mode.as_str(),
+                self.caller_peer,
+                recipient_peer,
+                hex::encode(source.as_os_str().as_encoded_bytes()),
+                name,
+            ]);
+            let mut state = SenderState::open(state_dir, &key.to_string())?;
+            let offer = ModeNegotiationOffer::protected(mode);
+            let decision = self.negotiate(intermediary_addr, offer)?;
+            if let (Some(ttl_ms), Some(max_ttl_ms)) = (options.ttl_ms, decision.max_ttl_ms) {
+                check_ttl(ttl_ms, max_ttl_ms)?;
             }
-        }
-        let total_chunks = u32::try_from(sealed_chunks.len()).unwrap_or(u32::MAX);
-        let declared_ciphertext_bytes: u64 = sealed_chunks
-            .iter()
-            .map(|(_, bytes, _)| u64::try_from(bytes.len()).unwrap_or(u64::MAX))
-            .fold(0u64, u64::saturating_add);
-        let manifest = SealedEndToEndManifest {
-            transfer_id: transfer_id.clone(),
-            logical_filename,
-            plaintext_len,
-            plaintext_sha256: sha256_hex(&plaintext),
-            chunk_size,
-            chunk_sha256s,
-            sender_pid: std::process::id(),
-        };
-        let manifest_bytes = serde_json::to_vec(&manifest).map_err(|err| RemoteTransferError::Io {
-            detail: format!("encode manifest: {err}"),
-        })?;
-        let sealed_manifest = seal_e2e_packet(
-            e2e_shared_secret,
-            &transfer_id,
-            suite,
-            "manifest",
-            ProtectedPayloadKind::ControlManifest,
-            &manifest_bytes,
-        )?;
+            let plaintext = read_source(source_path)?;
+            let len = u64::try_from(plaintext.len()).unwrap_or(u64::MAX);
+            if len > self.budget.max_payload_bytes {
+                return Err(RemoteTransferError::BudgetExhausted {
+                    detail: format!(
+                        "payload {len} bytes exceeds budget {} bytes",
+                        self.budget.max_payload_bytes
+                    ),
+                });
+            }
 
-        let _ = self.call_rpc(
-            intermediary_addr,
-            &RemoteRpcRequest::BeginIntermediaryTransfer {
-                transfer_id: transfer_id.clone(),
+            if let Some(old) = state.checkpoint.clone() {
+                transfer_id = Some(old.transfer_id.clone());
+                let resumed = self.resume_send(
+                    intermediary_addr,
+                    &mut state,
+                    old,
+                    e2e_shared_secret,
+                    &plaintext,
+                    options.ttl_ms,
+                )?;
+                match resumed {
+                    Ok(report) => return Ok(AcceptedSend { report, state }),
+                    Err(earlier) => earlier_transfer = Some(earlier),
+                }
+            }
+
+            let file = OutgoingFile::new(
+                e2e_shared_secret,
+                parse_cipher_suite(&decision.negotiated_cipher_suite)?,
+                [&self.caller_peer, recipient_peer],
+                name,
+                &mut plaintext.as_slice(),
+                options.chunk_size,
+            )?;
+            let new_id = file.manifest.transfer_id.clone();
+            transfer_id = Some(new_id.clone());
+            let chunks = file.seal_chunks(&plaintext, |_| true)?;
+            let checkpoint = SenderCheckpoint {
+                schema_version: REMOTE_TRANSFER_SCHEMA_VERSION.to_owned(),
+                transfer_id: new_id.clone(),
+                negotiated_cipher_suite: decision.negotiated_cipher_suite,
+                sealed_manifest_hex: hex::encode(file.seal_manifest()?),
+                finalize_sent: false,
+            };
+            let begin = RemoteRpcRequest::BeginIntermediaryTransfer {
+                transfer_id: new_id,
                 mode,
                 recipient_peer: recipient_peer.to_owned(),
-                negotiated_cipher_suite: decision.negotiated_cipher_suite,
+                negotiated_cipher_suite: checkpoint.negotiated_cipher_suite.clone(),
                 metadata_visibility: decision.metadata_visibility,
-                total_chunks,
-                declared_ciphertext_bytes,
-                ttl_ms,
+                total_chunks: file.manifest.total_chunks(),
+                declared_ciphertext_bytes: chunks
+                    .iter()
+                    .map(|(_, sealed)| u64::try_from(sealed.len()).unwrap_or(u64::MAX))
+                    .fold(0, u64::saturating_add),
                 sender_pid: std::process::id(),
-                sealed_manifest_hex: hex::encode(sealed_manifest),
-            },
-        )?;
+                sealed_manifest_hex: checkpoint.sealed_manifest_hex.clone(),
+            };
+            state.save(checkpoint)?;
+            self.call_rpc(intermediary_addr, &begin)?;
+            let report = IntermediarySendReport {
+                chunks_sent: file.manifest.total_chunks(),
+                chunks_already_stored: 0,
+                receipt: self.upload(intermediary_addr, &mut state, chunks, options.ttl_ms)?,
+                earlier_transfer: earlier_transfer.clone(),
+            };
+            Ok(AcceptedSend { report, state })
+        };
+        let sent = send();
+        sent.map_err(|error| IntermediarySendError {
+            transfer_id,
+            earlier_transfer,
+            error,
+        })
+    }
 
-        for (chunk_index, sealed_bytes, proof_tag_hex) in sealed_chunks {
-            let _ = self.call_rpc(
+    /// Continue the transfer that an interrupted run began. The inner error says what became of
+    /// it if it cannot be continued, so that a new one is needed.
+    fn resume_send(
+        &self,
+        intermediary_addr: &str,
+        state: &mut SenderState,
+        old: SenderCheckpoint,
+        secret: &[u8],
+        plaintext: &[u8],
+        ttl_ms: Option<u64>,
+    ) -> Result<Result<IntermediarySendReport, EarlierTransfer>, RemoteTransferError> {
+        let transfer_id = old.transfer_id;
+        let suite = parse_cipher_suite(&old.negotiated_cipher_suite)?;
+        // Another file or another secret must never be sealed under an ID that is in use.
+        let unchanged = open_manifest(secret, &transfer_id, suite, &old.sealed_manifest_hex)
+            .ok()
+            .filter(|manifest| manifest.plaintext_sha256 == sha256_hex(plaintext));
+        let request = RemoteRpcRequest::TransferProgress {
+            transfer_id: transfer_id.clone(),
+        };
+        let (mut stage, stored) = match self.call_rpc(intermediary_addr, &request) {
+            Ok(RemoteRpcResponse::TransferProgress {
+                summary,
+                stored_chunk_indexes,
+            }) => {
+                let stage = if summary.recipient_commit_acknowledged {
+                    RemoteTransferStage::RecipientVerifiedCommit
+                } else {
+                    summary.stage
+                };
+                (Some(stage), BTreeSet::from_iter(stored_chunk_indexes))
+            }
+            Ok(_) => return Err(unexpected_answer("the question for the progress")),
+            Err(RemoteTransferError::NotFound { .. }) => (None, BTreeSet::new()),
+            Err(err) => return Err(err),
+        };
+        match (stage, unchanged) {
+            (Some(RemoteTransferStage::UploadingToIntermediary), Some(manifest)) => {
+                let total_chunks = manifest.total_chunks();
+                let file = OutgoingFile {
+                    secret,
+                    suite,
+                    manifest,
+                };
+                let missing = file.seal_chunks(plaintext, |index| !stored.contains(&index))?;
+                let chunks_sent = u32::try_from(missing.len()).unwrap_or(u32::MAX);
+                return Ok(Ok(IntermediarySendReport {
+                    receipt: self.upload(intermediary_addr, state, missing, ttl_ms)?,
+                    chunks_sent,
+                    chunks_already_stored: total_chunks.saturating_sub(chunks_sent),
+                    earlier_transfer: None,
+                }));
+            }
+            (
+                Some(
+                    RemoteTransferStage::IntermediaryAccepted
+                    | RemoteTransferStage::RecipientVerifiedCommit,
+                ),
+                Some(manifest),
+            ) => {
+                return Ok(Ok(IntermediarySendReport {
+                    receipt: self.finalize(intermediary_addr, &transfer_id, ttl_ms)?,
+                    chunks_sent: 0,
+                    chunks_already_stored: manifest.total_chunks(),
+                    earlier_transfer: None,
+                }));
+            }
+            (Some(RemoteTransferStage::UploadingToIntermediary), None) => {
+                // The killed run's request to accept the transfer may still be on its way. Then
+                // the recipient has mail, and it stays.
+                stage = match self.cancel(intermediary_addr, &transfer_id, true) {
+                    Ok(_) | Err(RemoteTransferError::TransferCancelled { .. }) => {
+                        Some(RemoteTransferStage::Cancelled)
+                    }
+                    Err(RemoteTransferError::WrongStage { stage, .. }) => Some(stage),
+                    Err(RemoteTransferError::TransferExpired { .. }) => {
+                        Some(RemoteTransferStage::Expired)
+                    }
+                    Err(RemoteTransferError::NotFound { .. }) => None,
+                    Err(err) => return Err(err),
+                };
+            }
+            _ => {}
+        }
+        Ok(Err(EarlierTransfer {
+            transfer_id,
+            stage,
+            possibly_delivered: stage.is_none() && old.finalize_sent,
+        }))
+    }
+
+    /// Upload these chunks of the transfer in `state` and have it accepted.
+    fn upload(
+        &self,
+        intermediary_addr: &str,
+        state: &mut SenderState,
+        chunks: Vec<(u32, Vec<u8>)>,
+        ttl_ms: Option<u64>,
+    ) -> Result<IntermediaryAcceptanceReceipt, RemoteTransferError> {
+        let Some(mut checkpoint) = state.checkpoint.clone() else {
+            return Err(unexpected_answer("an upload that was never begun"));
+        };
+        for (chunk_index, sealed) in chunks {
+            self.call_rpc(
                 intermediary_addr,
                 &RemoteRpcRequest::PutOpaqueChunk {
-                    transfer_id: transfer_id.clone(),
+                    transfer_id: checkpoint.transfer_id.clone(),
                     chunk_index,
-                    sealed_chunk_hex: hex::encode(sealed_bytes),
-                    proof_tag_hex,
+                    proof_tag_hex: hex::encode(sha256_bytes(&sealed)),
+                    sealed_chunk_hex: hex::encode(sealed),
                 },
             )?;
         }
+        let transfer_id = checkpoint.transfer_id.clone();
+        checkpoint.finalize_sent = true;
+        state.save(checkpoint)?;
+        self.finalize(intermediary_addr, &transfer_id, ttl_ms)
+    }
 
-        match self.call_rpc(
-            intermediary_addr,
-            &RemoteRpcRequest::FinalizeIntermediaryAcceptance { transfer_id },
-        )? {
+    fn finalize(
+        &self,
+        intermediary_addr: &str,
+        transfer_id: &str,
+        ttl_ms: Option<u64>,
+    ) -> Result<IntermediaryAcceptanceReceipt, RemoteTransferError> {
+        let request = RemoteRpcRequest::FinalizeIntermediaryAcceptance {
+            transfer_id: transfer_id.to_owned(),
+            ttl_ms,
+        };
+        match self.call_rpc(intermediary_addr, &request)? {
             RemoteRpcResponse::Accepted { receipt } => Ok(receipt),
-            other => Err(RemoteTransferError::Io {
-                detail: format!("unexpected finalize acceptance response: {other:?}"),
-            }),
+            _ => Err(unexpected_answer("the end of the upload")),
         }
     }
 
-    /// List transfers authorized for the authenticated caller on the intermediary.
+    /// List the transfers to the authenticated caller on the intermediary.
     pub fn list_recipient_transfers(
         &self,
         intermediary_addr: &str,
         mode: Option<RemoteTransferMode>,
     ) -> Result<Vec<IntermediaryTransferSummary>, RemoteTransferError> {
-        match self.call_rpc(
-            intermediary_addr,
-            &RemoteRpcRequest::ListRecipientTransfers { mode },
-        )? {
+        self.list(intermediary_addr, mode, false)
+    }
+
+    /// List the transfers from the authenticated caller, with what has become of them. The
+    /// intermediary forgets a transfer some time after its end.
+    pub fn list_sent_transfers(
+        &self,
+        intermediary_addr: &str,
+        mode: Option<RemoteTransferMode>,
+    ) -> Result<Vec<IntermediaryTransferSummary>, RemoteTransferError> {
+        self.list(intermediary_addr, mode, true)
+    }
+
+    fn list(
+        &self,
+        intermediary_addr: &str,
+        mode: Option<RemoteTransferMode>,
+        sent: bool,
+    ) -> Result<Vec<IntermediaryTransferSummary>, RemoteTransferError> {
+        let request = RemoteRpcRequest::ListRecipientTransfers { mode, sent };
+        match self.call_rpc(intermediary_addr, &request)? {
             RemoteRpcResponse::TransferList { transfers } => Ok(transfers),
-            other => Err(RemoteTransferError::Io {
-                detail: format!("unexpected list response: {other:?}"),
-            }),
+            _ => Err(unexpected_answer("the question for the transfers")),
         }
     }
 
@@ -3547,18 +4609,24 @@ impl RemoteTransferClient {
         intermediary_addr: &str,
         transfer_id: &str,
     ) -> Result<u64, RemoteTransferError> {
-        match self.call_rpc(
-            intermediary_addr,
-            &RemoteRpcRequest::CancelTransfer {
-                transfer_id: transfer_id.to_owned(),
-            },
-        )? {
+        self.cancel(intermediary_addr, transfer_id, false)
+    }
+
+    fn cancel(
+        &self,
+        intermediary_addr: &str,
+        transfer_id: &str,
+        only_while_uploading: bool,
+    ) -> Result<u64, RemoteTransferError> {
+        let request = RemoteRpcRequest::CancelTransfer {
+            transfer_id: transfer_id.to_owned(),
+            only_while_uploading,
+        };
+        match self.call_rpc(intermediary_addr, &request)? {
             RemoteRpcResponse::Cancelled {
                 reclaimed_bytes, ..
             } => Ok(reclaimed_bytes),
-            other => Err(RemoteTransferError::Io {
-                detail: format!("unexpected cancel response: {other:?}"),
-            }),
+            _ => Err(unexpected_answer("the cancellation")),
         }
     }
 
@@ -3578,10 +4646,160 @@ impl RemoteTransferClient {
         }
     }
 
-    /// Receive, AEAD-decrypt, verify, stage durably (supporting crash+resume via
-    /// `state_dir` and optional `stop_after_chunks` fault-injection point), and
-    /// atomically commit a transfer from a `Relay` or `DeferredMailbox` intermediary.
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    /// Open the manifest, which proves that the holder of the secret made it. The labels (sender
+    /// and recipient) and the number of chunks come from the service and have to agree with it.
+    fn open_labelled_manifest(
+        &self,
+        secret: &[u8],
+        transfer_id: &str,
+        suite: TransportCipherSuite,
+        sealed_manifest_hex: &str,
+        labels: [&str; 2],
+        total_chunks: u32,
+    ) -> Result<SealedEndToEndManifest, RemoteTransferError> {
+        let manifest = open_manifest(secret, transfer_id, suite, sealed_manifest_hex)?;
+        let sealed_labels = [&*manifest.sender_peer, &*manifest.recipient_peer];
+        if labels != sealed_labels || manifest.recipient_peer != self.caller_peer {
+            return Err(RemoteTransferError::IntegrityVerificationFailed {
+                detail: format!(
+                    "the sender sealed this transfer as {sealed_labels:?}, but it came to '{}' \
+                     labelled as {labels:?}",
+                    self.caller_peer
+                ),
+            });
+        }
+        if manifest.total_chunks() != total_chunks {
+            return Err(RemoteTransferError::IntegrityVerificationFailed {
+                detail: format!(
+                    "the manifest names {} chunks, not {total_chunks}",
+                    manifest.total_chunks()
+                ),
+            });
+        }
+        Ok(manifest)
+    }
+
+    /// Refuse a file that is too large or that has a name which must not be created.
+    fn check_file(
+        &self,
+        manifest: &SealedEndToEndManifest,
+        options: ReceiveOptions,
+    ) -> Result<(), RemoteTransferError> {
+        if manifest.plaintext_len > self.budget.max_payload_bytes {
+            return Err(RemoteTransferError::BudgetExhausted {
+                detail: format!(
+                    "manifest plaintext {} bytes exceeds budget {} bytes",
+                    manifest.plaintext_len, self.budget.max_payload_bytes
+                ),
+            });
+        }
+        check_filename(&manifest.logical_filename, options.allow_hidden)
+    }
+
+    /// Finish what an earlier run left after it had put the file in its place. `None`: the
+    /// content has to be fetched (again). `intermediary_addr` is `None` for a swarm transfer,
+    /// where nobody waits for an acknowledgement and the donors still have the content.
+    fn answer_from_state(
+        &self,
+        state: &mut ReceiverState,
+        mode: RemoteTransferMode,
+        intermediary_addr: Option<&str>,
+        dest_dir: &Path,
+        options: ReceiveOptions,
+    ) -> Result<Option<RemoteTransferReceipt>, RemoteTransferError> {
+        let Some(mut receipt) = state.checkpoint.receipt.clone() else {
+            return Ok(None);
+        };
+        if receipt.mode != mode || receipt.recipient_peer != self.caller_peer {
+            return Err(RemoteTransferError::InvalidArgument {
+                detail: format!(
+                    "transfer '{}' was received by '{}' in mode {}",
+                    receipt.transfer_id,
+                    receipt.recipient_peer,
+                    receipt.mode.as_str()
+                ),
+            });
+        }
+        let publish = |content: &[u8]| {
+            let name = &receipt.logical_filename;
+            publish_file(dest_dir, name, content, &receipt.transfer_id, options)
+        };
+        let mut content = read_received(Path::new(&receipt.destination_path), &receipt);
+        if let Some(intermediary_addr) = intermediary_addr
+            && !state.checkpoint.acknowledged
+        {
+            if content.is_none() {
+                // The file is gone, but the staged chunks and the intermediary's copy are not.
+                let staged = state.assemble(
+                    receipt.verified_chunks,
+                    receipt.verified_bytes,
+                    &receipt.plaintext_sha256,
+                );
+                let Ok(staged) = staged else {
+                    state.checkpoint.receipt = None;
+                    return Ok(None);
+                };
+                receipt.destination_path = publish(&staged)?.display().to_string();
+                state.checkpoint.receipt = Some(receipt.clone());
+                state.save()?;
+                content = Some(staged);
+            }
+            self.acknowledge(intermediary_addr, state, &receipt)?;
+        }
+        let wanted = absolute(dest_dir)?.join(&receipt.logical_filename);
+        if read_received(&wanted, &receipt).is_some() {
+            receipt.destination_path = wanted.display().to_string();
+        } else if let Some(content) = content {
+            receipt.destination_path = publish(&content)?.display().to_string();
+        } else if intermediary_addr.is_none() {
+            state.checkpoint = ReceiverCheckpoint::new(&receipt.transfer_id);
+            return Ok(None);
+        } else {
+            return Err(RemoteTransferError::DeliveredFileMissing {
+                transfer_id: receipt.transfer_id,
+                path: receipt.destination_path,
+                committed_at_unix_ms: receipt.committed_at_unix_ms,
+            });
+        }
+        Ok(Some(receipt))
+    }
+
+    /// Tell the intermediary that the file is in its place. A transfer that has ended there in
+    /// the meantime, for whatever reason, has arrived all the same.
+    fn acknowledge(
+        &self,
+        intermediary_addr: &str,
+        state: &mut ReceiverState,
+        receipt: &RemoteTransferReceipt,
+    ) -> Result<(), RemoteTransferError> {
+        let request = RemoteRpcRequest::AckVerifiedCommit {
+            transfer_id: receipt.transfer_id.clone(),
+            receiver_pid: std::process::id(),
+            committed_at_unix_ms: receipt.committed_at_unix_ms,
+        };
+        match self.call_rpc(intermediary_addr, &request) {
+            Ok(RemoteRpcResponse::CommitAcknowledged { .. })
+            | Err(
+                RemoteTransferError::TransferExpired { .. }
+                | RemoteTransferError::TransferCancelled { .. }
+                | RemoteTransferError::NotFound { .. },
+            ) => state.close(),
+            Ok(_) => Err(unexpected_answer("the acknowledgement")),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Receive a transfer from a `Relay` or `DeferredMailbox` intermediary: decrypt and verify
+    /// it, put it into `dest_dir` in one step, and acknowledge it, on which the intermediary
+    /// deletes its copy.
+    ///
+    /// `state_dir` keeps the verified chunks and the receipt, so that an interrupted call can be
+    /// repeated. A call after the delivery checks that the file is still there. With another
+    /// `dest_dir` it puts a copy there; if the file is gone, it fails with
+    /// [`RemoteTransferError::DeliveredFileMissing`].
+    ///
+    /// `e2e_shared_secret` needs at least 32 bytes that nobody can guess.
+    #[allow(clippy::too_many_arguments)]
     pub fn receive_from_intermediary(
         &self,
         intermediary_addr: &str,
@@ -3590,43 +4808,59 @@ impl RemoteTransferClient {
         dest_dir: &Path,
         state_dir: &Path,
         e2e_shared_secret: &[u8],
-        stop_after_chunks: Option<u32>,
+        options: ReceiveOptions,
     ) -> Result<RemoteTransferReceipt, RemoteTransferError> {
+        require_intermediary_mode(mode)?;
         validate_transfer_id(transfer_id)?;
-        let decision = self.negotiate(intermediary_addr, ModeNegotiationOffer::protected(mode))?;
-        let (
-            summary,
-            negotiated_suite_label,
-            sender_pid,
-            accept_pid,
-            deliver_pid,
-            sealed_manifest_hex,
-        ) = match self.call_rpc(
-            intermediary_addr,
-            &RemoteRpcRequest::GetTransferMetadata {
-                transfer_id: transfer_id.to_owned(),
-            },
-        )? {
-            RemoteRpcResponse::TransferMetadata {
-                summary,
-                negotiated_cipher_suite,
-                sender_pid,
-                intermediary_accept_pid,
-                intermediary_deliver_pid,
-                sealed_manifest_hex,
-            } => (
-                summary,
-                negotiated_cipher_suite,
-                sender_pid,
-                intermediary_accept_pid,
-                intermediary_deliver_pid,
-                sealed_manifest_hex,
-            ),
-            other => {
-                return Err(RemoteTransferError::Io {
-                    detail: format!("unexpected metadata response: {other:?}"),
-                });
+        check_secret(e2e_shared_secret)?;
+        let mut state = ReceiverState::find(state_dir, transfer_id)?;
+        if let Some(state) = &mut state {
+            let relay = Some(intermediary_addr);
+            if let Some(receipt) = self.answer_from_state(state, mode, relay, dest_dir, options)? {
+                return Ok(receipt);
             }
+        }
+        let received = self.fetch_from_intermediary(
+            intermediary_addr,
+            mode,
+            transfer_id,
+            dest_dir,
+            state_dir,
+            e2e_shared_secret,
+            options,
+            &mut state,
+        );
+        discard_if_ended(&received, state.as_ref());
+        received
+    }
+
+    /// `state` stays `None` until the intermediary has shown that the transfer exists.
+    #[allow(clippy::too_many_arguments)]
+    fn fetch_from_intermediary(
+        &self,
+        intermediary_addr: &str,
+        mode: RemoteTransferMode,
+        transfer_id: &str,
+        dest_dir: &Path,
+        state_dir: &Path,
+        e2e_shared_secret: &[u8],
+        options: ReceiveOptions,
+        state: &mut Option<ReceiverState>,
+    ) -> Result<RemoteTransferReceipt, RemoteTransferError> {
+        let decision = self.negotiate(intermediary_addr, ModeNegotiationOffer::protected(mode))?;
+        let request = RemoteRpcRequest::GetTransferMetadata {
+            transfer_id: transfer_id.to_owned(),
+        };
+        let RemoteRpcResponse::TransferMetadata {
+            summary,
+            negotiated_cipher_suite,
+            sender_pid,
+            intermediary_accept_pid,
+            intermediary_deliver_pid,
+            sealed_manifest_hex,
+        } = self.call_rpc(intermediary_addr, &request)?
+        else {
+            return Err(unexpected_answer("the question for the metadata"));
         };
         if summary.mode != mode {
             return Err(RemoteTransferError::UnsupportedCombination {
@@ -3640,243 +4874,87 @@ impl RemoteTransferClient {
                 ),
             });
         }
-        let suite = parse_cipher_suite(&negotiated_suite_label)?;
-        let sealed_manifest =
-            hex::decode(&sealed_manifest_hex).map_err(|err| {
-                RemoteTransferError::IntegrityVerificationFailed {
-                    detail: format!("invalid manifest hex: {err}"),
-                }
-            })?;
-        let manifest_plain = open_e2e_packet(
+        let suite = parse_cipher_suite(&negotiated_cipher_suite)?;
+        let manifest = self.open_labelled_manifest(
             e2e_shared_secret,
             transfer_id,
             suite,
-            "manifest",
-            ProtectedPayloadKind::ControlManifest,
-            &sealed_manifest,
+            &sealed_manifest_hex,
+            [&summary.sender_peer, &summary.recipient_peer],
+            summary.total_chunks,
         )?;
-        let manifest: SealedEndToEndManifest =
-            serde_json::from_slice(&manifest_plain).map_err(|err| {
-                RemoteTransferError::IntegrityVerificationFailed {
-                    detail: format!("corrupt manifest JSON: {err}"),
-                }
-            })?;
-        if manifest.transfer_id != transfer_id {
-            return Err(RemoteTransferError::IntegrityVerificationFailed {
-                detail: "manifest transfer_id mismatch".to_owned(),
-            });
-        }
-        if manifest.plaintext_len > self.budget.max_payload_bytes {
-            return Err(RemoteTransferError::BudgetExhausted {
-                detail: format!(
-                    "manifest plaintext {} bytes exceeds budget {} bytes",
-                    manifest.plaintext_len, self.budget.max_payload_bytes
-                ),
-            });
-        }
-
-        let transfer_state_dir = state_dir.join(transfer_id);
-        let staged_chunks_dir = transfer_state_dir.join("chunks");
-        fs::create_dir_all(&staged_chunks_dir).map_err(|err| RemoteTransferError::Io {
-            detail: format!("create receiver staging dir: {err}"),
-        })?;
-        let ckpt_path = transfer_state_dir.join("receiver_checkpoint.json");
-        let mut ckpt = if ckpt_path.exists() {
-            let bytes = fs::read(&ckpt_path).map_err(|err| RemoteTransferError::Io {
-                detail: format!("read receiver checkpoint: {err}"),
-            })?;
-            serde_json::from_slice::<DurableReceiverCheckpoint>(&bytes).map_err(|err| {
-                RemoteTransferError::Io {
-                    detail: format!("parse receiver checkpoint: {err}"),
-                }
-            })?
-        } else {
-            DurableReceiverCheckpoint {
-                schema_version: REMOTE_TRANSFER_SCHEMA_VERSION.to_owned(),
-                transfer_id: transfer_id.to_owned(),
-                mode,
-                sender_peer: summary.sender_peer.clone(),
-                recipient_peer: summary.recipient_peer.clone(),
-                intermediary_acceptance_id: summary.acceptance_id.clone(),
-                negotiated_cipher_suite: negotiated_suite_label.clone(),
-                logical_filename: manifest.logical_filename.clone(),
-                plaintext_len: manifest.plaintext_len,
-                plaintext_sha256: manifest.plaintext_sha256.clone(),
-                total_chunks: summary.total_chunks,
-                verified_chunks: BTreeSet::new(),
-                verified_donor_pids: BTreeSet::new(),
-                duplicate_chunks_ignored: 0,
-                corrupt_chunks_rejected: 0,
-                timeout_retries: 0,
-                total_chunk_attempts: 0,
-                committed: false,
-                final_receipt: None,
-            }
+        self.check_file(&manifest, options)?;
+        let state = match state {
+            Some(state) => state,
+            None => state.insert(ReceiverState::open(state_dir, transfer_id)?),
         };
 
-        if let Some(existing) = ckpt.final_receipt.clone()
-            && ckpt.committed
-        {
-            return Ok(existing);
-        }
-
-        let resumed_chunks = u32::try_from(ckpt.verified_chunks.len()).unwrap_or(u32::MAX);
-        let mut newly_fetched = 0u32;
-
-        for chunk_index in 0..summary.total_chunks {
-            let chunk_file = staged_chunks_dir.join(format!("chunk_{chunk_index:08}.plain"));
-            if ckpt.verified_chunks.contains(&chunk_index) && chunk_file.exists() {
+        let mut resumed_chunks = 0_u32;
+        let mut requests = ChunkRequests::default();
+        for chunk_index in 0..manifest.total_chunks() {
+            if state.has_chunk(chunk_index, &manifest) {
+                resumed_chunks += 1;
                 continue;
             }
-            if let Some(limit) = stop_after_chunks
-                && newly_fetched >= limit
-            {
-                write_json_atomic(&ckpt_path, &ckpt)?;
-                return Err(RemoteTransferError::Io {
-                    detail: format!(
-                        "simulated receiver crash after staging {} verified chunks (checkpoint saved)",
-                        ckpt.verified_chunks.len()
-                    ),
-                });
-            }
-            ckpt.total_chunk_attempts = ckpt.total_chunk_attempts.saturating_add(1);
-            let sealed_hex = match self.call_rpc(
-                intermediary_addr,
-                &RemoteRpcRequest::FetchOpaqueChunk {
-                    transfer_id: transfer_id.to_owned(),
-                    chunk_index,
-                },
-            )? {
-                RemoteRpcResponse::OpaqueChunk {
-                    sealed_chunk_hex, ..
-                } => sealed_chunk_hex,
-                other => {
-                    return Err(RemoteTransferError::Io {
-                        detail: format!("unexpected chunk response: {other:?}"),
-                    });
-                }
-            };
-            let sealed_bytes = hex::decode(&sealed_hex).map_err(|err| {
-                RemoteTransferError::IntegrityVerificationFailed {
-                    detail: format!("invalid chunk hex: {err}"),
-                }
-            })?;
-            let plain = open_e2e_packet(
-                e2e_shared_secret,
-                transfer_id,
-                suite,
-                &format!("chunk:{chunk_index}"),
-                ProtectedPayloadKind::DataSymbol,
-                &sealed_bytes,
-            )?;
-            let expected_hash = manifest
-                .chunk_sha256s
-                .get(usize::try_from(chunk_index).unwrap_or(usize::MAX))
-                .ok_or_else(|| RemoteTransferError::IntegrityVerificationFailed {
-                    detail: format!("missing manifest hash for chunk {chunk_index}"),
-                })?;
-            if sha256_hex(&plain) != *expected_hash {
-                ckpt.corrupt_chunks_rejected = ckpt.corrupt_chunks_rejected.saturating_add(1);
-                write_json_atomic(&ckpt_path, &ckpt)?;
-                return Err(RemoteTransferError::IntegrityVerificationFailed {
-                    detail: format!("chunk {chunk_index} plaintext SHA-256 mismatch"),
-                });
-            }
-            atomic_write_bytes(&chunk_file, &plain)?;
-            ckpt.verified_chunks.insert(chunk_index);
-            newly_fetched = newly_fetched.saturating_add(1);
-            write_json_atomic(&ckpt_path, &ckpt)?;
-        }
-
-        // Reassemble and independently verify full plaintext SHA-256 before atomic publish.
-        let mut assembled = Vec::with_capacity(usize::try_from(manifest.plaintext_len).unwrap_or(0));
-        for chunk_index in 0..summary.total_chunks {
-            let chunk_file = staged_chunks_dir.join(format!("chunk_{chunk_index:08}.plain"));
-            let chunk_plain = fs::read(&chunk_file).map_err(|err| RemoteTransferError::Io {
-                detail: format!("read staged chunk {chunk_index}: {err}"),
-            })?;
-            assembled.extend_from_slice(&chunk_plain);
-        }
-        let actual_sha256 = sha256_hex(&assembled);
-        if u64::try_from(assembled.len()).unwrap_or(u64::MAX) != manifest.plaintext_len
-            || actual_sha256 != manifest.plaintext_sha256
-        {
-            return Err(RemoteTransferError::IntegrityVerificationFailed {
-                detail: format!(
-                    "assembled payload hash {actual_sha256} != manifest {}",
-                    manifest.plaintext_sha256
-                ),
-            });
-        }
-
-        let safe_name = sanitize_filename(&manifest.logical_filename)?;
-        fs::create_dir_all(dest_dir).map_err(|err| RemoteTransferError::Io {
-            detail: format!("create destination dir '{}': {err}", dest_dir.display()),
-        })?;
-        let final_path = dest_dir.join(safe_name);
-        atomic_write_bytes(&final_path, &assembled)?;
-
-        let committed_at = now_unix_ms();
-        let _ = self.call_rpc(
-            intermediary_addr,
-            &RemoteRpcRequest::AckVerifiedCommit {
+            let request = RemoteRpcRequest::FetchOpaqueChunk {
                 transfer_id: transfer_id.to_owned(),
-                receiver_pid: std::process::id(),
-                committed_at_unix_ms: committed_at,
-            },
-        )?;
+                chunk_index,
+            };
+            let RemoteRpcResponse::OpaqueChunk {
+                sealed_chunk_hex, ..
+            } = self.call_rpc(intermediary_addr, &request)?
+            else {
+                return Err(unexpected_answer("the question for a chunk"));
+            };
+            requests.sent += 1;
+            let chunk = open_chunk(
+                e2e_shared_secret,
+                suite,
+                &manifest,
+                chunk_index,
+                &sealed_chunk_hex,
+            )?;
+            state.stage_chunk(chunk_index, &chunk)?;
+        }
 
-        let provenance = match mode {
-            RemoteTransferMode::Relay => TransferEvidenceProvenance::LiveRelayIntermediary {
+        let evidence_provenance = if mode == RemoteTransferMode::Relay {
+            TransferEvidenceProvenance::LiveRelayIntermediary {
                 relay_addr: intermediary_addr.to_owned(),
-                intermediary_pid: deliver_pid,
+                intermediary_pid: intermediary_deliver_pid,
                 sender_pid,
                 receiver_pid: std::process::id(),
-            },
-            RemoteTransferMode::DeferredMailbox => TransferEvidenceProvenance::LiveDeferredMailbox {
+            }
+        } else {
+            TransferEvidenceProvenance::LiveDeferredMailbox {
                 mailbox_addr: intermediary_addr.to_owned(),
-                intermediary_accept_pid: accept_pid,
-                intermediary_deliver_pid: deliver_pid,
+                intermediary_accept_pid,
+                intermediary_deliver_pid,
                 sender_pid,
                 receiver_pid: std::process::id(),
-            },
-            _ => unreachable!("mode validated above"),
+            }
         };
-
-        let receipt = RemoteTransferReceipt {
-            schema_version: REMOTE_TRANSFER_SCHEMA_VERSION.to_owned(),
-            transfer_id: transfer_id.to_owned(),
+        let how = Retrieval {
             mode,
-            sender_peer: summary.sender_peer,
-            recipient_peer: summary.recipient_peer,
-            stage: RemoteTransferStage::RecipientVerifiedCommit,
-            intermediary_acceptance_id: ckpt.intermediary_acceptance_id.clone(),
-            destination_path: final_path.display().to_string(),
-            logical_filename: manifest.logical_filename,
-            verified_bytes: manifest.plaintext_len,
-            plaintext_sha256: actual_sha256,
-            verified_chunks: summary.total_chunks,
+            intermediary_acceptance_id: summary.acceptance_id,
+            cipher_suite: suite,
             resumed_chunks,
-            duplicate_chunks_ignored: ckpt.duplicate_chunks_ignored,
-            corrupt_chunks_rejected: ckpt.corrupt_chunks_rejected,
-            timeout_retries: ckpt.timeout_retries,
-            total_chunk_attempts: ckpt.total_chunk_attempts,
-            negotiated_cipher_suite: negotiated_suite_label,
-            evidence_provenance: provenance,
-            committed_at_unix_ms: committed_at,
+            requests,
+            evidence_provenance,
         };
-        ckpt.committed = true;
-        ckpt.final_receipt = Some(receipt.clone());
-        write_json_atomic(&ckpt_path, &ckpt)?;
-        let _ = fs::remove_dir_all(&staged_chunks_dir);
+        let receipt = state.publish(manifest, how, dest_dir, options)?;
+        self.acknowledge(intermediary_addr, state, &receipt)?;
         Ok(receipt)
     }
 
-    /// Retrieve, verify, and atomically commit one verified result from multiple
-    /// live swarm donors handling duplicate, late/timed-out, and inconsistent
-    /// donors within bounded retries, while rejecting unauthorized or expired
-    /// transfers and preserving crash+resume checkpoint continuity.
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    /// Receive a transfer from several swarm donors, of which one good one is enough: decrypt and
+    /// verify every chunk and put the file into `dest_dir` in one step.
+    ///
+    /// The donor that has cost the least time so far is asked first, and one that failed to answer
+    /// comes after all others. A donor that refuses, or that sends something else than what the
+    /// sender sealed, is not asked again. Chunks of an interrupted call are not fetched again.
+    ///
+    /// `dest_dir`, `state_dir` and the secret work as in [`Self::receive_from_intermediary`],
+    /// except that a file which is gone is fetched again.
     pub fn receive_from_swarm_donors(
         &self,
         donor_addrs: &[String],
@@ -3884,418 +4962,573 @@ impl RemoteTransferClient {
         dest_dir: &Path,
         state_dir: &Path,
         e2e_shared_secret: &[u8],
-        stop_after_chunks: Option<u32>,
-    ) -> Result<RemoteTransferReceipt, RemoteTransferError> {
-        if donor_addrs.is_empty() {
-            return Err(RemoteTransferError::InvalidArgument {
-                detail: "at least one swarm donor address is required".to_owned(),
-            });
-        }
-        validate_transfer_id(transfer_id)?;
-
-        // Negotiate Swarm mode and gather donor piece maps; fail closed if any
-        // donor refuses auth or reports transfer expired.
-        struct DonorInfo {
-            addr: String,
-            available: BTreeSet<u32>,
-            quarantined: bool,
-        }
-        let mut donors: Vec<DonorInfo> = Vec::new();
-        let mut manifest_meta: Option<(String, String, String, u32, String)> = None;
-        let mut last_err: Option<RemoteTransferError> = None;
-
-        for addr in donor_addrs {
-            match self.negotiate(addr, ModeNegotiationOffer::protected(RemoteTransferMode::Swarm)) {
-                Ok(_) => {}
-                Err(err @ RemoteTransferError::Unauthorized { .. })
-                | Err(err @ RemoteTransferError::UnsupportedCombination { .. })
-                | Err(err @ RemoteTransferError::UnprotectedDowngradeDenied { .. }) => {
-                    return Err(err);
-                }
-                Err(err) => {
-                    last_err = Some(err);
-                    continue;
-                }
-            }
-            match self.call_rpc(
-                addr,
-                &RemoteRpcRequest::SwarmDescribe {
-                    transfer_id: transfer_id.to_owned(),
-                },
-            ) {
-                Ok(RemoteRpcResponse::SwarmDescribed {
-                    sender_peer,
-                    recipient_peer,
-                    negotiated_cipher_suite,
-                    total_chunks,
-                    sealed_manifest_hex,
-                    available_chunks,
-                    ..
-                }) => {
-                    if manifest_meta.is_none() {
-                        manifest_meta = Some((
-                            sender_peer,
-                            recipient_peer,
-                            negotiated_cipher_suite,
-                            total_chunks,
-                            sealed_manifest_hex,
-                        ));
-                    }
-                    donors.push(DonorInfo {
-                        addr: addr.clone(),
-                        available: available_chunks.into_iter().collect(),
-                        quarantined: false,
-                    });
-                }
-                Err(err @ RemoteTransferError::Unauthorized { .. })
-                | Err(err @ RemoteTransferError::TransferExpired { .. }) => return Err(err),
-                Err(err) => {
-                    last_err = Some(err);
-                }
-                Ok(_) => {}
-            }
-        }
-
-        let (sender_peer, recipient_peer, suite_label, total_chunks, sealed_manifest_hex) =
-            manifest_meta.ok_or_else(|| {
-                last_err.unwrap_or_else(|| RemoteTransferError::NotFound {
-                    transfer_id: transfer_id.to_owned(),
-                })
-            })?;
-
-        let suite = parse_cipher_suite(&suite_label)?;
-        let sealed_manifest = hex::decode(&sealed_manifest_hex).map_err(|err| {
-            RemoteTransferError::IntegrityVerificationFailed {
-                detail: format!("invalid swarm manifest hex: {err}"),
-            }
-        })?;
-        let manifest_plain = open_e2e_packet(
-            e2e_shared_secret,
+        options: ReceiveOptions,
+    ) -> Result<RemoteTransferReceipt, SwarmReceiveError> {
+        let mut swarm = Swarm {
+            client: self,
             transfer_id,
-            suite,
-            "manifest",
-            ProtectedPayloadKind::ControlManifest,
-            &sealed_manifest,
-        )?;
-        let manifest: SealedEndToEndManifest =
-            serde_json::from_slice(&manifest_plain).map_err(|err| {
-                RemoteTransferError::IntegrityVerificationFailed {
-                    detail: format!("corrupt swarm manifest JSON: {err}"),
-                }
-            })?;
-        if manifest.plaintext_len > self.budget.max_payload_bytes {
-            return Err(RemoteTransferError::BudgetExhausted {
-                detail: format!(
-                    "swarm payload {} bytes exceeds budget {} bytes",
-                    manifest.plaintext_len, self.budget.max_payload_bytes
-                ),
-            });
-        }
-
-        let transfer_state_dir = state_dir.join(transfer_id);
-        let staged_chunks_dir = transfer_state_dir.join("chunks");
-        fs::create_dir_all(&staged_chunks_dir).map_err(|err| RemoteTransferError::Io {
-            detail: format!("create swarm staging dir: {err}"),
-        })?;
-        let ckpt_path = transfer_state_dir.join("receiver_checkpoint.json");
-        let mut ckpt = if ckpt_path.exists() {
-            let bytes = fs::read(&ckpt_path).map_err(|err| RemoteTransferError::Io {
-                detail: format!("read swarm checkpoint: {err}"),
-            })?;
-            serde_json::from_slice::<DurableReceiverCheckpoint>(&bytes).map_err(|err| {
-                RemoteTransferError::Io {
-                    detail: format!("parse swarm checkpoint: {err}"),
-                }
-            })?
-        } else {
-            DurableReceiverCheckpoint {
-                schema_version: REMOTE_TRANSFER_SCHEMA_VERSION.to_owned(),
-                transfer_id: transfer_id.to_owned(),
-                mode: RemoteTransferMode::Swarm,
-                sender_peer: sender_peer.clone(),
-                recipient_peer: recipient_peer.clone(),
-                intermediary_acceptance_id: None,
-                negotiated_cipher_suite: suite_label.clone(),
-                logical_filename: manifest.logical_filename.clone(),
-                plaintext_len: manifest.plaintext_len,
-                plaintext_sha256: manifest.plaintext_sha256.clone(),
-                total_chunks,
-                verified_chunks: BTreeSet::new(),
-                verified_donor_pids: BTreeSet::new(),
-                duplicate_chunks_ignored: 0,
-                corrupt_chunks_rejected: 0,
-                timeout_retries: 0,
-                total_chunk_attempts: 0,
-                committed: false,
-                final_receipt: None,
-            }
+            secret: e2e_shared_secret,
+            donors: Vec::new(),
+            requests: ChunkRequests::default(),
         };
-
-        if let Some(existing) = ckpt.final_receipt.clone()
-            && ckpt.committed
-        {
-            return Ok(existing);
+        for addr in donor_addrs {
+            if swarm.donors.iter().all(|donor| donor.report.addr != *addr) {
+                swarm.donors.push(Donor::new(addr));
+            }
         }
+        let mut receive = || {
+            if swarm.donors.is_empty() {
+                return Err(RemoteTransferError::InvalidArgument {
+                    detail: "at least one swarm donor address is required".to_owned(),
+                });
+            }
+            validate_transfer_id(transfer_id)?;
+            check_secret(e2e_shared_secret)?;
+            let mut state = ReceiverState::find(state_dir, transfer_id)?;
+            if let Some(state) = &mut state {
+                let mode = RemoteTransferMode::Swarm;
+                let receipt = self.answer_from_state(state, mode, None, dest_dir, options)?;
+                if let Some(receipt) = receipt {
+                    return Ok(receipt);
+                }
+            }
+            let received = swarm.fetch(dest_dir, state_dir, options, &mut state);
+            discard_if_ended(&received, state.as_ref());
+            received
+        };
+        receive().map_err(|error| SwarmReceiveError {
+            error,
+            donors: swarm.reports(),
+        })
+    }
+}
 
-        let resumed_chunks = u32::try_from(ckpt.verified_chunks.len()).unwrap_or(u32::MAX);
-        let mut newly_verified = 0u32;
+/// A failed [`RemoteTransferClient::receive_from_swarm_donors`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SwarmReceiveError {
+    /// What went wrong.
+    pub error: RemoteTransferError,
+    /// What each donor did in this run.
+    pub donors: Vec<SwarmDonorReport>,
+}
 
-        for chunk_index in 0..total_chunks {
-            let chunk_file = staged_chunks_dir.join(format!("chunk_{chunk_index:08}.plain"));
-            if ckpt.verified_chunks.contains(&chunk_index) && chunk_file.exists() {
+impl fmt::Display for SwarmReceiveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl std::error::Error for SwarmReceiveError {}
+
+/// One of the donors of a transfer.
+struct Donor {
+    report: SwarmDonorReport,
+    /// The chunks that it says it has. `None` until it has shown the manifest.
+    chunks: Option<BTreeSet<u32>>,
+    /// How long the requests to it have taken.
+    time: Duration,
+    failure: Option<RemoteTransferError>,
+}
+
+impl Donor {
+    fn new(addr: &str) -> Self {
+        Self {
+            report: SwarmDonorReport {
+                addr: addr.to_owned(),
+                ..SwarmDonorReport::default()
+            },
+            chunks: None,
+            time: Duration::ZERO,
+            failure: None,
+        }
+    }
+
+    /// Note how a request ended that asked for `what`. Only a donor that did not answer, or that
+    /// had a problem of its own, gets another chance.
+    fn note<T>(
+        &mut self,
+        what: &str,
+        began: Instant,
+        answer: Result<T, RemoteTransferError>,
+    ) -> Option<T> {
+        let took = began.elapsed();
+        self.time += took;
+        match answer {
+            Ok(answer) => {
+                crate::tracing_compat::debug!(donor = %self.report.addr, "ATP swarm: {what} in {took:?}");
+                Some(answer)
+            }
+            Err(err) => {
+                crate::tracing_compat::debug!(donor = %self.report.addr, "ATP swarm: {what}: {err}");
+                self.report.failures += 1;
+                self.report.last_failure = Some(format!("{what}: {err}"));
+                self.report.excluded = !matches!(err, RemoteTransferError::Io { .. });
+                self.failure = Some(err);
+                None
+            }
+        }
+    }
+}
+
+/// The donors of one transfer. Each of them may be slow, broken or hostile.
+struct Swarm<'a> {
+    client: &'a RemoteTransferClient,
+    transfer_id: &'a str,
+    secret: &'a [u8],
+    donors: Vec<Donor>,
+    requests: ChunkRequests,
+}
+
+impl Swarm<'_> {
+    fn reports(&self) -> Vec<SwarmDonorReport> {
+        self.donors.iter().map(|d| d.report.clone()).collect()
+    }
+
+    /// `state` stays `None` until a donor has shown that the transfer exists.
+    fn fetch(
+        &mut self,
+        dest_dir: &Path,
+        state_dir: &Path,
+        options: ReceiveOptions,
+        state: &mut Option<ReceiverState>,
+    ) -> Result<RemoteTransferReceipt, RemoteTransferError> {
+        let (suite, manifest) = self.find_manifest()?;
+        self.client.check_file(&manifest, options)?;
+        let state = match state {
+            Some(state) => state,
+            None => state.insert(ReceiverState::open(state_dir, self.transfer_id)?),
+        };
+        let mut resumed_chunks = 0_u32;
+        for chunk_index in 0..manifest.total_chunks() {
+            if state.has_chunk(chunk_index, &manifest) {
+                resumed_chunks += 1;
                 continue;
             }
-            if let Some(limit) = stop_after_chunks
-                && newly_verified >= limit
-            {
-                write_json_atomic(&ckpt_path, &ckpt)?;
-                return Err(RemoteTransferError::Io {
-                    detail: format!(
-                        "simulated swarm receiver crash after staging {} verified chunks",
-                        ckpt.verified_chunks.len()
-                    ),
-                });
+            let (chunk, donor_pid) = self.fetch_chunk(suite, &manifest, chunk_index)?;
+            if state.checkpoint.verified_donor_pids.insert(donor_pid) {
+                state.save()?;
             }
+            state.stage_chunk(chunk_index, &chunk)?;
+        }
+        let pids = &state.checkpoint.verified_donor_pids;
+        let how = Retrieval {
+            mode: RemoteTransferMode::Swarm,
+            intermediary_acceptance_id: None,
+            cipher_suite: suite,
+            resumed_chunks,
+            requests: self.requests,
+            evidence_provenance: TransferEvidenceProvenance::LiveMultiDonorSwarm {
+                donors: self.reports(),
+                verified_donor_pids: pids.iter().copied().collect(),
+                receiver_pid: std::process::id(),
+            },
+        };
+        let receipt = state.publish(manifest, how, dest_dir, options)?;
+        state.close()?;
+        Ok(receipt)
+    }
 
-            let mut chunk_verified = false;
-            let mut per_chunk_attempts = 0u32;
-            let max_chunk_attempts = self.budget.max_retries_per_chunk.saturating_add(1);
-            let donor_count = donors.len();
-            let mut rr_offset = usize::try_from(chunk_index).unwrap_or(0) % donor_count;
-
-            while !chunk_verified && per_chunk_attempts < max_chunk_attempts {
-                if ckpt.total_chunk_attempts >= u64::from(self.budget.max_total_attempts) {
-                    write_json_atomic(&ckpt_path, &ckpt)?;
-                    return Err(RemoteTransferError::BudgetExhausted {
-                        detail: format!(
-                            "swarm total chunk attempt budget {} exhausted on chunk {chunk_index}",
-                            self.budget.max_total_attempts
-                        ),
-                    });
-                }
-
-                // Pick next non-quarantined donor that advertises this chunk.
-                let mut picked: Option<usize> = None;
-                for step in 0..donor_count {
-                    let idx = (rr_offset + step) % donor_count;
-                    if !donors[idx].quarantined && donors[idx].available.contains(&chunk_index) {
-                        picked = Some(idx);
-                        rr_offset = (idx + 1) % donor_count;
-                        break;
-                    }
-                }
-                let Some(donor_idx) = picked else {
-                    break;
-                };
-
-                per_chunk_attempts = per_chunk_attempts.saturating_add(1);
-                ckpt.total_chunk_attempts = ckpt.total_chunk_attempts.saturating_add(1);
-
-                let donor_addr = donors[donor_idx].addr.clone();
-                match self.call_rpc(
-                    &donor_addr,
-                    &RemoteRpcRequest::SwarmFetchChunk {
-                        transfer_id: transfer_id.to_owned(),
-                        chunk_index,
-                    },
-                ) {
-                    Ok(RemoteRpcResponse::SwarmChunk {
-                        returned_chunk_index,
-                        sealed_chunk_hex,
-                        donor_pid,
-                        ..
-                    }) => {
-                        if returned_chunk_index != chunk_index {
-                            // Duplicate / mismatched chunk index delivery: ignore safely without double counting.
-                            ckpt.duplicate_chunks_ignored =
-                                ckpt.duplicate_chunks_ignored.saturating_add(1);
-                            continue;
-                        }
-                        if ckpt.verified_chunks.contains(&chunk_index) {
-                            ckpt.duplicate_chunks_ignored =
-                                ckpt.duplicate_chunks_ignored.saturating_add(1);
-                            chunk_verified = true;
-                            continue;
-                        }
-                        let Ok(sealed_bytes) = hex::decode(&sealed_chunk_hex) else {
-                            ckpt.corrupt_chunks_rejected =
-                                ckpt.corrupt_chunks_rejected.saturating_add(1);
-                            donors[donor_idx].quarantined = true;
-                            continue;
-                        };
-                        let plain = match open_e2e_packet(
-                            e2e_shared_secret,
-                            transfer_id,
-                            suite,
-                            &format!("chunk:{chunk_index}"),
-                            ProtectedPayloadKind::DataSymbol,
-                            &sealed_bytes,
-                        ) {
-                            Ok(plain) => plain,
-                            Err(_) => {
-                                ckpt.corrupt_chunks_rejected =
-                                    ckpt.corrupt_chunks_rejected.saturating_add(1);
-                                donors[donor_idx].quarantined = true;
-                                continue;
-                            }
-                        };
-                        let expected_hash = manifest
-                            .chunk_sha256s
-                            .get(usize::try_from(chunk_index).unwrap_or(usize::MAX))
-                            .ok_or_else(|| RemoteTransferError::IntegrityVerificationFailed {
-                                detail: format!("missing manifest hash for chunk {chunk_index}"),
-                            })?;
-                        if sha256_hex(&plain) != *expected_hash {
-                            ckpt.corrupt_chunks_rejected =
-                                ckpt.corrupt_chunks_rejected.saturating_add(1);
-                            donors[donor_idx].quarantined = true;
-                            continue;
-                        }
-                        atomic_write_bytes(&chunk_file, &plain)?;
-                        ckpt.verified_chunks.insert(chunk_index);
-                        ckpt.verified_donor_pids.insert(donor_pid);
-                        newly_verified = newly_verified.saturating_add(1);
-                        write_json_atomic(&ckpt_path, &ckpt)?;
-                        chunk_verified = true;
-                    }
-                    Err(err @ RemoteTransferError::Unauthorized { .. })
-                    | Err(err @ RemoteTransferError::TransferExpired { .. }) => {
-                        write_json_atomic(&ckpt_path, &ckpt)?;
-                        return Err(err);
-                    }
-                    Err(RemoteTransferError::Io { .. }) => {
-                        ckpt.timeout_retries = ckpt.timeout_retries.saturating_add(1);
-                    }
-                    Err(_) => {
-                        ckpt.timeout_retries = ckpt.timeout_retries.saturating_add(1);
-                    }
-                    Ok(_) => {}
+    /// Ask every donor what it has. The manifest of the first one that can show it counts.
+    fn find_manifest(
+        &mut self,
+    ) -> Result<(TransportCipherSuite, SealedEndToEndManifest), RemoteTransferError> {
+        let mut found = None;
+        for _ in 0..=self.client.budget.max_retries_per_chunk {
+            for index in 0..self.donors.len() {
+                if !self.donors[index].report.excluded {
+                    let shown = self.describe(index);
+                    found = found.or(shown);
                 }
             }
-
-            if !chunk_verified {
-                write_json_atomic(&ckpt_path, &ckpt)?;
-                return Err(RemoteTransferError::BudgetExhausted {
-                    detail: format!(
-                        "failed to verify chunk {chunk_index} within bounded retry policy (attempts={per_chunk_attempts}, corrupt_rejected={}, duplicates_ignored={}, timeout_retries={})",
-                        ckpt.corrupt_chunks_rejected,
-                        ckpt.duplicate_chunks_ignored,
-                        ckpt.timeout_retries
-                    ),
-                });
+            if let Some(found) = found {
+                return Ok(found);
             }
         }
+        Err(self.common_failure().unwrap_or_else(|| {
+            let detail = "each has another reason not to show the manifest".to_owned();
+            RemoteTransferError::NoDonorLeft { detail }
+        }))
+    }
 
-        // Reassemble and independently verify full SHA-256 before atomic single publication.
-        let mut assembled = Vec::with_capacity(usize::try_from(manifest.plaintext_len).unwrap_or(0));
-        for chunk_index in 0..total_chunks {
-            let chunk_file = staged_chunks_dir.join(format!("chunk_{chunk_index:08}.plain"));
-            let chunk_plain = fs::read(&chunk_file).map_err(|err| RemoteTransferError::Io {
-                detail: format!("read staged swarm chunk {chunk_index}: {err}"),
-            })?;
-            assembled.extend_from_slice(&chunk_plain);
+    /// Let a donor show the manifest and say which chunks it has.
+    fn describe(&mut self, index: usize) -> Option<(TransportCipherSuite, SealedEndToEndManifest)> {
+        let began = Instant::now();
+        let answer = self.ask_for_manifest(&self.donors[index].report.addr);
+        let donor = &mut self.donors[index];
+        let (suite, manifest, chunks) = donor.note("the manifest", began, answer)?;
+        donor.chunks = Some(chunks);
+        Some((suite, manifest))
+    }
+
+    fn ask_for_manifest(
+        &self,
+        addr: &str,
+    ) -> Result<(TransportCipherSuite, SealedEndToEndManifest, BTreeSet<u32>), RemoteTransferError>
+    {
+        let offer = ModeNegotiationOffer::protected(RemoteTransferMode::Swarm);
+        self.client.negotiate(addr, offer)?;
+        let request = RemoteRpcRequest::SwarmDescribe {
+            transfer_id: self.transfer_id.to_owned(),
+        };
+        let RemoteRpcResponse::SwarmDescribed {
+            sender_peer,
+            recipient_peer,
+            negotiated_cipher_suite,
+            total_chunks,
+            sealed_manifest_hex,
+            available_chunks,
+            ..
+        } = self.client.call_rpc(addr, &request)?
+        else {
+            return Err(unexpected_answer("the question for the manifest"));
+        };
+        let suite = parse_cipher_suite(&negotiated_cipher_suite)?;
+        let manifest = self.client.open_labelled_manifest(
+            self.secret,
+            self.transfer_id,
+            suite,
+            &sealed_manifest_hex,
+            [&sender_peer, &recipient_peer],
+            total_chunks,
+        )?;
+        Ok((suite, manifest, available_chunks.into_iter().collect()))
+    }
+
+    /// The next donor to ask for a chunk, of which `tries` are the requests so far. A donor that
+    /// has not answered yet may have the chunk.
+    fn next_donor(&self, chunk_index: u32, tries: &[u32]) -> Option<usize> {
+        let retries = self.client.budget.max_retries_per_chunk;
+        let has_it = |donor: &Donor| {
+            let chunks = donor.chunks.as_ref();
+            chunks.is_none_or(|chunks| chunks.contains(&chunk_index))
+        };
+        let candidates = self.donors.iter().zip(tries).enumerate();
+        candidates
+            .filter(|(_, (donor, tries))| {
+                !donor.report.excluded && **tries <= retries && has_it(donor)
+            })
+            .min_by_key(|(_, (donor, tries))| (**tries, donor.report.failures, donor.time))
+            .map(|(index, _)| index)
+    }
+
+    /// Get a chunk from any donor, with the process ID of that donor.
+    fn fetch_chunk(
+        &mut self,
+        suite: TransportCipherSuite,
+        manifest: &SealedEndToEndManifest,
+        chunk_index: u32,
+    ) -> Result<(Vec<u8>, u32), RemoteTransferError> {
+        let what = format!("chunk {chunk_index}");
+        let request = RemoteRpcRequest::SwarmFetchChunk {
+            transfer_id: self.transfer_id.to_owned(),
+            chunk_index,
+        };
+        let mut tries = vec![0_u32; self.donors.len()];
+        while let Some(index) = self.next_donor(chunk_index, &tries) {
+            if self.donors[index].chunks.is_none() {
+                if self.describe(index).is_none() {
+                    tries[index] += 1;
+                }
+                continue;
+            }
+            tries[index] += 1;
+            self.requests.sent += 1;
+            let began = Instant::now();
+            let answer = self
+                .client
+                .call_rpc(&self.donors[index].report.addr, &request);
+            let answer = match answer {
+                Ok(RemoteRpcResponse::SwarmChunk {
+                    returned_chunk_index,
+                    sealed_chunk_hex,
+                    donor_pid,
+                    ..
+                }) if returned_chunk_index == chunk_index => {
+                    open_chunk(self.secret, suite, manifest, chunk_index, &sealed_chunk_hex)
+                        .map(|chunk| (chunk, donor_pid))
+                        .inspect_err(|_| self.requests.corrupt += 1)
+                }
+                Ok(RemoteRpcResponse::SwarmChunk {
+                    returned_chunk_index,
+                    ..
+                }) => {
+                    self.requests.misdirected += 1;
+                    Err(RemoteTransferError::Io {
+                        detail: format!("chunk {returned_chunk_index} came instead"),
+                    })
+                }
+                Ok(_) => Err(unexpected_answer("the question for a chunk")),
+                Err(err) => {
+                    if matches!(err, RemoteTransferError::Io { .. }) {
+                        self.requests.unanswered += 1;
+                    }
+                    Err(err)
+                }
+            };
+            let donor = &mut self.donors[index];
+            if let Some((chunk, donor_pid)) = donor.note(&what, began, answer) {
+                donor.report.chunks += 1;
+                donor.report.bytes += u64::try_from(chunk.len()).unwrap_or(u64::MAX);
+                return Ok((chunk, donor_pid));
+            }
         }
-        let actual_sha256 = sha256_hex(&assembled);
-        if u64::try_from(assembled.len()).unwrap_or(u64::MAX) != manifest.plaintext_len
-            || actual_sha256 != manifest.plaintext_sha256
-        {
-            return Err(RemoteTransferError::IntegrityVerificationFailed {
+        if self.donors.iter().any(|donor| !donor.report.excluded) {
+            return Err(RemoteTransferError::BudgetExhausted {
                 detail: format!(
-                    "swarm assembled hash {actual_sha256} != manifest {}",
-                    manifest.plaintext_sha256
+                    "no donor delivered {what}, each of them asked up to {} times",
+                    self.client.budget.max_retries_per_chunk.saturating_add(1)
                 ),
             });
         }
+        Err(self.common_failure().unwrap_or_else(|| {
+            let detail = format!("all were excluded before one of them delivered {what}");
+            RemoteTransferError::NoDonorLeft { detail }
+        }))
+    }
 
-        let safe_name = sanitize_filename(&manifest.logical_filename)?;
-        fs::create_dir_all(dest_dir).map_err(|err| RemoteTransferError::Io {
-            detail: format!("create swarm destination dir '{}': {err}", dest_dir.display()),
-        })?;
-        let final_path = dest_dir.join(safe_name);
-        atomic_write_bytes(&final_path, &assembled)?;
-
-        let receipt = RemoteTransferReceipt {
-            schema_version: REMOTE_TRANSFER_SCHEMA_VERSION.to_owned(),
-            transfer_id: transfer_id.to_owned(),
-            mode: RemoteTransferMode::Swarm,
-            sender_peer,
-            recipient_peer,
-            stage: RemoteTransferStage::RecipientVerifiedCommit,
-            intermediary_acceptance_id: None,
-            destination_path: final_path.display().to_string(),
-            logical_filename: manifest.logical_filename,
-            verified_bytes: manifest.plaintext_len,
-            plaintext_sha256: actual_sha256,
-            verified_chunks: total_chunks,
-            resumed_chunks,
-            duplicate_chunks_ignored: ckpt.duplicate_chunks_ignored,
-            corrupt_chunks_rejected: ckpt.corrupt_chunks_rejected,
-            timeout_retries: ckpt.timeout_retries,
-            total_chunk_attempts: ckpt.total_chunk_attempts,
-            negotiated_cipher_suite: suite_label,
-            evidence_provenance: TransferEvidenceProvenance::LiveMultiDonorSwarm {
-                donor_addrs: donor_addrs.to_vec(),
-                verified_donor_pids: ckpt.verified_donor_pids.iter().copied().collect(),
-                receiver_pid: std::process::id(),
-            },
-            committed_at_unix_ms: now_unix_ms(),
-        };
-        ckpt.committed = true;
-        ckpt.final_receipt = Some(receipt.clone());
-        write_json_atomic(&ckpt_path, &ckpt)?;
-        let _ = fs::remove_dir_all(&staged_chunks_dir);
-        Ok(receipt)
+    /// The failure, if all donors have failed in the same way.
+    fn common_failure(&self) -> Option<RemoteTransferError> {
+        let kind = |donor: &Donor| donor.failure.as_ref().map(std::mem::discriminant);
+        let first = self.donors.first()?;
+        let same = self.donors.iter().all(|donor| kind(donor) == kind(first));
+        first.failure.clone().filter(|_| same)
     }
 }
 
-fn sanitize_filename(name: &str) -> Result<String, RemoteTransferError> {
-    if name.is_empty()
-        || name == "."
-        || name == ".."
-        || name.contains('/')
-        || name.contains('\\')
-        || name.contains('\0')
+/// Do not leave decrypted parts of a file behind that can never become complete.
+fn discard_if_ended(
+    received: &Result<RemoteTransferReceipt, RemoteTransferError>,
+    state: Option<&ReceiverState>,
+) {
+    if let Err(
+        RemoteTransferError::TransferExpired { .. } | RemoteTransferError::TransferCancelled { .. },
+    ) = received
+        && let Some(state) = state
     {
-        return Err(RemoteTransferError::InvalidArgument {
-            detail: format!("unsafe logical filename '{name}'"),
-        });
+        state.delete_staged_chunks();
     }
-    Ok(name.to_owned())
 }
 
-/// Load registered accounts from a JSON file (`Vec<RemotePeerAccount>`).
-///
-/// The file holds the tokens of all peers. On Unix it is refused if every local user can read it.
-pub fn load_accounts_file(path: &Path) -> Result<Vec<RemotePeerAccount>, RemoteTransferError> {
-    let mut file = File::open(path).map_err(|err| RemoteTransferError::Io {
-        detail: format!("open accounts file '{}': {err}", path.display()),
-    })?;
+// ---------------------------------------------------------------------------
+// Files with secrets: accounts, authentication tokens, end-to-end secrets
+// ---------------------------------------------------------------------------
+
+/// Read a file with secrets. On Unix it is refused if every local user can read it.
+fn read_secret_file(path: &Path) -> Result<Vec<u8>, RemoteTransferError> {
+    let failed = |err: io::Error| RemoteTransferError::Io {
+        detail: format!("read '{}': {err}", path.display()),
+    };
+    let mut file = File::open(path).map_err(failed)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let mode = file
-            .metadata()
-            .map_err(|err| RemoteTransferError::Io {
-                detail: format!("inspect accounts file '{}': {err}", path.display()),
-            })?
-            .permissions()
-            .mode();
+        let mode = file.metadata().map_err(failed)?.permissions().mode();
         if mode & 0o004 != 0 {
             return Err(RemoteTransferError::InvalidArgument {
                 detail: format!(
-                    "every local user can read the tokens in '{}' (mode {:03o}); run chmod 600",
+                    "every local user can read the secrets in '{}' (mode {:03o}); run chmod 600",
                     path.display(),
                     mode & 0o777
                 ),
             });
         }
     }
-    let mut raw = String::new();
-    file.read_to_string(&mut raw)
-        .map_err(|err| RemoteTransferError::Io {
-            detail: format!("read accounts file '{}': {err}", path.display()),
-        })?;
-    serde_json::from_str(&raw).map_err(|err| RemoteTransferError::InvalidArgument {
-        detail: format!("parse accounts JSON '{}': {err}", path.display()),
+    let mut content = Vec::new();
+    file.read_to_end(&mut content).map_err(failed)?;
+    Ok(content)
+}
+
+/// The content of a file without the line break that editors put at its end.
+fn without_line_break(content: &[u8]) -> &[u8] {
+    let line = content.strip_suffix(b"\n").unwrap_or(content);
+    line.strip_suffix(b"\r").unwrap_or(line)
+}
+
+/// Load registered accounts from a JSON file (`Vec<RemotePeerAccount>`).
+///
+/// The file holds the tokens of all peers. On Unix it is refused if every local user can read it.
+pub fn load_accounts_file(path: &Path) -> Result<Vec<RemotePeerAccount>, RemoteTransferError> {
+    serde_json::from_slice(&read_secret_file(path)?).map_err(|err| {
+        RemoteTransferError::InvalidArgument {
+            detail: format!("parse accounts JSON '{}': {err}", path.display()),
+        }
     })
+}
+
+/// Load the authentication token of a peer: the content of the file up to a final line break.
+///
+/// On Unix the file is refused if every local user can read it.
+pub fn load_token_file(path: &Path) -> Result<String, RemoteTransferError> {
+    let content = read_secret_file(path)?;
+    match std::str::from_utf8(without_line_break(&content)) {
+        Ok(token) if !token.is_empty() => Ok(token.to_owned()),
+        _ => Err(RemoteTransferError::InvalidArgument {
+            detail: format!("there is no token in '{}'", path.display()),
+        }),
+    }
+}
+
+/// Load an end-to-end secret: the content of the file up to a final line break, and at least 32
+/// bytes.
+///
+/// On Unix the file is refused if every local user can read it.
+pub fn load_secret_file(path: &Path) -> Result<Vec<u8>, RemoteTransferError> {
+    let content = read_secret_file(path)?;
+    let secret = without_line_break(&content);
+    check_secret(secret)?;
+    Ok(secret.to_vec())
+}
+
+/// Create a file with 32 random bytes as hex digits, readable only for this user, and return the
+/// digits. A file that exists stays as it is.
+fn create_random_file(path: &Path) -> Result<String, RemoteTransferError> {
+    let path = absolute(path)?;
+    let failed = |err: io::Error| RemoteTransferError::Io {
+        detail: format!("create '{}': {err}", path.display()),
+    };
+    let mut random = [0_u8; 32];
+    getrandom::fill(&mut random).map_err(|err| failed(io::Error::other(err.to_string())))?;
+    let digits = hex::encode(random);
+    let mut file = private_file()
+        .create_new(true)
+        .open(&path)
+        .map_err(|err| match err.kind() {
+            io::ErrorKind::AlreadyExists => RemoteTransferError::DestinationExists {
+                path: path.display().to_string(),
+            },
+            _ => failed(err),
+        })?;
+    let written = file
+        .write_all(format!("{digits}\n").as_bytes())
+        .and_then(|()| file.sync_all())
+        .and_then(|()| path.parent().map_or(Ok(()), sync_dir));
+    if let Err(err) = written {
+        let _ = fs::remove_file(&path);
+        return Err(failed(err));
+    }
+    Ok(digits)
+}
+
+/// Create a new end-to-end secret for [`load_secret_file`]. Sender and recipient need the same
+/// file. An existing file is refused with [`RemoteTransferError::DestinationExists`].
+pub fn create_secret_file(path: &Path) -> Result<(), RemoteTransferError> {
+    create_random_file(path).map(|_| ())
+}
+
+/// Give `peer_id` a new authentication token: for the peer in `token_file`, and for the services
+/// in `accounts_file`, which is created if there is none and gets mode 0600 on Unix.
+///
+/// An existing token file and a peer that has an account are refused.
+pub fn create_account(
+    accounts_file: &Path,
+    peer_id: &str,
+    token_file: &Path,
+) -> Result<(), RemoteTransferError> {
+    if peer_id.is_empty() || peer_id.contains(char::is_control) {
+        return Err(RemoteTransferError::InvalidArgument {
+            detail: format!("{peer_id:?} is no name for a peer"),
+        });
+    }
+    let accounts_file = absolute(accounts_file)?;
+    let mut lock_file = accounts_file.clone().into_os_string();
+    lock_file.push(".lock");
+    let _lock = CommandLock::take(lock_file.into(), "it changes the same accounts file")?;
+    let mut accounts = if accounts_file.exists() {
+        load_accounts_file(&accounts_file)?
+    } else {
+        Vec::new()
+    };
+    if accounts.iter().any(|account| account.peer_id == peer_id) {
+        return Err(RemoteTransferError::InvalidArgument {
+            detail: format!(
+                "peer '{peer_id}' already has an account in '{}'",
+                accounts_file.display()
+            ),
+        });
+    }
+    accounts.push(RemotePeerAccount {
+        peer_id: peer_id.to_owned(),
+        auth_token: create_random_file(token_file)?,
+    });
+    let written = write_state_json(&accounts_file, &accounts);
+    if written.is_err() {
+        let _ = fs::remove_file(token_file);
+    }
+    written
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    /// Between its two passes `seal_swarm_dataset` cannot keep others from writing to the source.
+    /// A data set of such a file would be refused by every recipient, or be one chunk short.
+    #[test]
+    fn a_source_that_changes_while_it_is_sealed_is_refused() {
+        let secret = [7_u8; MIN_SECRET_BYTES];
+        let suite = TransportCipherSuite::ChaCha20Poly1305;
+        let content = b"0123456789".repeat(30);
+        let name = "film.mkv".to_owned();
+        let peers = ["alice", "bob"];
+        let first_pass = &mut content.as_slice();
+        let file = OutgoingFile::new(&secret, suite, peers, name, first_pass, Some(100)).unwrap();
+        let header = SwarmDatasetHeader {
+            schema_version: DATASET_SCHEMA_VERSION.to_owned(),
+            transfer_id: file.manifest.transfer_id.clone(),
+            sender_peer: "alice".to_owned(),
+            recipient_peer: "bob".to_owned(),
+            negotiated_cipher_suite: cipher_suite_label(suite).to_owned(),
+            expires_at_unix_ms: u64::MAX,
+            total_chunks: file.manifest.total_chunks(),
+            sealed_manifest_hex: String::new(),
+        };
+        let second_pass = |content: &[u8]| {
+            let unwritten = |err| panic!("a Vec takes everything: {err}");
+            let mut content = Cursor::new(content);
+            // The first pass left the source at its end.
+            content.set_position(300);
+            write_dataset(Vec::new(), &header, &file, &mut content, &unwritten)
+        };
+        assert_eq!(header.total_chunks, 3);
+        assert!(second_pass(&content).unwrap().len() > 300);
+
+        let mut changed = content.clone();
+        changed[150] ^= 1;
+        let longer = [&content[..], b"x"].concat();
+        for other in [&changed, &longer, &content[..299], &content[..200], &[]] {
+            let err = second_pass(other).expect_err("a data set of another file");
+            let refused = matches!(err, RemoteTransferError::IntegrityVerificationFailed { .. });
+            assert!(refused, "{err}");
+        }
+    }
+
+    #[test]
+    fn a_donor_is_asked_again_for_a_chunk_only_after_all_others() {
+        let budget = RemoteTransferBudget::default();
+        let last_try = budget.max_retries_per_chunk;
+        let client = RemoteTransferClient::new("bob", "token", budget);
+        let mut swarm = Swarm {
+            client: &client,
+            transfer_id: "",
+            secret: &[],
+            donors: ["failing", "slow", "fast"].map(Donor::new).into(),
+            requests: ChunkRequests::default(),
+        };
+        swarm.donors[0].report.failures = 5;
+        swarm.donors[1].time = Duration::from_secs(2);
+        swarm.donors[2].time = Duration::from_secs(1);
+        assert_eq!(swarm.next_donor(7, &[0, 0, 0]), Some(2));
+        assert_eq!(swarm.next_donor(7, &[0, 0, 1]), Some(1));
+        assert_eq!(swarm.next_donor(7, &[0, 1, 1]), Some(0));
+        assert_eq!(swarm.next_donor(7, &[1, 1, 1]), Some(2));
+        assert_eq!(swarm.next_donor(7, &[last_try + 1; 3]), None);
+
+        swarm.donors[2].chunks = Some(BTreeSet::from([8]));
+        assert_eq!(swarm.next_donor(7, &[0, 0, 0]), Some(1));
+        swarm.donors[1].report.excluded = true;
+        assert_eq!(swarm.next_donor(7, &[last_try, 0, 0]), Some(0));
+        assert_eq!(swarm.next_donor(8, &[0, 0, 0]), Some(2));
+    }
 }
