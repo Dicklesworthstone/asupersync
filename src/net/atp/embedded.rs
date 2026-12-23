@@ -1,3 +1,5 @@
+//! Experimental: not used by the runtime. Open defects: `asupersync-bi2462.199`.
+//!
 //! Embeddable, caller-budgeted ATP transfers over [`ManagedQuicEndpoint`] (UCR-23).
 //!
 //! This module exports embeddable ATP transfer entry points and an external
@@ -910,6 +912,8 @@ struct InboundTransferRecord {
 
 /// Embeddable, caller-budgeted ATP transfer endpoint layered directly over a
 /// shared [`ManagedQuicEndpoint`].
+///
+/// **Experimental:** not used by the runtime. See the [module](crate::net::atp::embedded).
 pub struct EmbeddedAtpEndpoint<S: ExternalTransferSigner> {
     endpoint: ManagedQuicEndpoint,
     signer: S,

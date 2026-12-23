@@ -1,3 +1,6 @@
+//! Experimental: used only by `asupersync atp relay`, `mailbox` and `swarm`, and by the
+//! experimental clients in `atp::adapter::live`. Open defects: `asupersync-bi2462.193`.
+//!
 //! Joint authenticated encryption for ATP control (TCP) and data (UDP symbols)
 //! transports under one authenticated session (FrankenOS UCR-34).
 //!
@@ -654,6 +657,8 @@ pub struct SessionCryptoStats {
 }
 
 /// Authenticated joint TCP-control + UDP-symbol cryptographic session.
+///
+/// **Experimental:** see the [module](crate::net::atp::crypto::transport_session).
 pub struct JointTransportSession {
     role: SessionRole,
     identity: AuthenticatedSessionIdentity,
@@ -1135,6 +1140,8 @@ impl ProtectedTransferReceipt {
 ///
 /// Publishes ZERO plaintext and NO receipt unless every control frame, symbol
 /// packet, and final SHA-256 check passes.
+///
+/// **Experimental:** see the [module](crate::net::atp::crypto::transport_session).
 pub struct ProtectedDualTransportReceiver {
     session: JointTransportSession,
     manifest: Option<ProtectedTransferManifest>,

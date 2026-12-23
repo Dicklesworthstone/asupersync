@@ -1,3 +1,5 @@
+//! Experimental: not used by the runtime. Open defects: `asupersync-bi2462.178`.
+//!
 //! Opt-in thread-per-core executor with explicit core placement, thread-local
 //! runnable queues, bounded remote-wake handoffs, and zero global `RuntimeState`
 //! mutex acquisitions on spawn and wake hot paths (FrankenOS UCR-03).
@@ -1710,6 +1712,8 @@ impl WorkerRuntime {
 }
 
 /// Builder for [`PerCoreExecutor`].
+///
+/// **Experimental:** not used by the runtime. See the [module](crate::runtime::per_core).
 #[derive(Debug, Clone)]
 pub struct PerCoreBuilder {
     config: PerCoreConfig,
@@ -1775,6 +1779,8 @@ impl PerCoreBuilder {
 /// Opt-in thread-per-core executor with explicit core placement, thread-local
 /// runnable queues, bounded remote-wake handoffs, and zero global
 /// `RuntimeState` mutex acquisitions on spawn and wake paths.
+///
+/// **Experimental:** not used by the runtime. See the [module](crate::runtime::per_core).
 pub struct PerCoreExecutor {
     directory: Arc<ExecutorDirectory>,
     placements: Vec<WorkerPlacementReport>,

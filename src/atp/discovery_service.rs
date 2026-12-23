@@ -1,3 +1,6 @@
+//! Experimental: not used by the runtime, and no shipped program starts this service.
+//! Open defects: `asupersync-bi2462.231`.
+//!
 //! Live authenticated peer discovery, pairing, scoped sharing, object retrieval,
 //! and bounded donor seeding service for `asupersync atp` (`pair`, `share`,
 //! `get`, `seed`).
@@ -773,6 +776,8 @@ impl DiscoveryState {
 }
 
 /// Live authenticated ATP peer-discovery, pairing, sharing, and bounded seeding service.
+///
+/// **Experimental:** no shipped program starts this service. See the [module](crate::atp::discovery_service).
 pub struct AtpDiscoveryService {
     listen_addr: SocketAddr,
     state: Arc<Mutex<DiscoveryState>>,
@@ -1964,6 +1969,8 @@ fn stream_file_bounded(
 }
 
 /// Authenticated client for [`AtpDiscoveryService`].
+///
+/// **Experimental:** no shipped program starts this service. See the [module](crate::atp::discovery_service).
 ///
 /// Custom `Debug` redacts `auth_token`.
 #[derive(Clone)]

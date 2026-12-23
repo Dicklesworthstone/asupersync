@@ -3488,6 +3488,17 @@ GA.
 | Shared worker direct runtime | Broker/coordinator-only; direct runtime unsupported, bounded coordinator attach/detach/fallback supported |
 | Rust-to-WASM compilation path | Preview public lane exists via `RuntimeBuilder::browser()`, but current Rust support is still narrower than the shipped JS/TS packages and remains anchored by fixture/evidence validation |
 
+**Experimental, not used by the runtime.** These modules compile and have tests of their own,
+but no other part of Asupersync uses them, and each has open defects that its documentation
+names: the thread-per-core executor (`runtime::per_core`), the completion reactor
+(`runtime::reactor::completion`), the kernel budget bridge (`cx::kernel_bridge`), the embedded
+ATP endpoint (`net::atp::embedded`), the live ATP adapters (`atp::adapter::live`), and the ATP
+transfer and discovery services (`atp::transfer_service`, `atp::discovery_service`), which no
+shipped program starts.
+
+**Experimental, do not expose to a network.** `asupersync atp relay`, `mailbox` and `swarm`
+listen on loopback addresses only.
+
 ### What Asupersync Doesn't Do
 
 - **Cooperative cancellation only**: Non-cooperative code requires explicit escalation boundaries

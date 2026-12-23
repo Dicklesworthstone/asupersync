@@ -1,3 +1,5 @@
+//! Experimental: not used by the runtime. Open defects: `asupersync-bi2462.177`.
+//!
 //! Completion-driven I/O reactor contract and backends (UCR-02).
 //!
 //! This module exposes an explicit completion-based reactor interface for file
@@ -408,6 +410,8 @@ pub type CompletionPumpWaker = Arc<dyn Fn() + Send + Sync>;
 
 /// Completion-based reactor backend for file and event I/O.
 ///
+/// **Experimental:** not used by the runtime. See the [module](crate::runtime::reactor::completion).
+///
 /// Kept intentionally distinct from the readiness [`super::Reactor`] trait so
 /// hosts requiring readiness multiplexing retain their existing path.
 pub trait CompletionReactor: Send + Sync {
@@ -588,6 +592,8 @@ impl HostInner {
 }
 
 /// Safe, cross-platform host-driven completion reactor (zero `unsafe`, zero blocking threads).
+///
+/// **Experimental:** not used by the runtime. See the [module](crate::runtime::reactor::completion).
 ///
 /// Designed for host adapters (such as FrankenOS or caller-driven worker pumps)
 /// that deliver asynchronous file/event completions directly into a bounded
@@ -1385,6 +1391,8 @@ mod io_uring_completion {
 
     /// Linux `io_uring` completion reactor executing file and event operations
     /// directly in the kernel without blocking file threads.
+    ///
+    /// **Experimental:** not used by the runtime. See the [module](crate::runtime::reactor::completion).
     pub struct IoUringCompletionReactor {
         watcher: Mutex<Option<std::thread::JoinHandle<()>>>,
         watcher_active: AtomicBool,

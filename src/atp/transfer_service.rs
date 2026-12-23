@@ -1,3 +1,6 @@
+//! Experimental: not used by the runtime, and no shipped program starts this service.
+//! Open defects: `asupersync-bi2462.231`.
+//!
 //! Authenticated durable ATP transfer & inbox control service.
 //!
 //! Provides a real, loopback/TCP-backed control and resumable chunked data plane
@@ -1618,6 +1621,8 @@ impl DurableServiceState {
 }
 
 /// Handle to a live running [`AtpTransferService`] with bound control and data addresses.
+///
+/// **Experimental:** no shipped program starts this service. See the [module](crate::atp::transfer_service).
 pub struct AtpTransferService {
     control_addr: SocketAddr,
     data_addr: SocketAddr,
@@ -4062,6 +4067,8 @@ fn handle_stage_inbox_entry(
 }
 
 /// Authenticated client for communicating with [`AtpTransferService`].
+///
+/// **Experimental:** no shipped program starts this service. See the [module](crate::atp::transfer_service).
 #[derive(Clone)]
 pub struct AtpTransferClient {
     endpoint: String,

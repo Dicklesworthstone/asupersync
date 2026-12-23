@@ -59,6 +59,7 @@ import sys
 import tempfile
 import time
 import tomllib
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable
@@ -123,6 +124,55 @@ IGNORE_ATTR_RE = re.compile(r"^\s*#\[ignore\b", re.MULTILINE)
 MORE_TESTS_RE = re.compile(r"^\s*(?:pub\s+)?mod\s+\w+\s*;|\binclude!|^\s*\w+!\s*[({]", re.MULTILINE)
 COMMENT_LINE_RE = re.compile(r"^\s*(?://.*)?$")
 PATH_ATTR_RE = re.compile(r'^path\s*=\s*"([^"]+)"$')
+RUST_TOKEN_RE = re.compile(r"""//[^\n]*|/\*.*?\*/|\bb?r(#*)".*?"\1|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])'""", re.DOTALL)
+INLINE_TESTS_RE = re.compile(r"#\[cfg\((?:test|all\(test\b[^\]]*)\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))? )?mod \w+ \{")
+REEXPORT_RE = re.compile(r"\bpub(?:\([^)]*\))? use [^;]+;")
+TOP_LEVEL_PUB_RE = re.compile(r"^pub (?:async |const |unsafe )*(?:struct|enum|trait|fn|type|const|static|union) (\w+)", re.MULTILINE)
+ITEM_RE = re.compile(r"\b(?:struct|enum|trait|type|union|fn|const|static) (\w+)")
+USE_TREE_RE = re.compile(r"(\w+)::\{([^;]*)")
+EXPERIMENTAL = "//! Experimental:"
+WORKSPACE_SOURCES = ("frankenlab/src", "asupersync-browser-core/src", "asupersync-tokio-compat/src", "asupersync-wasm/src")
+# Public modules that no other production code used on 2026-12-22, without a label. Most are for
+# callers of the library; asupersync-bi2462.150 has the verdicts on the others. A module that is
+# connected, labelled or removed leaves the list. Add one only if callers alone are meant to use it.
+UNUSED_PUBLIC_MODULES = frozenset(
+    """
+    agent_swarm::control_plane atp::adapter::tcptls atp::atpd::state atp::benchmark::suite atp::cache::policy atp::cache::storage atp::diagnostics
+    atp::governance::config atp::grant::manager atp::grant::pairing atp::journal::delta_cas atp::journal::recovery atp::mailbox::client
+    atp::mailbox::storage atp::planner atp::reconcile atp::repair_receiver atp::slepian_wolf atp::swarm::coordinator atp::timing_security
+    atp::transfer_actor atp::upgrade_integration audit::blocker_receipt audit::meta_audit audit::proof_traffic_blocked_loop_e2e bytes::profiling
+    cancel::symbol_cancel channel::clock_skew channel::crash channel::fault channel::partition cli::atp_user_journey cli::atp_workflows
+    cli::completion cli::first_run cli::progress cli::upgrade codec::bytes_codec codec::lines combinator::laws combinator::race
+    combinator::stream_send compression::zstd cx::capacity_ticket cx::dynamic_service cx::policy_region cx::resource_bracket::saga cx::scoped_hedge
+    cx::scoped_join cx::scoped_quorum cx::scoped_race_all cx::scoped_retry cx::supervisor_service cx::wrappers desktop_samples
+    distributed::adaptive_layout distributed::anti_entropy::native distributed::consensus::udp distributed::global_names::native
+    distributed::membership::cluster distributed::node error::recovery fs::uring fs::vfs grpc::native_streaming grpc::native_upload grpc::web_client
+    grpc::web_handler http::auto http::trace_client io::browser_storage io::browser_stream io::copy_session io::replay_archive lab::atp_path::harness
+    lab::benchmark_cartel lab::crashpack::agent_proof lab::deadlock_radar lab::exact_dpor lab::fixtures::repair_roi_e2e lab::forensics
+    lab::network::harness lab::numa lab::opportunity lab::oracle::priority_inversion lab::replay_minimization lab::snapshot_restore lab::swarm_replay
+    lab::virtual_time_wheel messaging::capability::routing messaging::federation messaging::protocol messaging::session::conformance
+    messaging::session::obligation messaging::session::synthesis messaging::snapshot messaging_primitives_conformance_tests migration
+    net::atp::chunk::change_detect net::atp::datagram::probes net::atp::discovery net::atp::handshake::key_schedule net::atp::handshake::retry
+    net::atp::handshake::traces net::atp::loss::persistent_congestion net::atp::protocol::byzantine_defense net::atp::protocol::packet_assembly
+    net::atp::quic::connection net::atp::quic::recovery net::atp::quic::transfer_brain net::atp::sdk::diagnostics
+    net::atp::sdk::native_auth::live::pull net::atp::sdk::native_auth::live::reader net::atp::sdk::native_auth::live::writer net::atp::sdk::session
+    net::atp::test_utils net::atp::transport_common::multisource net::quic_native::forensic_log net::sys::windows net::tcp::socket
+    net::tcp::virtual_tcp net::unix::datagram obligation::choreography::pipeline obligation::conformance_runner obligation::guarded
+    obligation::metamorphic_tests obligation::no_leak_proof obligation::recovery obligation::separation_logic observability::analyzer_plugin
+    observability::async_export observability::debt_runtime_integration observability::network_diagnostics observability::otel_structured_concurrency
+    observability::otlp_dst_clock_jump_audit_test observability::otlp_trace_exporter observability::performance_budget_monitor
+    observability::resource_accounting observability::runtime_integration observability::structured_cancellation_analyzer plan::execute plan::fixtures
+    plan::latency_algebra raptorq::builder raptorq::regression raptorq::test_log_schema real_obligation_leak_check_e2e_tests
+    record::symbol_obligation_tracker record::symbolic_obligation runtime::effects::atp_stream_example runtime::effects::network
+    runtime::effects::send_permit runtime::epoch_gc_integration runtime::epoch_tracking runtime::kernel runtime::legacy_profile
+    runtime::reactor::source runtime::resource_cleanup_verifier runtime::scheduler::intrusive runtime::scheduler::intrusive_heap
+    runtime::scheduler::priority_inversion_oracle runtime::scheduler::state_backing runtime::scheduler::stream_priority
+    runtime::scheduler::work_stealing_checker runtime::task_local runtime::timer service::buffer service::filter service::reconnect service::steer
+    spork::event_manager time::intrusive_wheel trace::causality trace::compat trace::compression trace::delta_debug trace::distributed::collector
+    trace::filter trace::format trace::recovery trace::streaming transport::half_close_conformance_tests transport::multipath_stream transport::router
+    transport::udp web::debug web::health web::negotiate web::nextjs_bootstrap web::security web::session web::static_files
+    """.split()
+)
 # A cfg requirement lists the alternative feature sets that make a predicate hold in a
 # watchdog build (Linux RCH worker, default features on). TRUE holds as is; NEVER has no
 # alternative (nothing the watchdog runs compiles it); None is not understood.
@@ -612,6 +662,127 @@ def module_tree(
     for root, req in sorted(roots.items()):
         walk(root, "" if root == "src/lib.rs" else None, req, True)
     return tree
+
+
+def _without_tests(source: str) -> str:
+    """`source` without comments, string contents, `#[cfg(test)] mod x { .. }` and re-exports."""
+    text = RUST_TOKEN_RE.sub(lambda m: "" if m.group().startswith("/") else '""', source)
+    kept, pos = [], 0
+    for match in INLINE_TESTS_RE.finditer(text):
+        if match.start() < pos:
+            continue
+        depth, end = 1, match.end()
+        while depth and (brace := re.compile(r"[{}]").search(text, end)):
+            depth += 1 if brace.group() == "{" else -1
+            end = brace.end()
+        kept.append(text[pos : match.start()])
+        pos = end
+    return REEXPORT_RE.sub("", "".join([*kept, text[pos:]]))
+
+
+def unused_public_modules(root: Path) -> dict[str, str]:
+    """Public library modules that no other production code of the workspace uses: {module: file}.
+
+    A user names the module behind its parent (`atp::adapter::live`), names it at all from
+    inside the parent, or names a public item of it. An item whose name exists elsewhere too
+    counts only behind one of the module's parents (`runtime::CompletionEvent`). Tests, comments,
+    strings and re-exports do not count, nor does a module that is marked experimental itself.
+    A module without public items, for example one that adds methods to a type, is left out.
+    """
+    sources = {
+        path.relative_to(root).as_posix(): path.read_text(encoding="utf-8", errors="replace")
+        for folder in ("src", *WORKSPACE_SOURCES)
+        for path in (root / folder).rglob("*.rs")
+    }
+    code: dict[str, str] = {}
+    public: dict[str, str] = {}
+    parents: set[str] = set()
+
+    def walk(path: str, trail: str | None, mod_rs: bool) -> None:
+        if path in code or path not in sources:
+            return
+        code[path] = _without_tests(sources[path])
+        folder = posixpath.dirname(path) if mod_rs else path[: -len(".rs")]
+        for match in MOD_DECL_RE.finditer(sources[path]):
+            attrs = _attrs_before(sources[path], match.start())
+            if any(re.match(r"cfg\((?:test\b|all\(.*\btest\b)", attr) for attr in attrs):
+                continue
+            name = match.group(1)
+            child = None
+            if trail is not None and match.group().startswith("pub mod"):
+                child = f"{trail}::{name}" if trail else name
+                parents.add(trail)
+            explicit = next((m.group(1) for attr in attrs if (m := PATH_ATTR_RE.match(attr))), None)
+            if explicit:
+                file, is_mod_rs = posixpath.normpath(posixpath.join(posixpath.dirname(path), explicit)), True
+            else:
+                file, is_mod_rs = f"{folder}/{name}.rs", False
+                if file not in sources:
+                    file, is_mod_rs = f"{folder}/{name}/mod.rs", True
+            if child and file in sources:
+                public[child] = file
+            walk(file, child, is_mod_rs)
+
+    walk("src/lib.rs", "", True)
+    for path in sorted(sources):
+        if re.fullmatch(r"src/bin/[^/]+(?:/main)?\.rs", path) or re.fullmatch(r".+/src/(?:lib|main)\.rs", path):
+            walk(path, None, True)
+
+    marked = {
+        file for file in public.values()
+        if next((line for line in sources[file].splitlines() if line.startswith("//!")), "").startswith(EXPERIMENTAL)
+    }
+    words = {path: set(re.findall(r"\w+", text)) for path, text in code.items()}
+    behind = {path: set(re.findall(r"(\w+)::(?=(\w+))", text)) for path, text in code.items()}
+    for path, text in code.items():
+        for outer, tree in USE_TREE_RE.findall(text):
+            behind[path].update((outer, name) for name in re.findall(r"\w+", tree))
+    defined = Counter(name for text in code.values() for name in set(ITEM_RE.findall(text)))
+    unused: dict[str, str] = {}
+    for module, file in public.items():
+        if module in parents:
+            continue
+        above, _, name = module.rpartition("::")
+        parent = above.rpartition("::")[2] or "crate"
+        own = file[: -len("/mod.rs")] if file.endswith("/mod.rs") else file[: -len(".rs")]
+        inside = "src/" + "".join(f"{part}/" for part in above.split("::") if part)
+        items = set(TOP_LEVEL_PUB_RE.findall(code[file]))
+        unique = {item for item in items if defined[item] == 1}
+        shared = {(outer, item) for outer in ("crate", "asupersync", *module.split("::")) for item in items - unique}
+        if items and not any(
+            unique & words[user]
+            or shared & behind[user]
+            or (parent, name) in behind[user]
+            or ((user.startswith(inside) or user == f"{inside[:-1]}.rs") and any(first == name for first, _ in behind[user]))
+            for user in code
+            if user != file and not user.startswith(f"{own}/") and user not in marked
+        ):
+            unused[module] = file
+    return unused
+
+
+def unused_module_census(root: Path) -> dict[str, Any]:
+    """New public modules that nothing uses, and entries of `UNUSED_PUBLIC_MODULES` that are out of date.
+
+    Seven modules landed as delivered after v0.7.0 although nothing in the runtime used them
+    (asupersync-bi2462.150.4). Such a module begins its documentation with `Experimental:` and
+    names the bead that will connect or repair it, so that nobody builds on it unwarned.
+    """
+    unused = unused_public_modules(root)
+
+    def is_labelled(file: str) -> bool:
+        docs = [line for line in (root / file).read_text(encoding="utf-8").splitlines() if line.startswith("//!")]
+        first = " ".join(docs[: docs.index("//!")] if "//!" in docs else docs)
+        return first.startswith(EXPERIMENTAL) and BEAD_ID_RE.search(first) is not None
+
+    return {
+        "unlabelled": [
+            {"module": module, "path": file}
+            for module, file in sorted(unused.items())
+            if module not in UNUSED_PUBLIC_MODULES and not is_labelled(file)
+        ],
+        "no_longer_unused": sorted(UNUSED_PUBLIC_MODULES - unused.keys()),
+    }
 
 
 def lib_filter_for(path: str) -> str | None:
@@ -1791,7 +1962,9 @@ def targeted_tests(head: str, paths: list[str]) -> dict[str, Any]:
             groups.setdefault(",".join(features), set()).add(name)
             if ENV_GATE_RE.search(source):
                 env_gated.add(name)
-    if touches_test_registration(paths) and f"tests/{REGISTRATION_CONTRACT}.rs" in existing:
+    # A change under src/ can add a public module that nothing uses (unused_module_census).
+    in_src = any(path.startswith("src/") and path.endswith(".rs") for path in paths)
+    if (in_src or touches_test_registration(paths)) and f"tests/{REGISTRATION_CONTRACT}.rs" in existing:
         groups.setdefault("", set()).add(REGISTRATION_CONTRACT)
     return {
         "groups": {k: sorted(v) for k, v in groups.items()},
@@ -3364,7 +3537,7 @@ def main(argv: list[str]) -> int:
     s.add_argument("--until", default="origin/main")
     s.add_argument("--state-dir", type=Path, default=DEFAULT_STATE_DIR)
     s.add_argument("--issues", type=Path, default=Path(".beads/issues.jsonl"))
-    r = sub.add_parser("registration", help="feature-gated test files without matching [[test]] required-features")
+    r = sub.add_parser("registration", help="feature-gated tests without matching required-features, and new public modules that nothing uses")
     r.add_argument("--root", type=Path, default=Path("."))
     o = sub.add_parser("rotate", help="run the next default-feature integration targets in turn (execution debt)")
     o.add_argument("--until", default="origin/main")
@@ -3516,7 +3689,8 @@ def main(argv: list[str]) -> int:
         return 0
 
     if args.mode == "registration":
-        json.dump(test_registration_census(args.root), sys.stdout, indent=2, sort_keys=True)
+        report = {**test_registration_census(args.root), "unused_modules": unused_module_census(args.root)}
+        json.dump(report, sys.stdout, indent=2, sort_keys=True)
         sys.stdout.write("\n")
         return 0
 

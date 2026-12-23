@@ -216,8 +216,6 @@ pub mod yield_now;
 /// stored in TLS so only that worker can poll them.
 pub mod local;
 
-/// Opt-in thread-per-core executor with explicit core placement, thread-local
-/// runnable queues, and bounded remote-wake handoffs (FrankenOS UCR-03).
 #[cfg(all(not(target_arch = "wasm32"), feature = "native-runtime"))]
 pub mod per_core;
 

@@ -379,11 +379,17 @@ enum AtpCommand {
     Watch(AtpWatchArgs),
     /// Serve ATP daemon for background transfers
     Serve(AtpServeArgs),
-    /// Store-and-forward ATP relay: the service, and transfers through it
+    /// Store-and-forward ATP relay: the service, and transfers through it (experimental)
+    ///
+    /// Experimental: do not expose the service to a network. It listens on loopback addresses only.
     Relay(AtpRelayArgs),
-    /// Live deferred ATP mailbox transfers
+    /// Live deferred ATP mailbox transfers (experimental)
+    ///
+    /// Experimental: do not expose the service to a network. It listens on loopback addresses only.
     Mailbox(AtpMailboxArgs),
-    /// Fetch one file from several machines that need not be trusted
+    /// Fetch one file from several machines that need not be trusted (experimental)
+    ///
+    /// Experimental: do not expose a donor to a network. It listens on loopback addresses only.
     Swarm(AtpSwarmArgs),
     /// Create the secrets for relay, mailbox and swarm transfers
     Keygen(AtpKeygenArgs),

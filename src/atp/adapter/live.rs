@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+//! Experimental: used by no command and not by the runtime. Open defects:
+//! `asupersync-bi2462.189`.
+//!
 //! Live ATP transport adapter providers for TCP/TLS, WebTransport over HTTP/3,
 //! and MASQUE CONNECT-UDP proxies.
 //!
@@ -1389,6 +1392,8 @@ pub struct LiveTcpTlsConfig {
 }
 
 /// Live TCP/TLS client backed by `rustls` over real OS TCP sockets.
+///
+/// **Experimental:** used by no command and not by the runtime. See the [module](crate::atp::adapter::live).
 #[cfg(feature = "tls")]
 #[derive(Debug, Default)]
 pub struct LiveTcpTlsClient {
@@ -2539,6 +2544,8 @@ impl ControlledWebTransportServer {
 
 /// Live WebTransport-over-HTTP/3 client executing real QUIC+TLS+H3 Extended
 /// CONNECT handshakes over real UDP sockets.
+///
+/// **Experimental:** used by no command and not by the runtime. See the [module](crate::atp::adapter::live).
 #[cfg(all(feature = "http3", feature = "tls"))]
 #[derive(Debug, Default)]
 pub struct LiveWebTransportClient {
@@ -3438,6 +3445,8 @@ fn parse_masque_udp_path(path: &str) -> Option<SocketAddr> {
 
 /// Live MASQUE CONNECT-UDP client executing real RFC 9298 Extended CONNECT +
 /// `DATAGRAM` capsules over real HTTP/3 + QUIC to a live proxy and target peer.
+///
+/// **Experimental:** used by no command and not by the runtime. See the [module](crate::atp::adapter::live).
 #[cfg(all(feature = "http3", feature = "tls"))]
 #[derive(Debug, Default)]
 pub struct LiveMasqueConnectUdpClient {

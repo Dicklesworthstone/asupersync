@@ -1,3 +1,5 @@
+//! Experimental: not used by the runtime. Open defects: `asupersync-bi2462.179`.
+//!
 //! Single-owner reconciliation between `asupersync::{Cx, Budget}` and
 //! `franken_kernel::{Cx, Budget, KernelContext}` (FrankenOS UCR-04).
 //!
@@ -454,6 +456,8 @@ impl UnifiedNode {
 
 /// Single-owner capability context unifying `asupersync::Cx` and
 /// `franken_kernel::KernelContext` without parallel spendable grants.
+///
+/// **Experimental:** not used by the runtime. See the [module](crate::cx::kernel_bridge).
 ///
 /// Intentionally does not implement `Clone` so there is exactly one owner
 /// responsible for carving children and calling [`UnifiedCx::finalize`]. Pass

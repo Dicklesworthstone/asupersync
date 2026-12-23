@@ -1,3 +1,6 @@
+//! Experimental: do not expose to a network. Requests can be recorded and repeated, and
+//! answers are not authenticated. Open defects: `asupersync-bi2462.266`, `asupersync-bi2462.267`.
+//!
 //! Live ATP relay, deferred mailbox, and multi-donor swarm transfer service.
 //!
 //! Connects the relay, mailbox, and swarm modes to real socket-backed
@@ -3227,6 +3230,9 @@ impl Drop for RpcServer {
 }
 
 /// Live TCP-backed ATP relay / deferred-mailbox intermediary service.
+///
+/// **Experimental:** do not expose it to a network. See the
+/// [module](crate::atp::remote_transfer_service).
 pub struct LiveRelayMailboxService {
     server: RpcServer,
 }
@@ -3662,6 +3668,9 @@ impl SwarmDonorState {
 }
 
 /// Live TCP-backed swarm donor server.
+///
+/// **Experimental:** do not expose it to a network. See the
+/// [module](crate::atp::remote_transfer_service).
 pub struct LiveSwarmDonorService {
     server: RpcServer,
 }

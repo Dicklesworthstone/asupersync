@@ -8,6 +8,9 @@
 //! `--test <name>` without the features. The cfg reading is the main
 //! watchdog's (`scripts/main_watchdog.py registration`), so the repository has
 //! one evaluator of these gates.
+//!
+//! The same report lists public modules that no production code uses. A new one
+//! says so in its documentation (asupersync-bi2462.150.4).
 
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -47,6 +50,20 @@ fn every_feature_gated_integration_test_is_registered_with_its_features() {
         report["binary_not_built"],
         json!([]),
         "a test starts a binary its features do not build, so it fails or runs an old build: {report:#}"
+    );
+}
+
+#[test]
+fn every_new_public_module_is_used_or_says_that_it_is_not() {
+    let report = census(Path::new(env!("CARGO_MANIFEST_DIR")));
+    let modules = &report["unused_modules"];
+    println!("unused public modules: {modules:#}");
+    assert_eq!(
+        modules["unlabelled"],
+        json!([]),
+        "connect the module, or begin its documentation with `//! Experimental:` and name its bead there. \
+         If only callers of the library are meant to use it, add it to UNUSED_PUBLIC_MODULES in \
+         scripts/main_watchdog.py"
     );
 }
 
@@ -126,5 +143,60 @@ fn the_census_reports_an_unregistered_and_an_underregistered_file() {
         report["binary_not_built"],
         json!([{"path": "tests/starts_missing.rs", "binary": "tool", "features": ["tls"]}]),
         "{report:#}"
+    );
+}
+
+/// Negative control: a comment, a string, a re-export, a test, an `#[allow]` and a module that is
+/// itself experimental are no use. A label counts only with a bead.
+#[test]
+fn the_census_reports_public_modules_that_nothing_uses() {
+    let root = std::env::temp_dir().join(format!(
+        "asupersync-unused-module-census-{}",
+        std::process::id()
+    ));
+    for folder in ["src", "tests"] {
+        std::fs::create_dir_all(root.join(folder)).expect("create planted directory");
+    }
+    for (name, source) in [
+        (
+            "Cargo.toml",
+            "[package]\nname = \"planted\"\nversion = \"0.0.0\"\n",
+        ),
+        (
+            "src/lib.rs",
+            "pub mod by_name;\npub mod by_path;\npub mod helper;\npub mod lonely;\npub mod marked;\n\
+             pub mod no_bead;\nmod user;\npub use lonely::Lonely;\n#[cfg(test)]\nmod checks;\n",
+        ),
+        ("src/by_name.rs", "pub struct ByName;\n"),
+        ("src/by_path.rs", "pub fn run() {}\n"),
+        ("src/helper.rs", "pub struct Helper;\n"),
+        ("src/lonely.rs", "#[allow(dead_code)]\npub struct Lonely;\n"),
+        (
+            "src/marked.rs",
+            "//! Experimental: not used by the runtime. Open defects: `asupersync-ab12.3`.\n\
+             use crate::helper::Helper;\npub struct Marked(Helper);\n",
+        ),
+        (
+            "src/no_bead.rs",
+            "//! Experimental: not used by the runtime.\npub struct NoBead;\n",
+        ),
+        (
+            "src/user.rs",
+            "// crate::lonely::Lonely\nconst TEXT: &str = \"crate::lonely::Lonely\";\n\
+             fn run(_: ByName) { crate::by_path::run(); }\n\
+             #[cfg(test)]\nmod tests {\n    use crate::lonely::Lonely;\n}\n",
+        ),
+        ("src/checks.rs", "use crate::lonely::Lonely;\n"),
+        ("tests/outside.rs", "use planted::lonely::Lonely;\n"),
+    ] {
+        std::fs::write(root.join(name), source).expect("write planted file");
+    }
+    assert_eq!(
+        census(&root)["unused_modules"]["unlabelled"],
+        json!([
+            {"module": "helper", "path": "src/helper.rs"},
+            {"module": "lonely", "path": "src/lonely.rs"},
+            {"module": "no_bead", "path": "src/no_bead.rs"},
+        ])
     );
 }

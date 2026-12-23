@@ -18,6 +18,14 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **Experimental modules (`asupersync-bi2462.150.4`)**: `runtime::per_core`,
+    `runtime::reactor::completion`, `cx::kernel_bridge`, `net::atp::embedded`,
+    `atp::adapter::live`, `atp::transfer_service` and `atp::discovery_service`
+    are new since v0.7.0, and the runtime does not use them. The encryption in
+    `net::atp::crypto::transport_session` is used only by `asupersync atp relay`,
+    `mailbox` and `swarm`, which must not be exposed to a network. The
+    documentation of each module says so and names the bead with its open
+    defects.
   - **Database error classification & retry semantics (`asupersync-bi2462.225`)**:
     PostgreSQL operator-intervention shutdown codes `57P01` (`admin_shutdown`),
     `57P02` (`crash_shutdown`), and `57P03` (`cannot_connect_now`) — explicitly
