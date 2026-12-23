@@ -182,7 +182,10 @@ mod tests {
                 max_batch_size: 3,
                 ..QuicUdpEndpointConfig::default()
             };
-            let task_cx = Context::from_waker(Waker::noop());
+            // `Context` is not `Send`, so none may live across an await.
+            let poll = |endpoint: &mut QuicUdpEndpoint| {
+                endpoint.poll_receive_batch(&owner, &Context::from_waker(Waker::noop()), 3)
+            };
             for address in ["127.0.0.1:0", "[::1]:0"] {
                 let address = address.parse().unwrap();
                 let peer = UdpSocket::bind(address).unwrap();
@@ -197,15 +200,13 @@ mod tests {
                 for payload in [&[0; 65][..], b"first", &[0; 65], b"second"] {
                     peer.send_to(payload, endpoint.local_addr()).unwrap();
                 }
-                let Poll::Ready(Ok(first)) = endpoint.poll_receive_batch(&owner, &task_cx, 3)
-                else {
+                let Poll::Ready(Ok(first)) = poll(&mut endpoint) else {
                     panic!("queued loopback datagrams must make progress");
                 };
                 assert_eq!(first.len(), 1);
                 assert_eq!(first[0].data, b"first");
                 assert_eq!(first[0].src_addr, peer.local_addr().unwrap());
-                let Poll::Ready(Ok(second)) = endpoint.poll_receive_batch(&owner, &task_cx, 3)
-                else {
+                let Poll::Ready(Ok(second)) = poll(&mut endpoint) else {
                     panic!("discarded datagrams still count toward the first batch");
                 };
                 assert_eq!(second.len(), 1);
@@ -222,8 +223,8 @@ mod tests {
                 for payload in [b"one", b"two"] {
                     peer.send_to(payload, wrong.local_addr()).unwrap();
                 }
-                assert!(wrong.poll_receive_batch(&owner, &task_cx, 3).is_pending());
-                assert!(wrong.poll_receive_batch(&owner, &task_cx, 3).is_pending());
+                assert!(poll(&mut wrong).is_pending());
+                assert!(poll(&mut wrong).is_pending());
                 assert_eq!(
                     wrong
                         .metrics()
