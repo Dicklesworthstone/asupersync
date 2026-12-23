@@ -663,28 +663,40 @@ fn cmd_replay(args: ReplayArgs, json: bool) -> Result<(), String> {
         };
     }
     let result = ScenarioRunner::validate_replay(&scenario).map_err(runner_error_message)?;
+    println!("{}", format_replay_result(&args.scenario, &result, json));
 
+    Ok(())
+}
+
+fn format_replay_result(scenario: &Path, result: &ScenarioRunResult, json: bool) -> String {
     if json {
         let report = serde_json::json!({
-            "scenario": args.scenario.display().to_string(),
+            "scenario": scenario.display().to_string(),
             "scenario_id": result.scenario_id,
             "deterministic": true,
             "seed": result.seed,
             "event_hash": result.certificate.event_hash,
             "schedule_hash": result.certificate.schedule_hash,
+            "trace_fingerprint": result.certificate.trace_fingerprint,
+            "fingerprint_basis": result.lab_report.fingerprint_basis(),
+            "steps": result.certificate.steps,
         });
-        println!("{}", pretty_json_or(&report, ""));
+        pretty_json_or(&report, "")
     } else {
-        println!(
-            "Replay verified: {} (seed={}, event_hash={}, schedule_hash={})",
+        // Two runs without a step always agree, which proves nothing.
+        let empty_run = if result.certificate.steps == 0 {
+            " (no workload ran)"
+        } else {
+            ""
+        };
+        format!(
+            "Replay verified: {} (seed={}, event_hash={}, schedule_hash={}){empty_run}",
             result.scenario_id,
             result.seed,
             result.certificate.event_hash,
             result.certificate.schedule_hash
-        );
+        )
     }
-
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -701,6 +713,7 @@ fn format_explore_result(result: &ScenarioExplorationResult, json: bool) -> Stri
             format!("Exploration: {} [{}]", result.scenario_id, status),
             format!("Seeds: {}/{} passed", result.passed, result.seeds_explored),
             format!("Unique fingerprints: {}", result.unique_fingerprints),
+            result.distinct_schedules_line(),
         ];
         if let Some(seed) = result.first_failure_seed {
             lines.push(format!("First failure at seed: {seed}"));
@@ -2417,6 +2430,46 @@ cancellation:
             serde_json::from_str(&format_run_result(&result, &bindings, true)).expect("JSON");
         assert_eq!(json["workload_ran"], true);
         assert_eq!(json["participant_bindings"]["unbound"][0]["name"], "carol");
+    }
+
+    #[test]
+    fn explore_and_replay_say_when_no_workload_ran() {
+        let path = Path::new("inline.yaml");
+        for (yaml, basis, distinct, line, ran) in [
+            (
+                "id: empty-run\n",
+                "empty",
+                0,
+                "Distinct schedules: 0 (no workload ran)",
+                false,
+            ),
+            (
+                "id: two-orders\nparticipants:\n  - {name: a, role: sender, properties: {messages: 1}}\n  - {name: b, role: sender, properties: {messages: 1}}\n  - {name: c, role: receiver, properties: {capacity: 1}}\n",
+                "trace",
+                2,
+                "Distinct schedules: 2",
+                true,
+            ),
+        ] {
+            let scenario = parse_scenario(path, yaml).expect("parse scenario");
+            let explored = ScenarioRunner::explore_seeds(&scenario, 0, 100).expect("explore");
+            let text = format_explore_result(&explored, false);
+            assert_eq!(text.lines().nth(3), Some(line), "{text}");
+            let json: serde_json::Value =
+                serde_json::from_str(&format_explore_result(&explored, true)).expect("JSON");
+            assert_eq!(json["fingerprint_basis"], basis);
+            assert_eq!(json["distinct_schedules"], distinct);
+
+            let replayed = ScenarioRunner::validate_replay(&scenario).expect("replay");
+            let text = format_replay_result(path, &replayed, false);
+            assert!(text.starts_with("Replay verified: "), "{text}");
+            assert_eq!(text.ends_with(" (no workload ran)"), !ran, "{text}");
+            let json: serde_json::Value =
+                serde_json::from_str(&format_replay_result(path, &replayed, true)).expect("JSON");
+            assert_eq!(json["deterministic"], true);
+            assert_eq!(json["fingerprint_basis"], basis);
+            assert_eq!(json["steps"].as_u64().map(|steps| steps > 0), Some(ran));
+        }
     }
 
     #[test]

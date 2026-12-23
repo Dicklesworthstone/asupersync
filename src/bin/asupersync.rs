@@ -13007,6 +13007,7 @@ fn lab_replay(args: &LabReplayArgs, output: &mut Output) -> Result<(), CliError>
         event_hash: first.certificate.event_hash,
         schedule_hash: first.certificate.schedule_hash,
         trace_fingerprint: first.certificate.trace_fingerprint,
+        fingerprint_basis: first.lab_report.fingerprint_basis(),
         steps: first.certificate.steps,
         replay_events,
         window,
@@ -15695,6 +15696,9 @@ struct LabRunOutput {
     invariant_violations: Vec<String>,
     event_hash: u64,
     schedule_hash: u64,
+    fingerprint_basis: asupersync::lab::FingerprintBasis,
+    /// 1, 0 for a run without work, or null when the run recorded no trace.
+    distinct_schedules: Option<usize>,
     /// Which declared participants ran as lab tasks (br-asupersync-39okzv);
     /// absent when the scenario declares no participants.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -15719,6 +15723,8 @@ impl LabRunOutput {
             invariant_violations: result.lab_report.invariant_violations.clone(),
             event_hash: result.certificate.event_hash,
             schedule_hash: result.certificate.schedule_hash,
+            fingerprint_basis: result.lab_report.fingerprint_basis(),
+            distinct_schedules: result.lab_report.distinct_schedules(),
             participant_bindings: (!bindings.is_empty()).then(|| bindings.clone()),
         }
     }
@@ -15793,6 +15799,7 @@ struct LabReplayOutput {
     event_hash: u64,
     schedule_hash: u64,
     trace_fingerprint: u64,
+    fingerprint_basis: asupersync::lab::FingerprintBasis,
     steps: u64,
     replay_events: usize,
     window: ReplayWindowSummary,
@@ -15803,12 +15810,18 @@ struct LabReplayOutput {
 impl Outputtable for LabReplayOutput {
     fn human_format(&self) -> String {
         let status = if self.deterministic { "PASS" } else { "FAIL" };
+        // Two runs without a step always agree, which proves nothing.
+        let empty_run = if self.steps == 0 {
+            " (no workload ran)"
+        } else {
+            ""
+        };
         let mut lines = vec![
             format!("Replay: {} [{}]", self.scenario_id, status),
             format!("Scenario: {}", self.scenario),
             format!("Seed: {}", self.seed),
             format!(
-                "Certificate: event_hash={}, schedule_hash={}, trace_fingerprint={}, steps={}",
+                "Certificate: event_hash={}, schedule_hash={}, trace_fingerprint={}, steps={}{empty_run}",
                 self.event_hash, self.schedule_hash, self.trace_fingerprint, self.steps
             ),
             format!(
@@ -15852,6 +15865,11 @@ struct LabExploreOutput {
     passed: usize,
     failed: usize,
     unique_fingerprints: usize,
+    fingerprint_basis: asupersync::lab::FingerprintBasis,
+    /// Null when a run took steps without recording a trace.
+    distinct_schedules: Option<usize>,
+    #[serde(skip)]
+    distinct_schedules_line: String,
     first_failure_seed: Option<u64>,
 }
 
@@ -15863,6 +15881,9 @@ impl LabExploreOutput {
             passed: result.passed,
             failed: result.failed,
             unique_fingerprints: result.unique_fingerprints,
+            fingerprint_basis: result.fingerprint_basis(),
+            distinct_schedules: result.distinct_schedules(),
+            distinct_schedules_line: result.distinct_schedules_line(),
             first_failure_seed: result.first_failure_seed,
         }
     }
@@ -15875,6 +15896,7 @@ impl Outputtable for LabExploreOutput {
             format!("Exploration: {} [{}]", self.scenario_id, status),
             format!("Seeds: {}/{} passed", self.passed, self.seeds_explored),
             format!("Unique fingerprints: {}", self.unique_fingerprints),
+            self.distinct_schedules_line.clone(),
         ];
         if let Some(seed) = self.first_failure_seed {
             lines.push(format!("First failure at seed: {seed}"));

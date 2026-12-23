@@ -1382,6 +1382,92 @@ fn conformal_calibration_is_off_by_default() {
     assert!(explorer.conformal_reports().is_empty());
 }
 
+// br-asupersync-bi2462.289: each seed of a body that does nothing used to
+// be a new class, which reads as perfect novelty.
+#[test]
+fn runs_without_events_are_no_schedule_classes() {
+    const RUNS: usize = 20;
+    for idle_steps in [0, 1] {
+        let body = |runtime: &mut LabRuntime| {
+            for _ in 0..idle_steps {
+                runtime.step_for_test();
+            }
+        };
+        let config = ExplorerConfig::new(0, RUNS);
+        let mut dpor = DporExplorer::new(config.clone());
+        for seed in 1..RUNS {
+            assert!(dpor.enqueue_seed_back(seed as u64));
+        }
+        let reports = [
+            ScheduleExplorer::new(config.clone()).explore(body),
+            dpor.explore(body),
+            TopologyExplorer::new(config).explore(body),
+        ];
+        let (basis, distinct) = if idle_steps == 0 {
+            (FingerprintBasis::Empty, Some(0))
+        } else {
+            (FingerprintBasis::Untraced, None)
+        };
+        for report in &reports {
+            assert_eq!(report.total_runs, RUNS);
+            assert_eq!(report.unique_classes, 0);
+            assert_eq!(report.distinct_schedules(), distinct);
+            for run in &report.runs {
+                assert_eq!(run.steps, idle_steps, "{run:?}");
+                assert_eq!(run.fingerprint, trace_fingerprint(&[]), "{run:?}");
+                assert_eq!(run.fingerprint_basis(), basis, "{run:?}");
+                assert!(!run.is_new_class, "{run:?}");
+            }
+            let coverage = &report.coverage;
+            assert_eq!(coverage.new_class_discoveries, 0);
+            assert!(coverage.class_run_counts.is_empty());
+            assert_eq!(coverage.saturation.existing_class_hits, 0);
+            assert_eq!(coverage.saturation.runs_since_last_new_class, None);
+            assert!(!coverage.saturation.saturated);
+            assert!(!coverage.is_saturated(1));
+            let budget = coverage.exploration_budget(ExplorationBudgetConfig::default());
+            assert_eq!(budget.total_runs, 0, "no run is an observation");
+            assert!(report.certificate_divergences().is_empty());
+        }
+    }
+}
+
+// Two tasks reserve and send on a channel with room for both, each within one
+// poll, so the only choice is which of them goes first. The reservations count
+// against the same region, which puts their order into the trace; a plain
+// `send` records no reservation.
+#[test]
+fn two_tasks_with_two_orders_give_two_schedules() {
+    let body = |runtime: &mut LabRuntime| {
+        let root = runtime.state.create_root_region(Budget::INFINITE);
+        let (tx, _rx) = crate::channel::mpsc::channel::<u8>(2);
+        for value in 0..2 {
+            let tx = tx.clone();
+            let (task, _handle) = runtime
+                .state
+                .create_task(root, Budget::INFINITE, async move {
+                    let cx = crate::cx::Cx::current().expect("lab installs the task Cx");
+                    let permit = tx.reserve(&cx).await.expect("room for both");
+                    permit.try_send(value).expect("the receiver is alive");
+                })
+                .expect("create task");
+            runtime.scheduler.lock().schedule(task, 0);
+        }
+        runtime.run_until_quiescent();
+    };
+    let report = ScheduleExplorer::new(ExplorerConfig::new(0, 100)).explore(body);
+
+    assert!(!report.has_violations());
+    assert_eq!(report.distinct_schedules(), Some(2));
+    assert_eq!(report.unique_classes, 2);
+    assert_eq!(report.coverage.new_class_discoveries, 2);
+    let saturation = &report.coverage.saturation;
+    assert_eq!(saturation.existing_class_hits, 98);
+    assert!(saturation.saturated);
+    assert!(report.coverage.is_saturated(98));
+    assert!(!report.coverage.is_saturated(99));
+}
+
 // br-asupersync-iwbef2: different prefixes converge to the same four
 // events. A four-slot buffer must not turn them into the same class.
 fn record_prefix_and_shared_tail(runtime: &LabRuntime) {

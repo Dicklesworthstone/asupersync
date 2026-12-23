@@ -1055,6 +1055,97 @@ fn lab_run_output_flags_empty_runs_and_reports_participant_bindings() {
     assert_eq!(value["participant_bindings"]["implicit_sink"], false);
 }
 
+// br-asupersync-bi2462.289: `lab explore` counted each seed of a scenario
+// that does nothing as a schedule of its own.
+#[test]
+fn lab_outputs_say_what_their_fingerprints_stand_for() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let empty = temp.path().join("empty.yaml");
+    fs::write(&empty, "id: empty-run\n").expect("write empty scenario");
+    let two_orders = temp.path().join("two_orders.yaml");
+    fs::write(
+        &two_orders,
+        "id: two-orders\nparticipants:\n  - {name: a, role: sender, properties: {messages: 1}}\n  - {name: b, role: sender, properties: {messages: 1}}\n  - {name: c, role: receiver, properties: {capacity: 1}}\n",
+    )
+    .expect("write scenario with two orders");
+
+    let explore = |path: &Path, format: OutputFormat, json: bool| {
+        let capture = SharedWrite::default();
+        let mut output = Output::with_writer(format, capture.clone());
+        let args = LabExploreArgs {
+            scenario: path.to_path_buf(),
+            seeds: 100,
+            start_seed: 0,
+            json,
+        };
+        lab_explore(&args, &mut output).expect("every seed passes");
+        capture.contents()
+    };
+    for (path, fingerprints, basis, distinct, line) in [
+        (
+            &empty,
+            1,
+            "empty",
+            0,
+            "Distinct schedules: 0 (no workload ran)",
+        ),
+        (&two_orders, 2, "trace", 2, "Distinct schedules: 2"),
+    ] {
+        let human = explore(path, OutputFormat::Human, false);
+        let lines: Vec<&str> = human.lines().collect();
+        assert_eq!(lines[2], format!("Unique fingerprints: {fingerprints}"));
+        assert_eq!(lines[3], line, "{human}");
+        for json in [false, true] {
+            let text = explore(path, OutputFormat::Json, json);
+            let value: serde_json::Value = serde_json::from_str(text.trim()).expect("JSON");
+            assert_eq!(value["unique_fingerprints"], fingerprints, "{text}");
+            assert_eq!(value["fingerprint_basis"], basis, "{text}");
+            assert_eq!(value["distinct_schedules"], distinct, "{text}");
+            assert!(value.get("distinct_schedules_line").is_none(), "{text}");
+        }
+    }
+
+    for (path, basis, distinct, ran) in
+        [(&empty, "empty", 0, false), (&two_orders, "trace", 1, true)]
+    {
+        for json in [false, true] {
+            let capture = SharedWrite::default();
+            let mut output = Output::with_writer(OutputFormat::Json, capture.clone());
+            let args = LabRunArgs {
+                scenario: path.clone(),
+                seed: None,
+                json,
+            };
+            lab_run(&args, &mut output).expect("the run passes");
+            let text = capture.contents();
+            let value: serde_json::Value = serde_json::from_str(text.trim()).expect("JSON");
+            assert_eq!(value["fingerprint_basis"], basis, "{text}");
+            assert_eq!(value["distinct_schedules"], distinct, "{text}");
+        }
+
+        let replay = |format: OutputFormat| {
+            let capture = SharedWrite::default();
+            let mut output = Output::with_writer(format, capture.clone());
+            let args = LabReplayArgs {
+                scenario: path.clone(),
+                seed: Some(5),
+                artifact_pointer: None,
+                artifact_output: None,
+                window_start: 0,
+                window_events: None,
+                json: false,
+            };
+            lab_replay(&args, &mut output).expect("the replay agrees");
+            capture.contents()
+        };
+        let human = replay(OutputFormat::Human);
+        assert_eq!(human.contains("(no workload ran)"), !ran, "{human}");
+        let text = replay(OutputFormat::Json);
+        let value: serde_json::Value = serde_json::from_str(text.trim()).expect("JSON");
+        assert_eq!(value["fingerprint_basis"], basis, "{text}");
+    }
+}
+
 #[test]
 fn lab_differential_profile_manifest_covers_operator_vocabulary() {
     let manifest = lab_differential_profile_manifest();
@@ -1229,6 +1320,7 @@ fn replay_artifact_test_report() -> LabReplayOutput {
         event_hash: 100,
         schedule_hash: 200,
         trace_fingerprint: 300,
+        fingerprint_basis: asupersync::lab::FingerprintBasis::Trace,
         steps: 400,
         replay_events: 2,
         window: ReplayWindowSummary {

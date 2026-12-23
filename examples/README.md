@@ -103,7 +103,7 @@ run nothing (`Steps: 0 (no workload ran)`). See the
 [author guide](../docs/adoption/getting_started.md) for the field boundaries.
 
 - [`scenarios/smoke_happy_path.yaml`](scenarios/smoke_happy_path.yaml) — small
-  typed smoke fixture.
+  typed smoke fixture; its `sender` and `receiver` exchange messages.
 - [`scenarios/cancellation_exhaustive.yaml`](scenarios/cancellation_exhaustive.yaml)
   — fixture declaring cancellation settings, which are currently
   validation-only.

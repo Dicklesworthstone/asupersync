@@ -191,9 +191,10 @@ use super::exact_explorer::{
 use super::network::{LatencyModel, NetworkConditions};
 use super::oracle::{OracleRegistry, OracleRegistryError, OracleReport};
 use super::runtime::{
-    ForcedSchedule, ForcedScheduleArtifactError, ForcedScheduleCandidateLimits,
+    FingerprintBasis, ForcedSchedule, ForcedScheduleArtifactError, ForcedScheduleCandidateLimits,
     ForcedScheduleCandidateReport, ForcedScheduleCandidateTermination, ForcedScheduleDecodeLimits,
     ForcedScheduleError, ForcedScheduleLimits, ForcedScheduleReport, LabRunReport, LabRuntime,
+    count_distinct_schedules,
 };
 use super::scenario::{
     FaultAction, FaultEvent, LatencySpec, NetworkPreset, NetworkSection, Participant, Scenario,
@@ -599,8 +600,11 @@ impl ScenarioRunResult {
 
     /// [`Self::to_json`] plus what the run executed, for command-line JSON
     /// output. `workload_ran` is true when the lab took at least one step;
-    /// a passing run where it is false checked nothing. When the scenario
-    /// declares participants, `participant_bindings` lists which ones ran.
+    /// a passing run where it is false checked nothing. `fingerprint_basis`
+    /// says what `certificate.trace_fingerprint` stands for, and
+    /// `distinct_schedules` is 1, 0 for a run without work, or null (unknown).
+    /// When the scenario declares participants, `participant_bindings` lists
+    /// which ones ran.
     #[must_use]
     pub fn to_json_with_bindings(&self, bindings: &ParticipantBindings) -> serde_json::Value {
         let mut value = self.to_json();
@@ -608,6 +612,14 @@ impl ScenarioRunResult {
             object.insert(
                 "workload_ran".to_owned(),
                 serde_json::Value::Bool(self.lab_report.steps_total > 0),
+            );
+            object.insert(
+                "fingerprint_basis".to_owned(),
+                self.lab_report.fingerprint_basis().as_str().into(),
+            );
+            object.insert(
+                "distinct_schedules".to_owned(),
+                self.lab_report.distinct_schedules().into(),
             );
             if !bindings.is_empty() {
                 object.insert(
@@ -834,7 +846,9 @@ pub struct ScenarioExplorationResult {
     pub passed: usize,
     /// Number of failing runs.
     pub failed: usize,
-    /// Unique trace fingerprints observed.
+    /// Unique trace fingerprints observed. Runs without events share the
+    /// fingerprint of the empty trace, so this is 1 when no seed ran any
+    /// work; [`Self::distinct_schedules`] is the number of schedules.
     pub unique_fingerprints: usize,
     /// Per-seed results (seed → pass/fail + fingerprint).
     pub runs: Vec<ExplorationRunSummary>,
@@ -849,6 +863,45 @@ impl ScenarioExplorationResult {
         self.failed == 0
     }
 
+    /// What the fingerprints of the runs stand for. `Empty` means that no
+    /// seed ran any work.
+    #[must_use]
+    pub fn fingerprint_basis(&self) -> FingerprintBasis {
+        FingerprintBasis::of_runs(
+            self.runs
+                .iter()
+                .map(ExplorationRunSummary::fingerprint_basis),
+        )
+    }
+
+    /// Number of different schedules that the seeds showed. Seeds that ran
+    /// nothing count as none, and it is `None` (unknown) when a run took
+    /// steps without recording an event.
+    #[must_use]
+    pub fn distinct_schedules(&self) -> Option<usize> {
+        count_distinct_schedules(
+            self.runs
+                .iter()
+                .map(|run| (run.fingerprint_basis(), run.fingerprint)),
+        )
+    }
+
+    /// One line of text about [`Self::distinct_schedules`], for command output.
+    #[must_use]
+    pub fn distinct_schedules_line(&self) -> String {
+        let count = self.distinct_schedules().map_or_else(
+            || "unknown (a run took steps but recorded no trace)".to_owned(),
+            |count| count.to_string(),
+        );
+        // Without a step in any run, no oracle observed anything.
+        let empty = if self.runs.iter().all(|run| run.steps == 0) {
+            " (no workload ran)"
+        } else {
+            ""
+        };
+        format!("Distinct schedules: {count}{empty}")
+    }
+
     /// Convert to JSON.
     #[must_use]
     pub fn to_json(&self) -> serde_json::Value {
@@ -859,6 +912,8 @@ impl ScenarioExplorationResult {
             "passed": self.passed,
             "failed": self.failed,
             "unique_fingerprints": self.unique_fingerprints,
+            "fingerprint_basis": self.fingerprint_basis(),
+            "distinct_schedules": self.distinct_schedules(),
             "first_failure_seed": self.first_failure_seed,
             "runs": self.runs.iter().map(ExplorationRunSummary::to_json).collect::<Vec<_>>(),
         })
@@ -881,6 +936,12 @@ pub struct ExplorationRunSummary {
 }
 
 impl ExplorationRunSummary {
+    /// What [`Self::fingerprint`] was computed from.
+    #[must_use]
+    pub fn fingerprint_basis(&self) -> FingerprintBasis {
+        FingerprintBasis::of_run(self.steps, self.fingerprint)
+    }
+
     /// Convert to JSON.
     #[must_use]
     pub fn to_json(&self) -> serde_json::Value {
@@ -890,6 +951,7 @@ impl ExplorationRunSummary {
             "passed": self.passed,
             "steps": self.steps,
             "fingerprint": self.fingerprint,
+            "fingerprint_basis": self.fingerprint_basis(),
             "failures": self.failures,
         })
     }

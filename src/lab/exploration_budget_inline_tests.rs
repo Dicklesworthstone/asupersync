@@ -111,6 +111,26 @@ fn counts_match_same_size_novelty_series() {
 }
 
 #[test]
+fn run_results_without_events_are_no_observations() {
+    let empty = |seed| RunResult {
+        seed,
+        steps: 0,
+        fingerprint: crate::trace::canonicalize::trace_fingerprint(&[]),
+        is_new_class: false,
+        violations: Vec::<InvariantViolation>::new(),
+        certificate_hash: 0,
+    };
+    let runs: Vec<RunResult> = (0..50).map(empty).collect();
+    let config = ExplorationBudgetConfig::new(0.20, 0.80).min_samples(2);
+
+    let estimate = ExplorationBudget::estimate_from_runs(&runs, config);
+
+    assert_eq!(estimate.total_runs, 0);
+    assert_eq!(estimate.residual_discovery_rate, 1.0);
+    assert!(!estimate.target_met);
+}
+
+#[test]
 fn run_results_feed_budget_estimator() {
     let runs = [
         RunResult {

@@ -35,7 +35,6 @@ use crate::trace::replay::{
     CompactTaskId, ProductionSchedule, ProjectionError, ProjectionOptions, ReplayEvent,
     ReplayTrace, TraceMetadata,
 };
-use crate::trace::scoring::seed_fingerprint;
 use crate::trace::{TraceData, TraceEvent, check_refinement_firewall};
 use crate::trace::{canonicalize::trace_fingerprint, certificate::TraceCertificate};
 use crate::types::Time;
@@ -1702,6 +1701,75 @@ impl VirtualTimeReport {
     }
 }
 
+/// What the trace fingerprint of a lab run stands for.
+///
+/// A run without events has the fingerprint of the empty trace, which is the
+/// same for every seed. It says nothing about schedules: two such runs that
+/// share it are no evidence that they did the same.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum FingerprintBasis {
+    /// The events that the run recorded.
+    Trace,
+    /// Nothing: the run took no step and recorded no event.
+    Empty,
+    /// Unknown: the run took steps but recorded no event.
+    Untraced,
+}
+
+impl FingerprintBasis {
+    /// The name used in JSON output.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Trace => "trace",
+            Self::Empty => "empty",
+            Self::Untraced => "untraced",
+        }
+    }
+
+    /// The basis of one run, from its step count and its fingerprint.
+    pub(crate) fn of_run(steps: u64, fingerprint: u64) -> Self {
+        if fingerprint != trace_fingerprint(&[]) {
+            Self::Trace
+        } else if steps == 0 {
+            Self::Empty
+        } else {
+            Self::Untraced
+        }
+    }
+
+    /// The basis of several runs together: one untraced run makes it unknown,
+    /// and empty runs add nothing to the others.
+    pub(crate) fn of_runs(runs: impl IntoIterator<Item = Self>) -> Self {
+        runs.into_iter()
+            .fold(Self::Empty, |all, run| match (all, run) {
+                (Self::Untraced, _) | (_, Self::Untraced) => Self::Untraced,
+                (Self::Trace, _) | (_, Self::Trace) => Self::Trace,
+                (Self::Empty, Self::Empty) => Self::Empty,
+            })
+    }
+}
+
+/// Number of different schedules among runs given as (basis, fingerprint).
+/// Empty runs count as none; `None` when an untraced run leaves it unknown.
+pub(crate) fn count_distinct_schedules(
+    runs: impl IntoIterator<Item = (FingerprintBasis, u64)>,
+) -> Option<usize> {
+    let mut seen = std::collections::BTreeSet::new();
+    for (basis, fingerprint) in runs {
+        match basis {
+            FingerprintBasis::Trace => {
+                seen.insert(fingerprint);
+            }
+            FingerprintBasis::Empty => {}
+            FingerprintBasis::Untraced => return None,
+        }
+    }
+    Some(seen.len())
+}
+
 /// Structured report for a single lab runtime run.
 ///
 /// This is intended as a low-level building block for Spork app harnesses.
@@ -1722,6 +1790,8 @@ pub struct LabRunReport {
     /// Number of events in the current trace buffer snapshot.
     pub trace_len: usize,
     /// Canonical fingerprint of the trace equivalence class (Foata / Mazurkiewicz).
+    /// Without events it is that of the empty trace, for every seed; see
+    /// [`Self::fingerprint_basis`].
     pub trace_fingerprint: u64,
     /// Trace certificate summary (event hash/count + schedule hash).
     pub trace_certificate: LabTraceCertificateSummary,
@@ -1751,6 +1821,25 @@ pub struct LabRunReport {
 }
 
 impl LabRunReport {
+    /// What [`Self::trace_fingerprint`] was computed from.
+    #[must_use]
+    pub const fn fingerprint_basis(&self) -> FingerprintBasis {
+        if self.trace_len > 0 {
+            FingerprintBasis::Trace
+        } else if self.steps_total == 0 {
+            FingerprintBasis::Empty
+        } else {
+            FingerprintBasis::Untraced
+        }
+    }
+
+    /// Number of schedules that this run shows: 1 with a trace, 0 when nothing
+    /// ran, and `None` (unknown) when it took steps without recording an event.
+    #[must_use]
+    pub fn distinct_schedules(&self) -> Option<usize> {
+        count_distinct_schedules([(self.fingerprint_basis(), self.trace_fingerprint)])
+    }
+
     /// Returns true when the report satisfies the `#[lab_test]` success contract.
     #[must_use]
     pub fn lab_test_passed(&self) -> bool {
@@ -4109,13 +4198,7 @@ impl LabRuntime {
         let trace_events = self.trace().snapshot();
         let trace_len = trace_events.len();
 
-        let trace_fingerprint = if trace_events.is_empty() {
-            // Mirror explorer behavior: ensure the report fingerprint varies by seed
-            // even if trace capture is effectively disabled / empty.
-            seed_fingerprint(seed)
-        } else {
-            trace_fingerprint(&trace_events)
-        };
+        let trace_fingerprint = trace_fingerprint(&trace_events);
 
         let schedule_hash = self.certificate().hash();
         let mut certificate = TraceCertificate::new();

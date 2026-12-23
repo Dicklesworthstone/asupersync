@@ -2130,6 +2130,75 @@ fn obligation_leak_ignored_when_resolved() {
     crate::test_complete!("obligation_leak_ignored_when_resolved");
 }
 
+// br-asupersync-bi2462.289: the seed used to be the fingerprint of a run
+// without events, so 100 seeds that did nothing looked like 100 schedules.
+#[test]
+fn reports_without_events_share_one_fingerprint_and_name_the_reason() {
+    let empty_trace = trace_fingerprint(&[]);
+    for seed in 0..100 {
+        let mut lab = LabRuntime::new(LabConfig::new(seed));
+        let report = lab.run_until_quiescent_with_report();
+        assert_eq!(
+            (report.steps_total, report.trace_len),
+            (0, 0),
+            "seed {seed}"
+        );
+        assert_eq!(report.trace_fingerprint, empty_trace, "seed {seed}");
+        assert_eq!(report.fingerprint_basis(), FingerprintBasis::Empty);
+        assert_eq!(report.distinct_schedules(), Some(0));
+
+        // A step that finds no task leaves no event either.
+        lab.step_for_test();
+        let report = lab.report();
+        assert_eq!(
+            (report.steps_total, report.trace_len),
+            (1, 0),
+            "seed {seed}"
+        );
+        assert_eq!(report.trace_fingerprint, empty_trace, "seed {seed}");
+        assert_eq!(report.fingerprint_basis(), FingerprintBasis::Untraced);
+        assert_eq!(report.distinct_schedules(), None);
+    }
+
+    let mut lab = LabRuntime::new(LabConfig::new(7));
+    let root = lab.state.create_root_region(Budget::INFINITE);
+    let (task, _handle) = lab
+        .state
+        .create_task(root, Budget::INFINITE, async {})
+        .expect("create task");
+    lab.scheduler.lock().schedule(task, 0);
+    let report = lab.run_until_quiescent_with_report();
+    assert!(report.trace_len > 0);
+    assert_ne!(report.trace_fingerprint, empty_trace);
+    assert_eq!(report.fingerprint_basis(), FingerprintBasis::Trace);
+    assert_eq!(report.distinct_schedules(), Some(1));
+}
+
+#[test]
+fn fingerprint_basis_of_several_runs_and_its_names() {
+    use FingerprintBasis::{Empty, Trace, Untraced};
+
+    for (runs, basis, distinct) in [
+        (vec![], Empty, Some(0)),
+        (vec![(Empty, 1), (Empty, 1)], Empty, Some(0)),
+        (vec![(Trace, 5), (Trace, 6), (Trace, 5)], Trace, Some(2)),
+        (vec![(Empty, 1), (Trace, 5)], Trace, Some(1)),
+        (vec![(Trace, 5), (Untraced, 1)], Untraced, None),
+        (vec![(Untraced, 1), (Empty, 1)], Untraced, None),
+    ] {
+        let label = format!("{runs:?}");
+        assert_eq!(
+            FingerprintBasis::of_runs(runs.iter().map(|(basis, _)| *basis)),
+            basis,
+            "{label}"
+        );
+        assert_eq!(count_distinct_schedules(runs), distinct, "{label}");
+    }
+    for basis in [Empty, Trace, Untraced] {
+        assert_eq!(serde_json::json!(basis), basis.as_str());
+    }
+}
+
 #[test]
 fn report_hydrates_temporal_oracles_from_state_snapshot() {
     init_test("report_hydrates_temporal_oracles_from_state_snapshot");

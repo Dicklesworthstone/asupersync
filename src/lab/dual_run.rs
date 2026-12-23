@@ -3493,6 +3493,8 @@ pub fn promote_regression_corpus(
 /// The promotion rule keeps one representative run per canonical fingerprint
 /// class. When a class contains violations, the smallest violating seed is
 /// chosen so regression promotion remains focused on the failing lineage.
+/// A run without events belongs to no class: it is promoted only for a
+/// violation, because replaying it would compare nothing.
 #[must_use]
 pub fn promote_exploration_report(
     report: &crate::lab::explorer::ExplorationReport,
@@ -3511,7 +3513,9 @@ pub fn promote_exploration_report(
 
     let mut by_fingerprint: BTreeMap<u64, ClassAggregate> = BTreeMap::new();
 
-    for run in &report.runs {
+    let promotable =
+        |run: &&crate::lab::explorer::RunResult| run.has_trace() || !run.violations.is_empty();
+    for run in report.runs.iter().filter(promotable) {
         let entry = by_fingerprint.entry(run.fingerprint).or_default();
         entry.seeds.push(run.seed);
         entry.schedule_hashes.push(run.certificate_hash);

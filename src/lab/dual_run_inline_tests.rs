@@ -2950,6 +2950,39 @@ fn make_test_exploration_report() -> crate::lab::explorer::ExplorationReport {
 }
 
 #[test]
+fn promote_exploration_report_takes_a_run_without_a_trace_only_for_a_violation() {
+    use crate::lab::explorer::ViolationReport;
+    use crate::lab::runtime::InvariantViolation;
+
+    init_test("promote_exploration_report_takes_a_run_without_a_trace_only_for_a_violation");
+    let empty_trace = crate::trace::canonicalize::trace_fingerprint(&[]);
+    let mut report = make_test_exploration_report();
+    report.runs[2].fingerprint = empty_trace;
+    let promoted = promote_exploration_report(&report, "schedule.surface", "v1");
+    assert_eq!(promoted.len(), 1, "{promoted:?}");
+    assert_eq!(promoted[0].trace_fingerprint, 0xAAAA);
+
+    let violations = vec![InvariantViolation::QuiescenceViolation];
+    report.runs[2].violations = violations.clone();
+    report.violations.push(ViolationReport {
+        seed: 0x30,
+        steps: 11,
+        violations,
+        fingerprint: empty_trace,
+    });
+    let promoted = promote_exploration_report(&report, "schedule.surface", "v1");
+    let failed = promoted
+        .iter()
+        .find(|scenario| scenario.trace_fingerprint == empty_trace)
+        .expect("the violation is promoted");
+    assert_eq!(failed.replay_seed, 0x30);
+    assert_eq!(failed.class_run_count, 1);
+    crate::test_complete!(
+        "promote_exploration_report_takes_a_run_without_a_trace_only_for_a_violation"
+    );
+}
+
+#[test]
 fn promote_exploration_report_prefers_lowest_violation_seed_and_preserves_lineage() {
     init_test("promote_exploration_report_prefers_lowest_violation_seed_and_preserves_lineage");
     let report = make_test_exploration_report();

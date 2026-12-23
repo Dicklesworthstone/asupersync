@@ -787,9 +787,9 @@
     {
       "corpus_id": "SCN-CORPUS-ROOT-SMOKE",
       "path": "examples/scenarios/smoke_happy_path.yaml",
-      "sha256": "d50fd0e1dea7de4a550bc2defdabe4da77fc275a0eeb509ad4be191234299501",
-      "line_count": 24,
-      "byte_count": 475
+      "sha256": "4c3ebb8f0bd8501b17c02c412df388d10461218dd953edb42abc7807dc2fb64c",
+      "line_count": 30,
+      "byte_count": 575
     },
     {
       "corpus_id": "SCN-CORPUS-ROOT-STRESS",

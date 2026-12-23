@@ -204,7 +204,7 @@ if [[ ${EXIT_CODE} -eq 0 ]]; then
         .deterministic == true and
         .seed == $seed and
         (.trace_fingerprint | type == "number") and
-        (.steps | type == "number") and
+        (.steps | type == "number" and . > 0) and
         (.replay_events | type == "number" and . >= 1) and
         .window.start == $window_start and
         .window.requested_events == $window_events and

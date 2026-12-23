@@ -43,7 +43,9 @@ use crate::lab::conformal::{CalibrationReport, ConformalCalibrator, ConformalCon
 use crate::lab::exploration_budget::{
     ExplorationBudget, ExplorationBudgetConfig, ExplorationBudgetEstimate,
 };
-use crate::lab::runtime::{InvariantViolation, LabRuntime};
+use crate::lab::runtime::{
+    FingerprintBasis, InvariantViolation, LabRuntime, count_distinct_schedules,
+};
 use crate::trace::boundary::SquareComplex;
 use crate::trace::canonicalize::{TraceMonoid, trace_fingerprint};
 use crate::trace::dpor::{RaceAnalysis, RaceDetector, detect_races};
@@ -167,7 +169,8 @@ pub struct RunResult {
     pub steps: u64,
     /// Foata fingerprint of the trace (equivalence class ID).
     pub fingerprint: u64,
-    /// Whether this was the first run in its equivalence class.
+    /// Whether this was the first run in its equivalence class. Never true
+    /// for a run without events.
     pub is_new_class: bool,
     /// Invariant violations detected.
     pub violations: Vec<InvariantViolation>,
@@ -189,6 +192,9 @@ pub struct ViolationReport {
 }
 
 /// Coverage metrics for the exploration.
+///
+/// Runs without events belong to no class: they count in `total_runs` only,
+/// and they cannot saturate the coverage.
 #[derive(Debug, Clone, Serialize)]
 pub struct CoverageMetrics {
     /// Number of distinct equivalence classes discovered.
@@ -222,13 +228,17 @@ impl CoverageMetrics {
         if self.total_runs < window {
             return false;
         }
-        self.total_runs - self.new_class_discoveries >= window
+        self.saturation.existing_class_hits >= window
     }
 
     /// Estimate the residual exploration budget from aggregate coverage counts.
     #[must_use]
     pub fn exploration_budget(&self, config: ExplorationBudgetConfig) -> ExplorationBudgetEstimate {
-        ExplorationBudget::estimate_from_counts(self.total_runs, self.new_class_discoveries, config)
+        ExplorationBudget::estimate_from_counts(
+            self.new_class_discoveries + self.saturation.existing_class_hits,
+            self.new_class_discoveries,
+            config,
+        )
     }
 }
 
@@ -241,7 +251,7 @@ pub struct SaturationMetrics {
     pub saturated: bool,
     /// Total runs that hit existing classes.
     pub existing_class_hits: usize,
-    /// Runs since the last new class (None if no runs yet).
+    /// Runs since the last new class (None if no run recorded an event yet).
     pub runs_since_last_new_class: Option<usize>,
 }
 
@@ -271,27 +281,21 @@ fn novelty_histogram_from_ledgers(ledgers: &[EvidenceLedger]) -> BTreeMap<u32, u
     histogram
 }
 
-fn saturation_metrics(
-    results: &[RunResult],
-    total_runs: usize,
-    new_class_discoveries: usize,
-) -> SaturationMetrics {
-    let existing_class_hits = total_runs.saturating_sub(new_class_discoveries);
-    let runs_since_last_new_class = if results.is_empty() {
-        None
-    } else {
-        let last_new = results.iter().rposition(|r| r.is_new_class);
-        Some(last_new.map_or(results.len(), |idx| results.len() - 1 - idx))
-    };
+fn saturation_metrics(results: &[RunResult]) -> SaturationMetrics {
     let window = DEFAULT_SATURATION_WINDOW;
-    let saturated = if total_runs < window {
-        false
-    } else {
-        existing_class_hits >= window
-    };
+    let mut existing_class_hits = 0;
+    let mut runs_since_last_new_class: Option<usize> = None;
+    for run in results.iter().filter(|run| run.has_trace()) {
+        if run.is_new_class {
+            runs_since_last_new_class = Some(0);
+        } else {
+            existing_class_hits += 1;
+            runs_since_last_new_class = Some(runs_since_last_new_class.map_or(1, |runs| runs + 1));
+        }
+    }
     SaturationMetrics {
         window,
-        saturated,
+        saturated: existing_class_hits >= window,
         existing_class_hits,
         runs_since_last_new_class,
     }
@@ -321,6 +325,18 @@ impl ExplorationReport {
         !self.violations.is_empty()
     }
 
+    /// Number of different schedules that the runs showed. Runs in which
+    /// nothing happened count as none, and it is `None` (unknown) when a run
+    /// took steps without recording an event.
+    #[must_use]
+    pub fn distinct_schedules(&self) -> Option<usize> {
+        count_distinct_schedules(
+            self.runs
+                .iter()
+                .map(|run| (run.fingerprint_basis(), run.fingerprint)),
+        )
+    }
+
     /// Seeds that triggered violations (for reproduction).
     #[must_use]
     pub fn violation_seeds(&self) -> Vec<u64> {
@@ -331,10 +347,11 @@ impl ExplorationReport {
     ///
     /// Returns pairs of (seed_a, seed_b) where the traces are in the same
     /// equivalence class but produced different certificates (divergence).
+    /// Runs without events belong to no class and are left out.
     #[must_use]
     pub fn certificate_divergences(&self) -> Vec<(u64, u64)> {
         let mut by_class: BTreeMap<u64, Vec<&RunResult>> = BTreeMap::new();
-        for r in &self.runs {
+        for r in self.runs.iter().filter(|r| r.has_trace()) {
             by_class.entry(r.fingerprint).or_default().push(r);
         }
         let mut divergences = Vec::new();
@@ -447,6 +464,17 @@ pub struct RunSummary {
 }
 
 impl RunResult {
+    /// What [`Self::fingerprint`] was computed from.
+    #[must_use]
+    pub fn fingerprint_basis(&self) -> FingerprintBasis {
+        FingerprintBasis::of_run(self.steps, self.fingerprint)
+    }
+
+    /// True when the run recorded events, so that it shows a schedule.
+    pub(crate) fn has_trace(&self) -> bool {
+        self.fingerprint_basis() == FingerprintBasis::Trace
+    }
+
     fn summary(&self) -> RunSummary {
         RunSummary {
             seed: self.seed,
@@ -685,18 +713,17 @@ impl ScheduleExplorer {
         // Compute trace fingerprint.
         let trace_events =
             complete_trace(&runtime, seed, "seed-sweep", &mut self.incomplete_capture);
-        let fingerprint = if trace_events.is_empty() {
-            // Use seed as fingerprint if no trace events (recording disabled).
-            seed
-        } else {
-            trace_fingerprint(&trace_events)
-        };
+        let fingerprint = trace_fingerprint(&trace_events);
 
-        let is_new_class = self.known_fingerprints.insert(fingerprint);
+        // A run without events shows no schedule, so it belongs to no class.
+        let traced = !trace_events.is_empty();
+        let is_new_class = traced && self.known_fingerprints.insert(fingerprint);
         if is_new_class {
             self.new_class_count += 1;
         }
-        *self.class_counts.entry(fingerprint).or_insert(0) += 1;
+        if traced {
+            *self.class_counts.entry(fingerprint).or_insert(0) += 1;
+        }
 
         // Check invariants.
         let violations = runtime.check_invariants();
@@ -735,7 +762,7 @@ impl ScheduleExplorer {
     fn build_report(&self) -> ExplorationReport {
         let total_runs = self.results.len();
         let novelty_histogram = novelty_histogram_from_flags(&self.results);
-        let saturation = saturation_metrics(&self.results, total_runs, self.new_class_count);
+        let saturation = saturation_metrics(&self.results);
         ExplorationReport {
             total_runs,
             unique_classes: self.known_fingerprints.len(),
@@ -764,7 +791,7 @@ impl ScheduleExplorer {
     pub fn coverage(&self) -> CoverageMetrics {
         let total_runs = self.results.len();
         let novelty_histogram = novelty_histogram_from_flags(&self.results);
-        let saturation = saturation_metrics(&self.results, total_runs, self.new_class_count);
+        let saturation = saturation_metrics(&self.results);
         CoverageMetrics {
             equivalence_classes: self.known_fingerprints.len(),
             total_runs,
@@ -1083,11 +1110,15 @@ impl DporExplorer {
         let monoid = TraceMonoid::from_events(&trace_events);
         let fingerprint = monoid.class_fingerprint();
 
-        let is_new_class = !self.known_classes.contains_key(&fingerprint);
+        // A run without events shows no schedule, so it belongs to no class.
+        let traced = !trace_events.is_empty();
+        let is_new_class = traced && !self.known_classes.contains_key(&fingerprint);
         if is_new_class {
             self.known_classes.insert(fingerprint, monoid);
         }
-        *self.class_counts.entry(fingerprint).or_insert(0) += 1;
+        if traced {
+            *self.class_counts.entry(fingerprint).or_insert(0) += 1;
+        }
 
         let violations = runtime.check_invariants();
         if !violations.is_empty() {
@@ -1154,7 +1185,7 @@ impl DporExplorer {
         let total_runs = self.results.len();
         let new_class_discoveries = self.results.iter().filter(|r| r.is_new_class).count();
         let novelty_histogram = novelty_histogram_from_flags(&self.results);
-        let saturation = saturation_metrics(&self.results, total_runs, new_class_discoveries);
+        let saturation = saturation_metrics(&self.results);
         let top_unexplored = self
             .work_queue
             .iter()
@@ -1188,7 +1219,7 @@ impl DporExplorer {
         let new_class_count = self.results.iter().filter(|r| r.is_new_class).count();
         let total = self.results.len();
         let novelty_histogram = novelty_histogram_from_flags(&self.results);
-        let saturation = saturation_metrics(&self.results, total, new_class_count);
+        let saturation = saturation_metrics(&self.results);
         DporCoverageMetrics {
             base: CoverageMetrics {
                 equivalence_classes: self.known_classes.len(),
@@ -1351,17 +1382,17 @@ impl TopologyExplorer {
         let steps = runtime.steps();
         let trace_events = complete_trace(&runtime, seed, "topology", &mut self.incomplete_capture);
 
-        let fingerprint = if trace_events.is_empty() {
-            seed
-        } else {
-            trace_fingerprint(&trace_events)
-        };
+        let fingerprint = trace_fingerprint(&trace_events);
 
-        let is_new_class = self.known_fingerprints.insert(fingerprint);
+        // A run without events shows no schedule, so it belongs to no class.
+        let traced = !trace_events.is_empty();
+        let is_new_class = traced && self.known_fingerprints.insert(fingerprint);
         if is_new_class {
             self.new_class_count += 1;
         }
-        *self.class_counts.entry(fingerprint).or_insert(0) += 1;
+        if traced {
+            *self.class_counts.entry(fingerprint).or_insert(0) += 1;
+        }
 
         // Compute topological score from the trace's square complex.
         let fp = seed_fingerprint(seed);
@@ -1435,7 +1466,7 @@ impl TopologyExplorer {
     fn build_report(&self) -> ExplorationReport {
         let total_runs = self.results.len();
         let novelty_histogram = novelty_histogram_from_ledgers(&self.ledgers);
-        let saturation = saturation_metrics(&self.results, total_runs, self.new_class_count);
+        let saturation = saturation_metrics(&self.results);
         ExplorationReport {
             total_runs,
             unique_classes: self.known_fingerprints.len(),
@@ -1470,7 +1501,7 @@ impl TopologyExplorer {
     pub fn coverage(&self) -> CoverageMetrics {
         let total_runs = self.results.len();
         let novelty_histogram = novelty_histogram_from_ledgers(&self.ledgers);
-        let saturation = saturation_metrics(&self.results, total_runs, self.new_class_count);
+        let saturation = saturation_metrics(&self.results);
         CoverageMetrics {
             equivalence_classes: self.known_fingerprints.len(),
             total_runs,

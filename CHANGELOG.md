@@ -38,6 +38,17 @@ artifacts.
     handshake over the missing parameter, `NativeQuicUdpConnection::connect`
     now returns `TransportParameters` with a text that names it, instead of
     `Handshake`.
+  - **Lab runs without events (`asupersync-bi2462.289`)**: their trace
+    fingerprint is that of the empty trace. It used to be derived from the
+    seed, so `lab explore` reported 100 fingerprints for 100 seeds of a
+    scenario that runs nothing, and the explorers counted 100 new classes.
+    If you stored fingerprints of such runs, they change; fingerprints of
+    runs with events do not. Runs without events no longer count as a class
+    and cannot saturate the coverage. New: `fingerprint_basis()` (`trace`,
+    `empty` or `untraced`) and `distinct_schedules()` on the lab reports, and
+    the same keys in the JSON of `lab run`, `lab explore` and `frankenlab`.
+    `smoke_happy_path.yaml` now runs a sender and a receiver instead of
+    nothing.
 - **v0.7.0 Release (2026-11-21)**: 415+ commits since `v0.6.2`. Adds scoped
   native gRPC unary requests, callable gRPC reflection, HTTP/3 owned duplex
   CONNECT tunnels, ATP v2 graph/manifest commitments, browser-core

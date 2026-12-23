@@ -350,6 +350,9 @@ assert!(!report.has_violations());
 println!("Unique classes: {}", report.unique_classes);
 ```
 
+A run that records no event belongs to no class and cannot saturate the
+coverage, so `unique_classes` is 0 when the body runs no task.
+
 ### Example: DPOR-Guided Exploration
 
 ```rust

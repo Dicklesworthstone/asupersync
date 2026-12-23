@@ -131,13 +131,15 @@ impl ExplorationBudget {
         Self::estimate_from_flags(novelty.into_iter().collect(), config)
     }
 
-    /// Estimate residual novelty directly from explorer run results.
+    /// Estimate residual novelty directly from explorer run results. Runs
+    /// without events are no observations and are left out.
     #[must_use]
     pub fn estimate_from_runs(
         runs: &[RunResult],
         config: ExplorationBudgetConfig,
     ) -> ExplorationBudgetEstimate {
-        Self::estimate_from_novelty(runs.iter().map(|run| run.is_new_class), config)
+        let observed = runs.iter().filter(|run| run.has_trace());
+        Self::estimate_from_novelty(observed.map(|run| run.is_new_class), config)
     }
 
     /// Estimate residual novelty from aggregate counts.

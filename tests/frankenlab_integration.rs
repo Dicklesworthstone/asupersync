@@ -593,6 +593,9 @@ fn fault_injection_determinism() {
 // (8) Record/replay round-trip
 // ============================================================================
 
+/// Example scenarios without a workload on purpose: other files include them.
+const EMPTY_ON_PURPOSE: &[&str] = &["composable_base.yaml"];
+
 #[test]
 fn replay_validation_passes_for_all_examples() {
     init_test("replay_validation_passes_for_all_examples");
@@ -607,10 +610,14 @@ fn replay_validation_passes_for_all_examples() {
             let result = ScenarioRunner::validate_replay(&scenario);
             match result {
                 Ok(r) => {
-                    assert!(
-                        r.passed(),
-                        "Replay validation failed for {}",
-                        path.file_name().unwrap().to_string_lossy()
+                    let name = path.file_name().unwrap().to_string_lossy();
+                    assert!(r.passed(), "Replay validation failed for {name}");
+                    // Two runs without a step always agree (br-asupersync-bi2462.289).
+                    let steps = r.lab_report.steps_total;
+                    assert_eq!(
+                        steps == 0,
+                        EMPTY_ON_PURPOSE.contains(&name.as_ref()),
+                        "{name} took {steps} steps"
                     );
                     validated += 1;
                 }
@@ -647,10 +654,11 @@ fn seed_exploration_10_seeds() {
     assert_eq!(result.seeds_explored, 10);
     assert_eq!(result.failed, 0, "No seeds should fail on minimal scenario");
     assert!(result.all_passed());
-    assert!(
-        result.unique_fingerprints >= 1,
-        "Should have at least one fingerprint"
+    assert_eq!(
+        result.unique_fingerprints, 1,
+        "Seeds without a workload share the fingerprint of the empty trace"
     );
+    assert_eq!(result.distinct_schedules(), Some(0));
 
     // Verify each run has the correct seed
     for (i, run) in result.runs.iter().enumerate() {

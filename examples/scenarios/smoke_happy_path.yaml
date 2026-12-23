@@ -3,8 +3,8 @@
 schema_version: 1
 id: smoke-happy-path
 description: >
-  Minimal smoke test: spawn a task, let it complete, verify
-  no obligation leaks and quiescence is reached.
+  Minimal smoke test: spawn a sender and a receiver, let both complete,
+  verify no obligation leaks and quiescence is reached.
 
 lab:
   seed: 42
@@ -19,6 +19,12 @@ chaos:
 
 network:
   preset: ideal
+
+participants:
+  - name: alice
+    role: sender
+  - name: bob
+    role: receiver
 
 oracles:
   - all

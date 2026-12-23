@@ -177,7 +177,13 @@ Output shape:
 Exploration: example-obligation-leak [PASS]
 Seeds: 200/200 passed
 Unique fingerprints: <N>
+Distinct schedules: <N>
 ```
+
+`Distinct schedules` is how many different traces the seeds recorded, so it is
+the number that says how much a green exploration covers. It is 0 with the
+words `(no workload ran)` when no seed ran a task, and `unknown` when a run
+took steps without recording an event.
 
 If a seed fails, FrankenLab reports the first failing seed. Replay the exact
 scenario with the same binary before treating the result as reproducible
@@ -198,7 +204,9 @@ Output shape:
 Replay verified: example-race-condition (seed=42, event_hash=<u64>, schedule_hash=<u64>)
 ```
 
-If the two runs disagree, FrankenLab reports a divergence. A green replay is a
+If the two runs disagree, FrankenLab reports a divergence. Two runs without a
+step always agree; the line then ends with `(no workload ran)`, and the replay
+has proved nothing. A green replay is a
 same-command, same-binary check; it is not a blanket checksum, platform, or
 future-version guarantee.
 
@@ -252,6 +260,13 @@ The result also carries `workload_ran`, false when the run took no steps (a
 pass then checked nothing), and, when the scenario declares participants,
 `participant_bindings` with the bound and unbound lists. `asupersync lab run
 --json` writes the same object.
+
+`fingerprint_basis` says what a trace fingerprint stands for: `trace` for
+recorded events, `empty` for a run without steps and events, and `untraced`
+for steps without any event. Runs without events all share the fingerprint of
+the empty trace. `distinct_schedules` is the number of different traces, or
+`null` when an untraced run leaves it unknown. The JSON of `run` and `explore`
+has both keys, that of `replay` has `fingerprint_basis`.
 
 This flag does not make the CLI accept a JSON `Scenario`, and it does not emit
 canonical Scenario JSON. Both application loaders take a YAML Scenario path.

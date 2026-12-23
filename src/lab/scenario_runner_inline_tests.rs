@@ -1113,6 +1113,69 @@ fn explore_seeds_basic() {
     crate::test_complete!("explore_seeds_basic");
 }
 
+// br-asupersync-bi2462.289: this was 100 distinct fingerprints, one for each
+// seed, although no seed ran anything.
+#[test]
+fn seeds_of_a_scenario_without_work_show_no_schedule() {
+    init_test("seeds_of_a_scenario_without_work_show_no_schedule");
+    let scenario = minimal_scenario();
+    let mut result = ScenarioRunner::explore_seeds(&scenario, 0, 100).unwrap();
+    assert!(result.runs.iter().all(|run| run.steps == 0));
+    assert_eq!(result.unique_fingerprints, 1);
+    assert_eq!(result.fingerprint_basis(), FingerprintBasis::Empty);
+    assert_eq!(result.distinct_schedules(), Some(0));
+    assert_eq!(
+        result.distinct_schedules_line(),
+        "Distinct schedules: 0 (no workload ran)"
+    );
+    let json = result.to_json();
+    assert_eq!(json["unique_fingerprints"], 1);
+    assert_eq!(json["fingerprint_basis"], "empty");
+    assert_eq!(json["distinct_schedules"], 0);
+    assert_eq!(json["runs"][99]["fingerprint_basis"], "empty");
+
+    // One run with steps but without a trace makes the number unknown.
+    result.runs[3].steps = 5;
+    assert_eq!(result.distinct_schedules(), None);
+    assert_eq!(
+        result.distinct_schedules_line(),
+        "Distinct schedules: unknown (a run took steps but recorded no trace)"
+    );
+    let json = result.to_json();
+    assert_eq!(json["fingerprint_basis"], "untraced");
+    assert!(json["distinct_schedules"].is_null());
+    assert_eq!(json["runs"][3]["fingerprint_basis"], "untraced");
+
+    let run = ScenarioRunner::run(&scenario).unwrap();
+    let bindings = ScenarioRunner::participant_bindings(&scenario);
+    let json = run.to_json_with_bindings(&bindings);
+    assert_eq!(json["fingerprint_basis"], "empty");
+    assert_eq!(json["distinct_schedules"], 0);
+    crate::test_complete!("seeds_of_a_scenario_without_work_show_no_schedule");
+}
+
+/// Two senders with one message each and one slot: the only choice is who
+/// sends first.
+#[test]
+fn two_senders_for_one_slot_show_exactly_two_schedules() {
+    init_test("two_senders_for_one_slot_show_exactly_two_schedules");
+    let mut scenario = minimal_scenario();
+    scenario.participants = vec![
+        participant_with("a", "sender", "messages", serde_json::json!(1)),
+        participant_with("b", "sender", "messages", serde_json::json!(1)),
+        participant_with("c", "receiver", "capacity", serde_json::json!(1)),
+    ];
+    let result = ScenarioRunner::explore_seeds(&scenario, 0, 100).unwrap();
+    assert!(result.all_passed());
+    assert!(result.runs.iter().all(|run| run.steps > 0));
+    assert_eq!(result.unique_fingerprints, 2);
+    assert_eq!(result.fingerprint_basis(), FingerprintBasis::Trace);
+    assert_eq!(result.distinct_schedules(), Some(2));
+    assert_eq!(result.distinct_schedules_line(), "Distinct schedules: 2");
+    assert_eq!(result.to_json()["distinct_schedules"], 2);
+    crate::test_complete!("two_senders_for_one_slot_show_exactly_two_schedules");
+}
+
 #[test]
 fn explore_seeds_reports_each_run() {
     init_test("explore_seeds_reports_each_run");
