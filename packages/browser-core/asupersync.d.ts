@@ -101,16 +101,20 @@ export interface InitOutput {
     readonly websocket_open: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly websocket_recv: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly websocket_send: (a: number, b: number, c: number, d: number, e: number) => void;
-    readonly __wasm_bindgen_func_elem_859: (a: number, b: number, c: number, d: number) => void;
-    readonly __wasm_bindgen_func_elem_112: (a: number, b: number, c: number) => void;
-    readonly __wasm_bindgen_func_elem_383: (a: number, b: number, c: number) => void;
-    readonly __wasm_bindgen_func_elem_383_3: (a: number, b: number, c: number) => void;
+    readonly __wasm_bindgen_func_elem_922: (a: number, b: number, c: number, d: any) => void;
+    readonly __wasm_bindgen_func_elem_145: (a: number, b: number, c: any) => void;
+    readonly __wasm_bindgen_func_elem_437: (a: number, b: number, c: any) => void;
+    readonly __wasm_bindgen_func_elem_437_19: (a: number, b: number, c: any) => void;
     readonly __wbindgen_export: (a: number, b: number) => number;
     readonly __wbindgen_export2: (a: number, b: number, c: number, d: number) => number;
-    readonly __wbindgen_export3: (a: number) => void;
-    readonly __wbindgen_export4: (a: number, b: number) => void;
+    readonly __wbindgen_export3: (a: number, b: number, c: number) => void;
+    readonly __wbindgen_export4: (a: number) => void;
+    readonly __wbindgen_export5: () => number;
+    readonly __wbindgen_externrefs: WebAssembly.Table;
+    readonly __wbindgen_export6: (a: number, b: number) => void;
     readonly __wbindgen_add_to_stack_pointer: (a: number) => number;
-    readonly __wbindgen_export5: (a: number, b: number, c: number) => void;
+    readonly __wbindgen_export7: (a: number) => void;
+    readonly __wbindgen_start: () => void;
 }
 
 export type SyncInitInput = BufferSource | WebAssembly.Module;

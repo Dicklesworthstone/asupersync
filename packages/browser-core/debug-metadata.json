@@ -3,7 +3,7 @@
   "profile": "prod",
   "abi_version": {
     "major": 1,
-    "minor": 0
+    "minor": 1
   },
   "abi_signature_fingerprint_v1": "4558451663113424898",
   "symbols": [

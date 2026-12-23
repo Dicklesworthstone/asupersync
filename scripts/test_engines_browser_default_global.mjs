@@ -3,35 +3,10 @@
  * three real engines. Supported hosts run a task, cancel one and close; the
  * others refuse with their documented reason. br-asupersync-bi2462.214.
  *
- * TypeScript is transpiled in memory; browser-core JS/WASM is the checked-in
- * artifact. This does not rebuild Rust or certify a newly built npm package.
- * No lane runs this yet; its name keeps it out of the watchdog's Node-only lane,
- * which has no engines (br-asupersync-bi2462.218 adds one that does).
- *
  * Run: BROWSER_TEST_NODE_MODULES=/path/to/node_modules node scripts/test_engines_browser_default_global.mjs
- * That directory supplies `playwright-core` (with its engines installed) and `typescript`;
- * leave it out if both resolve from here. Nothing is installed.
- * ENGINES=chromium,firefox,webkit selects engines; an engine that cannot start fails.
- * ASUPERSYNC_BROWSER_SDK_REF=<commit SHA> tests the SDK source of that commit (negative control).
+ * browser_engine_harness.mjs describes the environment variables and what a run does not prove.
  */
-import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { createServer } from "node:http";
-import { createRequire } from "node:module";
-import { fileURLToPath } from "node:url";
-
-const root = fileURLToPath(new URL("../", import.meta.url));
-const ref = process.env.ASUPERSYNC_BROWSER_SDK_REF;
-assert(!ref || /^[0-9a-f]{40}$/.test(ref), "ASUPERSYNC_BROWSER_SDK_REF must be a full commit SHA");
-const modules = process.env.BROWSER_TEST_NODE_MODULES;
-const requireTool = createRequire(modules ? `${modules}/package.json` : import.meta.url);
-const playwright = requireTool("playwright-core");
-const typescript = requireTool("typescript");
-const { target, module } = JSON.parse(readFileSync(new URL("../tsconfig.base.json", import.meta.url))).compilerOptions;
-const compilerOptions = { target, module };
-const engines = (process.env.ENGINES ?? "chromium,firefox,webkit").split(",");
+import { runSuite, serveText } from "./browser_engine_harness.mjs";
 
 const RUNS = { verdict: "runs", value: 42, cancelled: "cancelled", closed: "ok" };
 const EXPECTED = {
@@ -42,32 +17,8 @@ const EXPECTED = {
   service_worker: { verdict: "refused", role: "service_worker", reason: "service_worker_not_yet_shipped" },
 };
 
-// Workers know no import map, so the served modules name their neighbours by path.
-const routes = new Map();
-const hashes = {};
-function serve(route, path, type) {
-  const bytes = ref
-    ? execFileSync("git", ["show", `${ref}:${path}`], { cwd: root, maxBuffer: 8 * 1024 * 1024 })
-    : readFileSync(new URL(`../${path}`, import.meta.url));
-  hashes[path] = createHash("sha256").update(bytes).digest("hex");
-  const body = path.endsWith(".ts")
-    ? typescript.transpileModule(bytes.toString(), { compilerOptions }).outputText
-      .replaceAll('"@asupersync/browser-core/webtransport-streams"', '"/core/webtransport-streams.js"')
-      .replaceAll('"@asupersync/browser-core"', '"/core/index.js"')
-    : bytes;
-  routes.set(route, { type, body });
-}
-for (const name of ["index", "fetch", "websocket", "stream-pipe", "byte-pipe"]) {
-  serve(`/sdk/${name}.js`, `packages/browser/src/${name}.ts`, "text/javascript");
-}
-for (const name of ["index.js", "asupersync.js", "webtransport-streams.js"]) {
-  serve(`/core/${name}`, `packages/browser-core/${name}`, "text/javascript");
-}
-serve("/core/asupersync_bg.wasm", "packages/browser-core/asupersync_bg.wasm", "application/wasm");
-
-const script = (route, body) => routes.set(route, { type: "text/javascript", body });
-routes.set("/", { type: "text/html", body: "<!doctype html><title>default global object</title>" });
-script("/probe.js", `
+serveText("/", "<!doctype html><title>default global object</title>", "text/html");
+serveText("/probe.js", `
 import * as sdk from "/sdk/index.js";
 const unwrap = (outcome) => {
   if (outcome.outcome !== "ok") throw new Error(JSON.stringify(outcome));
@@ -96,20 +47,20 @@ export async function probe() {
     return { ...cell, verdict: "runs", value, cancelled, closed };
   } catch (error) { return { ...cell, verdict: "failed", reason: String(error) }; }
 }`);
-script("/dedicated.js", `
+serveText("/dedicated.js", `
 import { probe } from "/probe.js";
 postMessage(await probe());`);
-script("/nested.js", `
+serveText("/nested.js", `
 const inner = new Worker("/dedicated.js", { type: "module" });
 inner.onmessage = (event) => postMessage(event.data);
 inner.onerror = (event) => postMessage({ verdict: "failed", reason: "inner worker: " + event.message });`);
-script("/shared.js", `
+serveText("/shared.js", `
 onconnect = (event) => {
   const port = event.ports[0];
   import("/probe.js").then(({ probe }) => probe())
     .then((cell) => port.postMessage(cell), (error) => port.postMessage({ verdict: "failed", reason: String(error) }));
 };`);
-script("/service.js", `
+serveText("/service.js", `
 import { probe } from "/probe.js";
 addEventListener("message", (event) => event.waitUntil(probe().then((cell) => event.ports[0].postMessage(cell))));`);
 
@@ -148,47 +99,58 @@ async function runHost(host) {
   catch (error) { return { verdict: "failed", reason: String(error) }; }
 }
 
-const server = createServer((request, response) => {
-  const route = routes.get(new URL(request.url, "http://127.0.0.1").pathname);
-  response.writeHead(route ? 200 : 404, {
-    "content-type": route?.type ?? "text/plain", "cache-control": "no-store",
-  });
-  response.end(route?.body ?? "Not found");
-});
-
-async function runEngine(engine, origin) {
-  const browser = await playwright[engine].launch({ headless: true });
+/**
+ * Runs in the page. Two runtimes start at once; the one that is ready first keeps
+ * working after the other start has finished (br-asupersync-bi2462.215).
+ */
+async function startTwice() {
+  const unwrap = (outcome) => {
+    if (outcome.outcome !== "ok") throw new Error(JSON.stringify(outcome));
+    return outcome.value;
+  };
   try {
-    const cells = [];
-    for (const host of Object.keys(EXPECTED)) {
-      const context = await browser.newContext();
-      const page = await context.newPage();
-      await page.goto(origin);
-      const observed = await page.evaluate(runHost, host);
-      const expected = EXPECTED[host];
-      const passed = Object.entries(expected).every(([key, value]) => observed[key] === value);
-      cells.push({ engine, version: browser.version(), host, passed, expected, observed });
-      await context.close();
-    }
-    return cells;
-  } finally { await browser.close(); }
+    const sdk = await import("/sdk/index.js");
+    const starts = [sdk.createBrowserRuntime(), sdk.createBrowserRuntime()];
+    const scope = unwrap(unwrap(await Promise.race(starts)).enterScope("ready first"));
+    await globalThis.releaseSecondDownload();
+    const runtimes = (await Promise.all(starts)).map(unwrap);
+    const value = unwrap(await unwrap(scope.runTask(() => 42)).completed);
+    unwrap(await scope.closeAsync());
+    for (const runtime of runtimes) unwrap(await runtime.closeAsync());
+    return { verdict: "runs", value };
+  } catch (error) { return { verdict: "failed", reason: String(error) }; }
 }
 
-try {
-  await new Promise((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", resolve);
+await runSuite({
+  scenario_id: "browser-default-global-engines", no_claim: [], cellsPerEngine: Object.keys(EXPECTED).length + 1,
+}, async (browser, engine, origin) => {
+  const cells = [];
+  const run = async (cell, expected, observe) => {
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    const observed = await observe(page);
+    const passed = Object.entries(expected).every(([key, value]) => observed[key] === value);
+    cells.push({ cell, passed, expected, observed });
+    await context.close();
+  };
+  for (const [cell, expected] of Object.entries(EXPECTED)) {
+    await run(cell, expected, async (page) => {
+      await page.goto(origin);
+      return page.evaluate(runHost, cell);
+    });
+  }
+  await run("two_starts_at_once", { verdict: "runs", value: 42, downloads: 1 }, async (page) => {
+    let downloads = 0;
+    let release;
+    const released = new Promise((resolve) => { release = resolve; });
+    await page.exposeFunction("releaseSecondDownload", () => release());
+    await page.route("**/asupersync_bg.wasm", async (route) => {
+      downloads += 1;
+      if (downloads > 1) await released;
+      await route.continue();
+    });
+    await page.goto(origin);
+    return { ...await page.evaluate(startTwice), downloads };
   });
-  const origin = `http://127.0.0.1:${server.address().port}/`;
-  const commit = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root }).toString().trim();
-  console.log(JSON.stringify({
-    scenario_id: "browser-default-global-engines", date: new Date().toISOString(), sdk_ref: ref ?? `working tree on ${commit}`,
-    no_claim: ["Rust rebuild", "npm package layout"], source_sha256: hashes,
-  }));
-  const cells = (await Promise.all(engines.map((engine) => runEngine(engine, origin)))).flat();
-  for (const cell of cells) console.log(JSON.stringify(cell));
-  const failed = cells.filter((cell) => !cell.passed);
-  console.log(JSON.stringify({ cells: cells.length, passed: cells.length - failed.length, failed: failed.length }));
-  assert.equal(cells.length, engines.length * Object.keys(EXPECTED).length);
-  assert.deepEqual(failed.map((cell) => `${cell.engine}/${cell.host}`), []);
-} finally { server.close(); }
+  return cells;
+});
