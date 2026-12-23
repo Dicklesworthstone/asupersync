@@ -465,6 +465,8 @@ artifacts.
   `scenario-coverage-pack-smoke` and `evidence-timeline-smoke`. Their output now
   starts with `Data source: fixture`, and their JSON has `data_source`:
   `"fixture"`; the exported report files say so too. Exit codes are unchanged.
+  `doctor report --root DIR --bundle FILE` is new: it reports on a workspace and on
+  the runs in an evidence bundle, and `franken-export --report` reads the result.
   In the library, `run_guided_remediation_session` and `execute_screen_exchange`
   mark their simulated results the same way. `doctor franken-export --report`
   now also reads what `doctor report` prints.

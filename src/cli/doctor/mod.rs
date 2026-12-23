@@ -16505,6 +16505,264 @@ pub fn validate_core_diagnostics_report(
     Ok(())
 }
 
+/// Builds a core report from what was examined: a workspace scan, run evidence, or both.
+///
+/// Each part comes with the command that repeats it. Every warning of the scan, every finding of
+/// [`analyze_doctor_evidence_report`] and every refused artifact becomes a finding.
+///
+/// The outcome is the worst one of all evidence. The status is `failed` with a failed run or a
+/// critical finding, `healthy` with no finding and nothing but successes, else `degraded`.
+///
+/// # Errors
+///
+/// Returns `Err` if neither part is given, or if the report would break its contract.
+pub fn build_core_diagnostics_report(
+    scan: Option<(&str, &WorkspaceScanReport)>,
+    evidence: Option<(&str, &EvidenceIngestionReport)>,
+    generated_at: &str,
+) -> Result<CoreDiagnosticsReport, String> {
+    if scan.is_none() && evidence.is_none() {
+        return Err("a report needs a workspace scan or run evidence".to_string());
+    }
+    let mut parts = CoreReportParts::default();
+    if let Some((command, evidence)) = evidence {
+        parts.add_evidence(command, evidence);
+    }
+    if let Some((command, scan)) = scan {
+        parts.add_scan(command, scan);
+    }
+
+    let has = |outcome: EvidenceOutcome| {
+        parts
+            .evidence
+            .values()
+            .any(|entry| entry.outcome_class == outcome.as_str())
+    };
+    let worst = [
+        EvidenceOutcome::Failed,
+        EvidenceOutcome::Cancelled,
+        EvidenceOutcome::NotStated,
+        EvidenceOutcome::Success,
+    ]
+    .into_iter()
+    .find(|outcome| has(*outcome))
+    .unwrap_or(EvidenceOutcome::NotStated);
+    let not_stated = worst == EvidenceOutcome::NotStated || has(EvidenceOutcome::NotStated);
+    let findings = parts.findings.into_values().collect::<Vec<_>>();
+    let critical_findings = findings
+        .iter()
+        .filter(|finding| finding.severity == "critical")
+        .count() as u32;
+    let status = if worst == EvidenceOutcome::Failed || critical_findings > 0 {
+        "failed"
+    } else if worst == EvidenceOutcome::Success && findings.is_empty() {
+        "healthy"
+    } else {
+        "degraded"
+    };
+
+    let run = evidence.map_or(WORKSPACE_SCAN_ID, |(_, evidence)| evidence.run_id.as_str());
+    let run = doctor_analysis_slug(run);
+    let run = run.strip_prefix("run-").unwrap_or(&run);
+    let report = CoreDiagnosticsReport {
+        schema_version: if not_stated {
+            CORE_DIAGNOSTICS_REPORT_VERSION_NOT_STATED.to_string()
+        } else {
+            CORE_DIAGNOSTICS_REPORT_VERSION.to_string()
+        },
+        report_id: format!("doctor-report-{run}"),
+        summary: CoreDiagnosticsSummary {
+            status: status.to_string(),
+            overall_outcome: worst.as_str().to_string(),
+            total_findings: findings.len() as u32,
+            critical_findings,
+        },
+        findings,
+        evidence: parts.evidence.into_values().collect(),
+        commands: parts.commands.into_values().collect(),
+        provenance: CoreDiagnosticsProvenance {
+            run_id: format!("run-{run}"),
+            scenario_id: "doctor-report".to_string(),
+            trace_id: format!("trace-{run}"),
+            seed: "none".to_string(),
+            generated_by: "asupersync doctor report".to_string(),
+            generated_at: generated_at.to_string(),
+        },
+    };
+    validate_core_diagnostics_report(&report, &core_diagnostics_report_contract())?;
+    Ok(report)
+}
+
+const WORKSPACE_SCAN_ID: &str = "workspace-scan";
+
+/// The lists of a core report while it is built, sorted by ID as its contract asks.
+#[derive(Default)]
+struct CoreReportParts {
+    findings: BTreeMap<String, CoreDiagnosticsFinding>,
+    evidence: BTreeMap<String, CoreDiagnosticsEvidence>,
+    commands: BTreeMap<String, CoreDiagnosticsCommand>,
+}
+
+impl CoreReportParts {
+    fn add_scan(&mut self, command: &str, scan: &WorkspaceScanReport) {
+        let command_id = self.push_command("command-scan", command);
+        // A pattern that this scan cannot expand says nothing about the workspace.
+        let is_scan_limit = |warning: &String| warning.starts_with(UNSUPPORTED_GLOB_WARNING);
+        let outcome = if scan.warnings.is_empty() {
+            EvidenceOutcome::Success
+        } else if scan.warnings.iter().all(is_scan_limit) {
+            EvidenceOutcome::NotStated
+        } else {
+            EvidenceOutcome::Failed
+        };
+        let evidence_id = self.push_evidence(
+            WORKSPACE_SCAN_ID,
+            "workspace_scan",
+            &scan.workspace_manifest,
+            command,
+            outcome,
+            WORKSPACE_SCAN_ID,
+        );
+        for (index, warning) in scan.warnings.iter().enumerate() {
+            let severity = if is_scan_limit(warning) {
+                "low"
+            } else {
+                "high"
+            };
+            self.push_finding(
+                &format!("{WORKSPACE_SCAN_ID}:{index:04}"),
+                warning,
+                severity,
+                vec![evidence_id.clone()],
+                &command_id,
+            );
+        }
+    }
+
+    fn add_evidence(&mut self, command: &str, evidence: &EvidenceIngestionReport) {
+        let command_id = self.push_command("command-explain", command);
+        for record in &evidence.records {
+            self.push_evidence(
+                &record.evidence_id,
+                &record.artifact_type,
+                &record.source_path,
+                &record.replay_pointer,
+                vouched_outcome(record),
+                &record.correlation_id,
+            );
+        }
+        for rejected in &evidence.rejected {
+            // The analysis refers to refused artifacts by this ID.
+            let evidence_id = self.push_evidence(
+                &format!("rejected:{}", rejected.artifact_id),
+                &rejected.artifact_type,
+                &rejected.source_path,
+                &rejected.replay_pointer,
+                EvidenceOutcome::NotStated,
+                &rejected.artifact_id,
+            );
+            self.push_finding(
+                &format!(
+                    "doctor-evidence:refused_artifact:{}",
+                    doctor_analysis_slug(&rejected.artifact_id)
+                ),
+                &format!(
+                    "{} was refused as evidence: {}",
+                    rejected.source_path, rejected.reason
+                ),
+                "medium",
+                vec![evidence_id],
+                &command_id,
+            );
+        }
+        for finding in analyze_doctor_evidence_report(evidence).findings {
+            self.push_finding(
+                &finding.finding_id,
+                &finding.likely_cause,
+                &finding.severity,
+                finding.evidence_refs,
+                &command_id,
+            );
+        }
+    }
+
+    /// Adds a step that this process has completed itself, so it has succeeded.
+    fn push_command(&mut self, command_id: &str, command: &str) -> String {
+        push_with_free_id(&mut self.commands, command_id, |command_id| {
+            CoreDiagnosticsCommand {
+                command_id,
+                command: command.to_string(),
+                tool: "asupersync".to_string(),
+                exit_code: 0,
+                outcome_class: EvidenceOutcome::Success.as_str().to_string(),
+            }
+        })
+    }
+
+    fn push_evidence(
+        &mut self,
+        evidence_id: &str,
+        source: &str,
+        artifact_pointer: &str,
+        replay_pointer: &str,
+        outcome: EvidenceOutcome,
+        trace: &str,
+    ) -> String {
+        // A refused artifact can lack any of these; the contract wants a word for each.
+        let or_unknown = |text: &str| match text.trim() {
+            "" => "unknown".to_string(),
+            _ => text.to_string(),
+        };
+        push_with_free_id(&mut self.evidence, evidence_id, |evidence_id| {
+            CoreDiagnosticsEvidence {
+                evidence_id,
+                source: or_unknown(source),
+                artifact_pointer: or_unknown(artifact_pointer),
+                replay_pointer: or_unknown(replay_pointer),
+                outcome_class: outcome.as_str().to_string(),
+                franken_trace_id: format!("trace-{}", doctor_analysis_slug(trace)),
+            }
+        })
+    }
+
+    fn push_finding(
+        &mut self,
+        finding_id: &str,
+        title: &str,
+        severity: &str,
+        evidence_refs: Vec<String>,
+        command_id: &str,
+    ) {
+        push_with_free_id(&mut self.findings, finding_id, |finding_id| {
+            CoreDiagnosticsFinding {
+                finding_id,
+                title: title.to_string(),
+                severity: severity.to_string(),
+                status: "open".to_string(),
+                evidence_refs,
+                command_refs: vec![command_id.to_string()],
+            }
+        });
+    }
+}
+
+/// Inserts an entry under `id`, or under `id-2`, `id-3` and so on if that is taken, and returns the
+/// ID. IDs made from names can coincide, and no entry may disappear because of that.
+fn push_with_free_id<T>(
+    entries: &mut BTreeMap<String, T>,
+    id: &str,
+    entry: impl FnOnce(String) -> T,
+) -> String {
+    let mut free = id.to_string();
+    let mut number = 2;
+    while entries.contains_key(&free) {
+        free = format!("{id}-{number}");
+        number += 1;
+    }
+    entries.insert(free.clone(), entry(free.clone()));
+    free
+}
+
 /// Returns deterministic core-report fixtures for happy/partial/failure paths.
 #[must_use]
 #[allow(clippy::too_many_lines)]
@@ -20073,6 +20331,8 @@ fn package_name(
     None
 }
 
+const UNSUPPORTED_GLOB_WARNING: &str = "unsupported workspace member glob pattern";
+
 fn expand_member_pattern(
     root: &Path,
     pattern: &str,
@@ -20105,7 +20365,7 @@ fn expand_member_pattern(
 
     log.warn(
         "member_discovery",
-        format!("unsupported workspace member glob pattern: {pattern}"),
+        format!("{UNSUPPORTED_GLOB_WARNING}: {pattern}"),
         None,
     );
     Ok(Vec::new())

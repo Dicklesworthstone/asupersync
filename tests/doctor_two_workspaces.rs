@@ -231,6 +231,107 @@ fn every_doctor_command_examines_the_workspace_or_says_it_prints_an_example() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// `report` prints the current time, so two outputs always differ. What has to differ is the verdict.
+#[test]
+fn a_report_on_the_workspace_and_its_runs_tells_the_two_apart() {
+    let healthy = tempfile::tempdir().expect("healthy workspace");
+    let broken = tempfile::tempdir().expect("broken workspace");
+    healthy_workspace(healthy.path());
+    broken_workspace(broken.path());
+
+    let verdict = |workspace: &Path| {
+        let run = doctor(workspace, "json", &["report", "--root", "."]);
+        assert_eq!(run.exit, Some(0), "{run:?}");
+        let output = serde_json::from_str::<Value>(&run.stdout).expect("json report");
+        assert!(output.get("data_source").is_none() && output.get("fixture_id").is_none());
+        assert_eq!(output["examined"]["workspace"]["root"], ".");
+        assert_eq!(output["examined"]["evidence"], Value::Null);
+        output["report"].clone()
+    };
+    let good = verdict(healthy.path());
+    assert_eq!(good["summary"]["status"], "healthy");
+    assert_eq!(good["findings"], serde_json::json!([]));
+    let bad = verdict(broken.path());
+    assert_eq!(bad["summary"]["status"], "failed");
+    let title = bad["findings"][0]["title"].as_str().expect("title");
+    assert!(title.starts_with("Cargo.toml:1:"), "{title}");
+
+    let run = doctor(healthy.path(), "human", &["report", "--root", "."]);
+    assert!(
+        run.stdout.contains("\nRun evidence: not examined"),
+        "{run:?}"
+    );
+    let run = doctor(
+        broken.path(),
+        "json",
+        &["report", "--bundle", "bundle.json"],
+    );
+    assert_ne!(run.exit, Some(0), "a bundle that is not JSON: {run:?}");
+}
+
+/// `franken-export` reads what `report` printed, and one failed and one passed run stay apart.
+#[test]
+fn a_report_on_real_runs_can_be_exported() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    healthy_workspace(workspace.path());
+    let artifact = |name: &str, outcome: &str| {
+        serde_json::json!({
+            "artifact_id": name,
+            "artifact_type": "structured_log",
+            "source_path": format!("logs/{name}.json"),
+            "replay_pointer": "asupersync lab run",
+            "content": serde_json::json!({
+                "correlation_id": name, "outcome": outcome, "summary": "the run ended"
+            }).to_string(),
+        })
+    };
+    let bundle = serde_json::json!({
+        "schema_version": DOCTOR_EVIDENCE_SCHEMA_VERSION,
+        "bundle_id": "bundle-mixed",
+        "run_id": "run-mixed",
+        "source_profile": "two-workspaces",
+        "generated_by": "doctor_two_workspaces",
+        "artifacts": [artifact("a-failed", "failed"), artifact("b-passed", "passed")],
+    });
+    write(workspace.path(), "mixed.json", &bundle.to_string());
+
+    let report = ["report", "--root", ".", "--bundle", "mixed.json"];
+    let report = doctor(workspace.path(), "json", &report);
+    assert_eq!(report.exit, Some(0), "{report:?}");
+    write(workspace.path(), "mixed-report.json", &report.stdout);
+    let report = serde_json::from_str::<Value>(&report.stdout).expect("json report");
+    assert_eq!(report["report"]["summary"]["status"], "failed");
+    let generated_at = &report["report"]["provenance"]["generated_at"];
+    let generated_at = generated_at.as_str().expect("time");
+    let generated_at = asupersync::time::UtcTimestamp::parse_rfc3339(generated_at).expect("time");
+
+    let export = [
+        "franken-export",
+        "--report",
+        "mixed-report.json",
+        "--out-dir",
+        "mixed-out",
+    ];
+    let export = doctor(workspace.path(), "json", &export);
+    assert_eq!(export.exit, Some(0), "{export:?}");
+    let export = serde_json::from_str::<Value>(&export.stdout).expect("json export");
+    assert!(export.get("data_source").is_none(), "{export}");
+    let ledger = export["exports"][0]["evidence_jsonl"]
+        .as_str()
+        .expect("path");
+    let ledger = std::fs::read_to_string(workspace.path().join(ledger)).expect("read ledger");
+    let entries = ledger
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("ledger entry"))
+        .collect::<Vec<_>>();
+    let actions = entries.iter().map(|entry| entry["a"].clone());
+    // the failed run, the passed run, and the scan of the workspace
+    assert_eq!(actions.collect::<Vec<_>>(), ["hold", "promote", "promote"]);
+    for entry in &entries {
+        assert_eq!(entry["ts"], generated_at.unix_millis(), "{entry}");
+    }
+}
+
 #[test]
 fn every_doctor_command_is_listed_here() {
     let help = Command::new(env!("CARGO_BIN_EXE_asupersync"))

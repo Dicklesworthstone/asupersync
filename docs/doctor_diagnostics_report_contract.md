@@ -24,6 +24,28 @@ owned by bead `asupersync-2b4jj.5.8`.
 asupersync doctor report-contract
 ```
 
+`asupersync doctor report` prints one report, in the field `report` of a `doctor-cli-report-v1`
+envelope:
+
+```bash
+asupersync doctor report --root . --bundle evidence.json
+```
+
+- `--root` scans the workspace as `doctor scan-workspace` does. Each warning becomes a finding.
+- `--bundle` reads a `DoctorEvidenceBundle` as `doctor explain` does. Each of its findings and each
+  refused artifact becomes a finding.
+- One of the two is enough. `examined` in the envelope says what was looked at; the other part is
+  `null` there.
+- `summary.overall_outcome` is the worst outcome of all evidence: `failed`, `cancelled`,
+  `not_stated`, `success`, in this order.
+- `summary.status` is `failed` with a failed run or a critical finding, `healthy` with no finding and
+  nothing but successes, else `degraded`. A report on a workspace alone says nothing about runs.
+- The exit code is 0 for every report, `failed` included.
+- `doctor franken-export --report` reads this output.
+
+Without `--root` and `--bundle` the command prints a built-in example (`--fixture-id`), with
+`data_source`: `fixture`.
+
 ## Contract Version
 
 - `contract_version`: `doctor-core-report-v1`

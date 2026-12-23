@@ -2519,6 +2519,8 @@ fn doctor_report_command_emits_checked_json_schema() {
     let capture = SharedWrite::default();
     let mut output = Output::with_writer(OutputFormat::Json, capture.clone());
     let args = DoctorReportArgs {
+        root: None,
+        bundle: None,
         fixture_id: "happy_path".to_string(),
         json: true,
     };
@@ -2768,6 +2770,39 @@ fn franken_export_tells_success_from_failure_and_keeps_the_time_of_the_report() 
         assert!(err.detail.contains(generated_at), "{}", err.detail);
         assert_eq!(err.context["report_id"], fixture.report.report_id.as_str());
     }
+}
+
+#[test]
+fn doctor_report_takes_an_example_or_inputs_but_not_both() {
+    let parse = |options: &[&str]| {
+        Cli::try_parse_from(["asupersync", "doctor", "report"].iter().chain(options))
+    };
+    for options in [
+        &[][..],
+        &["--fixture-id", "happy_path"],
+        &["--root", "."],
+        &["--bundle", "b.json"],
+        &["--root", ".", "--bundle", "b.json"],
+    ] {
+        parse(options).unwrap_or_else(|err| panic!("{options:?}: {err}"));
+    }
+    for input in [["--root", "."], ["--bundle", "b.json"]] {
+        let options = [&["--fixture-id", "happy_path"][..], &input].concat();
+        let err = parse(&options).expect_err("an example does not examine an input");
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+}
+
+#[test]
+fn doctor_report_names_the_unreadable_input() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let missing = temp.path().join("missing");
+    let err = examined_core_report(Some(&missing), None).expect_err("no workspace");
+    assert_eq!(err.error_type, "doctor_scan_error");
+    assert_eq!(err.context["root"], missing.display().to_string());
+    let err = examined_core_report(None, Some(&missing)).expect_err("no bundle");
+    assert_eq!(err.error_type, "doctor_evidence_bundle_io_error");
+    assert_eq!(err.context["bundle"], missing.display().to_string());
 }
 
 #[test]

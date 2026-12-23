@@ -44,11 +44,11 @@ use asupersync::cli::doctor::{
     DoctorStressSoakContract, DoctorStressSoakSmokeReport, EvidenceOutcome,
     EvidenceTimelineContract, EvidenceTimelineWorkflowTranscript, RejectedArtifact,
     advanced_diagnostics_report_bundle, agent_swarm_status_contract,
-    analyze_doctor_evidence_report, build_doctor_scenario_coverage_pack_smoke_report,
-    build_doctor_stress_soak_smoke_report, doctor_scenario_coverage_packs_contract,
-    doctor_stress_soak_contract, evidence_timeline_contract, ingest_doctor_evidence_bundle,
-    run_agent_swarm_status_smoke, run_evidence_timeline_keyboard_flow_smoke,
-    validate_advanced_diagnostics_report_extension,
+    analyze_doctor_evidence_report, build_core_diagnostics_report,
+    build_doctor_scenario_coverage_pack_smoke_report, build_doctor_stress_soak_smoke_report,
+    doctor_scenario_coverage_packs_contract, doctor_stress_soak_contract,
+    evidence_timeline_contract, ingest_doctor_evidence_bundle, run_agent_swarm_status_smoke,
+    run_evidence_timeline_keyboard_flow_smoke, validate_advanced_diagnostics_report_extension,
     validate_advanced_diagnostics_report_extension_contract,
     validate_doctor_evidence_analysis_report, validate_doctor_evidence_bundle,
 };
@@ -4117,7 +4117,7 @@ enum DoctorCommand {
     RecipeList(DoctorRecipeListArgs),
     /// Validate a built-in core diagnostics fixture by id
     ValidateFixture(DoctorValidateFixtureArgs),
-    /// Print a built-in example of a core diagnostics report (does not examine the workspace)
+    /// Report on a workspace (--root) and its runs (--bundle), or print a built-in example
     Report(DoctorReportArgs),
     /// Analyze runtime invariants over scanner output
     AnalyzeInvariants(DoctorAnalyzeInvariantsArgs),
@@ -4201,8 +4201,20 @@ struct DoctorValidateFixtureArgs {
 
 #[derive(Args, Debug)]
 struct DoctorReportArgs {
-    /// Built-in core diagnostics fixture id to emit
-    #[arg(long = "fixture-id", default_value = "happy_path")]
+    /// Workspace to scan for the report
+    #[arg(long = "root", value_name = "DIR")]
+    root: Option<PathBuf>,
+
+    /// DoctorEvidenceBundle JSON file with the runs to report on
+    #[arg(long = "bundle", value_name = "PATH")]
+    bundle: Option<PathBuf>,
+
+    /// Built-in example to print when neither --root nor --bundle is given
+    #[arg(
+        long = "fixture-id",
+        default_value = "happy_path",
+        conflicts_with_all = ["root", "bundle"]
+    )]
     fixture_id: String,
 
     /// Output results as JSON
@@ -9205,14 +9217,14 @@ fn run_doctor(args: DoctorArgs, output: &mut Output) -> Result<(), CliError> {
     }
 }
 
-fn doctor_explain(args: &DoctorExplainArgs, output: &mut Output) -> Result<(), CliError> {
-    let raw = fs::read_to_string(&args.bundle).map_err(|err| {
+fn read_evidence_bundle(path: &Path) -> Result<DoctorEvidenceBundle, CliError> {
+    let raw = fs::read_to_string(path).map_err(|err| {
         CliError::new(
             "doctor_evidence_bundle_io_error",
             "Failed to read DoctorEvidenceBundle",
         )
         .detail(err.to_string())
-        .context("bundle", args.bundle.display().to_string())
+        .context("bundle", path.display().to_string())
         .exit_code(ExitCode::USER_ERROR)
     })?;
     let bundle: DoctorEvidenceBundle = serde_json::from_str(&raw).map_err(|err| {
@@ -9221,7 +9233,7 @@ fn doctor_explain(args: &DoctorExplainArgs, output: &mut Output) -> Result<(), C
             "Failed to parse DoctorEvidenceBundle JSON",
         )
         .detail(err.to_string())
-        .context("bundle", args.bundle.display().to_string())
+        .context("bundle", path.display().to_string())
         .exit_code(ExitCode::USER_ERROR)
     })?;
     validate_doctor_evidence_bundle(&bundle).map_err(|err| {
@@ -9230,10 +9242,14 @@ fn doctor_explain(args: &DoctorExplainArgs, output: &mut Output) -> Result<(), C
             "DoctorEvidenceBundle failed validation",
         )
         .detail(err)
-        .context("bundle", args.bundle.display().to_string())
+        .context("bundle", path.display().to_string())
         .exit_code(ExitCode::USER_ERROR)
     })?;
+    Ok(bundle)
+}
 
+fn doctor_explain(args: &DoctorExplainArgs, output: &mut Output) -> Result<(), CliError> {
+    let bundle = read_evidence_bundle(&args.bundle)?;
     let ingestion_report = ingest_doctor_evidence_bundle(&bundle);
     let analysis = analyze_doctor_evidence_report(&ingestion_report);
     validate_doctor_evidence_analysis_report(&analysis).map_err(|err| {
@@ -9307,6 +9323,12 @@ fn doctor_validate_fixture(
 }
 
 fn doctor_report(args: &DoctorReportArgs, output: &mut Output) -> Result<(), CliError> {
+    if args.root.is_some() || args.bundle.is_some() {
+        let payload = examined_core_report(args.root.as_deref(), args.bundle.as_deref())?;
+        return output
+            .write(&payload)
+            .map_err(output_write_error("doctor diagnostics report"));
+    }
     let (fixture_id, report) = selected_core_report_fixture(&args.fixture_id)?;
     let contract = core_diagnostics_report_contract();
     validate_core_diagnostics_report(&report, &contract).map_err(|err| {
@@ -9321,7 +9343,8 @@ fn doctor_report(args: &DoctorReportArgs, output: &mut Output) -> Result<(), Cli
 
     let payload = DoctorCliReportOutput {
         schema_version: DOCTOR_CLI_REPORT_SCHEMA_VERSION.to_string(),
-        fixture_id,
+        fixture_id: Some(fixture_id),
+        examined: None,
         validation_status: "passed".to_string(),
         rerun_commands: doctor_cli_rerun_commands(),
         report,
@@ -9330,6 +9353,65 @@ fn doctor_report(args: &DoctorReportArgs, output: &mut Output) -> Result<(), Cli
         .write(&DoctorFixtureOutput::new(&payload))
         .map_err(output_write_error("doctor diagnostics report"))?;
     Ok(())
+}
+
+/// Scans `root`, reads the evidence in `bundle`, and reports on what was given.
+fn examined_core_report(
+    root: Option<&Path>,
+    bundle: Option<&Path>,
+) -> Result<DoctorCliReportOutput, CliError> {
+    let argument = |path: &Path| shell_escape_command_arg(&path.display().to_string());
+    let root_option = root.map(|root| format!("--root {}", argument(root)));
+    let bundle_option = bundle.map(|bundle| format!("--bundle {}", argument(bundle)));
+    let command = |name: &str, options: &[&Option<String>]| {
+        let options = options.iter().copied().flatten().map(String::as_str);
+        let words = ["asupersync doctor", name].into_iter().chain(options);
+        words.collect::<Vec<_>>().join(" ")
+    };
+    let scan_command = command("scan-workspace", &[&root_option]);
+    let explain_command = command("explain", &[&bundle_option]);
+    let workspace = root.map(scanned_workspace).transpose()?;
+    let evidence = bundle
+        .map(read_evidence_bundle)
+        .transpose()?
+        .map(|bundle| ingest_doctor_evidence_bundle(&bundle));
+    let failed = |detail: String| {
+        CliError::new("doctor_report_error", "Failed to build the report")
+            .detail(detail)
+            .exit_code(ExitCode::RUNTIME_ERROR)
+    };
+    let now = UtcTimestamp::from_system_time(std::time::SystemTime::now())
+        .map_err(|err| failed(err.to_string()))?;
+    let report = build_core_diagnostics_report(
+        workspace.as_ref().map(|scan| (scan_command.as_str(), scan)),
+        evidence
+            .as_ref()
+            .map(|evidence| (explain_command.as_str(), evidence)),
+        &now.to_rfc3339(),
+    )
+    .map_err(failed)?;
+
+    Ok(DoctorCliReportOutput {
+        schema_version: DOCTOR_CLI_REPORT_SCHEMA_VERSION.to_string(),
+        fixture_id: None,
+        examined: Some(DoctorReportExamined {
+            workspace: workspace.map(|scan| DoctorReportWorkspace {
+                root: scan.root,
+                members: scan.members.len(),
+                warnings: scan.warnings.len(),
+            }),
+            evidence: bundle
+                .zip(evidence)
+                .map(|(path, evidence)| DoctorReportEvidence {
+                    bundle: path.display().to_string(),
+                    records: evidence.records.len(),
+                    refused: evidence.rejected.len(),
+                }),
+        }),
+        validation_status: "passed".to_string(),
+        rerun_commands: vec![command("report", &[&root_option, &bundle_option])],
+        report,
+    })
 }
 
 fn selected_core_report_fixture(
@@ -9362,17 +9444,20 @@ fn doctor_cli_rerun_commands() -> Vec<String> {
     ]
 }
 
+fn scanned_workspace(root: &Path) -> Result<WorkspaceScanReport, CliError> {
+    scan_workspace(root).map_err(|err| {
+        CliError::new("doctor_scan_error", "Failed to scan workspace")
+            .detail(err.to_string())
+            .context("root", root.display().to_string())
+            .exit_code(ExitCode::RUNTIME_ERROR)
+    })
+}
+
 fn doctor_scan_workspace(
     args: &DoctorScanWorkspaceArgs,
     output: &mut Output,
 ) -> Result<(), CliError> {
-    let report: WorkspaceScanReport = scan_workspace(&args.root).map_err(|err| {
-        CliError::new("doctor_scan_error", "Failed to scan workspace")
-            .detail(err.to_string())
-            .context("root", args.root.display().to_string())
-            .exit_code(ExitCode::RUNTIME_ERROR)
-    })?;
-
+    let report = scanned_workspace(&args.root)?;
     output
         .write(&report)
         .map_err(output_write_error("workspace scan report"))?;
@@ -10004,20 +10089,75 @@ impl Outputtable for DoctorFixtureValidationOutput {
 
 const DOCTOR_CLI_REPORT_SCHEMA_VERSION: &str = "doctor-cli-report-v1";
 
+/// Prints a built-in example (`fixture_id`) or a report on what was examined (`examined`).
 #[derive(Debug, serde::Serialize, PartialEq, Eq)]
 struct DoctorCliReportOutput {
     schema_version: String,
-    fixture_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fixture_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    examined: Option<DoctorReportExamined>,
     validation_status: String,
     rerun_commands: Vec<String>,
     report: CoreDiagnosticsReport,
 }
 
+/// What a report is based on. `null` means that this part was not examined.
+#[derive(Debug, serde::Serialize, PartialEq, Eq)]
+struct DoctorReportExamined {
+    workspace: Option<DoctorReportWorkspace>,
+    evidence: Option<DoctorReportEvidence>,
+}
+
+#[derive(Debug, serde::Serialize, PartialEq, Eq)]
+struct DoctorReportWorkspace {
+    root: String,
+    members: usize,
+    warnings: usize,
+}
+
+#[derive(Debug, serde::Serialize, PartialEq, Eq)]
+struct DoctorReportEvidence {
+    bundle: String,
+    records: usize,
+    refused: usize,
+}
+
+impl DoctorReportExamined {
+    fn human_lines(&self) -> [String; 2] {
+        [
+            self.workspace.as_ref().map_or_else(
+                || "Workspace: not examined (--root)".to_string(),
+                |scan| {
+                    format!(
+                        "Workspace: {} (members: {}, warnings: {})",
+                        scan.root, scan.members, scan.warnings
+                    )
+                },
+            ),
+            self.evidence.as_ref().map_or_else(
+                || "Run evidence: not examined (--bundle)".to_string(),
+                |evidence| {
+                    format!(
+                        "Run evidence: {} (records: {}, refused: {})",
+                        evidence.bundle, evidence.records, evidence.refused
+                    )
+                },
+            ),
+        ]
+    }
+}
+
 impl Outputtable for DoctorCliReportOutput {
     fn human_format(&self) -> String {
-        let mut lines = vec![
-            format!("Schema: {}", self.schema_version),
-            format!("Fixture: {}", self.fixture_id),
+        let mut lines = vec![format!("Schema: {}", self.schema_version)];
+        lines.extend(self.fixture_id.iter().map(|id| format!("Fixture: {id}")));
+        lines.extend(
+            self.examined
+                .iter()
+                .flat_map(DoctorReportExamined::human_lines),
+        );
+        lines.extend([
             format!("Report: {}", self.report.report_id),
             format!("Validation: {}", self.validation_status),
             format!("Status: {}", self.report.summary.status),
@@ -10025,7 +10165,7 @@ impl Outputtable for DoctorCliReportOutput {
             format!("Findings: {}", self.report.findings.len()),
             format!("Evidence: {}", self.report.evidence.len()),
             format!("Commands: {}", self.report.commands.len()),
-        ];
+        ]);
         for finding in &self.report.findings {
             lines.push(format!(
                 "- {} [{}] {}",

@@ -4925,3 +4925,247 @@ fn advanced_diagnostics_report_smoke_emits_valid_structured_events() {
         ]
     );
 }
+
+fn report_bundle(artifacts: &[(&str, &str, &str)]) -> EvidenceIngestionReport {
+    let artifacts = artifacts
+        .iter()
+        .map(|(artifact_id, artifact_type, content)| RuntimeArtifact {
+            artifact_id: (*artifact_id).to_string(),
+            artifact_type: (*artifact_type).to_string(),
+            source_path: format!("logs/{artifact_id}"),
+            replay_pointer: format!("replay {artifact_id}"),
+            content: (*content).to_string(),
+        })
+        .collect::<Vec<_>>();
+    ingest_runtime_artifacts("run-night", &artifacts)
+}
+
+fn report_scan(manifest: &str) -> WorkspaceScanReport {
+    let temp = tempdir().expect("tempdir");
+    fs::write(temp.path().join("Cargo.toml"), manifest).expect("write manifest");
+    scan_workspace(temp.path()).expect("scan")
+}
+
+const REPORT_TIME: &str = "2026-12-22T19:40:00Z";
+
+#[test]
+fn a_built_report_is_healthy_only_if_everything_examined_succeeded() {
+    const HEALTHY: &str = "[package]\nname = \"sample\"\n";
+    const LIMIT: &str = "[package]\nname = \"sample\"\n[workspace]\nmembers = [\"crates/a-*\"]\n";
+    const BROKEN: &str = "[package\nname = \"sample\"\n";
+    let run = |outcome: &str, summary: &str| {
+        format!(r#"{{"correlation_id":"c","outcome":"{outcome}","summary":"{summary}"}}"#)
+    };
+    let passed = run("success", "finished");
+    let passed_locally = run("success", "local fallback");
+    let failed = run("failed", "assertion failed");
+    let cancelled = run("cancelled", "stopped");
+    let silent = r#"{"correlation_id":"c","summary":"finished"}"#.to_string();
+    let leak = r#"{"correlation_id":"c","summary":"obligation leak"}"#.to_string();
+    let log = "structured_log";
+
+    // manifest of the workspace, artifact type and content, then status, outcome and findings
+    type Case<'a> = (
+        Option<&'a str>,
+        Option<(&'a str, &'a str)>,
+        [&'a str; 2],
+        usize,
+    );
+    let cases: &[Case<'_>] = &[
+        (Some(HEALTHY), None, ["healthy", "success"], 0),
+        (Some(LIMIT), None, ["degraded", "not_stated"], 1),
+        (Some(BROKEN), None, ["failed", "failed"], 1),
+        (None, Some((log, &passed)), ["healthy", "success"], 0),
+        (
+            None,
+            Some((log, &passed_locally)),
+            ["degraded", "success"],
+            1,
+        ),
+        (None, Some((log, &failed)), ["failed", "failed"], 1),
+        (None, Some((log, &cancelled)), ["degraded", "cancelled"], 0),
+        (None, Some((log, &silent)), ["degraded", "not_stated"], 0),
+        (None, Some((log, &leak)), ["failed", "not_stated"], 1),
+        (
+            None,
+            Some((log, "{ not json")),
+            ["degraded", "not_stated"],
+            1,
+        ),
+        (
+            None,
+            Some(("benchmark", "p99=4ms")),
+            ["degraded", "not_stated"],
+            0,
+        ),
+        (Some(HEALTHY), Some((log, &failed)), ["failed", "failed"], 1),
+        (Some(BROKEN), Some((log, &passed)), ["failed", "failed"], 1),
+        (
+            Some(HEALTHY),
+            Some((log, &passed)),
+            ["healthy", "success"],
+            0,
+        ),
+    ];
+    for (manifest, artifact, [status, outcome], findings) in cases {
+        let scan = manifest.map(report_scan);
+        let evidence = artifact.map(|(kind, content)| report_bundle(&[("a", kind, content)]));
+        let report = build_core_diagnostics_report(
+            scan.as_ref().map(|scan| ("scan it", scan)),
+            evidence.as_ref().map(|evidence| ("explain it", evidence)),
+            REPORT_TIME,
+        )
+        .expect("report");
+        let case = format!("{manifest:?} {artifact:?}: {report:#?}");
+        assert_eq!(report.summary.status, *status, "{case}");
+        assert_eq!(report.summary.overall_outcome, *outcome, "{case}");
+        assert_eq!(report.findings.len(), *findings, "{case}");
+        assert_eq!(report.provenance.generated_at, REPORT_TIME, "{case}");
+        let commands = usize::from(manifest.is_some()) + usize::from(artifact.is_some());
+        assert_eq!(report.commands.len(), commands, "{case}");
+    }
+}
+
+#[test]
+fn a_built_report_names_what_it_found_and_how_to_repeat_it() {
+    let scan = report_scan("[package\nname = \"sample\"\n");
+    let evidence = report_bundle(&[
+        (
+            "run one",
+            "structured_log",
+            r#"{"correlation_id":"c 1","outcome":"failed","summary":"boom"}"#,
+        ),
+        ("proof", "rch_receipt", "{ not json"),
+    ]);
+    let report = build_core_diagnostics_report(
+        Some(("scan it", &scan)),
+        Some(("explain it", &evidence)),
+        REPORT_TIME,
+    )
+    .expect("report");
+
+    let commands = report.commands.iter();
+    let commands = commands
+        .map(|entry| (entry.command_id.as_str(), entry.command.as_str()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        commands,
+        [
+            ("command-explain", "explain it"),
+            ("command-scan", "scan it")
+        ]
+    );
+    let evidence = report.evidence.iter();
+    let evidence = evidence
+        .map(|entry| {
+            let pointer = entry.artifact_pointer.as_str();
+            let trace = entry.franken_trace_id.as_str();
+            (
+                entry.evidence_id.as_str(),
+                pointer,
+                entry.outcome_class.as_str(),
+                trace,
+            )
+        })
+        .collect::<Vec<_>>();
+    let manifest = scan.workspace_manifest.as_str();
+    assert_eq!(
+        evidence,
+        [
+            ("rejected:proof", "logs/proof", "not_stated", "trace-proof"),
+            (
+                "run-night:run one:0000",
+                "logs/run one",
+                "failed",
+                "trace-c-1"
+            ),
+            ("workspace-scan", manifest, "failed", "trace-workspace-scan"),
+        ]
+    );
+    // The refused receipt counts twice: it was refused, and the proof it stood for is missing.
+    let findings = report.findings.iter();
+    let findings = findings
+        .map(|entry| {
+            let refs = (entry.evidence_refs.join(","), entry.command_refs.join(","));
+            (entry.finding_id.as_str(), entry.severity.as_str(), refs)
+        })
+        .collect::<Vec<_>>();
+    let refs = |evidence: &str, command: &str| (evidence.to_string(), command.to_string());
+    assert_eq!(
+        findings,
+        [
+            (
+                "doctor-evidence:missing_proof_artifact:rejected:proof",
+                "high",
+                refs("rejected:proof", "command-explain")
+            ),
+            (
+                "doctor-evidence:refused_artifact:proof",
+                "medium",
+                refs("rejected:proof", "command-explain")
+            ),
+            (
+                "doctor-evidence:unexplained_failure:run-night:run-one:0000",
+                "high",
+                refs("run-night:run one:0000", "command-explain")
+            ),
+            (
+                "workspace-scan:0000",
+                "high",
+                refs("workspace-scan", "command-scan")
+            ),
+        ]
+    );
+    assert!(
+        report.findings[1]
+            .title
+            .starts_with("logs/proof was refused")
+    );
+    assert!(report.findings[3].title.starts_with("Cargo.toml:1:"));
+    assert_eq!(report.report_id, "doctor-report-night");
+    assert_eq!(report.provenance.run_id, "run-night");
+}
+
+#[test]
+fn a_built_report_loses_no_entry_when_two_names_give_one_id() {
+    let evidence = report_bundle(&[
+        (
+            "a b",
+            "structured_log",
+            r#"{"outcome":"failed","summary":"one"}"#,
+        ),
+        (
+            "a-b",
+            "structured_log",
+            r#"{"outcome":"failed","summary":"two"}"#,
+        ),
+        ("c d", "structured_log", "{ not json"),
+        ("c-d", "structured_log", "{ not json"),
+    ]);
+    let report = build_core_diagnostics_report(None, Some(("explain it", &evidence)), REPORT_TIME)
+        .expect("report");
+    let ids = report.findings.iter();
+    let ids = ids
+        .map(|entry| entry.finding_id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        ids,
+        [
+            "doctor-evidence:refused_artifact:c-d",
+            "doctor-evidence:refused_artifact:c-d-2",
+            "doctor-evidence:unexplained_failure:run-night:a-b:0000",
+            "doctor-evidence:unexplained_failure:run-night:a-b:0000-2",
+        ]
+    );
+}
+
+#[test]
+fn a_report_about_nothing_is_not_built() {
+    let error = build_core_diagnostics_report(None, None, REPORT_TIME).expect_err("no input");
+    assert!(error.contains("workspace scan or run evidence"), "{error}");
+    let nothing = report_bundle(&[]);
+    let report = build_core_diagnostics_report(None, Some(("explain it", &nothing)), REPORT_TIME)
+        .expect("report");
+    assert_eq!(report.summary.status, "degraded");
+    assert_eq!(report.summary.overall_outcome, "not_stated");
+}
