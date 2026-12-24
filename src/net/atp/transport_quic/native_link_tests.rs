@@ -35,7 +35,14 @@ mod tests {
             .expect("terminal Proof test UDP flight timed out")
             .expect("terminal Proof test UDP receive");
             assert!(!batch.is_empty(), "an emitted flight must reach the peer socket");
-            packets.extend(batch);
+            // A handshake packet that was sent twice is not part of the flight.
+            // It can still be on its way: macOS delivers a loopback datagram
+            // some time after `sendto` has returned.
+            packets.extend(
+                batch
+                    .into_iter()
+                    .filter(|packet| !is_long_header(&packet.data)),
+            );
         }
         packets
     }
@@ -132,8 +139,18 @@ mod tests {
         let prefix_acks = client.flush(&cx).await.unwrap();
         assert!(prefix_acks > 0, "the received prefix must generate an ACK");
         let acks = receive_terminal_proof_test_flight(&cx, &mut server, prefix_acks).await;
-        server.ingest_packets(&cx, acks).unwrap();
-        assert!(server.in_flight_stream_frames.is_empty());
+        let ack_shapes: Vec<_> = acks
+            .iter()
+            .map(|packet| (packet.data[0], packet.data.len()))
+            .collect();
+        let report = server.ingest_packets(&cx, acks).unwrap();
+        assert!(
+            server.in_flight_stream_frames.is_empty(),
+            "{prefix_packets} packets sent, {prefix_acks} answers {ack_shapes:x?}, \
+             {} of them read, still open: {:?}",
+            report.one_rtt_packets_processed,
+            server.in_flight_stream_frames.keys()
+        );
         assert_eq!(server.stream_unacked_bytes, 0);
 
         server

@@ -552,6 +552,8 @@ fn foreign_address_cannot_exhaust_established_one_rtt_integrity_budget() {
         let attacker = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let attacker_addr = attacker.local_addr().unwrap();
         assert_ne!(attacker_addr, server.peer);
+        let peer = server.peer;
+        assert_eq!(peer.port(), client.endpoint.local_addr().port());
 
         let mut payload = encode_one_rtt_header(1_000_000, false).to_vec();
         payload.extend_from_slice(&[0u8; ONE_RTT_TAG_LEN + 8]);
@@ -570,7 +572,7 @@ fn foreign_address_cannot_exhaust_established_one_rtt_integrity_budget() {
         let report = dropped.unwrap();
         assert_eq!(report.one_rtt_packets_processed, 0);
         assert_eq!(report.packets_consumed, 1);
-        assert_eq!(server.peer, client.endpoint.local_addr());
+        assert_eq!(server.peer, peer, "a foreign packet must not move the peer");
 
         // The ordinary peer's traffic still reaches the cryptographic guard.
         let same_path = server.ingest_packets(&cx, vec![packet(server.peer)]);
@@ -1261,7 +1263,13 @@ fn a_staging_creation_failure_reaches_the_sender_without_paths() {
         .await;
         assert!(matches!(result, Err(QuicTransportError::Io(_))));
         assert_eq!(std::fs::read(&destination).unwrap(), b"keep destination");
-        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
+        // macOS keeps metadata in "._NAME" files on some volumes.
+        let entries: Vec<_> = std::fs::read_dir(temp.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| !name.to_string_lossy().starts_with("._"))
+            .collect();
+        assert_eq!(entries, ["receiver-private-destination"]);
     });
 }
 
@@ -1632,7 +1640,10 @@ fn traffic_on_another_stream_does_not_extend_the_source_read_deadline() {
             established_loopback_links(&io, &QuicConfig::default()).await;
         let (mut control, _) = opened_control_streams(&io, &mut client, &mut server).await;
         let source = client.conn.open_local_bidi(&io).unwrap();
-        let clock = Arc::new(VirtualClock::new());
+        // The socket wait inside the read is a timeout on the process clock. A
+        // clock that starts at zero puts its deadline into the past as soon as
+        // the test process is 30 seconds old.
+        let clock = Arc::new(VirtualClock::starting_at(crate::time::wall_now()));
         let cx = Cx::new_with_drivers(
             RegionId::new_for_test(0, 1),
             TaskId::new_for_test(0, 0),
@@ -1651,11 +1662,8 @@ fn traffic_on_another_stream_does_not_extend_the_source_read_deadline() {
             16,
             idle,
         ));
-        assert!(
-            futures_lite::future::poll_once(&mut waiting)
-                .await
-                .is_none()
-        );
+        let early = futures_lite::future::poll_once(&mut waiting).await;
+        assert!(early.is_none(), "an empty source must wait: {early:?}");
 
         // Only the read's explicit clock expires. A real, authenticated
         // KeepAlive then wakes the pending UDP pump while the source stays empty.

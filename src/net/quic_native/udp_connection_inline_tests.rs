@@ -1029,7 +1029,7 @@ fn udp_local_close_retains_ciphertext_and_stops_at_drain_deadline() {
             final_handshake_flight: false,
             ack_eliciting: true,
         });
-        let unsendable = SocketAddr::new(peer.ip(), 0);
+        let unsendable = unsendable_address();
         client.connection.inner_mut().track_peer_address(unsendable);
         assert!(client.close(&cx, 42).await.is_err());
         assert!(client.pending_outgoing.is_empty());
@@ -1397,7 +1397,7 @@ fn udp_pto_preserves_full_flight_and_sends_one_probe() {
             .map(|packet| packet.packet.data.clone())
             .collect();
         let accounted = client.connection.inner_mut().transport().bytes_in_flight();
-        client.pending_outgoing[1].packet.dst_addr.set_port(0);
+        client.pending_outgoing[1].packet.dst_addr = unsendable_address();
         client.endpoint = original_endpoint;
         assert!(matches!(
             client.flush(&cx).await,
