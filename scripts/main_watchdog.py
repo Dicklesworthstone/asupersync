@@ -49,6 +49,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import functools
 import hashlib
 import json
 import os
@@ -171,6 +172,49 @@ UNUSED_PUBLIC_MODULES = frozenset(
     spork::event_manager time::intrusive_wheel trace::causality trace::compat trace::compression trace::delta_debug trace::distributed::collector
     trace::filter trace::format trace::recovery trace::streaming transport::half_close_conformance_tests transport::multipath_stream transport::router
     transport::udp web::debug web::health web::negotiate web::nextjs_bootstrap web::security web::session web::static_files
+    """.split()
+)
+# Public modules that neither README.md nor docs/ named on 2026-12-23 (asupersync-bi2462.282). A module
+# that gets a document, a label or loses its `pub` leaves the list; add none. The list and its check
+# go when it is empty.
+UNDOCUMENTED_MODULES = frozenset(
+    """
+    adapter_certification agent_swarm agent_swarm::handoff_verifier agent_swarm::release_proof_aggregator atp::directory_reconcile audit
+    audit::meta_audit bytes::buf bytes::profiling cancel::protocol_state_machines channel::clock_skew channel::crash channel::flow_control_monitor
+    channel::partition cli::completion cli::error cli::first_run cli::progress cli::upgrade codec::base64 codec::bytes_codec codec::decoder
+    codec::encoder codec::lines codec::raptorq combinator::join_set combinator::stream_collect combinator::stream_control combinator::stream_send
+    compression compression::zstd conformance conformance::traceability cx::cancelled cx::child_region cx::policy_region cx::scoped_cpu cx::scoped_fs
+    cx::scoped_hedge cx::scoped_join cx::scoped_race cx::scoped_race_all cx::scoped_timeout desktop_profile desktop_samples
+    distributed::adaptive_layout distributed::computation_schema distributed::consensus distributed::consensus::authenticated
+    distributed::consensus::pbft distributed::consensus::types distributed::consensus::udp distributed::node error::recovery evidence fs::platform
+    fs::scoped grpc::health_rpc grpc::interceptor grpc::native_stream grpc::native_streaming grpc::native_upload grpc::reflection_descriptor
+    grpc::reflection_rpc grpc::service grpc::status grpc::streaming grpc::web_client grpc::web_handler http::auto http::client http::sse
+    http::trace_client io::replay_session io::replay_session::ordered io::replay_session::ordered::poll io::transfer_session lab::atp_path
+    lab::atp_path::harness lab::benchmark_cartel lab::crashpack lab::crashpack::agent_proof lab::crashpack::evidence_ledger lab::crashpack::oracle
+    lab::crashpack::replay lab::deadlock_radar lab::exact_dpor lab::exact_explorer lab::exploration_budget lab::fixtures lab::fixtures::repair_roi_e2e
+    lab::forensics lab::http lab::meta lab::meta::mutation lab::meta::runner lab::network lab::numa lab::opportunity lab::replay_minimization
+    lab::schedule_minimizer lab::schedule_minimizer::reproducer lab::util lab::util::stack_trace link messaging::resp3_nested_conformance
+    messaging_primitives_conformance_tests net::happy_eyeballs net::stun net::sys net::sys::windows obligation::calm obligation::choreography
+    obligation::choreography::codegen obligation::choreography::pipeline obligation::conformance_runner obligation::crdt
+    obligation::graded_conformance obligation::guarded obligation::leak_check_conformance observability::async_export
+    observability::cancellation_analyzer observability::cancellation_debt_monitor observability::cancellation_tracer observability::collector
+    observability::context observability::debt_runtime_integration observability::histogram_conformance observability::level
+    observability::network_diagnostics observability::network_truth observability::otlp_dst_clock_jump_audit_test
+    observability::performance_budget_monitor observability::pressure_governor observability::runtime_integration
+    observability::structured_cancellation_analyzer observability::swarm_pressure_governor plan::extractor plan::fixtures plan::latency_algebra
+    prelude protocol_serialization_golden_tests raptorq::offline_tuner raptorq::regression real_channel_mpsc_combinator_select_integration_e2e_tests
+    real_obligation_leak_check_e2e_tests record::distributed_region record::symbol_obligation_tracker record::symbolic_obligation runtime::changepoint
+    runtime::effects runtime::effects::atp_stream_example runtime::effects::network runtime::effects::send_permit runtime::epoch_gc
+    runtime::epoch_gc_integration runtime::epoch_tracker runtime::epoch_tracking runtime::legacy_profile runtime::local
+    runtime::obligation_conservation runtime::obligation_mailbox runtime::panic_isolation runtime::reactor_model runtime::resource_cleanup_verifier
+    runtime::spawn_mailbox runtime::state_verifier runtime::stored_task runtime::task_local security::authenticated security::context security::error
+    security::secret service::buffer service::circuit_breaker service::concurrency_limit service::filter service::hedge service::load_shed
+    service::reconnect service::retry service::steer sync::atomic sync::pl test_ndjson test_utils time::delay_queue time::intrusive_wheel time::replay
+    time::utc trace::certificate trace::compat trace::compression trace::filter trace::incident trace::integrity trace::lifecycle
+    trace::raptorq_journal trace::raptorq_journal_writer trace::recovery trace::refinement_firewall trace::streaming trace::verified transport::error
+    transport::framed transport::half_close_conformance_tests transport::multipath_stream transport::udp types::builder types::id types::policy
+    types::pressure types::resource types::rref types::symbol_set util::cache util::det_hash util::det_rng util::entropy_replay util::path_security
+    util::pool util::resource util::stack_trace web::handler web::health web::nextjs_bootstrap web::sse
     """.split()
 )
 # A cfg requirement lists the alternative feature sets that make a predicate hold in a
@@ -680,15 +724,9 @@ def _without_tests(source: str) -> str:
     return REEXPORT_RE.sub("", "".join([*kept, text[pos:]]))
 
 
-def unused_public_modules(root: Path) -> dict[str, str]:
-    """Public library modules that no other production code of the workspace uses: {module: file}.
-
-    A user names the module behind its parent (`atp::adapter::live`), names it at all from
-    inside the parent, or names a public item of it. An item whose name exists elsewhere too
-    counts only behind one of the module's parents (`runtime::CompletionEvent`). Tests, comments,
-    strings and re-exports do not count, nor does a module that is marked experimental itself.
-    A module without public items, for example one that adds methods to a type, is left out.
-    """
+@functools.cache
+def library_modules(root: Path) -> tuple[dict[str, str], dict[str, str], dict[str, str], set[str]]:
+    """Sources and production code by file, public modules of the library by name, and parents of modules."""
     sources = {
         path.relative_to(root).as_posix(): path.read_text(encoding="utf-8", errors="replace")
         for folder in ("src", *WORKSPACE_SOURCES)
@@ -727,7 +765,19 @@ def unused_public_modules(root: Path) -> dict[str, str]:
     for path in sorted(sources):
         if re.fullmatch(r"src/bin/[^/]+(?:/main)?\.rs", path) or re.fullmatch(r".+/src/(?:lib|main)\.rs", path):
             walk(path, None, True)
+    return sources, code, public, parents
 
+
+def unused_public_modules(root: Path) -> dict[str, str]:
+    """Public library modules that no other production code of the workspace uses: {module: file}.
+
+    A user names the module behind its parent (`atp::adapter::live`), names it at all from
+    inside the parent, or names a public item of it. An item whose name exists elsewhere too
+    counts only behind one of the module's parents (`runtime::CompletionEvent`). Tests, comments,
+    strings and re-exports do not count, nor does a module that is marked experimental itself.
+    A module without public items, for example one that adds methods to a type, is left out.
+    """
+    sources, code, public, parents = library_modules(root)
     marked = {
         file for file in public.values()
         if next((line for line in sources[file].splitlines() if line.startswith("//!")), "").startswith(EXPERIMENTAL)
@@ -769,19 +819,58 @@ def unused_module_census(root: Path) -> dict[str, Any]:
     names the bead that will connect or repair it, so that nobody builds on it unwarned.
     """
     unused = unused_public_modules(root)
-
-    def is_labelled(file: str) -> bool:
-        docs = [line for line in (root / file).read_text(encoding="utf-8").splitlines() if line.startswith("//!")]
-        first = " ".join(docs[: docs.index("//!")] if "//!" in docs else docs)
-        return first.startswith(EXPERIMENTAL) and BEAD_ID_RE.search(first) is not None
-
     return {
         "unlabelled": [
             {"module": module, "path": file}
             for module, file in sorted(unused.items())
-            if module not in UNUSED_PUBLIC_MODULES and not is_labelled(file)
+            if module not in UNUSED_PUBLIC_MODULES and not is_labelled_experimental(root / file)
         ],
         "no_longer_unused": sorted(UNUSED_PUBLIC_MODULES - unused.keys()),
+    }
+
+
+def is_labelled_experimental(file: Path) -> bool:
+    """The first paragraph of the module's documentation says so and names a bead."""
+    docs = [line for line in file.read_text(encoding="utf-8").splitlines() if line.startswith("//!")]
+    first = " ".join(docs[: docs.index("//!")] if "//!" in docs else docs)
+    return first.startswith(EXPERIMENTAL) and BEAD_ID_RE.search(first) is not None
+
+
+def undocumented_module_census(root: Path) -> dict[str, Any]:
+    """New public modules that README.md and docs/ do not name, and entries of `UNDOCUMENTED_MODULES`
+    that are out of date.
+
+    A document names a module by path (`cx::supervisor_service`, `src/cx/supervisor_service.rs`) or
+    names the module around it. A top-level name covers only itself: a document that mentions
+    `runtime` does not lead a reader to `runtime::per_core`.
+    """
+    _, _, public, _ = library_modules(root)
+    documents = [file for file in (root / "README.md", *(root / "docs").rglob("*.md")) if file.is_file()]
+    text = "\n".join(file.read_text(encoding="utf-8", errors="replace") for file in documents)
+
+    def stem(file: str) -> str:
+        return file.removesuffix(".rs").removesuffix("/mod")
+
+    files = {stem(file.rstrip("/")) for file in re.findall(r"\bsrc/[\w/]+(?:\.rs\b)?", text)}
+    paths: set[str] = set()
+    for path in set(re.findall(r"\b(?:\w+::)+\w+", text)):
+        parts = path.split("::")
+        parts = parts[1:] if parts[0] in ("asupersync", "crate") else parts
+        paths.update("::".join(parts[:length]) for length in range(1, len(parts) + 1))
+
+    def is_documented(module: str) -> bool:
+        parts = module.split("::")
+        around = ["::".join(parts[:length]) for length in range(min(2, len(parts)), len(parts) + 1)]
+        return any(name in paths or (name in public and stem(public[name]) in files) for name in around)
+
+    silent = {module: file for module, file in public.items() if not is_documented(module)}
+    return {
+        "new": [
+            {"module": module, "path": file}
+            for module, file in sorted(silent.items())
+            if module not in UNDOCUMENTED_MODULES and not is_labelled_experimental(root / file)
+        ],
+        "now_documented": sorted(UNDOCUMENTED_MODULES - silent.keys()),
     }
 
 
@@ -3689,7 +3778,11 @@ def main(argv: list[str]) -> int:
         return 0
 
     if args.mode == "registration":
-        report = {**test_registration_census(args.root), "unused_modules": unused_module_census(args.root)}
+        report = {
+            **test_registration_census(args.root),
+            "unused_modules": unused_module_census(args.root),
+            "undocumented_modules": undocumented_module_census(args.root),
+        }
         json.dump(report, sys.stdout, indent=2, sort_keys=True)
         sys.stdout.write("\n")
         return 0

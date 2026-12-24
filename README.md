@@ -2686,7 +2686,7 @@ deterministic lab runtime.
 | Supervisor | A compiled, deterministic restart *topology* over regions (boot ordering, dependencies, shutdown budgets). `CompiledSupervisor::bind_managed` runs it live: a failed child is cancelled, drained and restarted one-for-one, one-for-all or rest-for-one under a shared intensity/backoff policy (`src/supervision.rs`, used by `src/app.rs`). Actors also restart on failure individually (`src/actor.rs`) |
 | Link | Failure propagation rule (sibling/parent coupling; deterministic) |
 | Monitor + DOWN | Observation without coupling: deterministic notifications |
-| Registry | Names as leases: reserve/commit or abort; dropping an unresolved lease panics (the lease is not yet a runtime-ledger obligation, so region close does not wait for it) |
+| Registry | Names as leases: reserve, then commit or abort. A name in `TrackedNameRegistry` is a runtime obligation, so region close checks it ([guide](./docs/tracked_names.md)). A raw `NameRegistry` lease is not: dropping it unresolved panics |
 | call/cast | Request/response and mailbox protocols with bounded drain on cancel |
 
 ### Managed GenServer generations
@@ -2747,17 +2747,34 @@ region can admit the controller but cannot authorize a distinct generation
 region. That refusal is retained in the supervisor report, without invoking
 the server factory or widening the token's authority.
 
+### Distributed and OTP Building Blocks
+
+[The guide](./docs/distributed_and_otp_building_blocks.md) says when to use each
+of these, what it does not protect against, and what its example prints.
+
+| Part | What it is for | Example |
+|---|---|---|
+| [Process groups](./docs/distributed_and_otp_building_blocks.md#process-groups) | Broadcast to every task that joined a named group | [`process_group_broadcast.rs`](./examples/process_group_broadcast.rs) |
+| [Event manager](./docs/distributed_and_otp_building_blocks.md#event-manager) | Several supervised handlers for the same events | [`event_manager_handlers.rs`](./examples/event_manager_handlers.rs) |
+| [Dynamic supervision](./docs/distributed_and_otp_building_blocks.md#dynamic-supervision) | Start, restart and stop named workers at run time | [`dynamic_workers.rs`](./examples/dynamic_workers.rs) |
+| [Global names](./docs/distributed_and_otp_building_blocks.md#global-names) | Find a service by name on another node; there is no quorum | [`global_names.rs`](./examples/global_names.rs) |
+| [Typed remote calls](./docs/distributed_and_otp_building_blocks.md#typed-remote-calls) | Run a named computation in another process over mutual TLS (`tls`) | [`typed_remote_add.rs`](./examples/typed_remote_add.rs) |
+| [Runtime inspector](./docs/distributed_and_otp_building_blocks.md#runtime-inspector) | See which task holds what, in the program or over HTTP | [`runtime_inspector.rs`](./examples/runtime_inspector.rs) |
+
 ### Why Spork Is Strictly Stronger
 
 - Determinism: the lab runtime makes OTP-style debugging reproducible (seeded schedules, trace capture/replay, schedule exploration).
 - Cancel-correctness: cancellation is a protocol (request -> drain -> finalize), so covered OTP-style shutdown paths carry explicit budgets and can publish concrete cleanup bounds; non-cooperative paths retain the no-universal-bound caveat above.
-- No silent leaks for runtime-tracked obligations: regions cannot close with live children or unresolved registered permits/acks/leases, so "forgot to reply" becomes a runtime or test-oracle failure instead of silent success. A name lease is a standalone drop-bomb token today: dropping it unresolved panics, but region close does not check it.
+- No silent leaks for runtime-tracked obligations: regions cannot close with live children or unresolved registered permits/acks/leases, so "forgot to reply" becomes a runtime or test-oracle failure instead of silent success. A raw `NameRegistry` lease is outside this: dropping it unresolved panics, but region close does not check it. Use `TrackedNameRegistry` for names that a region should account for.
 
 ### Where To Look In The Repo
 
 - Supervisor compilation/runtime: `src/supervision.rs`
 - Name leases + registry plumbing: `src/cx/registry.rs`
-- Node-local process-group value layer: `src/spork.rs` (`spork::process_group`)
+- Process groups: `src/spork/managed_process_group.rs` runs them; `src/spork.rs` (`spork::process_group`) has the value types below that
+- Event manager: `src/spork/event_manager.rs`
+- Dynamic supervision: `src/cx/dynamic_supervisor.rs`, and `src/cx/supervisor_service.rs` for many submitters
+- Global names: `src/distributed/global_names.rs`
 - Minimal supervised Spork app walkthrough: `examples/spork_minimal_supervised_app.rs`
 - AppSpec reference journey (declarative topology → lab proof): `examples/appspec_reference_journey.rs`, with the e2e artifact runner `scripts/run_appspec_reference_journey_e2e.sh` (emits `events.ndjson` + `summary.json` + `topology.txt`)
 - Deterministic ordering contracts (Spork): `docs/spork_deterministic_ordering.md`
@@ -2945,22 +2962,33 @@ full-authority context behavior are unchanged.
 
 ### Feature Flags
 
-Asupersync is feature-light by default; the lab runtime is available without flags.
+The default build has the whole runtime: structured concurrency, the lab runtime,
+actors and supervision, HTTP, WebSocket and gRPC. TLS, QUIC, databases, metrics and
+the command-line tools are opt-in. With `default-features = false` only the core is
+left; add `full-runtime` to get the rest back.
 
 | Feature | Description | Default |
 |---------|-------------|---------|
+| `full-runtime` | Everything above the core: the lab runtime, actors, supervision, Spork, remote tasks, ATP, messaging, HTTP and gRPC. Selects the five groups below | Yes, through `service-protocols` |
+| `full-serialization` | `serde`, `serde_json`, `bincode`, `rmp-serde`, `prost` and `thiserror`, and the `Serialize` implementations of the core types | Yes, through `full-runtime` |
+| `full-crypto` | The crates for hashes, HMAC, AEAD and random bytes | Yes, through `full-runtime` |
+| `full-platform` | The crates for sockets, signals, files and system information; on native targets it also turns on `native-runtime` | Yes, through `full-runtime` |
+| `full-governance` | The `franken-*` crates for evidence and decisions | Yes, through `full-runtime` |
+| `full-concurrency` | `parking_lot`, `crossbeam-queue`, `hashbrown`, `pin-project` and `futures-lite` | Yes, through `full-runtime` |
+| `service-protocols` | `full-runtime`, and in a build with `slim-runtime-profile` also HTTP, WebSocket, gRPC and the web framework, which that profile leaves out | Yes |
+| `host-supplied-runtime` | Names the profile for hosts that supply clock, I/O and wake-ups themselves (`RuntimeBuilder::host_supplied()`); selects `runtime-core` and gates nothing itself | No |
 | `test-internals` | Expose test-only helpers (not for production) | No |
-| `metrics` | OpenTelemetry metrics provider (Tokio-free normal graph; OTLP protobuf helpers are fuzz/test-only) | No |
+| `metrics` | OpenTelemetry metrics, traces and logs, and log redaction. The OTLP/HTTP exporters are included; there is no Tokio in the normal graph | No |
 | `tracing-integration` | Tracing spans/logging integration | No |
 | `proc-macros` | `scope!`, `spawn!`, `join!`, `join_all!`, `race!`, `select!`, plus `#[main]`, `#[test]`, and `#[lab_test]` | Yes |
 | `nightly-outcome-try` | `Outcome` `Try`/residual impls that enable `?`; active only on a nightly compiler (on stable the crate builds without them) | Yes |
 | `runtime-core` | Compatibility marker for the planned runtime module split; gates nothing yet | Yes |
-| `native-runtime` | Compatibility marker for the planned runtime module split; a compile error on wasm32 browser builds, gates nothing else yet | Yes |
+| `native-runtime` | The operating system side: the polling reactor, sockets, `net` and `process`; a compile error on wasm32 browser builds | Yes |
 | `process` | Retains host child-process APIs in the explicit slim profile; existing native feature selections retain them either way; always absent on wasm32 | Yes |
 | `slim-runtime-profile` | Explicit reduced native module surface; currently omits child-process support unless `process` is also enabled; no dependency or memory-size guarantee | No |
 | `tower` | Tower `Service` adapter support | No |
 | `trace-compression` | LZ4 compression for trace files | No |
-| `debug-server` | Debug HTTP server for runtime inspection | No |
+| `debug-server` | Selects `full-runtime` and gates nothing itself; the debug HTTP server (`web::debug`) is in every default build | No |
 | `config-file` | TOML config file loading for `RuntimeBuilder` | No |
 | `lock-metrics` | Contended mutex wait/hold metrics | No |
 | `io-uring` | Linux io_uring reactor (kernel 5.1+) | No |
@@ -2974,7 +3002,8 @@ Asupersync is feature-light by default; the lab runtime is available without fla
 | `postgres` | PostgreSQL async wire-protocol client | No |
 | `mysql` | MySQL async wire-protocol client | No |
 | `kafka` | Kafka integration via `rdkafka`; TLS, gzip and zstd need [a second line](#kafka-with-tls-gzip-and-zstd) | No |
-| `simd-intrinsics` | AVX2/NEON GF(256) kernels for RaptorQ | No |
+| `scenario-files` | Lab scenarios from YAML files, with bounded includes | No |
+| `simd-intrinsics` | AVX2/NEON GF(256) kernels for RaptorQ; without it RaptorQ uses lookup tables | No |
 | `loom-tests` | Loom scheduler/concurrency verification surface | No |
 | `cli` | CLI tools (trace inspection) | No |
 | `wasm-browser-minimal` | Browser WASM: minimal semantic core | No |
@@ -2991,7 +3020,9 @@ Asupersync is feature-light by default; the lab runtime is available without fla
 | `http3` | Native HTTP/3 (`http::h3`, `http::h3_quic`); implies `quic` | No |
 | `http2-streaming` | Live HTTP/2 request ingress with bounded body queues and consumption-based receive credit | No |
 | `compression` | HTTP response compression (gzip, deflate, Brotli) | No |
+| `zstd` | Zstandard in Rust, without unsafe code: the `compression` module, the HTTP `zstd` coding, and ATP over TCP | No |
 | `atp-cli` | The standalone `atp` file-transfer binary (bundles `tls`) | No |
+| `atp-local` | `atp-cli` with commands that reconcile and recover local directories | No |
 | `atp-cli-core` | The library side of `atp-cli` without a crypto provider, for embedders that bring their own (`tls-core`); does not build the binary | No |
 | `atpd-daemon` | The unpublished `atpd` ATP daemon binary (`cli`) | No |
 | `tailscale-path-provider` | ATP Tailscale candidate-provider integration points; no Tailscale dependency | No |

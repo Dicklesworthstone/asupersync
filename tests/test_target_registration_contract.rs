@@ -10,11 +10,18 @@
 //! one evaluator of these gates.
 //!
 //! The same report lists public modules that no production code uses. A new one
-//! says so in its documentation (asupersync-bi2462.150.4).
+//! says so in its documentation (asupersync-bi2462.150.4). It also lists
+//! public modules that no document names; that list only shrinks
+//! (asupersync-bi2462.282).
 
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::LazyLock;
+
+/// The report on this repository. Reading every source file takes seconds, so the tests share it.
+static REPOSITORY: LazyLock<Value> =
+    LazyLock::new(|| census(Path::new(env!("CARGO_MANIFEST_DIR"))));
 
 fn census(root: &Path) -> Value {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -35,7 +42,7 @@ fn census(root: &Path) -> Value {
 
 #[test]
 fn every_feature_gated_integration_test_is_registered_with_its_features() {
-    let report = census(Path::new(env!("CARGO_MANIFEST_DIR")));
+    let report = &*REPOSITORY;
     assert_eq!(
         report["unregistered"],
         json!([]),
@@ -55,7 +62,7 @@ fn every_feature_gated_integration_test_is_registered_with_its_features() {
 
 #[test]
 fn every_new_public_module_is_used_or_says_that_it_is_not() {
-    let report = census(Path::new(env!("CARGO_MANIFEST_DIR")));
+    let report = &*REPOSITORY;
     let modules = &report["unused_modules"];
     println!("unused public modules: {modules:#}");
     assert_eq!(
@@ -64,6 +71,19 @@ fn every_new_public_module_is_used_or_says_that_it_is_not() {
         "connect the module, or begin its documentation with `//! Experimental:` and name its bead there. \
          If only callers of the library are meant to use it, add it to UNUSED_PUBLIC_MODULES in \
          scripts/main_watchdog.py"
+    );
+}
+
+#[test]
+fn every_new_public_module_is_in_a_document_or_experimental() {
+    let report = &*REPOSITORY;
+    let modules = &report["undocumented_modules"];
+    println!("undocumented public modules: {modules:#}");
+    assert_eq!(
+        modules["new"],
+        json!([]),
+        "say in README.md or docs/ when to use the module, and name it there by path. If it is not \
+         ready for users, begin its documentation with `//! Experimental:` and name its bead there"
     );
 }
 
@@ -197,6 +217,58 @@ fn the_census_reports_public_modules_that_nothing_uses() {
             {"module": "helper", "path": "src/helper.rs"},
             {"module": "lonely", "path": "src/lonely.rs"},
             {"module": "no_bead", "path": "src/no_bead.rs"},
+        ])
+    );
+}
+
+/// Negative control: a document that names a module, or the module around it, is enough. A
+/// top-level name says nothing about the modules below it, and a label counts only with a bead.
+#[test]
+fn the_census_reports_public_modules_that_no_document_names() {
+    let root = std::env::temp_dir().join(format!(
+        "asupersync-undocumented-module-census-{}",
+        std::process::id()
+    ));
+    for folder in ["src/top/guided", "docs/deep"] {
+        std::fs::create_dir_all(root.join(folder)).expect("create planted directory");
+    }
+    for (name, source) in [
+        (
+            "Cargo.toml",
+            "[package]\nname = \"planted\"\nversion = \"0.0.0\"\n",
+        ),
+        (
+            "src/lib.rs",
+            "pub mod by_file;\npub mod by_item;\npub mod marked;\npub mod no_bead;\nmod private;\n\
+             pub mod silent;\npub mod top;\n",
+        ),
+        ("src/by_file.rs", ""),
+        ("src/by_item.rs", ""),
+        (
+            "src/marked.rs",
+            "//! Experimental: open defects in `asupersync-ab12.3`.\n",
+        ),
+        ("src/no_bead.rs", "//! Experimental: not ready.\n"),
+        ("src/private.rs", ""),
+        ("src/silent.rs", ""),
+        ("src/top.rs", "pub mod guided;\npub mod inner;\n"),
+        ("src/top/guided.rs", "pub mod wire;\n"),
+        ("src/top/guided/wire.rs", ""),
+        ("src/top/inner.rs", ""),
+        (
+            "README.md",
+            "Use `by_item::Item`, `top::Top` and [this](src/by_file.rs). A silent failure.\n",
+        ),
+        ("docs/deep/guide.md", "`asupersync::top::guided`\n"),
+    ] {
+        std::fs::write(root.join(name), source).expect("write planted file");
+    }
+    assert_eq!(
+        census(&root)["undocumented_modules"]["new"],
+        json!([
+            {"module": "no_bead", "path": "src/no_bead.rs"},
+            {"module": "silent", "path": "src/silent.rs"},
+            {"module": "top::inner", "path": "src/top/inner.rs"},
         ])
     );
 }

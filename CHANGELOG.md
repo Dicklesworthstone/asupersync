@@ -18,6 +18,14 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **A guide to the distributed and OTP parts (`asupersync-bi2462.282`)**:
+    process groups, the event manager, dynamic supervisors, global names, typed
+    remote calls and the runtime inspector were public, and no text for users
+    named them. `docs/distributed_and_otp_building_blocks.md` says when to use
+    each, what it does not protect against, and which program in `examples/`
+    shows it. The README has a row for every Cargo feature. It now says that
+    `debug-server` gates nothing: the debug server is in every default build,
+    and it runs only if you start it.
   - **`metrics` with the current `regex` (`asupersync-bi2462.279`)**: the
     `metrics` feature required exactly `regex-syntax` 0.8.11. `regex` 1.13.2
     needs 0.8.12, so a project with both could not be resolved, and every other

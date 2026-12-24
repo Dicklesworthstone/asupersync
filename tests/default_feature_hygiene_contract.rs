@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
 const CARGO_TOML: &str = "Cargo.toml";
@@ -121,4 +121,63 @@ fn docs_match_default_feature_policy() {
         ),
         "AGENTS feature summary must match the manifest default and not put test-internals in default"
     );
+}
+
+/// Features that only select tests of this repository. The README does not list them.
+const INTERNAL_FEATURES: [&str; 10] = [
+    "channel-mpsc-select-e2e",
+    "ci-cross-platform",
+    "cross-subsystem-recovery-e2e",
+    "distributed-hash-snapshot-recovery-e2e",
+    "h3-websocket-e2e",
+    "legacy-internal-test-harnesses",
+    "obligation-cleanup-e2e",
+    "raptorq-roundtrip-e2e",
+    "real-service-e2e",
+    "serialization-golden-harnesses",
+];
+
+/// Features without a row in the README's table, and rows without a feature.
+fn feature_table_gaps(manifest: &str, readme: &str) -> (Vec<String>, Vec<String>) {
+    let table = readme.split("### Feature Flags\n").nth(1);
+    let table = table.expect("README feature section");
+    let rows: BTreeSet<String> = table
+        .lines()
+        .take_while(|line| !line.starts_with('#'))
+        .filter_map(|line| line.strip_prefix("| `")?.split_once("` |"))
+        .map(|(name, _)| name.to_string())
+        .collect();
+    let mut features = feature_arrays(manifest);
+    features.remove("default");
+    for internal in INTERNAL_FEATURES {
+        assert!(
+            features.remove(internal).is_some(),
+            "{internal} is no longer a feature; take it off INTERNAL_FEATURES"
+        );
+    }
+    let features: BTreeSet<String> = features.into_keys().collect();
+    (
+        features.difference(&rows).cloned().collect(),
+        rows.difference(&features).cloned().collect(),
+    )
+}
+
+/// A feature that nobody finds is one that people build again (asupersync-bi2462.282).
+#[test]
+fn every_feature_is_in_the_readme_table() {
+    let manifest = fs::read_to_string(CARGO_TOML).expect("read Cargo.toml");
+    let readme = fs::read_to_string(README).expect("read README.md");
+    let (without_row, without_feature) = feature_table_gaps(&manifest, &readme);
+    assert!(
+        without_row.is_empty(),
+        "say in the README's feature table what these do: {without_row:?}"
+    );
+    assert!(
+        without_feature.is_empty(),
+        "the README's feature table names features that do not exist: {without_feature:?}"
+    );
+
+    let planted = manifest.replacen("[features]\n", "[features]\nplanted = []\n", 1);
+    let (without_row, _) = feature_table_gaps(&planted, &readme);
+    assert_eq!(without_row, ["planted"]);
 }

@@ -47,11 +47,11 @@
 //!
 //! - **`Result`** — would shadow `std::prelude::Result` ambiguously. Import the
 //!   crate alias explicitly as `asupersync::Result` when you want it.
-//! - **`TaskGroup`** — not landed yet; it joins the prelude when its owning
-//!   API-v2 slice ships.
-//! - **`#[asupersync::main]` / `#[asupersync::test]` attribute macros** — arrive
-//!   with `asupersync-dx-core-api-v2-u1z5hn.3`; until then start from
-//!   [`RuntimeBuilder`].
+//! - **`TaskGroup`** — there is none, and none is planned: [`JoinSet`] is this
+//!   runtime's task group.
+//! - **`#[asupersync::main]` / `#[asupersync::test]` attribute macros** (default
+//!   `proc-macros` feature) — write them with their path. An imported `test`
+//!   would take the place of the built-in `#[test]`.
 //! - **`ContendedMutex`** — a lock-metrics instrument, not an everyday lock; use
 //!   [`Mutex`].
 //! - **Internal / domain surfaces** (WASM ABI, epoch internals, remote sagas,

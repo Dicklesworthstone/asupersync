@@ -111,6 +111,42 @@
       "example_path": "src/spork.rs"
     },
     {
+      "use_case": "process_group_broadcast",
+      "symbol": "spork::process_group::ManagedProcessGroup",
+      "summary": "Broadcast a message to every task that joined a named process group.",
+      "example_path": "examples/process_group_broadcast.rs"
+    },
+    {
+      "use_case": "event_manager",
+      "symbol": "spork::event_manager::EventManager",
+      "summary": "Send events to supervised handlers and restart only the one that fails.",
+      "example_path": "examples/event_manager_handlers.rs"
+    },
+    {
+      "use_case": "dynamic_supervisor",
+      "symbol": "Cx::open_dynamic_supervisor",
+      "summary": "Start, restart and stop named supervised workers while others keep running.",
+      "example_path": "examples/dynamic_workers.rs"
+    },
+    {
+      "use_case": "global_names",
+      "symbol": "distributed::global_names::GlobalNameRegistry",
+      "summary": "Publish a name on one node, find it on another, and see it end with its task.",
+      "example_path": "examples/global_names.rs"
+    },
+    {
+      "use_case": "typed_remote_call",
+      "symbol": "remote::spawn_remote_typed",
+      "summary": "Call a typed computation in another process over mutual TLS.",
+      "example_path": "examples/typed_remote_add.rs"
+    },
+    {
+      "use_case": "runtime_inspector",
+      "symbol": "observability::TaskInspector",
+      "summary": "See which task holds an obligation, directly and over HTTP.",
+      "example_path": "examples/runtime_inspector.rs"
+    },
+    {
       "use_case": "raptorq_transfer",
       "symbol": "raptorq",
       "summary": "Run a deterministic RaptorQ transfer workflow.",

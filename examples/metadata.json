@@ -183,7 +183,7 @@
       "file": "examples/README.md",
       "loc": {
         "start": 1,
-        "end": 142
+        "end": 164
       },
       "kind": "markdown",
       "demonstrates": [
@@ -262,6 +262,23 @@
       "feature_flags": [],
       "run_command": "manual: read examples/atp_j5_cli_examples.md",
       "description": "Markdown catalog of ATP J5 CLI journeys and expected operator flows."
+    },
+    {
+      "name": "atp_reconcile",
+      "file": "examples/atp_reconcile.rs",
+      "loc": {
+        "start": 1,
+        "end": 125
+      },
+      "kind": "rust",
+      "demonstrates": [
+        "three-way-reconciliation",
+        "conflict-detection",
+        "directory-manifest"
+      ],
+      "feature_flags": [],
+      "run_command": "cargo run --example atp_reconcile -- --demo",
+      "description": "Plan a three-way directory reconciliation from saved JSON manifests, without applying it."
     },
     {
       "name": "cancellation_injection",
@@ -389,6 +406,40 @@
       "description": "Short same-seed replay example that checks quiescence, leak freedom, and deterministic fan-out."
     },
     {
+      "name": "dynamic_workers",
+      "file": "examples/dynamic_workers.rs",
+      "loc": {
+        "start": 1,
+        "end": 94
+      },
+      "kind": "rust",
+      "demonstrates": [
+        "dynamic-supervision",
+        "restart-policy",
+        "structured-shutdown"
+      ],
+      "feature_flags": [],
+      "run_command": "cargo run --example dynamic_workers",
+      "description": "Start, restart and stop named supervised workers while others keep running."
+    },
+    {
+      "name": "event_manager_handlers",
+      "file": "examples/event_manager_handlers.rs",
+      "loc": {
+        "start": 1,
+        "end": 93
+      },
+      "kind": "rust",
+      "demonstrates": [
+        "event-manager",
+        "supervision",
+        "handler-restart"
+      ],
+      "feature_flags": [],
+      "run_command": "cargo run --example event_manager_handlers",
+      "description": "Send events to supervised handlers and restart only the one that fails."
+    },
+    {
       "name": "external_consumer",
       "file": "examples/external_consumer.rs",
       "loc": {
@@ -421,6 +472,23 @@
       "feature_flags": [],
       "run_command": "cargo run --example fibers_borrowing",
       "description": "Fan-out over borrowed data with fiber::scope: concurrent child futures inside one task, no 'static bound."
+    },
+    {
+      "name": "global_names",
+      "file": "examples/global_names.rs",
+      "loc": {
+        "start": 1,
+        "end": 158
+      },
+      "kind": "rust",
+      "demonstrates": [
+        "global-names",
+        "authenticated-membership",
+        "name-lease"
+      ],
+      "feature_flags": [],
+      "run_command": "cargo run --example global_names",
+      "description": "Publish a name on one node, find it on another, and see it end with its task."
     },
     {
       "name": "grafana_dashboard",
@@ -545,6 +613,23 @@
       "description": "Race macro example focused on winner selection and loser cleanup."
     },
     {
+      "name": "native_host_loop",
+      "file": "examples/native_host_loop.rs",
+      "loc": {
+        "start": 1,
+        "end": 239
+      },
+      "kind": "rust",
+      "demonstrates": [
+        "caller-driven-runtime",
+        "bounded-host-turns",
+        "nonblocking-root-drain"
+      ],
+      "feature_flags": [],
+      "run_command": "cargo run --example native_host_loop",
+      "description": "Drive a runtime from an application's own event loop, without a scheduler thread."
+    },
+    {
       "name": "onramp_level0",
       "file": "examples/onramp_level0.rs",
       "loc": {
@@ -613,6 +698,23 @@
       "description": "Level-three program committing a two-phase send and asserting that the lab catches a deliberate obligation leak."
     },
     {
+      "name": "process_group_broadcast",
+      "file": "examples/process_group_broadcast.rs",
+      "loc": {
+        "start": 1,
+        "end": 64
+      },
+      "kind": "rust",
+      "demonstrates": [
+        "process-group",
+        "broadcast",
+        "monitored-membership"
+      ],
+      "feature_flags": [],
+      "run_command": "cargo run --example process_group_broadcast",
+      "description": "Broadcast a message to every task that joined a named process group."
+    },
+    {
       "name": "production_service",
       "file": "examples/production_service.rs",
       "loc": {
@@ -652,11 +754,28 @@
       "description": "Metrics-provider example showing OpenTelemetry integration for Prometheus-style export."
     },
     {
+      "name": "runtime_inspector",
+      "file": "examples/runtime_inspector.rs",
+      "loc": {
+        "start": 1,
+        "end": 84
+      },
+      "kind": "rust",
+      "demonstrates": [
+        "runtime-inspector",
+        "obligations",
+        "debug-server"
+      ],
+      "feature_flags": [],
+      "run_command": "cargo run --example runtime_inspector",
+      "description": "See which task holds an obligation, directly and over HTTP."
+    },
+    {
       "name": "scenario_cancellation_exhaustive",
       "file": "examples/scenarios/cancellation_exhaustive.yaml",
       "loc": {
         "start": 1,
-        "end": 30
+        "end": 42
       },
       "kind": "scenario-yaml",
       "demonstrates": [
@@ -809,7 +928,7 @@
       "file": "examples/scenarios/host_crash_restart.yaml",
       "loc": {
         "start": 1,
-        "end": 46
+        "end": 54
       },
       "kind": "scenario-yaml",
       "demonstrates": [
@@ -843,7 +962,7 @@
       "file": "examples/scenarios/smoke_happy_path.yaml",
       "loc": {
         "start": 1,
-        "end": 24
+        "end": 30
       },
       "kind": "scenario-yaml",
       "demonstrates": [
@@ -941,6 +1060,25 @@
       "feature_flags": [],
       "run_command": "cargo run --example test_manual",
       "description": "Manual smoke example for buffered read_line behavior over split UTF-8 input."
+    },
+    {
+      "name": "typed_remote_add",
+      "file": "examples/typed_remote_add.rs",
+      "loc": {
+        "start": 1,
+        "end": 198
+      },
+      "kind": "rust",
+      "demonstrates": [
+        "typed-remote-call",
+        "mutual-tls",
+        "remote-capability"
+      ],
+      "feature_flags": [
+        "tls"
+      ],
+      "run_command": "cargo run --example typed_remote_add --features tls",
+      "description": "Call a typed computation in another process over mutual TLS."
     }
   ]
 }

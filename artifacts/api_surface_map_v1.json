@@ -1,8 +1,8 @@
 {
   "counts": {
-    "entry_points": 19,
+    "entry_points": 25,
     "modules": 125,
-    "root_exports": 373
+    "root_exports": 382
   },
   "entry_points": [
     {
@@ -22,6 +22,33 @@
       "summary": "Inject cancellation at deterministic await points.",
       "symbol": "lab::CancellationInjector",
       "use_case": "cancellation_injection"
+    },
+    {
+      "example": {
+        "exists": true,
+        "path": "examples/dynamic_workers.rs"
+      },
+      "summary": "Start, restart and stop named supervised workers while others keep running.",
+      "symbol": "Cx::open_dynamic_supervisor",
+      "use_case": "dynamic_supervisor"
+    },
+    {
+      "example": {
+        "exists": true,
+        "path": "examples/event_manager_handlers.rs"
+      },
+      "summary": "Send events to supervised handlers and restart only the one that fails.",
+      "symbol": "spork::event_manager::EventManager",
+      "use_case": "event_manager"
+    },
+    {
+      "example": {
+        "exists": true,
+        "path": "examples/global_names.rs"
+      },
+      "summary": "Publish a name on one node, find it on another, and see it end with its task.",
+      "symbol": "distributed::global_names::GlobalNameRegistry",
+      "use_case": "global_names"
     },
     {
       "example": {
@@ -58,6 +85,15 @@
       "summary": "Use two-phase MPSC send/receive paths in an end-to-end example.",
       "symbol": "channel::mpsc",
       "use_case": "mpsc_select"
+    },
+    {
+      "example": {
+        "exists": true,
+        "path": "examples/process_group_broadcast.rs"
+      },
+      "summary": "Broadcast a message to every task that joined a named process group.",
+      "symbol": "spork::process_group::ManagedProcessGroup",
+      "use_case": "process_group_broadcast"
     },
     {
       "example": {
@@ -107,6 +143,15 @@
     {
       "example": {
         "exists": true,
+        "path": "examples/runtime_inspector.rs"
+      },
+      "summary": "See which task holds an obligation, directly and over HTTP.",
+      "symbol": "observability::TaskInspector",
+      "use_case": "runtime_inspector"
+    },
+    {
+      "example": {
+        "exists": true,
         "path": "examples/macros_basic.rs"
       },
       "summary": "Own spawned work under a structured scope.",
@@ -121,6 +166,15 @@
       "summary": "Build a minimal supervised application topology.",
       "symbol": "spork",
       "use_case": "supervised_app"
+    },
+    {
+      "example": {
+        "exists": true,
+        "path": "examples/typed_remote_add.rs"
+      },
+      "summary": "Call a typed computation in another process over mutual TLS.",
+      "symbol": "remote::spawn_remote_typed",
+      "use_case": "typed_remote_call"
     },
     {
       "example": {
@@ -192,14 +246,16 @@
   },
   "modules": [
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "module",
-      "line": 181,
+      "line": 186,
       "name": "actor",
       "signature": "pub mod actor",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
@@ -208,50 +264,58 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 295,
+      "line": 340,
       "name": "actor_genserver_monitor_evidence_link_process_metamorphic_tests",
       "signature": "pub mod actor_genserver_monitor_evidence_link_process_metamorphic_tests",
       "stability": "test-internals"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "module",
-      "line": 182,
+      "line": 188,
       "name": "adapter_certification",
       "signature": "pub mod adapter_certification",
-      "stability": "preview"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "module",
-      "line": 183,
+      "line": 190,
       "name": "agent_swarm",
       "signature": "pub mod agent_swarm",
-      "stability": "preview"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "module",
-      "line": 184,
+      "line": 192,
       "name": "app",
       "signature": "pub mod app",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": "#[cfg(not(target_arch = \"wasm32\"))]",
+      "cfg": "#[cfg(all(feature = \"full-runtime\", not(target_arch = \"wasm32\")))]",
       "doc": "Native ATP object-transfer and dogfood workflow surfaces.",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "module",
-      "line": 186,
+      "line": 194,
       "name": "atp",
       "signature": "pub mod atp",
-      "stability": "native-only"
+      "stability": "feature-gated"
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
@@ -260,27 +324,29 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 297,
+      "line": 342,
       "name": "atp_timing_security_conformance_tests",
       "signature": "pub mod atp_timing_security_conformance_tests",
       "stability": "test-internals"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "module",
-      "line": 187,
+      "line": 196,
       "name": "audit",
       "signature": "pub mod audit",
-      "stability": "preview"
+      "stability": "feature-gated"
     },
     {
       "cfg": null,
       "doc": "",
       "feature_flags": [],
       "kind": "module",
-      "line": 188,
+      "line": 197,
       "name": "bytes",
       "signature": "pub mod bytes",
       "stability": "core"
@@ -292,7 +358,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 299,
+      "line": 344,
       "name": "bytes_io_time_metamorphic_tests",
       "signature": "pub mod bytes_io_time_metamorphic_tests",
       "stability": "test-internals"
@@ -302,7 +368,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "module",
-      "line": 189,
+      "line": 198,
       "name": "cancel",
       "signature": "pub mod cancel",
       "stability": "core"
@@ -314,7 +380,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 301,
+      "line": 346,
       "name": "cancel_cx_runtime_channel_metamorphic_tests",
       "signature": "pub mod cancel_cx_runtime_channel_metamorphic_tests",
       "stability": "test-internals"
@@ -324,7 +390,7 @@
       "doc": "Cancel-correct channel primitives, including MPSC, oneshot, broadcast, and watch.",
       "feature_flags": [],
       "kind": "module",
-      "line": 190,
+      "line": 199,
       "name": "channel",
       "signature": "pub mod channel",
       "stability": "core"
@@ -336,7 +402,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 303,
+      "line": 348,
       "name": "channel_ordering_conformance_tests",
       "signature": "pub mod channel_ordering_conformance_tests",
       "stability": "test-internals"
@@ -348,7 +414,7 @@
         "cli"
       ],
       "kind": "module",
-      "line": 260,
+      "line": 297,
       "name": "cli",
       "signature": "pub mod cli",
       "stability": "feature-gated"
@@ -360,27 +426,29 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 305,
+      "line": 350,
       "name": "cli_metamorphic_tests",
       "signature": "pub mod cli_metamorphic_tests",
       "stability": "test-internals"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "module",
-      "line": 191,
+      "line": 201,
       "name": "codec",
       "signature": "pub mod codec",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
       "cfg": null,
       "doc": "",
       "feature_flags": [],
       "kind": "module",
-      "line": 192,
+      "line": 202,
       "name": "combinator",
       "signature": "pub mod combinator",
       "stability": "core"
@@ -392,7 +460,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 307,
+      "line": 352,
       "name": "combinator_family_conformance_tests",
       "signature": "pub mod combinator_family_conformance_tests",
       "stability": "test-internals"
@@ -404,9 +472,33 @@
         "zstd"
       ],
       "kind": "module",
-      "line": 262,
+      "line": 299,
       "name": "compression",
       "signature": "pub mod compression",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "module",
+      "line": 204,
+      "name": "config",
+      "signature": "pub mod config",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "module",
+      "line": 206,
+      "name": "conformance",
+      "signature": "pub mod conformance",
       "stability": "feature-gated"
     },
     {
@@ -414,27 +506,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "module",
-      "line": 193,
-      "name": "config",
-      "signature": "pub mod config",
-      "stability": "core"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "module",
-      "line": 194,
-      "name": "conformance",
-      "signature": "pub mod conformance",
-      "stability": "preview"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "module",
-      "line": 196,
+      "line": 209,
       "name": "console",
       "signature": "pub mod console",
       "stability": "preview"
@@ -444,7 +516,7 @@
       "doc": "Capability context and structured concurrency scope APIs.",
       "feature_flags": [],
       "kind": "module",
-      "line": 197,
+      "line": 210,
       "name": "cx",
       "signature": "pub mod cx",
       "stability": "core"
@@ -456,7 +528,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 309,
+      "line": 354,
       "name": "cx_obligation_trace_metamorphic_tests",
       "signature": "pub mod cx_obligation_trace_metamorphic_tests",
       "stability": "test-internals"
@@ -468,7 +540,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 311,
+      "line": 356,
       "name": "cx_scheduler_remote_metamorphic_tests",
       "signature": "pub mod cx_scheduler_remote_metamorphic_tests",
       "stability": "test-internals"
@@ -482,7 +554,7 @@
         "sqlite"
       ],
       "kind": "module",
-      "line": 264,
+      "line": 301,
       "name": "database",
       "signature": "pub mod database",
       "stability": "feature-gated"
@@ -494,7 +566,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 313,
+      "line": 358,
       "name": "database_grpc_metamorphic_tests",
       "signature": "pub mod database_grpc_metamorphic_tests",
       "stability": "test-internals"
@@ -506,7 +578,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 315,
+      "line": 360,
       "name": "database_pool_transaction_metamorphic_tests",
       "signature": "pub mod database_pool_transaction_metamorphic_tests",
       "stability": "test-internals"
@@ -518,20 +590,22 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 317,
+      "line": 362,
       "name": "database_primitives_conformance_tests",
       "signature": "pub mod database_primitives_conformance_tests",
       "stability": "test-internals"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "module",
-      "line": 198,
+      "line": 212,
       "name": "decoding",
       "signature": "pub mod decoding",
-      "stability": "preview"
+      "stability": "feature-gated"
     },
     {
       "cfg": "#[cfg(feature = \"desktop-runtime-profile\")]",
@@ -540,7 +614,7 @@
         "desktop-runtime-profile"
       ],
       "kind": "module",
-      "line": 201,
+      "line": 215,
       "name": "desktop_profile",
       "signature": "pub mod desktop_profile",
       "stability": "feature-gated"
@@ -552,7 +626,7 @@
         "desktop-runtime-profile"
       ],
       "kind": "module",
-      "line": 204,
+      "line": 218,
       "name": "desktop_samples",
       "signature": "pub mod desktop_samples",
       "stability": "feature-gated"
@@ -564,20 +638,22 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 319,
+      "line": 364,
       "name": "deterministic_state_golden_tests",
       "signature": "pub mod deterministic_state_golden_tests",
       "stability": "test-internals"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "module",
-      "line": 205,
+      "line": 220,
       "name": "distributed",
       "signature": "pub mod distributed",
-      "stability": "preview"
+      "stability": "feature-gated"
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
@@ -586,7 +662,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 321,
+      "line": 366,
       "name": "distributed_obligation_metamorphic_tests",
       "signature": "pub mod distributed_obligation_metamorphic_tests",
       "stability": "test-internals"
@@ -598,7 +674,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 323,
+      "line": 368,
       "name": "distributed_primitives_conformance_tests",
       "signature": "pub mod distributed_primitives_conformance_tests",
       "stability": "test-internals"
@@ -610,7 +686,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 325,
+      "line": 370,
       "name": "distributed_security_codec_conformance_tests",
       "signature": "pub mod distributed_security_codec_conformance_tests",
       "stability": "test-internals"
@@ -622,27 +698,29 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 327,
+      "line": 372,
       "name": "distributed_service_messaging_metamorphic_tests",
       "signature": "pub mod distributed_service_messaging_metamorphic_tests",
       "stability": "test-internals"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "module",
-      "line": 206,
+      "line": 222,
       "name": "encoding",
       "signature": "pub mod encoding",
-      "stability": "preview"
+      "stability": "feature-gated"
     },
     {
       "cfg": null,
       "doc": "",
       "feature_flags": [],
       "kind": "module",
-      "line": 207,
+      "line": 223,
       "name": "epoch",
       "signature": "pub mod epoch",
       "stability": "preview"
@@ -652,7 +730,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "module",
-      "line": 208,
+      "line": 224,
       "name": "error",
       "signature": "pub mod error",
       "stability": "core"
@@ -664,40 +742,46 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 329,
+      "line": 374,
       "name": "error_message_golden_tests",
       "signature": "pub mod error_message_golden_tests",
       "stability": "test-internals"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "module",
-      "line": 209,
+      "line": 226,
       "name": "evidence",
       "signature": "pub mod evidence",
-      "stability": "preview"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "module",
-      "line": 210,
+      "line": 228,
       "name": "evidence_sink",
       "signature": "pub mod evidence_sink",
-      "stability": "preview"
+      "stability": "feature-gated"
     },
     {
-      "cfg": "#[cfg(not(target_arch = \"wasm32\"))]",
+      "cfg": "#[cfg(all(feature = \"full-runtime\", not(target_arch = \"wasm32\")))]",
       "doc": "Native filesystem surfaces.",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "module",
-      "line": 273,
+      "line": 311,
       "name": "fs",
       "signature": "pub mod fs",
-      "stability": "native-only"
+      "stability": "feature-gated"
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
@@ -706,7 +790,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 331,
+      "line": 376,
       "name": "fs_config_metamorphic_tests",
       "signature": "pub mod fs_config_metamorphic_tests",
       "stability": "test-internals"
@@ -718,7 +802,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 333,
+      "line": 378,
       "name": "fs_protocol_conformance_tests",
       "signature": "pub mod fs_protocol_conformance_tests",
       "stability": "test-internals"
@@ -728,20 +812,22 @@
       "doc": "",
       "feature_flags": [],
       "kind": "module",
-      "line": 234,
+      "line": 262,
       "name": "future",
       "signature": "pub mod future",
       "stability": "preview"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "module",
-      "line": 211,
+      "line": 230,
       "name": "gen_server",
       "signature": "pub mod gen_server",
-      "stability": "preview"
+      "stability": "feature-gated"
     },
     {
       "cfg": "#[cfg(all( test, any( feature = \"legacy-internal-test-harnesses\", feature = \"serialization-golden-harnesses\" ) ))]",
@@ -751,20 +837,21 @@
         "serialization-golden-harnesses"
       ],
       "kind": "module",
-      "line": 341,
+      "line": 386,
       "name": "golden_artifacts_tests",
       "signature": "pub mod golden_artifacts_tests",
       "stability": "test-internals"
     },
     {
-      "cfg": "#[cfg(any(not(feature = \"slim-runtime-profile\"), feature = \"service-protocols\"))]",
+      "cfg": "#[cfg(all( feature = \"full-runtime\", any(not(feature = \"slim-runtime-profile\"), feature = \"service-protocols\") ))]",
       "doc": "Native gRPC client/server surfaces.",
       "feature_flags": [
+        "full-runtime",
         "service-protocols",
         "slim-runtime-profile"
       ],
       "kind": "module",
-      "line": 276,
+      "line": 317,
       "name": "grpc",
       "signature": "pub mod grpc",
       "stability": "feature-gated"
@@ -776,20 +863,21 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 343,
+      "line": 388,
       "name": "grpc_protocol_conformance_tests",
       "signature": "pub mod grpc_protocol_conformance_tests",
       "stability": "test-internals"
     },
     {
-      "cfg": "#[cfg(any(not(feature = \"slim-runtime-profile\"), feature = \"service-protocols\"))]",
+      "cfg": "#[cfg(all( feature = \"full-runtime\", any(not(feature = \"slim-runtime-profile\"), feature = \"service-protocols\") ))]",
       "doc": "Native HTTP protocol and client/server surfaces.",
       "feature_flags": [
+        "full-runtime",
         "service-protocols",
         "slim-runtime-profile"
       ],
       "kind": "module",
-      "line": 213,
+      "line": 235,
       "name": "http",
       "signature": "pub mod http",
       "stability": "feature-gated"
@@ -801,7 +889,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 345,
+      "line": 390,
       "name": "http_grpc_protocol_metamorphic_tests",
       "signature": "pub mod http_grpc_protocol_metamorphic_tests",
       "stability": "test-internals"
@@ -811,7 +899,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "module",
-      "line": 214,
+      "line": 236,
       "name": "io",
       "signature": "pub mod io",
       "stability": "core"
@@ -823,20 +911,22 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 347,
+      "line": 392,
       "name": "io_bytes_time_conformance_tests",
       "signature": "pub mod io_bytes_time_conformance_tests",
       "stability": "test-internals"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "Deterministic lab runtime, virtual time, scenario runner, replay, and oracles.",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "module",
-      "line": 215,
+      "line": 238,
       "name": "lab",
       "signature": "pub mod lab",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
@@ -845,7 +935,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 349,
+      "line": 394,
       "name": "lab_determinism_conformance_tests",
       "signature": "pub mod lab_determinism_conformance_tests",
       "stability": "test-internals"
@@ -857,30 +947,34 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 351,
+      "line": 396,
       "name": "lab_trace_observability_security_metamorphic_tests",
       "signature": "pub mod lab_trace_observability_security_metamorphic_tests",
       "stability": "test-internals"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "module",
-      "line": 216,
+      "line": 240,
       "name": "link",
       "signature": "pub mod link",
-      "stability": "preview"
+      "stability": "feature-gated"
     },
     {
-      "cfg": "#[cfg(not(target_arch = \"wasm32\"))]",
+      "cfg": "#[cfg(all(feature = \"full-runtime\", not(target_arch = \"wasm32\")))]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "module",
-      "line": 278,
+      "line": 319,
       "name": "messaging",
       "signature": "pub mod messaging",
-      "stability": "native-only"
+      "stability": "feature-gated"
     },
     {
       "cfg": "#[cfg(all( test, any( feature = \"legacy-internal-test-harnesses\", feature = \"serialization-golden-harnesses\" ) ))]",
@@ -890,7 +984,7 @@
         "serialization-golden-harnesses"
       ],
       "kind": "module",
-      "line": 359,
+      "line": 404,
       "name": "messaging_primitives_conformance_tests",
       "signature": "pub mod messaging_primitives_conformance_tests",
       "stability": "test-internals"
@@ -902,40 +996,44 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 361,
+      "line": 406,
       "name": "messaging_scheduler_deep_metamorphic_tests",
       "signature": "pub mod messaging_scheduler_deep_metamorphic_tests",
       "stability": "test-internals"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "module",
-      "line": 217,
+      "line": 242,
       "name": "migration",
       "signature": "pub mod migration",
-      "stability": "preview"
+      "stability": "feature-gated"
     },
     {
       "cfg": null,
       "doc": "",
       "feature_flags": [],
       "kind": "module",
-      "line": 218,
+      "line": 243,
       "name": "monitor",
       "signature": "pub mod monitor",
       "stability": "preview"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(any(target_arch = \"wasm32\", feature = \"native-runtime\"))]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "native-runtime"
+      ],
       "kind": "module",
-      "line": 219,
+      "line": 245,
       "name": "net",
       "signature": "pub mod net",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
@@ -944,7 +1042,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 363,
+      "line": 408,
       "name": "net_cli_audit_conformance_tests",
       "signature": "pub mod net_cli_audit_conformance_tests",
       "stability": "test-internals"
@@ -956,7 +1054,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 365,
+      "line": 410,
       "name": "net_http_metamorphic_tests",
       "signature": "pub mod net_http_metamorphic_tests",
       "stability": "test-internals"
@@ -966,7 +1064,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "module",
-      "line": 220,
+      "line": 246,
       "name": "obligation",
       "signature": "pub mod obligation",
       "stability": "core"
@@ -978,7 +1076,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 367,
+      "line": 412,
       "name": "obligation_choreography_record_metamorphic_tests",
       "signature": "pub mod obligation_choreography_record_metamorphic_tests",
       "stability": "test-internals"
@@ -990,7 +1088,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 369,
+      "line": 414,
       "name": "obligation_combinator_metamorphic_tests",
       "signature": "pub mod obligation_combinator_metamorphic_tests",
       "stability": "test-internals"
@@ -1002,7 +1100,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 371,
+      "line": 416,
       "name": "obligation_leak_conformance_tests",
       "signature": "pub mod obligation_leak_conformance_tests",
       "stability": "test-internals"
@@ -1012,20 +1110,22 @@
       "doc": "",
       "feature_flags": [],
       "kind": "module",
-      "line": 221,
+      "line": 247,
       "name": "observability",
       "signature": "pub mod observability",
       "stability": "core"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "module",
-      "line": 222,
+      "line": 249,
       "name": "plan",
       "signature": "pub mod plan",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
@@ -1034,7 +1134,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 373,
+      "line": 418,
       "name": "plan_trace_metamorphic_tests",
       "signature": "pub mod plan_trace_metamorphic_tests",
       "stability": "test-internals"
@@ -1044,7 +1144,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "module",
-      "line": 223,
+      "line": 250,
       "name": "prelude",
       "signature": "pub mod prelude",
       "stability": "preview"
@@ -1056,20 +1156,21 @@
         "proc-macros"
       ],
       "kind": "module",
-      "line": 535,
+      "line": 595,
       "name": "proc_macros",
       "signature": "pub mod proc_macros",
       "stability": "feature-gated"
     },
     {
-      "cfg": "#[cfg(all( not(target_arch = \"wasm32\"), any(not(feature = \"slim-runtime-profile\"), feature = \"process\") ))]",
+      "cfg": "#[cfg(all( not(target_arch = \"wasm32\"), feature = \"native-runtime\", any(not(feature = \"slim-runtime-profile\"), feature = \"process\") ))]",
       "doc": "Native process lifecycle surfaces.",
       "feature_flags": [
+        "native-runtime",
         "process",
         "slim-runtime-profile"
       ],
       "kind": "module",
-      "line": 286,
+      "line": 328,
       "name": "process",
       "signature": "pub mod process",
       "stability": "feature-gated"
@@ -1082,7 +1183,7 @@
         "serialization-golden-harnesses"
       ],
       "kind": "module",
-      "line": 381,
+      "line": 426,
       "name": "protocol_serialization_golden_tests",
       "signature": "pub mod protocol_serialization_golden_tests",
       "stability": "test-internals"
@@ -1094,7 +1195,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 383,
+      "line": 428,
       "name": "public_api_golden_tests",
       "signature": "pub mod public_api_golden_tests",
       "stability": "test-internals"
@@ -1104,7 +1205,7 @@
       "doc": "RaptorQ encoding, decoding, repair, and proof surfaces.",
       "feature_flags": [],
       "kind": "module",
-      "line": 224,
+      "line": 251,
       "name": "raptorq",
       "signature": "pub mod raptorq",
       "stability": "core"
@@ -1116,7 +1217,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 385,
+      "line": 430,
       "name": "raptorq_deep_dive_metamorphic_tests",
       "signature": "pub mod raptorq_deep_dive_metamorphic_tests",
       "stability": "test-internals"
@@ -1128,7 +1229,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 387,
+      "line": 432,
       "name": "raptorq_rfc6330_conformance_tests",
       "signature": "pub mod raptorq_rfc6330_conformance_tests",
       "stability": "test-internals"
@@ -1140,7 +1241,7 @@
         "channel-mpsc-select-e2e"
       ],
       "kind": "module",
-      "line": 389,
+      "line": 434,
       "name": "real_channel_mpsc_combinator_select_integration_e2e_tests",
       "signature": "pub mod real_channel_mpsc_combinator_select_integration_e2e_tests",
       "stability": "feature-gated"
@@ -1152,7 +1253,7 @@
         "cross-subsystem-recovery-e2e"
       ],
       "kind": "module",
-      "line": 391,
+      "line": 436,
       "name": "real_cross_subsystem_recovery_e2e_tests",
       "signature": "pub mod real_cross_subsystem_recovery_e2e_tests",
       "stability": "test-internals"
@@ -1164,7 +1265,7 @@
         "real-service-e2e"
       ],
       "kind": "module",
-      "line": 393,
+      "line": 438,
       "name": "real_e2e_hardening_consolidation",
       "signature": "pub mod real_e2e_hardening_consolidation",
       "stability": "test-internals"
@@ -1176,7 +1277,7 @@
         "h3-websocket-e2e"
       ],
       "kind": "module",
-      "line": 395,
+      "line": 440,
       "name": "real_http_h3_server_websocket_upgrade_e2e_tests",
       "signature": "pub mod real_http_h3_server_websocket_upgrade_e2e_tests",
       "stability": "test-internals"
@@ -1188,7 +1289,7 @@
         "obligation-cleanup-e2e"
       ],
       "kind": "module",
-      "line": 397,
+      "line": 442,
       "name": "real_obligation_leak_check_e2e_tests",
       "signature": "pub mod real_obligation_leak_check_e2e_tests",
       "stability": "feature-gated"
@@ -1200,7 +1301,7 @@
         "raptorq-roundtrip-e2e"
       ],
       "kind": "module",
-      "line": 399,
+      "line": 444,
       "name": "real_raptorq_roundtrip_deterministic_seed_integration_e2e_tests",
       "signature": "pub mod real_raptorq_roundtrip_deterministic_seed_integration_e2e_tests",
       "stability": "test-internals"
@@ -1210,27 +1311,29 @@
       "doc": "",
       "feature_flags": [],
       "kind": "module",
-      "line": 225,
+      "line": 252,
       "name": "record",
       "signature": "pub mod record",
       "stability": "preview"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "module",
-      "line": 226,
+      "line": 254,
       "name": "remote",
       "signature": "pub mod remote",
-      "stability": "preview"
+      "stability": "feature-gated"
     },
     {
       "cfg": null,
       "doc": "Runtime builders, handles, scheduler state, and region lifecycle surfaces.",
       "feature_flags": [],
       "kind": "module",
-      "line": 237,
+      "line": 265,
       "name": "runtime",
       "signature": "pub mod runtime",
       "stability": "core"
@@ -1242,7 +1345,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 401,
+      "line": 446,
       "name": "runtime_state_machine_conformance_tests",
       "signature": "pub mod runtime_state_machine_conformance_tests",
       "stability": "test-internals"
@@ -1254,30 +1357,33 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 403,
+      "line": 448,
       "name": "scheduler_priority_conformance_tests",
       "signature": "pub mod scheduler_priority_conformance_tests",
       "stability": "test-internals"
     },
     {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "module",
-      "line": 238,
-      "name": "security",
-      "signature": "pub mod security",
-      "stability": "preview"
-    },
-    {
-      "cfg": "#[cfg(any(not(feature = \"slim-runtime-profile\"), feature = \"service-protocols\"))]",
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
       "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "module",
+      "line": 267,
+      "name": "security",
+      "signature": "pub mod security",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(all( feature = \"full-runtime\", any(not(feature = \"slim-runtime-profile\"), feature = \"service-protocols\") ))]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime",
         "service-protocols",
         "slim-runtime-profile"
       ],
       "kind": "module",
-      "line": 289,
+      "line": 334,
       "name": "server",
       "signature": "pub mod server",
       "stability": "feature-gated"
@@ -1289,20 +1395,22 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 405,
+      "line": 450,
       "name": "server_session_evidence_epoch_spork_metamorphic_tests",
       "signature": "pub mod server_session_evidence_epoch_spork_metamorphic_tests",
       "stability": "test-internals"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "Service and layer traits for middleware-style composition.",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "module",
-      "line": 239,
+      "line": 269,
       "name": "service",
       "signature": "pub mod service",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
@@ -1311,60 +1419,68 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 407,
+      "line": 452,
       "name": "service_layer_conformance_tests",
       "signature": "pub mod service_layer_conformance_tests",
       "stability": "test-internals"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "module",
-      "line": 240,
+      "line": 271,
       "name": "session",
       "signature": "pub mod session",
-      "stability": "preview"
+      "stability": "feature-gated"
     },
     {
-      "cfg": "#[cfg(not(target_arch = \"wasm32\"))]",
+      "cfg": "#[cfg(all(feature = \"full-runtime\", not(target_arch = \"wasm32\")))]",
       "doc": "Native signal handling surfaces.",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "module",
-      "line": 291,
+      "line": 336,
       "name": "signal",
       "signature": "pub mod signal",
-      "stability": "native-only"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "Supervised application topology, deterministic process-group models, and app harness surfaces.",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "module",
-      "line": 241,
+      "line": 273,
       "name": "spork",
       "signature": "pub mod spork",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
       "cfg": null,
       "doc": "",
       "feature_flags": [],
       "kind": "module",
-      "line": 242,
+      "line": 274,
       "name": "stream",
       "signature": "pub mod stream",
       "stability": "core"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "module",
-      "line": 243,
+      "line": 276,
       "name": "supervision",
       "signature": "pub mod supervision",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
@@ -1373,7 +1489,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 409,
+      "line": 454,
       "name": "supervision_genserver_actor_io_fs_metamorphic_tests",
       "signature": "pub mod supervision_genserver_actor_io_fs_metamorphic_tests",
       "stability": "test-internals"
@@ -1383,7 +1499,7 @@
       "doc": "Cancel-aware mutex, rwlock, semaphore, pool, barrier, and once-cell primitives.",
       "feature_flags": [],
       "kind": "module",
-      "line": 244,
+      "line": 277,
       "name": "sync",
       "signature": "pub mod sync",
       "stability": "core"
@@ -1395,7 +1511,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 411,
+      "line": 456,
       "name": "sync_primitives_conformance_tests",
       "signature": "pub mod sync_primitives_conformance_tests",
       "stability": "test-internals"
@@ -1407,7 +1523,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 413,
+      "line": 458,
       "name": "sync_scheduler_metamorphic_tests",
       "signature": "pub mod sync_scheduler_metamorphic_tests",
       "stability": "test-internals"
@@ -1419,7 +1535,7 @@
         "test-internals"
       ],
       "kind": "module",
-      "line": 415,
+      "line": 460,
       "name": "test_logging",
       "signature": "pub mod test_logging",
       "stability": "test-internals"
@@ -1431,7 +1547,7 @@
         "test-internals"
       ],
       "kind": "module",
-      "line": 417,
+      "line": 462,
       "name": "test_ndjson",
       "signature": "pub mod test_ndjson",
       "stability": "test-internals"
@@ -1443,7 +1559,7 @@
         "test-internals"
       ],
       "kind": "module",
-      "line": 419,
+      "line": 464,
       "name": "test_utils",
       "signature": "pub mod test_utils",
       "stability": "test-internals"
@@ -1453,7 +1569,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "module",
-      "line": 245,
+      "line": 278,
       "name": "time",
       "signature": "pub mod time",
       "stability": "core"
@@ -1465,20 +1581,22 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 421,
+      "line": 466,
       "name": "timer_wheel_conformance_tests",
       "signature": "pub mod timer_wheel_conformance_tests",
       "stability": "test-internals"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "module",
-      "line": 265,
+      "line": 303,
       "name": "tls",
       "signature": "pub mod tls",
-      "stability": "preview"
+      "stability": "feature-gated"
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
@@ -1487,7 +1605,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 423,
+      "line": 468,
       "name": "tls_test_helpers_comprehensive_tests",
       "signature": "pub mod tls_test_helpers_comprehensive_tests",
       "stability": "test-internals"
@@ -1497,7 +1615,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "module",
-      "line": 246,
+      "line": 279,
       "name": "trace",
       "signature": "pub mod trace",
       "stability": "core"
@@ -1509,7 +1627,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 425,
+      "line": 470,
       "name": "trace_causality_conformance_tests",
       "signature": "pub mod trace_causality_conformance_tests",
       "stability": "test-internals"
@@ -1519,27 +1637,29 @@
       "doc": "",
       "feature_flags": [],
       "kind": "module",
-      "line": 247,
+      "line": 280,
       "name": "tracing_compat",
       "signature": "pub mod tracing_compat",
       "stability": "preview"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "module",
-      "line": 248,
+      "line": 282,
       "name": "transport",
       "signature": "pub mod transport",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
       "cfg": null,
       "doc": "",
       "feature_flags": [],
       "kind": "module",
-      "line": 249,
+      "line": 283,
       "name": "types",
       "signature": "pub mod types",
       "stability": "core"
@@ -1549,20 +1669,21 @@
       "doc": "",
       "feature_flags": [],
       "kind": "module",
-      "line": 250,
+      "line": 284,
       "name": "util",
       "signature": "pub mod util",
       "stability": "preview"
     },
     {
-      "cfg": "#[cfg(any(not(feature = \"slim-runtime-profile\"), feature = \"service-protocols\"))]",
+      "cfg": "#[cfg(all( feature = \"full-runtime\", any(not(feature = \"slim-runtime-profile\"), feature = \"service-protocols\") ))]",
       "doc": "Router, extractors, handlers, and request-region web surfaces.",
       "feature_flags": [
+        "full-runtime",
         "service-protocols",
         "slim-runtime-profile"
       ],
       "kind": "module",
-      "line": 252,
+      "line": 289,
       "name": "web",
       "signature": "pub mod web",
       "stability": "feature-gated"
@@ -1574,7 +1695,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 427,
+      "line": 472,
       "name": "web_protocol_conformance_tests",
       "signature": "pub mod web_protocol_conformance_tests",
       "stability": "test-internals"
@@ -1586,7 +1707,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 429,
+      "line": 474,
       "name": "web_tls_codec_raptorq_metamorphic_tests",
       "signature": "pub mod web_tls_codec_raptorq_metamorphic_tests",
       "stability": "test-internals"
@@ -1594,14 +1715,16 @@
   ],
   "root_exports": [
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "module",
-      "line": 181,
+      "line": 186,
       "name": "actor",
       "signature": "pub mod actor",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
@@ -1610,50 +1733,58 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 295,
+      "line": 340,
       "name": "actor_genserver_monitor_evidence_link_process_metamorphic_tests",
       "signature": "pub mod actor_genserver_monitor_evidence_link_process_metamorphic_tests",
       "stability": "test-internals"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "module",
-      "line": 182,
+      "line": 188,
       "name": "adapter_certification",
       "signature": "pub mod adapter_certification",
-      "stability": "preview"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "module",
-      "line": 183,
+      "line": 190,
       "name": "agent_swarm",
       "signature": "pub mod agent_swarm",
-      "stability": "preview"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "module",
-      "line": 184,
+      "line": 192,
       "name": "app",
       "signature": "pub mod app",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": "#[cfg(not(target_arch = \"wasm32\"))]",
+      "cfg": "#[cfg(all(feature = \"full-runtime\", not(target_arch = \"wasm32\")))]",
       "doc": "Native ATP object-transfer and dogfood workflow surfaces.",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "module",
-      "line": 186,
+      "line": 194,
       "name": "atp",
       "signature": "pub mod atp",
-      "stability": "native-only"
+      "stability": "feature-gated"
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
@@ -1662,27 +1793,29 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 297,
+      "line": 342,
       "name": "atp_timing_security_conformance_tests",
       "signature": "pub mod atp_timing_security_conformance_tests",
       "stability": "test-internals"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "module",
-      "line": 187,
+      "line": 196,
       "name": "audit",
       "signature": "pub mod audit",
-      "stability": "preview"
+      "stability": "feature-gated"
     },
     {
       "cfg": null,
       "doc": "",
       "feature_flags": [],
       "kind": "module",
-      "line": 188,
+      "line": 197,
       "name": "bytes",
       "signature": "pub mod bytes",
       "stability": "core"
@@ -1694,7 +1827,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 299,
+      "line": 344,
       "name": "bytes_io_time_metamorphic_tests",
       "signature": "pub mod bytes_io_time_metamorphic_tests",
       "stability": "test-internals"
@@ -1704,7 +1837,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "module",
-      "line": 189,
+      "line": 198,
       "name": "cancel",
       "signature": "pub mod cancel",
       "stability": "core"
@@ -1716,7 +1849,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 301,
+      "line": 346,
       "name": "cancel_cx_runtime_channel_metamorphic_tests",
       "signature": "pub mod cancel_cx_runtime_channel_metamorphic_tests",
       "stability": "test-internals"
@@ -1726,7 +1859,7 @@
       "doc": "Cancel-correct channel primitives, including MPSC, oneshot, broadcast, and watch.",
       "feature_flags": [],
       "kind": "module",
-      "line": 190,
+      "line": 199,
       "name": "channel",
       "signature": "pub mod channel",
       "stability": "core"
@@ -1738,7 +1871,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 303,
+      "line": 348,
       "name": "channel_ordering_conformance_tests",
       "signature": "pub mod channel_ordering_conformance_tests",
       "stability": "test-internals"
@@ -1750,7 +1883,7 @@
         "cli"
       ],
       "kind": "module",
-      "line": 260,
+      "line": 297,
       "name": "cli",
       "signature": "pub mod cli",
       "stability": "feature-gated"
@@ -1762,27 +1895,29 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 305,
+      "line": 350,
       "name": "cli_metamorphic_tests",
       "signature": "pub mod cli_metamorphic_tests",
       "stability": "test-internals"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "module",
-      "line": 191,
+      "line": 201,
       "name": "codec",
       "signature": "pub mod codec",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
       "cfg": null,
       "doc": "",
       "feature_flags": [],
       "kind": "module",
-      "line": 192,
+      "line": 202,
       "name": "combinator",
       "signature": "pub mod combinator",
       "stability": "core"
@@ -1794,7 +1929,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 307,
+      "line": 352,
       "name": "combinator_family_conformance_tests",
       "signature": "pub mod combinator_family_conformance_tests",
       "stability": "test-internals"
@@ -1806,9 +1941,33 @@
         "zstd"
       ],
       "kind": "module",
-      "line": 262,
+      "line": 299,
       "name": "compression",
       "signature": "pub mod compression",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "module",
+      "line": 204,
+      "name": "config",
+      "signature": "pub mod config",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "module",
+      "line": 206,
+      "name": "conformance",
+      "signature": "pub mod conformance",
       "stability": "feature-gated"
     },
     {
@@ -1816,27 +1975,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "module",
-      "line": 193,
-      "name": "config",
-      "signature": "pub mod config",
-      "stability": "core"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "module",
-      "line": 194,
-      "name": "conformance",
-      "signature": "pub mod conformance",
-      "stability": "preview"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "module",
-      "line": 196,
+      "line": 209,
       "name": "console",
       "signature": "pub mod console",
       "stability": "preview"
@@ -1846,7 +1985,7 @@
       "doc": "Capability context and structured concurrency scope APIs.",
       "feature_flags": [],
       "kind": "module",
-      "line": 197,
+      "line": 210,
       "name": "cx",
       "signature": "pub mod cx",
       "stability": "core"
@@ -1858,7 +1997,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 309,
+      "line": 354,
       "name": "cx_obligation_trace_metamorphic_tests",
       "signature": "pub mod cx_obligation_trace_metamorphic_tests",
       "stability": "test-internals"
@@ -1870,7 +2009,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 311,
+      "line": 356,
       "name": "cx_scheduler_remote_metamorphic_tests",
       "signature": "pub mod cx_scheduler_remote_metamorphic_tests",
       "stability": "test-internals"
@@ -1884,7 +2023,7 @@
         "sqlite"
       ],
       "kind": "module",
-      "line": 264,
+      "line": 301,
       "name": "database",
       "signature": "pub mod database",
       "stability": "feature-gated"
@@ -1896,7 +2035,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 313,
+      "line": 358,
       "name": "database_grpc_metamorphic_tests",
       "signature": "pub mod database_grpc_metamorphic_tests",
       "stability": "test-internals"
@@ -1908,7 +2047,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 315,
+      "line": 360,
       "name": "database_pool_transaction_metamorphic_tests",
       "signature": "pub mod database_pool_transaction_metamorphic_tests",
       "stability": "test-internals"
@@ -1920,20 +2059,22 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 317,
+      "line": 362,
       "name": "database_primitives_conformance_tests",
       "signature": "pub mod database_primitives_conformance_tests",
       "stability": "test-internals"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "module",
-      "line": 198,
+      "line": 212,
       "name": "decoding",
       "signature": "pub mod decoding",
-      "stability": "preview"
+      "stability": "feature-gated"
     },
     {
       "cfg": "#[cfg(feature = \"desktop-runtime-profile\")]",
@@ -1942,7 +2083,7 @@
         "desktop-runtime-profile"
       ],
       "kind": "module",
-      "line": 201,
+      "line": 215,
       "name": "desktop_profile",
       "signature": "pub mod desktop_profile",
       "stability": "feature-gated"
@@ -1954,7 +2095,7 @@
         "desktop-runtime-profile"
       ],
       "kind": "module",
-      "line": 204,
+      "line": 218,
       "name": "desktop_samples",
       "signature": "pub mod desktop_samples",
       "stability": "feature-gated"
@@ -1966,20 +2107,22 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 319,
+      "line": 364,
       "name": "deterministic_state_golden_tests",
       "signature": "pub mod deterministic_state_golden_tests",
       "stability": "test-internals"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "module",
-      "line": 205,
+      "line": 220,
       "name": "distributed",
       "signature": "pub mod distributed",
-      "stability": "preview"
+      "stability": "feature-gated"
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
@@ -1988,7 +2131,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 321,
+      "line": 366,
       "name": "distributed_obligation_metamorphic_tests",
       "signature": "pub mod distributed_obligation_metamorphic_tests",
       "stability": "test-internals"
@@ -2000,7 +2143,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 323,
+      "line": 368,
       "name": "distributed_primitives_conformance_tests",
       "signature": "pub mod distributed_primitives_conformance_tests",
       "stability": "test-internals"
@@ -2012,7 +2155,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 325,
+      "line": 370,
       "name": "distributed_security_codec_conformance_tests",
       "signature": "pub mod distributed_security_codec_conformance_tests",
       "stability": "test-internals"
@@ -2024,27 +2167,29 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 327,
+      "line": 372,
       "name": "distributed_service_messaging_metamorphic_tests",
       "signature": "pub mod distributed_service_messaging_metamorphic_tests",
       "stability": "test-internals"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "module",
-      "line": 206,
+      "line": 222,
       "name": "encoding",
       "signature": "pub mod encoding",
-      "stability": "preview"
+      "stability": "feature-gated"
     },
     {
       "cfg": null,
       "doc": "",
       "feature_flags": [],
       "kind": "module",
-      "line": 207,
+      "line": 223,
       "name": "epoch",
       "signature": "pub mod epoch",
       "stability": "preview"
@@ -2054,7 +2199,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "module",
-      "line": 208,
+      "line": 224,
       "name": "error",
       "signature": "pub mod error",
       "stability": "core"
@@ -2066,40 +2211,46 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 329,
+      "line": 374,
       "name": "error_message_golden_tests",
       "signature": "pub mod error_message_golden_tests",
       "stability": "test-internals"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "module",
-      "line": 209,
+      "line": 226,
       "name": "evidence",
       "signature": "pub mod evidence",
-      "stability": "preview"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "module",
-      "line": 210,
+      "line": 228,
       "name": "evidence_sink",
       "signature": "pub mod evidence_sink",
-      "stability": "preview"
+      "stability": "feature-gated"
     },
     {
-      "cfg": "#[cfg(not(target_arch = \"wasm32\"))]",
+      "cfg": "#[cfg(all(feature = \"full-runtime\", not(target_arch = \"wasm32\")))]",
       "doc": "Native filesystem surfaces.",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "module",
-      "line": 273,
+      "line": 311,
       "name": "fs",
       "signature": "pub mod fs",
-      "stability": "native-only"
+      "stability": "feature-gated"
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
@@ -2108,7 +2259,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 331,
+      "line": 376,
       "name": "fs_config_metamorphic_tests",
       "signature": "pub mod fs_config_metamorphic_tests",
       "stability": "test-internals"
@@ -2120,7 +2271,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 333,
+      "line": 378,
       "name": "fs_protocol_conformance_tests",
       "signature": "pub mod fs_protocol_conformance_tests",
       "stability": "test-internals"
@@ -2130,20 +2281,22 @@
       "doc": "",
       "feature_flags": [],
       "kind": "module",
-      "line": 234,
+      "line": 262,
       "name": "future",
       "signature": "pub mod future",
       "stability": "preview"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "module",
-      "line": 211,
+      "line": 230,
       "name": "gen_server",
       "signature": "pub mod gen_server",
-      "stability": "preview"
+      "stability": "feature-gated"
     },
     {
       "cfg": "#[cfg(all( test, any( feature = \"legacy-internal-test-harnesses\", feature = \"serialization-golden-harnesses\" ) ))]",
@@ -2153,20 +2306,21 @@
         "serialization-golden-harnesses"
       ],
       "kind": "module",
-      "line": 341,
+      "line": 386,
       "name": "golden_artifacts_tests",
       "signature": "pub mod golden_artifacts_tests",
       "stability": "test-internals"
     },
     {
-      "cfg": "#[cfg(any(not(feature = \"slim-runtime-profile\"), feature = \"service-protocols\"))]",
+      "cfg": "#[cfg(all( feature = \"full-runtime\", any(not(feature = \"slim-runtime-profile\"), feature = \"service-protocols\") ))]",
       "doc": "Native gRPC client/server surfaces.",
       "feature_flags": [
+        "full-runtime",
         "service-protocols",
         "slim-runtime-profile"
       ],
       "kind": "module",
-      "line": 276,
+      "line": 317,
       "name": "grpc",
       "signature": "pub mod grpc",
       "stability": "feature-gated"
@@ -2178,20 +2332,21 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 343,
+      "line": 388,
       "name": "grpc_protocol_conformance_tests",
       "signature": "pub mod grpc_protocol_conformance_tests",
       "stability": "test-internals"
     },
     {
-      "cfg": "#[cfg(any(not(feature = \"slim-runtime-profile\"), feature = \"service-protocols\"))]",
+      "cfg": "#[cfg(all( feature = \"full-runtime\", any(not(feature = \"slim-runtime-profile\"), feature = \"service-protocols\") ))]",
       "doc": "Native HTTP protocol and client/server surfaces.",
       "feature_flags": [
+        "full-runtime",
         "service-protocols",
         "slim-runtime-profile"
       ],
       "kind": "module",
-      "line": 213,
+      "line": 235,
       "name": "http",
       "signature": "pub mod http",
       "stability": "feature-gated"
@@ -2203,7 +2358,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 345,
+      "line": 390,
       "name": "http_grpc_protocol_metamorphic_tests",
       "signature": "pub mod http_grpc_protocol_metamorphic_tests",
       "stability": "test-internals"
@@ -2213,7 +2368,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "module",
-      "line": 214,
+      "line": 236,
       "name": "io",
       "signature": "pub mod io",
       "stability": "core"
@@ -2225,20 +2380,22 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 347,
+      "line": 392,
       "name": "io_bytes_time_conformance_tests",
       "signature": "pub mod io_bytes_time_conformance_tests",
       "stability": "test-internals"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "Deterministic lab runtime, virtual time, scenario runner, replay, and oracles.",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "module",
-      "line": 215,
+      "line": 238,
       "name": "lab",
       "signature": "pub mod lab",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
@@ -2247,7 +2404,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 349,
+      "line": 394,
       "name": "lab_determinism_conformance_tests",
       "signature": "pub mod lab_determinism_conformance_tests",
       "stability": "test-internals"
@@ -2259,30 +2416,34 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 351,
+      "line": 396,
       "name": "lab_trace_observability_security_metamorphic_tests",
       "signature": "pub mod lab_trace_observability_security_metamorphic_tests",
       "stability": "test-internals"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "module",
-      "line": 216,
+      "line": 240,
       "name": "link",
       "signature": "pub mod link",
-      "stability": "preview"
+      "stability": "feature-gated"
     },
     {
-      "cfg": "#[cfg(not(target_arch = \"wasm32\"))]",
+      "cfg": "#[cfg(all(feature = \"full-runtime\", not(target_arch = \"wasm32\")))]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "module",
-      "line": 278,
+      "line": 319,
       "name": "messaging",
       "signature": "pub mod messaging",
-      "stability": "native-only"
+      "stability": "feature-gated"
     },
     {
       "cfg": "#[cfg(all( test, any( feature = \"legacy-internal-test-harnesses\", feature = \"serialization-golden-harnesses\" ) ))]",
@@ -2292,7 +2453,7 @@
         "serialization-golden-harnesses"
       ],
       "kind": "module",
-      "line": 359,
+      "line": 404,
       "name": "messaging_primitives_conformance_tests",
       "signature": "pub mod messaging_primitives_conformance_tests",
       "stability": "test-internals"
@@ -2304,40 +2465,44 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 361,
+      "line": 406,
       "name": "messaging_scheduler_deep_metamorphic_tests",
       "signature": "pub mod messaging_scheduler_deep_metamorphic_tests",
       "stability": "test-internals"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "module",
-      "line": 217,
+      "line": 242,
       "name": "migration",
       "signature": "pub mod migration",
-      "stability": "preview"
+      "stability": "feature-gated"
     },
     {
       "cfg": null,
       "doc": "",
       "feature_flags": [],
       "kind": "module",
-      "line": 218,
+      "line": 243,
       "name": "monitor",
       "signature": "pub mod monitor",
       "stability": "preview"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(any(target_arch = \"wasm32\", feature = \"native-runtime\"))]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "native-runtime"
+      ],
       "kind": "module",
-      "line": 219,
+      "line": 245,
       "name": "net",
       "signature": "pub mod net",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
@@ -2346,7 +2511,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 363,
+      "line": 408,
       "name": "net_cli_audit_conformance_tests",
       "signature": "pub mod net_cli_audit_conformance_tests",
       "stability": "test-internals"
@@ -2358,7 +2523,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 365,
+      "line": 410,
       "name": "net_http_metamorphic_tests",
       "signature": "pub mod net_http_metamorphic_tests",
       "stability": "test-internals"
@@ -2368,7 +2533,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "module",
-      "line": 220,
+      "line": 246,
       "name": "obligation",
       "signature": "pub mod obligation",
       "stability": "core"
@@ -2380,7 +2545,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 367,
+      "line": 412,
       "name": "obligation_choreography_record_metamorphic_tests",
       "signature": "pub mod obligation_choreography_record_metamorphic_tests",
       "stability": "test-internals"
@@ -2392,7 +2557,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 369,
+      "line": 414,
       "name": "obligation_combinator_metamorphic_tests",
       "signature": "pub mod obligation_combinator_metamorphic_tests",
       "stability": "test-internals"
@@ -2404,7 +2569,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 371,
+      "line": 416,
       "name": "obligation_leak_conformance_tests",
       "signature": "pub mod obligation_leak_conformance_tests",
       "stability": "test-internals"
@@ -2414,20 +2579,22 @@
       "doc": "",
       "feature_flags": [],
       "kind": "module",
-      "line": 221,
+      "line": 247,
       "name": "observability",
       "signature": "pub mod observability",
       "stability": "core"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "module",
-      "line": 222,
+      "line": 249,
       "name": "plan",
       "signature": "pub mod plan",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
@@ -2436,7 +2603,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 373,
+      "line": 418,
       "name": "plan_trace_metamorphic_tests",
       "signature": "pub mod plan_trace_metamorphic_tests",
       "stability": "test-internals"
@@ -2446,7 +2613,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "module",
-      "line": 223,
+      "line": 250,
       "name": "prelude",
       "signature": "pub mod prelude",
       "stability": "preview"
@@ -2458,20 +2625,21 @@
         "proc-macros"
       ],
       "kind": "module",
-      "line": 535,
+      "line": 595,
       "name": "proc_macros",
       "signature": "pub mod proc_macros",
       "stability": "feature-gated"
     },
     {
-      "cfg": "#[cfg(all( not(target_arch = \"wasm32\"), any(not(feature = \"slim-runtime-profile\"), feature = \"process\") ))]",
+      "cfg": "#[cfg(all( not(target_arch = \"wasm32\"), feature = \"native-runtime\", any(not(feature = \"slim-runtime-profile\"), feature = \"process\") ))]",
       "doc": "Native process lifecycle surfaces.",
       "feature_flags": [
+        "native-runtime",
         "process",
         "slim-runtime-profile"
       ],
       "kind": "module",
-      "line": 286,
+      "line": 328,
       "name": "process",
       "signature": "pub mod process",
       "stability": "feature-gated"
@@ -2484,7 +2652,7 @@
         "serialization-golden-harnesses"
       ],
       "kind": "module",
-      "line": 381,
+      "line": 426,
       "name": "protocol_serialization_golden_tests",
       "signature": "pub mod protocol_serialization_golden_tests",
       "stability": "test-internals"
@@ -2496,7 +2664,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 383,
+      "line": 428,
       "name": "public_api_golden_tests",
       "signature": "pub mod public_api_golden_tests",
       "stability": "test-internals"
@@ -2506,7 +2674,7 @@
       "doc": "RaptorQ encoding, decoding, repair, and proof surfaces.",
       "feature_flags": [],
       "kind": "module",
-      "line": 224,
+      "line": 251,
       "name": "raptorq",
       "signature": "pub mod raptorq",
       "stability": "core"
@@ -2518,7 +2686,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 385,
+      "line": 430,
       "name": "raptorq_deep_dive_metamorphic_tests",
       "signature": "pub mod raptorq_deep_dive_metamorphic_tests",
       "stability": "test-internals"
@@ -2530,7 +2698,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 387,
+      "line": 432,
       "name": "raptorq_rfc6330_conformance_tests",
       "signature": "pub mod raptorq_rfc6330_conformance_tests",
       "stability": "test-internals"
@@ -2542,7 +2710,7 @@
         "channel-mpsc-select-e2e"
       ],
       "kind": "module",
-      "line": 389,
+      "line": 434,
       "name": "real_channel_mpsc_combinator_select_integration_e2e_tests",
       "signature": "pub mod real_channel_mpsc_combinator_select_integration_e2e_tests",
       "stability": "feature-gated"
@@ -2554,7 +2722,7 @@
         "cross-subsystem-recovery-e2e"
       ],
       "kind": "module",
-      "line": 391,
+      "line": 436,
       "name": "real_cross_subsystem_recovery_e2e_tests",
       "signature": "pub mod real_cross_subsystem_recovery_e2e_tests",
       "stability": "test-internals"
@@ -2566,7 +2734,7 @@
         "real-service-e2e"
       ],
       "kind": "module",
-      "line": 393,
+      "line": 438,
       "name": "real_e2e_hardening_consolidation",
       "signature": "pub mod real_e2e_hardening_consolidation",
       "stability": "test-internals"
@@ -2578,7 +2746,7 @@
         "h3-websocket-e2e"
       ],
       "kind": "module",
-      "line": 395,
+      "line": 440,
       "name": "real_http_h3_server_websocket_upgrade_e2e_tests",
       "signature": "pub mod real_http_h3_server_websocket_upgrade_e2e_tests",
       "stability": "test-internals"
@@ -2590,7 +2758,7 @@
         "obligation-cleanup-e2e"
       ],
       "kind": "module",
-      "line": 397,
+      "line": 442,
       "name": "real_obligation_leak_check_e2e_tests",
       "signature": "pub mod real_obligation_leak_check_e2e_tests",
       "stability": "feature-gated"
@@ -2602,7 +2770,7 @@
         "raptorq-roundtrip-e2e"
       ],
       "kind": "module",
-      "line": 399,
+      "line": 444,
       "name": "real_raptorq_roundtrip_deterministic_seed_integration_e2e_tests",
       "signature": "pub mod real_raptorq_roundtrip_deterministic_seed_integration_e2e_tests",
       "stability": "test-internals"
@@ -2612,27 +2780,29 @@
       "doc": "",
       "feature_flags": [],
       "kind": "module",
-      "line": 225,
+      "line": 252,
       "name": "record",
       "signature": "pub mod record",
       "stability": "preview"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "module",
-      "line": 226,
+      "line": 254,
       "name": "remote",
       "signature": "pub mod remote",
-      "stability": "preview"
+      "stability": "feature-gated"
     },
     {
       "cfg": null,
       "doc": "Runtime builders, handles, scheduler state, and region lifecycle surfaces.",
       "feature_flags": [],
       "kind": "module",
-      "line": 237,
+      "line": 265,
       "name": "runtime",
       "signature": "pub mod runtime",
       "stability": "core"
@@ -2644,7 +2814,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 401,
+      "line": 446,
       "name": "runtime_state_machine_conformance_tests",
       "signature": "pub mod runtime_state_machine_conformance_tests",
       "stability": "test-internals"
@@ -2656,30 +2826,33 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 403,
+      "line": 448,
       "name": "scheduler_priority_conformance_tests",
       "signature": "pub mod scheduler_priority_conformance_tests",
       "stability": "test-internals"
     },
     {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "module",
-      "line": 238,
-      "name": "security",
-      "signature": "pub mod security",
-      "stability": "preview"
-    },
-    {
-      "cfg": "#[cfg(any(not(feature = \"slim-runtime-profile\"), feature = \"service-protocols\"))]",
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
       "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "module",
+      "line": 267,
+      "name": "security",
+      "signature": "pub mod security",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(all( feature = \"full-runtime\", any(not(feature = \"slim-runtime-profile\"), feature = \"service-protocols\") ))]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime",
         "service-protocols",
         "slim-runtime-profile"
       ],
       "kind": "module",
-      "line": 289,
+      "line": 334,
       "name": "server",
       "signature": "pub mod server",
       "stability": "feature-gated"
@@ -2691,20 +2864,22 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 405,
+      "line": 450,
       "name": "server_session_evidence_epoch_spork_metamorphic_tests",
       "signature": "pub mod server_session_evidence_epoch_spork_metamorphic_tests",
       "stability": "test-internals"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "Service and layer traits for middleware-style composition.",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "module",
-      "line": 239,
+      "line": 269,
       "name": "service",
       "signature": "pub mod service",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
@@ -2713,60 +2888,68 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 407,
+      "line": 452,
       "name": "service_layer_conformance_tests",
       "signature": "pub mod service_layer_conformance_tests",
       "stability": "test-internals"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "module",
-      "line": 240,
+      "line": 271,
       "name": "session",
       "signature": "pub mod session",
-      "stability": "preview"
+      "stability": "feature-gated"
     },
     {
-      "cfg": "#[cfg(not(target_arch = \"wasm32\"))]",
+      "cfg": "#[cfg(all(feature = \"full-runtime\", not(target_arch = \"wasm32\")))]",
       "doc": "Native signal handling surfaces.",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "module",
-      "line": 291,
+      "line": 336,
       "name": "signal",
       "signature": "pub mod signal",
-      "stability": "native-only"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "Supervised application topology, deterministic process-group models, and app harness surfaces.",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "module",
-      "line": 241,
+      "line": 273,
       "name": "spork",
       "signature": "pub mod spork",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
       "cfg": null,
       "doc": "",
       "feature_flags": [],
       "kind": "module",
-      "line": 242,
+      "line": 274,
       "name": "stream",
       "signature": "pub mod stream",
       "stability": "core"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "module",
-      "line": 243,
+      "line": 276,
       "name": "supervision",
       "signature": "pub mod supervision",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
@@ -2775,7 +2958,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 409,
+      "line": 454,
       "name": "supervision_genserver_actor_io_fs_metamorphic_tests",
       "signature": "pub mod supervision_genserver_actor_io_fs_metamorphic_tests",
       "stability": "test-internals"
@@ -2785,7 +2968,7 @@
       "doc": "Cancel-aware mutex, rwlock, semaphore, pool, barrier, and once-cell primitives.",
       "feature_flags": [],
       "kind": "module",
-      "line": 244,
+      "line": 277,
       "name": "sync",
       "signature": "pub mod sync",
       "stability": "core"
@@ -2797,7 +2980,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 411,
+      "line": 456,
       "name": "sync_primitives_conformance_tests",
       "signature": "pub mod sync_primitives_conformance_tests",
       "stability": "test-internals"
@@ -2809,7 +2992,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 413,
+      "line": 458,
       "name": "sync_scheduler_metamorphic_tests",
       "signature": "pub mod sync_scheduler_metamorphic_tests",
       "stability": "test-internals"
@@ -2821,7 +3004,7 @@
         "test-internals"
       ],
       "kind": "module",
-      "line": 415,
+      "line": 460,
       "name": "test_logging",
       "signature": "pub mod test_logging",
       "stability": "test-internals"
@@ -2833,7 +3016,7 @@
         "test-internals"
       ],
       "kind": "module",
-      "line": 417,
+      "line": 462,
       "name": "test_ndjson",
       "signature": "pub mod test_ndjson",
       "stability": "test-internals"
@@ -2845,7 +3028,7 @@
         "test-internals"
       ],
       "kind": "module",
-      "line": 419,
+      "line": 464,
       "name": "test_utils",
       "signature": "pub mod test_utils",
       "stability": "test-internals"
@@ -2855,7 +3038,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "module",
-      "line": 245,
+      "line": 278,
       "name": "time",
       "signature": "pub mod time",
       "stability": "core"
@@ -2867,20 +3050,22 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 421,
+      "line": 466,
       "name": "timer_wheel_conformance_tests",
       "signature": "pub mod timer_wheel_conformance_tests",
       "stability": "test-internals"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "module",
-      "line": 265,
+      "line": 303,
       "name": "tls",
       "signature": "pub mod tls",
-      "stability": "preview"
+      "stability": "feature-gated"
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
@@ -2889,7 +3074,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 423,
+      "line": 468,
       "name": "tls_test_helpers_comprehensive_tests",
       "signature": "pub mod tls_test_helpers_comprehensive_tests",
       "stability": "test-internals"
@@ -2899,7 +3084,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "module",
-      "line": 246,
+      "line": 279,
       "name": "trace",
       "signature": "pub mod trace",
       "stability": "core"
@@ -2911,7 +3096,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 425,
+      "line": 470,
       "name": "trace_causality_conformance_tests",
       "signature": "pub mod trace_causality_conformance_tests",
       "stability": "test-internals"
@@ -2921,27 +3106,29 @@
       "doc": "",
       "feature_flags": [],
       "kind": "module",
-      "line": 247,
+      "line": 280,
       "name": "tracing_compat",
       "signature": "pub mod tracing_compat",
       "stability": "preview"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "module",
-      "line": 248,
+      "line": 282,
       "name": "transport",
       "signature": "pub mod transport",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
       "cfg": null,
       "doc": "",
       "feature_flags": [],
       "kind": "module",
-      "line": 249,
+      "line": 283,
       "name": "types",
       "signature": "pub mod types",
       "stability": "core"
@@ -2951,20 +3138,21 @@
       "doc": "",
       "feature_flags": [],
       "kind": "module",
-      "line": 250,
+      "line": 284,
       "name": "util",
       "signature": "pub mod util",
       "stability": "preview"
     },
     {
-      "cfg": "#[cfg(any(not(feature = \"slim-runtime-profile\"), feature = \"service-protocols\"))]",
+      "cfg": "#[cfg(all( feature = \"full-runtime\", any(not(feature = \"slim-runtime-profile\"), feature = \"service-protocols\") ))]",
       "doc": "Router, extractors, handlers, and request-region web surfaces.",
       "feature_flags": [
+        "full-runtime",
         "service-protocols",
         "slim-runtime-profile"
       ],
       "kind": "module",
-      "line": 252,
+      "line": 289,
       "name": "web",
       "signature": "pub mod web",
       "stability": "feature-gated"
@@ -2976,7 +3164,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 427,
+      "line": 472,
       "name": "web_protocol_conformance_tests",
       "signature": "pub mod web_protocol_conformance_tests",
       "stability": "test-internals"
@@ -2988,7 +3176,7 @@
         "legacy-internal-test-harnesses"
       ],
       "kind": "module",
-      "line": 429,
+      "line": 474,
       "name": "web_tls_codec_raptorq_metamorphic_tests",
       "signature": "pub mod web_tls_codec_raptorq_metamorphic_tests",
       "stability": "test-internals"
@@ -3000,7 +3188,7 @@
         "proc-macros"
       ],
       "kind": "reexport",
-      "line": 529,
+      "line": 589,
       "name": "asupersync_macros::ProtoMessage",
       "signature": "pub use asupersync_macros::ProtoMessage",
       "stability": "feature-gated"
@@ -3012,7 +3200,7 @@
         "proc-macros"
       ],
       "kind": "reexport",
-      "line": 529,
+      "line": 589,
       "name": "asupersync_macros::ProtoOneof",
       "signature": "pub use asupersync_macros::ProtoOneof",
       "stability": "feature-gated"
@@ -3024,7 +3212,7 @@
         "proc-macros"
       ],
       "kind": "reexport",
-      "line": 529,
+      "line": 589,
       "name": "asupersync_macros::join",
       "signature": "pub use asupersync_macros::join",
       "stability": "feature-gated"
@@ -3036,7 +3224,7 @@
         "proc-macros"
       ],
       "kind": "reexport",
-      "line": 529,
+      "line": 589,
       "name": "asupersync_macros::join_all",
       "signature": "pub use asupersync_macros::join_all",
       "stability": "feature-gated"
@@ -3048,7 +3236,7 @@
         "proc-macros"
       ],
       "kind": "reexport",
-      "line": 529,
+      "line": 589,
       "name": "asupersync_macros::lab_test",
       "signature": "pub use asupersync_macros::lab_test",
       "stability": "feature-gated"
@@ -3060,7 +3248,7 @@
         "proc-macros"
       ],
       "kind": "reexport",
-      "line": 529,
+      "line": 589,
       "name": "asupersync_macros::main",
       "signature": "pub use asupersync_macros::main",
       "stability": "feature-gated"
@@ -3072,7 +3260,7 @@
         "proc-macros"
       ],
       "kind": "reexport",
-      "line": 529,
+      "line": 589,
       "name": "asupersync_macros::race",
       "signature": "pub use asupersync_macros::race",
       "stability": "feature-gated"
@@ -3084,7 +3272,7 @@
         "proc-macros"
       ],
       "kind": "reexport",
-      "line": 529,
+      "line": 589,
       "name": "asupersync_macros::scope",
       "signature": "pub use asupersync_macros::scope",
       "stability": "feature-gated"
@@ -3096,7 +3284,7 @@
         "proc-macros"
       ],
       "kind": "reexport",
-      "line": 529,
+      "line": 589,
       "name": "asupersync_macros::select",
       "signature": "pub use asupersync_macros::select",
       "stability": "feature-gated"
@@ -3108,7 +3296,7 @@
         "proc-macros"
       ],
       "kind": "reexport",
-      "line": 529,
+      "line": 589,
       "name": "asupersync_macros::spawn",
       "signature": "pub use asupersync_macros::spawn",
       "stability": "feature-gated"
@@ -3120,9 +3308,165 @@
         "proc-macros"
       ],
       "kind": "reexport",
-      "line": 529,
+      "line": 589,
       "name": "asupersync_macros::test",
       "signature": "pub use asupersync_macros::test",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 478,
+      "name": "config::AdaptiveConfig",
+      "signature": "pub use config::AdaptiveConfig",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 478,
+      "name": "config::BackoffConfig",
+      "signature": "pub use config::BackoffConfig",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 478,
+      "name": "config::ConfigError",
+      "signature": "pub use config::ConfigError",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 478,
+      "name": "config::ConfigLoader",
+      "signature": "pub use config::ConfigLoader",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 478,
+      "name": "config::EncodingConfig",
+      "signature": "pub use config::EncodingConfig",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 478,
+      "name": "config::PathSelectionStrategy",
+      "signature": "pub use config::PathSelectionStrategy",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 478,
+      "name": "config::RaptorQConfig",
+      "signature": "pub use config::RaptorQConfig",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 478,
+      "name": "config::ResourceConfig",
+      "signature": "pub use config::ResourceConfig",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 478,
+      "name": "config::RuntimeProfile",
+      "signature": "pub use config::RuntimeProfile",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 478,
+      "name": "config::SecurityConfig",
+      "signature": "pub use config::SecurityConfig",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 478,
+      "name": "config::TimeoutConfig",
+      "signature": "pub use config::TimeoutConfig",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 478,
+      "name": "config::TransportConfig",
+      "signature": "pub use config::TransportConfig",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 208,
+      "name": "conformance::traceability",
+      "signature": "pub use conformance::traceability",
       "stability": "feature-gated"
     },
     {
@@ -3130,137 +3474,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "reexport",
-      "line": 432,
-      "name": "config::AdaptiveConfig",
-      "signature": "pub use config::AdaptiveConfig",
-      "stability": "core"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 432,
-      "name": "config::BackoffConfig",
-      "signature": "pub use config::BackoffConfig",
-      "stability": "core"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 432,
-      "name": "config::ConfigError",
-      "signature": "pub use config::ConfigError",
-      "stability": "core"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 432,
-      "name": "config::ConfigLoader",
-      "signature": "pub use config::ConfigLoader",
-      "stability": "core"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 432,
-      "name": "config::EncodingConfig",
-      "signature": "pub use config::EncodingConfig",
-      "stability": "core"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 432,
-      "name": "config::PathSelectionStrategy",
-      "signature": "pub use config::PathSelectionStrategy",
-      "stability": "core"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 432,
-      "name": "config::RaptorQConfig",
-      "signature": "pub use config::RaptorQConfig",
-      "stability": "core"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 432,
-      "name": "config::ResourceConfig",
-      "signature": "pub use config::ResourceConfig",
-      "stability": "core"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 432,
-      "name": "config::RuntimeProfile",
-      "signature": "pub use config::RuntimeProfile",
-      "stability": "core"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 432,
-      "name": "config::SecurityConfig",
-      "signature": "pub use config::SecurityConfig",
-      "stability": "core"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 432,
-      "name": "config::TimeoutConfig",
-      "signature": "pub use config::TimeoutConfig",
-      "stability": "core"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 432,
-      "name": "config::TransportConfig",
-      "signature": "pub use config::TransportConfig",
-      "stability": "core"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 195,
-      "name": "conformance::traceability",
-      "signature": "pub use conformance::traceability",
-      "stability": "preview"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 437,
+      "line": 483,
       "name": "cx::Cx",
       "signature": "pub use cx::Cx",
       "stability": "core"
@@ -3270,117 +3484,245 @@
       "doc": "",
       "feature_flags": [],
       "kind": "reexport",
-      "line": 437,
+      "line": 483,
       "name": "cx::Scope",
       "signature": "pub use cx::Scope",
       "stability": "core"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-governance\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-governance"
+      ],
       "kind": "reexport",
-      "line": 438,
+      "line": 485,
+      "name": "cx::kernel_bridge::ChildGrantSpec",
+      "signature": "pub use cx::kernel_bridge::ChildGrantSpec",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-governance\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-governance"
+      ],
+      "kind": "reexport",
+      "line": 485,
+      "name": "cx::kernel_bridge::UnifiedCapView",
+      "signature": "pub use cx::kernel_bridge::UnifiedCapView",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-governance\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-governance"
+      ],
+      "kind": "reexport",
+      "line": 485,
+      "name": "cx::kernel_bridge::UnifiedCx",
+      "signature": "pub use cx::kernel_bridge::UnifiedCx",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-governance\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-governance"
+      ],
+      "kind": "reexport",
+      "line": 485,
+      "name": "cx::kernel_bridge::asupersync_budget_to_kernel_conservative",
+      "signature": "pub use cx::kernel_bridge::asupersync_budget_to_kernel_conservative",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-governance\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-governance"
+      ],
+      "kind": "reexport",
+      "line": 485,
+      "name": "cx::kernel_bridge::asupersync_budget_to_kernel_exact",
+      "signature": "pub use cx::kernel_bridge::asupersync_budget_to_kernel_exact",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-governance\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-governance"
+      ],
+      "kind": "reexport",
+      "line": 485,
+      "name": "cx::kernel_bridge::kernel_budget_to_asupersync",
+      "signature": "pub use cx::kernel_bridge::kernel_budget_to_asupersync",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-governance\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-governance"
+      ],
+      "kind": "reexport",
+      "line": 485,
+      "name": "cx::kernel_bridge::region_id_to_kernel",
+      "signature": "pub use cx::kernel_bridge::region_id_to_kernel",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-governance\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-governance"
+      ],
+      "kind": "reexport",
+      "line": 485,
+      "name": "cx::kernel_bridge::task_id_to_kernel",
+      "signature": "pub use cx::kernel_bridge::task_id_to_kernel",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-governance\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-governance"
+      ],
+      "kind": "reexport",
+      "line": 485,
+      "name": "cx::kernel_bridge::tighten_asupersync_budget_from_kernel",
+      "signature": "pub use cx::kernel_bridge::tighten_asupersync_budget_from_kernel",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 491,
       "name": "decoding::DecodingConfig",
       "signature": "pub use decoding::DecodingConfig",
-      "stability": "preview"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 438,
+      "line": 491,
       "name": "decoding::DecodingError",
       "signature": "pub use decoding::DecodingError",
-      "stability": "preview"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 438,
+      "line": 491,
       "name": "decoding::DecodingPipeline",
       "signature": "pub use decoding::DecodingPipeline",
-      "stability": "preview"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 438,
+      "line": 491,
       "name": "decoding::DecodingProgress",
       "signature": "pub use decoding::DecodingProgress",
-      "stability": "preview"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 438,
+      "line": 491,
       "name": "decoding::RejectReason",
       "signature": "pub use decoding::RejectReason",
-      "stability": "preview"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 438,
+      "line": 491,
       "name": "decoding::SymbolAcceptResult",
       "signature": "pub use decoding::SymbolAcceptResult",
-      "stability": "preview"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 442,
+      "line": 496,
       "name": "encoding::EncodedSymbol",
       "signature": "pub use encoding::EncodedSymbol",
-      "stability": "preview"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 442,
+      "line": 496,
       "name": "encoding::EncodingError",
       "signature": "pub use encoding::EncodingError",
-      "stability": "preview"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 442,
+      "line": 496,
       "name": "encoding::EncodingPipeline",
       "signature": "pub use encoding::EncodingPipeline",
-      "stability": "preview"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 442,
+      "line": 496,
       "name": "encoding::EncodingStats",
       "signature": "pub use encoding::EncodingStats",
-      "stability": "preview"
+      "stability": "feature-gated"
     },
     {
       "cfg": null,
       "doc": "",
       "feature_flags": [],
       "kind": "reexport",
-      "line": 443,
+      "line": 497,
       "name": "epoch::BarrierResult",
       "signature": "pub use epoch::BarrierResult",
       "stability": "preview"
@@ -3390,7 +3732,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "reexport",
-      "line": 443,
+      "line": 497,
       "name": "epoch::BarrierTrigger",
       "signature": "pub use epoch::BarrierTrigger",
       "stability": "preview"
@@ -3400,7 +3742,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "reexport",
-      "line": 443,
+      "line": 497,
       "name": "epoch::Epoch",
       "signature": "pub use epoch::Epoch",
       "stability": "preview"
@@ -3410,7 +3752,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "reexport",
-      "line": 443,
+      "line": 497,
       "name": "epoch::EpochBarrier",
       "signature": "pub use epoch::EpochBarrier",
       "stability": "preview"
@@ -3420,7 +3762,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "reexport",
-      "line": 443,
+      "line": 497,
       "name": "epoch::EpochBulkheadError",
       "signature": "pub use epoch::EpochBulkheadError",
       "stability": "preview"
@@ -3430,7 +3772,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "reexport",
-      "line": 443,
+      "line": 497,
       "name": "epoch::EpochCircuitBreakerError",
       "signature": "pub use epoch::EpochCircuitBreakerError",
       "stability": "preview"
@@ -3440,7 +3782,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "reexport",
-      "line": 443,
+      "line": 497,
       "name": "epoch::EpochClock",
       "signature": "pub use epoch::EpochClock",
       "stability": "preview"
@@ -3450,7 +3792,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "reexport",
-      "line": 443,
+      "line": 497,
       "name": "epoch::EpochConfig",
       "signature": "pub use epoch::EpochConfig",
       "stability": "preview"
@@ -3460,7 +3802,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "reexport",
-      "line": 443,
+      "line": 497,
       "name": "epoch::EpochContext",
       "signature": "pub use epoch::EpochContext",
       "stability": "preview"
@@ -3470,7 +3812,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "reexport",
-      "line": 443,
+      "line": 497,
       "name": "epoch::EpochError",
       "signature": "pub use epoch::EpochError",
       "stability": "preview"
@@ -3480,7 +3822,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "reexport",
-      "line": 443,
+      "line": 497,
       "name": "epoch::EpochId",
       "signature": "pub use epoch::EpochId",
       "stability": "preview"
@@ -3490,7 +3832,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "reexport",
-      "line": 443,
+      "line": 497,
       "name": "epoch::EpochJoin2",
       "signature": "pub use epoch::EpochJoin2",
       "stability": "preview"
@@ -3500,7 +3842,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "reexport",
-      "line": 443,
+      "line": 497,
       "name": "epoch::EpochPolicy",
       "signature": "pub use epoch::EpochPolicy",
       "stability": "preview"
@@ -3510,7 +3852,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "reexport",
-      "line": 443,
+      "line": 497,
       "name": "epoch::EpochRace2",
       "signature": "pub use epoch::EpochRace2",
       "stability": "preview"
@@ -3520,7 +3862,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "reexport",
-      "line": 443,
+      "line": 497,
       "name": "epoch::EpochScoped",
       "signature": "pub use epoch::EpochScoped",
       "stability": "preview"
@@ -3530,7 +3872,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "reexport",
-      "line": 443,
+      "line": 497,
       "name": "epoch::EpochSelect",
       "signature": "pub use epoch::EpochSelect",
       "stability": "preview"
@@ -3540,7 +3882,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "reexport",
-      "line": 443,
+      "line": 497,
       "name": "epoch::EpochSource",
       "signature": "pub use epoch::EpochSource",
       "stability": "preview"
@@ -3550,7 +3892,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "reexport",
-      "line": 443,
+      "line": 497,
       "name": "epoch::EpochState",
       "signature": "pub use epoch::EpochState",
       "stability": "preview"
@@ -3560,7 +3902,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "reexport",
-      "line": 443,
+      "line": 497,
       "name": "epoch::EpochTransitionBehavior",
       "signature": "pub use epoch::EpochTransitionBehavior",
       "stability": "preview"
@@ -3570,7 +3912,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "reexport",
-      "line": 443,
+      "line": 497,
       "name": "epoch::SymbolValidityWindow",
       "signature": "pub use epoch::SymbolValidityWindow",
       "stability": "preview"
@@ -3580,7 +3922,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "reexport",
-      "line": 443,
+      "line": 497,
       "name": "epoch::bulkhead_call_in_epoch",
       "signature": "pub use epoch::bulkhead_call_in_epoch",
       "stability": "preview"
@@ -3590,7 +3932,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "reexport",
-      "line": 443,
+      "line": 497,
       "name": "epoch::bulkhead_call_weighted_in_epoch",
       "signature": "pub use epoch::bulkhead_call_weighted_in_epoch",
       "stability": "preview"
@@ -3600,7 +3942,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "reexport",
-      "line": 443,
+      "line": 497,
       "name": "epoch::circuit_breaker_call_in_epoch",
       "signature": "pub use epoch::circuit_breaker_call_in_epoch",
       "stability": "preview"
@@ -3610,7 +3952,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "reexport",
-      "line": 443,
+      "line": 497,
       "name": "epoch::epoch_join2",
       "signature": "pub use epoch::epoch_join2",
       "stability": "preview"
@@ -3620,7 +3962,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "reexport",
-      "line": 443,
+      "line": 497,
       "name": "epoch::epoch_race2",
       "signature": "pub use epoch::epoch_race2",
       "stability": "preview"
@@ -3630,7 +3972,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "reexport",
-      "line": 443,
+      "line": 497,
       "name": "epoch::epoch_select",
       "signature": "pub use epoch::epoch_select",
       "stability": "preview"
@@ -3640,7 +3982,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "reexport",
-      "line": 451,
+      "line": 505,
       "name": "error::AcquireError",
       "signature": "pub use error::AcquireError",
       "stability": "core"
@@ -3650,7 +3992,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "reexport",
-      "line": 451,
+      "line": 505,
       "name": "error::BackoffHint",
       "signature": "pub use error::BackoffHint",
       "stability": "core"
@@ -3660,7 +4002,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "reexport",
-      "line": 451,
+      "line": 505,
       "name": "error::Error",
       "signature": "pub use error::Error",
       "stability": "core"
@@ -3670,7 +4012,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "reexport",
-      "line": 451,
+      "line": 505,
       "name": "error::ErrorCategory",
       "signature": "pub use error::ErrorCategory",
       "stability": "core"
@@ -3680,7 +4022,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "reexport",
-      "line": 451,
+      "line": 505,
       "name": "error::ErrorKind",
       "signature": "pub use error::ErrorKind",
       "stability": "core"
@@ -3690,7 +4032,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "reexport",
-      "line": 451,
+      "line": 505,
       "name": "error::Recoverability",
       "signature": "pub use error::Recoverability",
       "stability": "core"
@@ -3700,7 +4042,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "reexport",
-      "line": 451,
+      "line": 505,
       "name": "error::RecoveryAction",
       "signature": "pub use error::RecoveryAction",
       "stability": "core"
@@ -3710,7 +4052,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "reexport",
-      "line": 451,
+      "line": 505,
       "name": "error::RecvError",
       "signature": "pub use error::RecvError",
       "stability": "core"
@@ -3720,7 +4062,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "reexport",
-      "line": 451,
+      "line": 505,
       "name": "error::Result",
       "signature": "pub use error::Result",
       "stability": "core"
@@ -3730,7 +4072,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "reexport",
-      "line": 451,
+      "line": 505,
       "name": "error::ResultExt",
       "signature": "pub use error::ResultExt",
       "stability": "core"
@@ -3740,927 +4082,1075 @@
       "doc": "",
       "feature_flags": [],
       "kind": "reexport",
-      "line": 451,
+      "line": 505,
       "name": "error::SendError",
       "signature": "pub use error::SendError",
       "stability": "core"
     },
     {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 455,
-      "name": "lab::LabConfig",
-      "signature": "pub use lab::LabConfig",
-      "stability": "core"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 455,
-      "name": "lab::LabRuntime",
-      "signature": "pub use lab::LabRuntime",
-      "stability": "core"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 456,
-      "name": "remote::CancelRequest",
-      "signature": "pub use remote::CancelRequest",
-      "stability": "preview"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 456,
-      "name": "remote::CompensationResult",
-      "signature": "pub use remote::CompensationResult",
-      "stability": "preview"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 456,
-      "name": "remote::ComputationName",
-      "signature": "pub use remote::ComputationName",
-      "stability": "preview"
-    },
-    {
-      "cfg": "#[cfg(all(feature = \"tls\", not(target_arch = \"wasm32\")))]",
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
       "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 510,
+      "name": "lab::LabConfig",
+      "signature": "pub use lab::LabConfig",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 510,
+      "name": "lab::LabRuntime",
+      "signature": "pub use lab::LabRuntime",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 512,
+      "name": "remote::CancelRequest",
+      "signature": "pub use remote::CancelRequest",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 512,
+      "name": "remote::CompensationResult",
+      "signature": "pub use remote::CompensationResult",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 512,
+      "name": "remote::ComputationName",
+      "signature": "pub use remote::ComputationName",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"tls\", not(target_arch = \"wasm32\")))]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime",
         "tls"
       ],
       "kind": "reexport",
-      "line": 472,
+      "line": 528,
       "name": "remote::DEFAULT_NATIVE_REMOTE_DISCOVERY_MAX_CONSECUTIVE_FAILURES",
       "signature": "pub use remote::DEFAULT_NATIVE_REMOTE_DISCOVERY_MAX_CONSECUTIVE_FAILURES",
       "stability": "feature-gated"
     },
     {
-      "cfg": "#[cfg(all(feature = \"tls\", not(target_arch = \"wasm32\")))]",
+      "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"tls\", not(target_arch = \"wasm32\")))]",
       "doc": "",
       "feature_flags": [
+        "full-runtime",
         "tls"
       ],
       "kind": "reexport",
-      "line": 472,
+      "line": 528,
       "name": "remote::DEFAULT_NATIVE_REMOTE_DISCOVERY_POLL_INTERVAL",
       "signature": "pub use remote::DEFAULT_NATIVE_REMOTE_DISCOVERY_POLL_INTERVAL",
       "stability": "feature-gated"
     },
     {
-      "cfg": "#[cfg(all(feature = \"tls\", not(target_arch = \"wasm32\")))]",
+      "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"tls\", not(target_arch = \"wasm32\")))]",
       "doc": "",
       "feature_flags": [
+        "full-runtime",
         "tls"
       ],
       "kind": "reexport",
-      "line": 472,
+      "line": 528,
       "name": "remote::DEFAULT_NATIVE_REMOTE_DISCOVERY_RETRY_BACKOFF",
       "signature": "pub use remote::DEFAULT_NATIVE_REMOTE_DISCOVERY_RETRY_BACKOFF",
       "stability": "feature-gated"
     },
     {
-      "cfg": "#[cfg(all(feature = \"tls\", not(target_arch = \"wasm32\")))]",
+      "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"tls\", not(target_arch = \"wasm32\")))]",
       "doc": "",
       "feature_flags": [
+        "full-runtime",
         "tls"
       ],
       "kind": "reexport",
-      "line": 472,
+      "line": 528,
       "name": "remote::DEFAULT_NATIVE_REMOTE_MAX_IN_FLIGHT",
       "signature": "pub use remote::DEFAULT_NATIVE_REMOTE_MAX_IN_FLIGHT",
       "stability": "feature-gated"
     },
     {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 456,
-      "name": "remote::DEFAULT_REMOTE_SERVICE_IDEMPOTENCY_RETENTION",
-      "signature": "pub use remote::DEFAULT_REMOTE_SERVICE_IDEMPOTENCY_RETENTION",
-      "stability": "preview"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 456,
-      "name": "remote::DEFAULT_REMOTE_SERVICE_MAX_FRAME_BYTES",
-      "signature": "pub use remote::DEFAULT_REMOTE_SERVICE_MAX_FRAME_BYTES",
-      "stability": "preview"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 456,
-      "name": "remote::DEFAULT_REMOTE_SERVICE_MAX_IDEMPOTENCY_RECORDS_PER_PEER",
-      "signature": "pub use remote::DEFAULT_REMOTE_SERVICE_MAX_IDEMPOTENCY_RECORDS_PER_PEER",
-      "stability": "preview"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 456,
-      "name": "remote::DedupDecision",
-      "signature": "pub use remote::DedupDecision",
-      "stability": "preview"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 456,
-      "name": "remote::IdempotencyKey",
-      "signature": "pub use remote::IdempotencyKey",
-      "stability": "preview"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 456,
-      "name": "remote::IdempotencyRecord",
-      "signature": "pub use remote::IdempotencyRecord",
-      "stability": "preview"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 456,
-      "name": "remote::IdempotencyRequestFingerprint",
-      "signature": "pub use remote::IdempotencyRequestFingerprint",
-      "stability": "preview"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 456,
-      "name": "remote::IdempotencyStore",
-      "signature": "pub use remote::IdempotencyStore",
-      "stability": "preview"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 456,
-      "name": "remote::Lease",
-      "signature": "pub use remote::Lease",
-      "stability": "preview"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 456,
-      "name": "remote::LeaseError",
-      "signature": "pub use remote::LeaseError",
-      "stability": "preview"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 456,
-      "name": "remote::LeaseRenewal",
-      "signature": "pub use remote::LeaseRenewal",
-      "stability": "preview"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 456,
-      "name": "remote::LeaseState",
-      "signature": "pub use remote::LeaseState",
-      "stability": "preview"
-    },
-    {
-      "cfg": "#[cfg(all(feature = \"tls\", not(target_arch = \"wasm32\")))]",
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
       "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 512,
+      "name": "remote::DEFAULT_REMOTE_SERVICE_IDEMPOTENCY_RETENTION",
+      "signature": "pub use remote::DEFAULT_REMOTE_SERVICE_IDEMPOTENCY_RETENTION",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 512,
+      "name": "remote::DEFAULT_REMOTE_SERVICE_MAX_FRAME_BYTES",
+      "signature": "pub use remote::DEFAULT_REMOTE_SERVICE_MAX_FRAME_BYTES",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 512,
+      "name": "remote::DEFAULT_REMOTE_SERVICE_MAX_IDEMPOTENCY_RECORDS_PER_PEER",
+      "signature": "pub use remote::DEFAULT_REMOTE_SERVICE_MAX_IDEMPOTENCY_RECORDS_PER_PEER",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 512,
+      "name": "remote::DedupDecision",
+      "signature": "pub use remote::DedupDecision",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 512,
+      "name": "remote::IdempotencyKey",
+      "signature": "pub use remote::IdempotencyKey",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 512,
+      "name": "remote::IdempotencyRecord",
+      "signature": "pub use remote::IdempotencyRecord",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 512,
+      "name": "remote::IdempotencyRequestFingerprint",
+      "signature": "pub use remote::IdempotencyRequestFingerprint",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 512,
+      "name": "remote::IdempotencyStore",
+      "signature": "pub use remote::IdempotencyStore",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 512,
+      "name": "remote::Lease",
+      "signature": "pub use remote::Lease",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 512,
+      "name": "remote::LeaseError",
+      "signature": "pub use remote::LeaseError",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 512,
+      "name": "remote::LeaseRenewal",
+      "signature": "pub use remote::LeaseRenewal",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 512,
+      "name": "remote::LeaseState",
+      "signature": "pub use remote::LeaseState",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"tls\", not(target_arch = \"wasm32\")))]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime",
         "tls"
       ],
       "kind": "reexport",
-      "line": 472,
+      "line": 528,
       "name": "remote::NativeRemoteDiscoveryBuildError",
       "signature": "pub use remote::NativeRemoteDiscoveryBuildError",
       "stability": "feature-gated"
     },
     {
-      "cfg": "#[cfg(all(feature = \"tls\", not(target_arch = \"wasm32\")))]",
+      "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"tls\", not(target_arch = \"wasm32\")))]",
       "doc": "",
       "feature_flags": [
+        "full-runtime",
         "tls"
       ],
       "kind": "reexport",
-      "line": 472,
+      "line": 528,
       "name": "remote::NativeRemoteDiscoveryConfig",
       "signature": "pub use remote::NativeRemoteDiscoveryConfig",
       "stability": "feature-gated"
     },
     {
-      "cfg": "#[cfg(all(feature = \"tls\", not(target_arch = \"wasm32\")))]",
+      "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"tls\", not(target_arch = \"wasm32\")))]",
       "doc": "",
       "feature_flags": [
+        "full-runtime",
         "tls"
       ],
       "kind": "reexport",
-      "line": 472,
+      "line": 528,
       "name": "remote::NativeRemoteDiscoveryDriver",
       "signature": "pub use remote::NativeRemoteDiscoveryDriver",
       "stability": "feature-gated"
     },
     {
-      "cfg": "#[cfg(all(feature = \"tls\", not(target_arch = \"wasm32\")))]",
+      "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"tls\", not(target_arch = \"wasm32\")))]",
       "doc": "",
       "feature_flags": [
+        "full-runtime",
         "tls"
       ],
       "kind": "reexport",
-      "line": 472,
+      "line": 528,
       "name": "remote::NativeRemoteDiscoveryError",
       "signature": "pub use remote::NativeRemoteDiscoveryError",
       "stability": "feature-gated"
     },
     {
-      "cfg": "#[cfg(all(feature = \"tls\", not(target_arch = \"wasm32\")))]",
+      "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"tls\", not(target_arch = \"wasm32\")))]",
       "doc": "",
       "feature_flags": [
+        "full-runtime",
         "tls"
       ],
       "kind": "reexport",
-      "line": 472,
+      "line": 528,
       "name": "remote::NativeRemoteDiscoveryReport",
       "signature": "pub use remote::NativeRemoteDiscoveryReport",
       "stability": "feature-gated"
     },
     {
-      "cfg": "#[cfg(all(feature = \"tls\", not(target_arch = \"wasm32\")))]",
+      "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"tls\", not(target_arch = \"wasm32\")))]",
       "doc": "",
       "feature_flags": [
+        "full-runtime",
         "tls"
       ],
       "kind": "reexport",
-      "line": 472,
+      "line": 528,
       "name": "remote::NativeRemoteRoute",
       "signature": "pub use remote::NativeRemoteRoute",
       "stability": "feature-gated"
     },
     {
-      "cfg": "#[cfg(all(feature = \"tls\", not(target_arch = \"wasm32\")))]",
+      "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"tls\", not(target_arch = \"wasm32\")))]",
       "doc": "",
       "feature_flags": [
+        "full-runtime",
         "tls"
       ],
       "kind": "reexport",
-      "line": 472,
+      "line": 528,
       "name": "remote::NativeRemoteRuntime",
       "signature": "pub use remote::NativeRemoteRuntime",
       "stability": "feature-gated"
     },
     {
-      "cfg": "#[cfg(all(feature = \"tls\", not(target_arch = \"wasm32\")))]",
+      "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"tls\", not(target_arch = \"wasm32\")))]",
       "doc": "",
       "feature_flags": [
+        "full-runtime",
         "tls"
       ],
       "kind": "reexport",
-      "line": 472,
+      "line": 528,
       "name": "remote::NativeRemoteRuntimeBuildError",
       "signature": "pub use remote::NativeRemoteRuntimeBuildError",
       "stability": "feature-gated"
     },
     {
-      "cfg": "#[cfg(all(feature = \"tls\", not(target_arch = \"wasm32\")))]",
+      "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"tls\", not(target_arch = \"wasm32\")))]",
       "doc": "",
       "feature_flags": [
+        "full-runtime",
         "tls"
       ],
       "kind": "reexport",
-      "line": 472,
+      "line": 528,
       "name": "remote::NativeRemoteRuntimeConfig",
       "signature": "pub use remote::NativeRemoteRuntimeConfig",
       "stability": "feature-gated"
     },
     {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 456,
-      "name": "remote::NodeId",
-      "signature": "pub use remote::NodeId",
-      "stability": "preview"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 456,
-      "name": "remote::Phase0RemoteFailure",
-      "signature": "pub use remote::Phase0RemoteFailure",
-      "stability": "preview"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 456,
-      "name": "remote::Phase0RetryPolicy",
-      "signature": "pub use remote::Phase0RetryPolicy",
-      "stability": "preview"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 456,
-      "name": "remote::Phase0SimulationConfig",
-      "signature": "pub use remote::Phase0SimulationConfig",
-      "stability": "preview"
-    },
-    {
-      "cfg": "#[cfg(all(feature = \"remote-service\", unix))]",
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
       "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 512,
+      "name": "remote::NodeId",
+      "signature": "pub use remote::NodeId",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 512,
+      "name": "remote::Phase0RemoteFailure",
+      "signature": "pub use remote::Phase0RemoteFailure",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 512,
+      "name": "remote::Phase0RetryPolicy",
+      "signature": "pub use remote::Phase0RetryPolicy",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 512,
+      "name": "remote::Phase0SimulationConfig",
+      "signature": "pub use remote::Phase0SimulationConfig",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"remote-service\", unix))]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime",
         "remote-service"
       ],
       "kind": "reexport",
-      "line": 484,
+      "line": 540,
       "name": "remote::REMOTE_SERVICE_CONFIG_SCHEMA_VERSION",
       "signature": "pub use remote::REMOTE_SERVICE_CONFIG_SCHEMA_VERSION",
       "stability": "feature-gated"
     },
     {
-      "cfg": "#[cfg(all(feature = \"remote-service\", unix))]",
+      "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"remote-service\", unix))]",
       "doc": "",
       "feature_flags": [
+        "full-runtime",
         "remote-service"
       ],
       "kind": "reexport",
-      "line": 484,
+      "line": 540,
       "name": "remote::REMOTE_SERVICE_PROTOCOL_LABEL",
       "signature": "pub use remote::REMOTE_SERVICE_PROTOCOL_LABEL",
       "stability": "feature-gated"
     },
     {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 456,
-      "name": "remote::RemoteCap",
-      "signature": "pub use remote::RemoteCap",
-      "stability": "preview"
-    },
-    {
-      "cfg": "#[cfg(all(feature = \"tls\", not(target_arch = \"wasm32\")))]",
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
       "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 512,
+      "name": "remote::RemoteCap",
+      "signature": "pub use remote::RemoteCap",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"tls\", not(target_arch = \"wasm32\")))]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime",
         "tls"
       ],
       "kind": "reexport",
-      "line": 472,
+      "line": 528,
       "name": "remote::RemoteComputationClient",
       "signature": "pub use remote::RemoteComputationClient",
       "stability": "feature-gated"
     },
     {
-      "cfg": "#[cfg(all(feature = \"tls\", not(target_arch = \"wasm32\")))]",
+      "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"tls\", not(target_arch = \"wasm32\")))]",
       "doc": "",
       "feature_flags": [
+        "full-runtime",
         "tls"
       ],
       "kind": "reexport",
-      "line": 472,
+      "line": 528,
       "name": "remote::RemoteComputationClientConfig",
       "signature": "pub use remote::RemoteComputationClientConfig",
       "stability": "feature-gated"
     },
     {
-      "cfg": "#[cfg(all(feature = \"tls\", not(target_arch = \"wasm32\")))]",
+      "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"tls\", not(target_arch = \"wasm32\")))]",
       "doc": "",
       "feature_flags": [
+        "full-runtime",
         "tls"
       ],
       "kind": "reexport",
-      "line": 472,
+      "line": 528,
       "name": "remote::RemoteComputationClientError",
       "signature": "pub use remote::RemoteComputationClientError",
       "stability": "feature-gated"
     },
     {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 456,
-      "name": "remote::RemoteComputationDispatchError",
-      "signature": "pub use remote::RemoteComputationDispatchError",
-      "stability": "preview"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 456,
-      "name": "remote::RemoteComputationFuture",
-      "signature": "pub use remote::RemoteComputationFuture",
-      "stability": "preview"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 456,
-      "name": "remote::RemoteComputationInvocation",
-      "signature": "pub use remote::RemoteComputationInvocation",
-      "stability": "preview"
-    },
-    {
-      "cfg": "#[cfg(all(feature = \"tls\", not(target_arch = \"wasm32\")))]",
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
       "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 512,
+      "name": "remote::RemoteComputationDispatchError",
+      "signature": "pub use remote::RemoteComputationDispatchError",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 512,
+      "name": "remote::RemoteComputationFuture",
+      "signature": "pub use remote::RemoteComputationFuture",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 512,
+      "name": "remote::RemoteComputationInvocation",
+      "signature": "pub use remote::RemoteComputationInvocation",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"tls\", not(target_arch = \"wasm32\")))]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime",
         "tls"
       ],
       "kind": "reexport",
-      "line": 472,
+      "line": 528,
       "name": "remote::RemoteComputationListenerError",
       "signature": "pub use remote::RemoteComputationListenerError",
       "stability": "feature-gated"
     },
     {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 456,
-      "name": "remote::RemoteComputationRegistry",
-      "signature": "pub use remote::RemoteComputationRegistry",
-      "stability": "preview"
-    },
-    {
-      "cfg": "#[cfg(all(feature = \"tls\", not(target_arch = \"wasm32\")))]",
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
       "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 512,
+      "name": "remote::RemoteComputationRegistry",
+      "signature": "pub use remote::RemoteComputationRegistry",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"tls\", not(target_arch = \"wasm32\")))]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime",
         "tls"
       ],
       "kind": "reexport",
-      "line": 472,
+      "line": 528,
       "name": "remote::RemoteComputationService",
       "signature": "pub use remote::RemoteComputationService",
       "stability": "feature-gated"
     },
     {
-      "cfg": "#[cfg(all(feature = \"remote-service\", unix))]",
+      "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"remote-service\", unix))]",
       "doc": "",
       "feature_flags": [
+        "full-runtime",
         "remote-service"
       ],
       "kind": "reexport",
-      "line": 484,
+      "line": 540,
       "name": "remote::RemoteComputationServiceBootstrap",
       "signature": "pub use remote::RemoteComputationServiceBootstrap",
       "stability": "feature-gated"
     },
     {
-      "cfg": "#[cfg(all(feature = \"remote-service\", unix))]",
+      "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"remote-service\", unix))]",
       "doc": "",
       "feature_flags": [
+        "full-runtime",
         "remote-service"
       ],
       "kind": "reexport",
-      "line": 484,
+      "line": 540,
       "name": "remote::RemoteComputationServiceBootstrapError",
       "signature": "pub use remote::RemoteComputationServiceBootstrapError",
       "stability": "feature-gated"
     },
     {
-      "cfg": "#[cfg(all(feature = \"tls\", not(target_arch = \"wasm32\")))]",
+      "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"tls\", not(target_arch = \"wasm32\")))]",
       "doc": "",
       "feature_flags": [
+        "full-runtime",
         "tls"
       ],
       "kind": "reexport",
-      "line": 472,
+      "line": 528,
       "name": "remote::RemoteComputationServiceConfig",
       "signature": "pub use remote::RemoteComputationServiceConfig",
       "stability": "feature-gated"
     },
     {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 456,
-      "name": "remote::RemoteComputationServiceError",
-      "signature": "pub use remote::RemoteComputationServiceError",
-      "stability": "preview"
-    },
-    {
-      "cfg": "#[cfg(all(feature = \"tls\", not(target_arch = \"wasm32\")))]",
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
       "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 512,
+      "name": "remote::RemoteComputationServiceError",
+      "signature": "pub use remote::RemoteComputationServiceError",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"tls\", not(target_arch = \"wasm32\")))]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime",
         "tls"
       ],
       "kind": "reexport",
-      "line": 472,
+      "line": 528,
       "name": "remote::RemoteComputationServiceHandle",
       "signature": "pub use remote::RemoteComputationServiceHandle",
       "stability": "feature-gated"
     },
     {
-      "cfg": "#[cfg(all(feature = \"remote-service\", unix))]",
+      "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"remote-service\", unix))]",
       "doc": "",
       "feature_flags": [
+        "full-runtime",
         "remote-service"
       ],
       "kind": "reexport",
-      "line": 484,
+      "line": 540,
       "name": "remote::RemoteComputationServiceIdentity",
       "signature": "pub use remote::RemoteComputationServiceIdentity",
       "stability": "feature-gated"
     },
     {
-      "cfg": "#[cfg(all(feature = \"remote-service\", unix))]",
+      "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"remote-service\", unix))]",
       "doc": "",
       "feature_flags": [
+        "full-runtime",
         "remote-service"
       ],
       "kind": "reexport",
-      "line": 484,
+      "line": 540,
       "name": "remote::RemoteComputationServiceListenScope",
       "signature": "pub use remote::RemoteComputationServiceListenScope",
       "stability": "feature-gated"
     },
     {
-      "cfg": "#[cfg(all(feature = \"tls\", not(target_arch = \"wasm32\")))]",
+      "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"tls\", not(target_arch = \"wasm32\")))]",
       "doc": "",
       "feature_flags": [
+        "full-runtime",
         "tls"
       ],
       "kind": "reexport",
-      "line": 472,
+      "line": 528,
       "name": "remote::RemoteComputationServiceReport",
       "signature": "pub use remote::RemoteComputationServiceReport",
       "stability": "feature-gated"
     },
     {
-      "cfg": "#[cfg(feature = \"tls\")]",
+      "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"tls\"))]",
       "doc": "",
       "feature_flags": [
+        "full-runtime",
         "tls"
       ],
       "kind": "reexport",
-      "line": 490,
+      "line": 546,
       "name": "remote::RemoteComputationSession",
       "signature": "pub use remote::RemoteComputationSession",
       "stability": "feature-gated"
     },
     {
-      "cfg": "#[cfg(feature = \"tls\")]",
+      "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"tls\"))]",
       "doc": "",
       "feature_flags": [
+        "full-runtime",
         "tls"
       ],
       "kind": "reexport",
-      "line": 490,
+      "line": 546,
       "name": "remote::RemoteComputationSessionStart",
       "signature": "pub use remote::RemoteComputationSessionStart",
       "stability": "feature-gated"
     },
     {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 456,
-      "name": "remote::RemoteError",
-      "signature": "pub use remote::RemoteError",
-      "stability": "preview"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 456,
-      "name": "remote::RemoteHandle",
-      "signature": "pub use remote::RemoteHandle",
-      "stability": "preview"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 456,
-      "name": "remote::RemoteMessage",
-      "signature": "pub use remote::RemoteMessage",
-      "stability": "preview"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 456,
-      "name": "remote::RemoteOutcome",
-      "signature": "pub use remote::RemoteOutcome",
-      "stability": "preview"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 456,
-      "name": "remote::RemotePeerAdmissionError",
-      "signature": "pub use remote::RemotePeerAdmissionError",
-      "stability": "preview"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 456,
-      "name": "remote::RemotePeerAdmissionPolicy",
-      "signature": "pub use remote::RemotePeerAdmissionPolicy",
-      "stability": "preview"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 456,
-      "name": "remote::RemotePeerHello",
-      "signature": "pub use remote::RemotePeerHello",
-      "stability": "preview"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 456,
-      "name": "remote::RemotePeerSession",
-      "signature": "pub use remote::RemotePeerSession",
-      "stability": "preview"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 456,
-      "name": "remote::RemoteProtocolVersion",
-      "signature": "pub use remote::RemoteProtocolVersion",
-      "stability": "preview"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 456,
-      "name": "remote::RemoteRuntime",
-      "signature": "pub use remote::RemoteRuntime",
-      "stability": "preview"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 456,
-      "name": "remote::RemoteServiceRejectionCode",
-      "signature": "pub use remote::RemoteServiceRejectionCode",
-      "stability": "preview"
-    },
-    {
-      "cfg": "#[cfg(feature = \"tls\")]",
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
       "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 512,
+      "name": "remote::RemoteError",
+      "signature": "pub use remote::RemoteError",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 512,
+      "name": "remote::RemoteHandle",
+      "signature": "pub use remote::RemoteHandle",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 512,
+      "name": "remote::RemoteMessage",
+      "signature": "pub use remote::RemoteMessage",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 512,
+      "name": "remote::RemoteOutcome",
+      "signature": "pub use remote::RemoteOutcome",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 512,
+      "name": "remote::RemotePeerAdmissionError",
+      "signature": "pub use remote::RemotePeerAdmissionError",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 512,
+      "name": "remote::RemotePeerAdmissionPolicy",
+      "signature": "pub use remote::RemotePeerAdmissionPolicy",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 512,
+      "name": "remote::RemotePeerHello",
+      "signature": "pub use remote::RemotePeerHello",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 512,
+      "name": "remote::RemotePeerSession",
+      "signature": "pub use remote::RemotePeerSession",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 512,
+      "name": "remote::RemoteProtocolVersion",
+      "signature": "pub use remote::RemoteProtocolVersion",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 512,
+      "name": "remote::RemoteRuntime",
+      "signature": "pub use remote::RemoteRuntime",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 512,
+      "name": "remote::RemoteServiceRejectionCode",
+      "signature": "pub use remote::RemoteServiceRejectionCode",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"tls\"))]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime",
         "tls"
       ],
       "kind": "reexport",
-      "line": 490,
+      "line": 546,
       "name": "remote::RemoteServiceSessionCommand",
       "signature": "pub use remote::RemoteServiceSessionCommand",
       "stability": "feature-gated"
     },
     {
-      "cfg": "#[cfg(feature = \"tls\")]",
+      "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"tls\"))]",
       "doc": "",
       "feature_flags": [
+        "full-runtime",
         "tls"
       ],
       "kind": "reexport",
-      "line": 490,
+      "line": 546,
       "name": "remote::RemoteServiceSessionError",
       "signature": "pub use remote::RemoteServiceSessionError",
       "stability": "feature-gated"
     },
     {
-      "cfg": "#[cfg(feature = \"tls\")]",
+      "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"tls\"))]",
       "doc": "",
       "feature_flags": [
+        "full-runtime",
         "tls"
       ],
       "kind": "reexport",
-      "line": 490,
+      "line": 546,
       "name": "remote::RemoteServiceSessionEvent",
       "signature": "pub use remote::RemoteServiceSessionEvent",
       "stability": "feature-gated"
     },
     {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 456,
-      "name": "remote::RemoteServiceWireLimits",
-      "signature": "pub use remote::RemoteServiceWireLimits",
-      "stability": "preview"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 456,
-      "name": "remote::RemoteServiceWireOutcome",
-      "signature": "pub use remote::RemoteServiceWireOutcome",
-      "stability": "preview"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 456,
-      "name": "remote::RemoteServiceWireRequest",
-      "signature": "pub use remote::RemoteServiceWireRequest",
-      "stability": "preview"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 456,
-      "name": "remote::RemoteServiceWireResponse",
-      "signature": "pub use remote::RemoteServiceWireResponse",
-      "stability": "preview"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 456,
-      "name": "remote::RemoteTaskId",
-      "signature": "pub use remote::RemoteTaskId",
-      "stability": "preview"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 456,
-      "name": "remote::ResultDelivery",
-      "signature": "pub use remote::ResultDelivery",
-      "stability": "preview"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 456,
-      "name": "remote::Saga",
-      "signature": "pub use remote::Saga",
-      "stability": "preview"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 456,
-      "name": "remote::SagaState",
-      "signature": "pub use remote::SagaState",
-      "stability": "preview"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 456,
-      "name": "remote::SagaStepError",
-      "signature": "pub use remote::SagaStepError",
-      "stability": "preview"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 456,
-      "name": "remote::SpawnAck",
-      "signature": "pub use remote::SpawnAck",
-      "stability": "preview"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 456,
-      "name": "remote::SpawnAckStatus",
-      "signature": "pub use remote::SpawnAckStatus",
-      "stability": "preview"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 456,
-      "name": "remote::SpawnRejectReason",
-      "signature": "pub use remote::SpawnRejectReason",
-      "stability": "preview"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 456,
-      "name": "remote::SpawnRequest",
-      "signature": "pub use remote::SpawnRequest",
-      "stability": "preview"
-    },
-    {
-      "cfg": "#[cfg(feature = \"tls\")]",
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
       "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 512,
+      "name": "remote::RemoteServiceWireLimits",
+      "signature": "pub use remote::RemoteServiceWireLimits",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 512,
+      "name": "remote::RemoteServiceWireOutcome",
+      "signature": "pub use remote::RemoteServiceWireOutcome",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 512,
+      "name": "remote::RemoteServiceWireRequest",
+      "signature": "pub use remote::RemoteServiceWireRequest",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 512,
+      "name": "remote::RemoteServiceWireResponse",
+      "signature": "pub use remote::RemoteServiceWireResponse",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 512,
+      "name": "remote::RemoteTaskId",
+      "signature": "pub use remote::RemoteTaskId",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 512,
+      "name": "remote::ResultDelivery",
+      "signature": "pub use remote::ResultDelivery",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 512,
+      "name": "remote::Saga",
+      "signature": "pub use remote::Saga",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 512,
+      "name": "remote::SagaState",
+      "signature": "pub use remote::SagaState",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 512,
+      "name": "remote::SagaStepError",
+      "signature": "pub use remote::SagaStepError",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 512,
+      "name": "remote::SpawnAck",
+      "signature": "pub use remote::SpawnAck",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 512,
+      "name": "remote::SpawnAckStatus",
+      "signature": "pub use remote::SpawnAckStatus",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 512,
+      "name": "remote::SpawnRejectReason",
+      "signature": "pub use remote::SpawnRejectReason",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 512,
+      "name": "remote::SpawnRequest",
+      "signature": "pub use remote::SpawnRequest",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"tls\"))]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime",
         "tls"
       ],
       "kind": "reexport",
-      "line": 490,
+      "line": 546,
       "name": "remote::call_tls_computation_once",
       "signature": "pub use remote::call_tls_computation_once",
       "stability": "feature-gated"
     },
     {
-      "cfg": "#[cfg(feature = \"tls\")]",
+      "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"tls\"))]",
       "doc": "",
       "feature_flags": [
+        "full-runtime",
         "tls"
       ],
       "kind": "reexport",
-      "line": 490,
+      "line": 546,
       "name": "remote::serve_tls_computation_once",
       "signature": "pub use remote::serve_tls_computation_once",
+      "stability": "feature-gated"
+    },
+    {
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
+      "doc": "",
+      "feature_flags": [
+        "full-runtime"
+      ],
+      "kind": "reexport",
+      "line": 512,
+      "name": "remote::spawn_remote",
+      "signature": "pub use remote::spawn_remote",
       "stability": "feature-gated"
     },
     {
@@ -4668,17 +5158,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "reexport",
-      "line": 456,
-      "name": "remote::spawn_remote",
-      "signature": "pub use remote::spawn_remote",
-      "stability": "preview"
-    },
-    {
-      "cfg": null,
-      "doc": "",
-      "feature_flags": [],
-      "kind": "reexport",
-      "line": 495,
+      "line": 551,
       "name": "types::Budget",
       "signature": "pub use types::Budget",
       "stability": "core"
@@ -4688,7 +5168,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "reexport",
-      "line": 495,
+      "line": 551,
       "name": "types::CancelKind",
       "signature": "pub use types::CancelKind",
       "stability": "core"
@@ -4698,7 +5178,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "reexport",
-      "line": 495,
+      "line": 551,
       "name": "types::CancelReason",
       "signature": "pub use types::CancelReason",
       "stability": "core"
@@ -4708,7 +5188,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "reexport",
-      "line": 495,
+      "line": 551,
       "name": "types::CapabilityBudget",
       "signature": "pub use types::CapabilityBudget",
       "stability": "core"
@@ -4718,7 +5198,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "reexport",
-      "line": 495,
+      "line": 551,
       "name": "types::CapabilityBudgetDimension",
       "signature": "pub use types::CapabilityBudgetDimension",
       "stability": "core"
@@ -4728,7 +5208,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "reexport",
-      "line": 495,
+      "line": 551,
       "name": "types::CapabilityBudgetRefusal",
       "signature": "pub use types::CapabilityBudgetRefusal",
       "stability": "core"
@@ -4738,77 +5218,89 @@
       "doc": "",
       "feature_flags": [],
       "kind": "reexport",
-      "line": 495,
+      "line": 551,
       "name": "types::CapabilityBudgetRequirements",
       "signature": "pub use types::CapabilityBudgetRequirements",
       "stability": "core"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::DeserializationError",
       "signature": "pub use types::DeserializationError",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::Deserializer",
       "signature": "pub use types::Deserializer",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::NextjsBootstrapPhase",
       "signature": "pub use types::NextjsBootstrapPhase",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::NextjsIntegrationSnapshot",
       "signature": "pub use types::NextjsIntegrationSnapshot",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::NextjsNavigationType",
       "signature": "pub use types::NextjsNavigationType",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::NextjsRenderEnvironment",
       "signature": "pub use types::NextjsRenderEnvironment",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
       "cfg": null,
       "doc": "",
       "feature_flags": [],
       "kind": "reexport",
-      "line": 495,
+      "line": 551,
       "name": "types::ObligationId",
       "signature": "pub use types::ObligationId",
       "stability": "core"
@@ -4818,7 +5310,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "reexport",
-      "line": 495,
+      "line": 551,
       "name": "types::Outcome",
       "signature": "pub use types::Outcome",
       "stability": "core"
@@ -4828,7 +5320,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "reexport",
-      "line": 495,
+      "line": 551,
       "name": "types::OutcomeError",
       "signature": "pub use types::OutcomeError",
       "stability": "core"
@@ -4838,7 +5330,7 @@
       "doc": "",
       "feature_flags": [],
       "kind": "reexport",
-      "line": 495,
+      "line": 551,
       "name": "types::PanicPayload",
       "signature": "pub use types::PanicPayload",
       "stability": "core"
@@ -4848,67 +5340,77 @@
       "doc": "",
       "feature_flags": [],
       "kind": "reexport",
-      "line": 495,
+      "line": 551,
       "name": "types::Policy",
       "signature": "pub use types::Policy",
       "stability": "core"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::ProgressiveLoadSlot",
       "signature": "pub use types::ProgressiveLoadSlot",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::ProgressiveLoadSnapshot",
       "signature": "pub use types::ProgressiveLoadSnapshot",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::ReactProviderConfig",
       "signature": "pub use types::ReactProviderConfig",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::ReactProviderPhase",
       "signature": "pub use types::ReactProviderPhase",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::ReactProviderState",
       "signature": "pub use types::ReactProviderState",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
       "cfg": null,
       "doc": "",
       "feature_flags": [],
       "kind": "reexport",
-      "line": 495,
+      "line": 551,
       "name": "types::RegionId",
       "signature": "pub use types::RegionId",
       "stability": "core"
@@ -4918,147 +5420,169 @@
       "doc": "",
       "feature_flags": [],
       "kind": "reexport",
-      "line": 495,
+      "line": 551,
       "name": "types::RemainingBudget",
       "signature": "pub use types::RemainingBudget",
       "stability": "core"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::SerdeCodec",
       "signature": "pub use types::SerdeCodec",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::SerializationError",
       "signature": "pub use types::SerializationError",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::SerializationFormat",
       "signature": "pub use types::SerializationFormat",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::Serializer",
       "signature": "pub use types::Serializer",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
       "cfg": null,
       "doc": "",
       "feature_flags": [],
       "kind": "reexport",
-      "line": 495,
+      "line": 551,
       "name": "types::Severity",
       "signature": "pub use types::Severity",
       "stability": "core"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::SuspenseBoundaryState",
       "signature": "pub use types::SuspenseBoundaryState",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::SuspenseDiagnosticEvent",
       "signature": "pub use types::SuspenseDiagnosticEvent",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::SuspenseTaskConfig",
       "signature": "pub use types::SuspenseTaskConfig",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::SuspenseTaskSnapshot",
       "signature": "pub use types::SuspenseTaskSnapshot",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
       "cfg": null,
       "doc": "",
       "feature_flags": [],
       "kind": "reexport",
-      "line": 495,
+      "line": 551,
       "name": "types::SystemPressure",
       "signature": "pub use types::SystemPressure",
       "stability": "core"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::TYPED_SYMBOL_HEADER_LEN",
       "signature": "pub use types::TYPED_SYMBOL_HEADER_LEN",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::TYPED_SYMBOL_MAGIC",
       "signature": "pub use types::TYPED_SYMBOL_MAGIC",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::TYPED_SYMBOL_VERSION",
       "signature": "pub use types::TYPED_SYMBOL_VERSION",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
       "cfg": null,
       "doc": "",
       "feature_flags": [],
       "kind": "reexport",
-      "line": 495,
+      "line": 551,
       "name": "types::TaskId",
       "signature": "pub use types::TaskId",
       "stability": "core"
@@ -5068,500 +5592,596 @@
       "doc": "",
       "feature_flags": [],
       "kind": "reexport",
-      "line": 495,
+      "line": 551,
       "name": "types::Time",
       "signature": "pub use types::Time",
       "stability": "core"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::TransitionTaskState",
       "signature": "pub use types::TransitionTaskState",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::TypeDescriptor",
       "signature": "pub use types::TypeDescriptor",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::TypeMismatchError",
       "signature": "pub use types::TypeMismatchError",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::TypeRegistry",
       "signature": "pub use types::TypeRegistry",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::TypedDecoder",
       "signature": "pub use types::TypedDecoder",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::TypedEncoder",
       "signature": "pub use types::TypedEncoder",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::TypedSymbol",
       "signature": "pub use types::TypedSymbol",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::WASM_ABI_MAJOR_VERSION",
       "signature": "pub use types::WASM_ABI_MAJOR_VERSION",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::WASM_ABI_MINOR_VERSION",
       "signature": "pub use types::WASM_ABI_MINOR_VERSION",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::WASM_ABI_SIGNATURES_V1",
       "signature": "pub use types::WASM_ABI_SIGNATURES_V1",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::WASM_ABI_SIGNATURE_FINGERPRINT_V1",
       "signature": "pub use types::WASM_ABI_SIGNATURE_FINGERPRINT_V1",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::WasmAbiBoundaryEvent",
       "signature": "pub use types::WasmAbiBoundaryEvent",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::WasmAbiCancellation",
       "signature": "pub use types::WasmAbiCancellation",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::WasmAbiChangeClass",
       "signature": "pub use types::WasmAbiChangeClass",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::WasmAbiCompatibilityDecision",
       "signature": "pub use types::WasmAbiCompatibilityDecision",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::WasmAbiErrorCode",
       "signature": "pub use types::WasmAbiErrorCode",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::WasmAbiFailure",
       "signature": "pub use types::WasmAbiFailure",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::WasmAbiOutcomeEnvelope",
       "signature": "pub use types::WasmAbiOutcomeEnvelope",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::WasmAbiPayloadShape",
       "signature": "pub use types::WasmAbiPayloadShape",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::WasmAbiRecoverability",
       "signature": "pub use types::WasmAbiRecoverability",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::WasmAbiSignature",
       "signature": "pub use types::WasmAbiSignature",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::WasmAbiSymbol",
       "signature": "pub use types::WasmAbiSymbol",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::WasmAbiValue",
       "signature": "pub use types::WasmAbiValue",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::WasmAbiVersion",
       "signature": "pub use types::WasmAbiVersion",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::WasmAbiVersionBump",
       "signature": "pub use types::WasmAbiVersionBump",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::WasmAbortInteropSnapshot",
       "signature": "pub use types::WasmAbortInteropSnapshot",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::WasmAbortInteropUpdate",
       "signature": "pub use types::WasmAbortInteropUpdate",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::WasmAbortPropagationMode",
       "signature": "pub use types::WasmAbortPropagationMode",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::WasmBoundaryState",
       "signature": "pub use types::WasmBoundaryState",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::WasmBoundaryTransitionError",
       "signature": "pub use types::WasmBoundaryTransitionError",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::WasmExportDispatcher",
       "signature": "pub use types::WasmExportDispatcher",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::WasmHandleKind",
       "signature": "pub use types::WasmHandleKind",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::WasmHandleRef",
       "signature": "pub use types::WasmHandleRef",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::WasmOutcomeExt",
       "signature": "pub use types::WasmOutcomeExt",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::WasmTaskCancelRequest",
       "signature": "pub use types::WasmTaskCancelRequest",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::WasmTaskSpawnBuilder",
       "signature": "pub use types::WasmTaskSpawnBuilder",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::apply_abort_signal_event",
       "signature": "pub use types::apply_abort_signal_event",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::apply_runtime_cancel_phase_event",
       "signature": "pub use types::apply_runtime_cancel_phase_event",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::classify_wasm_abi_compatibility",
       "signature": "pub use types::classify_wasm_abi_compatibility",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::is_valid_bootstrap_transition",
       "signature": "pub use types::is_valid_bootstrap_transition",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::is_valid_wasm_boundary_transition",
       "signature": "pub use types::is_valid_wasm_boundary_transition",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
       "cfg": null,
       "doc": "",
       "feature_flags": [],
       "kind": "reexport",
-      "line": 495,
+      "line": 551,
       "name": "types::join_outcomes",
       "signature": "pub use types::join_outcomes",
       "stability": "core"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::outcome_to_error_boundary_action",
       "signature": "pub use types::outcome_to_error_boundary_action",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::outcome_to_suspense_state",
       "signature": "pub use types::outcome_to_suspense_state",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::outcome_to_transition_state",
       "signature": "pub use types::outcome_to_transition_state",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::required_wasm_abi_bump",
       "signature": "pub use types::required_wasm_abi_bump",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::validate_wasm_boundary_transition",
       "signature": "pub use types::validate_wasm_boundary_transition",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::wasm_abi_signature_fingerprint",
       "signature": "pub use types::wasm_abi_signature_fingerprint",
-      "stability": "core"
+      "stability": "feature-gated"
     },
     {
-      "cfg": null,
+      "cfg": "#[cfg(feature = \"full-runtime\")]",
       "doc": "",
-      "feature_flags": [],
+      "feature_flags": [
+        "full-runtime"
+      ],
       "kind": "reexport",
-      "line": 495,
+      "line": 558,
       "name": "types::wasm_boundary_state_for_cancel_phase",
       "signature": "pub use types::wasm_boundary_state_for_cancel_phase",
-      "stability": "core"
+      "stability": "feature-gated"
     }
   ],
   "schema_version": "api-surface-map-v1"

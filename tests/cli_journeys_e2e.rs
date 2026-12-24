@@ -1,0 +1,205 @@
+//! Journeys through the documents and command-line tools, as a reader takes them.
+//!
+//! Each scenario prints rows behind `E2E_ROW `, one JSON object per step.
+//! Suite: asupersync-bi2462.294.13. Its other scenarios join this file together
+//! with the repairs that they prove.
+
+#![cfg(unix)]
+
+use serde_json::json;
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::process::{Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
+
+const GUIDE: &str = "docs/distributed_and_otp_building_blocks.md";
+/// The longest that one example may run, without its build.
+const RUN_LIMIT: Duration = Duration::from_secs(60);
+
+fn read(file: &str) -> String {
+    std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(file)).expect(file)
+}
+
+/// What one section of the guide tells its reader to run.
+#[derive(Debug, Default)]
+struct Step {
+    example: String,
+    line: usize,
+    command: String,
+    output: String,
+}
+
+/// The steps in the sections that `readme` links to, by the anchor of the section.
+fn steps_behind(readme: &str, guide: &str) -> BTreeMap<String, Step> {
+    let mut steps: BTreeMap<String, Step> = BTreeMap::new();
+    let mut anchor = String::new();
+    let mut fence = None;
+    for (number, line) in (1..).zip(guide.lines()) {
+        if let Some(language) = line.strip_prefix("```") {
+            fence = fence.is_none().then_some(language);
+            continue;
+        }
+        match fence {
+            Some("bash") => {
+                let step = steps.entry(anchor.clone()).or_default();
+                assert!(step.command.is_empty(), "{GUIDE}:{number}: one command");
+                step.line = number;
+                line.clone_into(&mut step.command);
+            }
+            Some("text") => {
+                let step = steps.entry(anchor.clone()).or_default();
+                step.output.push_str(line);
+                step.output.push('\n');
+            }
+            Some(_) => {}
+            None => {
+                if let Some(title) = line.strip_prefix("## ") {
+                    anchor = title.to_lowercase().replace(' ', "-");
+                } else if line.starts_with("Example: [") {
+                    let link = line.split_once("](../").map(|(_, link)| link);
+                    let file = link.and_then(|link| link.strip_suffix(')'));
+                    file.expect("a link to the example")
+                        .clone_into(&mut steps.entry(anchor.clone()).or_default().example);
+                }
+            }
+        }
+    }
+    steps.retain(|anchor, _| readme.contains(&format!("](./{GUIDE}#{anchor})")));
+    steps
+}
+
+struct Run {
+    /// `None` when the program was still running at the limit.
+    status: Option<ExitStatus>,
+    stdout: String,
+    stderr: String,
+    /// Processes of the program that were still there after it had ended.
+    children_left: usize,
+}
+
+/// Runs cargo as a process group of its own, so that no child escapes the check.
+fn run_cargo(arguments: &[&str], limit: Duration) -> Run {
+    let folder = tempfile::tempdir().expect("a folder for the output");
+    let path = |name: &str| folder.path().join(name);
+    let mut child = Command::new(env!("CARGO"))
+        .args(arguments)
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .stdin(Stdio::null())
+        .stdout(File::create(path("stdout")).expect("stdout"))
+        .stderr(File::create(path("stderr")).expect("stderr"))
+        .process_group(0)
+        .spawn()
+        .expect("the program starts");
+    let group = child.id().to_string();
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("wait for the program") {
+            break Some(status);
+        }
+        if started.elapsed() > limit {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let left = Command::new("pgrep")
+        .args(["-g", &group])
+        .output()
+        .expect("pgrep starts");
+    let children_left = String::from_utf8_lossy(&left.stdout).lines().count();
+    if children_left > 0 {
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &format!("-{group}")])
+            .status();
+        let _ = child.wait();
+    }
+    let text = |name| {
+        String::from_utf8_lossy(&std::fs::read(path(name)).expect("the output")).into_owned()
+    };
+    Run {
+        status,
+        stdout: text("stdout"),
+        stderr: text("stderr"),
+        children_left,
+    }
+}
+
+#[test]
+fn e2e_cli_10_a_reader_of_the_readme_finds_and_runs_each_building_block() {
+    let steps = steps_behind(&read("README.md"), &read(GUIDE));
+    assert_eq!(
+        steps.keys().map(String::as_str).collect::<Vec<_>>(),
+        [
+            "dynamic-supervision",
+            "event-manager",
+            "global-names",
+            "process-groups",
+            "runtime-inspector",
+            "typed-remote-calls",
+        ],
+        "README.md links to these sections of the guide, and each has an example"
+    );
+
+    let mut failures = Vec::new();
+    for (anchor, step) in &steps {
+        let name = Path::new(&step.example).file_stem().expect("a file name");
+        let words: Vec<&str> = step.command.split(' ').collect();
+        assert_eq!(
+            words[..4],
+            ["cargo", "run", "--example", name.to_str().expect("UTF-8")],
+            "{GUIDE}:{} runs the example that it links to",
+            step.line
+        );
+        assert!(read(&step.example).contains(&step.command));
+
+        // Build first, so that the limit is one for the program alone.
+        let build: Vec<&str> = std::iter::once("build")
+            .chain(words[2..].iter().copied())
+            .collect();
+        let built = run_cargo(&build, Duration::from_secs(5400));
+        let started = Instant::now();
+        let ran = run_cargo(&words[1..], RUN_LIMIT);
+        let succeeded = ran.status.is_some_and(|status| status.success());
+        let passed = succeeded && ran.stdout == step.output && ran.children_left == 0;
+        println!(
+            "E2E_ROW {}",
+            json!({
+                "schema_version": 1,
+                "bead_id": "asupersync-bi2462.282",
+                "scenario_id": "E2E-CLI-10",
+                "step": anchor,
+                "commit": std::env::var("E2E_COMMIT").unwrap_or_else(|_| "unknown".to_owned()),
+                "doc_file": GUIDE,
+                "doc_line": step.line,
+                "command": step.command,
+                "output": ran.stdout,
+                "expected_outcome": "passed",
+                "observed_outcome": if passed { "passed" } else { "failed" },
+                "exit_code": ran.status.and_then(|status| status.code()),
+                "duration_ms": u64::try_from(started.elapsed().as_millis()).ok(),
+                "children_left": ran.children_left,
+            })
+        );
+        if !passed {
+            failures.push(format!(
+                "{anchor}: `{}` ended with {:?}, {} processes left, stdout {:?}, stderr:\n{}\nbuild:\n{}",
+                step.command, ran.status, ran.children_left, ran.stdout, ran.stderr, built.stderr
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+/// Control: without its link in the README a reader does not find the example.
+#[test]
+fn a_section_without_a_link_is_not_found() {
+    let (readme, guide) = (read("README.md"), read(GUIDE));
+    let all = steps_behind(&readme, &guide);
+    for anchor in all.keys() {
+        let unlinked = readme.replace(&format!("](./{GUIDE}#{anchor})"), "]");
+        let found = steps_behind(&unlinked, &guide);
+        assert!(!found.contains_key(anchor), "{anchor}");
+        assert_eq!(found.len() + 1, all.len(), "{anchor}");
+    }
+}

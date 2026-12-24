@@ -38,6 +38,24 @@ this index.
 - [`test_manual.rs`](test_manual.rs) — manual buffered `read_line` smoke over
   split UTF-8 input.
 
+## Distributed and OTP building blocks
+
+The [guide](../docs/distributed_and_otp_building_blocks.md) says when to use
+each part, what it does not protect against, and what the example prints.
+
+- [`process_group_broadcast.rs`](process_group_broadcast.rs) — broadcast to
+  every task that joined a named group.
+- [`event_manager_handlers.rs`](event_manager_handlers.rs) — supervised event
+  handlers, of which only the failing one is restarted.
+- [`dynamic_workers.rs`](dynamic_workers.rs) — start, restart and stop named
+  workers while others keep running.
+- [`global_names.rs`](global_names.rs) — a name published on one node and found
+  on another.
+- [`typed_remote_add.rs`](typed_remote_add.rs) — a typed call into a second
+  process over mutual TLS.
+- [`runtime_inspector.rs`](runtime_inspector.rs) — which task holds an
+  obligation, read directly and over HTTP.
+
 ## Macro examples
 
 - [`macros_basic.rs`](macros_basic.rs) — `scope!`, `spawn!`, and `join!`
@@ -67,6 +85,10 @@ this index.
 
 - [`atp_daemon_basic.rs`](atp_daemon_basic.rs) — configure an ATP daemon with
   in-process peer and transfer state.
+- [`atp_reconcile.rs`](atp_reconcile.rs) — plan a three-way directory
+  reconciliation from saved manifests, without applying it.
+- [`native_host_loop.rs`](native_host_loop.rs) — drive a runtime from an
+  application's own event loop, without a scheduler thread.
 - [`channel_mpsc_select_e2e.rs`](channel_mpsc_select_e2e.rs) — thin target for
   the production MPSC/select E2E harness.
 - [`http3_get.rs`](http3_get.rs) — one HTTP/3 GET from any standard server over
