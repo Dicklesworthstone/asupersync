@@ -532,6 +532,8 @@ pub struct QuicStream {
     recv_window_grown_at_read_offset: u64,
     /// STREAM frames queued for packet assembly.
     pending_send_frames: VecDeque<QueuedStreamFrame>,
+    /// Payload bytes in `pending_send_frames`.
+    pending_send_bytes: u64,
     /// STREAM frames emitted at least once and available for retransmission.
     sent_stream_frames: BTreeMap<u64, QueuedStreamFrame>,
 }
@@ -561,6 +563,7 @@ impl QuicStream {
             recv_window_fragment_ceiling: 0,
             recv_window_grown_at_read_offset: 0,
             pending_send_frames: VecDeque::new(),
+            pending_send_bytes: 0,
             sent_stream_frames: BTreeMap::new(),
         }
     }
@@ -584,6 +587,7 @@ impl QuicStream {
             self.send_final_size = Some(self.send_offset);
         }
         if len > 0 || fin {
+            self.pending_send_bytes = self.pending_send_bytes.saturating_add(len);
             self.pending_send_frames.push_back(QueuedStreamFrame {
                 offset,
                 data,
@@ -768,9 +772,25 @@ impl QuicStream {
     /// Queued STREAM payload bytes waiting for packet assembly.
     #[must_use]
     pub fn pending_stream_data_bytes(&self) -> u64 {
-        self.pending_send_frames.iter().fold(0u64, |acc, frame| {
-            acc.saturating_add(u64::try_from(frame.data.len()).unwrap_or(u64::MAX))
-        })
+        self.pending_send_bytes
+    }
+
+    /// Put a frame at the head of the send queue. With
+    /// [`Self::pop_send_front`], [`Self::write_bytes`] and [`Self::reset_send`]
+    /// these are the only changes to that queue and its byte count.
+    fn push_send_front(&mut self, frame: QueuedStreamFrame) {
+        self.pending_send_bytes = self
+            .pending_send_bytes
+            .saturating_add(frame.data.len() as u64);
+        self.pending_send_frames.push_front(frame);
+    }
+
+    fn pop_send_front(&mut self) -> Option<QueuedStreamFrame> {
+        let frame = self.pending_send_frames.pop_front()?;
+        self.pending_send_bytes = self
+            .pending_send_bytes
+            .saturating_sub(frame.data.len() as u64);
+        Some(frame)
     }
 
     /// Stream offset below which the peer has acknowledged every byte queued
@@ -810,15 +830,15 @@ impl QuicStream {
 
     /// Pop the next queued STREAM frame, splitting it to `max_data_len`.
     pub fn pop_pending_stream_frame(&mut self, max_data_len: usize) -> Option<StreamFramePayload> {
-        let mut frame = self.pending_send_frames.pop_front()?;
+        let mut frame = self.pop_send_front()?;
         if max_data_len == 0 && !frame.data.is_empty() {
-            self.pending_send_frames.push_front(frame);
+            self.push_send_front(frame);
             return None;
         }
         if frame.data.len() > max_data_len {
             let tail = frame.data.slice(max_data_len..);
             let tail_offset = frame.offset.saturating_add(max_data_len as u64);
-            self.pending_send_frames.push_front(QueuedStreamFrame {
+            self.push_send_front(QueuedStreamFrame {
                 offset: tail_offset,
                 data: tail,
                 fin: frame.fin,
@@ -852,10 +872,7 @@ impl QuicStream {
                 if !next.retransmit || next.offset != contiguous_end {
                     break;
                 }
-                let next = self
-                    .pending_send_frames
-                    .pop_front()
-                    .expect("front checked above");
+                let next = self.pop_send_front().expect("front checked above");
                 // Drop the absorbed frame's stale retained copy: its bytes are
                 // now carried by the merged frame at `frame.offset`, so a later
                 // loss of the merged frame re-sends this range via
@@ -880,7 +897,7 @@ impl QuicStream {
                     merged_fin = next.fin;
                 } else {
                     buf.extend_from_slice(&next.data.slice(..room));
-                    self.pending_send_frames.push_front(QueuedStreamFrame {
+                    self.push_send_front(QueuedStreamFrame {
                         offset: next.offset.saturating_add(room as u64),
                         data: next.data.slice(room..),
                         fin: next.fin,
@@ -910,7 +927,7 @@ impl QuicStream {
         if !payload.retransmit {
             self.sent_stream_frames.remove(&payload.offset);
         }
-        self.pending_send_frames.push_front(QueuedStreamFrame {
+        self.push_send_front(QueuedStreamFrame {
             offset: payload.offset,
             data: payload.data,
             fin: payload.fin,
@@ -936,7 +953,7 @@ impl QuicStream {
         {
             return Ok(());
         }
-        self.pending_send_frames.push_front(QueuedStreamFrame {
+        self.push_send_front(QueuedStreamFrame {
             retransmit: true,
             ..frame
         });
@@ -1080,8 +1097,21 @@ impl QuicStream {
         // first-transmission bytes and retained retransmission copies so the
         // packet assembler cannot emit data after the reset control frame.
         self.pending_send_frames.clear();
+        self.pending_send_bytes = 0;
         self.sent_stream_frames.clear();
         Ok(())
+    }
+
+    /// The receive limit the peer must know: the one advertised last. `None`
+    /// without a bounded window, and for a stream whose final size is known or
+    /// whose receive side was reset or stopped: it needs no more credit (RFC
+    /// 9000 section 3.2).
+    fn recv_advertisement(&self) -> Option<u64> {
+        (self.recv_window_bytes.is_some()
+            && self.final_size.is_none()
+            && self.recv_reset.is_none()
+            && self.receive_stopped_error_code.is_none())
+        .then_some(self.recv_limit_advertised)
     }
 
     fn insert_recv_range(&mut self, start: u64, end: u64) {
@@ -1346,6 +1376,16 @@ pub struct StreamTable {
     readable_stream_waker: Option<Waker>,
     read_wakers: BTreeMap<StreamId, Waker>,
     write_wakers: BTreeMap<StreamId, Waker>,
+    /// Local bounds on payload that waits for packet assembly, on one stream
+    /// and on all of them ([`Self::set_send_queue_bounds`]). Without bounds,
+    /// `u64::MAX`, only the peer's credit limits a write.
+    max_queued_stream_bytes: u64,
+    max_queued_connection_bytes: u64,
+    /// Payload that waits for packet assembly on all streams, as far as it was
+    /// queued through this table: [`Self::stream_mut`] goes past it.
+    queued_send_bytes: u64,
+    /// Writers that wait for room below the local bounds, not for credit.
+    send_room_waiters: std::collections::BTreeSet<StreamId>,
 }
 
 impl StreamTable {
@@ -1401,6 +1441,114 @@ impl StreamTable {
             readable_stream_waker: None,
             read_wakers: BTreeMap::new(),
             write_wakers: BTreeMap::new(),
+            max_queued_stream_bytes: u64::MAX,
+            max_queued_connection_bytes: u64::MAX,
+            queued_send_bytes: 0,
+            send_room_waiters: std::collections::BTreeSet::new(),
+        }
+    }
+
+    /// Bound the payload that writes leave waiting for packet assembly, on one
+    /// stream and on all of them.
+    ///
+    /// The peer's credit limits what may be sent, and a peer may grant up to
+    /// 2^62-1 bytes, so it does not limit what an application can queue here.
+    /// A write is taken whole while less than the bound waits, so it can pass
+    /// the bound by its own length. A bound of zero counts as one: it admits
+    /// one write at a time instead of none at all.
+    #[cfg(any(test, feature = "tls"))]
+    pub(crate) fn set_send_queue_bounds(&mut self, stream: u64, connection: u64) {
+        self.max_queued_stream_bytes = stream.max(1);
+        self.max_queued_connection_bytes = connection.max(1);
+    }
+
+    /// Bytes that may join `queued` bytes on one stream below its bound.
+    fn stream_queue_room(&self, queued: u64) -> u64 {
+        self.max_queued_stream_bytes.saturating_sub(queued)
+    }
+
+    /// Bytes that may join the queues of all streams below their bound.
+    fn connection_queue_room(&self) -> u64 {
+        match self
+            .max_queued_connection_bytes
+            .saturating_sub(self.queued_send_bytes)
+        {
+            // Count again before refusing: a queue drained through
+            // `stream_mut` would otherwise block every writer for good.
+            0 => self
+                .max_queued_connection_bytes
+                .saturating_sub(self.pending_stream_data_bytes()),
+            room => room,
+        }
+    }
+
+    /// Room below the local bounds for one write of at least `needed` bytes to
+    /// a stream on which `queued` bytes wait: none once a bound is reached.
+    fn send_queue_room(&self, queued: u64, needed: u64) -> u64 {
+        match self
+            .stream_queue_room(queued)
+            .min(self.connection_queue_room())
+        {
+            0 => 0,
+            room => room.max(needed),
+        }
+    }
+
+    /// Room below the local bounds for the first write to a new stream.
+    #[cfg(feature = "http3")]
+    pub(crate) fn new_stream_send_room(&self, needed: u64) -> u64 {
+        self.send_queue_room(0, needed)
+    }
+
+    /// Payload that one write of at least `needed` bytes may carry now: the
+    /// least of the stream's credit, the connection's credit and the room
+    /// below the local bounds.
+    pub(crate) fn stream_send_capacity(
+        &self,
+        id: StreamId,
+        needed: u64,
+    ) -> Result<u64, StreamTableError> {
+        let stream = self.stream(id)?;
+        stream.ensure_can_send(0)?;
+        Ok(stream
+            .send_credit
+            .remaining()
+            .min(self.send_connection_credit.remaining())
+            .min(self.send_queue_room(stream.pending_send_bytes, needed)))
+    }
+
+    /// Change one stream's send queue and keep the table's byte count in step.
+    fn with_send_queue<R>(
+        &mut self,
+        id: StreamId,
+        change: impl FnOnce(&mut QuicStream) -> R,
+    ) -> Result<R, StreamTableError> {
+        let stream = self.stream_mut(id)?;
+        let before = stream.pending_send_bytes;
+        let result = change(stream);
+        let after = stream.pending_send_bytes;
+        self.queued_send_bytes = self
+            .queued_send_bytes
+            .saturating_sub(before)
+            .saturating_add(after);
+        Ok(result)
+    }
+
+    /// Queued bytes have left: wake the writers that now have room. No frame
+    /// from the peer would do it, for they do not wait for credit.
+    fn wake_send_room_waiters(&mut self) {
+        if self.send_room_waiters.is_empty() {
+            return;
+        }
+        let ready: Vec<StreamId> = self
+            .send_room_waiters
+            .iter()
+            .copied()
+            .filter(|id| self.send_queue_room(self.pending_stream_data_bytes_for(*id), 1) > 0)
+            .collect();
+        for id in ready {
+            self.send_room_waiters.remove(&id);
+            self.wake_writer(id);
         }
     }
 
@@ -1711,9 +1859,22 @@ impl StreamTable {
         self.send_connection_credit.reduce_limit_clamped(limit)
     }
 
-    /// Remaining send credit for one stream (0 for unknown streams).
+    /// Send credit that one stream has left for writes (0 for unknown
+    /// streams): the peer's, or the room below the local bound on queued bytes
+    /// if that is smaller. A write of so many bytes is not refused for the
+    /// stream's sake.
     #[must_use]
     pub fn stream_send_credit_remaining(&self, id: StreamId) -> u64 {
+        self.streams.get(&id).map_or(0, |stream| {
+            stream
+                .send_credit
+                .remaining()
+                .min(self.stream_queue_room(stream.pending_send_bytes))
+        })
+    }
+
+    /// What the peer's credit alone leaves to one stream.
+    pub(crate) fn peer_stream_credit(&self, id: StreamId) -> u64 {
         self.streams
             .get(&id)
             .map_or(0, |stream| stream.send_credit.remaining())
@@ -1721,41 +1882,35 @@ impl StreamTable {
 
     /// Poll the exact application payload capacity available to one stream.
     ///
-    /// Capacity is the smaller of the stream and connection send windows. A
-    /// caller waiting for `required` bytes is registered for both
-    /// `MAX_STREAM_DATA` and `MAX_DATA` wakeups. Terminal send-side states are
-    /// reported as errors rather than looking like flow-control stalls.
+    /// Capacity is the smallest of the stream's credit, the connection's credit
+    /// and the room that the local bounds on queued bytes leave (see
+    /// `NativeQuicConnectionConfig::send_window`). A caller waiting for
+    /// `required` bytes is woken by `MAX_STREAM_DATA`, by `MAX_DATA` and, when
+    /// a local bound holds it back, by queued bytes leaving. Terminal send-side
+    /// states are reported as errors rather than looking like flow-control
+    /// stalls.
     pub fn poll_stream_send_capacity(
         &mut self,
         id: StreamId,
         required: u64,
         cx: &mut Context<'_>,
     ) -> Poll<Result<u64, StreamTableError>> {
-        let capacity = {
-            let stream = self.stream(id)?;
-            stream.ensure_can_send(0)?;
-            stream
-                .send_credit
-                .remaining()
-                .min(self.send_connection_credit.remaining())
-        };
+        self.send_room_waiters.remove(&id);
+        let capacity = self.stream_send_capacity(id, required)?;
         if capacity >= required {
             return Poll::Ready(Ok(capacity));
         }
 
         self.register_write_waker(id, cx.waker());
+        if self.send_queue_room(self.pending_stream_data_bytes_for(id), required) < required {
+            self.send_room_waiters.insert(id);
+        }
 
         // Re-check after registration so future synchronization inside the
         // table cannot create a lost-wakeup window around this operation.
-        let capacity = {
-            let stream = self.stream(id)?;
-            stream.ensure_can_send(0)?;
-            stream
-                .send_credit
-                .remaining()
-                .min(self.send_connection_credit.remaining())
-        };
+        let capacity = self.stream_send_capacity(id, required)?;
         if capacity >= required {
+            self.send_room_waiters.remove(&id);
             self.write_wakers.remove(&id);
             Poll::Ready(Ok(capacity))
         } else {
@@ -1898,14 +2053,19 @@ impl StreamTable {
     pub fn bounded_recv_window_advertisements(&self) -> Vec<(StreamId, u64)> {
         self.streams
             .iter()
-            .filter(|(_, stream)| {
-                stream.recv_window_bytes.is_some()
-                    && stream.final_size.is_none()
-                    && stream.recv_reset.is_none()
-                    && stream.receive_stopped_error_code.is_none()
-            })
-            .map(|(id, stream)| (*id, stream.recv_limit_advertised))
+            .filter_map(|(id, stream)| Some((*id, stream.recv_advertisement()?)))
             .collect()
+    }
+
+    /// Bytes that have arrived on the connection, read or not.
+    #[cfg(feature = "http3")]
+    pub(crate) fn connection_received_bytes(&self) -> u64 {
+        self.recv_connection_credit.used()
+    }
+
+    /// The receive limit that the peer must know for one stream, if any.
+    pub(crate) fn recv_window_advertisement(&self, id: StreamId) -> Option<u64> {
+        self.streams.get(&id)?.recv_advertisement()
     }
 
     /// Get mutable stream handle.
@@ -1956,7 +2116,8 @@ impl StreamTable {
         Ok(())
     }
 
-    /// Check writable state and both credit scopes without admitting any data.
+    /// Check writable state, both credit scopes and the local bounds on queued
+    /// bytes without admitting any data.
     pub(crate) fn validate_stream_write(
         &self,
         id: StreamId,
@@ -1974,6 +2135,15 @@ impl StreamTable {
         self.send_connection_credit
             .can_consume(len)
             .map_err(|err| StreamTableError::Stream(QuicStreamError::Flow(err)))?;
+        let remaining = self.send_queue_room(self.pending_stream_data_bytes_for(id), len);
+        if len > remaining {
+            return Err(StreamTableError::Stream(QuicStreamError::Flow(
+                FlowControlError::Exhausted {
+                    attempted: len,
+                    remaining,
+                },
+            )));
+        }
         Ok(())
     }
 
@@ -1984,9 +2154,8 @@ impl StreamTable {
         self.send_connection_credit
             .consume(len)
             .expect("reserved connection send capacity");
-        self.stream_mut(id)
+        self.with_send_queue(id, |stream| stream.write_bytes(data, fin))
             .expect("reserved send stream exists")
-            .write_bytes(data, fin)
             .expect("reserved stream send capacity and writable state");
     }
 
@@ -2373,7 +2542,7 @@ impl StreamTable {
         id: StreamId,
         offset: u64,
     ) -> Result<(), StreamTableError> {
-        self.stream_mut(id)?.requeue_sent_stream_frame(offset)?;
+        self.with_send_queue(id, |stream| stream.requeue_sent_stream_frame(offset))??;
         Ok(())
     }
 
@@ -2407,8 +2576,7 @@ impl StreamTable {
         payload: StreamFramePayload,
     ) -> Result<(), StreamTableError> {
         let id = payload.stream_id;
-        self.stream_mut(id)?.requeue_unemitted_stream_frame(payload);
-        Ok(())
+        self.with_send_queue(id, |stream| stream.requeue_unemitted_stream_frame(payload))
     }
 
     /// Whether any stream has queued STREAM frames awaiting packet assembly.
@@ -2462,12 +2630,12 @@ impl StreamTable {
             return None;
         }
         let payload = self
-            .stream_mut(id)
-            .ok()?
-            .pop_pending_stream_frame(max_data_len);
+            .with_send_queue(id, |stream| stream.pop_pending_stream_frame(max_data_len))
+            .ok()?;
         if payload.is_some() && !self.has_pending_stream_frames_for(id) {
             self.wake_writer(id);
         }
+        self.wake_send_room_waiters();
         payload
     }
 
@@ -2494,12 +2662,14 @@ impl StreamTable {
             .find_map(|(id, stream)| stream.has_pending_stream_frames().then_some(*id))?;
         self.rr_cursor = Some(next_id);
         let payload = self
-            .stream_mut(next_id)
-            .ok()?
-            .pop_pending_stream_frame(max_data_len);
+            .with_send_queue(next_id, |stream| {
+                stream.pop_pending_stream_frame(max_data_len)
+            })
+            .ok()?;
         if payload.is_some() && !self.has_pending_stream_frames_for(next_id) {
             self.wake_writer(next_id);
         }
+        self.wake_send_room_waiters();
         payload
     }
 
@@ -2562,8 +2732,9 @@ impl StreamTable {
         error_code: u64,
         final_size: u64,
     ) -> Result<(), StreamTableError> {
-        self.stream_mut(id)?.reset_send(error_code, final_size)?;
+        self.with_send_queue(id, |stream| stream.reset_send(error_code, final_size))??;
         self.wake_writer(id);
+        self.wake_send_room_waiters();
         Ok(())
     }
 
@@ -2637,9 +2808,16 @@ impl StreamTable {
         self.recv_connection_credit.increase_limit(new_limit)
     }
 
-    /// Remaining connection-level send credit.
+    /// Send credit that the connection has left for writes: the peer's, or the
+    /// room below the local bound on queued bytes if that is smaller.
     #[must_use]
     pub fn connection_send_remaining(&self) -> u64 {
+        self.peer_connection_credit()
+            .min(self.connection_queue_room())
+    }
+
+    /// What the peer's credit alone leaves to the connection.
+    pub(crate) fn peer_connection_credit(&self) -> u64 {
         self.send_connection_credit.remaining()
     }
 
@@ -2695,7 +2873,8 @@ impl StreamTable {
                 StreamDirection::Unidirectional => id.is_local_for(self.role),
             } && stream.send_reset.is_none()
                 && stream.stop_sending_error_code.is_none()
-                && stream.send_credit.remaining() > 0;
+                && stream.send_credit.remaining() > 0
+                && self.stream_queue_room(stream.pending_send_bytes) > 0;
 
             if writable {
                 self.rr_cursor = Some(*id);

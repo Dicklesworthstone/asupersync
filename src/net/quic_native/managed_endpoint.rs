@@ -141,6 +141,35 @@ impl StatelessResetKey {
     }
 }
 
+/// Advertise at most what the endpoint is configured to receive. A parameter
+/// that is absent stays absent: it is zero to the peer.
+#[cfg(feature = "tls")]
+fn clamp_receive_windows(
+    parameters: &mut crate::net::quic_core::TransportParameters,
+    config: &NativeQuicConnectionConfig,
+) {
+    for (window, configured) in [
+        (
+            &mut parameters.initial_max_data,
+            config.connection_recv_limit,
+        ),
+        (
+            &mut parameters.initial_max_stream_data_bidi_local,
+            config.recv_window,
+        ),
+        (
+            &mut parameters.initial_max_stream_data_bidi_remote,
+            config.recv_window,
+        ),
+        (
+            &mut parameters.initial_max_stream_data_uni,
+            config.recv_window,
+        ),
+    ] {
+        *window = window.map(|value| value.min(configured));
+    }
+}
+
 /// Limits how fast stateless answers leave, whatever asks for them.
 #[cfg(feature = "tls")]
 #[derive(Debug, Default)]
@@ -1184,6 +1213,11 @@ impl ManagedQuicEndpoint {
     /// use the driving Cx's explicit entropy source, with bounded collision
     /// retries for IDs, never a peer ID.
     ///
+    /// Receive windows in the template that are larger than `recv_window` and
+    /// `connection_recv_limit` of the endpoint's `connection_config` are
+    /// advertised as those values, so that a peer is never promised more than
+    /// the endpoint is configured to take.
+    ///
     /// Configuration requires no pending admission or unread receipt. An active
     /// endpoint may be reconfigured only if it already has authenticated-only
     /// routing; existing connections retain their negotiated configuration.
@@ -1257,6 +1291,7 @@ impl ManagedQuicEndpoint {
         // The router keeps every connection on its handshake address, so tell
         // clients not to change theirs on purpose (RFC 9000 section 18.2).
         parameters.disable_active_migration = true;
+        clamp_receive_windows(&mut parameters, &self.config.connection_config);
         let mut encoded = Vec::new();
         parameters.encode(&mut encoded).map_err(accept_error)?;
         // Validate rustls QUIC/version/cipher configuration now. No peer input

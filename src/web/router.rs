@@ -763,6 +763,13 @@ pub type Http2ProducedHandlerFuture =
 /// The first bridge profile assembles a complete request before dispatching it
 /// to [`Router`]. Keeping the limit here makes that buffering explicit and
 /// prevents a peer from growing application memory without bound.
+///
+/// These limits count the body bytes of complete DATA frames. The session
+/// renews QUIC credit for all it has read, so it also holds, for each open
+/// request stream, the frame that is still arriving: at most
+/// `H3ConnectionConfig::max_frame_payload_size` bytes (1 MiB by default) plus
+/// one read. Lower that value, or the number of request streams that the
+/// transport parameters allow, to lower this share.
 #[cfg(all(feature = "http3", not(target_arch = "wasm32")))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]

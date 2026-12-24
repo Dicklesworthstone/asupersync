@@ -2366,6 +2366,44 @@ mod authenticated_accept_tests {
     }
 
     #[test]
+    fn a_server_advertises_no_more_than_it_is_configured_to_receive() {
+        use crate::net::quic_core::TransportParameters;
+
+        let runtime = crate::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(runtime.handle().spawn(async {
+            let (cx, _, _, mut endpoint, _, existing) =
+                selection_fixture(&Cx::current().unwrap()).await;
+            endpoint.remove_connection(&cx, existing).unwrap();
+            endpoint.config.is_server = true;
+            endpoint.config.connection_config.recv_window = 5_000;
+            endpoint.config.connection_config.connection_recv_limit = 9_000;
+            let mut template = Vec::new();
+            TransportParameters {
+                initial_max_data: Some(10_000),
+                initial_max_stream_data_bidi_local: Some(4_000),
+                initial_max_stream_data_bidi_remote: Some(6_000),
+                ..TransportParameters::default()
+            }
+            .encode(&mut template)
+            .unwrap();
+            endpoint
+                .configure_authenticated_server(&cx, server_policy(None), template, b"atp/1")
+                .unwrap();
+            let advertised = &endpoint
+                .authenticated_server
+                .as_ref()
+                .unwrap()
+                .transport_parameters;
+            assert_eq!(advertised.initial_max_data, Some(9_000));
+            assert_eq!(advertised.initial_max_stream_data_bidi_local, Some(4_000));
+            assert_eq!(advertised.initial_max_stream_data_bidi_remote, Some(5_000));
+            assert_eq!(advertised.initial_max_stream_data_uni, None);
+        }));
+    }
+
+    #[test]
     fn a_packet_of_another_version_gets_one_version_negotiation_and_no_state() {
         let runtime = crate::runtime::RuntimeBuilder::current_thread()
             .build()

@@ -328,7 +328,6 @@ struct StreamingReceive {
     paused: BTreeSet<StreamId>,
     poll_after: Option<StreamId>,
     waker: Option<Waker>,
-    initial_connection_recv_window: Option<u64>,
 }
 
 /// Remembers which streams have terminated, in memory bounded by how many
@@ -1045,6 +1044,9 @@ pub struct NativeH3Session {
     closing: bool,
     next_local_request_stream_id: u64,
     streaming_receive: Option<StreamingReceive>,
+    /// The connection's receive window before anything was consumed, which
+    /// [`Self::renew_connection_credit`] keeps open.
+    initial_connection_recv_window: Option<u64>,
     /// Malformed or incomplete requests already reported, whose RESET_STREAM
     /// and STOP_SENDING (with the error code) are still to be queued on the
     /// connection.
@@ -1101,6 +1103,7 @@ impl NativeH3Session {
             closing: false,
             next_local_request_stream_id: 0,
             streaming_receive: None,
+            initial_connection_recv_window: None,
             rejected_requests: Vec::new(),
             request_writers: RequestWriters::default(),
             request_writer_wake: Arc::new(RequestWriterWake::default()),
@@ -1194,7 +1197,6 @@ impl NativeH3Session {
             paused: BTreeSet::new(),
             poll_after: None,
             waker: None,
-            initial_connection_recv_window: None,
         });
         Ok(())
     }
@@ -1409,7 +1411,8 @@ impl NativeH3Session {
         let attempted = wire.len() as u64;
         for remaining in [
             streams.initial_send_windows().local_bidi,
-            streams.connection_send_remaining(),
+            streams.peer_connection_credit(),
+            streams.new_stream_send_room(attempted),
         ] {
             if attempted > remaining {
                 return Err(NativeH3SessionError::Transport(
@@ -1970,6 +1973,7 @@ impl NativeH3Session {
                         "QUIC connection is not established for application data",
                     ));
                 }
+                self.renew_connection_credit(cx, connection)?;
                 return Ok(None);
             };
             self.process_readiness(cx, connection, readiness)?;
@@ -2059,7 +2063,14 @@ impl NativeH3Session {
                 Poll::Ready(Err(error)) => {
                     return Poll::Ready(Err(NativeH3SessionError::Transport(error)));
                 }
-                Poll::Pending => return Poll::Pending,
+                Poll::Pending => {
+                    // Bytes that arrive on a stopped stream make no stream
+                    // readable, and still use up the connection's credit.
+                    return match self.renew_connection_credit(cx, connection) {
+                        Ok(()) => Poll::Pending,
+                        Err(error) => Poll::Ready(Err(error)),
+                    };
+                }
             };
             if let Err(error) = self.process_readiness(cx, connection, readiness) {
                 return Poll::Ready(Err(error));
@@ -2215,10 +2226,7 @@ impl NativeH3Session {
             if connection.has_pending_stream_frames(stream_id) {
                 return Ok(());
             }
-            connection
-                .inner()
-                .stream_send_credit_remaining(stream_id)
-                .min(connection.inner().streams().connection_send_remaining())
+            connection.stream_send_capacity(stream_id)?
         };
         let count = dynamic
             .feedback
@@ -2339,6 +2347,7 @@ impl NativeH3Session {
             }
         }
         let Some(stream_id) = next.or(first) else {
+            self.renew_connection_credit(cx, connection)?;
             return Ok(progress);
         };
         let streaming = self.streaming_receive.as_mut().expect("streaming enabled");
@@ -2374,47 +2383,7 @@ impl NativeH3Session {
             let limit = usize::try_from(readiness.readable_bytes)
                 .unwrap_or(usize::MAX)
                 .min(max_read);
-            if connection.can_send_app_data()
-                && stream_id.direction() == crate::net::quic_native::StreamDirection::Bidirectional
-                && connection
-                    .inner()
-                    .stream_recv_window_bytes(stream_id)
-                    .is_ok_and(|window| window.is_none())
-                && let Some(initial_window) = connection
-                    .inner()
-                    .streams()
-                    .stream(stream_id)
-                    .ok()
-                    .map(|stream| stream.recv_credit.limit())
-                    .filter(|window| *window > 0)
-            {
-                // Preserve consumption-clocked RFC 9000 §4.1 flow control when
-                // callers do not override per-stream windows explicitly: arming
-                // the stream's own initial receive window lets subsequent reads
-                // replenish MAX_STREAM_DATA only as bytes are actually drained.
-                connection.configure_stream_receive_window(cx, stream_id, initial_window)?;
-            }
-            let bytes = connection.read_stream(cx, stream_id, limit)?;
-            if !bytes.is_empty() && connection.can_send_app_data() {
-                let initial_conn_window = *self
-                    .streaming_receive
-                    .as_mut()
-                    .expect("streaming enabled")
-                    .initial_connection_recv_window
-                    .get_or_insert_with(|| connection.inner().streams().connection_recv_limit());
-                if initial_conn_window > 0 {
-                    let streams = connection.inner().streams();
-                    let consumed = streams.consumed_connection_receive_bytes();
-                    let current_limit = streams.connection_recv_limit();
-                    let desired = initial_conn_window
-                        .saturating_add(consumed)
-                        .min((1_u64 << 62) - 1);
-                    let hysteresis = (initial_conn_window / 16).max(1);
-                    if desired >= current_limit.saturating_add(hysteresis) {
-                        connection.advertise_connection_receive_limit(cx, desired)?;
-                    }
-                }
-            }
+            let bytes = self.read_with_credit(cx, connection, stream_id, limit)?;
             readiness.readable_bytes = if bytes.is_empty() {
                 0
             } else {
@@ -2476,7 +2445,85 @@ impl NativeH3Session {
         }
     }
 
+    /// Read a stream and let the peer send as much again (RFC 9000 section
+    /// 4.1). Credit follows consumption: bytes count once they have left the
+    /// QUIC stream for this session. A window that the caller configured for a
+    /// stream itself stays as it is.
+    fn read_with_credit(
+        &mut self,
+        cx: &Cx,
+        connection: &mut QuicConnection,
+        stream_id: StreamId,
+        max: usize,
+    ) -> Result<Bytes, NativeH3SessionError> {
+        if connection.can_send_app_data()
+            && let Ok(stream) = connection.inner().streams().stream(stream_id)
+            // With the final size known the peer has all the credit it needs.
+            && stream.final_size.is_none()
+            && connection
+                .inner()
+                .stream_recv_window_bytes(stream_id)
+                .is_ok_and(|window| window.is_none())
+        {
+            // Without a window of its own the stream keeps the one it was
+            // opened with, and each read moves it forward. Before a sixteenth
+            // has arrived no update can be due, so a control stream or a small
+            // message costs no frame.
+            let window = stream
+                .recv_credit
+                .limit()
+                .min(QUIC_VARINT_MAX.saturating_sub(stream.read_offset));
+            if window > 0 && stream.recv_credit.used() >= (window / 16).max(1) {
+                connection.configure_stream_receive_window(cx, stream_id, window)?;
+            }
+        }
+        let bytes = connection.read_stream(cx, stream_id, max)?;
+        self.renew_connection_credit(cx, connection)?;
+        Ok(bytes)
+    }
+
+    /// Let the peer send as many bytes on the connection as this session has
+    /// consumed. Bytes of a stream that was reset or is no longer received are
+    /// consumed too, and no read reports them: without this call they would use
+    /// up the connection for good.
+    fn renew_connection_credit(
+        &mut self,
+        cx: &Cx,
+        connection: &mut QuicConnection,
+    ) -> Result<(), NativeH3SessionError> {
+        if !connection.can_send_app_data() {
+            return Ok(());
+        }
+        let streams = connection.inner().streams();
+        let current = streams.connection_recv_limit();
+        let window = *self.initial_connection_recv_window.get_or_insert(current);
+        // Small steps are not worth a frame each.
+        let due = current.saturating_add((window / 16).max(1));
+        // No more can be consumed than has arrived. That is one comparison,
+        // while counting the consumed bytes visits every stream.
+        if window == 0 || window.saturating_add(streams.connection_received_bytes()) < due {
+            return Ok(());
+        }
+        let limit = window
+            .saturating_add(streams.consumed_connection_receive_bytes())
+            .min(QUIC_VARINT_MAX);
+        if limit >= due {
+            connection.advertise_connection_receive_limit(cx, limit)?;
+        }
+        Ok(())
+    }
+
     fn process_readiness(
+        &mut self,
+        cx: &Cx,
+        connection: &mut QuicConnection,
+        readiness: StreamReadiness,
+    ) -> Result<(), NativeH3SessionError> {
+        self.process_stream_readiness(cx, connection, readiness)?;
+        self.renew_connection_credit(cx, connection)
+    }
+
+    fn process_stream_readiness(
         &mut self,
         cx: &Cx,
         connection: &mut QuicConnection,
@@ -2555,18 +2602,19 @@ impl NativeH3Session {
             return Ok(());
         }
 
-        let incoming = self
-            .incoming
-            .entry(stream_id)
-            .or_insert_with(|| IncomingStream::new(stream_id));
+        let mut bytes = Bytes::new();
         if readiness.readable_bytes > 0 {
             let mut max_read = usize::try_from(readiness.readable_bytes).unwrap_or(usize::MAX);
             if self.dynamic_receive.is_some() {
                 max_read = max_read.min(NATIVE_H3_MAX_QPACK_DECODER_CAPACITY);
             }
-            let bytes = connection.read_stream(cx, stream_id, max_read)?;
-            incoming.bytes.extend_from_slice(&bytes);
+            bytes = self.read_with_credit(cx, connection, stream_id, max_read)?;
         }
+        self.incoming
+            .entry(stream_id)
+            .or_insert_with(|| IncomingStream::new(stream_id))
+            .bytes
+            .extend_from_slice(&bytes);
         self.decode_stream(stream_id)?;
         if self.reset_rejected_requests(cx, connection)? {
             return Ok(());

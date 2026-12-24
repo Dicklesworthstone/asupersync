@@ -11,7 +11,9 @@ use crate::net::quic_native::handshake_driver::tests::{
     CA_CERT_PEM, LEAF_CERT_PEM, leaf_key, parse_one_cert,
 };
 use crate::net::quic_native::handshake_driver::{client_config, close_initial, server_config};
-use crate::net::quic_native::{QuicConnectionState, QuicTlsError, StreamId};
+use crate::net::quic_native::{
+    FlowControlError, QuicConnectionState, QuicStreamError, QuicTlsError, StreamId,
+};
 use futures_lite::future::{block_on, zip};
 use rustls::pki_types::ServerName;
 
@@ -60,13 +62,14 @@ fn bind_transport_parameters_keeps_bidi_windows_when_uni_is_omitted() {
             uni: 0,
         }
     );
-    // Receive side mirrors the mapping and is capped by the configured
-    // window: the local `bidi_remote` of 1 MiB clamps to 256 KiB.
+    // Receive side mirrors the mapping. The peer was told 1 MiB for
+    // `bidi_remote` and may use it, although 256 KiB are configured
+    // (RFC 9000 section 4.1).
     assert_eq!(
         bound.recv_windows,
         StreamWindows {
             local_bidi: 3_000,
-            remote_bidi: 1 << 18,
+            remote_bidi: 1 << 20,
             uni: 0,
         }
     );
@@ -74,7 +77,7 @@ fn bind_transport_parameters_keeps_bidi_windows_when_uni_is_omitted() {
     assert_eq!(bound.config.recv_window, 1 << 18);
     assert_eq!(bound.config.max_local_bidi, 2);
     assert_eq!(bound.config.connection_send_limit, 1 << 19);
-    assert_eq!(bound.config.connection_recv_limit, 1 << 20);
+    assert_eq!(bound.config.connection_recv_limit, 1 << 21);
     // The authenticated handoff applies DATAGRAM, ACK timing and migration
     // together after this flow-control-only binding.
     assert_eq!(
@@ -1814,4 +1817,138 @@ fn a_stateless_reset_ends_a_client_connection_without_another_packet() {
             );
         }));
     }
+}
+
+/// The peer may use what it was told, whatever this endpoint is configured
+/// for (RFC 9000 section 4.1). It used to be closed with FLOW_CONTROL_ERROR.
+#[test]
+fn a_peer_may_use_all_of_the_window_that_was_advertised() {
+    block_on(async {
+        const ADVERTISED: u64 = 40_000;
+        let cx = Cx::for_testing();
+        let client_config = NativeQuicConnectionConfig::default();
+        let server_config = NativeQuicConnectionConfig {
+            recv_window: 4_000,
+            connection_recv_limit: 8_000,
+            ..client_config
+        };
+        let parameters = TransportParameters {
+            initial_max_data: Some(ADVERTISED),
+            initial_max_stream_data_bidi_local: Some(ADVERTISED),
+            initial_max_stream_data_bidi_remote: Some(ADVERTISED),
+            initial_max_streams_bidi: Some(4),
+            ..TransportParameters::default()
+        };
+        let (mut client, mut server) = authenticated_udp_pair_with_parameters(
+            client_config,
+            server_config,
+            &parameters,
+            &parameters,
+        )
+        .await;
+        let total = usize::try_from(ADVERTISED).unwrap();
+        let connection = client.connection.inner_mut();
+        let stream = connection.open_local_bidi(&cx).unwrap();
+        connection
+            .write_stream_bytes(&cx, stream, Bytes::from(vec![7; total]), true)
+            .unwrap();
+        let mut received = 0;
+        for _ in 0..400 {
+            client
+                .drive_io_once(&cx, Duration::from_millis(10))
+                .await
+                .unwrap();
+            server
+                .drive_io_once(&cx, Duration::from_millis(10))
+                .await
+                .expect("bytes within the advertised window are no violation");
+            let connection = server.connection.inner_mut();
+            if connection.streams().stream(stream).is_ok() {
+                received += connection
+                    .read_stream_bytes(&cx, stream, total)
+                    .unwrap()
+                    .len();
+            }
+            if received == total {
+                break;
+            }
+        }
+        assert_eq!(received, total);
+        assert_eq!(
+            server.connection.inner().state(),
+            QuicConnectionState::Established
+        );
+    });
+}
+
+/// The configured send limits bound what waits in this endpoint. The peer's
+/// credit is a different limit and stays as the peer stated it.
+#[test]
+fn a_connection_over_udp_queues_no_more_than_its_configured_send_limits() {
+    block_on(async {
+        let cx = Cx::for_testing();
+        let server_config = NativeQuicConnectionConfig::default();
+        let client_config = NativeQuicConnectionConfig {
+            send_window: 4_096,
+            connection_send_limit: 6_144,
+            ..server_config
+        };
+        let parameters = TransportParameters {
+            initial_max_data: Some(1 << 30),
+            initial_max_stream_data_bidi_local: Some(1 << 30),
+            initial_max_stream_data_bidi_remote: Some(1 << 30),
+            initial_max_streams_bidi: Some(4),
+            ..TransportParameters::default()
+        };
+        let (mut client, _server) = authenticated_udp_pair_with_parameters(
+            client_config,
+            server_config,
+            &parameters,
+            &parameters,
+        )
+        .await;
+        let connection = client.connection.inner_mut();
+        let first = connection.open_local_bidi(&cx).unwrap();
+        let second = connection.open_local_bidi(&cx).unwrap();
+        // Write until refused: the number of bytes taken, and the refusal.
+        let fill = |connection: &mut NativeQuicConnection, stream| {
+            let mut taken = 0_u64;
+            loop {
+                match connection.write_stream_bytes(
+                    &cx,
+                    stream,
+                    Bytes::from_static(&[7; 1_000]),
+                    false,
+                ) {
+                    Ok(()) => taken += 1_000,
+                    Err(error) => return (taken, error),
+                }
+                assert!(taken < 100_000, "nothing bounds the queue");
+            }
+        };
+        // Four writes stay below 4,096 bytes; the fifth is the last to start
+        // below it. The connection has room for two more on another stream.
+        let (taken, refusal) = fill(connection, first);
+        assert_eq!(taken, 5_000);
+        assert_eq!(
+            refusal,
+            NativeQuicConnectionError::Stream(QuicStreamError::Flow(FlowControlError::Exhausted {
+                attempted: 1_000,
+                remaining: 0,
+            }))
+        );
+        assert_eq!(fill(connection, second).0, 2_000);
+        assert_eq!(connection.stream_send_credit_remaining(first), 0);
+        assert_eq!(
+            connection.streams().peer_stream_credit(first),
+            (1 << 30) - 5_000
+        );
+
+        // The server is never driven, so no frame of it can have made room.
+        client
+            .drive_io_once(&cx, Duration::from_millis(1))
+            .await
+            .unwrap();
+        assert!(fill(client.connection.inner_mut(), first).0 > 0);
+    });
 }

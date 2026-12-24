@@ -285,12 +285,29 @@ pub struct NativeQuicConnectionConfig {
     /// Local unidirectional stream limit.
     pub max_local_uni: u64,
     /// Per-stream send window.
+    ///
+    /// On a connection made over UDP the peer's transport parameters set the
+    /// send credit (RFC 9000 section 4.1). This is then the bound on payload
+    /// that one stream holds until packets carry it. While that much waits,
+    /// `write_stream_bytes` and `reserve_stream_send` answer
+    /// [`FlowControlError::Exhausted`] and `poll_stream_send_capacity` is
+    /// pending until queued bytes leave. A write is taken whole while less
+    /// than the bound waits, so it can pass the bound by its own length.
     pub send_window: u64,
     /// Per-stream receive window.
+    ///
+    /// Over UDP the limit is what this endpoint has advertised, for a peer may
+    /// use all of that. The managed server never advertises more than this
+    /// value; for `connect` and `accept` a larger one in the caller's
+    /// parameters is kept to and logged as a warning.
     pub recv_window: u64,
     /// Connection-level send-data limit.
+    ///
+    /// Over UDP the bound on payload that all streams together hold until
+    /// packets carry it, in the same way as [`Self::send_window`].
     pub connection_send_limit: u64,
-    /// Connection-level receive-data limit.
+    /// Connection-level receive-data limit. Over UDP the advertised value
+    /// counts, as for [`Self::recv_window`].
     pub connection_recv_limit: u64,
     /// Peer-advertised RFC 9221 `max_datagram_frame_size` cap for DATAGRAM frames.
     pub max_datagram_frame_size: usize,
@@ -319,6 +336,19 @@ enum RetransmittableFrameRef {
     StopSending {
         stream_id: StreamId,
         error_code: u64,
+    },
+    /// Credit is repeated only while it is the current limit (RFC 9000 section
+    /// 13.3): a later frame has replaced an older one.
+    MaxData {
+        limit: u64,
+    },
+    MaxStreamData {
+        stream_id: StreamId,
+        limit: u64,
+    },
+    MaxStreams {
+        limit: u64,
+        bidirectional: bool,
     },
 }
 
@@ -353,6 +383,23 @@ impl RetransmittableFrameRef {
                 stream_id: StreamId(stream_id.value()),
                 error_code: error_code.value(),
             }),
+            QuicFrame::MaxData { maximum_data } => Some(Self::MaxData {
+                limit: maximum_data.value(),
+            }),
+            QuicFrame::MaxStreamData {
+                stream_id,
+                maximum_stream_data,
+            } => Some(Self::MaxStreamData {
+                stream_id: StreamId(stream_id.value()),
+                limit: maximum_stream_data.value(),
+            }),
+            QuicFrame::MaxStreams {
+                maximum_streams,
+                bidirectional,
+            } => Some(Self::MaxStreams {
+                limit: maximum_streams.value(),
+                bidirectional: *bidirectional,
+            }),
             _ => None,
         }
     }
@@ -376,6 +423,20 @@ impl RetransmittableFrameRef {
             } => Some(QuicFrame::StopSending {
                 stream_id: VarInt::from_u64_unchecked(stream_id.0),
                 error_code: VarInt::from_u64_unchecked(error_code),
+            }),
+            Self::MaxData { limit } => Some(QuicFrame::MaxData {
+                maximum_data: VarInt::from_u64_unchecked(limit),
+            }),
+            Self::MaxStreamData { stream_id, limit } => Some(QuicFrame::MaxStreamData {
+                stream_id: VarInt::from_u64_unchecked(stream_id.0),
+                maximum_stream_data: VarInt::from_u64_unchecked(limit),
+            }),
+            Self::MaxStreams {
+                limit,
+                bidirectional,
+            } => Some(QuicFrame::MaxStreams {
+                maximum_streams: VarInt::from_u64_unchecked(limit),
+                bidirectional,
             }),
         }
     }
@@ -1430,9 +1491,10 @@ impl NativeQuicConnection {
 
     /// Poll the application payload capacity available to one stream.
     ///
-    /// The returned capacity is bounded by both the stream and connection
-    /// send windows. `Pending` registers `task_cx` for either corresponding
-    /// flow-control update.
+    /// The returned capacity is bounded by the stream's credit, the
+    /// connection's credit and the local bounds on queued bytes. `Pending`
+    /// registers `task_cx` for more credit and, at a local bound, for queued
+    /// bytes leaving.
     pub fn poll_stream_send_capacity(
         &mut self,
         cx: &Cx,
@@ -1533,10 +1595,12 @@ impl NativeQuicConnection {
 
     /// Reserve stream-send capacity before transferring ownership of a payload.
     ///
-    /// This checks `cx`, connection/stream state, and both flow-control windows
-    /// synchronously. No application bytes, FIN, or send credit are consumed
-    /// until [`NativeQuicStreamSendPermit::commit`]. A flow-control refusal
-    /// queues the same BLOCKED notification as [`Self::write_stream_bytes`].
+    /// This checks `cx`, connection/stream state, both flow-control windows and
+    /// the local bounds on queued bytes synchronously. No application bytes,
+    /// FIN, or send credit are consumed until
+    /// [`NativeQuicStreamSendPermit::commit`]. A refusal for want of credit
+    /// queues the same BLOCKED notification as [`Self::write_stream_bytes`]; one
+    /// at a local bound gives the same error and tells the peer nothing.
     ///
     /// On refusal the caller still owns its payload and can drive the connection
     /// and use [`Self::poll_stream_send_capacity`] before retrying. A successful
@@ -1575,6 +1639,11 @@ impl NativeQuicConnection {
     }
 
     /// Queue application bytes for reliable STREAM frame emission.
+    ///
+    /// Takes all of `data` or none. [`FlowControlError::Exhausted`] means that
+    /// the peer's credit does not cover it or, over UDP, that a local bound on
+    /// queued bytes is reached ([`NativeQuicConnectionConfig::send_window`]);
+    /// [`Self::poll_stream_send_capacity`] waits for either.
     pub fn write_stream_bytes(
         &mut self,
         cx: &Cx,
@@ -1822,10 +1891,31 @@ impl NativeQuicConnection {
         }
     }
 
-    /// Remaining send credit for one stream (0 for unknown streams).
+    /// Send credit that one stream has left for writes (0 for unknown
+    /// streams): the peer's, or the room below
+    /// [`NativeQuicConnectionConfig::send_window`] if that is smaller. The
+    /// connection's part is [`StreamTable::connection_send_remaining`].
     #[must_use]
     pub fn stream_send_credit_remaining(&self, id: StreamId) -> u64 {
         self.streams.stream_send_credit_remaining(id)
+    }
+
+    /// Payload that a write to this stream may carry now, by credit and by the
+    /// local bounds on queued bytes; zero when it would have to wait.
+    #[cfg(feature = "http3")]
+    pub(crate) fn stream_send_capacity(
+        &self,
+        id: StreamId,
+    ) -> Result<u64, NativeQuicConnectionError> {
+        self.streams
+            .stream_send_capacity(id, 1)
+            .map_err(map_stream_table_error)
+    }
+
+    /// Bound the payload that writes leave waiting for packet assembly.
+    #[cfg(any(test, feature = "tls"))]
+    pub(crate) fn set_send_queue_bounds(&mut self, stream: u64, connection: u64) {
+        self.streams.set_send_queue_bounds(stream, connection);
     }
 
     /// Queue a MAX_STREAM_DATA advertisement, replacing any pending one for
@@ -3184,6 +3274,27 @@ impl NativeQuicConnection {
         self.requeue_retransmittable_refs(&lost_refs)
     }
 
+    /// Whether a lost frame still says something: credit that a later frame has
+    /// raised, or that its stream no longer needs, does not.
+    fn is_worth_repeating(&self, frame_ref: &RetransmittableFrameRef) -> bool {
+        match *frame_ref {
+            RetransmittableFrameRef::MaxData { limit } => {
+                limit == self.streams.connection_recv_limit()
+            }
+            RetransmittableFrameRef::MaxStreamData { stream_id, limit } => {
+                self.streams.recv_window_advertisement(stream_id) == Some(limit)
+            }
+            RetransmittableFrameRef::MaxStreams {
+                limit,
+                bidirectional,
+            } => {
+                let (bidi, uni) = self.streams.remote_stream_limits();
+                limit == if bidirectional { bidi } else { uni }
+            }
+            _ => true,
+        }
+    }
+
     fn requeue_retransmittable_refs(
         &mut self,
         refs: &[RetransmittableFrameRef],
@@ -3200,6 +3311,7 @@ impl NativeQuicConnection {
                         .requeue_sent_stream_frame(*stream_id, *offset)
                         .map_err(map_stream_table_error)?;
                 }
+                _ if !self.is_worth_repeating(frame_ref) => {}
                 _ => {
                     let control = frame_ref
                         .control_frame()
@@ -4751,9 +4863,9 @@ impl NativeQuicConnection {
     /// RFC 9000 19.12 and 19.13: name the limit that refused a write, the
     /// stream's (STREAM_DATA_BLOCKED) or else the connection's (DATA_BLOCKED).
     fn queue_blocked_frame(&mut self, id: StreamId, len: u64) {
-        if self.streams.stream_send_credit_remaining(id) < len {
+        if self.streams.peer_stream_credit(id) < len {
             self.queue_stream_data_blocked(id);
-        } else if self.streams.connection_send_remaining() < len {
+        } else if self.streams.peer_connection_credit() < len {
             let limit = self.streams.connection_send_limit();
             self.pending_control_frames
                 .retain(|frame| !matches!(frame, QuicFrame::DataBlocked { .. }));

@@ -746,6 +746,7 @@ impl NativeQuicUdpConnection {
             );
         }
         let reset_token = peer_reset_token(role, &peer_parameters)?;
+        warn_of_wider_advertisement(&connection_config, &local_parameters);
         let bound =
             bind_transport_parameters(connection_config, &local_parameters, &peer_parameters);
 
@@ -753,6 +754,12 @@ impl NativeQuicUdpConnection {
             StreamRole::Client => QuicConnection::client(bound.config),
             StreamRole::Server => QuicConnection::server(bound.config),
         };
+        // `bound.config` holds the peer's limits by now. The configured ones
+        // bound what this endpoint queues.
+        connection.inner_mut().set_send_queue_bounds(
+            connection_config.send_window,
+            connection_config.connection_send_limit,
+        );
         if let Some(token) = reset_token {
             connection.inner_mut().set_peer_stateless_reset_token(token);
         }
@@ -1822,15 +1829,17 @@ impl NativeQuicUdpConnection {
 /// both endpoints have been applied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct BoundTransportParameters {
-    /// Stream counts, connection-level limits and the DATAGRAM cap, each the
-    /// smaller of the configured value and the negotiated one. `send_window`
-    /// and `recv_window` stay the configured per-stream caps.
+    /// Stream counts and the DATAGRAM cap, each the smaller of the configured
+    /// value and the negotiated one, and the connection-level limits exactly as
+    /// the endpoint that receives has advertised them.
     config: NativeQuicConnectionConfig,
     /// Per-type initial send windows: the peer's `initial_max_stream_data_*`
-    /// values capped by `config.send_window` (RFC 9000 §18.2).
+    /// values (RFC 9000 §18.2). `config.send_window` bounds the bytes queued
+    /// here, not the credit.
     send_windows: StreamWindows,
     /// Per-type initial receive windows: this endpoint's
-    /// `initial_max_stream_data_*` values capped by `config.recv_window`.
+    /// `initial_max_stream_data_*` values. A peer may use all of what was
+    /// advertised (RFC 9000 §4.1), whatever `config.recv_window` says.
     recv_windows: StreamWindows,
 }
 
@@ -1853,6 +1862,34 @@ fn peer_reset_token(
             })
         })
         .transpose()
+}
+
+/// Say so when this endpoint has advertised a larger receive window than it is
+/// configured for. The peer may use what it was told, so the advertised value
+/// holds, and more can arrive than the configuration suggests.
+fn warn_of_wider_advertisement(
+    config: &NativeQuicConnectionConfig,
+    advertised: &TransportParameters,
+) {
+    let stream = [
+        advertised.initial_max_stream_data_bidi_local,
+        advertised.initial_max_stream_data_bidi_remote,
+        advertised.initial_max_stream_data_uni,
+    ]
+    .into_iter()
+    .flatten()
+    .max()
+    .unwrap_or(0);
+    let connection = advertised.initial_max_data.unwrap_or(0);
+    if stream > config.recv_window || connection > config.connection_recv_limit {
+        warn!(
+            advertised_stream_window = stream,
+            configured_stream_window = config.recv_window,
+            advertised_connection_window = connection,
+            configured_connection_window = config.connection_recv_limit,
+            "QUIC transport parameters advertise a larger receive window than configured; the advertised one holds"
+        );
+    }
 }
 
 /// Bind both endpoints' transport parameters onto the connection configuration.
@@ -1882,20 +1919,19 @@ fn bind_transport_parameters(
     // (such as quinn) that wait until their advertised window is partially
     // consumed before issuing MAX_DATA / MAX_STREAM_DATA updates.
     config.connection_send_limit = peer.initial_max_data.unwrap_or(0);
-    config.connection_recv_limit = config
-        .connection_recv_limit
-        .min(local.initial_max_data.unwrap_or(0));
+    // The same rule binds this endpoint: a smaller limit than the advertised
+    // one closes the connection on a peer that keeps to what it was told.
+    config.connection_recv_limit = local.initial_max_data.unwrap_or(0);
 
     let send_windows = StreamWindows {
         local_bidi: peer.initial_max_stream_data_bidi_remote.unwrap_or(0),
         remote_bidi: peer.initial_max_stream_data_bidi_local.unwrap_or(0),
         uni: peer.initial_max_stream_data_uni.unwrap_or(0),
     };
-    let recv_cap = config.recv_window;
     let recv_windows = StreamWindows {
-        local_bidi: recv_cap.min(local.initial_max_stream_data_bidi_local.unwrap_or(0)),
-        remote_bidi: recv_cap.min(local.initial_max_stream_data_bidi_remote.unwrap_or(0)),
-        uni: recv_cap.min(local.initial_max_stream_data_uni.unwrap_or(0)),
+        local_bidi: local.initial_max_stream_data_bidi_local.unwrap_or(0),
+        remote_bidi: local.initial_max_stream_data_bidi_remote.unwrap_or(0),
+        uni: local.initial_max_stream_data_uni.unwrap_or(0),
     };
     BoundTransportParameters {
         config,

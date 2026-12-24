@@ -3523,3 +3523,276 @@ fn initial_stream_windows_apply_per_stream_type() {
     let later_bidi = table.open_local_bidi().unwrap();
     assert_eq!(table.stream_send_credit_remaining(later_bidi), 1);
 }
+
+/// The payload that really waits, counted frame by frame.
+fn queued_payload(table: &StreamTable) -> u64 {
+    table
+        .streams
+        .values()
+        .flat_map(|stream| &stream.pending_send_frames)
+        .map(|frame| frame.data.len() as u64)
+        .sum()
+}
+
+fn at_a_bound(attempted: u64) -> Result<(), StreamTableError> {
+    Err(StreamTableError::Stream(QuicStreamError::Flow(
+        FlowControlError::Exhausted {
+            attempted,
+            remaining: 0,
+        },
+    )))
+}
+
+#[test]
+fn queued_bytes_stop_at_the_local_bounds_whatever_the_peer_allows() {
+    // The peer grants all that QUIC can express and reads nothing.
+    let mut table = StreamTable::new(StreamRole::Client, 3, 0, VARINT_MAX, 0);
+    let first = table.open_local_bidi().unwrap();
+    let second = table.open_local_bidi().unwrap();
+    let write = |table: &mut StreamTable, id, len: usize| {
+        table.write_stream_bytes(id, Bytes::from(vec![7; len]), false)
+    };
+
+    // Without bounds, as for connections that no UDP handshake has made.
+    write(&mut table, first, 1_000_000).unwrap();
+    table.reset_stream_send(first, 0, 1_000_000).unwrap();
+    assert_eq!(table.pending_stream_data_bytes(), 0);
+
+    let first = table.open_local_bidi().unwrap();
+    table.set_send_queue_bounds(1_000, 1_500);
+    let mut accepted = 0;
+    while write(&mut table, first, 100).is_ok() {
+        accepted += 100;
+        assert!(accepted <= 1_000, "a stream queues no more than its bound");
+    }
+    assert_eq!(accepted, 1_000);
+    assert_eq!(write(&mut table, first, 100), at_a_bound(100));
+    // A refusal takes nothing: neither bytes nor credit.
+    assert_eq!(table.stream(first).unwrap().send_offset, 1_000);
+    assert_eq!(table.peer_stream_credit(first), VARINT_MAX - 1_000);
+    assert_eq!(table.stream_send_credit_remaining(first), 0);
+    // Whoever asks for a stream to write to is sent to the one with room.
+    for _ in 0..3 {
+        assert_eq!(table.next_writable_stream(), Some(second));
+    }
+    // FIN carries no payload.
+    table.finish_stream_send(first).unwrap();
+
+    // The connection's bound covers what the stream's own bound still allows,
+    // and one write is taken whole while less than the bound waits.
+    write(&mut table, second, 400).unwrap();
+    write(&mut table, second, 5_000).unwrap();
+    assert_eq!(write(&mut table, second, 1), at_a_bound(1));
+    assert_eq!(table.queued_send_bytes, 6_400);
+
+    // The adapter for `AsyncWrite` waits at the same place.
+    let (counter, waker) = counting_waker();
+    let mut cx = Context::from_waker(&waker);
+    let mut io = table.stream_io(second).unwrap();
+    assert!(AsyncWrite::poll_write(Pin::new(&mut io), &mut cx, b"x").is_pending());
+    while table.pop_stream_frame_for(second, 700).is_some() {}
+    assert!(counter.count() > 0);
+    let mut io = table.stream_io(second).unwrap();
+    assert!(matches!(
+        AsyncWrite::poll_write(Pin::new(&mut io), &mut cx, b"x"),
+        Poll::Ready(Ok(1))
+    ));
+}
+
+#[test]
+fn a_writer_at_a_local_bound_goes_on_when_queued_bytes_leave() {
+    let mut table = StreamTable::new(StreamRole::Client, 2, 0, VARINT_MAX, 0);
+    let first = table.open_local_bidi().unwrap();
+    let second = table.open_local_bidi().unwrap();
+    let (counter, waker) = counting_waker();
+    let mut cx = Context::from_waker(&waker);
+
+    // At the stream's bound: 1,000 of 1,000 bytes wait.
+    table.set_send_queue_bounds(1_000, 10_000);
+    table
+        .write_stream_bytes(first, Bytes::from(vec![1; 1_000]), false)
+        .unwrap();
+    assert!(
+        table
+            .poll_stream_send_capacity(first, 1, &mut cx)
+            .is_pending()
+    );
+    assert_eq!(counter.count(), 0);
+    let frame = table.pop_next_stream_frame(300).unwrap();
+    assert_eq!(counter.count(), 1, "room, and no frame from the peer");
+    assert!(matches!(
+        table.poll_stream_send_capacity(first, 1, &mut cx),
+        Poll::Ready(Ok(300))
+    ));
+    // One write of 900 bytes is taken whole; it needs no more than some room.
+    assert!(matches!(
+        table.poll_stream_send_capacity(first, 900, &mut cx),
+        Poll::Ready(Ok(900))
+    ));
+    // A frame that packet assembly gives back waits again.
+    table.requeue_unemitted_stream_frame(frame).unwrap();
+    assert!(
+        table
+            .poll_stream_send_capacity(first, 1, &mut cx)
+            .is_pending()
+    );
+
+    // At the connection's bound the bytes of another stream hold a writer up,
+    // and the first of them to leave wakes it. It has a waker of its own here,
+    // for the other stream's writer is woken too.
+    let (counter, waker) = counting_waker();
+    let mut cx = Context::from_waker(&waker);
+    table.set_send_queue_bounds(1_000, 1_000);
+    assert!(
+        table
+            .poll_stream_send_capacity(second, 1, &mut cx)
+            .is_pending()
+    );
+    assert!(table.pop_stream_frame_for(first, 400).is_some());
+    assert_eq!(counter.count(), 1);
+    while table.pop_stream_frame_for(first, 400).is_some() {}
+    assert!(matches!(
+        table.poll_stream_send_capacity(second, 1, &mut cx),
+        Poll::Ready(Ok(1_000))
+    ));
+
+    // A reset drops queued bytes and makes room as well.
+    table
+        .write_stream_bytes(first, Bytes::from(vec![1; 1_000]), false)
+        .unwrap();
+    assert!(
+        table
+            .poll_stream_send_capacity(second, 1, &mut cx)
+            .is_pending()
+    );
+    let before = counter.count();
+    table.reset_stream_send(first, 9, 2_000).unwrap();
+    assert_eq!(counter.count(), before + 1);
+
+    // Credit that is missing as well is still waited for.
+    table.set_initial_stream_windows(StreamWindows::uniform(0), StreamWindows::uniform(0));
+    assert!(table.send_room_waiters.is_empty());
+}
+
+#[test]
+fn a_local_bound_never_shuts_a_connection_for_good() {
+    let mut table = StreamTable::new(StreamRole::Client, 1, 0, VARINT_MAX, 0);
+    let stream = table.open_local_bidi().unwrap();
+    // Zero admits one write at a time.
+    table.set_send_queue_bounds(0, 0);
+    let write = |table: &mut StreamTable| {
+        table.write_stream_bytes(stream, Bytes::from_static(b"abc"), false)
+    };
+    write(&mut table).unwrap();
+    assert_eq!(write(&mut table), at_a_bound(3));
+    // `stream_mut` is public and goes past the table's own count.
+    table
+        .stream_mut(stream)
+        .unwrap()
+        .pop_pending_stream_frame(16)
+        .unwrap();
+    assert_eq!(table.queued_send_bytes, 3);
+    write(&mut table).unwrap();
+}
+
+#[test]
+fn the_queue_count_follows_every_change_of_the_queue() {
+    let mut table = StreamTable::new(StreamRole::Client, 4, 0, VARINT_MAX, 0);
+    let ids: Vec<StreamId> = (0..4).map(|_| table.open_local_bidi().unwrap()).collect();
+    let mut sent: Vec<(StreamId, u64)> = Vec::new();
+    let mut state = 0x9e37_79b9_u64;
+    let mut next = |bound: u64| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) % bound
+    };
+    let mut requeued = 0;
+    for step in 0..4_000 {
+        let id = ids[usize::try_from(next(4)).unwrap()];
+        match next(6) {
+            0 | 1 => {
+                let len = usize::try_from(next(90)).unwrap();
+                // Fails on the stream that has been reset.
+                let _ = table.write_stream_bytes(id, Bytes::from(vec![0; len]), false);
+            }
+            2 => {
+                let max = usize::try_from(next(70)).unwrap();
+                if let Some(frame) = table.pop_stream_frame_for(id, max) {
+                    sent.push((id, frame.offset));
+                }
+            }
+            3 => {
+                let max = usize::try_from(next(70)).unwrap();
+                if let Some(frame) = table.pop_next_stream_frame(max) {
+                    sent.push((frame.stream_id, frame.offset));
+                }
+            }
+            4 => {
+                if let Some(frame) = table.pop_next_stream_frame(40) {
+                    table.requeue_unemitted_stream_frame(frame).unwrap();
+                }
+            }
+            _ => {
+                if !sent.is_empty() {
+                    let index = usize::try_from(next(sent.len() as u64)).unwrap();
+                    let (id, offset) = sent.swap_remove(index);
+                    table.requeue_sent_stream_frame(id, offset).unwrap();
+                    requeued += 1;
+                }
+            }
+        }
+        if step == 3_000 {
+            let final_size = table.stream(ids[1]).unwrap().send_offset;
+            table
+                .reset_stream_send(ids[1], 5, final_size)
+                .expect("reset");
+        }
+        let waiting = queued_payload(&table);
+        assert_eq!(table.queued_send_bytes, waiting, "step {step}");
+        assert_eq!(table.pending_stream_data_bytes(), waiting, "step {step}");
+    }
+    assert!(requeued > 100, "retransmissions took part");
+}
+
+#[test]
+fn a_writer_that_keeps_to_the_reported_credit_is_never_refused() {
+    // This is how a caller of v0.7.0 had to write, whose credit the configured
+    // send window capped.
+    let mut table = StreamTable::new(StreamRole::Client, 2, 0, 3_000, 0);
+    let ids = [
+        table.open_local_bidi().unwrap(),
+        table.open_local_bidi().unwrap(),
+    ];
+    table.set_send_queue_bounds(1_000, 1_700);
+    let mut written = [0; 2];
+    for round in 0..200 {
+        for (index, id) in ids.into_iter().enumerate() {
+            loop {
+                let credit = table
+                    .stream_send_credit_remaining(id)
+                    .min(table.connection_send_remaining())
+                    .min(300);
+                if credit == 0 {
+                    break;
+                }
+                let data = Bytes::from(vec![0; usize::try_from(credit).unwrap()]);
+                table
+                    .write_stream_bytes(id, data, false)
+                    .expect("a write within the reported credit");
+                written[index] += credit;
+            }
+        }
+        // Such a writer stays below the bounds to the byte.
+        assert!(table.pending_stream_data_bytes_for(ids[0]) <= 1_000);
+        assert!(table.pending_stream_data_bytes() <= 1_700);
+        if round == 0 {
+            assert_eq!(written, [1_000, 700]);
+            assert_eq!(table.next_writable_stream(), None);
+        }
+        table.pop_next_stream_frame(100);
+    }
+    // In the end the peer's credit is used up, not the room.
+    assert_eq!(written, [3_000, 3_000]);
+    assert_eq!(table.pending_stream_data_bytes(), 0);
+}

@@ -443,8 +443,9 @@ impl QuicConnection {
     ///
     /// # Errors
     /// Returns a [`NativeQuicConnectionError`] if `cx` is cancelled, the
-    /// connection is not in a data-transfer state, the stream is unknown, or the
-    /// flow-control window is exhausted (a `STREAM_DATA_BLOCKED` is queued).
+    /// connection is not in a data-transfer state, the stream is unknown, the
+    /// flow-control window is exhausted (a `STREAM_DATA_BLOCKED` is queued), or
+    /// as many bytes wait for packets as the local bounds allow.
     pub fn write_control(
         &mut self,
         cx: &Cx,
@@ -455,7 +456,20 @@ impl QuicConnection {
         self.inner.write_stream_bytes(cx, stream, data, fin)
     }
 
+    /// Payload that a write to `stream` may carry now, by credit and by the
+    /// local bounds on queued bytes; zero when it would have to wait.
+    #[cfg(feature = "http3")]
+    pub(crate) fn stream_send_capacity(
+        &self,
+        stream: StreamId,
+    ) -> Result<u64, NativeQuicConnectionError> {
+        self.inner.stream_send_capacity(stream)
+    }
+
     /// Queue reliable ordered bytes on any locally writable stream.
+    ///
+    /// Takes all of `data` or none; see
+    /// [`NativeQuicConnection::write_stream_bytes`] for refusals.
     pub fn write_stream(
         &mut self,
         cx: &Cx,

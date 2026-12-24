@@ -5129,3 +5129,162 @@ fn a_stateless_reset_needs_the_token_the_peers_address_and_21_bytes() {
     assert!(conn.take_stateless_reset(peer, &reset(42), 2));
     assert!(!conn.close_was_peer_initiated() && !conn.was_stateless_reset());
 }
+
+/// Credit frames that wait for a packet.
+fn queued_credit(conn: &NativeQuicConnection) -> Vec<QuicFrame> {
+    conn.pending_control_frames
+        .iter()
+        .filter(|frame| {
+            matches!(
+                frame,
+                QuicFrame::MaxData { .. }
+                    | QuicFrame::MaxStreamData { .. }
+                    | QuicFrame::MaxStreams { .. }
+            )
+        })
+        .cloned()
+        .collect()
+}
+
+/// Send what waits in one packet.
+fn send_packet(conn: &mut NativeQuicConnection, at_micros: u64) -> (u64, Vec<QuicFrame>) {
+    let cx = test_cx();
+    let frames = conn
+        .generate_frames(&cx, PacketNumberSpace::ApplicationData, 1_000)
+        .expect("frames");
+    let number = conn
+        .on_packet_sent_with_frames(
+            &cx,
+            PacketNumberSpace::ApplicationData,
+            1_000,
+            true,
+            true,
+            at_micros,
+            &frames,
+        )
+        .expect("sent");
+    (number, frames)
+}
+
+/// Let the peer acknowledge four later packets, so that every earlier one
+/// counts as lost.
+fn lose_what_was_sent(conn: &mut NativeQuicConnection, at_micros: u64) {
+    let cx = test_cx();
+    let mut later = Vec::new();
+    for step in 0..4 {
+        conn.queue_ping(&cx).expect("ping");
+        later.push(send_packet(conn, at_micros + step).0);
+    }
+    let event = conn
+        .on_ack_received(
+            &cx,
+            PacketNumberSpace::ApplicationData,
+            &later,
+            0,
+            at_micros + 1_000,
+        )
+        .expect("ACK");
+    assert!(event.lost_packets > 0, "{event:?}");
+}
+
+#[test]
+fn lost_credit_is_sent_again() {
+    // RFC 9000 section 13.3. The peer sends nothing once its credit is used up,
+    // so no later packet of ours would carry the lost limit.
+    let cx = test_cx();
+    let mut conn = established_server_conn();
+    let request = StreamId(0);
+    conn.accept_remote_stream(&cx, request).expect("request");
+    conn.receive_stream_bytes(&cx, request, 0, Bytes::from(vec![1; 200]), false)
+        .expect("request bytes");
+    conn.configure_stream_recv_window(&cx, request, 1 << 21)
+        .expect("window");
+    let data_limit = conn.streams.connection_recv_limit() + 4_096;
+    conn.advertise_connection_recv_limit(&cx, data_limit)
+        .expect("MAX_DATA");
+    let streams = conn.streams.remote_stream_limits().0 + 1;
+    conn.set_remote_stream_limits(streams, 0);
+    let expected = queued_credit(&conn);
+    assert_eq!(expected.len(), 3, "{expected:?}");
+
+    let (_, frames) = send_packet(&mut conn, 10_000);
+    assert!(expected.iter().all(|frame| frames.contains(frame)));
+    assert!(queued_credit(&conn).is_empty());
+    lose_what_was_sent(&mut conn, 20_000);
+    assert_eq!(queued_credit(&conn), expected);
+
+    // Once acknowledged it is not sent again.
+    let (number, _) = send_packet(&mut conn, 30_000);
+    conn.on_ack_received(
+        &cx,
+        PacketNumberSpace::ApplicationData,
+        &[number],
+        0,
+        31_000,
+    )
+    .expect("ACK");
+    assert!(queued_credit(&conn).is_empty());
+}
+
+#[test]
+fn lost_credit_is_not_sent_again_when_it_says_nothing_any_more() {
+    let cx = test_cx();
+    let mut conn = established_server_conn();
+    let request = StreamId(0);
+    conn.accept_remote_stream(&cx, request).expect("request");
+    conn.receive_stream_bytes(&cx, request, 0, Bytes::from(vec![1; 200]), false)
+        .expect("request bytes");
+    conn.configure_stream_recv_window(&cx, request, 1 << 21)
+        .expect("window");
+    let data_limit = conn.streams.connection_recv_limit() + 4_096;
+    conn.advertise_connection_recv_limit(&cx, data_limit)
+        .expect("MAX_DATA");
+    send_packet(&mut conn, 10_000);
+
+    // A higher limit goes out in a packet that arrives, and the request is
+    // complete.
+    conn.advertise_connection_recv_limit(&cx, data_limit + 1)
+        .expect("MAX_DATA");
+    assert_eq!(queued_credit(&conn).len(), 1);
+    conn.receive_stream_bytes(&cx, request, 200, Bytes::new(), true)
+        .expect("FIN");
+    lose_what_was_sent(&mut conn, 20_000);
+    assert_eq!(queued_credit(&conn), Vec::new());
+}
+
+#[test]
+fn a_write_refused_at_a_local_bound_tells_the_peer_nothing() {
+    let cx = test_cx();
+    let mut conn = established_conn();
+    conn.set_send_queue_bounds(100, 1_000);
+    let stream = conn.open_local_bidi(&cx).expect("open");
+    let write = |conn: &mut NativeQuicConnection| {
+        conn.write_stream_bytes(&cx, stream, vec![1; 100].into(), false)
+    };
+    write(&mut conn).expect("below the bound");
+    let refused = || {
+        NativeQuicConnectionError::Stream(QuicStreamError::Flow(FlowControlError::Exhausted {
+            attempted: 100,
+            remaining: 0,
+        }))
+    };
+    assert_eq!(write(&mut conn), Err(refused()));
+    assert_eq!(
+        conn.reserve_stream_send(&cx, stream, 100)
+            .map(|permit| permit.capacity()),
+        Err(refused())
+    );
+    // DATA_BLOCKED would claim that the peer's credit is used up.
+    assert!(
+        !conn.pending_control_frames.iter().any(|frame| matches!(
+            frame,
+            QuicFrame::DataBlocked { .. } | QuicFrame::StreamDataBlocked { .. }
+        )),
+        "{:?}",
+        conn.pending_control_frames
+    );
+    // The bytes leave in a packet; no frame from the peer is needed.
+    conn.generate_frames(&cx, PacketNumberSpace::ApplicationData, 1_000)
+        .expect("packet");
+    write(&mut conn).expect("room again");
+}

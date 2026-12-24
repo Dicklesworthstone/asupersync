@@ -42,8 +42,10 @@ use asupersync::net::quic_native::{
 };
 use asupersync::runtime::RuntimeBuilder;
 use asupersync::types::CancelKind;
+use asupersync::web::extract::RawBody;
 use asupersync::web::{
-    FnHandler, NativeH3Router, NativeH3RouterIngress, Response, Router, StatusCode, get, post,
+    FnHandler, FnHandler1, NativeH3Router, NativeH3RouterIngress, Response, Router, StatusCode,
+    get, post,
 };
 use bytes::Buf;
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
@@ -579,6 +581,156 @@ async fn case_quic_asup_client_to_quinn_server() -> Result<String, String> {
         String::from_utf8_lossy(&client_res.1),
         srv_bi
     ))
+}
+
+/// What our sender got through to a quinn server.
+#[derive(Debug, PartialEq, Eq)]
+struct SentToQuinn {
+    written: usize,
+    /// How often nothing was queued any more and quinn's credit was used up.
+    blocked: usize,
+    /// No byte could be written for [`NO_PROGRESS_LIMIT`].
+    timed_out: bool,
+}
+
+const NO_PROGRESS_LIMIT: Duration = Duration::from_secs(4);
+
+/// The default of `quinn::TransportConfig::stream_receive_window`.
+const QUINN_DEFAULT_STREAM_WINDOW: usize = 1_250_000;
+
+/// E2E-QUIC-06: our client sends 5 MB to a quinn server with its default
+/// window of 1.25 MB, twenty times our own `send_window`. quinn announces new
+/// credit only after an eighth of its window has been read, so a sender that
+/// takes its smaller `send_window` for the peer's limit waits for ever.
+///
+/// The server reads only once our side has used up the credit. With
+/// `server_reads` false it never does; then the sender has to stop at exactly
+/// quinn's window and to notice that nothing moves.
+async fn case_quic_asup_client_fills_quinn_window(server_reads: bool) -> Result<String, String> {
+    let mut server_config = quinn_server_config(QUIC_ALPN, None);
+    server_config.transport_config(Arc::new(quinn::TransportConfig::default()));
+    let server_ep = quinn::Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap())
+        .map_err(|e| format!("quinn server bind: {e}"))?;
+    let server_addr = server_ep.local_addr().unwrap();
+    let blocked = Arc::new(tokio::sync::Notify::new());
+    let client_is_blocked = Arc::clone(&blocked);
+    let server_done = Arc::new(AtomicBool::new(false));
+    let server_has_all = Arc::clone(&server_done);
+
+    let server_task = tokio::spawn(async move {
+        let incoming = server_ep.accept().await.ok_or("no incoming")?;
+        let conn = incoming.await.map_err(|e| format!("quinn accept: {e}"))?;
+        let mut recv = conn
+            .accept_uni()
+            .await
+            .map_err(|e| format!("accept_uni: {e}"))?;
+        blocked.notified().await;
+        let mut received = Vec::new();
+        if server_reads {
+            received = recv
+                .read_to_end(8 << 20)
+                .await
+                .map_err(|e| format!("read_to_end: {e}"))?;
+        }
+        server_has_all.store(true, Ordering::Release);
+        // The peer's close ends the connection.
+        let _ = tokio::time::timeout(2 * NO_PROGRESS_LIMIT, conn.closed()).await;
+        let frames = conn.stats().frame_rx;
+        Ok::<_, String>((received, frames.stream_data_blocked))
+    });
+
+    let payload = upload_body(5_000_000);
+    let expected = payload.clone();
+    let sent = tokio::task::spawn_blocking(move || {
+        run_asup(move |cx| async move {
+            let roots = vec![parse_cert(CA_CERT_PEM)];
+            let mut conn =
+                asup_connect_to(&cx, server_addr, QUIC_ALPN, roots, "localhost", 0).await?;
+            let stream = conn
+                .connection_mut()
+                .open_uni_stream(&cx)
+                .map_err(|e| format!("open_uni: {e:?}"))?;
+            let mut sent = SentToQuinn {
+                written: 0,
+                blocked: 0,
+                timed_out: false,
+            };
+            let mut waits = false;
+            let mut progress = Instant::now();
+            // The last bytes leave after the last write, until quinn has them.
+            while sent.written < payload.len() || !server_done.load(Ordering::Acquire) {
+                let connection = conn.connection();
+                let credit = connection
+                    .inner()
+                    .stream_send_credit_remaining(stream)
+                    .min(connection.inner().streams().connection_send_remaining());
+                let left = payload.len() - sent.written;
+                if credit > 0 && left > 0 {
+                    let len = left.min(16 << 10).min(credit as usize);
+                    let end = sent.written + len;
+                    let chunk = AsupBytes::copy_from_slice(&payload[sent.written..end]);
+                    conn.connection_mut()
+                        .write_stream(&cx, stream, chunk, end == payload.len())
+                        .map_err(|e| format!("write@{}: {e:?}", sent.written))?;
+                    sent.written = end;
+                    waits = false;
+                    progress = Instant::now();
+                    continue;
+                }
+                if left > 0 && !waits && !connection.has_pending_stream_frames(stream) {
+                    // Nothing waits here, so it is quinn's credit that is used
+                    // up. A write says so, and tells quinn.
+                    if conn
+                        .connection_mut()
+                        .write_stream(&cx, stream, AsupBytes::from_static(b"x"), false)
+                        .is_ok()
+                    {
+                        return Err(format!("a write beyond the credit @{}", sent.written));
+                    }
+                    sent.blocked += 1;
+                    waits = true;
+                    client_is_blocked.notify_one();
+                }
+                if progress.elapsed() > NO_PROGRESS_LIMIT {
+                    sent.timed_out = true;
+                    break;
+                }
+                conn.flush(&cx).await.map_err(|e| format!("flush: {e:?}"))?;
+                conn.drive_io_once(&cx, Duration::from_millis(20))
+                    .await
+                    .map_err(|e| format!("drive@{}: {e:?}", sent.written))?;
+            }
+            let _ = conn.close(&cx, 0).await;
+            Ok::<_, String>(sent)
+        })
+    })
+    .await
+    .map_err(|e| format!("client join: {e}"))??;
+
+    let (received, told) = tokio::time::timeout(3 * NO_PROGRESS_LIMIT, server_task)
+        .await
+        .map_err(|_| format!("the server does not end, {sent:?}"))?
+        .map_err(|e| format!("server join: {e}"))??;
+    let summary = format!(
+        "written={} blocked={} stream_data_blocked_frames={told}",
+        sent.written, sent.blocked
+    );
+    if sent.blocked == 0 || told == 0 {
+        return Err(format!("the sender was never blocked: {summary}"));
+    }
+    if server_reads {
+        if sent.timed_out || received != expected {
+            return Err(format!("incomplete: {summary} received={}", received.len()));
+        }
+        return Ok(format!(
+            "{summary} received={} identical=true",
+            received.len()
+        ));
+    }
+    if !sent.timed_out || sent.written != QUINN_DEFAULT_STREAM_WINDOW {
+        return Err(format!("expected a stop at quinn's window: {sent:?}"));
+    }
+    Ok(format!("{summary} stopped_at_quinns_window=true"))
 }
 
 // ---------------------------------------------------------------------------
@@ -1364,39 +1516,92 @@ async fn case_h3_asup_client_streaming_and_backpressure_to_quinn_h3() -> Result<
 // ---------------------------------------------------------------------------
 // H3-2: quinn + h3/h3-quinn client -> asupersync ManagedQuicEndpoint + NativeH3Router
 // ---------------------------------------------------------------------------
+/// Serve one HTTP/3 connection at a time with `NativeH3Router` until `stop`.
+/// The stream window is 64 KiB, the connection's 2 MiB.
+async fn serve_h3_router(
+    cx: Cx,
+    router: Router,
+    address: tokio::sync::oneshot::Sender<SocketAddr>,
+    stop: Arc<AtomicBool>,
+) -> Result<(), String> {
+    let cfg = asup_conn_config(0);
+    let mut ep = ManagedQuicEndpoint::bind(
+        &cx,
+        "127.0.0.1:0".parse().unwrap(),
+        ManagedEndpointConfig {
+            is_server: true,
+            packet_batch_size: 16,
+            connection_config: cfg,
+            ..ManagedEndpointConfig::default()
+        },
+    )
+    .await
+    .map_err(|e| format!("asup h3 bind: {e:?}"))?;
+
+    let tls = asup_server_tls(
+        vec![parse_cert(LEAF_CERT_PEM)],
+        parse_key(LEAF_KEY_PEM),
+        vec![H3_ALPN.to_vec()],
+    )
+    .map_err(|e| format!("tls: {e:?}"))?;
+    let tp = encode_asup_tp(cfg, Some(10_000), false);
+    ep.configure_authenticated_server(&cx, tls, tp, H3_ALPN)
+        .map_err(|e| format!("cfg srv: {e:?}"))?;
+    let _ = address.send(ep.local_addr());
+
+    let mut h3_router = NativeH3Router::new(router);
+    let mut h3_session = NativeH3Session::server();
+    let mut active: Option<ConnectionId> = None;
+    let started = Instant::now();
+
+    let _ = ep
+        .run_event_loop_with_application(&cx, |cx, endpoint, _task_cx| {
+            while let Some((cid, res)) = endpoint.take_authenticated_accept_result_with_id() {
+                if res.is_ok() {
+                    let _ = endpoint.with_connection_mut(cx, cid, |conn| {
+                        let _ = h3_session.initialize(cx, conn, H3Settings::default());
+                    });
+                    active = Some(cid);
+                }
+            }
+            if let Some(cid) = active {
+                let _ = endpoint.with_connection_mut(cx, cid, |conn| {
+                    while let Ok(Some(ev)) = h3_session.next_event(cx, conn) {
+                        if let Ok(NativeH3RouterIngress::Dispatch(dispatch)) =
+                            h3_router.ingest_event_with_cx(cx, &mut h3_session, conn, ev)
+                        {
+                            let prepared = futures_lite::future::block_on(dispatch.run(cx));
+                            let _ = h3_router.complete_dispatch_with_cx(
+                                cx,
+                                &mut h3_session,
+                                conn,
+                                &prepared,
+                            );
+                        }
+                    }
+                });
+            }
+            if stop.load(Ordering::Acquire) || started.elapsed() > SERVE_H3_LIMIT {
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+    let _ = ep.shutdown(&cx).await;
+    Ok(())
+}
+
+/// How long [`serve_h3_router`] waits for its `stop`.
+const SERVE_H3_LIMIT: Duration = Duration::from_secs(30);
+
 async fn case_h3_quinn_h3_client_to_asup_server() -> Result<String, String> {
     let (addr_tx, addr_rx) = tokio::sync::oneshot::channel::<SocketAddr>();
     let stop = Arc::new(AtomicBool::new(false));
     let stop_srv = Arc::clone(&stop);
 
     let srv_handle = tokio::task::spawn_blocking(move || {
-        run_asup(move |cx| async move {
-            let cfg = asup_conn_config(0);
-            let mut ep = ManagedQuicEndpoint::bind(
-                &cx,
-                "127.0.0.1:0".parse().unwrap(),
-                ManagedEndpointConfig {
-                    is_server: true,
-                    packet_batch_size: 16,
-                    connection_config: cfg,
-                    ..ManagedEndpointConfig::default()
-                },
-            )
-            .await
-            .map_err(|e| format!("asup h3 bind: {e:?}"))?;
-
-            let tls = asup_server_tls(
-                vec![parse_cert(LEAF_CERT_PEM)],
-                parse_key(LEAF_KEY_PEM),
-                vec![H3_ALPN.to_vec()],
-            )
-            .map_err(|e| format!("tls: {e:?}"))?;
-            let tp = encode_asup_tp(cfg, Some(10_000), false);
-            ep.configure_authenticated_server(&cx, tls, tp, H3_ALPN)
-                .map_err(|e| format!("cfg srv: {e:?}"))?;
-            let addr = ep.local_addr();
-            let _ = addr_tx.send(addr);
-
+        run_asup(move |cx| {
             let router = Router::new()
                 .route(
                     "/hello",
@@ -1411,49 +1616,7 @@ async fn case_h3_quinn_h3_client_to_asup_server() -> Result<String, String> {
                     })),
                 )
                 .without_default_trace();
-            let mut h3_router = NativeH3Router::new(router);
-            let mut h3_session = NativeH3Session::server();
-            let mut active: Option<ConnectionId> = None;
-            let started = Instant::now();
-
-            let _ = ep
-                .run_event_loop_with_application(&cx, |cx, endpoint, _task_cx| {
-                    while let Some((cid, res)) = endpoint.take_authenticated_accept_result_with_id()
-                    {
-                        if res.is_ok() {
-                            let _ = endpoint.with_connection_mut(cx, cid, |conn| {
-                                let _ = h3_session.initialize(cx, conn, H3Settings::default());
-                            });
-                            active = Some(cid);
-                        }
-                    }
-                    if let Some(cid) = active {
-                        let _ = endpoint.with_connection_mut(cx, cid, |conn| {
-                            while let Ok(Some(ev)) = h3_session.next_event(cx, conn) {
-                                if let Ok(NativeH3RouterIngress::Dispatch(dispatch)) =
-                                    h3_router.ingest_event_with_cx(cx, &mut h3_session, conn, ev)
-                                {
-                                    let prepared = futures_lite::future::block_on(dispatch.run(cx));
-                                    let _ = h3_router.complete_dispatch_with_cx(
-                                        cx,
-                                        &mut h3_session,
-                                        conn,
-                                        &prepared,
-                                    );
-                                }
-                            }
-                        });
-                    }
-                    if stop_srv.load(Ordering::Acquire) || started.elapsed() > Duration::from_secs(10)
-                    {
-                        Poll::Ready(Ok(()))
-                    } else {
-                        Poll::Pending
-                    }
-                })
-                .await;
-            let _ = ep.shutdown(&cx).await;
-            Ok::<(), String>(())
+            serve_h3_router(cx, router, addr_tx, stop_srv)
         })
     });
 
@@ -1560,6 +1723,121 @@ async fn case_h3_quinn_h3_client_to_asup_server() -> Result<String, String> {
         r2.status(),
         String::from_utf8_lossy(&b2)
     ))
+}
+
+/// The bytes of an upload of `len` bytes.
+fn upload_body(len: usize) -> Vec<u8> {
+    (0..len).map(|i| (i * 31 % 253) as u8).collect()
+}
+
+/// E2E-QUIC-05: an h3 client posts `len` bytes to `NativeH3Router`, whose
+/// stream window is 64 KiB. A longer body needs credit from the session while
+/// it arrives; without it the client stops at the window.
+async fn case_h3_quinn_h3_client_uploads(len: usize) -> Result<String, String> {
+    let (addr_tx, addr_rx) = tokio::sync::oneshot::channel::<SocketAddr>();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let srv_handle = tokio::task::spawn_blocking(move || {
+        run_asup(move |cx| {
+            let router = Router::new()
+                .route(
+                    "/upload",
+                    post(FnHandler1::<_, RawBody>::new(|RawBody(body): RawBody| {
+                        let identical = body[..] == upload_body(body.len())[..];
+                        let text = format!("{} bytes, identical={identical}", body.len());
+                        Response::new(StatusCode::OK, text.into_bytes())
+                    })),
+                )
+                .without_default_trace();
+            serve_h3_router(cx, router, addr_tx, stop_srv)
+        })
+    });
+    let server_addr = addr_rx
+        .await
+        .map_err(|_| "asup h3 srv failed before bind".to_string())?;
+    let mut client_ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap())
+        .map_err(|e| format!("client bind: {e}"))?;
+    client_ep.set_default_client_config(quinn_client_config(
+        H3_ALPN,
+        None,
+        Duration::from_secs(10),
+    ));
+    let conn = tokio::time::timeout(
+        Duration::from_secs(5),
+        client_ep
+            .connect(server_addr, "localhost")
+            .map_err(|e| format!("connect: {e}"))?,
+    )
+    .await
+    .map_err(|_| "connect timeout".to_string())?
+    .map_err(|e| format!("connect err: {e}"))?;
+    let (mut driver, mut send_req) = h3::client::new(h3_quinn::Connection::new(conn.clone()))
+        .await
+        .map_err(|e| format!("h3 client new: {e}"))?;
+    let drv_task = tokio::spawn(async move {
+        let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+    });
+
+    let mut uploaded = 0;
+    let upload = async {
+        let request = http::Request::builder()
+            .method("POST")
+            .uri("https://localhost/upload")
+            .body(())
+            .unwrap();
+        let mut stream = send_req
+            .send_request(request)
+            .await
+            .map_err(|e| format!("send_request: {e}"))?;
+        for chunk in upload_body(len).chunks(16_000) {
+            stream
+                .send_data(bytes::Bytes::copy_from_slice(chunk))
+                .await
+                .map_err(|e| format!("send_data: {e}"))?;
+            uploaded += chunk.len();
+        }
+        stream.finish().await.map_err(|e| format!("finish: {e}"))?;
+        let response = stream
+            .recv_response()
+            .await
+            .map_err(|e| format!("recv_response: {e}"))?;
+        let mut text = Vec::new();
+        while let Some(mut chunk) = stream
+            .recv_data()
+            .await
+            .map_err(|e| format!("recv_data: {e}"))?
+        {
+            text.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining()));
+        }
+        Ok::<_, String>((
+            response.status(),
+            String::from_utf8_lossy(&text).into_owned(),
+        ))
+    };
+    let outcome = tokio::time::timeout(Duration::from_secs(20), upload).await;
+    let credit = conn.stats().frame_rx;
+    let frames = format!(
+        "max_data_frames={} max_stream_data_frames={}",
+        credit.max_data, credit.max_stream_data
+    );
+
+    stop.store(true, Ordering::Release);
+    if let Ok(poke) = StdUdpSocket::bind("127.0.0.1:0") {
+        let _ = poke.send_to(b"poke", server_addr);
+    }
+    let _ = srv_handle.await;
+    drv_task.abort();
+
+    let (status, text) = outcome
+        .map_err(|_| format!("stalled after {uploaded} of {len} bytes, {frames}"))?
+        .map_err(|e| format!("{e} after {uploaded} of {len} bytes, {frames}"))?;
+    if status != 200 || text != format!("{len} bytes, identical=true") {
+        return Err(format!("{status} {text:?}, {frames}"));
+    }
+    if len > 1 << 16 && (credit.max_data < 2 || credit.max_stream_data < 2) {
+        return Err(format!("the credit was not renewed: {frames}"));
+    }
+    Ok(format!("{text} {frames}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -2347,6 +2625,14 @@ async fn main() {
             case_quic_asup_client_to_quinn_server().await,
         ),
         (
+            "asup_client_sends_5_mb_through_quinns_default_window",
+            case_quic_asup_client_fills_quinn_window(true).await,
+        ),
+        (
+            "asup_client_stops_when_quinn_grants_no_credit",
+            case_quic_asup_client_fills_quinn_window(false).await,
+        ),
+        (
             "quinn_3_concurrent_clients_single_port",
             case_quic_quinn_clients_to_asup_managed(3, RetryPolicy::Never).await,
         ),
@@ -2426,6 +2712,14 @@ async fn main() {
         (
             "quinn_h3_client_get_post_to_asup_h3_server",
             case_h3_quinn_h3_client_to_asup_server().await,
+        ),
+        (
+            "quinn_h3_client_uploads_32_kb_to_asup_h3_server",
+            case_h3_quinn_h3_client_uploads(32_000).await,
+        ),
+        (
+            "quinn_h3_client_uploads_1_mb_to_asup_h3_server",
+            case_h3_quinn_h3_client_uploads(1_000_000).await,
         ),
         (
             "asup_h3_negative_cert_budgets_cancel_no_h1_retry",

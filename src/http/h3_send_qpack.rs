@@ -369,10 +369,7 @@ impl NativeH3DynamicSend {
             if connection.has_pending_stream_frames(stream_id) {
                 return Ok(());
             }
-            connection
-                .inner()
-                .stream_send_credit_remaining(stream_id)
-                .min(connection.inner().streams().connection_send_remaining())
+            connection.stream_send_capacity(stream_id)?
         };
         let wire: Vec<u8> = self
             .state

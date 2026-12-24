@@ -5891,3 +5891,401 @@ mod owned_response_writers {
         }
     }
 }
+
+/// A session that hands out whole DATA frames must give credit back as well
+/// (br-asupersync-bi2462.277). The client here is a real connection that sends
+/// no byte beyond the credit it was given.
+mod buffered_receive_credit {
+    use super::*;
+    use crate::net::atp::protocol::quic_frames::QuicFrame;
+    use crate::net::quic_native::PacketNumberSpace;
+    use crate::web::{
+        NativeH3Router, NativeH3RouterConfig, NativeH3RouterEvent, NativeH3RouterIngress,
+        NativeH3RouterRefusal, Router,
+    };
+
+    const STREAM_WINDOW: u64 = 64 * 1024;
+    const CONNECTION_WINDOW: u64 = 128 * 1024;
+
+    struct Pair {
+        cx: Cx,
+        client: QuicConnection,
+        server: QuicConnection,
+        session: NativeH3Session,
+        tick: u64,
+    }
+
+    impl Pair {
+        fn new(config: H3ConnectionConfig) -> Self {
+            let cx = Cx::for_testing();
+            let quic = NativeQuicConnectionConfig {
+                max_local_bidi: 128,
+                max_local_uni: 8,
+                send_window: STREAM_WINDOW,
+                recv_window: STREAM_WINDOW,
+                connection_send_limit: CONNECTION_WINDOW,
+                connection_recv_limit: CONNECTION_WINDOW,
+                ..NativeQuicConnectionConfig::default()
+            };
+            let mut client = QuicConnection::client(quic);
+            let mut server = QuicConnection::server(quic);
+            client.record_verified_server_identity();
+            crate::net::quic_native::establish_loopback(&cx, &mut client, &mut server)
+                .expect("establish native QUIC pair");
+            let mut session = NativeH3Session::with_config(H3ConnectionConfig {
+                endpoint_role: H3EndpointRole::Server,
+                ..config
+            });
+            session
+                .initialize(&cx, &mut server, H3Settings::default())
+                .expect("initialize server session");
+            Self {
+                cx,
+                client,
+                server,
+                session,
+                tick: 0,
+            }
+        }
+
+        fn pump(&mut self, to_server: bool) -> usize {
+            self.tick += 1;
+            let (from, to) = if to_server {
+                (&mut self.client, &mut self.server)
+            } else {
+                (&mut self.server, &mut self.client)
+            };
+            crate::net::quic_native::pump_app_data(&self.cx, from, to, 1_200, self.tick)
+                .expect("deliver a packet")
+        }
+
+        /// Exchange packets until neither side has anything to say.
+        fn exchange(&mut self, events: &mut Vec<NativeH3Event>) {
+            for round in 0_u32.. {
+                assert!(round < 100_000, "the connection never falls quiet");
+                let mut moved = self.pump(true);
+                while let Some(event) = self
+                    .session
+                    .next_event(&self.cx, &mut self.server)
+                    .expect("session event")
+                {
+                    events.push(event);
+                }
+                moved += self.pump(false);
+                if moved == 0 {
+                    break;
+                }
+            }
+        }
+
+        fn credit(&self, stream: StreamId) -> usize {
+            let connection = self.client.inner();
+            usize::try_from(
+                connection
+                    .stream_send_credit_remaining(stream)
+                    .min(connection.streams().connection_send_remaining()),
+            )
+            .expect("credit fits")
+        }
+
+        /// Send `wire` on a new stream as fast as the server's credit allows.
+        /// Returns early, with the number of bytes sent, when it allows nothing
+        /// more: that is the stall.
+        fn upload(
+            &mut self,
+            wire: &[u8],
+            fin: bool,
+            events: &mut Vec<NativeH3Event>,
+        ) -> (StreamId, usize) {
+            let stream = self.client.open_bidi_stream(&self.cx).expect("open");
+            let mut sent = 0;
+            while sent < wire.len() {
+                let end = wire.len().min(sent + self.credit(stream));
+                if end == sent {
+                    break;
+                }
+                self.client
+                    .write_stream(
+                        &self.cx,
+                        stream,
+                        Bytes::copy_from_slice(&wire[sent..end]),
+                        fin && end == wire.len(),
+                    )
+                    .expect("write within the credit");
+                sent = end;
+                self.exchange(events);
+            }
+            (stream, sent)
+        }
+    }
+
+    fn post_head() -> Vec<u8> {
+        let head = H3RequestHead::new(
+            H3PseudoHeaders {
+                method: Some("POST".to_string()),
+                scheme: Some("https".to_string()),
+                authority: Some("example.test".to_string()),
+                path: Some("/upload".to_string()),
+                ..H3PseudoHeaders::default()
+            },
+            Vec::new(),
+        )
+        .expect("valid request head");
+        encode_frame(H3Frame::Headers(
+            qpack_encode_request_field_section(&head).expect("encode request head"),
+        ))
+        .expect("encode HEADERS frame")
+        .to_vec()
+    }
+
+    fn post(body: &[u8], frame_bytes: usize) -> Vec<u8> {
+        let mut wire = post_head();
+        for chunk in body.chunks(frame_bytes) {
+            wire.extend_from_slice(&encode_frame(H3Frame::Data(chunk.to_vec())).expect("DATA"));
+        }
+        wire
+    }
+
+    /// A DATA frame that announces `announced` bytes and brings `brought`.
+    fn unfinished_post(announced: usize, brought: usize) -> Vec<u8> {
+        let mut wire = post(&vec![5; announced], announced);
+        wire.truncate(wire.len() - announced + brought);
+        wire
+    }
+
+    fn body_of(events: &[NativeH3Event], stream: StreamId) -> Vec<u8> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                NativeH3Event::Data { stream_id, bytes } if *stream_id == stream => {
+                    Some(bytes.to_vec())
+                }
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    }
+
+    fn is_finished(events: &[NativeH3Event], stream: StreamId) -> bool {
+        events.iter().any(
+            |event| matches!(event, NativeH3Event::Finished { stream_id } if *stream_id == stream),
+        )
+    }
+
+    #[test]
+    fn a_body_far_above_both_windows_arrives_whole() {
+        let body: Vec<u8> = (0..1_000_000_u32).map(|at| (at % 251) as u8).collect();
+        // Frames that fill no window alone, and one that is the whole body.
+        for frame_bytes in [10_000, body.len()] {
+            let mut pair = Pair::new(H3ConnectionConfig::default());
+            let wire = post(&body, frame_bytes);
+            let mut events = Vec::new();
+            let (stream, sent) = pair.upload(&wire, true, &mut events);
+            assert_eq!(sent, wire.len(), "stalled, frames of {frame_bytes} bytes");
+            assert!(body_of(&events, stream) == body, "the body is unchanged");
+            assert!(is_finished(&events, stream));
+        }
+    }
+
+    #[test]
+    fn a_connection_carries_more_than_its_window_in_total() {
+        let mut pair = Pair::new(H3ConnectionConfig::default());
+        let body = vec![3; 20_000];
+        let wire = post(&body, body.len());
+        // No single request comes near a window; all of them are three times
+        // the connection's.
+        for request in 0..20 {
+            let mut events = Vec::new();
+            let (stream, sent) = pair.upload(&wire, true, &mut events);
+            assert_eq!(sent, wire.len(), "stalled in request {request}");
+            assert_eq!(body_of(&events, stream).len(), body.len());
+            assert!(is_finished(&events, stream));
+        }
+    }
+
+    #[test]
+    fn requests_that_are_reset_give_their_credit_back() {
+        let mut pair = Pair::new(H3ConnectionConfig::default());
+        let wire = unfinished_post(100_000, 30_000);
+        for request in 0..10 {
+            let mut events = Vec::new();
+            let (stream, sent) = pair.upload(&wire, false, &mut events);
+            assert_eq!(sent, wire.len(), "stalled in request {request}");
+            pair.client
+                .reset_stream(&pair.cx, stream, H3_REQUEST_CANCELLED)
+                .expect("reset");
+            pair.exchange(&mut events);
+            assert!(events.iter().any(|event| matches!(
+                event,
+                NativeH3Event::StreamReset { stream_id, .. } if *stream_id == stream
+            )));
+        }
+        let mut events = Vec::new();
+        let (stream, _) = pair.upload(&post(b"whole", 5), true, &mut events);
+        assert_eq!(body_of(&events, stream), b"whole");
+    }
+
+    #[test]
+    fn bytes_that_arrive_after_a_stop_give_their_credit_back() {
+        let mut pair = Pair::new(H3ConnectionConfig::default());
+        let mut events = Vec::new();
+        let (stream, _) = pair.upload(&unfinished_post(100_000, 1_000), false, &mut events);
+        // The server gives up on the request while more of it is on its way.
+        let more = pair.credit(stream);
+        assert!(more > 40_000, "{more}");
+        pair.client
+            .write_stream(&pair.cx, stream, Bytes::from(vec![5; more]), false)
+            .expect("write within the credit");
+        pair.session
+            .cancel_request(&pair.cx, &mut pair.server, stream)
+            .expect("stop");
+        assert!(
+            pair.session
+                .next_event(&pair.cx, &mut pair.server)
+                .expect("poll")
+                .is_none()
+        );
+        let before = pair.server.inner().streams().connection_recv_limit();
+        while pair.pump(true) > 0 {}
+        // No stream is readable, so only this poll can renew the credit.
+        assert!(
+            pair.session
+                .next_event(&pair.cx, &mut pair.server)
+                .expect("poll")
+                .is_none()
+        );
+        let after = pair.server.inner().streams().connection_recv_limit();
+        assert!(
+            after >= before + more as u64 / 2,
+            "limit {before} -> {after}, {more} bytes arrived"
+        );
+    }
+
+    #[test]
+    fn a_small_exchange_costs_no_credit_frame() {
+        let mut pair = Pair::new(H3ConnectionConfig::default());
+        for fin in [true, false] {
+            let stream = pair.client.open_bidi_stream(&pair.cx).expect("open");
+            pair.client
+                .write_stream(&pair.cx, stream, post(b"small", 5).into(), fin)
+                .expect("write");
+            while pair.pump(true) > 0 {}
+            while pair
+                .session
+                .next_event(&pair.cx, &mut pair.server)
+                .expect("event")
+                .is_some()
+            {}
+            loop {
+                let frames = pair
+                    .server
+                    .inner_mut()
+                    .generate_frames(&pair.cx, PacketNumberSpace::ApplicationData, 1_200)
+                    .expect("frames");
+                if frames.is_empty() {
+                    break;
+                }
+                assert!(
+                    !frames.iter().any(|frame| matches!(
+                        frame,
+                        QuicFrame::MaxData { .. } | QuicFrame::MaxStreamData { .. }
+                    )),
+                    "{frames:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_window_that_the_caller_configured_stays_its_own() {
+        let mut pair = Pair::new(H3ConnectionConfig::default());
+        let stream = pair.client.open_bidi_stream(&pair.cx).expect("open");
+        pair.client
+            .write_stream(&pair.cx, stream, post(&[1; 30_000], 30_000).into(), false)
+            .expect("write");
+        while pair.pump(true) > 0 {}
+        pair.server
+            .configure_stream_receive_window(&pair.cx, stream, 100_000)
+            .expect("the caller's window");
+        pair.exchange(&mut Vec::new());
+        assert_eq!(
+            pair.server.inner().stream_recv_window_bytes(stream),
+            Ok(Some(100_000))
+        );
+    }
+
+    #[test]
+    fn unfinished_frames_stay_below_the_bound_that_the_router_states() {
+        // Renewed credit removes the limit that a stalled connection was by
+        // accident. What a stream can still make the session hold is one
+        // unfinished frame, and a frame is refused above its largest size.
+        const FRAME: usize = 32 * 1024;
+        let mut pair = Pair::new(H3ConnectionConfig {
+            max_frame_payload_size: FRAME,
+            ..H3ConnectionConfig::default()
+        });
+        let wire = unfinished_post(FRAME, FRAME - 1);
+        let mut events = Vec::new();
+        for request in 0..100 {
+            let (_, sent) = pair.upload(&wire, false, &mut events);
+            assert_eq!(sent, wire.len(), "stalled in request {request}");
+        }
+        let held: usize = pair
+            .session
+            .incoming
+            .values()
+            .map(|stream| stream.bytes.len())
+            .sum();
+        let frame_header = encode_frame(H3Frame::Data(vec![0; FRAME]))
+            .expect("DATA")
+            .len()
+            - FRAME;
+        assert!(held > 100 * (FRAME - 1), "{held}: every stream holds one");
+        assert!(held <= 100 * (FRAME + frame_header), "{held}");
+        assert!(body_of(&events, StreamId(0)).is_empty());
+    }
+
+    #[test]
+    fn the_router_takes_large_bodies_and_refuses_too_large_ones() {
+        let mut pair = Pair::new(H3ConnectionConfig::default());
+        let mut router = NativeH3Router::with_config(
+            Router::new(),
+            NativeH3RouterConfig::default().max_buffered_body_bytes(400_000),
+        );
+        let mut serve = |pair: &mut Pair, body: usize| {
+            let mut events = Vec::new();
+            let (_, sent) = pair.upload(&post(&vec![9; body], 10_000), true, &mut events);
+            let mut refused = None;
+            let mut dispatched = 0;
+            for event in events {
+                match router
+                    .ingest_event_with_cx(&pair.cx, &mut pair.session, &mut pair.server, event)
+                    .expect("ingest")
+                {
+                    NativeH3RouterIngress::Event(NativeH3RouterEvent::RequestRefused {
+                        reason,
+                        ..
+                    }) => refused = Some(reason),
+                    NativeH3RouterIngress::Dispatch(_) => dispatched += 1,
+                    NativeH3RouterIngress::Event(_) => {}
+                }
+            }
+            (sent, refused, dispatched)
+        };
+        // Six times the stream's window.
+        let (sent, refused, dispatched) = serve(&mut pair, 390_000);
+        assert!(sent > 390_000, "stalled after {sent} bytes");
+        assert_eq!((refused, dispatched), (None, 1));
+        // The body's own limit holds, not the credit.
+        let (sent, refused, dispatched) = serve(&mut pair, 410_000);
+        assert!(sent > 410_000, "stalled after {sent} bytes");
+        assert_eq!(
+            (refused, dispatched),
+            (
+                Some(NativeH3RouterRefusal::RequestBodyTooLarge { limit: 400_000 }),
+                0
+            )
+        );
+        assert_eq!(serve(&mut pair, 100).2, 1, "the connection goes on");
+    }
+}

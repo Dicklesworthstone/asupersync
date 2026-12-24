@@ -18,6 +18,18 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **HTTP/3 uploads and QUIC limits (`asupersync-bi2462.277`)**: a request
+    body above the stream window stalled on `NativeH3Router`, and so did a
+    connection once it had carried more than its window in total. A
+    `NativeH3Session` gave the peer new credit only with streaming receive
+    enabled. It now always does, and the limits of `NativeH3RouterConfig`
+    bound what a peer can make the router hold. MAX_DATA, MAX_STREAM_DATA and
+    MAX_STREAMS frames that got lost are sent again. Over UDP, `send_window`
+    and `connection_send_limit` bound the bytes that wait to be sent: at the
+    bound a write gets the flow control error, `poll_stream_send_capacity`
+    waits, and `stream_send_credit_remaining` returns zero. A peer may use all
+    of a receive window that was advertised to it, even when a smaller one is
+    configured; `ManagedQuicEndpoint` advertises at most what is configured.
   - **Clients of a restarted QUIC server (`asupersync-bi2462.255`)**: such a
     client waited for its idle timeout or its own deadline, because the new
     process did not answer packets of connections that it does not know. Give
