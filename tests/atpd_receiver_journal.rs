@@ -1310,3 +1310,183 @@ fn preflight_never_recreates_history_and_tls_refusal_never_creates_a_checkpoint(
     assert_eq!(std::fs::metadata(&data).unwrap().len(), 0);
     receiver.stop(false);
 }
+
+/// The number of complete records in a journal to which its owner may still be appending.
+fn complete_records(path: &Path) -> usize {
+    let bytes = std::fs::read(path).unwrap();
+    let mut offset = 96;
+    let mut records = 0;
+    while let Some(frame) = bytes.get(offset..offset + 16) {
+        let size = u32::from_be_bytes(frame[8..12].try_into().unwrap()) as usize;
+        offset += 16 + size + 32;
+        if offset > bytes.len() {
+            break;
+        }
+        records += 1;
+    }
+    records
+}
+
+/// Three full epochs and five bytes.
+fn four_epochs() -> Vec<u8> {
+    (0_usize..12293)
+        .map(|n| ((n * 29) ^ (n / 251)).to_le_bytes()[0])
+        .collect()
+}
+
+/// The records up to and including the first `Committed` one of a transfer that nothing disturbs.
+fn records_of_an_undisturbed_transfer() -> usize {
+    let fixture = Fixture::new();
+    let bytes = four_epochs();
+    let wal = fixture.unique("receiver-wal");
+    let data = fixture.inbox.join("transfer.data");
+    let mut receiver = fixture.receiver(
+        &fixture.receiver_config(1, bytes.len()),
+        &wal,
+        &data,
+        Some(64),
+        25,
+    );
+    let address = receiver.until("ready")["address"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut sender = fixture.sender(
+        &fixture.sender_config(address, 1, bytes.len()),
+        &fixture.unique("sender-wal"),
+        &fixture.source(&bytes),
+        true,
+        25,
+    );
+    assert_eq!(
+        sender.until("send_result")["transfer"]["status"],
+        "complete"
+    );
+    assert!(sender.exit().success());
+    receiver.stop(true);
+    let committed = receiver_records(&wal)
+        .iter()
+        .position(|state| state[280] == 2)
+        .expect("a finished journal holds its Committed record");
+    committed + 1
+}
+
+/// Kills receiver and sender as soon as the receiver's journal holds `wanted` records, and completes the
+/// transfer with new processes. Returns the number of records that the kill really left, and the phase.
+fn kill_and_complete(wanted: usize) -> (usize, u8) {
+    let started = Instant::now();
+    let fixture = Fixture::new();
+    let bytes = four_epochs();
+    let digest = hex::encode(Sha256::digest(&bytes));
+    let workers = 1 + wanted % 2;
+    let source = fixture.source(&bytes);
+    let data = fixture.inbox.join("transfer.data");
+    let receiver_wal = fixture.unique("receiver-wal");
+    let sender_wal = fixture.unique("sender-wal");
+    let mut config = fixture.receiver_config(workers, bytes.len());
+    let mut receiver = fixture.receiver(&config, &receiver_wal, &data, Some(64), 25);
+    let address: SocketAddr = receiver.until("ready")["address"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    config["bind"] = json!(address);
+    let sender_config = fixture.sender_config(address, workers, bytes.len());
+    let mut sender = fixture.sender(&sender_config, &sender_wal, &source, true, 25);
+    let killed_pid = receiver.child.id();
+    let waiting = Instant::now();
+    while complete_records(&receiver_wal) < wanted {
+        assert!(
+            waiting.elapsed() < WAIT,
+            "no record {wanted}; log {}",
+            receiver.log.display()
+        );
+        thread::yield_now();
+    }
+    receiver.crash();
+    let _ = sender.child.kill();
+    let sender_was_done = sender.exit().success();
+
+    // Reads the whole journal, so a torn record would fail here.
+    let left = std::fs::read(&receiver_wal).unwrap();
+    let records = receiver_records(&receiver_wal);
+    let phase = records.last().unwrap()[280];
+    let partial = std::fs::read(&data).unwrap();
+    assert_eq!(partial, bytes[..partial.len()]);
+    let inode = std::fs::metadata(&data).unwrap().ino();
+    assert!(!sender_was_done || phase == 2, "a proof before the commit");
+
+    let mut command = fixture.receiver_command(&config, &receiver_wal, &data, None, 25);
+    if phase == 1 {
+        command.arg("--resolve-finalizing");
+    }
+    let mut receiver = fixture.launch(command);
+    assert_eq!(receiver.until("ready")["restored"], true);
+    if !sender_was_done {
+        let mut sender = fixture.sender(&sender_config, &sender_wal, &source, false, 25);
+        let sent = sender.until("send_result");
+        assert_eq!(sent["transfer"]["status"], "complete", "{sent}");
+        assert_eq!(sent["transfer"]["receipt"]["sha256"], digest);
+        assert!(sender.exit().success());
+        while receiver.until("receiver_journal_attempt")["transfer"]["status"] != "complete" {}
+    }
+    let restarted_pid = receiver.child.id();
+    kill(
+        Pid::from_raw(i32::try_from(restarted_pid).unwrap()),
+        Signal::SIGTERM,
+    )
+    .unwrap();
+    let ended = receiver.until("receive_result");
+    let _ = receiver.exit();
+    assert_eq!(ended["durable_receipt"]["sha256"], digest, "{ended}");
+    assert_eq!(std::fs::read(&data).unwrap(), bytes);
+    assert_eq!(std::fs::metadata(&data).unwrap().ino(), inode);
+    // The file and its lock: the new process received into the old file.
+    assert_eq!(std::fs::read_dir(&fixture.inbox).unwrap().count(), 2);
+    assert!(std::fs::read(&receiver_wal).unwrap().starts_with(&left));
+    assert_eq!(receiver_records(&receiver_wal).last().unwrap()[280], 2);
+
+    let row = json!({
+        "schema_version": 1, "bead_id": "asupersync-bi2462.234",
+        "scenario_id": "E2E-ATPNET-15", "step": "kill_and_resume",
+        "commit": std::env::var("E2E_COMMIT").unwrap_or_else(|_| "unknown".to_owned()),
+        "killed_at": {"wanted_records": wanted, "records": records.len(), "phase": phase,
+            "data_bytes": partial.len()},
+        "pid": killed_pid, "restarted_pid": restarted_pid, "sender_was_done": sender_was_done,
+        "bytes": bytes.len(), "sha256": digest, "observed_outcome": "passed",
+        "duration_ms": u64::try_from(started.elapsed().as_millis()).unwrap(),
+    });
+    println!("E2E_ROW {row}");
+    (records.len(), phase)
+}
+
+/// E2E-ATPNET-15. The kernel keeps what a killed process has written, so this shows recovery from the
+/// death of the processes, not from a power cut.
+#[test]
+fn a_transfer_killed_after_any_journal_record_is_completed_by_new_processes() {
+    let committed = records_of_an_undisturbed_transfer();
+    assert!(
+        committed >= 6,
+        "four epochs, Finalizing and Committed need more than {committed} records"
+    );
+    let mut phases = [false; 3];
+    for wanted in 1..=committed {
+        // The receiver can write one more record before the signal ends it. Such a transfer has to be
+        // completed as well, but it does not count for `wanted`.
+        let mut tries = 0;
+        loop {
+            let (found, phase) = kill_and_complete(wanted);
+            phases[usize::from(phase)] = true;
+            if found == wanted {
+                break;
+            }
+            tries += 1;
+            assert!(tries < 20, "no kill left exactly {wanted} records");
+        }
+    }
+    assert_eq!(
+        phases, [true; 3],
+        "killed while receiving, finalizing and after the commit"
+    );
+}
