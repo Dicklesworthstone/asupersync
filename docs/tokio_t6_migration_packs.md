@@ -1055,6 +1055,15 @@ let metadata = producer.send(
 
 > **Caveat**: Real broker I/O is gated behind the `kafka` feature and uses rdkafka/librdkafka under the hood. Without that feature, downstream production builds fail loudly with `KafkaError::FeatureDisabled`; the deterministic in-process broker path is limited to crate-local tests and contract validation.
 
+The feature alone builds librdkafka without OpenSSL, zlib and zstd: it reaches only brokers on loopback, with the codecs Snappy and LZ4. For a remote broker, for gzip or for zstd, name `rdkafka` in your own manifest too. Cargo builds it once, with the features of both lines:
+
+```toml
+asupersync = { version = "0.7.0", features = ["kafka"] }
+rdkafka = { version = "0.39", default-features = false, features = ["ssl", "libz", "zstd"] }
+```
+
+`ssl` covers TLS, with or without a client certificate, and SCRAM-SHA-256 or -512 over TLS. SASL PLAIN, OAUTHBEARER and Kerberos are not supported. `ssl` needs OpenSSL with its headers on the build machine. `ssl-vendored` compiles OpenSSL instead; on Linux it then needs `KafkaTlsConfig::ca_location`, set to the CA bundle of the system or to `probe`.
+
 #### Transactional Producer
 
 **Before**:
@@ -1278,11 +1287,11 @@ The messaging APIs below are implemented, but have operational boundaries that d
 
 | Module | Boundary |
 |--------|----------|
-| Kafka | Real broker I/O requires the `kafka` feature; production builds without it return `KafkaError::FeatureDisabled` instead of writing to a test backend |
+| Kafka | Real broker I/O requires the `kafka` feature; production builds without it return `KafkaError::FeatureDisabled` instead of writing to a test backend. TLS, SCRAM, gzip and zstd also require the `rdkafka` line of section 9 in your manifest; a client that lacks it is refused with an error that names it |
 | NATS | `NatsClient::subscribe()` is available, but the owning client must keep driving `process(&cx)` to dispatch messages |
 | JetStream | `publish_with_id()` depends on broker header support (`headers:true`) for `Nats-Msg-Id` deduplication |
 
-**Recommendation**: Enable `--features kafka` for real Kafka deployments, keep NATS subscription processing in the same owner task or behind a `Mutex`, and verify JetStream brokers support headers before relying on deduplication.
+**Recommendation**: For real Kafka deployments, enable `--features kafka` and add the `rdkafka` line of section 9, keep NATS subscription processing in the same owner task or behind a `Mutex`, and verify JetStream brokers support headers before relying on deduplication.
 
 ### 11.4 Type System Differences
 

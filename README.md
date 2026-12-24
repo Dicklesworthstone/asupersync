@@ -2973,7 +2973,7 @@ Asupersync is feature-light by default; the lab runtime is available without fla
 | `sqlite` | SQLite async wrapper with blocking pool bridge | No |
 | `postgres` | PostgreSQL async wire-protocol client | No |
 | `mysql` | MySQL async wire-protocol client | No |
-| `kafka` | Kafka integration via `rdkafka` | No |
+| `kafka` | Kafka integration via `rdkafka`; TLS, gzip and zstd need [a second line](#kafka-with-tls-gzip-and-zstd) | No |
 | `simd-intrinsics` | AVX2/NEON GF(256) kernels for RaptorQ | No |
 | `loom-tests` | Loom scheduler/concurrency verification surface | No |
 | `cli` | CLI tools (trace inspection) | No |
@@ -3013,6 +3013,29 @@ meant for applications: `channel-mpsc-select-e2e`, `cross-subsystem-recovery-e2e
 `obligation-cleanup-e2e`, `raptorq-roundtrip-e2e`, `real-service-e2e`,
 `serialization-golden-harnesses`, `legacy-internal-test-harnesses` and
 `ci-cross-platform`.
+
+### Kafka with TLS, gzip and zstd
+
+The `kafka` feature builds librdkafka without OpenSSL, zlib and zstd. It reaches
+only brokers on loopback, because plaintext to any other broker is refused, and
+it has the codecs Snappy and LZ4. A client that needs more is refused with an
+error that names what is missing. Add it with a second line in your manifest:
+
+```toml
+asupersync = { version = "0.7.0", features = ["kafka"] }
+rdkafka = { version = "0.39", default-features = false, features = ["ssl", "libz", "zstd"] }
+```
+
+- `ssl` gives TLS, with or without a client certificate, and SCRAM-SHA-256 or
+  -512 over TLS. Clusters that offer only SASL PLAIN, OAUTHBEARER or Kerberos
+  stay out of reach.
+- `ssl` needs OpenSSL with its headers on the build machine. `ssl-vendored`
+  compiles OpenSSL instead. On Linux, set `KafkaTlsConfig::ca_location` then, to
+  the CA bundle of your system or to `probe`: that OpenSSL looks in
+  `/usr/local/ssl`, not where the system keeps its CA certificates.
+- `libz` gives gzip and `zstd` gives Zstandard, for producers and for consumers.
+  A consumer needs them for every topic whose producers use these codecs.
+- All of this is C code in your dependency graph, as librdkafka itself is.
 
 ### Minimum Supported Rust Version
 

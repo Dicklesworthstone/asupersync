@@ -13,6 +13,31 @@
 //! and transaction state machines remain covered without shipping broker
 //! surrogate behavior to downstream builds.
 //!
+//! # TLS, gzip and zstd
+//!
+//! The `kafka` feature builds librdkafka without OpenSSL, zlib and zstd. Such a
+//! build reaches only brokers on loopback, because plaintext to any other
+//! broker is refused, and it has the codecs `Snappy` and `Lz4`. A client that
+//! needs more is refused with a [`KafkaError::Config`] that names what is
+//! missing. Cargo builds librdkafka once for a whole program, so the
+//! application adds it with a line of its own:
+//!
+//! ```toml
+//! asupersync = { version = "0.7", features = ["kafka"] }
+//! rdkafka = { version = "0.39", default-features = false, features = ["ssl", "libz", "zstd"] }
+//! ```
+//!
+//! - `ssl` gives TLS, with or without a client certificate, and SCRAM-SHA-256
+//!   or -512 over TLS. Clusters that offer only SASL PLAIN, OAUTHBEARER or
+//!   Kerberos stay out of reach.
+//! - `ssl` needs OpenSSL with its headers on the build machine. `ssl-vendored`
+//!   compiles OpenSSL instead. On Linux, set
+//!   [`KafkaTlsConfig::ca_location()`] then, to the CA bundle of your system or
+//!   to `probe`: that OpenSSL looks in `/usr/local/ssl`, not where the system
+//!   keeps its CA certificates.
+//! - `libz` gives gzip, `zstd` gives Zstandard. A consumer needs them too, for
+//!   topics whose producers use these codecs.
+//!
 //! # Exactly-Once Semantics
 //!
 //! Kafka supports exactly-once via:
@@ -615,6 +640,86 @@ pub(super) fn redacted_config_message(result: rdkafka::types::RDKafkaConfRes, ke
     format!("librdkafka rejected property {key:?} ({result:?}; value: <redacted>)")
 }
 
+/// What librdkafka lists as built into it, for example `snappy,sasl,lz4`.
+/// `None` if it does not answer.
+#[cfg(feature = "kafka")]
+fn builtin_features() -> Option<&'static str> {
+    static FEATURES: OnceLock<Option<String>> = OnceLock::new();
+    FEATURES
+        .get_or_init(|| {
+            let empty = ClientConfig::new().create_native_config().ok()?;
+            empty.get("builtin.features").ok()
+        })
+        .as_deref()
+}
+
+/// The features of the `rdkafka` crate that add what librdkafka may lack: its
+/// own name for it, then the crate's.
+#[cfg(feature = "kafka")]
+const OPTIONAL_FEATURES: &[(&str, &str)] = &[("ssl", "ssl"), ("gzip", "libz"), ("zstd", "zstd")];
+
+/// Says which of `needed` (librdkafka's names) this build lacks and which line
+/// in the application's manifest adds them. `None` if it lacks nothing.
+#[cfg(feature = "kafka")]
+fn missing_features_message(needed: &[&str], built_in: &str) -> Option<String> {
+    let missing: Vec<_> = OPTIONAL_FEATURES
+        .iter()
+        .filter(|(name, _)| needed.contains(name) && !built_in.split(',').any(|has| has == *name))
+        .collect();
+    if missing.is_empty() {
+        return None;
+    }
+    let names: Vec<_> = missing.iter().map(|(name, _)| *name).collect();
+    let crate_features: Vec<_> = missing.iter().map(|(_, of)| format!("{of:?}")).collect();
+    Some(format!(
+        "librdkafka was built without {}; add to the dependencies of your application: \
+         rdkafka = {{ version = \"0.39\", default-features = false, features = [{}] }} \
+         (built in: {built_in})",
+        names.join(" and "),
+        crate_features.join(", "),
+    ))
+}
+
+/// Refuses a client that needs a library this build of librdkafka lacks.
+///
+/// librdkafka would refuse the property too, but [`redacted_config_message`]
+/// must drop its reason. This reads the finished configuration, so it covers
+/// raw properties as well, and it names no value.
+#[cfg(feature = "kafka")]
+pub(super) fn require_builtin_features(client: &ClientConfig) -> Result<(), KafkaError> {
+    let Some(built_in) = builtin_features() else {
+        return Ok(());
+    };
+    let is = |property: &str, wanted: &str| {
+        client
+            .get(property)
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case(wanted))
+    };
+    let mut needed = Vec::new();
+    if is("security.protocol", "ssl") || is("security.protocol", "sasl_ssl") {
+        needed.push("ssl");
+    }
+    for codec in ["gzip", "zstd"] {
+        if is("compression.type", codec) || is("compression.codec", codec) {
+            needed.push(codec);
+        }
+    }
+    missing_features_message(&needed, built_in)
+        .map_or(Ok(()), |message| Err(KafkaError::Config(message)))
+}
+
+/// The text for a batch that librdkafka could not decode. It reports only "not
+/// implemented", for a missing codec and for an unknown message format alike.
+#[cfg(feature = "kafka")]
+pub(super) fn undecodable_batch_message(error: &RdKafkaError) -> String {
+    let missing = builtin_features()
+        .and_then(|built_in| missing_features_message(&["gzip", "zstd"], built_in))
+        .map_or_else(String::new, |missing| format!(": {missing}"));
+    format!(
+        "{error}: this librdkafka cannot read the codec or the format of the next batch{missing}"
+    )
+}
+
 #[cfg(feature = "kafka")]
 fn map_error_code(code: RDKafkaErrorCode, topic: Option<&str>) -> KafkaError {
     match code {
@@ -767,6 +872,7 @@ fn build_producer(
     transactional: Option<&TransactionalConfig>,
 ) -> Result<ThreadedProducer<KafkaContext>, KafkaError> {
     let client = build_client_config(config, transactional);
+    require_builtin_features(&client)?;
     client
         .create_with_context(KafkaContext)
         .map_err(|err| map_rdkafka_error(&err, None))
@@ -3966,6 +4072,7 @@ fn build_kafka_client_consumer_config(config: &ProducerConfig, group_id: &str) -
 fn create_kafka_client_consumer(
     config: &ClientConfig,
 ) -> Result<BaseConsumer<KafkaContext>, KafkaError> {
+    require_builtin_features(config)?;
     config.create_with_context(KafkaContext).map_err(|error| {
         let message = match error {
             RdKafkaError::ClientConfig(result, _, key, _) => redacted_config_message(result, &key),

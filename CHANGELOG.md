@@ -18,6 +18,14 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **Kafka with TLS, gzip and zstd (`asupersync-bi2462.278`)**: the `kafka`
+    feature builds librdkafka without OpenSSL, zlib and zstd, so on its own it
+    reaches only brokers on loopback. No document said so, and the error for a
+    client that needed more did not give the reason. It is still
+    `KafkaError::Config`, but it now names the missing library and the `rdkafka`
+    line for your manifest that adds it. A consumer that meets a batch it cannot
+    decode says the same in its `KafkaError::Broker`. The README has the line and
+    its limits.
   - **Experimental modules (`asupersync-bi2462.150.4`)**: `runtime::per_core`,
     `runtime::reactor::completion`, `cx::kernel_bridge`, `net::atp::embedded`,
     `atp::adapter::live`, `atp::transfer_service` and `atp::discovery_service`

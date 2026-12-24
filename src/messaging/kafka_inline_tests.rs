@@ -1735,6 +1735,28 @@ fn kafka_client_consumer_group_id_scopes_by_client_and_topic() {
 
 #[cfg(feature = "kafka")]
 #[test]
+fn a_missing_library_is_named_with_the_line_that_adds_it() {
+    let plain = "snappy,sasl,regex,lz4,sasl_gssapi,sasl_plain,plugins";
+    let text = missing_features_message(&["ssl", "zstd"], plain).unwrap();
+    assert!(text.starts_with("librdkafka was built without ssl and zstd; "));
+    assert!(text.contains(
+        r#"rdkafka = { version = "0.39", default-features = false, features = ["ssl", "zstd"] }"#
+    ));
+    assert!(text.ends_with(&format!("(built in: {plain})")));
+    // The crate calls the library of the codec gzip by its own name.
+    let text = missing_features_message(&["gzip"], plain).unwrap();
+    assert!(text.contains(r#"features = ["libz"]"#));
+    // Only whole names count, and nothing is asked for that is there.
+    assert!(missing_features_message(&["ssl"], "openssl,ssl2").is_some());
+    assert_eq!(
+        missing_features_message(&["ssl", "gzip"], "gzip,lz4,ssl"),
+        None
+    );
+    assert_eq!(missing_features_message(&[], plain), None);
+}
+
+#[cfg(feature = "kafka")]
+#[test]
 fn kafka_client_consumer_creation_redacts_rejected_raw_values() {
     for (key, result_code) in [
         ("future.extension", "RD_KAFKA_CONF_UNKNOWN"),

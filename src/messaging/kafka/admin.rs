@@ -609,6 +609,7 @@ fn execute_native(
 ) -> Result<KafkaAdminReport, KafkaAdminError> {
     use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
     let config = super::build_client_config(connection, None);
+    super::require_builtin_features(&config).map_err(KafkaAdminError::Client)?;
     let native: AdminClient<super::KafkaContext> = config
         .create_with_context(super::KafkaContext)
         .map_err(|error| KafkaAdminError::Client(redacted_native_error(&error)))?;

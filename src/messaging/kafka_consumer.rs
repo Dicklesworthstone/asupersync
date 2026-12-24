@@ -24,7 +24,7 @@ use crate::messaging::kafka::{
 #[cfg(feature = "kafka")]
 use crate::messaging::kafka::{
     apply_extra_properties, apply_security_config, redacted_config_message,
-    refuse_when_blocking_forbidden,
+    refuse_when_blocking_forbidden, require_builtin_features, undecodable_batch_message,
 };
 #[cfg(all(not(feature = "kafka"), any(test, feature = "test-internals")))]
 use crate::messaging::kafka::{
@@ -1402,6 +1402,9 @@ fn map_consumer_error(err: RdKafkaError) -> KafkaError {
         RdKafkaError::ClientCreation(msg) | RdKafkaError::Subscription(msg) => {
             KafkaError::Config(msg)
         }
+        RdKafkaError::MessageConsumption(RDKafkaErrorCode::NotImplemented) => {
+            KafkaError::Broker(undecodable_batch_message(&err))
+        }
         _ => KafkaError::Broker(err.to_string()),
     }
 }
@@ -1810,6 +1813,7 @@ impl KafkaConsumer {
         #[cfg(feature = "kafka")]
         let consumer = if cfg!(not(test)) || config.force_real_kafka {
             let client_config = build_consumer_config(&config);
+            require_builtin_features(&client_config)?;
             let cooperative = client_config
                 .get("partition.assignment.strategy")
                 .is_some_and(|strategy| strategy.contains("cooperative-sticky"));

@@ -1,0 +1,24 @@
+[package]
+name = "kafka-tls-codec-consumer"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[features]
+default = ["kafka"]
+kafka = ["asupersync/kafka"]
+# Compiles OpenSSL instead of using the one of the build machine.
+vendored-openssl = ["rdkafka/ssl-vendored"]
+
+[dependencies]
+asupersync = { path = "../../.." }
+rdkafka = { version = "0.39", default-features = false, features = ["ssl", "libz", "zstd"] }
+
+[dev-dependencies]
+flate2 = "1.1"
+
+[[test]]
+name = "kafka_codecs_and_security"
+path = "../../messaging_kafka_compression_roundtrip.rs"
