@@ -18,6 +18,9 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **`atpd` builds on macOS (`asupersync-bi2462.21.8`)**: since v0.3.3 the
+    daemon did not compile there, because `atpd stop` read an error number
+    through a function that only Linux has.
   - **A guide to the distributed and OTP parts (`asupersync-bi2462.282`)**:
     process groups, the event manager, dynamic supervisors, global names, typed
     remote calls and the runtime inspector were public, and no text for users

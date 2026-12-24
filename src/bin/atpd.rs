@@ -2109,7 +2109,7 @@ fn stop_daemon(cli: AtpdCli) -> Result<()> {
             println!("ATP daemon stopped successfully");
         } else {
             // Check errno for specific error
-            let errno = unsafe { *libc::__errno_location() };
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
             match errno {
                 libc::ESRCH => {
                     println!("Process {} not found (may have already stopped)", pid);

@@ -367,10 +367,10 @@
   },
   "summary": {
     "boundary_rows": 108,
-    "operation_count": 946,
+    "operation_count": 945,
     "operation_kind_counts": {
       "allow_unsafe_code": 116,
-      "unsafe_block": 703,
+      "unsafe_block": 702,
       "unsafe_fn": 104,
       "unsafe_impl": 23,
       "unsafe_trait": 0
@@ -1684,32 +1684,27 @@
         },
         {
           "kind": "unsafe_block",
-          "line": 1224,
+          "line": 1254,
           "pattern": "let result = unsafe { libc::kill(pid, 0) };"
         },
         {
           "kind": "unsafe_block",
-          "line": 1994,
+          "line": 2054,
           "pattern": "let term_result = unsafe { libc::kill(native_pid, libc::SIGTERM) };"
         },
         {
           "kind": "unsafe_block",
-          "line": 2006,
+          "line": 2066,
           "pattern": "let check_result = unsafe { libc::kill(native_pid, 0) };"
         },
         {
           "kind": "unsafe_block",
-          "line": 2015,
+          "line": 2075,
           "pattern": "let _ = unsafe { libc::kill(native_pid, libc::SIGKILL) };"
         },
         {
           "kind": "unsafe_block",
-          "line": 2052,
-          "pattern": "let errno = unsafe { *libc::__errno_location() };"
-        },
-        {
-          "kind": "unsafe_block",
-          "line": 2196,
+          "line": 2256,
           "pattern": "let signal_result = unsafe { libc::kill(native_pid, libc::SIGHUP) };"
         }
       ]
