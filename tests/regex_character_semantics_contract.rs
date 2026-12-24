@@ -107,9 +107,9 @@ mod regex_character_semantics_contract_support {
         if text(&backend_value, "dependency_alias")? != "retained-regex-syntax"
             || text(&backend_value, "package")? != "regex-syntax"
             || text(&backend_value, "version")? != "0.8.11"
-            || text(&backend_value, "version_requirement")? != "=0.8.11"
+            || text(&backend_value, "version_requirement")? != "0.8.11"
+            || text(&backend_value, "dependency_kind")? != "dev"
             || text(&backend_value, "unicode_version")? != "16.0.0"
-            || !boolean(&backend_value, "cargo_optional")?
             || !boolean(&backend_value, "already_in_incumbent_graph")?
             || number(&backend_value, "new_unique_packages")? != 0
             || boolean(&backend_value, "table_copy_added")?
@@ -373,13 +373,97 @@ fn contract_schema_and_source_digests_are_exact() {
     );
 }
 
+/// Every version requirement of the published manifest, as
+/// `(table, dependency, requirement)`. Dev-dependencies are published too.
+fn foreign_requirements(manifest: &toml::Value) -> Vec<(String, String, String)> {
+    let mut tables = vec![(String::new(), manifest)];
+    if let Some(targets) = manifest.get("target").and_then(toml::Value::as_table) {
+        tables.extend(
+            targets
+                .iter()
+                .map(|(target, table)| (format!("target.{target}."), table)),
+        );
+    }
+    let mut found = Vec::new();
+    for (prefix, table) in tables {
+        for kind in ["dependencies", "dev-dependencies", "build-dependencies"] {
+            let Some(rows) = table.get(kind).and_then(toml::Value::as_table) else {
+                continue;
+            };
+            for (name, row) in rows {
+                // A path names a crate of this workspace.
+                if row.get("path").is_some() {
+                    continue;
+                }
+                let requirement = row
+                    .as_str()
+                    .or_else(|| row.get("version").and_then(toml::Value::as_str))
+                    .unwrap_or_else(|| panic!("{kind}.{name} has neither path nor version"));
+                found.push((
+                    format!("{prefix}{kind}"),
+                    name.clone(),
+                    requirement.to_owned(),
+                ));
+            }
+        }
+    }
+    found
+}
+
+fn exact_requirements(manifest: &toml::Value) -> Vec<(String, String, String)> {
+    foreign_requirements(manifest)
+        .into_iter()
+        .filter(|(_, _, requirement)| {
+            requirement
+                .split(',')
+                .any(|comparator| comparator.trim_start().starts_with('='))
+        })
+        .collect()
+}
+
+/// Cargo allows one release per compatible range in a build. An exact version
+/// here therefore keeps every user from any newer release that another of
+/// their crates needs. `=0.8.11` of regex-syntax excluded `regex` 1.13.2.
 #[test]
-fn dependency_edge_is_exact_optional_and_already_locked() {
+fn no_published_dependency_has_an_exact_version() {
+    let manifest: toml::Value = toml::from_str(&read(CARGO_PATH)).expect("Cargo.toml parses");
+    assert!(foreign_requirements(&manifest).len() > 80);
+    assert_eq!(exact_requirements(&manifest), []);
+
+    let planted: toml::Value = toml::from_str(
+        r#"
+        [dependencies]
+        retained-regex-syntax = { package = "regex-syntax", version = "=0.8.11", optional = true }
+        time = ">=0.3"
+        asupersync-macros = { path = "asupersync-macros", version = "=0.7.0" }
+
+        [target.'cfg(not(windows))'.dev-dependencies]
+        criterion = ">=0.8, =0.8.2"
+        "#,
+    )
+    .expect("the planted manifest parses");
+    let found: Vec<_> = exact_requirements(&planted)
+        .into_iter()
+        .map(|(table, name, _)| format!("{table}.{name}"))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            "dependencies.retained-regex-syntax",
+            "target.cfg(not(windows)).dev-dependencies.criterion"
+        ]
+    );
+}
+
+#[test]
+fn unicode_tables_are_a_dev_dependency_and_already_locked() {
     let cargo = read(CARGO_PATH);
-    assert!(cargo.contains("\"dep:retained-regex-syntax\""));
-    assert!(cargo.contains(
-        "retained-regex-syntax = { package = \"regex-syntax\", version = \"=0.8.11\", optional = true }"
-    ));
+    assert!(!cargo.contains("\"dep:retained-regex-syntax\""));
+    assert!(
+        cargo.contains(
+            "retained-regex-syntax = { package = \"regex-syntax\", version = \"0.8.11\" }"
+        )
+    );
 
     let lock = read(CARGO_LOCK_PATH);
     assert!(lock.contains("name = \"regex-syntax\"\nversion = \"0.8.11\""));

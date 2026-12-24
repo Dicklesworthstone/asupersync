@@ -72,7 +72,9 @@ mod acceptor;
 #[cfg(feature = "tls")]
 mod channel_binding;
 mod connector;
-#[cfg(feature = "tls")]
+// Test code and not in the published package until the library calls it
+// (asupersync-bi2462.279).
+#[cfg(all(test, feature = "tls"))]
 pub(crate) mod der_min;
 mod early_data;
 mod error;

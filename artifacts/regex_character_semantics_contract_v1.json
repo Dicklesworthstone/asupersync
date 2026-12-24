@@ -59,10 +59,9 @@
     "dependency_alias": "retained-regex-syntax",
     "package": "regex-syntax",
     "version": "0.8.11",
-    "version_requirement": "=0.8.11",
+    "version_requirement": "0.8.11",
     "unicode_version": "16.0.0",
-    "cargo_optional": true,
-    "enabled_by_feature": "metrics",
+    "dependency_kind": "dev",
     "already_in_incumbent_graph": true,
     "new_unique_packages": 0,
     "default_table_features": [

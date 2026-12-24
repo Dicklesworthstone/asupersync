@@ -18,6 +18,12 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **`metrics` with the current `regex` (`asupersync-bi2462.279`)**: the
+    `metrics` feature required exactly `regex-syntax` 0.8.11. `regex` 1.13.2
+    needs 0.8.12, so a project with both could not be resolved, and every other
+    user of `metrics` stayed on `regex` 1.13.1 without notice. The requirement is
+    gone. Redaction gives the same output as before. The package no longer
+    contains seven source files that only our tests use.
   - **Kafka with TLS, gzip and zstd (`asupersync-bi2462.278`)**: the `kafka`
     feature builds librdkafka without OpenSSL, zlib and zstd, so on its own it
     reaches only brokers on loopback. No document said so, and the error for a

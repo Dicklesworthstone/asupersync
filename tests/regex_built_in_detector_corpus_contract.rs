@@ -1073,11 +1073,17 @@ fn live_pattern_identity_order_tokens_and_custom_priority_are_pinned() {
             .expect("phone detector source"),
     ];
     assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
-    assert!(source.contains("scan_fixed_card_candidates(value"));
-    assert!(source.contains("scan_fixed_phones(value"));
-    assert!(source.contains(".is_some_and(Self::is_luhn_valid_card)"));
     assert!(source.contains(".find_iter(value)"));
     assert!(source.contains(".any(Self::is_luhn_valid_card)"));
+    let redaction = source
+        .split_once("fn apply_auto_pii_redaction")
+        .and_then(|(_, rest)| rest.split_once("fn is_luhn_valid_card"))
+        .expect("automatic redaction source")
+        .0;
+    assert!(
+        !redaction.contains("scan_fixed_"),
+        "the fixed scanners are test code; the library redacts with `regex` alone"
+    );
 
     let custom = source
         .find("if self.matches_custom_pii_pattern(value)")

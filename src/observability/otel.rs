@@ -179,26 +179,33 @@ pub struct PrivacyConfig {
     compiled_pii_patterns: Vec<Regex>,
 }
 
+#[cfg(test)]
 const FIXED_PII_MAX_INPUT_BYTES: usize = 1024 * 1024;
+#[cfg(test)]
 const FIXED_PII_MAX_MATCHES: usize = 65_536;
+#[cfg(test)]
 const FIXED_PII_MAX_WORK_UNITS: usize = 16 * 1024 * 1024 + 64;
 // R2.5 named-host measurements showed higher latency and allocation counts for
-// every fixed-scanner cell. Keep the implementations available for focused
-// equivalence tests, but fail closed to the retained regex engine in production.
+// every fixed-scanner cell. The implementations stay for the equivalence tests;
+// the library redacts with `regex` alone.
+#[cfg(test)]
 const FIXED_PII_SCANNER_FAST_PATH_ENABLED: bool = false;
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FixedPiiSpan {
     start_byte: usize,
     end_byte: usize,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FixedPiiScan {
     matches: Vec<FixedPiiSpan>,
     work_units: usize,
 }
 
+#[cfg(test)]
 impl FixedPiiScan {
     fn is_match(&self) -> bool {
         debug_assert!(self.work_units <= FIXED_PII_MAX_WORK_UNITS);
@@ -206,6 +213,7 @@ impl FixedPiiScan {
     }
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FixedPiiScanLimits {
     max_input_bytes: usize,
@@ -213,6 +221,7 @@ struct FixedPiiScanLimits {
     max_work_units: usize,
 }
 
+#[cfg(test)]
 impl Default for FixedPiiScanLimits {
     fn default() -> Self {
         Self {
@@ -223,6 +232,7 @@ impl Default for FixedPiiScanLimits {
     }
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FixedPiiScanError {
     InputLimit,
@@ -231,12 +241,14 @@ enum FixedPiiScanError {
     UnicodeTableUnavailable,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy)]
 struct FixedPiiWorkBudget {
     used: usize,
     limit: usize,
 }
 
+#[cfg(test)]
 impl FixedPiiWorkBudget {
     fn new(input: &str, limits: FixedPiiScanLimits) -> Result<Self, FixedPiiScanError> {
         if input.len() > limits.max_input_bytes {
@@ -260,6 +272,7 @@ impl FixedPiiWorkBudget {
     }
 }
 
+#[cfg(test)]
 fn fixed_class_contains(
     class: &retained_regex_syntax::hir::ClassUnicode,
     value: char,
@@ -280,6 +293,7 @@ fn fixed_class_contains(
         .is_ok())
 }
 
+#[cfg(test)]
 fn fixed_unicode_word_boundary(
     input: &str,
     offset: usize,
@@ -298,6 +312,7 @@ fn fixed_unicode_word_boundary(
     Ok(is_word(previous)? != is_word(next)?)
 }
 
+#[cfg(test)]
 fn fixed_email_letter_class() -> Result<retained_regex_syntax::hir::ClassUnicode, FixedPiiScanError>
 {
     use retained_regex_syntax::hir::{ClassUnicode, ClassUnicodeRange};
@@ -309,6 +324,7 @@ fn fixed_email_letter_class() -> Result<retained_regex_syntax::hir::ClassUnicode
     Ok(class)
 }
 
+#[cfg(test)]
 fn fixed_decimal_digit_class() -> Result<retained_regex_syntax::hir::ClassUnicode, FixedPiiScanError>
 {
     use retained_regex_syntax::hir::{Class, HirKind};
@@ -322,6 +338,7 @@ fn fixed_decimal_digit_class() -> Result<retained_regex_syntax::hir::ClassUnicod
     }
 }
 
+#[cfg(test)]
 fn fixed_unicode_space_class() -> Result<retained_regex_syntax::hir::ClassUnicode, FixedPiiScanError>
 {
     use retained_regex_syntax::hir::{Class, HirKind};
@@ -335,6 +352,7 @@ fn fixed_unicode_space_class() -> Result<retained_regex_syntax::hir::ClassUnicod
     }
 }
 
+#[cfg(test)]
 fn fixed_email_local_char(
     letters: &retained_regex_syntax::hir::ClassUnicode,
     value: char,
@@ -345,6 +363,7 @@ fn fixed_email_local_char(
         || matches!(value, '.' | '_' | '%' | '+' | '-'))
 }
 
+#[cfg(test)]
 fn fixed_email_domain_char(
     letters: &retained_regex_syntax::hir::ClassUnicode,
     value: char,
@@ -355,6 +374,7 @@ fn fixed_email_domain_char(
         || matches!(value, '.' | '-'))
 }
 
+#[cfg(test)]
 fn push_fixed_pii_span(
     matches: &mut Vec<FixedPiiSpan>,
     span: FixedPiiSpan,
@@ -370,6 +390,7 @@ fn push_fixed_pii_span(
     Ok(())
 }
 
+#[cfg(test)]
 fn fixed_email_match_at(
     input: &str,
     search_start: usize,
@@ -456,6 +477,7 @@ fn fixed_email_match_at(
     Ok(None)
 }
 
+#[cfg(test)]
 fn scan_fixed_emails(
     input: &str,
     limits: FixedPiiScanLimits,
@@ -507,6 +529,7 @@ fn scan_fixed_emails(
     })
 }
 
+#[cfg(test)]
 fn fixed_ssn_match_at(
     input: &str,
     start: usize,
@@ -543,6 +566,7 @@ fn fixed_ssn_match_at(
     }))
 }
 
+#[cfg(test)]
 fn scan_fixed_ssns(
     input: &str,
     limits: FixedPiiScanLimits,
@@ -588,6 +612,7 @@ fn scan_fixed_ssns(
     })
 }
 
+#[cfg(test)]
 fn fixed_card_candidate_at(
     input: &str,
     start: usize,
@@ -637,6 +662,7 @@ fn fixed_card_candidate_at(
     }))
 }
 
+#[cfg(test)]
 fn scan_fixed_card_candidates(
     input: &str,
     limits: FixedPiiScanLimits,
@@ -675,6 +701,7 @@ fn scan_fixed_card_candidates(
     })
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FixedPhoneCountry {
     PlusOne,
@@ -682,6 +709,7 @@ enum FixedPhoneCountry {
     None,
 }
 
+#[cfg(test)]
 fn fixed_take_digits(
     input: &str,
     mut cursor: usize,
@@ -703,6 +731,7 @@ fn fixed_take_digits(
     Ok(Some(cursor))
 }
 
+#[cfg(test)]
 fn fixed_take_phone_separator(
     input: &str,
     cursor: usize,
@@ -721,6 +750,7 @@ fn fixed_take_phone_separator(
     }
 }
 
+#[cfg(test)]
 fn fixed_phone_variant_at(
     input: &str,
     start: usize,
@@ -781,6 +811,7 @@ fn fixed_phone_variant_at(
     Ok(Some(end))
 }
 
+#[cfg(test)]
 fn fixed_phone_match_at(
     input: &str,
     start: usize,
@@ -806,6 +837,7 @@ fn fixed_phone_match_at(
     }))
 }
 
+#[cfg(test)]
 fn scan_fixed_phones(
     input: &str,
     limits: FixedPiiScanLimits,
@@ -1018,81 +1050,37 @@ impl PrivacyConfig {
         static SSN_RE: OnceLock<Regex> = OnceLock::new();
         static CARD_CANDIDATE_RE: OnceLock<Regex> = OnceLock::new();
 
-        let email_re = || {
-            EMAIL_RE.get_or_init(|| {
-                Regex::new(r"(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,63}\b")
-                    .expect("built-in email regex must compile")
-            })
-        };
-        let email_match = if FIXED_PII_SCANNER_FAST_PATH_ENABLED {
-            scan_fixed_emails(value, FixedPiiScanLimits::default(), true)
-                .map(|scan| scan.is_match())
-                .unwrap_or_else(|_| email_re().is_match(value))
-        } else {
-            email_re().is_match(value)
-        };
-        if email_match {
+        let email_re = EMAIL_RE.get_or_init(|| {
+            Regex::new(r"(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,63}\b")
+                .expect("built-in email regex must compile")
+        });
+        if email_re.is_match(value) {
             return "[EMAIL_REDACTED]".to_string();
         }
 
-        let ssn_re = || {
-            SSN_RE.get_or_init(|| {
-                Regex::new(r"\b\d{3}-\d{2}-\d{4}\b").expect("built-in SSN regex must compile")
-            })
-        };
-        let ssn_match = if FIXED_PII_SCANNER_FAST_PATH_ENABLED {
-            scan_fixed_ssns(value, FixedPiiScanLimits::default(), true)
-                .map(|scan| scan.is_match())
-                .unwrap_or_else(|_| ssn_re().is_match(value))
-        } else {
-            ssn_re().is_match(value)
-        };
-        if ssn_match {
+        let ssn_re = SSN_RE.get_or_init(|| {
+            Regex::new(r"\b\d{3}-\d{2}-\d{4}\b").expect("built-in SSN regex must compile")
+        });
+        if ssn_re.is_match(value) {
             return "[SSN_REDACTED]".to_string();
         }
 
         let card_candidate_re = CARD_CANDIDATE_RE.get_or_init(|| {
             Regex::new(r"\b(?:\d[ -]?){13,19}\b").expect("built-in payment-card regex must compile")
         });
-        let card_match = if FIXED_PII_SCANNER_FAST_PATH_ENABLED {
-            scan_fixed_card_candidates(value, FixedPiiScanLimits::default(), false)
-                .map(|scan| {
-                    scan.matches.iter().any(|span| {
-                        value
-                            .get(span.start_byte..span.end_byte)
-                            .is_some_and(Self::is_luhn_valid_card)
-                    })
-                })
-                .unwrap_or_else(|_| {
-                    card_candidate_re
-                        .find_iter(value)
-                        .map(|matched| matched.as_str())
-                        .any(Self::is_luhn_valid_card)
-                })
-        } else {
-            card_candidate_re
-                .find_iter(value)
-                .map(|matched| matched.as_str())
-                .any(Self::is_luhn_valid_card)
-        };
-        if card_match {
+        if card_candidate_re
+            .find_iter(value)
+            .map(|matched| matched.as_str())
+            .any(Self::is_luhn_valid_card)
+        {
             return "[CARD_REDACTED]".to_string();
         }
 
-        let phone_re = || {
-            PHONE_RE.get_or_init(|| {
-                Regex::new(r"(?x)\b(?:\+?1[\s.-]?)?(?:\(?\d{3}\)?[\s.-]?)\d{3}[\s.-]?\d{4}\b")
-                    .expect("built-in phone regex must compile")
-            })
-        };
-        let phone_match = if FIXED_PII_SCANNER_FAST_PATH_ENABLED {
-            scan_fixed_phones(value, FixedPiiScanLimits::default(), true)
-                .map(|scan| scan.is_match())
-                .unwrap_or_else(|_| phone_re().is_match(value))
-        } else {
-            phone_re().is_match(value)
-        };
-        if phone_match {
+        let phone_re = PHONE_RE.get_or_init(|| {
+            Regex::new(r"(?x)\b(?:\+?1[\s.-]?)?(?:\(?\d{3}\)?[\s.-]?)\d{3}[\s.-]?\d{4}\b")
+                .expect("built-in phone regex must compile")
+        });
+        if phone_re.is_match(value) {
             return "[PHONE_REDACTED]".to_string();
         }
 

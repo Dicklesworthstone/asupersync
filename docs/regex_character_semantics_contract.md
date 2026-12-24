@@ -17,10 +17,12 @@ canonical ranges. It is not wired into the observability matcher. The
 production `regex` and `regex-syntax` stack remains in place.
 
 Unicode properties are resolved by the exact retained
-`regex-syntax@0.8.11` Unicode 16.0.0 tables pinned by R3.2.1. The optional
-dependency is named `retained-regex-syntax` in `Cargo.toml` to make that
-boundary explicit. It adds no unique package, build script, proc macro, native
-code, generated table, or public API.
+`regex-syntax@0.8.11` Unicode 16.0.0 tables pinned by R3.2.1, through
+`Cargo.lock`. The dependency is named `retained-regex-syntax` in `Cargo.toml`
+to make that boundary explicit. It is a dev-dependency without `=`, because this
+layer is test code and an exact version in the published manifest kept users from
+the current `regex` (`asupersync-bi2462.279`). It adds no unique package, build
+script, proc macro, native code, generated table, or public API.
 
 ## Input and alphabets
 

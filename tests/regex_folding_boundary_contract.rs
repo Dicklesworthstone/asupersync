@@ -265,10 +265,12 @@ fn source_hashes_dependency_and_private_wiring_preserve_predecessor_receipts() {
     );
 
     let cargo = fs::read_to_string(CARGO_PATH).expect("Cargo.toml must be readable");
-    assert!(cargo.contains(
-        "retained-regex-syntax = { package = \"regex-syntax\", version = \"=0.8.11\", optional = true }"
-    ));
-    assert!(cargo.contains("\"dep:retained-regex-syntax\""));
+    assert!(
+        cargo.contains(
+            "retained-regex-syntax = { package = \"regex-syntax\", version = \"0.8.11\" }"
+        )
+    );
+    assert!(!cargo.contains("\"dep:retained-regex-syntax\""));
     let module = fs::read_to_string("src/observability/mod.rs").expect("module root readable");
     assert!(module.contains("pub(crate) mod regex_boundaries;"));
 }
